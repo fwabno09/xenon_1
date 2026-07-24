@@ -262,12 +262,79 @@ pub fn read_member_bytes(
                 notes,
             })
         }
-        METHOD_DEFLATE => Err(ContainerError::MemberMalformed {
-            detail: "deflate member: inflate lands with the sanctioned dependency intake (IO-A6)",
+        METHOD_DEFLATE => Ok(MemberBytes {
+            bytes: inflate_member(data, entry, limits)?,
+            notes,
         }),
         _ => Err(ContainerError::MemberMalformed {
             detail: "unsupported compression method",
         }),
+    }
+}
+
+/// Preallocation clamp for the untrusted declared size (IO-A6's
+/// `PREALLOC_CAP`): an implementation constant — it bounds a speculative
+/// allocation and never affects output bytes.
+const PREALLOC_CAP: u64 = 1 << 20;
+const INFLATE_CHUNK: usize = 32 * 1024;
+
+/// IO-A6 — streaming inflate with ceilings. The hard counter runs per
+/// chunk; declared sizes are untrusted (IO-A2 step 2), so the counter is
+/// bounded by the per-part ceiling, the declared size, and the ratio
+/// ceiling, in that order. Hostile or truncated streams take the
+/// malformed-member path, never a panic (IO-REQ-15).
+fn inflate_member(
+    data: &[u8],
+    entry: &MemberEntry,
+    limits: &OpcLimits,
+) -> Result<Vec<u8>, ContainerError> {
+    use miniz_oxide::inflate::stream::{inflate, InflateState};
+    use miniz_oxide::{DataFormat, MZFlush, MZStatus};
+
+    let ratio_ceiling = entry.compressed_size.saturating_mul(limits.max_part_ratio);
+    let mut out: Vec<u8> = Vec::with_capacity(
+        usize::try_from(entry.uncompressed_size.min(PREALLOC_CAP)).unwrap_or(PREALLOC_CAP as usize),
+    );
+    let mut state = InflateState::new_boxed(DataFormat::Raw);
+    let mut buf = [0u8; INFLATE_CHUNK];
+    let mut consumed = 0usize;
+    loop {
+        let step = inflate(&mut state, &data[consumed..], &mut buf, MZFlush::None);
+        consumed += step.bytes_consumed;
+        out.extend_from_slice(&buf[..step.bytes_written]);
+
+        let len = out.len() as u64;
+        if len > limits.max_part_bytes {
+            return Err(ContainerError::Resource {
+                limit: "max_part_bytes",
+            });
+        }
+        if len > entry.uncompressed_size {
+            return Err(ContainerError::Resource {
+                limit: "declared_size",
+            });
+        }
+        if len > ratio_ceiling {
+            return Err(ContainerError::Resource { limit: "max_ratio" });
+        }
+
+        match step.status {
+            Ok(MZStatus::StreamEnd) => return Ok(out),
+            Ok(_) => {
+                if step.bytes_consumed == 0 && step.bytes_written == 0 {
+                    // No progress and no end: the stream ran dry (truncated)
+                    // or the state machine is stuck on hostile input.
+                    return Err(ContainerError::MemberMalformed {
+                        detail: "truncated deflate stream",
+                    });
+                }
+            }
+            Err(_) => {
+                return Err(ContainerError::MemberMalformed {
+                    detail: "hostile deflate stream",
+                })
+            }
+        }
     }
 }
 

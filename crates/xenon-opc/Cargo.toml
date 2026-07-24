@@ -9,3 +9,7 @@ publish.workspace = true
 # IO-A6 streaming inflate (dep-intake-001; SPEC-03 writer table names
 # miniz_oxide by name). Approved features: default (= with-alloc) only.
 miniz_oxide = { workspace = true }
+
+[dev-dependencies]
+# Tests build deflate bombs/fixtures with the same pinned crate.
+miniz_oxide = { workspace = true }
