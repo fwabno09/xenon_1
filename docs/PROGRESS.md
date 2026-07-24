@@ -4,90 +4,113 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
-- Phase: 0 (W1)
-- Build: **GREEN** — `cargo build` finished clean in 0.53s on 2026-07-24
-  (cargo/rustc 1.97.1, toolchain stable-x86_64-pc-windows-gnu).
-- Tests: **GREEN** — `cargo test` 2026-07-24: 3 passed / 0 failed
-  (`crates/xenon-core/tests/layer_check.rs`), all other crates 0 tests.
-- fmt/clippy: **NOT RUN** — rustfmt/clippy components not installed for the
-  active toolchain (verified: `cargo fmt --version` / `cargo clippy --version`
-  both error). Configs exist but are unverified.
+- Phase: 0 (W1 wrapping up, W2 started)
+- Build: **GREEN** — `cargo build` clean on 2026-07-24 under the new
+  toolchain pin (rustc 1.97.1, resolved via `rust-toolchain.toml`).
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-24: **25 passed / 0
+  failed** (layer_check 3; xenon-opc `tests/container_read.rs` 9; xenon-xml
+  `tests/hardening.rs` 13).
+- fmt: **GREEN** — `cargo fmt --check` exit 0 (first real runs this
+  iteration; one drift fix in layer_check.rs committed separately).
+- clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D warnings`
+  exit 0, zero findings (crates still small; unwrap/expect deny-hardening is
+  a separate ticket below).
 
 ## Done
 - v1.9 spec archive imported (source of truth; see CLAUDE.md honesty rules)
-- Cargo workspace skeleton: 11 crates per SPEC-02 layering, no deps
-- W1 item 1: `git init` + seed commit `b4b28f5` (76 files) + `.gitignore`
-- `docs/decisions/keynote-request.md`: Keynote parked (needs human decision)
-- **Toolchain installed** (human action, mid-iteration 2026-07-24): rustup with
-  cargo/rustc 1.97.1; default host toolchain **stable-x86_64-pc-windows-gnu**
-  because MSVC Build Tools are absent (the msvc toolchain is installed but
-  cannot link). First real `cargo build`/`cargo test` recorded above.
-- `corpus/00_smoke/`: 4 fixtures (`minimal`, `one-title`, `ascii-text`,
-  `three-slides`) + per-fixture CO-REQ-8 manifests with B.72 intent records
-  (commit `447f95e`). Sources under `tools/fixture-src/00_smoke/` (LF-pinned);
-  deterministic builder `tools/build_smoke_fixtures.ps1`.
-  Verified: XML well-formedness (DTD prohibited), same-machine double-build
-  byte-identity, zip round-open byte-compare. NOT verified: ECMA-376 schema,
-  PowerPoint acceptance, engine round-trip (B.31 `serialize --check` gate).
-- `specs/assets.lock` skeleton (commit `203d82c`): presetShapeDefinitions,
-  icu_segmenter Unicode data, unicode-* data, bundled-fonts slots — **all pins
-  `pending`** (nothing fetched; fabricated hashes forbidden).
-- ARCH-REQ-6 layer check (commit `5e965d2`):
-  `crates/xenon-core/tests/layer_check.rs` encodes the ARCH-REQ-1 edge set
-  (manifest-level scan; see file header for why not `cargo metadata` yet).
-  GREEN: 3 tests passed. Lint baseline `rustfmt.toml` + `clippy.toml`
-  (ARCH-REQ-18 disallowed-types, ARCH-REQ-11 SystemTime ban) — UNVERIFIED
-  (components missing).
-- Registry freshness probe (informal, PowerShell — Python absent): appB.tex
-  enumeration vs `tools/registry.csv` vs `appendix/appB-registry-table.tex`:
-  324 ids each, identical sets, identical order, no duplicates. This is an
-  ID-level probe, NOT the authoritative F7a byte-diff (needs the Python tools).
+- Cargo workspace skeleton: 11 crates per SPEC-02 layering, zero deps
+- W1 git seed; `docs/decisions/keynote-request.md` (Keynote parked)
+- `corpus/00_smoke/`: 4 fixtures + CO-REQ-8 manifests (see earlier notes;
+  still NOT PowerPoint/engine-validated — B.31 gate pending)
+- `specs/assets.lock` skeleton — all pins still `pending` (no fetches)
+- ARCH-REQ-6 layer check green (manifest-level scan; upgrade path noted)
+- **Toolchain pin (W1)**: `rust-toolchain.toml` = channel 1.97.1 +
+  rustfmt/clippy components. Machine-level companions performed 2026-07-24:
+  rustup default-host set to x86_64-pc-windows-gnu (was msvc; MSVC Build
+  Tools absent so the msvc toolchain cannot link — pin would have resolved
+  wrong), components added, and rustup materialized
+  1.97.1-x86_64-pc-windows-gnu on first cargo run (same version as the
+  verified stable-gnu toolchain, exact-name install; network was available).
+- **First real fmt/clippy runs** (see Status). fmt drift in layer_check.rs
+  applied as its own commit.
+- **CI skeleton**: `.github/workflows/ci.yml` — fmt check, clippy
+  -D warnings, build --locked, test (incl. layer check) on the pinned
+  toolchain, plus a registry-freshness job (Python 3.12, byte-diff of both
+  projections). **UNVERIFIED: has never executed — no CI runner here.**
+- **F7a registry gate run for real** (Python 3.12.10 installed by human,
+  invoked via `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`):
+  `gen_registry.py` fresh output is **byte-identical** to
+  `tools/registry.csv` (20,153 bytes, 324 rows; stdout captured with
+  `newline=''` because the CSV's own line terminator is CRLF);
+  `gen_registry_table.py` rewrite of `appendix/appB-registry-table.tex` is
+  **content-identical** — on Windows the only delta is `write_text`'s
+  os.linesep (file is LF; regenerated bytes restored from the HEAD blob
+  afterward). The strict byte-diff runs on the Linux CI runner where
+  os.linesep = LF. Local conclusion: **no drift** across all three registry
+  artifacts.
+- **Dependency intake note**: `docs/dependency-intake.md` (ARCH-REQ-18/9,
+  REL-REQ-5, App K B.1/B.2) — intake checklist + verified zero-dependency
+  baseline + accepted consequences (no inflate / no quick-xml / no sha2 yet).
+- **W2 started, red-then-green** (red runs recorded as E0432 compile
+  failures with tests present and implementations absent; then green):
+  - `crates/xenon-xml/src/guard.rs` — SEC-REQ-2 pre-parse hardening guard
+    (DTD rejection, five-built-ins entity policy + char-ref validity,
+    ceilings: depth 256 / attrs 1024 / name+value 1 MiB / DM-REQ-19 node
+    ceiling 2^22). Suite `tests/hardening.rs`, 13 green, incl. every
+    00_smoke part source accepted and each ceiling at its boundary.
+    NOT a parser: RawTree, raw spans, emit_children wait on quick-xml.
+  - `crates/xenon-opc/src/container.rs` — IO-A3 CFB detection, SPEC-03
+    comment-tolerant EOCD scan (last valid candidate wins;
+    scanned_tail_bytes detail), IO-A5 CD walk with ZIP64, name<=1KiB +
+    max_parts ceilings, SEC-REQ-3 traversal quarantine, inventory in CD
+    order (IO-REQ-9/IO-INV-5). Suite `tests/container_read.rs`, 9 green,
+    incl. inventory-vs-part-sources on all 4 fixtures (B.14 ticket-1
+    acceptance shape: "part inventory matches manifest").
+    NO inflate yet — read path stops at the inventory (dependency intake).
 
 ## In flight
-- (nothing)
+- (nothing red; W2 continues)
 
-## Next (W1 → W2, in order)
-1. Toolchain pin ticket: add `rust-toolchain.toml` pinning 1.97.1 /
-   x86_64-pc-windows-gnu (needs network or toolchain aliasing — rustup will
-   try to fetch the exact-version toolchain name; do it together with
-   installing the rustfmt + clippy components).
-2. First real `cargo fmt --check` + `cargo clippy -- -D warnings` runs; then
-   harden per SPEC-02/21 (deny unwrap_used/expect_used in engine crates,
-   workspace `[lints]` tables, red fixtures under `ci/lint-fixtures/`).
-3. CI skeleton (`.github/`): tier-1 pipeline green on empty crates (W1 exit
-   artifact) incl. registry-diff + layer-check + corpus-manifest jobs.
-4. Registry-diff gate for real (F7a): needs Python installed (or a reviewed
-   port of `tools/gen_registry.py` into the harness).
-5. Dependency intake (ARCH-REQ-18): `specs/dependencies-v0.1.toml` +
-   `Cargo.lock` pins + audit notes (needs network; nothing added until then).
-6. W2 start, red-then-green against `corpus/00_smoke`: `xenon-xml` hardened
-   layer (DTD/entity rejection, ceilings, raw spans) and `xenon-opc` read path
-   (EOCD scan per IO-A5; part inventory vs fixture manifests).
-7. Vendor `presetShapeDefinitions.xml` + real hashes into `specs/assets.lock`
+## Next (in order)
+1. W2 continue: local-header consultation + stored-member byte access
+   (method 0 needs no inflate); bomb/traversal suites expansion
+   (opc-bomb rows of the SPEC-03 edge table that are testable pre-inflate).
+2. Dependency intake round 1 (needs sanctioned network): zip/miniz_oxide +
+   quick-xml per docs/dependency-intake.md; then IO-A2/IO-A6 inflate
+   ceilings red-then-green, and xenon-xml RawTree + raw-span capture.
+3. Lint hardening ticket (SPEC-02/21): workspace `[lints]` tables,
+   deny(clippy::unwrap_used/expect_used) in engine crates, red fixtures
+   under `ci/lint-fixtures/`, grep-lints (HashMap iteration, SystemTime).
+4. CI verification: push to a GitHub remote (human action) and record the
+   first real pipeline run; until then ci.yml stays UNVERIFIED.
+5. Wire the F7a registry gate as a local pre-commit habit or cargo test
+   shelling to Python (Python 3.12.10 now available at
+   %LOCALAPPDATA%\Programs\Python\Python312) — decide placement next
+   iteration; CI job already exists.
+6. Vendor presetShapeDefinitions.xml + real hashes into specs/assets.lock
    (network + licence review; replaces `pending` entries honestly).
+7. W3 per plan: fixgen v0 in Rust replacing build_smoke_fixtures.ps1.
 
 ## Blockers / flags for humans
-- **Toolchain pin note (replaces the resolved no-toolchain blocker):**
-  installed 2026-07-24 = stable **1.97.1**, host toolchain
-  **x86_64-pc-windows-gnu** (deliberate: MSVC Build Tools absent, so the msvc
-  toolchain cannot link). Pin these exact values in the W1 toolchain file.
-  rustfmt/clippy components still missing (network needed to add).
-- **No Python on this machine** — Microsoft Store stub only. Blocks running
-  `tools/gen_registry.py` / `gen_registry_table.py` (F7a byte-diff gate) and
-  any Python-based fixture tooling. Informal ID-level probe found no drift.
-- **No sanctioned network fetches yet** for asset vendoring or crates.io
-  deps — every `specs/assets.lock` pin is `pending`; workspace still has zero
-  dependencies.
-- **Spec gaps found while encoding the layer check** (need spec-side fixes via
-  registry discipline, not code-side improvisation):
-  (a) ARCH-REQ-1's edge set predates the `xenon-xml` crate — no normative
-      placement; `layer_check.rs` provisionally allows only `model -> xml`.
-  (b) SPEC-02 v1.9 names drift internally: crate-by-crate reference says
-      `xenon-render`/`xenon-diag`; the CI touch map and this repo use
+- **Spec gaps found while encoding the layer check** (spec-side fixes via
+  registry discipline needed, not code-side improvisation):
+  (a) **ARCH-REQ-1's edge set predates the `xenon-xml` crate** — no
+      normative placement; `layer_check.rs` provisionally allows only
+      `model -> xml`.
+  (b) **SPEC-02 v1.9 names drift internally**: crate-by-crate reference
+      says `xenon-render`/`xenon-diag`; the CI touch map and this repo use
       `xenon-raster`/`xenon-verify`.
   (c) SPEC-02 workspace listing says `fixtures/`; DEV-REQ-1 + CLAUDE.md say
       `corpus/` — repo follows `corpus/`.
-- 00_smoke fixtures are **not yet PowerPoint- or engine-validated** (B.31
-  gate); manifests carry per-fixture validation status honestly.
+- **CI has never run** — no runner locally; the workflow needs a GitHub
+  remote + first push to validate (incl. whether `rustup toolchain install`
+  reads rust-toolchain.toml on the runner's rustup version).
+- **No sanctioned network fetches yet** for crates.io deps or asset
+  vendoring — workspace still zero-dependency; assets.lock pins `pending`.
+- **rustup default-host changed** on this machine (msvc -> gnu, 2026-07-24)
+  so the version-only channel pin resolves to the linkable toolchain; if
+  MSVC Build Tools ever get installed, revisit (the pin file documents it).
+- 00_smoke fixtures still not PowerPoint- or engine-validated (B.31 gate);
+  manifests carry per-fixture validation status honestly.
 - Keynote (.key) request parked pending human decision — see
   `docs/decisions/keynote-request.md`.
