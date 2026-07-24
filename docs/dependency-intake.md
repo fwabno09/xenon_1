@@ -1,0 +1,77 @@
+# Dependency intake (ARCH-REQ-18 / ARCH-REQ-9) — process + current baseline
+
+> Status note (2026-07-24): this document records the intake **process** the
+> specs prescribe and the **current zero-dependency baseline**. The pinned
+> manifest `specs/dependencies-v0.1.toml` does not exist yet — it is created
+> by the first actual intake, which needs sanctioned network access
+> (crates.io fetch + licence review). Nothing in this file adds a dependency.
+
+## The rule
+
+- **ARCH-REQ-18 (SPEC-02 §5, App K B.1):** direct dependencies are the
+  intake-approved set pinned in `specs/dependencies-v0.1.toml` plus the
+  hash-pinned `Cargo.lock`. **No substitutions without an intake-scored
+  change request.** CI verifies the lockfile hash, rejects unlisted direct
+  dependencies and unapproved features, and runs the advisory audit.
+- **ARCH-REQ-9 (D3):** the licence gate — `cargo deny check licenses bans
+  advisories sources` per merge (ARCH-REQ-17b), with a red-team fixture
+  proving a copyleft transitive dependency turns CI red.
+- **REL-REQ-5 (SPEC-18):** every new dependency requires a review note
+  covering **licence, maintenance, unsafe surface**; parser-adjacent deps
+  (font stack, ZIP, XML) additionally get `cargo vet`-style audit records
+  and a SPEC-14 fuzz target **before** adoption.
+- **CLAUDE.md iron rule:** nothing outside the sanctioned set lands without
+  a written audit note.
+
+## Intake scoring — what a change request must record
+
+Derived from B.1 + REL-REQ-5 + ARCH-REQ-17; one note per candidate crate,
+checked in under `docs/decisions/` before the `Cargo.toml` edit:
+
+1. **Concern served** — which B.1 table row (or new row + spec amendment via
+   the registry discipline) this crate discharges.
+2. **Licence** — SPDX id; Apache-2.0 compatibility; cargo-deny policy result.
+3. **Maintenance** — release cadence, bus factor, MSRV policy vs our pin
+   (`rust-toolchain.toml`, 1.97.1).
+4. **Unsafe surface** — `unsafe` count/rationale; whether the crate parses
+   untrusted input (if yes: fuzz target stood up at intake, SPEC-14).
+5. **Determinism impact** — B.2 guardrails: no float on geometry paths, no
+   HashMap iteration reaching output, no ambient time/RNG/env reads.
+6. **Feature flags** — exact feature set enabled (unapproved features are a
+   CI reject, ARCH-REQ-18).
+7. **Pins** — exact version + checksum into `specs/dependencies-v0.1.toml`
+   and `Cargo.lock` in the same commit.
+
+## Intake-approved candidate set (B.1, v1.9 — candidates, not yet added)
+
+zip · quick-xml (raw-event mode, DTD disabled, `expand_empty_elements=false`)
+· rustybuzz · unicode-bidi · unicode-linebreak · unicode-script ·
+unicode-segmentation · icu4x slices · skrifa / read-fonts · tiny-skia ·
+slotmap · indexmap · sha2 · thiserror · serde + serde_json (report schema
+emission only — **never** on model types, DM-REQ-15).
+
+Deleted from v0.1 by the F2 amendment: the `image` crate (no pixel-decode
+symbol linkable in tier-1 profiles; Phase-2 promotion list only,
+MEDIA-REQ-4).
+
+## Current baseline (verified 2026-07-24)
+
+**Zero external dependencies.** `Cargo.lock` (committed, version 4) contains
+exactly the 11 workspace crates and no third-party packages; every crate's
+`Cargo.toml` declares no `[dependencies]` outside the workspace (enforced
+shape-wise by `crates/xenon-core/tests/layer_check.rs`, which fails closed on
+renamed keys). The CI skeleton builds with `--locked`, so an unreviewed
+lockfile change fails the pipeline.
+
+Consequences accepted while the baseline holds:
+
+- No ZIP inflate in `xenon-opc` — the read path stops at the container
+  inventory (EOCD scan + central-directory walk, IO-A5); part-content
+  decompression lands with the `zip`/`miniz_oxide` intake.
+- No `quick-xml` — `xenon-xml` currently ships only the pre-parse hardening
+  guard (SEC-REQ-2 ceilings); the RawTree pull-parser wrapper lands with the
+  quick-xml intake.
+- No `sha2` — fixture SHA-256s in corpus manifests are verified by
+  `tools/build_smoke_fixtures.ps1` at build time, not by engine tests.
+- `cargo deny` itself is a tool intake (a cargo subcommand install) and is
+  wired into CI only when sanctioned.
