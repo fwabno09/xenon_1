@@ -1,0 +1,61 @@
+# W1 CI skeleton — the tier-1 pipeline of plan.tex W1 ("green pipeline on
+# empty crates") realizing the SPEC-02 ARCH-REQ-17 gates that already have
+# subjects:
+#   (c) clippy -D warnings          — full unwrap/expect/disallowed-types
+#                                     hardening lands with the workspace
+#                                     [lints] ticket (PROGRESS "Next")
+#   (a) DAG lint                    — via cargo test (layer_check.rs, ARCH-REQ-6)
+#   registry-diff (F7a / DEV-REQ-2) — projections regenerated + byte-diffed
+# Deferred until their subjects exist: cargo-deny (no deps yet), feature-matrix
+# (no features yet), cbindgen header golden (no ABI surface yet), grep-lints
+# with red fixtures (lint-fixture ticket), fuzz smoke (W2 fuzz targets).
+#
+# STATUS: UNVERIFIED locally — no CI runner on the dev machine; this file has
+# not executed anywhere yet. See docs/PROGRESS.md.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: fmt + clippy + build + test (pinned toolchain)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml pins 1.97.1 + rustfmt/clippy; rustup resolves it
+      # for the runner's host triple.
+      - name: install pinned toolchain
+        run: rustup toolchain install
+      - name: fmt check
+        run: cargo fmt --check
+      - name: clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: build
+        run: cargo build --workspace --locked
+      - name: test (includes ARCH-REQ-6 layer check)
+        run: cargo test --workspace --locked
+
+  registry-freshness:
+    name: registry projections fresh (F7a / DEV-REQ-2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Three artifacts, one source (appendix/appB.tex enumeration):
+      # regenerate both projections and byte-diff against the checked-in files.
+      - name: registry.csv byte-diff
+        run: |
+          python3 tools/gen_registry.py > /tmp/registry-candidate.csv
+          cmp tools/registry.csv /tmp/registry-candidate.csv
+      - name: appB-registry-table.tex byte-diff
+        run: |
+          python3 tools/gen_registry_table.py
+          git diff --exit-code -- appendix/appB-registry-table.tex
