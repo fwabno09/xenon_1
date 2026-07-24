@@ -46,7 +46,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("xenon-model", &["xenon-opc", "xenon-xml"]),
     ("xenon-layout", &["xenon-model"]),
     ("xenon-raster", &["xenon-layout"]),
-    ("xenon-verify", &["xenon-model", "xenon-layout", "xenon-raster"]),
+    (
+        "xenon-verify",
+        &["xenon-model", "xenon-layout", "xenon-raster"],
+    ),
     ("xenon-anim", &["xenon-model"]),
     (
         "xenon-core",
@@ -75,11 +78,7 @@ fn edge_allowed(from: &str, to: &str) -> bool {
 
 /// `[dependencies.xenon-foo]`-style header -> Some("xenon-foo").
 fn dep_table_name(section: &str) -> Option<&str> {
-    for prefix in [
-        "dependencies.",
-        "dev-dependencies.",
-        "build-dependencies.",
-    ] {
+    for prefix in ["dependencies.", "dev-dependencies.", "build-dependencies."] {
         if let Some(rest) = section.strip_prefix(prefix) {
             return Some(rest);
         }
@@ -152,8 +151,8 @@ fn layer_dag_matches_arch_req_1() {
             .file_name()
             .into_string()
             .expect("crate dir name is UTF-8");
-        let manifest = fs::read_to_string(entry.path().join("Cargo.toml"))
-            .expect("read crate Cargo.toml");
+        let manifest =
+            fs::read_to_string(entry.path().join("Cargo.toml")).expect("read crate Cargo.toml");
         for dep in internal_deps(&manifest, &name) {
             if !edge_allowed(&name, &dep) {
                 violations.push(format!("{name} -> {dep}"));
