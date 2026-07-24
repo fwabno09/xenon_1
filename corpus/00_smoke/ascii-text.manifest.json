@@ -1,0 +1,21 @@
+{
+  "id": "00_smoke/ascii-text",
+  "sha256": "ab639cee4cd3830a1722b0ff207781ee911aa91dbb262dfaea4ddcc6e73b09a7",
+  "bucket": "00_smoke",
+  "source": { "kind": "synthetic", "ref": "tools/fixture-src/00_smoke/ascii-text (hand-authored per App K B.31; built by tools/build_smoke_fixtures.ps1)" },
+  "licence": { "spdx": "Apache-2.0", "terms_ref": "workspace licence (Cargo.toml [workspace.package])" },
+  "redistributable": true,
+  "sensitivity": "none",
+  "oracle": "invariant",
+  "feature_tags": ["txBox", "explicit-xfrm", "prstGeom.rect", "noFill", "txBody", "run", "ascii-only"],
+  "expected": { "behavior_ref": "TC-PRES-1 / roundtrip-clean; later: single-run ASCII itemization/shaping sanity row (Latin script, no bidi, no fallback)" },
+  "added": "2026-07-24",
+  "intake": { "reviewer": "pending (authored-for-project synthetic; human intake sign-off outstanding per CORPUS-REQ-1)", "date": "2026-07-24" },
+  "intent": {
+    "question": "Does a plain non-placeholder text box with explicit geometry and one ASCII run round-trip untouched and itemize as a single Latin item?",
+    "observable": "roundtrip-clean: zero part deltas, zero diagnostics; itemization later yields one item (Latin, LTR)",
+    "anchor": "TC-PRES-1; App C 00_smoke 'ascii text'; LR-A9 itemization sanity",
+    "expect": []
+  },
+  "notes": "Validation status 2026-07-24: XML well-formedness (DTD prohibited), same-machine double-build byte-identity, and zip round-open byte-comparison verified by tools/build_smoke_fixtures.ps1. NOT yet validated: ECMA-376 schema conformance, PowerPoint acceptance, engine round-trip (B.31's serialize --check gate; engine not yet implemented)."
+}

@@ -1,0 +1,4 @@
+# Fixture part sources are zipped byte-for-byte by tools/build_smoke_fixtures.ps1;
+# line-ending normalization would silently change fixture bytes. Pin LF.
+tools/fixture-src/** text eol=lf
+*.pptx binary

@@ -1,0 +1,21 @@
+{
+  "id": "00_smoke/three-slides",
+  "sha256": "4fc0466323160dd47f8e383a02080f3243c090c6349d82101cb6594e4e51e268",
+  "bucket": "00_smoke",
+  "source": { "kind": "synthetic", "ref": "tools/fixture-src/00_smoke/three-slides (hand-authored per App K B.31; built by tools/build_smoke_fixtures.ps1)" },
+  "licence": { "spdx": "Apache-2.0", "terms_ref": "workspace licence (Cargo.toml [workspace.package])" },
+  "redistributable": true,
+  "sensitivity": "none",
+  "oracle": "invariant",
+  "feature_tags": ["multi-slide", "sldIdLst-order", "shared-layout", "empty-spTree"],
+  "expected": { "behavior_ref": "TC-PRES-1 / roundtrip-clean; API-REQ-26 call-order byte-equality consumer (App K B.38 references this fixture id from the wasm suite)" },
+  "added": "2026-07-24",
+  "intake": { "reviewer": "pending (authored-for-project synthetic; human intake sign-off outstanding per CORPUS-REQ-1)", "date": "2026-07-24" },
+  "intent": {
+    "question": "Do three empty slides sharing one layout preserve sldIdLst order and per-slide part identity through an unedited round-trip (and, later, render byte-equal regardless of call order)?",
+    "observable": "roundtrip-clean: zero part deltas, zero diagnostics; slide order 256,257,258 -> rId2,rId3,rId4 preserved",
+    "anchor": "TC-PRES-1; API-REQ-26 (B.38 wasm consumer test uses 00_smoke/three-slides)",
+    "expect": []
+  },
+  "notes": "Validation status 2026-07-24: XML well-formedness (DTD prohibited), same-machine double-build byte-identity, and zip round-open byte-comparison verified by tools/build_smoke_fixtures.ps1. NOT yet validated: ECMA-376 schema conformance, PowerPoint acceptance, engine round-trip (B.31's serialize --check gate; engine not yet implemented)."
+}

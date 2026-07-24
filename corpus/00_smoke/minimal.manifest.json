@@ -1,0 +1,21 @@
+{
+  "id": "00_smoke/minimal",
+  "sha256": "2ccc090242bcb411a1960cfda3b461e0e32226434fd04bba482bd8e542058a7c",
+  "bucket": "00_smoke",
+  "source": { "kind": "synthetic", "ref": "tools/fixture-src/00_smoke/minimal (hand-authored per App K B.31; built by tools/build_smoke_fixtures.ps1)" },
+  "licence": { "spdx": "Apache-2.0", "terms_ref": "workspace licence (Cargo.toml [workspace.package])" },
+  "redistributable": true,
+  "sensitivity": "none",
+  "oracle": "invariant",
+  "feature_tags": ["presentation", "sldMasterIdLst", "sldIdLst", "slideMaster", "slideLayout", "slide", "theme", "clrMap", "empty-spTree"],
+  "expected": { "behavior_ref": "TC-PRES-1 / roundtrip-clean (App C): unedited round-trip is byte-identical per part, member-order-identical per archive; xenon verify emits zero diagnostics" },
+  "added": "2026-07-24",
+  "intake": { "reviewer": "pending (authored-for-project synthetic; human intake sign-off outstanding per CORPUS-REQ-1)", "date": "2026-07-24" },
+  "intent": {
+    "question": "Does the smallest valid one-slide deck (empty spTree, single master/layout/theme chain) survive open + serialize untouched?",
+    "observable": "roundtrip-clean: zero part deltas, zero diagnostics from verify",
+    "anchor": "IO-A5 / TC-PRES-1; B.31 minimal template deck",
+    "expect": []
+  },
+  "notes": "Validation status 2026-07-24: XML well-formedness (DTD prohibited), same-machine double-build byte-identity, and zip round-open byte-comparison verified by tools/build_smoke_fixtures.ps1. NOT yet validated: ECMA-376 schema conformance, PowerPoint acceptance, engine round-trip (B.31's serialize --check gate; engine not yet implemented)."
+}
