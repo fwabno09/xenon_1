@@ -1,0 +1,56 @@
+# specs/dependencies-v0.1.toml — the ARCH-REQ-18 pinned dependency manifest
+# (App K B.1). Every direct dependency of any workspace crate must appear
+# here with its exact version, Cargo.lock checksum, licence, approved
+# feature set, and the intake note that admitted it. Transitive crates are
+# listed for the record (kind = "transitive"); Cargo.lock remains the
+# resolution authority. CI's lockfile-hash / unlisted-dependency checks key
+# off this file once cargo-deny lands (tool intake pending).
+#
+# Created by dep-intake-001 (2026-07-24). No entry may change without an
+# intake-scored change request under docs/decisions/.
+
+schema = 1
+
+[[dependency]]
+name = "miniz_oxide"
+version = "0.9.1"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+license = "MIT OR Zlib OR Apache-2.0"
+kind = "direct"
+used_by = ["xenon-opc"]
+features = ["default"] # default = with-alloc; nothing else approved
+concern = "ZIP inflate/deflate primitive (SPEC-03 IO-A6; writer pinned table 'miniz_oxide level 6')"
+intake = "docs/decisions/dep-intake-001-inflate-xml.md"
+
+[[dependency]]
+name = "quick-xml"
+version = "0.41.0"
+checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+license = "MIT"
+kind = "direct"
+used_by = ["xenon-xml"]
+features = [] # quick-xml default feature set is empty; encoding stays off (UTF-8 only)
+concern = "XML raw events (App K B.1: raw-event mode only, DTD disabled, expand_empty_elements=false)"
+intake = "docs/decisions/dep-intake-001-inflate-xml.md"
+
+[[dependency]]
+name = "adler2"
+version = "2.0.1"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+license = "0BSD OR MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["miniz_oxide"]
+features = []
+concern = "Adler-32 checksum (miniz_oxide's only dependency)"
+intake = "docs/decisions/dep-intake-001-inflate-xml.md"
+
+[[dependency]]
+name = "memchr"
+version = "2.8.3"
+checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+license = "Unlicense OR MIT"
+kind = "transitive"
+used_by = ["quick-xml"]
+features = []
+concern = "byte search primitive (quick-xml's only dependency); carries real unsafe (SIMD) — recorded in the intake note"
+intake = "docs/decisions/dep-intake-001-inflate-xml.md"

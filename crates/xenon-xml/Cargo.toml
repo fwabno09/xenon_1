@@ -4,3 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+# Raw-event XML reader (dep-intake-001; App K B.1: raw-event mode only,
+# DTD disabled, expand_empty_elements=false). Approved features: none
+# (quick-xml's default feature set is empty; encoding/serialize/async stay
+# off — UTF-8 only per IO-REQ-25).
+quick-xml = { workspace = true }

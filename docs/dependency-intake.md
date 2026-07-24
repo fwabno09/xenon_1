@@ -1,10 +1,13 @@
 # Dependency intake (ARCH-REQ-18 / ARCH-REQ-9) — process + current baseline
 
-> Status note (2026-07-24): this document records the intake **process** the
-> specs prescribe and the **current zero-dependency baseline**. The pinned
-> manifest `specs/dependencies-v0.1.toml` does not exist yet — it is created
-> by the first actual intake, which needs sanctioned network access
-> (crates.io fetch + licence review). Nothing in this file adds a dependency.
+> Status note (2026-07-24, round 1 executed): intake 001 accepted
+> miniz_oxide 0.9.1 (xenon-opc) and quick-xml 0.41.0 (xenon-xml) under a
+> sanctioned crates.io-only network window; `specs/dependencies-v0.1.toml`
+> now exists and is the pinned manifest this document describes. See
+> `docs/decisions/dep-intake-001-inflate-xml.md` for the scoring record.
+> The "Current baseline" section below is kept as the historical record of
+> the pre-intake state; the consequences it lists are retired or amended
+> per the intake note.
 
 ## The rule
 
