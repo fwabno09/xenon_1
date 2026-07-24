@@ -7,9 +7,10 @@
 //! `read_member_bytes` consults the local header per entry (data offset
 //! only — the CD stays authoritative for names/sizes, SPEC-03 §"ZIP
 //! local-header vs central-directory discrepancies", with LH/CD
-//! discrepancies recorded as notes) and returns stored-member bytes.
-//! Deflate members inflate under the IO-A6 ceilings once the sanctioned
-//! inflate dependency lands (declared sizes are untrusted throughout).
+//! discrepancies recorded as notes) and returns member bytes — stored
+//! members copied, Deflate members inflated streaming under the IO-A6
+//! ceilings via the intake-pinned miniz_oxide (declared sizes are
+//! untrusted throughout).
 
 /// Container-level ceilings (IO-A2 / IO-A5 subset relevant before inflate).
 #[derive(Debug, Clone)]
