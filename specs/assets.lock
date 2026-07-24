@@ -1,0 +1,65 @@
+# specs/assets.lock -- vendored-asset licence records + SHA-256 pins.
+#
+# Contract: SPEC-21 (vendored assets carry licence records here with SHA-256
+# pins; the assets audit runs per PR alongside ARCH-REQ-9 cargo-deny),
+# SPEC-05 (the presetShapeDefinitions.xml hash participates in the
+# determinism envelope), SPEC-16 (the segmenter/Unicode data version
+# recorded here is normative for line breaking), SPEC-18 (SBOM is generated
+# from the lockfiles + this file), frontmatter v1.8 F7/F7c.
+#
+# Honesty rule (CLAUDE.md): a hash appears here only after the exact bytes
+# were fetched and hashed in this repo. "pending" means not yet fetched
+# (this machine has no sanctioned network access for asset vendoring yet).
+# A pending entry blocks the W1 asset-audit gate from claiming green; it
+# does NOT block unrelated work. NEVER replace "pending" with an invented
+# value: fabricated pins are worse than absent pins.
+
+schema = "assets-lock-0.1"
+
+[[asset]]
+id = "presetShapeDefinitions"
+kind = "geometry-data"
+description = "ECMA-376 Part 1 presetShapeDefinitions.xml (all 187 preset shape guide formulas + path ops); build-time generator input for the xenon-layout preset table (App K B.9; SPEC-05)"
+upstream = "ECMA-376 Part 1 electronic annex (edition to be recorded at vendoring; do not cite an edition that was not actually downloaded)"
+vendored_path = "pending"   # planned: crates/xenon-layout/data/presetShapeDefinitions.xml
+version = "pending"
+sha256 = "pending"
+licence_spdx = "pending"    # ECMA standard annex terms; record exact terms ref at vendoring review
+licence_ref = "pending"
+status = "pending-vendor"   # Phase-0 W1 ticket (SPEC-05 data-structures note; F7)
+
+[[asset]]
+id = "unicode-segmenter-data"
+kind = "unicode-data"
+description = "Line/grapheme segmentation data consumed via icu_segmenter (UAX #14 break opportunities; SPEC-16 UAX #14 section: the data version recorded here is normative; App K B.20)"
+upstream = "icu4x / icu_segmenter crate compiled data (crate + data version pinned by the W1-W2 dependency-intake ticket, ARCH-REQ-18)"
+vendored_path = "n/a (rides the pinned crate; record crate version + embedded Unicode version here once Cargo.lock exists)"
+version = "pending"         # Unicode version must be read from the pinned crate, not assumed
+sha256 = "pending"
+licence_spdx = "pending"    # expected Unicode data licence; confirm from the pinned crate at intake
+licence_ref = "pending"
+status = "pending-intake"
+
+[[asset]]
+id = "unicode-props-data"
+kind = "unicode-data"
+description = "Script/bidi/linebreak property data consumed via the sanctioned unicode-* crates (unicode-bidi, unicode-script, unicode-linebreak per SPEC-02/App K B.1)"
+upstream = "unicode-* crates (versions pinned by the dependency-intake ticket, ARCH-REQ-18)"
+vendored_path = "n/a (rides the pinned crates)"
+version = "pending"
+sha256 = "pending"
+licence_spdx = "pending"
+licence_ref = "pending"
+status = "pending-intake"
+
+[[asset]]
+id = "bundled-fonts"
+kind = "font-set"
+description = "Bundled deterministic FontSet (FONT-A1; SPEC-16 fontmap). The file list ITSELF is still pending per F7c -- SPEC-16 states the mapping policy; the concrete font files + licences land with the W3 FontSet ticket"
+upstream = "pending (candidate families named in SPEC-16 fontmap table; nothing downloaded yet)"
+vendored_path = "pending"
+version = "pending"
+sha256 = "pending"          # one [[asset]] entry per font file once the list exists
+licence_spdx = "pending"    # expected OFL-1.1 for Chrome-OS-lineage families; confirm per file
+licence_ref = "pending"
+status = "pending-list"     # F7c: list is a pre-v0.1 repository artifact
