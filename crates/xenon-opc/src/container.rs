@@ -3,11 +3,13 @@
 //!
 //! Scope of this W2 slice: `read_inventory` produces the `PartInventory`
 //! (member names, methods, sizes, CRCs, offsets, quarantine flags) in
-//! central-directory order. The CD is authoritative for names/sizes
-//! (SPEC-03 §"ZIP local-header vs central-directory discrepancies"); local
-//! headers are consulted per-entry at extraction, which is not implemented
-//! until the inflate dependency intake (declared sizes stay untrusted then,
-//! IO-A6 ratio ceilings).
+//! central-directory order, gated by the IO-A2 step-1 declared-sum ceiling;
+//! `read_member_bytes` consults the local header per entry (data offset
+//! only — the CD stays authoritative for names/sizes, SPEC-03 §"ZIP
+//! local-header vs central-directory discrepancies", with LH/CD
+//! discrepancies recorded as notes) and returns stored-member bytes.
+//! Deflate members inflate under the IO-A6 ceilings once the sanctioned
+//! inflate dependency lands (declared sizes are untrusted throughout).
 
 /// Container-level ceilings (IO-A2 / IO-A5 subset relevant before inflate).
 #[derive(Debug, Clone)]
@@ -20,6 +22,17 @@ pub struct OpcLimits {
     /// record + margin = 66,560; deeper EOCD = not a ZIP by this reader's
     /// definition).
     pub max_eocd_scan: usize,
+    /// IO-A2 step 1: ceiling on the sum of declared uncompressed sizes
+    /// (default 4 GiB; hosted overrides tighter per HV-REQ-2). Breach is
+    /// `E_RESOURCE` before any member is inflated.
+    pub max_total_inflated: u64,
+    /// IO-A6 per-member output ceiling (`max_part_bytes`). SPEC-03 states
+    /// no separate per-part default, so it inherits the total ceiling until
+    /// a spec'd value exists (documented inheritance, not an invention).
+    pub max_part_bytes: u64,
+    /// IO-A2/IO-A6 inflation-ratio ceiling (default 1000:1, `max_ratio`);
+    /// enforced by the streaming inflate arm.
+    pub max_part_ratio: u64,
 }
 
 impl Default for OpcLimits {
@@ -28,6 +41,9 @@ impl Default for OpcLimits {
             max_parts: 65_536,
             max_member_name_len: 1024,
             max_eocd_scan: 66_560,
+            max_total_inflated: 4 << 30,
+            max_part_bytes: 4 << 30,
+            max_part_ratio: 1000,
         }
     }
 }
@@ -49,8 +65,13 @@ pub enum ContainerError {
     /// CFB signature: OOXML password encryption envelope (IO-A3/IO-REQ-20)
     /// — never the confusing "not a ZIP".
     Encrypted,
-    /// A container ceiling was breached before any inflation (IO-A2/IO-A5).
+    /// A container ceiling was breached (IO-A2/IO-A5/IO-A6).
     Resource { limit: &'static str },
+    /// One member's structure is broken (bad local header, data range
+    /// outside the file, hostile stream). SPEC-03 error classes make this
+    /// recoverable at package level: retain what is readable, diagnose,
+    /// continue — the caller decides; this reader only refuses the member.
+    MemberMalformed { detail: &'static str },
 }
 
 impl core::fmt::Display for ContainerError {
@@ -67,6 +88,9 @@ impl core::fmt::Display for ContainerError {
                 write!(f, "E_ENCRYPTED: OOXML password encryption (CFB envelope)")
             }
             ContainerError::Resource { limit } => write!(f, "E_RESOURCE: {limit}"),
+            ContainerError::MemberMalformed { detail } => {
+                write!(f, "malformed member: {detail}")
+            }
         }
     }
 }
@@ -137,11 +161,43 @@ impl PartInventory {
     }
 }
 
+/// A non-fatal LH/CD discrepancy observed while reading one member
+/// (SPEC-03 §"ZIP local-header vs central-directory discrepancies"). These
+/// are the container notes / `risk_notes` feed: tolerated, never silent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerNote {
+    /// Local-header name differs from the CD name — a known smuggling
+    /// pattern; the read follows the CD, the note lands in `risk_notes`.
+    LhCdNameMismatch { lh_name: Vec<u8> },
+    /// Local-header sizes differ from the CD's (and are not the bit-3
+    /// data-descriptor zero convention); tolerated — the inflate ceilings
+    /// are the real guard — but recorded.
+    LhCdSizeMismatch {
+        lh_compressed: u64,
+        lh_uncompressed: u64,
+    },
+}
+
+/// One member's decompressed (or stored) bytes plus the notes the read
+/// produced. Nothing here is parsed further.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberBytes {
+    pub bytes: Vec<u8>,
+    pub notes: Vec<ContainerNote>,
+}
+
 const CFB_SIG: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 const EOCD_SIG: [u8; 4] = [b'P', b'K', 0x05, 0x06];
 const EOCD_LEN: usize = 22;
 const CD_ENTRY_SIG: [u8; 4] = [b'P', b'K', 0x01, 0x02];
 const CD_ENTRY_LEN: usize = 46;
+const LOCAL_HEADER_SIG: [u8; 4] = [b'P', b'K', 0x03, 0x04];
+const LOCAL_HEADER_LEN: usize = 30;
+/// LH general-purpose flag bit 3: sizes live in a trailing data descriptor;
+/// zero LH sizes are then the format's own convention, not a discrepancy.
+const FLAG_DATA_DESCRIPTOR: u16 = 1 << 3;
+const METHOD_STORED: u16 = 0;
+const METHOD_DEFLATE: u16 = 8;
 const ZIP64_LOCATOR_SIG: [u8; 4] = [b'P', b'K', 0x06, 0x07];
 const ZIP64_LOCATOR_LEN: usize = 20;
 const ZIP64_EOCD_SIG: [u8; 4] = [b'P', b'K', 0x06, 0x06];
@@ -163,6 +219,116 @@ struct Eocd {
     entries_total: u64,
     cd_offset: u64,
     cd_size: u64,
+}
+
+/// Per-member byte access: consult the local header (data offset only —
+/// the CD stays authoritative for names/sizes), record LH/CD discrepancy
+/// notes, and return the member's bytes. Stored members (method 0) copy;
+/// Deflate members inflate under the IO-A6 ceilings once the sanctioned
+/// inflate dependency lands. Quarantined entries stay readable — their
+/// bytes are preserved for round-trip even though they never get a part
+/// name (SPEC-03 edge table, SEC-REQ-3).
+pub fn read_member_bytes(
+    file: &[u8],
+    entry: &MemberEntry,
+    limits: &OpcLimits,
+) -> Result<MemberBytes, ContainerError> {
+    let (data_offset, notes) = consult_local_header(file, entry)?;
+
+    // Ceilings before the data is touched (IO-A2 step 2 / IO-A6): the
+    // per-member hard ceiling, then the declared-size counter bound.
+    // Declared sizes are untrusted in both directions.
+    if entry.compressed_size > file.len() as u64 - data_offset as u64 {
+        return Err(ContainerError::MemberMalformed {
+            detail: "member data outside file",
+        });
+    }
+    let data = &file[data_offset..data_offset + entry.compressed_size as usize];
+
+    match entry.method {
+        METHOD_STORED => {
+            if entry.compressed_size > limits.max_part_bytes {
+                return Err(ContainerError::Resource {
+                    limit: "max_part_bytes",
+                });
+            }
+            if entry.compressed_size > entry.uncompressed_size {
+                return Err(ContainerError::Resource {
+                    limit: "declared_size",
+                });
+            }
+            Ok(MemberBytes {
+                bytes: data.to_vec(),
+                notes,
+            })
+        }
+        METHOD_DEFLATE => Err(ContainerError::MemberMalformed {
+            detail: "deflate member: inflate lands with the sanctioned dependency intake (IO-A6)",
+        }),
+        _ => Err(ContainerError::MemberMalformed {
+            detail: "unsupported compression method",
+        }),
+    }
+}
+
+/// The local-header consultation of IO-A5's extraction note: validate the
+/// signature, compute the data offset (LH name/extra lengths — the only
+/// facts the LH is trusted for), and collect LH/CD discrepancy notes.
+fn consult_local_header(
+    file: &[u8],
+    entry: &MemberEntry,
+) -> Result<(usize, Vec<ContainerNote>), ContainerError> {
+    let malformed = |detail| Err(ContainerError::MemberMalformed { detail });
+    let lho = usize::try_from(entry.local_header_offset)
+        .ok()
+        .filter(|&o| {
+            o.checked_add(LOCAL_HEADER_LEN)
+                .is_some_and(|e| e <= file.len())
+        });
+    let Some(lho) = lho else {
+        return malformed("local header outside file");
+    };
+    let lh = &file[lho..lho + LOCAL_HEADER_LEN];
+    if lh[..4] != LOCAL_HEADER_SIG {
+        return malformed("bad local-header signature");
+    }
+    let flags = u16_at(lh, 6);
+    let lh_compressed = u32_at(lh, 18) as u64;
+    let lh_uncompressed = u32_at(lh, 22) as u64;
+    let name_len = u16_at(lh, 26) as usize;
+    let extra_len = u16_at(lh, 28) as usize;
+
+    let name_end = lho + LOCAL_HEADER_LEN + name_len;
+    let data_offset = name_end + extra_len;
+    if data_offset > file.len() {
+        return malformed("local header name/extra outside file");
+    }
+
+    let mut notes = Vec::new();
+    let lh_name = &file[lho + LOCAL_HEADER_LEN..name_end];
+    if lh_name != entry.name_raw.as_slice() {
+        notes.push(ContainerNote::LhCdNameMismatch {
+            lh_name: lh_name.to_vec(),
+        });
+    }
+
+    let descriptor_convention =
+        flags & FLAG_DATA_DESCRIPTOR != 0 && lh_compressed == 0 && lh_uncompressed == 0;
+    // A ZIP64 LH stores 0xFFFFFFFF sentinels with its own extra field;
+    // sentinel-vs-large-CD-value is not a discrepancy. (Full LH ZIP64-extra
+    // parsing arrives with real ZIP64 fixtures; the CD remains authoritative
+    // either way.)
+    let matches_cd = |lh_v: u64, cd_v: u64| lh_v == cd_v || lh_v == u64::from(u32::MAX);
+    if !descriptor_convention
+        && (!matches_cd(lh_compressed, entry.compressed_size)
+            || !matches_cd(lh_uncompressed, entry.uncompressed_size))
+    {
+        notes.push(ContainerNote::LhCdSizeMismatch {
+            lh_compressed,
+            lh_uncompressed,
+        });
+    }
+    Ok((data_offset, notes))
 }
 
 /// IO-A3 + the EOCD scan + IO-A5 CD walk. See module docs for scope.
@@ -282,6 +448,9 @@ fn walk_central_directory(
     let cd_end = (eocd.cd_offset + eocd.cd_size) as usize;
     let mut cursor = eocd.cd_offset as usize;
     let mut members = Vec::new();
+    // IO-A2 step 1: sum declared uncompressed sizes; breach aborts
+    // E_RESOURCE before any member is inflated (the "5 GB deck" edge row).
+    let mut total_declared: u64 = 0;
 
     for _ in 0..eocd.entries_total {
         if members.len() as u64 >= limits.max_parts {
@@ -354,6 +523,13 @@ fn walk_central_directory(
                 }
                 i = data_end;
             }
+        }
+
+        total_declared = total_declared.saturating_add(uncompressed_size);
+        if total_declared > limits.max_total_inflated {
+            return Err(ContainerError::Resource {
+                limit: "max_total_inflated",
+            });
         }
 
         members.push(MemberEntry {
