@@ -1,0 +1,6 @@
+# W1 lint baseline (SPEC-02 / SPEC-21). Default rustfmt style; deliberate pins only.
+# NOTE: rustfmt component is not yet installed on this machine (see
+# docs/PROGRESS.md); this config is exercised the first time `cargo fmt --check`
+# actually runs. Do not claim the fmt gate green until then.
+edition = "2021"
+newline_style = "Unix"
