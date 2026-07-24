@@ -1,0 +1,66 @@
+\input{preamble}
+
+\title{\textbf{Xenon --- Software Specifications \& Development Plan}\\[4pt]
+\large Version 1.9 --- the implementation-grade engineering specification suite (SPEC-01--22),\\ the phased plan (Phases 0--5), and the formal appendices (A--L)}
+\author{Engine team \; \textperiodcentered \; companion to the Design Decisions document (Rev 2) and the SDD (v0.1)}
+\date{2026-07-22}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{center}
+\begin{minipage}{0.92\textwidth}
+\small
+One volume, three parts plus appendices. \textbf{Part I} is the specification suite: SPEC-01 through SPEC-22, expanded to implementation grade --- each states purpose and non-goals, invariants, detailed data structures, numbered algorithms, edge-case tables, error handling, security hardening, performance budgets, interfaces across all bindings, a full test plan, and traceability to the design decisions (D1--21), the \S II.4 metrics, and the SDD. \textbf{Part II} is the phased development plan, expanded to operational grade (Phases 0--5). \textbf{Part III} is the formal appendix set (A--L): glossary, requirement registry, test matrix, error-code registry, diagnostic taxonomy registry, public API reference, OOXML coverage table, security threat model, phase-gate evidence ledger template, customer-discovery templates, the Implementation Handbook (K), and the Core API function contract (L). Source of truth for editing is the Markdown in \texttt{specs/}; this volume is the formal typeset rendering. \emph{No benchmark result, spike result, or customer-validation result is claimed anywhere in this volume; every empirical value remains registered as pending until measured (doc-control empirical register).}
+\end{minipage}
+\end{center}
+
+\tableofcontents
+
+\input{frontmatter}
+
+\part{Software Specifications --- the implementation-grade suite}
+\input{specs/spec00-index}
+\input{specs/spec01}
+\input{specs/spec02}
+\input{specs/spec03}
+\input{specs/spec04}
+\input{specs/spec05}
+\input{specs/spec06}
+\input{specs/spec07}
+\input{specs/spec08}
+\input{specs/spec09}
+\input{specs/spec10}
+\input{specs/spec11}
+\input{specs/spec12}
+\input{specs/spec13}
+\input{specs/spec14}
+\input{specs/spec15}
+\input{specs/spec16}
+\input{specs/spec17}
+\input{specs/spec18}
+\input{specs/spec19}
+\input{specs/spec20}
+\input{specs/spec21}
+\input{specs/spec22}
+
+\part{Phased Development Plan --- operational grade}
+\input{plan/plan}
+
+\part{Formal Appendices}
+\appendix
+\input{appendix/appA}
+\input{appendix/appB}
+\input{appendix/appC}
+\input{appendix/appD}
+\input{appendix/appE}
+\input{appendix/appF}
+\input{appendix/appG}
+\input{appendix/appH}
+\input{appendix/appI}
+\input{appendix/appJ}
+\input{appendix/appK}
+\input{appendix/appL}
+
+\end{document}

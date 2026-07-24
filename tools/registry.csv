@@ -1,0 +1,325 @@
+id,title,source,test_family,phase,gate
+DM-REQ-1,typed entity tree per D5,D5,model unit,0,H
+DM-REQ-2,ObjectId stability across cycle,D5,parse-reparse prop,0,H
+DM-REQ-3,identity derivation (128-bit cNvPr-keyed; v1.7),D5/App. K B.4,DM-A1 vectors,0,H
+DM-REQ-4,references stored symbolically,D5,model unit,0,H
+DM-REQ-5,ordered collections explicit,D5,determinism,0,H
+DM-REQ-6,read-subset lift completeness,D2/D5,corpus lift,0--1,T
+DM-REQ-7,typed-vs-opaque classification,D2,grid cross-check,1,T
+DM-REQ-8,opaque content survives,D2,TC-PRES-1/2,0,H
+DM-REQ-9,deterministic construction,D21,TC-DET-1,0,H
+DM-REQ-10,derived-form schema versions,D21,schema stability,1,H
+DM-REQ-11,sidecar ownership/invalidation,D2/D5,sidecar fixtures,0,H
+DM-REQ-12,D5 state-category mapping,D5,review + unit,1,P
+DM-REQ-13,lazy materialization posture,D5,streaming tests,1,T
+DM-REQ-14,equality/hash/order rules,D5/D21,DM-A3 + determinism,0,H
+DM-REQ-15,no model serde (CI lint),D2,CI lint red fixture,1,P
+DM-REQ-16,sidecar worked-example contract,D2,sidecar fixtures,0,H
+DM-REQ-17,frozen transaction op set (v1.7),D21/App. L C.2,mutation + rollback tests,1,H
+DM-REQ-18,mutation atomicity,D21,fault injection,1,H
+DM-REQ-19,structural ceilings,SEC,structure fuzz,0,H
+DM-REQ-20,arena contract,D5,perf harness,1,T
+ARCH-REQ-1,dependency DAG edge set,SDD sec 4,DAG lint,0,P
+ARCH-REQ-2,no side channels between modules,D21,logging determinism,0,H
+ARCH-REQ-3,no global mutable state,D21,review + lint,0,P
+ARCH-REQ-4,workspace layout,SDD sec 4,CI build,0,P
+ARCH-REQ-5,build targets per D1,D1,matrix builds,0,P
+ARCH-REQ-6,minimal default features,D1,matrix builds,0,P
+ARCH-REQ-7,error type discipline,---,API tests,1,P
+ARCH-REQ-8,version constants single source,D21,version tests,1,P
+ARCH-REQ-9,licence gate (cargo deny),D3,licence red fixture,0,P
+ARCH-REQ-10,no output-affecting hash iteration,D21,grep-lint,0,H
+ARCH-REQ-11,no ambient time/env on outputs,D21,grep-lint + determinism,0,H
+ARCH-REQ-12,panic policy per target,SDD,panic containment,1,H
+ARCH-REQ-13,unsafe forbidden in engine crates,SDD,forbid check,0,P
+ARCH-REQ-14,MSRV policy,D1,MSRV build,1,P
+ARCH-REQ-15,feature-combination CI,D1,matrix builds,1,P
+ARCH-REQ-16,ABI boundary rules + header golden,D1,header diff,1,H
+ARCH-REQ-17,exact CI gate list,D19,CI self-test,1,P
+ARCH-REQ-18,locked crate manifest + determinism lints (v1.7),D1/D3/App. K B.1--B.2,lockfile + lint red fixtures,0,P
+IO-REQ-1,ordered part model,D2,opc unit,0,H
+IO-REQ-2,content-type map fidelity,D2,round-trip,0,H
+IO-REQ-3,"rel graph navigational, dangles kept",D2,IO-A1 vectors,0,H
+IO-REQ-4,deterministic parse,D21,permutation prop,0,H
+IO-REQ-5,malformed part is recoverable,SDD-IO-3,truncation sweep,0,H
+IO-REQ-6,verbatim-unless-changed,D2,TC-PRES-1,0,H
+IO-REQ-7,"part-granularity dirty re-emission, anchor merge (v1.7)",D2/App. K B.5,mutation goldens,1,H
+IO-REQ-8,content types/rels verbatim rule,D2,round-trip,0,H
+IO-REQ-9,member order + fixed compression,D2,writer determinism,0,H
+IO-REQ-10,loss detector in test + runtime,D2,TC-PRES-1,0,H
+IO-REQ-11,opaque parts byte-verbatim,D2,TC-PRES-2,0,H
+IO-REQ-12,namespace-preserving XML,D2,round-trip,0,H
+IO-REQ-13,lazy raw trees,D5,memory tests,1,T
+IO-REQ-14,Strict+Transitional parse,D2,variant fixtures,1,T
+IO-REQ-15,never panic on parseable container,SDD-IO-3,fuzz,0,H
+IO-REQ-16,retention baseline policy,D5,memory tests,1,T
+IO-REQ-17,(reserved --- numbering preserved from v1.4 register),---,---,---,P
+IO-REQ-18,memory budgets + streaming trigger,sec II.4,TC-PERF-1,1,T
+IO-REQ-19,format-variant acceptance table,D2,variant fixtures,0,H
+IO-REQ-20,encrypted-envelope detection,D2,IO-A3 vectors,0,H
+IO-REQ-21,ZIP robustness + ceilings,SEC,bomb fixtures + fuzz,0,H
+IO-REQ-22,ChangeSet granularity,D2,loss goldens,1,H
+IO-REQ-23,input SHA-256 fingerprint,D19/D21,envelope tests,0,H
+IO-REQ-24,ZIP writing rules (orig.\ slots/methods preserved; v1.7),D2/App. K B.5,writer determinism,0,H
+IO-REQ-25,preservation-grade parse + dirty canonical form (v1.7),D2/App. K B.5,mutation goldens,1,H
+LR-REQ-1,inheritance fold order,D15,LR-A1 vectors,0,T
+LR-REQ-2,scheme color dereference,D15,color vectors,0,T
+LR-REQ-3,provenance recording,D15,LR-A1 vectors,1,T
+LR-REQ-4,itemization,D8,text unit,0,T
+LR-REQ-5,UAX \#9 BiDi,D8,bidi fixtures,0,T
+LR-REQ-6,HarfBuzz shaping contract,D8,TC-I18N-1,0,T
+LR-REQ-7,UAX \#14 line breaking,D8,TXT-BRK-1,0,T
+LR-REQ-7a,kinsoku rules,D8,cjk fixtures,0,T
+LR-REQ-7b,line-fill algorithm,D8,TXT-BRK-1,0,T
+LR-REQ-8,alignment/justification,D8,text goldens,0,T
+LR-REQ-8a,bullets/numbering/spacing/tabs,D8,text goldens,0,T
+LR-REQ-9,positioned glyph output,D8,geometry fingerprint,0,H
+LR-REQ-10,script subset declaration,D8,subset fixtures,0,P
+LR-REQ-11,(autofit spec) normal-mode semantics,D8,TXT-FIT-1,0,T
+LR-REQ-12,overflow extent recording,D21,TC-OVF-1,0,T
+LR-REQ-13,absolute EMU geometry,D4,TC-GEO-1,0,H
+LR-REQ-14,integer EMU arithmetic,D21,determinism,0,H
+LR-REQ-15,single rounding fn round_emu; direct EMU conversion (v1.7),D21/App. K B.2/B.8,determinism,0,H
+LR-REQ-16,clrMap/clrMapOvr scope,D15,theme fixtures,0,T
+LR-REQ-17,ordered transform pipeline,D15,color vectors,0,H
+LR-REQ-18,literal-vs-scheme recording,D15,LR-A1 vectors,1,T
+LR-REQ-19,preset/system color tables,D15,color vectors,0,T
+LR-REQ-20,a:style ref resolution,D15,theme fixtures,0,T
+LR-REQ-21,ObjectDefaults precedence,D15,theme fixtures,0,T
+LR-REQ-22,ThemeOverride scope,D15,theme fixtures,0,T
+LR-REQ-23,placeholder matching rules,D15,placeholder fixtures,0,T
+LR-REQ-24,FontSet precedence + host-font gate,D8,fontset unit,0,H
+LR-REQ-25,embedding-permission handling,D8/D3,fsType fixtures,0,H
+LR-REQ-26,FontSet fingerprint,D21,envelope tests,0,H
+LR-REQ-27,table-driven substitution only,D8,substitution unit,0,H
+LR-REQ-28,six-step resolution order,D8,resolution vectors,0,H
+LR-REQ-29,weighted fallback ranking,D8,ranking vectors,0,T
+LR-REQ-30,fsType rights enforcement,D3,FONT-REQ-7 fixtures,0,H
+RN-REQ-1,z-ordered drawable tree,D4,paint-order probes,0,H
+RN-REQ-1a,supported visual grid + approximation,D4,per-class goldens,0,T
+RN-REQ-1b,image posters (no decode),D14,poster goldens,0,H
+RN-REQ-2,explicit clip stack,D4,clip vectors,0,T
+RN-REQ-3,src ObjectId on nodes,D21,scene unit,0,H
+RN-REQ-4,CPU deterministic backend,D4,RAS-DET-1,0,H
+RN-REQ-5,documented AA policy,D4,RAS-AA-1,0,H
+RN-REQ-6,sRGB + premultiplied compositing,D4,goldens,0,H
+RN-REQ-7,fixed PNG encode,D21,encoder golden,0,H
+RN-REQ-8,"thumbnails render-at-target-size, no post-downsample (v1.7)",D4/App. L,thumbnail goldens,0,T
+RN-REQ-9,default DPI/thumbnail params,D4,unit,0,P
+RN-REQ-10,frame hashes over PNG bytes,D21,DET,0,H
+RN-REQ-11,latency/memory budgets,sec II.4,TC-PERF-1,1,T
+RN-REQ-12,no GPU on deterministic path,D4,feature matrix,0,H
+RN-REQ-13,tiny-skia primary + ruled-out list,D4,RAS battery,0,P
+RN-REQ-14,backend selection criteria,D4,RAS battery,0,P
+RN-REQ-15,pre-committed fallbacks,sec III.3,process,0,P
+RN-REQ-16,flatten transforms at build,D21,transform vectors,0,H
+RN-REQ-17,strict z-order painting,D4,insertion-order prop,0,H
+RN-REQ-18,RasterBackend trait contract,D4,battery reuse,0,P
+RN-REQ-19,glyph raster rules + cache buckets,D21,RAS-GLY-1,0,H
+RN-REQ-20,clip/mask semantics,D4,clip vectors,0,T
+DX-REQ-1,additive taxonomy,D21,schema stability,0,H
+DX-REQ-2,deterministic detectors,D21,report determinism,0,H
+DX-REQ-3,published versioned schema,D21,schema tests,0,H
+DX-REQ-4,semver rules,D21,schema tests,0,H
+DX-REQ-5,EMU geometry in diagnostics,D21,unit,0,H
+DX-REQ-6,three-oracle scoring,D19,oracle runs,0,T
+DX-REQ-7,hints never mutate,D21,unit,0,H
+DX-REQ-8,severity scale + escalation records,D21,unit,0,T
+DX-REQ-9,"versioned thresholds (WCAG, sizes)",D18,contrast vectors,0,T
+DX-REQ-10,reading-order derivation,D18,order fixtures,0,T
+DX-REQ-11,collision predicate,D21,collision vectors,0,T
+DX-REQ-12,versioned hint enum + params,D21,schema tests,0,H
+DX-REQ-13,oracle runner version recorded,D19,envelope tests,0,H
+DX-REQ-14,tolerances version recorded,D19,envelope tests,0,H
+DX-REQ-15,effective-background rule (abstain),D18,contrast vectors,0,T
+DX-REQ-16,tolerance calibration protocol,D19,calibration run,0,P
+DX-REQ-17,recall/FP measurement rules,sec II.4,labelled corpus,0--1,T
+DX-REQ-18,hint completeness + no-safe-hint,D21,hint vectors,1,T
+DX-REQ-19,diagnostic_id + oracle-section statuses (v1.7),D21/App. K B.11,schema + stability tests,0,H
+API-REQ-1,render = full pipeline,D21,contract,0,H
+API-REQ-2,verify without raster,D21,contract,0,T
+API-REQ-3,serialize honors preservation,D2,TC-PRES-1,0,H
+API-REQ-4,read query surface,D21,contract,1,T
+API-REQ-5,pagination mandatory,D21,contract,1,T
+API-REQ-6,report = SPEC-06 schema,D21,contract,0,H
+API-REQ-7,frames + metadata contract,D21,contract,0,H
+API-REQ-8,EMU in all geometry,SDD-API-6,contract,0,H
+API-REQ-9,documented ModelView JSON,D21,goldens,1,T
+API-REQ-10,C header rules + ownership,D1,FFI battery,1,H
+API-REQ-11,WASM copies (views banned) + worker architecture + budget (v1.7),D1/App. L C.4,TC-WASM-1 + protocol diff,0,T
+API-REQ-12,server facade parity,D1,parity CI,2,H
+API-REQ-13,independent semver,D21,version tests,1,P
+API-REQ-14,additive-only within major,D21,stability tests,1,H
+API-REQ-15,runtime schema negotiation,D21,negotiation tests,1,T
+API-REQ-16,recoverables are diagnostics,SDD-API-7,error matrix,0,H
+API-REQ-17,last_changeset state semantics,D2,state tests,1,H
+API-REQ-18,IR reachable + versioned,D12,timeline tests,1,T
+API-REQ-19,limits + cancellation everywhere,SDD,limit matrix,0,H
+API-REQ-20,panic containment per target,SDD-API-7,no-abort fuzz,0,H
+API-REQ-21,XnBuf callee-allocated buffer contract (v1.7),D1/App. L C.1,FFI battery + ASan,1,H
+API-REQ-22,deprecation policy,D21,process,1,P
+API-REQ-23,binding parity CI,D1,parity CI,1,H
+API-REQ-24,"slot/generation handles, 5-state machine, epoch cancellation (v1.7)",D1/App. L C.3,state-machine suite ASan/TSan,1,H
+API-REQ-25,frozen v0.1 error catalog (16 codes; v1.7),SDD/App. L,error matrix,0,H
+API-REQ-26,"per-slide invocation model, call-order byte-equality (v1.7)",D21/App. L,call-order parity,1,H
+API-REQ-27,structured error records + take_last_error (v1.7),App. L C.1,error-record tests,1,T
+API-REQ-28,blob attachment grammar (v1.7),App. L C.2,open contract tests,0,H
+AC-REQ-1,timing-tree parse,D12,AC-TC-1,1,H
+AC-REQ-2,target resolution + broken refs,D12/D21,AC-TC-3,1,T
+AC-REQ-3,"ms normalization, order kept",D12,unit,1,T
+AC-REQ-4,typed-vs-opaque classification,D12,AC-TC-2,1,H
+AC-REQ-5,serializable versioned IR,D12/D21,IR golden,1,H
+AC-REQ-5a,concrete IR example pinned,D12,IR golden,1,P
+AC-REQ-6,transitions compiled,D12,fixtures,1,T
+AC-REQ-7,"iteration declared, not expanded",D12,AC-TC-4,1,H
+AC-REQ-8,containers + condition edges,D12,unit,1,T
+AC-REQ-9,media triggers + deps,D12/D14,AC-TC-5,1,T
+AC-REQ-10,deterministic ids + sorted serialization,D21,AC-TC-6,1,H
+AC-REQ-11,timing normalization edge rules,D12,normalization vectors,1,T
+VV-REQ-1,open/render/navigate scope,D21,flow tests,3,T
+VV-REQ-2,report display + jump,D21,flow tests,3,T
+VV-REQ-3,overlay toggles,D21,flow tests,3,T
+VV-REQ-4,export verbatim report,D21,export equality,3,H
+VV-REQ-4c,overlay transform parity source,D21,parity fixture,3,T
+VV-REQ-5,a11y baseline (also VV-REQ-9),D18,axe/manual,3,T
+VV-REQ-6,local-only + WASM budget,D20/sec II.4,CSP + TC-WASM-1,3,H
+VV-REQ-7,dense-report handling,D21,10k fixture,3,T
+VV-REQ-8,keyboard completeness,D18,keyboard traversal,3,T
+VV-REQ-9,ARIA/announcement rules,D18,a11y smoke,3,T
+VV-REQ-10,large-deck performance,sec II.4,500-slide fixture,3,T
+VV-REQ-11,per-code error screens + auto-reopen,D21,per-code tests,3,T
+VV-REQ-12,overlay parity 1 px,D21,parity fixture,3,T
+DET-REQ-1,100 per-platform bit-stability,sec II.4,TC-DET-1,0,H
+DET-REQ-2,cross-platform geometry equality,sec II.4,TC-DET-1,0,H
+DET-REQ-3,geometry fingerprint definition,D21,fingerprint unit,0,H
+DET-REQ-4,failure bundle contents,D19,bundle tests,0,P
+DET-REQ-5,CI cadence tiers,D19,CI config,1,P
+DET-REQ-6,determinism corpus definition,D19,corpus CI,0,P
+DET-REQ-7,platform matrix,D1,matrix runs,0,H
+DET-REQ-8,hash rules (quadruple keyed),D21,unit,0,H
+DET-REQ-9,environment pinning,D21,runner config tests,0,H
+DET-REQ-10,repeated-run protocol (100+10),sec II.4,harness,0,H
+DET-REQ-11,benchmark procedure + thresholds,D19,benchmark series,1,T
+DET-REQ-12,font pinning (content-addressed),D21,fingerprint checks,0,H
+CLI-REQ-1,command set = API ops,D21,command goldens,1,T
+CLI-REQ-2,exit-code contract,D21,exit matrix,1,H
+CLI-REQ-3,--json machine mode,D21,stdout goldens,1,H
+CLI-REQ-4,limits/timeout mapping,SDD,limit tests,1,T
+CLI-REQ-5,no network ever,SEC,network-denial run,1,H
+CLI-REQ-6,version triple output,D21,unit,1,P
+CLI-REQ-7,TOML config + loud unknowns,D21,precedence tests,1,T
+CLI-REQ-8,stdout/stderr discipline + NDJSON,D21,framing tests,1,T
+CLI-REQ-9,"scripting rules (no prompts, stdin)",D21,mode tests,1,T
+CLI-REQ-10,only published JSON shapes,D21,schema checks,1,H
+HV-REQ-1,TLS/auth/tenant isolation,D3,endpoint tests,2,H
+HV-REQ-2,payload caps + tighter limits,SEC,limit tests,2,H
+HV-REQ-3,retention + verified deletion,Part IV,retention sweep,2,H
+HV-REQ-4,no training/content in logs,Part IV,log lint,2,H
+HV-REQ-5,sync/async job model,D21,contract tests,2,T
+HV-REQ-6,hosted = local parity,D21,parity CI,2,H
+HV-REQ-7,sandboxed single-job workers,SEC,isolation suite,2,H
+HV-REQ-8,no premature SLA claims,Part IV,process,2,P
+HV-REQ-9,keys hashed/rotatable; URL expiry,SEC,auth tests,2,H
+HV-REQ-10,queue fairness + sandbox properties,SEC,isolation suite,2,H
+HV-REQ-11,audit log contract (90 d),Part IV,audit tests,2,T
+HV-REQ-12,rate limits + anomaly cutoffs,SEC,abuse tests,2,T
+HV-REQ-13,private-corpus flag semantics,Part IV,retention tests,2,H
+HV-REQ-14,content-free service logging,Part IV,log lint,2,H
+CO-REQ-1,bucketed corpus + manifests,D19,manifest CI,0,P
+CO-REQ-2,manifest field set,D19/D3,manifest CI,0,P
+CO-REQ-3,no private decks in public corpus,D3/Part IV,intake review,0,H
+CO-REQ-4,pinned licensed oracle runners,sec II.3,capture smoke,0,P
+CO-REQ-5,capture method recorded,sec II.3,capture smoke,0,P
+CO-REQ-6,result caching + invalidation,D19,cache tests,0,P
+CO-REQ-7,labelled defect corpus (2 labellers),sec II.4,label pipeline,0,T
+CO-REQ-8,manifest machine schema,D19,manifest CI,0,P
+CO-REQ-9,seeded deterministic generator,D19,seed determinism,0,P
+CO-REQ-10,oracle output formats,D19,comparator vectors,0,P
+CO-REQ-11,capture protocol + observed-unavailable,sec II.3,capture smoke,0,P
+CO-REQ-12,labelling tool contract,D19,tool tests,0,P
+CO-REQ-13,dashboard data (aggregates only),sec IV.5,dashboard tests,1,P
+SEC-REQ-1,untrusted-by-default ceilings,D2,A1/A10 fixtures,0,H
+SEC-REQ-2,XML hardening,D2,A2 fixtures + fuzz,0,H
+SEC-REQ-3,path traversal prevention,D2,A3 fixtures,0,H
+SEC-REQ-4,no network in engine,D2,network-denial run,0,H
+SEC-REQ-5,encrypted fail-closed,D2,IO-A3 vectors,0,H
+SEC-REQ-6,macro non-execution,D2,audit + corpus,0,H
+SEC-REQ-7,shared structural ceilings,D2,A5 fixtures,0,H
+SEC-REQ-8,font parsing containment,D8,A7 fuzz,0,H
+SEC-REQ-9,media non-decoding tier 1,D14,A8 audit,0,H
+SEC-REQ-10,hosted isolation binding,Part IV,isolation suite,2,H
+SEC-REQ-11,safe failure everywhere,SDD,fault + fuzz,0,H
+SEC-REQ-12,standing security test matrix,D19,CI tiers,0--1,H
+OOXML-REQ-1,exhaustive one-state mapping,D2,coverage scanner,1,H
+OOXML-REQ-2,upward-only within minor,D21,grid diff lint,1,P
+OOXML-REQ-3,Modeled rows are release blockers,sec II.4,acceptance rows,1,H
+OOXML-REQ-4,diagnostics binding per row,D21,scanner cross-check,1,T
+OOXML-REQ-5,fixture per row (or gap mark),D19,manifest join,1,T
+OOXML-REQ-6,observed-vs-spec notes,D19,grid review,1,P
+FONT-REQ-1,canonical FontSets (engine-only),D8/D3,fontset CI,0,H
+FONT-REQ-2,fontmap versioned governance,D21,re-run + review,0,H
+FONT-REQ-3,shaping determinism evidence,D21,TXT-GLY-1,0,H
+FONT-REQ-4,line-break protocol vs oracle,sec II.4,TXT-BRK-1,0,T
+FONT-REQ-5,autofit comparison protocol,sec II.4,TXT-FIT-1,0,T
+FONT-REQ-6,missing-font completeness,D21,TXT-MISS-1,0,H
+FONT-REQ-7,fsType conformance fixtures,D3,fsType battery,0,H
+FONT-REQ-8,script fixture families,D8,family runs,0,T
+FONT-REQ-9,vertical-text honesty,D21,honesty fixtures,0,H
+MEDIA-REQ-1,exhaustive no-decode table,D14,audit + goldens,0,H
+MEDIA-REQ-2,preservation/render separation,D2,TC-PRES-1,0,H
+MEDIA-REQ-3,poster honesty marking,sec II.1,marking completeness,0,H
+MEDIA-REQ-4,decoder promotion checklist,D14/D3,process,2,P
+MEDIA-REQ-5,metafile spike gating,D14,process,2,P
+MEDIA-REQ-6,external media never fetched,SEC,network-denial,0,H
+MEDIA-REQ-7,phase coverage statement,D14,grid alignment,1,P
+REL-REQ-1,CI-produced artifact matrix,D20/D1,pipeline rehearsal,1,P
+REL-REQ-2,double-build comparison + records,D19,digest comparison,1,T
+REL-REQ-3,SBOM + verified provenance,D3/D19,verification tests,1,H
+REL-REQ-4,artifact signing,D3,signature tests,1,H
+REL-REQ-5,dependency review + audits,D3,deny + vet records,0,P
+REL-REQ-6,"byte-pinned toolchain, matrix on bump",D21,determinism re-run,1,H
+REL-REQ-7,release gate list,sec II.4,gate checklist,1,H
+REL-REQ-8,semver + channels,D21,version tests,1,P
+REL-REQ-9,branch policy (main releasable),D19,CI config,1,P
+REL-REQ-10,supply-chain incident runbook,D3,tabletop exercise,1,P
+OBS-REQ-1,"local-only, no telemetry ever",D20,audit,0,H
+OBS-REQ-2,content-free allowlist + lint,Part IV,grep-lint red fixtures,0,H
+OBS-REQ-3,structured logs off output path,D21,logging determinism,0,H
+OBS-REQ-4,random trace IDs,D21,unit,1,P
+OBS-REQ-5,metrics contract versioned,D19,metrics golden,2,P
+OBS-REQ-6,opt-in render trace (content-free),D19,trace tests,1,T
+OBS-REQ-7,"debug bundle, input excluded by default",D19,bundle tests,1,H
+OBS-REQ-8,one-command repro,D19,bundle round-trip,1,T
+OBS-REQ-9,hosted alerting incl.\ retention pages,Part IV,chaos suite,2,T
+CORPUS-REQ-1,rights-cleared intake,D3,manifest completeness,0,H
+CORPUS-REQ-2,"sensitivity review, no user data default",D19,intake audit,0,H
+CORPUS-REQ-3,customer-private isolation,Part IV,access-log audit,2,H
+CORPUS-REQ-4,two blind labellers + kappa,sec II.4,label pipeline,0,T
+CORPUS-REQ-5,adjudication with rationale,sec II.4,adjudication log,0,P
+CORPUS-REQ-6,calibration protocol (registered),sec II.4,calibration run,0,P
+CORPUS-REQ-7,corpus versioned as one unit,D19,version checks,0,H
+CORPUS-REQ-8,minimization/promotion pipeline,D19,pipeline tests,0,P
+CORPUS-REQ-9,"retirement records, ids never reused",D19,registry lint,0,P
+CORPUS-REQ-10,"48 h regression triage, no silent re-baseline",D19,triage SLA tracking,1,P
+DEV-REQ-1,monorepo layout,D19,CI,0,P
+DEV-REQ-2,requirement-ID discipline check,D19,red-fixture CI,1,P
+DEV-REQ-3,test-with-change + security tag,D19,red-fixture CI,1,P
+DEV-REQ-4,two-approval surfaces,D19,branch protection,1,P
+DEV-REQ-5,docs-with-change,D19,CI check,1,P
+DEV-REQ-6,issue templates,D19,repo audit,1,P
+DEV-REQ-7,RFC process for decision changes,DD govern.,process,1,P
+DEV-REQ-8,onboarding + good-first-issue lanes,D1,repo audit,1,P
+DEV-REQ-9,"DCO enforced, no CLA",D3,DCO bot,0,P
+DEV-REQ-10,branch/CI tiers + flake governance,D19,CI config,1,P
+PILOT-REQ-1,interview program + 48 h ledger,sec IV.1,ledger audit,0,P
+PILOT-REQ-2,persona qualification,sec IV.1,ledger audit,0,P
+PILOT-REQ-3,evidence gate (>=1 signed pilot),sec IV.2,gate review,0--1,H
+PILOT-REQ-4,wedge instrument + terms,sec IV.2,rehearsal,0,P
+PILOT-REQ-5,paid pilot definition,sec IV.3,SOW review,2,P
+PILOT-REQ-6,measurable success criteria,sec IV.3,pilot reports,2,T
+PILOT-REQ-7,binding data terms,sec IV.3,terms in SOW,2,H
+PILOT-REQ-8,30-day conversion gate,sec IV.3,ledger audit,2,P
+PILOT-REQ-9,pricing as experiments,sec IV.4,ledger records,2,P
+PILOT-REQ-10,support SLO + triage,sec IV.3,issue tracking,2,P
+PILOT-REQ-11,feedback-to-requirements loop,sec IV.7,proposal tagging,2,P
+PILOT-REQ-12,honesty in claims,sec IV.5/6,claims review,1,H

@@ -1,0 +1,138 @@
+\chapter{SPEC-07 --- Public API}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine \; \textbf{Traces to:} D21, D1, D3. Module M6 \texttt{xenon-api}: one core, three bindings (C FFI, WASM, server). \textbf{v1.7:} the illustrative v1.6 sketches are superseded by the full function contracts of Appendix~L (C.2--C.4), which governs the details; this spec states the requirements and summarizes the surface.
+
+\section{Detailed responsibilities}
+\textbf{Owns:} the operation set (\S 2); handle lifecycle and the FFI slot registry; the frozen error catalog and its cross-boundary mapping; the ModelView query surface; limits/cancellation plumbing (epoch model); version negotiation; binding parity. \textbf{Must not own:} any engine capability (thin facade); CLI ergonomics (SPEC-11); HTTP concerns (SPEC-12). \textbf{Consumes:} M1--M5, M8 outputs. \textbf{Emits:} typed results; JSON (report, ModelView, IR, ChangeSet, loss summary, error records); PNG bytes. \textbf{Invariants:} API-INV-1..5. \textbf{Dependents:} CLI, viewer, hosted service, every integrator.
+
+\section{Principles \& core operations}
+API-INV-1..5 as v1.5. The v0.1 operation set (normative surface: Appendix~L C.2): \texttt{open(blobs, opts\_json)} \textperiodcentered\ \texttt{cancel\_handle()} \textperiodcentered\ \texttt{slide\_count()} / \texttt{slide\_size\_emu()} \textperiodcentered\ \texttt{model\_view(query\_json)} \textperiodcentered\ \texttt{render\_png(slide, opts\_json)} \textperiodcentered\ \texttt{thumbnail\_png(slide, opts\_json)} \textperiodcentered\ \texttt{verify(opts\_json)} \textperiodcentered\ \texttt{compile\_timeline(slide)} \textperiodcentered\ \texttt{apply\_transaction(txn\_json)} \textperiodcentered\ \texttt{last\_changeset()} \textperiodcentered\ \texttt{reset\_mutations()} \textperiodcentered\ \texttt{serialize()} $\rightarrow$ (bytes, loss\_summary). All option and result structures cross every boundary as UTF-8 JSON against published schemas (one options style; additions non-breaking). API-REQ-1 (render = full pipeline per slide; layout cached per slide, invalidated by mutation), API-REQ-2 (verify runs without raster when \texttt{raster:false}; the perceptual oracle section is then \texttt{not\_run}, never zeroed --- DX-REQ-19 partial-report rule), API-REQ-3 (serialize honors verbatim-unless-changed and the \texttt{E\_SERIALIZE} zero-silent-loss gate --- SPEC-03).
+
+\req{API-REQ-28}{\textbf{Blob attachments (new v1.7; App.\,L \texttt{open}).} Inputs are named byte attachments, never filesystem paths, so the contract is identical in WASM: \texttt{blobs[0]} must be named \texttt{document} (the .pptx); further blobs carry extra fonts and oracle reference renders, referenced \emph{by name} from options. Grammar: names UTF-8, length-delimited, case-sensitive, unique, $\leq$256 bytes; $\leq$64 attachments, $\leq$512\,MB total; zero-length blobs, duplicate names, or unknown roles are \texttt{E\_INVALID\_ARG}; unreferenced attachments are ignored with a diagnostic. Unknown JSON option fields are ignored (forward compatibility). Fatal-vs-recoverable at \texttt{open}: fatal set = \texttt{[Content\_Types].xml}, root rels, \texttt{presentation.xml}, its rels; every other malformed part is preserved-opaque + diagnosed, never fatal.}
+
+\section{Handle lifecycle \& cancellation (normative state machine)}
+\req{API-REQ-24}{\textbf{(amended v1.7; App.\,L C.1/C.3.)} \texttt{Engine} is \texttt{Send} and \emph{not} \texttt{Sync}: one operation at a time per handle; concurrent handles are fine. FFI handles are opaque integers, not pointers: \texttt{XnHandle} packs (slot:u32, generation:u32) into a \texttt{u64}; validation never dereferences caller memory, and a stale handle fails the generation compare deterministically (\texttt{E\_INVALID\_HANDLE}). Slot states: \texttt{IDLE}, \texttt{BUSY}, \texttt{CANCEL\_REQUESTED}, \texttt{POISONED}, \texttt{CLOSED}; every call other than \texttt{cancel}, \texttt{take\_last\_error}, and \texttt{close} makes the \texttt{IDLE}$\rightarrow$\texttt{BUSY} transition or returns \texttt{E\_BUSY} (reentrancy never races). \textbf{Cancellation is an epoch counter outside the engine} (\texttt{CancelHandle(Arc<AtomicU64>)}; in FFI the atomics live in the registry slot): an operation snapshots \texttt{start\_epoch} at entry; \texttt{cancel()} increments; every poll point (at least once per part parsed, paragraph laid out, shape rastered; no stage may run $>$50\,ms between polls) compares and returns \texttt{E\_CANCELLED} on mismatch; idle cancellation is a no-op by construction. \texttt{close} cancels, waits $\leq$ the poll bound for \texttt{BUSY} to clear, bumps the generation (retiring every outstanding handle value), drops the engine, and marks the slot reusable: use-after-close, double-close, and slot-reuse ABA are all \emph{defined} failures. After \texttt{E\_INTERNAL} the handle is poisoned: every subsequent call returns \texttt{E\_INTERNAL} until \texttt{close}. The registry is the single sanctioned exception to the no-global-mutable-state rule (ARCH-REQ-3 note), scoped to handle validation.}
+
+\section{The read / tool-call API}
+API-REQ-4/5 (amended surface): \texttt{model\_view} query kinds v0.1: \texttt{document}, \texttt{slide}\,\{index\}, \texttt{shape}\,\{object\_id\}, \texttt{text}\,\{object\_id\}, \texttt{diagnostics}\,\{filters\}, \texttt{fonts}, and the read-only \texttt{meta} kind (versions, slide size). Responses carry \texttt{modelview\_version}; unknown kinds return \texttt{E\_QUERY} with the supported list in the error detail; indexes are 0-based everywhere (frozen); pagination \{offset, limit\} $\rightarrow$ \{items, total\} on list-shaped responses. API-REQ-17 (\texttt{last\_changeset} states, amended v1.7): returns \emph{all} transactions since open (or since \texttt{reset\_mutations}) in order, with \texttt{serialized:bool} and \texttt{loss\_summary} null until the first \texttt{serialize} (null is never readable as ``zero loss''); a mutation after a serialize flips \texttt{serialized:false} and nulls \texttt{loss\_summary}; each serialize refreshes both. API-REQ-18 (IR reachable via \texttt{compile\_timeline}, independently versioned).
+
+\section{Data contracts, bindings, versioning}
+API-REQ-6..10, 12..15, 22, 23 as v1.5/1.6 (report = SPEC-06 schema; PNG + metadata; EMU everywhere; documented ModelView JSON; C header rules; server facade; independent semver; additive-only; runtime schema negotiation --- unsupported schema requests answer through \texttt{E\_QUERY}/\texttt{E\_INVALID\_ARG} details; deprecation policy; binding parity CI). \textbf{Parity is capability parity, not method-for-method parity} (App.\,L C.3): C reaches \texttt{thumbnail} through \texttt{render\_png} options, \texttt{reset\_mutations} through the \texttt{reset\_all} op, and meta reads through \texttt{model\_view}; the parity CI test asserts capabilities.
+\req{API-REQ-11}{\textbf{(amended v1.7)} WASM returns \emph{copies}: byte results are bindgen-copied \texttt{Uint8Array}s, JSON results are strings; zero-copy views into linear memory are \textbf{banned} (they dangle on memory growth). The wasm bundle stays within the \S II.4 budget (floor 2$\times$). Normative v0.1 browser architecture: the engine runs in a Web Worker; cancellation is feature-detected --- \emph{primary} (cross-origin isolated): the cancel epoch lives in a \texttt{SharedArrayBuffer} written with \texttt{Atomics.add} and read at poll points through an imported host function (true mid-operation cancellation); \emph{fallback}: chunked execution one slide per event-loop turn, cancel between chunks, capability reported to the client. Message protocol \texttt{call/cancel/result/progress} with monotone u32 ids; stale results dropped by id. Trap containment lives in the worker: a trap returns \texttt{E\_INTERNAL} for the in-flight call, the worker rebuilds from the retained original blobs and \emph{replays the applied-transaction log} (committed mutations survive a trap); only if replay fails is the handle invalidated for explicit reopen. The generated \texttt{.d.ts} and worker-protocol schema are checked in and CI-diffed (parity gate).}
+\req{API-REQ-21}{\textbf{(amended v1.7)} Every C-ABI output buffer is a callee-allocated \texttt{XnBuf\{ptr, len, cap\}}, freed only by \texttt{xn\_free\_buf}, valid until freed independent of later calls and of \texttt{close}, freeable from any thread; callers zero-initialize out-buffers; the callee guarantees \texttt{\{NULL,0,0\}} on every failure path; freeing a zeroed buffer is a no-op; double-free of a live buffer is documented undefined caller misuse.}
+\req{API-REQ-26}{\textbf{(amended v1.7)} Incremental consumption is per-slide by construction: \texttt{render\_png}/\texttt{thumbnail\_png} take a slide index, so callers stream by looping; there is no batch frame-set object and no callback API in the frozen 14-symbol C ABI. Per-slide results are byte-identical regardless of call order or interleaving (asserted by parity tests).}
+
+\section{Error model (frozen v0.1 catalog)}
+API-REQ-16 (recoverable \emph{conditions} are diagnostics on success; hard errors are the catalog), API-REQ-19 (engine-wide limits fixed at \texttt{open}, defaults = IO-REQ-21, enforced by every heavy operation including \texttt{serialize}; per-operation overrides only where an operation's options define them), API-REQ-20 (panic containment per target) as before.
+\req{API-REQ-25}{\textbf{(amended v1.7; App.\,L C.1.)} The error catalog is a fixed \texttt{i32} set, \emph{frozen at v0.1} (additive after): \texttt{0 XN\_OK, 1 E\_INVALID\_ARG, 2 E\_NOT\_OPC, 3 E\_MALFORMED\_REQUIRED, 4 E\_RESOURCE, 5 E\_CANCELLED, 6 E\_RANGE, 7 E\_UNKNOWN\_OBJECT, 8 E\_MUTATION\_REJECTED, 9 E\_SERIALIZE, 10 E\_FONT, 11 E\_QUERY, 12 E\_BUSY, 13 E\_ENCRYPTED, 14 E\_INVALID\_HANDLE, 99 E\_INTERNAL}. Appendix~D is the registry (meaning, recoverability, per-binding and HTTP mapping, diagnostic linkage; the v1.6 0--10 numbering is superseded --- front-matter supersession record). \texttt{E\_MUTATION\_REJECTED} guarantees the model unchanged; all codes except \texttt{E\_INTERNAL} leave the handle valid.}
+\req{API-REQ-27}{\textbf{Structured error records (new v1.7).} A status code alone is not actionable: every failure also records a structured error against \texttt{error.schema.json} --- \texttt{error\_version, code, message, stage} (e.g.\ \texttt{"open.parse\_slide"}), \texttt{details} (e.g.\ \texttt{budget/limit/observed}) --- retrieved by \texttt{take\_last\_error} (drains); handle-less failures (\texttt{open}, \texttt{E\_INVALID\_HANDLE}, \texttt{E\_BUSY}) are held thread-locally and drained with handle 0. Latest failure wins before retrieval; success does not clear a pending record; records are capped at 64\,KB; allocation failure while building a record degrades to code-only.}
+
+\section{Interfaces (summary; full contracts App.\,L)}
+\subsection{Rust}
+\begin{lstlisting}
+let eng = Engine::open(&[Blob{name:"document", bytes:&deck}], "{}")?;
+let cancel = eng.cancel_handle();                 // Clone + Send epoch token
+let report: String = eng.verify(r#"{"raster":true}"#)?;    // SPEC-06 JSON
+let png = eng.render_png(3, r#"{"scale":1.0}"#)?;          // per-slide
+eng.apply_transaction(r#"{"ops":[{"set_run_text":
+    {"target":"<hex-id>:p0:r0","text":"Q3 Revenue"}}]}"#)?;
+let (bytes, loss) = eng.serialize()?;   // E_SERIALIZE if any unexplained loss
+\end{lstlisting}
+\subsection{C FFI (the frozen fourteen symbols)}
+\texttt{xn\_get\_library\_info, xn\_open, xn\_take\_last\_error, xn\_close, xn\_cancel, xn\_slide\_count, xn\_model\_view, xn\_render\_png, xn\_verify, xn\_compile\_timeline, xn\_apply\_transaction, xn\_last\_changeset, xn\_serialize, xn\_free\_buf} --- signatures, the slot-registry resolution code, and the entry-point template (null checks $\rightarrow$ resolve $\rightarrow$ UTF-8 validation $\rightarrow$ zero out-buffers $\rightarrow$ \texttt{begin\_op} $\rightarrow$ \texttt{catch\_unwind} $\rightarrow$ end) are normative in App.\,L C.3 / App.\,K B.13. \texttt{include/xenon.h} compiles under C99 and C++ (CI gate); the FFI crate is the workspace's only \texttt{unsafe}.
+\subsection{WASM / server}
+WASM: the App.\,L C.4 worker architecture (API-REQ-11). Server: SPEC-12 endpoints map the same operations; HTTP codes per Appendix~D.
+
+\section{Edge cases}
+Reentrant call on a busy handle (\texttt{E\_BUSY}, no race); double close (defined: \texttt{E\_INVALID\_HANDLE}, harmless); close-while-busy (cancels, bounded wait); slide index out of range (\texttt{E\_RANGE}); unknown ObjectId (\texttt{E\_UNKNOWN\_OBJECT}); zero-byte document blob (\texttt{E\_INVALID\_ARG}); encrypted CFB (\texttt{E\_ENCRYPTED} before OPC parsing); cancellation raced with completion (result \emph{or} \texttt{E\_CANCELLED}, never both, never partial buffers); trap during \texttt{apply\_transaction} in WASM (in-flight txn reported failed; applied log replayed after rebuild --- mutations never silently lost); \texttt{take\_last\_error} after success (pending record, if any, still drains).
+
+\section{Security, performance}
+Every argument validated pre-dispatch (\texttt{E\_INVALID\_ARG}); C strings NUL-terminated with embedded-NUL rejection; attachment names length-delimited (no NUL scanning of untrusted memory); no format string or path crosses inward. \texttt{open} on the reference 20-slide deck must stay under 150\,ms of the 400\,ms cold budget (\S II.4) \pending. Marshalling overhead target $<$5\% of operation time \pending.
+
+\section{Test plan}
+Contract tests across three bindings (capability parity); TC-WASM-1 budgets; stability tests (0.1-pinned consumers across minors); FFI/WASM no-abort fuzz; lifecycle state-machine tests under ASan/TSan (null args, zero lengths, invalid UTF-8, double close, stale handle after slot reuse, concurrent cancel, close-while-busy, panic mid-output, freeing zeroed buffers); error-mapping matrix (all 16 codes $\times$ FFI/WASM/CLI/HTTP against Appendix~D); per-slide call-order byte-equality; mutation/rollback tests + golden ChangeSets; header compiles under C99/C++; \texttt{.d.ts} + worker-protocol CI diff. \textbf{Acceptance:} parity CI green (release gate); zero boundary panics under fuzz (Hard); state-machine suite green under sanitizers.
+
+\section{Requirements register \& traceability}
+API-INV-1..5 unchanged; API-REQ-1..23 retained with the v1.7 amendments noted inline (11, 17, 21, 24, 25, 26); new API-REQ-27/28. Traceability: operations/bindings $\rightarrow$ D1, SDD-API-1, App.\,L; read surface $\rightarrow$ D21, SDD-API-3; report contract $\rightarrow$ SPEC-06, SDD-API-5; WASM budget $\rightarrow$ \S II.4; EMU $\rightarrow$ SDD-API-6; no host abort $\rightarrow$ SDD-API-7; transaction API $\rightarrow$ DM-REQ-17/18. Open questions: v1.6 items closed by App.\,L (buffer ownership; WASM marshalling; server statefulness --- stateless per-request in v0); remaining: read-grammar growth beyond the six query kinds (Phase 1, per pilot demand).
+
+% ================= v1.9 EXPANSION =================
+\section{FFI dispatch pseudocode (reference)}
+\begin{lstlisting}
+fn dispatch(h: u64, f: impl FnOnce(&mut Engine) -> Result<T>) -> i32 {
+  let (slot_i, gen) = split(h);
+  let slot = REGISTRY.get(slot_i) ?: return E_INVALID_HANDLE;
+  if slot.gen.load() != gen:        return E_INVALID_HANDLE;
+  match slot.state.compare_exchange(IDLE, BUSY):
+    Err(POISONED) => return post(E_INTERNAL, "handle poisoned"),
+    Err(CLOSED|BUSY) => return post(state_error()),
+    Ok(_) => {}
+  let epoch0 = slot.epoch.load();     // cancellation baseline
+  let r = catch_unwind(|| f(slot.engine, CancelToken{slot.epoch, epoch0}));
+  match r:
+    Ok(Ok(v))  => { slot.state.store(IDLE); write_out(v); XN_OK }
+    Ok(Err(e)) => { slot.state.store(IDLE); post(e) }       // incl E_CANCELLED
+    Err(panic) => { slot.state.store(POISONED);
+                    post(E_INTERNAL{bundle_hint}) }
+}
+\end{lstlisting}
+Properties made visible by the shape: the generation check precedes any state transition (stale handles cannot even observe state); \texttt{catch\_unwind} is the no-abort guarantee's mechanism (API-REQ-20) --- with \texttt{panic=abort} ruled out in the manifest for the FFI crate and a build assert; the cancel token snapshots \texttt{epoch0} so a cancel issued \emph{before} the call cannot spuriously cancel it (epoch inequality, not flag).
+
+\section{WASM worker protocol (message schema)}
+\begin{lstlisting}
+// main -> worker
+{"seq":17,"op":"render_png","args":{"slide":3,
+ "options":"{\"scale\":\"1.0\"}"}}
+// worker -> main (success; payload transferred when binary)
+{"seq":17,"ok":true,"transfer":"png","len":48213}
+// worker -> main (error: the record verbatim)
+{"seq":17,"ok":false,"error":{"error_version":"0.1","code":6,...}}
+// worker -> main (unsolicited, after trap)
+{"event":"engine_restarted","replayed_txns":2,"replay_ok":true}
+\end{lstlisting}
+Rules: \texttt{seq} strictly increasing per instance; one in-flight op per instance (the JS mirror of BUSY --- the wrapper queues); binary payloads move by transfer list (zero-copy postMessage), JSON by string; the trap event precedes the failing op's error reply so UIs can explain ordering. The protocol file (\texttt{protocol-0.1.d.ts}) ships in the package and is diff-gated like the C header (ARCH-REQ-16 pattern).
+
+\section{Capability report (expanded)}
+\texttt{capabilities} JSON, identical shape across bindings: \texttt{\{cancellation:"epoch"|"sab"|"chunked", threads:bool, simd:bool, fonts:\{host\_allowed:bool\}, limits:\{...effective\}, features:\{hosted\_client:false, ...\}\}} --- feature booleans are compile-time truths, never runtime probes of undefined behavior; the parity suite asserts the shape matches across Rust/C/WASM for the same build configuration.
+
+\section{Rust surface listing (signatures of record)}
+\begin{lstlisting}
+impl Engine {
+    pub fn open(blobs: &[Blob<'_>], opts_json: &str)
+        -> Result<Engine, XnError>;
+    pub fn version_json() -> String;                  // associated, handle-less
+    pub fn slide_count(&self) -> u32;
+    pub fn model_view(&mut self, query_json: &str)
+        -> Result<String, XnError>;                    // &mut: lazy layout
+    pub fn verify(&mut self, opts_json: &str) -> Result<String, XnError>;
+    pub fn render_png(&mut self, slide: u32, opts_json: &str)
+        -> Result<Vec<u8>, XnError>;
+    pub fn thumbnail_png(&mut self, slide: u32, opts_json: &str)
+        -> Result<Vec<u8>, XnError>;
+    pub fn compile_timeline(&mut self, slide: u32)
+        -> Result<String, XnError>;
+    pub fn apply_transaction(&mut self, txn_json: &str)
+        -> Result<String, XnError>;
+    pub fn last_changeset(&self) -> String;
+    pub fn reset_mutations(&mut self);
+    pub fn serialize(&mut self) -> Result<(Vec<u8>, String), XnError>;
+    pub fn cancel_handle(&self) -> CancelHandle;       // Send + Sync
+}
+impl XnError {
+    pub fn code(&self) -> i32;
+    pub fn name(&self) -> &'static str;
+    pub fn record(&self) -> &str;                      // the JSON record
+}
+pub struct Blob<'a> { pub name: &'a str, pub bytes: &'a [u8] }
+pub struct CancelHandle(/* epoch Arc */);
+impl CancelHandle { pub fn cancel(&self); }
+\end{lstlisting}
+Design notes visible in the signatures: \texttt{\&mut self} on read operations that may trigger lazy layout (honest about interior state; \texttt{Engine} is \texttt{Send} but not \texttt{Sync} --- one operation at a time is the type-level story, matching the FFI's single-op rule); \texttt{CancelHandle} is the only \texttt{Sync} piece, mirroring the epoch design; errors carry the record string so every binding projects the same JSON without re-serialization drift.
+
+\section{WASM memory rules (the fine print that pages people)}
+Rules the worker facade enforces so consumers can't hold footguns: input ArrayBuffers are \emph{transferred} on \texttt{open} (caller's reference detaches --- documented at the type level with a branded comment in the \texttt{.d.ts}; the facade throws synchronously if the buffer is shared or non-transferable rather than silently copying 100\,MB); result bytes are structured-clone \emph{copies} (views into wasm memory never escape the worker --- a view would dangle across the engine's own reallocation, the classic wasm-binding crash); the worker's wasm memory grows monotonically within a session (documented; \texttt{close()} + recreate is the reclaim path, and the facade exposes \texttt{memoryPages()} so long-lived hosts can implement recycle policies on numbers, not vibes); trap recovery (C.4) rebuilds a fresh instance --- the retained-blob copy that makes replay possible is the one deliberate duplicate of the document in worker memory, counted in the budget notes. None of this is tunable: memory-model options would fork behavior across embedders, and the WASM tier's value is that it behaves like one thing.
+
+\section{Handle-table sizing \& growth (FFI internals of record)}
+The slot registry: initial 64 slots, doubling growth, slots never freed (generation reuse makes freed slots ABA-prone; at 16 bytes of atomics per slot, a million open/close cycles cost 16\,MB ceiling --- the accounting that justifies never-free, stated so it isn't rediscovered as a leak); slot allocation lock-free via a free-list of retired generations; the table itself grows under a short lock (growth is rare and open is already the expensive call). \texttt{max\_open\_handles} joins the limits profile (default 1024 --- an embedder leaking handles hits a named ceiling with E\_RESOURCE naming it, instead of an unbounded table; the limit-matrix row exists like every other ceiling's). Diagnostic surface: \texttt{xn\_version}'s JSON includes \texttt{open\_handles} (current count) --- the one process-global observable the FFI layer exposes, because ``are we leaking handles'' should be answerable without a debugger (the memoryPages() philosophy, C-side).
+
+\section{version() field reference}
+The JSON's complete v0.1 field set (additive evolution applies): \texttt{engine} (semver); \texttt{api} (major.minor); \texttt{schemas} (name $\rightarrow$ version map, the C.15 index live); \texttt{fontset\_fp} (the bundled set's fingerprint --- \emph{before} any document is open: the build's identity, distinct from a session's effective fingerprint which \texttt{xenon fonts}/the fonts report gives once embeds and extras join); \texttt{features} (build-constant capability flags: \texttt{simd}, \texttt{threads}, \texttt{testhooks:false} in releases --- the symbol-absence test's JSON twin); \texttt{coverage\_version}, \texttt{tolerances\_default}; \texttt{open\_handles} (FFI surface only --- the one mutable field, the handle-leak observable); \texttt{build} (commit hash + profile --- support's first ask, pre-asked). The field reference exists because version() is the negotiation surface (C.13) and negotiation surfaces deserve their fields enumerated where the negotiation rules live --- the same-page rule that keeps ``check the capability flag'' advice concrete.

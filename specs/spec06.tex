@@ -1,0 +1,242 @@
+\chapter{SPEC-06 --- Render-Verify Loop \& Diagnostics}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine \; \textbf{Traces to:} D21, D19, D18. Module M5 \texttt{xenon-verify} --- the paid moat artifact: the versioned, machine-readable fidelity report.
+
+\section{Detailed responsibilities}
+\textbf{Owns:} the diagnostics taxonomy (classes, severities, escalation rules); the report schema and envelope fingerprint; the three oracles' scoring logic; repair-hint vocabulary; detector determinism. \textbf{Must not own:} detection \emph{inputs} (overflow extents come from SPEC-04; loss counts from SPEC-03; frames from SPEC-05); repair \emph{application} (hints only; the Phase-3 command layer applies); corpus governance (SPEC-20) or infrastructure (SPEC-13). \textbf{Consumes:} model (identity), resolved scene, frames (optional), reference render (optional), loss report. \textbf{Emits:} the \texttt{Report} (JSON). \textbf{Invariants:} DX-INV-1..5. \textbf{Dependents:} SPEC-07 (verify/render return it), SPEC-09 (displays it verbatim), SPEC-11 (\texttt{--json} emits it), SPEC-12 (the product), SPEC-22 (pilot metrics read it).
+
+\section{Invariants}
+DX-INV-1 (versioned schema, additive within a major); DX-INV-2 (every diagnostic addressable by ObjectId + EMU geometry); DX-INV-3 (reproducible --- pure function of inputs); DX-INV-4 (recall/FP bounded vs the adjudicated labelled corpus --- Target); DX-INV-5 (honest scoring; never claims pixel identity with PowerPoint) --- as v1.5.
+
+\section{Diagnostic class registry (normative; full)}
+The nine v0.1 classes with detection rule, default severity, and hint mapping. DX-REQ-1 (additive extension only), DX-REQ-2 (deterministic rule-based detectors), DX-REQ-8 (severity scale: error = content lost/hidden/unreadable; warning = visible but likely defective; info = advisory/provenance; escalate-only with recorded cause), DX-REQ-9 (thresholds as versioned constants: WCAG 4.5:1 / 3:1 large; min legible 9\,pt @ 96 DPI), DX-REQ-10 (reading-order derivation: placeholder-role order then spatial order), DX-REQ-11 (collision = bbox intersection with opaque upper fill over content-bearing lower) --- as v1.5, plus:
+
+\begin{longtable}{L{3.0cm} L{5.6cm} L{1.6cm} L{3.4cm}}
+\toprule
+\textbf{Class} & \textbf{Deterministic detection rule (input source)} & \textbf{Sev} & \textbf{Hint(s)} \\
+\midrule
+overflow & recorded overflow extent $>$ 0 after autofit (SPEC-04 LR-REQ-12) & error & enable\_autofit, reduce\_text, resize\_shape, adjust\_font\_size \\
+collision/occlusion & DX-REQ-11 procedural predicate (amended v1.7): content-bearing shapes sorted by z; pair (upper $u$, lower $l$) with bbox intersection $A \geq \max(0.02\cdot\mathrm{area}(l),\ 1\,\mathrm{cm}^2 = 1.296\times 10^{11}\,\mathrm{EMU}^2)$; emitted iff $u$'s effective fill is opaque, decided \emph{without media decoding}: solid fill alpha 100\%, or a picture whose \emph{header} declares no transparency (JPEG always opaque; PNG opaque iff color type lacks alpha and no tRNS; GIF opaque iff no transparency flag); opacity is tri-state, and \texttt{unknown} (undecodable header) never asserts a collision --- it emits at \emph{info} severity with \texttt{opacity:"unknown"} in the detail (App.\,K B.11). No alpha-channel rasterization in v0.1; precise occlusion is the registered upgrade. & warning & reorder\_z, move\_shape, resize\_shape \\
+off-slide & resolved rect $\cap$ slide rect $\neq$ resolved rect & error & move\_shape \\
+contrast/min-size & resolved text color vs effective background ratio $<$ DX-REQ-9 constants; or resolved size $<$ floor & warning & adjust\_color, adjust\_font\_size \\
+reading-order & z/attachment order contradicts the derived order (DX-REQ-10, procedural v1.7): candidate order = placeholder-role order (title, then body by idx, then others); spatial order = band sort --- bands seeded top-to-bottom, a shape joins the current band if vertical overlap $\geq$ 50\% of the smaller height; within a band sort by leading edge in paragraph direction (min-x LTR, descending max-x RTL) & info & reorder\_z \\
+broken-reference & dangling rel/ref (SPEC-01/03) or unresolved animation target (SPEC-08) & error & fix\_reference \\
+font-substitution & any LR-A4 outcome $\neq$ step-1/2 exact match & info & embed\_font \\
+unsupported-script & run script outside LR-REQ-10 subset & info & none \\
+unsupported-feature & construct carried opaque/approximated (SPEC-15 grid, SPEC-05 RN-REQ-1a/1b, SPEC-08 AC-REQ-4/6) & info & none \\
+\bottomrule
+\end{longtable}
+\req{DX-REQ-15}{\textbf{Effective-background computation for contrast (normative).} The background of a text run = the topmost opaque fill beneath the run's line-box rect in z-order (slide background as base); gradients sample the mean of the two nearest stops over the covered span; if no opaque fill resolves (fully transparent stack), the detector abstains and emits nothing (no guessing).}
+
+\section{Report schema}
+DX-REQ-3..5 (published versioned JSON; semver; EMU geometry) as v1.5; the full JSON Schema is Appendix E (normative), including the envelope: \texttt{schema\_version, engine\_version, input\_sha256} (IO-REQ-23), \texttt{fontset\_fingerprint} (LR-REQ-26), \texttt{platform\_triple}, \texttt{oracle\_runner\_version?}, \texttt{tolerances\_version?} (DX-REQ-13/14). Worked examples for every class are in Appendix E \S 2 (nine examples; the v1.5 overflow and font-substitution examples are two of them, unchanged).
+
+\section{The three oracles}
+Semantic / geometry / perceptual as v1.5 (preservation loss $>0$ fails hard; geometry vs known coordinates or version-pinned reference; perceptual per-class tolerances --- published artifact, versioned; runners pinned, versions recorded --- DX-REQ-6/13/14).
+
+\subsection{Calibration method (experiment defined; no results)}
+\req{DX-REQ-16}{\textbf{Perceptual comparison + calibration (amended v1.7; App.\,K B.11).} The comparison is scene-informed, not SSIM: region masks rasterized from the resolved scene classify pixels. (1) \emph{Text regions are excluded from perceptual scoring} (DX-INV-5; text fidelity is the geometry oracle's job). (2) \emph{Vector regions}: edge-tolerant exact diff --- edge mask = 1-px dilation of the reference's detected edges; off-edge pixels must match within per-channel $\Delta \leq 8/255$; on-edge pixels ignored; region fails if $>$0.1\% of off-edge pixels mismatch. (3) \emph{Image regions}: per-region RMSE $\leq 4/255$ after identical resampling. These three constants are the \emph{starting values} of \texttt{tolerances\_version} \spike{}. Calibration (Spike wk 6--9): tune against the labelled defect corpus so real defects stay above threshold and AA noise below; chosen values must yield recall $\geq$ the \S II.4 target with FP $\leq$ ceiling; publish as \texttt{tolerances\_version} 1. Owner: test lead. Decision rule: if no tolerance point satisfies both bounds for a class, that class's perceptual scoring is marked \emph{advisory} in v0.1 and the geometry oracle carries the gate --- recorded in the register. All values \pending.}
+
+\req{DX-REQ-19}{\textbf{Diagnostic identity (new v1.7).} Every diagnostic carries \texttt{diagnostic\_id} = 128-bit truncated SHA-256 of (class, object\_id, geometry quantized to a 1{,}000-EMU grid) --- a long-lived public identity stable across runs and engine patches so external systems can track findings (64 bits is too weak for this role; App.\,L \texttt{verify}). Report assembly sorts diagnostics by (slide, class, ObjectId) for determinism. Every oracle section carries \texttt{status} $\in$ \{\texttt{ran}, \texttt{not\_run}, \texttt{unavailable}, \texttt{failed}\}: with \texttt{raster:false} the perceptual section is \texttt{not\_run}, never zeroed or omitted; with no reference supplied, geometry-vs-reference is \texttt{unavailable} while procedural checks still run (partial-report rule).}
+
+\subsection{Recall/FP measurement (normative)}
+\req{DX-REQ-17}{Recall and false-positive rates are computed \emph{only} against the adjudicated labels of the SPEC-20 defect corpus (CO-REQ-7: two labellers, test-lead adjudication): recall = detected$\cap$labelled / labelled per class; FP = detected$\setminus$labelled / detected per class; aggregates are per-class first, then macro-averaged (a class-imbalanced corpus must not hide a weak detector). Confidence intervals (Wilson, 95\%) accompany every reported rate.}
+
+\section{Repair hints}
+DX-REQ-7 (hints are suggestions; M5 never mutates) and DX-REQ-12 (versioned enum: enable\_autofit, resize\_shape, move\_shape, reduce\_text, reorder\_z, adjust\_color, adjust\_font\_size, embed\_font, fix\_reference, none; per-action params schemas; additive-only; \texttt{hints\_version}) --- as v1.5, plus:
+\req{DX-REQ-18}{\textbf{Hint parameter completeness.} Every emitted hint's params must be sufficient for mechanical application through the SPEC-01 whitelist / Phase-3 command layer without re-analysis: e.g.\ \texttt{move\_shape\{dx,dy\}} in EMU computed to clear the violation with a 91{,}440 EMU (0.1'') margin; \texttt{adjust\_font\_size\{to\_centipoints\}} = the LR-A5 fitting size. A hint whose application would create a new error-severity diagnostic of another class must instead be downgraded to \texttt{none} with detail \texttt{no\_safe\_hint} (prevents repair oscillation; convergence metric, Phase 3).}
+
+\subsection{Convergence measurement (definition restated)}
+Loop = generate $\rightarrow$ verify $\rightarrow$ apply hints $\rightarrow$ re-verify. Metric: fraction of decks reaching 0 error-severity diagnostics within $\leq$3 iterations; target $\geq$80\%, floor 60\% (\S III.3 on breach); secondary: median iterations-to-clean $\leq$ 2. Measured by the harness on pilot decks; per-run ledger records. \pending.
+
+\section{Edge cases (normative outcomes)}
+\begin{longtable}{L{5.8cm} L{5.6cm} L{2.4cm}}
+\toprule
+\textbf{Case} & \textbf{Required behavior} & \textbf{Ref} \\
+\midrule
+Overflow exactly 0 EMU & no diagnostic (strict $>$) & class table \\
+Two shapes abutting (touching edges) & intersection area 0 $\Rightarrow$ no collision & DX-REQ-11 \\
+Text over image poster & contrast detector abstains (poster pixels unknown) with detail \texttt{background-indeterminate} info & DX-REQ-15 \\
+Rotated shape off-slide test & test uses the rotated bounding box & off-slide rule \\
+500 diagnostics on one slide & all emitted; report size bounded by pagination in read API only & API-REQ-17 \\
+Reference render unavailable & geometry/semantic oracles run; perceptual section absent, never zero-filled & DX-INV-5 \\
+Detector input missing (frames not rendered) & pixel-dependent detectors skipped, listed in envelope \texttt{skipped\_detectors[]} & DX-INV-5 \\
+Same defect detected by two classes & both emitted; no dedup across classes (classes are independent contracts) & DX-REQ-1 \\
+\bottomrule
+\end{longtable}
+
+\section{Security, performance}
+Report generation allocates $O(\text{diagnostics})$; detector passes are $O(n \log n)$ (sweep-line for collisions) per slide; verify-without-raster (API-REQ-2) must run within 25\% of full render time (\pending, measured Spike wk 6--9). No untrusted parsing occurs here.
+
+\section{Interfaces}
+Rust sketch as v1.5 (\texttt{verify()}, \texttt{diagnostics\_schema()}); JSON in Appendix E; CLI \texttt{xenon verify --json}; hosted \texttt{POST /v1/verify} (SPEC-12).
+
+\section{Test plan}
+\textbf{Unit:} each detector's rule vectors incl.\ every edge row; severity escalation recorded-cause check; DX-REQ-18 no-safe-hint downgrade. \textbf{Property:} random scenes $\Rightarrow$ report identical across 100 runs (DX-INV-3); shuffled detector execution order $\Rightarrow$ byte-identical report (canonical ordering: slide, class, ObjectId). \textbf{Corpus:} recall/FP vs adjudicated labels (DX-REQ-17) against \S II.4 targets; TC-OVF-1; loss counter = 0 on clean decks. \textbf{Golden:} nine per-class JSON goldens (Appendix E). \textbf{Schema stability:} 0.1-pinned consumer parses all 0.1.x. \textbf{Acceptance:} determinism of reports (Hard via DX-INV-3 within the determinism gate); recall/FP Targets; zero-silent-loss Hard via semantic oracle.
+
+\section{Requirements register \& traceability}
+DX-INV-1..5, DX-REQ-1..14 as v1.5; new DX-REQ-15..18 (\S 3, \S 5, \S 6); DX-REQ-19 (v1.7, \S 5). Traceability: taxonomy/schema/hints $\rightarrow$ D21, SDD-DX-1/2; detectors/oracles $\rightarrow$ D19, \S II.4 recall/FP; preservation $\rightarrow$ Hard; contrast/reading-order $\rightarrow$ D18; DX-INV-3 $\rightarrow$ determinism Hard. Open questions as v1.5 (tolerance calibration; labelled-corpus size; collision precision upgrade; hint expressiveness).
+
+% ================= v1.9 EXPANSION =================
+\section{Detector pseudocode (reference)}
+\textbf{DX-A1 --- overflow.}
+\begin{lstlisting}
+for shape in slide.text_shapes():
+  L = resolved_layout(shape)
+  if L.overflow.cy > 0 or L.overflow.cx > 0:     // wrap=none => cx path
+    emit(class=overflow, severity=error, geometry=shape.box_emu,
+         overflow_extent=L.overflow,
+         hint = fit_hint(L))    // fit_scale from a bounded re-bisect; or
+                                 // resize_shape alt with exact needed cy
+\end{lstlisting}
+\textbf{DX-A2 --- collision (tri-state opacity).}
+\begin{lstlisting}
+pairs = z_adjacent_overlapping_pairs(slide)      // O(n log n) band sweep
+for (lower, upper) in pairs:
+  ov = intersect_emu(lower.box, upper.box)
+  if ov.area == 0: continue
+  op = opacity_of(upper)     // known_opaque | known_transparent | unknown
+  sev = match op:
+    known_opaque      => warning (error if text fully occluded)
+    known_transparent => skip
+    unknown           => info  (declared uncertainty, DX-REQ-11)
+  emit(class=collision, severity=sev,
+       detail{occluded_by, opacity: op,
+              overlap_pct_of_lower: ov.area*100/lower.area})
+\end{lstlisting}
+\textbf{DX-A3 --- contrast (with abstention).}
+\begin{lstlisting}
+for run in slide.text_runs():
+  bg = effective_background(run)     // walk: shape fill -> group -> slide bg
+  if bg is Gradient|Image|Pattern|Unknown:
+      emit(contrast, info, detail{status:"abstained", reason:...}); continue
+  ratio_x100 = wcag_ratio(run.color, bg.color)   // integer fixed-point math
+  if ratio_x100 < threshold(run.size, run.bold): // AA table, versioned
+      emit(contrast, warning, detail{fg,bg,ratio_x100,threshold_x100,...})
+\end{lstlisting}
+Abstention is a finding, not silence --- the count of abstentions is itself reported (envelope summary), so a deck full of gradient text reads as ``unscored'', never as ``clean''.
+
+\section{Report envelope (expanded field reference)}
+\begin{lstlisting}
+{"report_version":"0.1","engine":"0.1.0",
+ "determinism_envelope":{"engine":"0.1.0","fontset_fp":"9a8b...",
+   "coverage_version":"0.1","tolerances_version":"1"},
+ "document":{"slide_count":12,"kind":"pptx","sha256":"..."},
+ "summary":{"errors":1,"warnings":4,"infos":9,"abstentions":2,
+            "truncated":false},
+ "oracles":{"semantic":{"status":"ran","findings":3},
+            "geometry":{"status":"unavailable",
+                        "reason":"no reference blobs"},
+            "perceptual":{"status":"not_run","reason":"raster:false"}},
+ "skipped_detectors":[],
+ "diagnostics":[ ... ],           // Appendix E records
+ "risk_notes":[{"kind":"activex_present","part":"..."}]}
+\end{lstlisting}
+Field rules: \texttt{sha256} of the input document always present (report-to-input binding for pipelines); \texttt{summary} counts are post-truncation actuals plus \texttt{truncated} + per-class \texttt{dropped\_counts} when A16 ceilings fire; \texttt{oracles.*.reason} is a closed enum (machine-actionable, not prose).
+
+\section{Tolerance registry mechanics}
+\texttt{tolerances-v1.json} (repo file, schema'd): per-check thresholds with units and provenance comments (WCAG citation; the $\pm$2.5\% autofit bar's spike origin; geometric epsilon 1 EMU for integer comparisons --- i.e.\ none). Version selection: request pins it; reports echo it; changing any threshold = new file version + changelog entry + re-baseline of affected goldens via the SPEC-20 flow (thresholds are goldens too). The registry test asserts: every detector consuming a threshold names its key; every key is consumed; no literal thresholds in detector code (grep-lint with red fixture).
+
+\section{Remaining detector pseudocode}
+\textbf{DX-A4 --- reading-order.}
+\begin{lstlisting}
+fn derived_order(slide) -> Vec<ObjectId>:
+  boxes = text_bearing_shapes(slide).map(resolved_box)
+  bands = []
+  for b in boxes.sorted_by(top_edge, then_stable_id):
+     match bands.last_overlapping_50pct_vertical(b):
+        Some(band) => band.push(b)
+        None       => bands.push([b])
+  for band in bands: band.sort_by(leading_edge(para_dir), then_stable_id)
+  flatten(bands)
+// finding: for each shape whose attachment index differs from derived
+// index -> reading-order info with both indices + derivation tag
+\end{lstlisting}
+\textbf{DX-A5 --- broken-reference (consolidated walker).} One pass over: rels (dangling targets, external media modes), timing targets (spid resolution), hyperlink rels, notes-slide links, layout/master links --- each miss emits with its \texttt{mode} enum; the walker is the \emph{only} place broken-ness is decided (detectors elsewhere consume its output --- one definition of ``broken'').
+\textbf{DX-A6 --- duplicate-id.} Emitted during lift (the reader knows first); the detector pass only aggregates per-slide counts into the summary --- an example of a diagnostic whose detection site is upstream but whose reporting contract lives here (the taxonomy is about the report, not about which module noticed).
+
+\section{Report field dictionary (envelope, exhaustive)}
+\begin{center}
+\begin{tabular}{@{}lllL{5.6cm}@{}}
+\toprule
+Field & Type & Null? & Semantics \\
+\midrule
+report\_version & const string & no & schema id; consumers dispatch on it \\
+engine & semver string & no & producing engine \\
+determinism\_envelope & object & no & the quadruple; byte-equality precondition \\
+document.slide\_count & int & no & post-parse count \\
+document.kind & enum & no & pptx/ppsx/potx/pptm \\
+document.sha256 & hex string & no & input binding \\
+summary.errors/warnings/infos & int & no & post-truncation counts \\
+summary.abstentions & int & no & declared-uncertainty count \\
+summary.truncated & bool & no & any ceiling fired \\
+summary.dropped\_counts & object & when truncated & per-class drops \\
+oracles.\{semantic,geometry,perceptual\}.status & enum(4) & no & ran / not\_run / unavailable / failed \\
+oracles.*.reason & enum & when not ran & machine-actionable cause \\
+oracles.*.findings & int & when ran & count feeding diagnostics[] \\
+skipped\_detectors & string[] & no (may be empty) & \texttt{checks} filtering record \\
+diagnostics & Diag[] & no & Appendix E records, stable order \\
+risk\_notes & object[] & no (may be empty) & presence facts (ActiveX etc.) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Nullability discipline: fields are either always present or present-under-a-stated-condition --- no ``sometimes, informally''; the schema encodes each condition with \texttt{if/then} clauses, and the examples in Appendices D--F collectively exercise every conditional branch (the schema-coverage test counts them).
+
+\section{Report assembly order (normative)}
+Diagnostics sort: (slide, band-sorted object order, class enum order, diagnostic\_id) --- fully deterministic, documented so report diffs are meaningful; the \texttt{summary} block carries the severity counts and per-class \texttt{dropped\_counts} with \texttt{truncated} per A16 ceilings; \texttt{skipped\_detectors[]} from check filtering; oracle sections appended in fixed order (semantic, geometry, perceptual). Report JSON is emitted via the canonical serializer (sorted keys where order isn't semantic, fixed number formatting) --- byte-stable by construction, which is what report goldens actually pin.
+
+\section{Hint applicability map (frozen-op join)}
+\begin{center}
+\begin{tabular}{@{}L{3.4cm}L{4.4cm}L{5.0cm}@{}}
+\toprule
+Hint action & Maps to frozen op? & Notes \\
+\midrule
+resize\_shape & yes: set\_shape\_transform & params carry the exact ext\_emu \\
+reduce\_text & no (advisory) & agents route to humans/LLM; params carry fit\_scale\_thousandths for context \\
+reorder\_z & no in v0.1 (op not in frozen set) & recorded as candidate for the first op-set RFC; hint still emitted (UI can act) \\
+move\_shape & yes: set\_shape\_transform & off\_emu params \\
+substitute\_font & no (advisory) & requires asset decisions outside engine scope \\
+\bottomrule
+\end{tabular}
+\end{center}
+The map is machine-emitted with the schemas so agent authors never guess which hints are mechanically actionable (DX-REQ-18's completeness test walks it).
+
+\section{Semantic-oracle check enumeration (the 42)}
+The semantic oracle's check list (each: id, assertion, on-failure classification). These are structural truths checkable without any reference render --- the ``cheap oracle'' tier:
+\begin{center}
+\begin{tabular}{@{}L{2.2cm}L{7.2cm}L{3.4cm}@{}}
+\toprule
+Check & Asserts & Failure class \\
+\midrule
+sem-01..04 & every slide id in sldIdLst resolves; layout chain resolves; master chain resolves; notes link resolves & broken-reference \\
+sem-05..07 & every rel target of role image/media/font exists or is external-mode; no self-rels on roots; ct entries parse & broken-reference / invalid-value \\
+sem-08..10 & every placeholder idx unique per slide; ph types legal enum; orphan placeholders flagged & placeholder-orphan \\
+sem-11..13 & cNvPr ids unique per part (else :dup path taken); names non-nil; shape tree depth $\leq$ ceiling & duplicate-id / invalid-value \\
+sem-14..17 & xfrm extents non-negative; rot in range; group child spaces non-degenerate (chExt $>$ 0 when children exist); flip flags boolean-form & invalid-value \\
+sem-18..21 & run sz in [100, 40000] centipt else clamp+diagnose; spc bounded; baseline pct bounded; lvl in 0..8 & invalid-value \\
+sem-22..24 & color hex parses; alpha/percent params in range; scheme names legal & invalid-value \\
+sem-25..27 & bullet autonum startAt $\geq$ 1; buSzPct bounded; tab positions ascending after sort (dup positions collapsed + note) & invalid-value \\
+sem-28..30 & autofit scales in [1000, 100000]; lnSpcReduction bounded; spAutoFit and normAutofit not both present (first wins + diagnose) & invalid-value / autofit-mismatch \\
+sem-31..33 & timing spid targets resolve; cond event targets resolve; repeat/dur value forms legal & broken-reference (timing) \\
+sem-34..36 & media rels have parts or external mode; poster blips resolve; fntdata parts parse headers within ceilings & broken-reference / unsupported \\
+sem-37..39 & theme clrMap complete; clrMapOvr wellformed; fontScheme slots present & invalid-value \\
+sem-40..42 & notes/handout masters wellformed where present; sldSz within EMU sanity bounds; presentation-level defaultTextStyle parses & invalid-value \\
+\bottomrule
+\end{tabular}
+\end{center}
+The count (42) is the frozen 0.1 set; additions are additive (43+) with schema minor bumps; a check is never deleted within 0.x (consumers may key on ids). Every check has a triggering fixture (the semantic red-battery) --- a check without a fixture that can fail is untested code masquerading as assurance.
+
+\section{Perceptual oracle protocol (DX third tier, expanded)}
+Scope discipline first: the perceptual oracle compares \emph{engine renders to caller-supplied reference renders}; it never claims to measure human perception --- naming honesty (the metric is structural-similarity-class, and the report says which). Protocol: (1) reference blobs attach by slide-index naming (API-REQ-28); missing slides mark those comparisons \texttt{unavailable}, never fail; (2) both images normalized to the comparison space (reference downscaled or engine re-rendered at reference size --- re-render preferred when within pixel caps, recorded which); (3) per-slide score = the pinned metric (tolerances registry names it + version) computed in integer/fixed-point; (4) verdict bands from the registry (pass / review / fail); ``review'' is a first-class outcome routed to human eyes --- a two-band metric would hide exactly the interesting cases; (5) per-slide difference heat-map is \emph{producible on demand} (CLI flag) but not embedded in reports (size discipline; A16 interaction). What this oracle is for, stated plainly: catching gross regressions and integration mistakes (wrong slide, wrong scale, missing shapes) cheaply --- fine-grained fidelity claims live with the geometry oracle and the capture program, not here. The protocol's calibration fixtures include deliberate mismatches (shifted, recolored, missing-shape references) pinning band boundaries.
+
+\section{Geometry oracle protocol (second tier, expanded)}
+Compares engine-resolved geometry against \emph{reference geometry} when the caller supplies it (reference blobs of kind \texttt{geometry:*}: JSON files of per-shape expected device boxes, typically produced by the capture harness's measurement pass or by a partner's own known-good pipeline). Protocol: match shapes by ObjectId (the reference producer uses \texttt{xenon inspect} addressing --- the addressing surface's third job); per-shape delta = component-wise EMU difference; verdict per shape from the tolerance registry (\texttt{geometry\_epsilon\_emu}, default 0 --- integer geometry means exact is the default expectation; a nonzero epsilon is for references measured from pixels, where the reference's own noise floor applies, stated in the reference file's \texttt{measurement\_noise\_emu} field and honored as max(epsilon, noise)); unmatched reference ids and unmatched engine shapes both list in the section (asymmetric absence is a finding, not an error). The section's \texttt{status:"unavailable"} reason vocabulary: \texttt{no\_reference\_blobs}, \texttt{reference\_parse\_failed} (with the parse error surfaced --- a broken reference is the caller's artifact and gets told plainly), \texttt{addressing\_version\_mismatch} (reference built against a different engine's ids).
+
+\section{Hint parameter dictionaries (per action)}
+\texttt{resize\_shape}: \texttt{\{cy\}} or \texttt{\{cx\}} or both (EMU; the exact post-fix extent --- computed, not heuristic: overflow extent added to the current box plus the inset delta); optionally \texttt{preserve\_aspect:false} marker when the computed fix breaks aspect (UIs may want to warn). \texttt{move\_shape}: \texttt{\{off\_emu\}} (collision resolution candidate placement --- present only when a collision-free translation $\leq$ 1 inch exists; the search is a documented grid probe, not an optimizer, and says so). \texttt{reduce\_text}: \texttt{\{fit\_scale\_thousandths\}} + optional \texttt{alt[]} (the mechanical alternatives, each a full hint object --- App F's example consumes \texttt{alt[0]}). \texttt{reorder\_z}: \texttt{\{above\}} (ObjectId to place above). \texttt{substitute\_font}: \texttt{\{requested, candidates[]\}} (bundled families covering the missing codepoints, ranked by the fallback scorer --- advisory because installing/licensing fonts is a human decision). Dictionary rule: params are \emph{sufficient to act without re-deriving} --- a hint whose consumer must recompute the fix is a finding, not a hint (DX-REQ-18's actionability bar, made concrete).
+
+\section{Report size accounting (A16 mechanics)}
+The ceilings' interaction, precisely: per-class cap applies first (10k default), then the total cap (50k); truncation drops \emph{lowest severity first, then highest slide index first} within a class (documented order so truncated reports are deterministic --- same input, same truncation, or the report goldens couldn't exist for hostile fixtures); \texttt{summary} counts are pre-truncation truths with \texttt{dropped\_counts} per class (the report never miscounts what it saw --- it discloses what it couldn't carry); \texttt{diagnostic\_id}s of dropped records are \emph{not} listed (that would be the size problem again) but the per-class drop counts + deterministic order mean a consumer can re-run with a class filter to retrieve any truncated class in full (\texttt{checks:[class]} + the per-class cap = the paging strategy for pathological decks, documented as the pattern). Size math for planners: a worst-case record $\approx$ 700 bytes canonical; 50k records $\approx$ 35\,MB --- the cap exists so hosted response sizes and viewer memory have a ceiling to design against, and the number is in the limits profile like every other ceiling.
+
+\section{Detector performance contract}
+Detectors run inside verify's budget, so they carry their own discipline: each detector declares its complexity class against slide inputs (per-shape linear; the collision sweep's n log n; contrast's per-run constant) in the detector registry --- and the generated-slide stress fixtures (10k shapes, 65k runs --- the ceiling-derived worst cases) assert wall-clock linearity empirically per detector (a detector whose stress-time curve bends is a review finding before it's a customer finding); detectors allocate from the report arena only (no per-detector caches --- statelessness is both the purity rule and the memory rule); a detector exceeding its stress budget doesn't ship until it fits or its class is re-declared with the budget row adjusted \emph{visibly}. The contract exists because verify is the product's hot path and ``add a detector'' is the roadmap's favorite verb --- the marginal cost of detector N must stay boring, and the stress suite is what keeps the adjective earned.

@@ -1,0 +1,8 @@
+[package]
+name = "xenon-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# TODO(W2, SPEC-07): crate-type = ["staticlib", "cdylib"] once symbols exist.

@@ -1,0 +1,88 @@
+\chapter{SPEC-14 --- Security Model \& Untrusted-Input Hardening (new in v1.6)}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} security reviewer + engine \; \textbf{Traces to:} D2 (untrusted documents by design), D14 (media parsing surface), D3 (supply chain via SPEC-18), SDD robustness posture. This spec owns the \emph{model}: threats, abuse cases, the binding of scattered per-module mechanisms into one enforced envelope, and the security test matrix. Appendix H is the full threat model; module specs own their local mechanisms and cite the SEC-REQ ids below.
+
+\section{Threat model (summary; full: Appendix H)}
+\textbf{Assets:} the embedding host process (memory safety, availability); the user's document bytes (integrity --- zero silent loss); hosted tenants' data (confidentiality, isolation); the build/release chain (SPEC-18). \textbf{Attackers:} (T1) a hostile \texttt{.pptx} author (the primary case --- every deck is untrusted); (T2) a hostile hosted-service tenant; (T3) a network attacker against the hosted service; (T4) a supply-chain attacker (owned by SPEC-18/REL-*). \textbf{Trust boundaries:} bytes$\rightarrow$engine (SPEC-03); engine$\rightarrow$embedding (SPEC-07 ABI/WASM); tenant$\rightarrow$service (SPEC-12); service$\rightarrow$worker sandbox.
+
+\section{Abuse cases (normative test families)}
+A1 decompression bomb (ratio/total/parts); A2 XML entity expansion / billion-laughs / external entities; A3 path traversal via member names; A4 relationship-graph cycles/dangles/duplicates at scale; A5 depth bombs (element nesting, group nesting, clip nesting, timing nesting); A6 macro payloads (\texttt{.pptm} VBA); A7 hostile embedded fonts; A8 hostile media/metafile bytes (EMF/WMF/SVG/raster); A9 hostile OLE/embedded objects; A10 resource-ceiling probing (allocation storms); A11 cross-tenant probing (hosted); A12 result/URL guessing (hosted); A13 malformed API arguments across FFI/WASM. Each maps to at least one fuzz target or red-team fixture in \S 8.
+
+\section{Requirements}
+\req{SEC-REQ-1}{\textbf{Untrusted-by-default.} Every input byte stream is treated as hostile; all parsing runs under the resource ceilings of IO-A2 (total inflated, per-part ratio, part count) and the per-operation limits of API-REQ-19; hosted profiles configure strictly tighter ceilings (HV-REQ-2). Declared sizes are never trusted (counter-enforced).}
+\req{SEC-REQ-2}{\textbf{XML parser hardening.} The XML stack must: reject DTDs entirely; perform no entity expansion beyond the five built-ins; never resolve external entities or schemas; enforce ceilings on nesting depth (256), attribute count per element (1{,}024), name/attribute-value length (1\,MiB), and total nodes per part (SPEC-01 DM-REQ-19 ceiling); violations $\Rightarrow$ malformed-part handling (retain bytes, skip lift, diagnose), never process-level failure.}
+\req{SEC-REQ-3}{\textbf{Path traversal prevention.} OPC part names are normalized and validated (no \texttt{.}/\texttt{..} segments, no drive/UNC forms, no backslash acceptance as separator); invalid names are quarantined (bytes preserved for round-trip, name never used as any filesystem path); the engine never derives filesystem paths from package content anywhere (CLI output paths come only from user arguments).}
+\req{SEC-REQ-4}{\textbf{No network, ever (engine).} The engine performs no network I/O under any input; external relationship targets are recorded verbatim and never dereferenced; the CLI inherits this (CLI-REQ-5); the hosted \emph{service} has network only at its HTTP edge --- workers have no egress (HV-REQ-10).}
+\req{SEC-REQ-5}{\textbf{Encrypted-input fail-closed.} CFB envelopes are detected (IO-A3) and refused with \texttt{E\_ENCRYPTED}; no password attempt, no partial parse of encrypted streams.}
+\req{SEC-REQ-6}{\textbf{Macro non-execution.} VBA and any executable content are preserved verbatim as opaque parts and never interpreted, compiled, or executed by any tier, in any configuration --- there is no execution engine to misconfigure.}
+\req{SEC-REQ-7}{\textbf{Structural ceilings (shared).} Depth ceiling 256 and element/count ceilings apply uniformly to shape trees (DM-A2), clip stacks (SPEC-05), timing trees (SPEC-08), and XML nesting (SEC-REQ-2); breach behavior is always: bound the work, keep the bytes, diagnose --- never unbounded recursion, never silent truncation of the \emph{file}.}
+\req{SEC-REQ-8}{\textbf{Font parsing containment.} Font binaries (embedded or bundled) are parsed only by the vetted rasterizer stack pinned in SPEC-05/RN-REQ-13; that stack is a standing fuzz target (\S 8) with sanitizer builds; fsType rights are honored before load (LR-REQ-30); a font that fails safe parsing is skipped with \texttt{font-substitution} + detail, never partially loaded.}
+\req{SEC-REQ-9}{\textbf{Media/metafile non-decoding (tier 1).} Raster/vector/media bytes are never decoded in v0.x beyond what SPEC-17 explicitly allows (poster frames \emph{not} decoded --- placeholder geometry only; SVG/EMF/WMF carried opaque); any future decoder is added only behind the SPEC-17 policy + a sandboxed, fuzzed pathway, reviewed against this spec. The single v0.1 exception: the collision detector's fixed-size image-\emph{header} inspection (JPEG/PNG/GIF transparency flags; no pixel decode), which is itself a fuzz target under SEC-REQ-12.}
+\req{SEC-REQ-10}{\textbf{Hosted isolation binding.} The service must satisfy HV-REQ-7/9/10/12; the worker sandbox provides: no egress, read-only code, ephemeral wiped workspace, CPU/memory/time ceilings, and non-persistence of tenant bytes beyond retention (HV-REQ-3). The sandbox mechanism is the registered empirical item resolved by the \S 9 experiment.}
+\req{SEC-REQ-11}{\textbf{Safe failure behavior.} No input may cause: a panic/abort escaping the API boundary (API-REQ-20), a torn output file (CLI timeout semantics), an engine left in an invalid state (API-INV-5), or a diagnostic-free content drop (zero-silent-loss). ``Fail closed, report honestly'' is the uniform posture.}
+\req{SEC-REQ-12}{\textbf{Security test matrix (standing).} CI runs, per merge: the A1--A13 red-team fixture suite + short fuzz on changed parser targets; nightly: long-run coverage-guided fuzzing on all targets (ZIP layer; OPC rels; XML; theme; timing; font stack; manifest/schema parsers; FFI argument surface; hosted request decoder; the image-header sniffers) with sanitizers on native; release: full matrix + the SPEC-12 isolation suite. Every fuzz crash gets a minimized reproducer promoted to the corpus (SPEC-20 promotion pipeline). Zero known crashers is a release gate (Hard).}
+
+\section{Safe-failure semantics per boundary}
+Native: \texttt{catch\_unwind} at the ABI $\Rightarrow$ \texttt{E\_INTERNAL}, handle poisoned. WASM: trap containment and recovery per API-REQ-11 (worker rebuild + applied-transaction replay; invalidation only on replay failure); the viewer's user-facing behavior per SPEC-09 VV-REQ-11. CLI: exit 2 + \texttt{E\_*}; partial outputs removed. Hosted: worker failure $\Rightarrow$ job failed with mapped code; sandbox recycled; no retry with relaxed limits.
+
+\section{Edge cases}
+Deck that is simultaneously a valid ZIP and a valid CFB polyglot (CFB signature wins --- fail closed E\_ENCRYPTED); ZIP with 65{,}537 parts (E\_RESOURCE pre-inflate); XML with $10^6$ attributes on one element (malformed-part path); embedded font that is itself a ZIP bomb (font stack size ceiling: faces $>$ 32\,MiB skipped + diagnostic); hosted job submitting the service's own URL as ``external target'' (irrelevant: never fetched).
+
+\section{Security review process}
+The security reviewer signs off: this spec, SPEC-12, Appendix H, and any change touching a parser or boundary (SPEC-21 review rules tag such PRs \texttt{security-review-required}). Residual risks are recorded in Appendix H \S 5 with owner + revisit date --- an empty residual-risk list is treated as an audit failure (honesty rule).
+
+\section{Test plan \& acceptance}
+The \S 3 requirements each bind to: red-team fixtures (A1--A13), fuzz targets (SEC-REQ-12 list), sanitizer builds, and the isolation suite. \textbf{Acceptance:} zero crashers/hangs at release (Hard); red-team suite green per merge; residual-risk register current at each release sign-off.
+
+\section{Sandbox mechanism experiment (registered; no result claimed)}
+Candidates: (a) container + seccomp/AppArmor profile, (b) gVisor-class user-space kernel, (c) microVM (Firecracker-class), (d) WASM-only worker. Metrics: cold start, per-job overhead, isolation strength vs the A11 suite, operational complexity. Threshold: isolation suite green + cold start $\leq$2\,s + overhead $\leq$15\%. Owner: security reviewer + service eng. Decision rule: strongest isolation meeting the thresholds wins; ties break toward operational simplicity. Resolves at Phase-2 entry. \pending
+
+\section{Traceability}
+SEC-REQ-1/2/3/5 $\rightarrow$ SPEC-03 (IO-A2/A3, quarantine, parser); SEC-REQ-6 $\rightarrow$ IO-REQ-19/D2; SEC-REQ-7 $\rightarrow$ DM-REQ-19, SPEC-05/08 ceilings; SEC-REQ-8 $\rightarrow$ RN-REQ-13, LR-REQ-30; SEC-REQ-9 $\rightarrow$ SPEC-17, D14; SEC-REQ-10 $\rightarrow$ SPEC-12; SEC-REQ-11 $\rightarrow$ API-REQ-20/INV-5, zero-silent-loss Hard; SEC-REQ-12 $\rightarrow$ D19 fuzz architecture, release gates. Open questions: sanitizer coverage on Windows CI; fuzz-time budget split across targets; whether A9 (OLE) needs fixtures before any OLE lifting exists (currently opaque $\Rightarrow$ low priority, revisited when SPEC-15 grid changes).
+
+% ================= v1.9 EXPANSION =================
+\section{Ceiling quick-reference (consolidated)}
+\begin{center}
+\begin{tabular}{@{}L{5.4cm}L{3.2cm}L{4.2cm}@{}}
+\toprule
+Ceiling & Default & Error detail keys \\
+\midrule
+container bytes & 512\,MB & \texttt{max\_container\_bytes} \\
+part count & 10{,}000 & \texttt{max\_parts} \\
+single part bytes (inflated) & 256\,MB & \texttt{max\_part\_bytes} \\
+decompression ratio & 200$\times$ & \texttt{max\_ratio} \\
+XML depth & 256 & \texttt{max\_xml\_depth} \\
+XML attrs per element & 1{,}024 & \texttt{max\_attrs} \\
+XML name length & 4\,KB & \texttt{max\_name\_len} \\
+content-types entries & 65{,}536 & \texttt{max\_ct\_entries} \\
+rels per part & 65{,}536 & \texttt{max\_rels} \\
+slides & 10{,}000 & \texttt{max\_slides} \\
+shapes per slide & 100{,}000 & \texttt{max\_shapes} \\
+paragraph runs & 65{,}536 & \texttt{max\_runs} \\
+font face bytes & 32\,MB & \texttt{max\_font\_bytes} \\
+render pixels & 16384$^2$ edge / 2\textsuperscript{28} area & \texttt{pixel\_cap} \\
+transaction ops & 10{,}000 & \texttt{max\_txn\_ops} \\
+diagnostics total / per class & 100k / 10k & \texttt{diag\_ceiling} (+\texttt{truncated}) \\
+group nesting & 64 & \texttt{max\_group\_depth} \\
+guide-formula evaluations per shape & 65{,}536 & \texttt{max\_guides} (cycle guard) \\
+\bottomrule
+\end{tabular}
+\end{center}
+All defaults are the \texttt{default} limits profile's values --- reviewable constants in one file (\texttt{limits.rs} with the profile TOMLs), every one reachable by a rejection test in the limit matrix, every rejection naming its key (the table's third column is asserted by tests, not aspiration). Hosted profiles tighten, never loosen (HV-REQ-2).
+\section{Sanitizer \& fuzz operations detail}
+Fuzz targets (structure-aware): \texttt{fuzz\_zip} (container grammar mutator), \texttt{fuzz\_xml} (element-tree mutator seeded from corpus parts), \texttt{fuzz\_font} (face tables), \texttt{fuzz\_options} (API JSON), \texttt{fuzz\_txn} (transaction JSON), \texttt{fuzz\_sniff} (image headers). Each: ASan+UBSan build, 24h weekly soak, corpus minimized and committed (fuzz corpora are versioned test assets), crash dedup by stack hash, auto-filed issues with the reproducer attached, SLO: crasher triage 48h (the SPEC-20 rule applied to security inputs). Miri runs on \texttt{unsafe}-containing modules per PR touching them (fast subset) + nightly (full).
+
+\section{Panic-freedom argument (structured)}
+The no-panic posture on hostile input decomposes into: (a) no \texttt{unwrap/expect/indexing} in parse paths (clippy deny-list, ARCH-REQ-18 extension, red fixtures); (b) arithmetic: checked or widened at every site handling document-derived integers (i128 products in the preset evaluator; \texttt{checked\_mul} elsewhere; overflow = \texttt{E\_MALFORMED\_REQUIRED} or clamp-with-diagnostic per site table); (c) allocation: ceilings precede allocation proportional to untrusted values; (d) the fuzz program (SEC-REQ-12) as the empirical check on (a)--(c); and (e) \texttt{catch\_unwind} at the API boundary as the last line --- whose activation is always a bug (E\_INTERNAL + poison), never a handling strategy. The site table for (b) --- which overflow sites clamp vs reject --- is a repository artifact reviewed with the same weight as the error catalog (a clamp is a semantic decision, not a convenience).
+
+\section{Fuzz seed-corpus policy}
+Seeds per target: minimized fixture parts (never whole wild decks --- rights + size), every historical crasher (minimized, named for its issue), and structure-aware dictionary files (ZIP magic numbers, OOXML element vocabulary) checked in beside the target. Corpus hygiene: cmin quarterly; growth without coverage gain is pruned; a seed nobody can trace to an issue or a fixture is deleted (same explain-it-or-lose-it bar as fixtures). Cross-pollination rule: a crasher found by \texttt{fuzz\_xml} whose trigger survives in a full-document context gets a document-level fixture too --- unit-level fuzz findings must be checked for reachability from real input, and \emph{reachable} ones are security findings with the 48\,h SLO while unreachable ones are hardening notes (severity honesty; not every fuzz crash is a CVE and inflating them would burn the triage budget the real ones need).
+
+\section{Limits-profile merge \& hosted diff}
+Merge order (deterministic, documented): built-in defaults $\leftarrow$ named profile file $\leftarrow$ per-call \texttt{options.limits} overrides; each layer may only \emph{tighten} unless the loaded profile carries \texttt{trusted = true} (file-system trust delegation --- an explicit, greppable marker; the hosted loader refuses trusted profiles outright, HV-REQ-2). Conflicts inside one layer are schema-impossible (flat key space). The hosted tier's shipped profile diffs from library defaults on exactly these rows (published, because integrators comparing local-vs-hosted behavior deserve the diff as a table, not a surprise): container bytes 512$\rightarrow$100\,MB (sync) / 512\,MB (jobs), slides 10{,}000$\rightarrow$2{,}000, pixel cap unchanged, wall-clock added (absent locally --- libraries don't own clocks, services do: 120\,s default per job), txn ops unchanged. The wall-clock row is the interesting one: it exists only above the engine (the engine's cancellation is the mechanism; the deadline is service policy) --- the layering shows the D20 tiering carrying through even to timeouts.
+
+\section{Memory accounting model (what the ceilings actually bound)}
+The engine's peak memory decomposes, per the accounting the \S II.4 budget rows measure: retained baseline (raw parts --- bounded by package ceiling; the round-trip design's standing cost, stated: fidelity buys byte-identity with bytes); model (typically 2--4$\times$ the XML of modeled parts in the design estimate \pending{} measure at Phase-1 gate --- the multiplier is a report row, not a promise); per-slide transients (resolved layout + scene: bounded by shapes/paras ceilings; freed per the sidecar policy under memory pressure? no --- v0.1 sidecars persist for the engine lifetime, cache eviction is a recorded non-feature: eviction policies are nondeterminism vectors for \emph{timing-dependent} bugs, and the ceilings already bound the worst case; revisit trigger: a pilot deck class where persistent sidecars dominate); raster target (pixel cap $\times$ 4 bytes + tile scratch); transaction undo (op-count-bounded). The accounting's purpose: when the budget row regresses, the flame (B.39) is attributed against these buckets --- ``model grew'' vs ``a sidecar leaked'' are different bugs, and the bucket vocabulary is shared between the budget harness and this paragraph so the conversation has nouns.
+
+\section{Sandbox mechanism experiment (protocol detail)}
+The registered Phase-3 experiment (no result claimed; this is the protocol): candidates --- (A) container-per-job (gVisor-class runtime), (B) microVM-per-job (Firecracker-class), (C) process + seccomp-strict profile. Measured per candidate on the reference job mix: cold-start overhead added to P50/P95 job latency; steady-state memory per concurrent job; the isolation acceptance suite (all four properties must pass --- a candidate failing any is out regardless of speed, the gate before the race); operational surface (patch cadence of the isolation layer itself --- a dependency's CVE velocity is a cost); escape-hatch auditability (can the break-glass path be logged at the same fidelity). Decision rule, pre-registered: cheapest candidate passing isolation + operations bars wins; a tie within 10\% on latency breaks toward the smaller attack surface (C loses ties by construction --- seccomp profiles are the largest surface to maintain; it competes on being dramatically cheaper or not at all). The experiment's fixtures and load scripts are committed with the protocol --- Phase 3 runs it, the ledger records it, and the hosted tier's isolation section cites the ledger entry thereafter (HV-REQ-9's mechanism-agnostic wording exists precisely so this experiment can settle it with evidence).

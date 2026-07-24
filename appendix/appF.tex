@@ -1,0 +1,499 @@
+\chapter{Public API Reference (summary)}
+
+Amended v1.7: the authoritative contract per function is Appendix~L (C.2--C.4); this appendix pins the v0.1 surface shape for completeness audits. The generated reference (rustdoc / \texttt{include/xenon.h} / \texttt{.d.ts}) is authoritative per release and CI-diffed against Appendix~L.
+
+\section{Rust (\texttt{xenon-core})}
+\begin{lstlisting}
+pub struct Engine { /* opaque */ }        // Send, !Sync
+pub fn version() -> &'static str;         // "xenon-core X.Y.Z"
+pub fn schema_versions() -> String;       // JSON: report/IR/ModelView/changeset
+
+impl Engine {
+  pub fn open(blobs: &[Blob], opts_json: &str) -> Result<Engine, XnError>;
+  //   Blob { name: &str, bytes: &[u8] }; blobs[0].name == "document"
+  pub fn cancel_handle(&self) -> CancelHandle;  // Clone + Send epoch token
+  pub fn slide_count(&self) -> u32;
+  pub fn slide_size_emu(&self) -> (i64, i64);
+  pub fn model_view(&mut self, query_json: &str) -> Result<String, XnError>;
+  pub fn render_png(&mut self, slide: u32, opts_json: &str)
+      -> Result<Vec<u8>, XnError>;
+  pub fn thumbnail_png(&mut self, slide: u32, opts_json: &str)
+      -> Result<Vec<u8>, XnError>;
+  pub fn verify(&mut self, opts_json: &str) -> Result<String, XnError>;
+  pub fn compile_timeline(&mut self, slide: u32) -> Result<String, XnError>;
+  pub fn apply_transaction(&mut self, txn_json: &str)
+      -> Result<String, XnError>;
+  pub fn last_changeset(&self) -> String;
+  pub fn reset_mutations(&mut self) -> Result<(), XnError>;
+  pub fn serialize(&mut self) -> Result<(Vec<u8>, String), XnError>;
+}
+// Errors: the Appendix-D frozen catalog. Limits fixed at open (engine-wide).
+\end{lstlisting}
+
+\section{C ABI (\texttt{include/xenon.h} --- the frozen fourteen symbols)}
+\begin{lstlisting}
+typedef uint64_t XnHandle;   /* (slot:u32 << 32) | generation:u32 */
+typedef struct { uint8_t* ptr; size_t len; size_t cap; } XnBuf;
+typedef struct { const char* name; size_t name_len;
+                 const uint8_t* bytes; size_t len; } XnBlob;
+
+int32_t xn_get_library_info(XnBuf* out);   /* pre-open version handshake */
+int32_t xn_open(const XnBlob* blobs, size_t n_blobs,
+                const char* opts_json, XnHandle* out);
+int32_t xn_take_last_error(XnHandle h_or_0, XnBuf* out);
+int32_t xn_close(XnHandle h);
+int32_t xn_cancel(XnHandle h);  /* increments the slot's cancel epoch */
+int32_t xn_slide_count(XnHandle h, uint32_t* out);
+int32_t xn_model_view(XnHandle h, const char* query_json, XnBuf* out);
+int32_t xn_render_png(XnHandle h, uint32_t slide,
+                      const char* opts_json, XnBuf* out);
+int32_t xn_verify(XnHandle h, const char* opts_json, XnBuf* out);
+int32_t xn_compile_timeline(XnHandle h, uint32_t slide, XnBuf* out);
+int32_t xn_apply_transaction(XnHandle h, const char* txn_json, XnBuf* out);
+int32_t xn_last_changeset(XnHandle h, XnBuf* out);
+int32_t xn_serialize(XnHandle h, XnBuf* out_pptx, XnBuf* out_loss);
+void    xn_free_buf(XnBuf b);
+\end{lstlisting}
+Thumbnail rides through \texttt{xn\_render\_png} options; slide size, version, and schema versions through the \texttt{"meta"} query of \texttt{xn\_model\_view} (with \texttt{xn\_get\_library\_info} as the pre-open handshake); \texttt{reset\_mutations} through the \texttt{reset\_all} op. Capability parity, not method-for-method parity (App.\,L C.3). Buffers per API-REQ-21 (callee-allocated; \texttt{xn\_free\_buf} only; zeroed-buffer free is a no-op). The header carries version macros, per-platform export/calling-convention macros, \texttt{extern "C"} guards, and static layout assertions; compiling under C99 and C++ is a CI gate.
+
+\section{WASM / TypeScript (npm \texttt{@xenon/engine})}
+\texttt{wasm-bindgen} class with capability parity to the Rust surface; byte results are bindgen-copied \texttt{Uint8Array}s, JSON results are strings; \textbf{zero-copy views are banned}. Normative browser architecture: engine in a Web Worker; cancellation primary = SharedArrayBuffer epoch + \texttt{Atomics.add} read at poll points (cross-origin isolated), fallback = chunked one-slide-per-turn with between-chunk cancel (capability reported); protocol \texttt{call/cancel/result/progress}, monotone u32 ids; trap containment = worker rebuilds from retained blobs and replays the applied-transaction log. Node runs the class directly. The \texttt{.d.ts} and worker-protocol schema are checked in and CI-diffed (App.\,L C.4).
+
+\section{CLI}
+SPEC-11 \S 2 (open / verify / render / thumbnails / read / timeline / serialize / schema / version; global flags; exit codes 0/1/2); \texttt{--json} documents are exactly the published schemas; the CLI wraps the per-slide API in its render loop.
+
+\section{Hosted HTTP}
+SPEC-12 \S 3: \texttt{POST /v1/verify}, \texttt{POST /v1/render}, \texttt{POST /v1/jobs}, \texttt{GET/DELETE /v1/jobs/\{id\}}, \texttt{GET /v1/schemas/\{kind\}}, \texttt{GET /v1/version}; bearer auth; error mapping per Appendix~D.
+
+\section{Version negotiation}
+\texttt{xn\_get\_library\_info} / \texttt{version()} + \texttt{schema\_versions()} return \{API major/minor, engine semver, report/ModelView/IR/changeset schema versions\}; consumers select via query/option fields; unsupported requests answer \texttt{E\_QUERY}/\texttt{E\_INVALID\_ARG} with the supported list in the error detail (App.\,L C.1 error records).
+
+\section{Complete worked programs (v1.9)}
+\subsection{Rust: verify-and-repair loop (the agent pattern)}
+\begin{lstlisting}
+use xenon_core::{Engine, Blob};
+
+fn verify_and_fix(deck: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut eng = Engine::open(
+        &[Blob { name: "document", bytes: deck }], "{}")?;
+    for round in 0..3 {                     // bounded repair loop
+        let report: serde_json::Value =
+            serde_json::from_str(&eng.verify(r#"{"raster":false}"#)?)?;
+        let fixable: Vec<_> = report["diagnostics"].as_array().unwrap()
+            .iter()
+            .filter(|d| d["severity"] == "error")
+            .filter_map(|d| hint_to_op(d))  // only ops in the frozen set
+            .collect();
+        if fixable.is_empty() { break; }
+        let txn = serde_json::json!({ "ops": fixable }).to_string();
+        match eng.apply_transaction(&txn) {
+            Ok(_) => continue,              // re-verify next round
+            Err(e) if e.code() == 8 => {    // E_MUTATION_REJECTED:
+                log::warn!("txn rejected: {}", e.record()); break;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let (bytes, loss) = eng.serialize()?;   // E_SERIALIZE => no bytes
+    debug_assert!(serde_json::from_str::<serde_json::Value>(&loss)?
+        ["unexplained"].as_array().unwrap().is_empty());
+    Ok(bytes)
+}
+
+fn hint_to_op(d: &serde_json::Value) -> Option<serde_json::Value> {
+    let h = d.get("hint")?;
+    match h["action"].as_str()? {
+        "resize_shape" => Some(serde_json::json!({
+            "set_shape_transform": {
+                "target": d["object_id"],
+                "ext_emu": { "cx": d["geometry"]["cx"],
+                             "cy": h["params"]["alt"][0]["params"]["cy"] }}})),
+        _ => None,   // advisory hints: surface to a human, don't guess
+    }
+}
+\end{lstlisting}
+Pattern notes: bounded rounds (agents must terminate); only frozen-op hints applied mechanically; rejection is a log-and-stop, never a retry-with-mutations-guessed; the loss summary is asserted empty because serialize succeeding already guarantees it (belt and braces in debug).
+
+\subsection{C: batch thumbnail extraction}
+\begin{lstlisting}
+#include "xenon.h"
+#include <stdio.h>
+
+int thumbs(const uint8_t* deck, size_t len, const char* dir) {
+    XnBlob b = { "document", 8, deck, len };
+    XnHandle h = 0; int32_t rc = xn_open(&b, 1, "{}", &h);
+    if (rc != XN_OK) return rc;
+    uint32_t n = 0; xn_slide_count(h, &n);
+    for (uint32_t i = 0; i < n; i++) {
+        XnBuf png = {0};
+        rc = xn_render_png(h, i,
+            "{\"thumbnail_max_edge_px\":256}", &png);
+        if (rc == XN_OK) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/slide%03u.png", dir, i);
+            FILE* f = fopen(path, "wb");
+            fwrite(png.ptr, 1, png.len, f); fclose(f);
+        } else if (rc == 5 /*E_CANCELLED*/) { xn_free_buf(png); break; }
+        xn_free_buf(png);        /* zeroed-buffer free is a no-op */
+    }
+    xn_close(h);
+    return XN_OK;
+}
+\end{lstlisting}
+
+\subsection{TypeScript: browser viewer skeleton}
+\begin{lstlisting}
+import { XenonWorker } from "@xenon/engine";
+
+const eng = await XenonWorker.create({ wasmUrl: "/xenon_bg.wasm" });
+console.log(eng.capabilities); // { cancellation: "sab" | "chunked", ... }
+
+const open = await eng.call("open", {
+  blobs: [{ name: "document", bytes: deckBytes }], options: "{}" });
+
+const meta = JSON.parse(await eng.call("model_view",
+  { query: '{"kind":"meta"}' }));
+for (let i = 0; i < meta.slide_count; i++) {
+  const png: Uint8Array = await eng.call("render_png",
+    { slide: i, options: '{"scale":"1.0"}' });     // copied, safe to hold
+  drawToCanvas(i, png);
+}
+const report = JSON.parse(await eng.call("verify",
+  { options: '{"raster":false}' }));
+renderFindings(report.diagnostics);                 // escape all strings!
+\end{lstlisting}
+
+\subsection{CLI: pipeline session (annotated)}
+\begin{lstlisting}
+$ xenon version --json
+{"engine":"0.1.0","api":"0.1","schemas":{"report":"0.1",...}}
+$ xenon verify --json --no-raster deck.pptx > report.json; echo $?
+1        # exit 1: verification ran, findings exist (--fail-on error)
+$ jq '.diagnostics[] | select(.severity=="error") | .class' report.json
+"overflow"
+$ xenon render deck.pptx --slide 4 --scale 1.0 -o slide4.png
+$ xenon serialize --check deck.pptx   # round-trip + loss summary only
+{"unexplained":[],"explained":[]}
+$ xenon verify --json corrupted.pptx; echo $?
+{"error_version":"0.1","code":2,"name":"E_NOT_OPC",...}
+2        # exit 2: the operation itself failed
+\end{lstlisting}
+
+\subsection{Hosted HTTP: job lifecycle session}
+\begin{lstlisting}
+$ curl -s -X POST https://api.example/v1/jobs \
+    -H "Authorization: Bearer xn_live_k1..." \
+    -F document=@deck.pptx \
+    -F 'job={"op":"verify","options":{"raster":true}}'
+{"job_id":"jb_9f2c","state":"queued",...}
+$ curl -s https://api.example/v1/jobs/jb_9f2c -H "Authorization: ..."
+{"job_id":"jb_9f2c","state":"succeeded",
+ "result_url":"https://res.example/r/AbC...?exp=..."}
+$ curl -s "https://res.example/r/AbC...?exp=..." > report.json
+$ curl -s -X DELETE https://api.example/v1/jobs/jb_9f2c -H "..."   # 204
+\end{lstlisting}
+
+\subsection{Python via ctypes (ops integration)}
+\begin{lstlisting}
+import ctypes, json
+L = ctypes.CDLL("./libxenon.so")
+
+class XnBlob(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_char_p), ("name_len", ctypes.c_size_t),
+                ("bytes", ctypes.POINTER(ctypes.c_uint8)),
+                ("len", ctypes.c_size_t)]
+class XnBuf(ctypes.Structure):
+    _fields_ = [("ptr", ctypes.POINTER(ctypes.c_uint8)),
+                ("len", ctypes.c_size_t), ("cap", ctypes.c_size_t)]
+
+def open_deck(data: bytes) -> int:
+    arr = (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
+    blob = XnBlob(b"document", 8, arr, len(data))
+    h = ctypes.c_uint64(0)
+    rc = L.xn_open(ctypes.byref(blob), 1, b"{}", ctypes.byref(h))
+    if rc != 0:
+        buf = XnBuf()
+        L.xn_take_last_error(0, ctypes.byref(buf))
+        err = ctypes.string_at(buf.ptr, buf.len).decode()
+        L.xn_free_buf(buf)
+        raise RuntimeError(json.loads(err)["message"])
+    return h.value
+
+def verify(h: int) -> dict:
+    buf = XnBuf()
+    rc = L.xn_verify(ctypes.c_uint64(h), b'{"raster":false}',
+                     ctypes.byref(buf))
+    try:
+        if rc != 0: raise RuntimeError(f"verify rc={rc}")
+        return json.loads(ctypes.string_at(buf.ptr, buf.len))
+    finally:
+        L.xn_free_buf(buf)   # free exactly once, error or not
+\end{lstlisting}
+The \texttt{finally}-free pattern is the ctypes translation of B.13's discipline; note \texttt{from\_buffer\_copy} --- the engine never retains caller pointers, but Python's GC and the call's lifetime must still agree on the argument's validity for the call duration.
+
+\subsection{CI integration script (verification as a pipeline gate)}
+\begin{lstlisting}
+#!/usr/bin/env bash
+set -euo pipefail
+xenon version --require "0.1.*"          # exit 3 on mismatch: fail early
+fail=0
+for deck in build/output/*.pptx; do
+  if ! xenon verify --json --fail-on error --no-raster "$deck" \
+        > "reports/$(basename "$deck").json"; then
+    rc=$?
+    if [ "$rc" -eq 1 ]; then
+      echo "FINDINGS: $deck (see report)"; fail=1
+    else
+      echo "ENGINE ERROR ($rc): $deck"; exit "$rc"   # 2/3: infra problem
+    fi
+  fi
+done
+exit "$fail"
+\end{lstlisting}
+The 1-vs-2 branch is the exit-code contract earning its keep: content findings gate the build; engine failures abort it loudly --- conflating them is the classic pipeline bug this design prevents.
+
+\section{End-to-end report example (complete document)}
+A full (small) report as \texttt{verify} emits it for a 2-slide fixture with one finding --- the complete shape integrators parse, envelope to oracles:
+\begin{lstlisting}
+{"report_version":"0.1","engine":"0.1.0",
+ "determinism_envelope":{"engine":"0.1.0",
+   "fontset_fp":"9a8b7c6d5e4f30211203f4e5d6c7b8a9",
+   "coverage_version":"0.1","tolerances_version":"1"},
+ "document":{"slide_count":2,"kind":"pptx","sha256":"3c1d..."},
+ "summary":{"errors":1,"warnings":0,"infos":2,"abstentions":0,
+            "truncated":false},
+ "skipped_detectors":[],
+ "diagnostics":[
+   {"diagnostic_id":"7c1e2f3a4b5c6d7e8f901a2b3c4d5e6f",
+    "class":"overflow","severity":"error","slide":1,
+    "object_id":"a3f09c1e5b7d2246889a0c4d1e2f3a4b",
+    "geometry":{"x":838200,"y":365125,"cx":10515600,"cy":1325563},
+    "overflow_extent":{"cx":0,"cy":228600},
+    "message":"text exceeds shape bounds vertically by 0.25 in",
+    "hint":{"action":"reduce_text","hints_version":"0.1",
+      "params":{"fit_scale_thousandths":92500,
+        "alt":[{"action":"resize_shape","params":{"cy":1554163}}]}}},
+   {"diagnostic_id":"9900aabbccddeeff0011223344556677",
+    "class":"font-substitution","severity":"info","slide":0,
+    "object_id":"0011223344556677889900aabbccddee",
+    "detail":{"requested":"Calibri","used":"Carlito",
+      "reason":"not_in_fontset","metric_compatible":true,
+      "layout_affecting":false},
+    "message":"Calibri substituted with metric-compatible Carlito"},
+   {"diagnostic_id":"ff667788990011223344556677889cc0",
+    "class":"unsupported-feature","severity":"info","slide":1,
+    "object_id":"5e6f70819a2b3c4d5e6f70819a2b3c4d",
+    "detail":{"feature":"media:emf","coverage_state":"preserved",
+      "coverage_version":"0.1"},
+    "message":"EMF metafile preserved; rendered as placeholder bounds"}],
+ "oracles":{
+   "semantic":{"status":"ran","findings":0},
+   "geometry":{"status":"unavailable",
+               "reason":"no_reference_blobs"},
+   "perceptual":{"status":"not_run","reason":"raster_false"}}}
+\end{lstlisting}
+Reading order for integrators: \texttt{determinism\_envelope} first (is this comparable to my baseline? --- the four keys), then \texttt{summary.truncated} (is this complete?), then the summary counts (gate decision), then diagnostics (act), then oracle statuses (what \emph{didn't} run --- the absence-of-looking discipline).
+
+\section{Binding patterns: C++ RAII and Python ctypes}
+\subsection*{C++ (header-only wrapper pattern)}
+\begin{lstlisting}
+class XnEngine {
+  XnHandle h_{0};
+public:
+  static tl::expected<XnEngine, XnErr>
+  open(std::span<const uint8_t> deck) {
+    XnBlob b{"document", 8, deck.data(), deck.size()};
+    XnHandle h{};
+    if (auto rc = xn_open(&b, 1, "{}", &h); rc != XN_OK)
+      return tl::unexpected(XnErr::take(0));
+    return XnEngine{h};
+  }
+  ~XnEngine() { if (h_) xn_close(h_); }
+  XnEngine(XnEngine&& o) noexcept : h_(std::exchange(o.h_, 0)) {}
+  XnEngine& operator=(XnEngine&&) = delete;   // keep it simple: move-construct only
+  XnEngine(const XnEngine&) = delete;
+
+  tl::expected<std::string, XnErr> verify(const char* opts = "{}") {
+    XnBuf out{};
+    if (auto rc = xn_verify(h_, opts, &out); rc != XN_OK)
+      return tl::unexpected(XnErr::take(h_));
+    std::string s(reinterpret_cast<char*>(out.ptr), out.len);
+    xn_free_buf(out);
+    return s;
+  }
+};
+\end{lstlisting}
+Pattern notes: handle zeroed on move (close-once); every buffer freed on the same line-of-sight as its copy; error drain via \texttt{take} keeps the thread-local channel clean. The wrapper is deliberately thin --- semantics live in the C contract, not the wrapper.
+\subsection*{Python (ctypes, sketch)}
+\begin{lstlisting}
+lib = ctypes.CDLL("libxenon.so")
+class XnBlob(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_char_p), ("name_len", ctypes.c_size_t),
+                ("bytes", ctypes.POINTER(ctypes.c_uint8)),
+                ("len", ctypes.c_size_t)]
+class XnBuf(ctypes.Structure):
+    _fields_ = [("ptr", ctypes.POINTER(ctypes.c_uint8)),
+                ("len", ctypes.c_size_t), ("cap", ctypes.c_size_t)]
+
+def open_deck(data: bytes) -> int:
+    arr = (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
+    blob = XnBlob(b"document", 8, arr, len(data))
+    h = ctypes.c_uint64()
+    rc = lib.xn_open(ctypes.byref(blob), 1, b"{}", ctypes.byref(h))
+    if rc != 0:
+        buf = XnBuf(); lib.xn_take_last_error(0, ctypes.byref(buf))
+        msg = ctypes.string_at(buf.ptr, buf.len); lib.xn_free_buf(buf)
+        raise XenonError(rc, json.loads(msg))
+    return h.value
+\end{lstlisting}
+The POD-struct guarantee (C.7) is what makes this 20-line binding correct without a build step --- the design goal behind keeping \texttt{XnHandle} a plain integer and the structs field-ordered.
+
+\section{Agent integration guide: retries, backoff, and loops}
+Rules for autonomous consumers, consolidating the contracts scattered above into the one table an agent author needs:
+\begin{center}
+\begin{tabular}{@{}L{4.0cm}L{9.0cm}@{}}
+\toprule
+Situation & Correct agent behavior \\
+\midrule
+E\_MUTATION\_REJECTED & read per-op errors; fix or drop the failing ops; never resubmit unchanged; never split-and-spray (atomicity is a feature --- a partially-desired batch was a design error upstream) \\
+E\_BUSY & you have a concurrency bug (one op per handle); serialize your own calls; do not retry-loop on BUSY \\
+E\_RESOURCE & escalate to a human or a policy layer; an agent raising its own limits defeats the point of limits \\
+verify $\rightarrow$ edit loop & bound rounds (the App F Rust example uses 3); require monotone progress (error count strictly decreasing) or stop; log the report diff per round \\
+hosted 429 & honor Retry-After exactly; jittered backoff; cap total wait; surface to the caller after the cap \\
+hosted 5xx & retry idempotent GETs only; POST /v1/jobs is retry-safe \emph{only} with the idempotency key header (supported: \texttt{X-Xn-Idempotency-Key}) \\
+report parsing & key on \texttt{diagnostic\_id} + class, never on message text (messages may improve within 0.x; ids and classes are the stable surface) \\
+schema changes & validate against the pinned schema version you shipped with; unknown fields are normal (additive evolution); unknown \emph{classes} should degrade to display-only, not crash \\
+\bottomrule
+\end{tabular}
+\end{center}
+The monotone-progress rule deserves its sentence of rationale: an agent that loops on a non-improving deck is either fighting an advisory-only finding (route to human) or fighting the engine (file the bundle); both are stop conditions, and ``try harder'' is neither.
+
+\section{Reading a ModelView response (annotated walk)}
+The \texttt{kind:"shape"} response for the B.15 title shape, with every field's purpose:
+\begin{lstlisting}
+{ "object_id": "a3f09c1e5b7d2246889a0c4d1e2f3a4b", // stable address (B.4)
+  "cnvpr_id": 4, "name": "Title 3",       // document-authored identity
+  "placeholder": { "type": "title", "idx": null },  // null != 0 (SPEC-01)
+  "xfrm": { "off": {"x":838200,"y":365125},
+            "ext": {"cx":10515600,"cy":1325563},
+            "rot_60kdeg": 0, "flip_h": false, "flip_v": false,
+            "provenance": "slide" },      // where the transform came from
+  "geometry": { "kind": "preset", "preset": "rect", "adjust": {} },
+  "fill": { "resolved": {"kind":"solid","srgb":"FFFFFF"},
+            "provenance": "theme.fillStyleLst[0]" },
+  "has_text": true,                        // fetch kind:"text" for content
+  "z_index": 2,                            // attachment order position
+  "diagnostic_ids": ["9900aabb..."],       // findings on this object
+  "source": { "part": "/ppt/slides/slide1.xml" } }
+\end{lstlisting}
+Reading rules worth stating: \texttt{provenance} strings are the chain-position vocabulary (closed set, LR-REQ-3) --- UIs display them, agents can branch on them (``is this value slide-local or inherited?'' = one string compare); \texttt{diagnostic\_ids} joins the shape to the report without embedding findings (one home per fact); everything is either a document fact, a resolved fact with provenance, or an address --- ModelView never editorializes (no ``looks wrong'' fields; judgment lives in the report).
+
+\section{CI integration example (consumer pipeline)}
+A consumer's deck-gating job (GitHub-Actions-flavored; the shape ports anywhere):
+\begin{lstlisting}
+deck-verify:
+  runs-on: ubuntu-latest
+  steps:
+    - uses: actions/checkout@v4
+    - name: Install pinned engine
+      run: |
+        curl -fsSLO https://releases.example/xenon/v0.1.0/xenon-linux-x86_64.tar.gz
+        curl -fsSLO https://releases.example/xenon/v0.1.0/SHA256SUMS{,.sig}
+        gpg --verify SHA256SUMS.sig SHA256SUMS      # keys pre-provisioned
+        sha256sum -c --ignore-missing SHA256SUMS
+        tar xzf xenon-linux-x86_64.tar.gz -C /usr/local/bin
+    - name: Pin check
+      run: xenon version --require 0.1.0
+    - name: Verify decks
+      run: |
+        set -o pipefail; fail=0
+        for f in build/decks/*.pptx; do
+          xenon verify --json --suppressions .xenon-suppressions "$f" \
+            > "reports/$(basename "$f").json" || fail=1
+        done
+        exit $fail
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with: { name: deck-reports, path: reports/ }
+\end{lstlisting}
+Pattern notes: signature verification before trust (SPEC-18's tested instructions, used); version pinning as a step (mixed-version fleets are how ``works on my machine'' returns); reports uploaded on failure \emph{and} success (the passing report is the audit trail --- teams that keep only failures can't answer ``when did this start''); suppressions file lives in the consumer's repo under their review (the accountability placement, App E).
+
+\section{Webhook consumer example (hosted jobs)}
+\begin{lstlisting}
+// express-flavored; verify-then-parse, never the reverse
+app.post("/xenon-hook", express.raw({ type: "*/*" }), (req, res) => {
+  const sig = req.get("X-Xn-Signature");         // "v1=hex(hmac-sha256)"
+  const mac = crypto.createHmac("sha256", process.env.XN_WEBHOOK_SECRET)
+                    .update(req.body).digest("hex");
+  if (!timingSafeEqual(sig, `v1=${mac}`)) return res.status(401).end();
+  const evt = JSON.parse(req.body);
+  if (seen.has(evt.delivery_id)) return res.status(200).end(); // at-least-once
+  seen.add(evt.delivery_id);
+  if (evt.state === "succeeded") queue.add(() => fetchResult(evt.result_url));
+  res.status(200).end();          // ack fast; work async (retry policy is
+});                                // sender-side; slow acks trigger re-sends)
+\end{lstlisting}
+The three rules in code form: authenticate the raw bytes (parsing before verifying is the classic hole); dedupe by delivery id (at-least-once means duplicates are normal, not errors); ack-then-work (the sender's 5$\times$ retry treats slow as failed). \texttt{delivery\_id} and the retry counts appear in the tenant audit log --- both sides can reconcile a dispute from their own records, which is the design goal of logging deliveries at all.
+
+\section{Binding capability matrix (summary)}
+\begin{center}
+\begin{tabular}{@{}L{4.2cm}L{1.6cm}L{1.6cm}L{1.7cm}L{1.7cm}@{}}
+\toprule
+Capability & Rust & C & WASM & CLI \\
+\midrule
+open / model\_view / verify / render / timeline / txn / serialize & yes & yes & yes & yes \\
+mid-op cancellation & yes & yes & SAB (else chunked) & SIGINT-mapped \\
+thumbnail sizing & method & options & options & flag \\
+last\_changeset / reset & yes & yes & yes & via edit flags \\
+trap auto-recovery & n/a & n/a & yes (replay) & n/a \\
+version --require gating & caller & caller & caller & built-in \\
+suppressions & consumer layer & consumer layer & consumer layer & built-in \\
+\bottomrule
+\end{tabular}
+\end{center}
+Rows are capabilities, not method names (App L C.3's parity standard); the two ``built-in'' CLI rows are consumer-layer conveniences the CLI ships because pipelines are its consumer --- they add nothing the library surfaces don't compose.
+
+\section{Report processing cookbook (jq one-liners of record)}
+The support-tested pipelines, with the caveat each encodes:
+\begin{lstlisting}
+# gate: any error-severity findings? (exit code via -e)
+jq -e '.summary.errors == 0' report.json
+# list findings compactly (class, slide, message)
+jq -r '.diagnostics[] | "\(.class)\ts\(.slide)\t\(.message)"' report.json
+# diff two runs by id (comm on sorted id sets) -- envelope check FIRST:
+jq -r '.determinism_envelope | to_entries[] | "\(.key)=\(.value)"' a.json
+jq -r '.diagnostics[].diagnostic_id' a.json | sort > a.ids   # then:
+comm -13 a.ids b.ids        # new in b     (see lifecycle caveats, App E)
+comm -23 a.ids b.ids        # resolved in b -- CHECK dropped_counts before
+jq '.summary' b.json        #   celebrating (truncation masquerades as fixes)
+# which coverage gaps does this deck hit?
+jq '.coverage | select(.all_touched_rows_modeled != true)' report.json
+# extract mechanically-actionable hints only (the applicability map's set)
+jq '[.diagnostics[] | select(.hint.action == ("resize_shape","move_shape"))]' \
+   report.json
+\end{lstlisting}
+The cookbook is a repository file with a test (each pipeline runs against fixture reports and asserts its documented output) --- copy-pasteable support answers that cannot rot, the App C executable-docs pattern at its smallest scale.
+
+\section{Choosing a tier (integration decision table)}
+\begin{center}
+\begin{tabular}{@{}L{4.6cm}L{8.0cm}@{}}
+\toprule
+Your situation & Recommended surface \\
+\midrule
+Rust service, decks on disk or in blobs & library (xenon-core); pin exact; embed limits profile at your trust boundary \\
+Polyglot backend (Go/Java/Python), self-hosted & C ABI via your FFI layer (App F patterns); the header + libs bundle; consider the CLI first (below) if call volume is modest \\
+CI pipelines, shell-friendly & CLI: exit codes + \texttt{--json} were built for you (SPEC-11 worked example); no linking, easy pinning \\
+Browser or Electron product & WASM package; worker included; SAB needs the COOP/COEP headers (documented in the package README with the fallback's latency note) \\
+No infrastructure appetite / burst workloads & hosted API; jobs for $>$25\,MB; webhook consumer pattern (this appendix) \\
+Regulated data, cloud-restricted & library or CLI on your metal --- the parity harness's public results are your evidence the local tier is the same engine \\
+Agent frameworks & any of the above + the agent rules table; hosted adds idempotency keys; local adds determinism for replay-based eval \\
+\bottomrule
+\end{tabular}
+\end{center}
+The table's absence of a ``recommended for everyone'' row is deliberate --- the tiers exist because deployments differ, and the honest sales answer is a mapping, not a favorite (SPEC-22's scripts point here).
+
+\section{Known integration pitfalls (the short list, honestly)}
+The mistakes every early integrator makes, pre-listed so the docs absorb them instead of support: treating diagnostics as errors (the App D tree --- gate on severity counts, not on exit-code-2); comparing reports across mismatched envelopes (the four keys; the harness refuses, your jq won't --- copy the envelope check from the cookbook); parsing messages instead of details (messages improve; details are contract); re-using ObjectIds across an edit without reading \texttt{new\_key} (SPEC-01's re-anchoring --- stale-id E\_UNKNOWN\_OBJECT after a text edit is this, always); calling the C API from two threads on one handle and retry-looping the E\_BUSY (the no-queue rule --- serialize your calls); shipping the wasm bundle without COOP/COEP and wondering why cancellation is sluggish (the chunked fallback is working as documented); raising limits at the wrong trust boundary (B.26's rule: tighten at yours, never loosen below it); and celebrating resolved findings without checking \texttt{dropped\_counts} (the truncation caveat, third appearance --- it earns them). Each row links its section; the list is maintained from support-ticket frequency (a pitfall three tickets deep gets a row; a row two quarters quiet gets retired) --- the document's only popularity-ranked content, and honestly labeled as such.
+
+\section{Worked integration review (a PR checklist for consumers)}
+What a reviewer on the \emph{consumer's} side checks when Xenon integration code lands --- the App H security-checklist pattern, exported: (1) version pinning present (\texttt{--require} or lockfile-pinned package) and the schema tarball pinned to match; (2) the envelope check precedes every report comparison (the cookbook's first pipeline, copied not improvised); (3) error handling switches on \texttt{code}, never on message text, and the three retry-legal codes are the only retried ones (the agent table); (4) suppression files, if any, carry reason/by/until on every entry and live under the consumer's own review; (5) limits raised only at the consumer's trust boundary with the raise justified in the PR (B.26's rule as a review question); (6) no parsing of engine stdout in non-\texttt{--json} mode (the human stream is not a contract); (7) \texttt{dropped\_counts} checked wherever resolved-finding counts feed a dashboard (the truncation caveat's fourth and final appearance --- at the place it becomes someone's KPI). Seven questions, each traceable to a section of this appendix; teams that adopt the checklist wholesale report integration defects as review comments instead of incidents \pending{} (the claim is the design intent; the pilot program will measure whether the checklist earns it --- tracked as a J.17 surprises-register candidate, not asserted).

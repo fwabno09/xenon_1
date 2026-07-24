@@ -1,0 +1,125 @@
+\chapter{Security Threat Model}
+
+The full model behind SPEC-14. Reviewed and signed by the security reviewer at every release; revised as an entry criterion for any Phase-5 pillar.
+
+\section{Assets}
+\begin{longtable}{L{4.0cm} L{5.2cm} L{4.6cm}}
+\toprule
+\textbf{Asset} & \textbf{Property protected} & \textbf{Primary owner} \\
+\midrule
+Embedding host process & memory safety; availability; no code execution from content & SPEC-14/02 (panic/unsafe policy) \\
+User document bytes & integrity: zero silent loss; no corruption on write & SPEC-03 (IO-A4, Hard gate) \\
+User privacy (local tiers) & no telemetry; no network; content-free logs & SPEC-19 (OBS-REQ-1/2), SEC-REQ-4 \\
+Hosted tenant data & confidentiality; isolation; retention/deletion promises kept & SPEC-12 (HV-REQ-1/3/7/13) \\
+Service availability & abuse-bounded; per-tenant fairness & SPEC-12 (HV-REQ-12) \\
+Build \& release chain & artifact = reviewed source; dependency integrity & SPEC-18 (REL-REQ-2/3/5) \\
+Fidelity claims & honesty (reports/dashboard never overstate) & DX-INV-5, PILOT-REQ-12 \\
+\bottomrule
+\end{longtable}
+
+\section{Attackers}
+\textbf{T1 --- hostile document author} (default: every deck): capabilities = arbitrary container/XML/font/media bytes; goals = code execution, DoS, resource exhaustion, silent-tamper of round-trip output. \textbf{T2 --- hostile tenant}: capabilities = valid API credentials, crafted jobs at rate; goals = cross-tenant read, sandbox escape, quota theft, SSRF via the service. \textbf{T3 --- network attacker}: capabilities = traffic observation/manipulation up to TLS; goals = credential theft, result-URL guessing, replay. \textbf{T4 --- supply-chain attacker}: capabilities = malicious dependency/toolchain/CI compromise; goals = backdoored artifacts (owned by SPEC-18; listed for completeness).
+
+\section{Abuse cases $\rightarrow$ mitigations $\rightarrow$ tests}
+\begin{longtable}{L{0.8cm} L{3.8cm} L{4.8cm} L{4.0cm}}
+\toprule
+\textbf{\#} & \textbf{Abuse case (attacker)} & \textbf{Mitigation (requirement)} & \textbf{Verifying test} \\
+\midrule
+A1 & decompression bomb (T1) & IO-A2 ceilings; untrusted declared sizes (SEC-REQ-1) & bomb fixture set; fuzz (zip target) \\
+A2 & XML entity expansion / external entities (T1) & no DTD, no expansion, no external resolution; node/depth/name ceilings (SEC-REQ-2) & billion-laughs + external-entity fixtures; xml fuzz \\
+A3 & path traversal via member names (T1) & name validation + quarantine; no content-derived paths anywhere (SEC-REQ-3) & \texttt{../} fixture family; CLI output-path audit test \\
+A4 & relationship-graph abuse: cycles, dangles, duplicate ids at scale (T1) & IO-A1 bounded validation; navigational-only graph; ceilings (SEC-REQ-7) & rels fuzz; crafted-graph fixtures \\
+A5 & depth bombs: element/group/clip/timing nesting (T1) & uniform 256-depth ceiling; bound-and-diagnose (SEC-REQ-7) & depth fixtures per surface; structure fuzz \\
+A6 & macro payloads in .pptm (T1) & no execution engine exists; verbatim preservation only (SEC-REQ-6) & .pptm corpus round-trip; code-audit assertion (no interpreter dep) \\
+A7 & hostile embedded fonts (T1) & vetted parser stack only; fsType check before load; size ceiling; skip-on-fail (SEC-REQ-8) & font fuzz target w/ sanitizers; malformed-font fixtures \\
+A8 & hostile media/metafile bytes (T1) & never decoded in tier 1 (SEC-REQ-9, MEDIA-REQ-1); future decoders gated by MEDIA-REQ-4 & no-decode code audit; placeholder goldens \\
+A9 & hostile OLE/embedded objects (T1) & opaque preservation; framed placeholder only & round-trip fixtures (low priority while opaque; revisit on grid change) \\
+A10 & allocation storms / ceiling probing (T1) & API-REQ-19 limits; E\_RESOURCE with valid engine; buffer pre-checks (RN \S 8) & fault-injection suite; limit matrix tests \\
+A11 & cross-tenant probing (T2) & per-tenant stores/queues; sandbox no-egress + wipe; recycled workers (HV-REQ-7/10, SEC-REQ-10) & isolation red-team suite (attack jobs) \\
+A12 & result/URL guessing, replay (T2/T3) & unguessable tenant-bound expiring URLs; TLS; key hashing/rotation (HV-REQ-1/9) & endpoint contract tests; expiry tests \\
+A13 & malformed API arguments across FFI/WASM (T1-adjacent integrator input) & pre-dispatch validation (E\_INVALID\_ARG); no-abort boundary (API-REQ-20) & FFI fuzz; error-mapping matrix \\
+\bottomrule
+\end{longtable}
+
+\section{Trust-boundary notes}
+Bytes$\rightarrow$engine: everything after \texttt{open()} treats content as hostile; there is no trusted-input mode. Engine$\rightarrow$embedding: the only promises are the Appendix-D codes and no-abort; embedders must treat report strings as data (no injection into HTML without escaping --- viewer does this; documented for integrators). Tenant$\rightarrow$service: authn at the edge; every object tenant-scoped; no shared caches keyed by content across tenants (cache keys include tenant where results could differ by entitlement --- currently none do, recorded). Service$\rightarrow$worker: the sandbox is the blast-radius boundary; its mechanism is the registered Phase-2 experiment (SPEC-14 \S 9, \pending).
+
+\section{Residual-risk register (v1.6; honest, non-empty by rule)}
+\begin{longtable}{L{5.4cm} L{4.4cm} L{3.8cm}}
+\toprule
+\textbf{Residual risk} & \textbf{Why accepted for now} & \textbf{Owner / revisit} \\
+\midrule
+Font-parsing stack is third-party unsafe-adjacent code & vetted + fuzzed, but not formally verified; alternative (write our own) is worse & security reviewer / each release \\
+XML parser DoS below configured ceilings (pathological-but-legal inputs) & ceilings bound damage; per-op deadlines are caller-set & engine / Phase 1 \\
+Sandbox mechanism unproven until Phase-2 experiment & no hosted tenants exist before it; local tiers unaffected & security reviewer / Phase-2 entry \\
+Keyless signing trusts CI identity provider & custody plan documented before offline keys; standard early-stage posture & release eng / v0.2 \\
+Windows CI lacks full sanitizer parity & Linux sanitizers cover shared code; Windows-specific paths are thin & test lead / Phase 1 \\
+ZIP polyglot ambiguity beyond the CFB rule & CFB-first rule covers the known case; unknown polyglots bounded by parse rules & security reviewer / on evidence \\
+\bottomrule
+\end{longtable}
+Per SPEC-14 \S 7, an empty version of this register at any audit is itself a finding.
+
+\section{Trust-boundary walkthroughs (v1.9)}
+\subsection{Boundary 1: bytes $\rightarrow$ engine}
+Crossing artifacts: the document blob, font blobs, reference-render blobs, options JSON. Controls at the crossing: blob grammar validation (API-REQ-28) before any content parse; encrypted-envelope check before OPC; every parser under ceilings; options schema-validated with unknown-key tolerance. Attack narrative walked: T1 crafts a deck whose \texttt{[Content\_Types].xml} declares 100k overrides pointing at one part --- bounded by the content-types entry ceiling; rejected as \texttt{E\_RESOURCE} with the limit named; no allocation proportional to declared (vs actual) size occurs because declared sizes are untrusted (SEC-REQ-1).
+\subsection{Boundary 2: engine $\rightarrow$ embedding host}
+Crossing artifacts: error codes, error records, reports, PNG bytes, serialized decks, log stream. Controls: report/ModelView strings are data (documented injection guidance; the viewer HTML-escapes; the CLI shell-quotes nothing into commands); PNG bytes are encoder-produced only; the log stream is allowlist-constrained. Attack narrative: T1 embeds \texttt{<script>} in a shape name; it appears escaped in the viewer DOM (VV test asserts), raw-but-inert in JSON (consumers warned in schema docs), never in logs (names are not on the allowlist).
+\subsection{Boundary 3: tenant $\rightarrow$ hosted service}
+Controls: bearer at edge; per-tenant stores/queues/keys; result-URL capability audience; webhook HMAC. Attack narrative: T2 submits jobs designed to blow worker memory to probe co-tenancy --- rlimit kill $\Rightarrow$ \texttt{E\_RESOURCE}, worker recycled, abuse counter increments; three in an hour soft-locks the key with an audit-visible record (silent throttling prohibited).
+\subsection{Boundary 4: service $\rightarrow$ worker sandbox}
+Controls: the four acceptance properties (no egress, no cross-job reads, rlimits, scratch destruction). Attack narrative: a job attempts DNS resolution for exfil timing --- no resolver is reachable (egress denial includes DNS); the canary probe test asserts this monthly in chaos runs.
+
+\section{Additional abuse cases (v1.9, A14--A20)}
+\begin{longtable}{L{0.9cm} L{3.9cm} L{4.7cm} L{3.9cm}}
+\toprule
+\textbf{\#} & \textbf{Abuse case} & \textbf{Mitigation} & \textbf{Verifying test} \\
+\midrule
+A14 & content-types confusion: part claims image, rels claim slide (T1) & classification precedence documented (rels-first for role, content-type recorded); mismatch diagnosed, never dual-parsed & confusion fixture family \\
+A15 & fontset poisoning via embedded font shadowing a bundled family name (T1) & embedded faces never shadow bundled resolution for other shapes; per-run provenance keeps scopes separate (LR-REQ-24 precedence) & shadowing fixtures \\
+A16 & report-size bomb: deck engineered to emit millions of diagnostics (T1) & per-class and total diagnostic ceilings with \texttt{truncated:true} envelope marker + counts (honesty preserved: truncation is declared, never silent) & 10k-diagnostic fixture; ceiling tests \\
+A17 & ChangeSet flooding via massive transactions (T1-adjacent integrator) & op-count ceiling per transaction (E\_INVALID\_ARG, limit named); ChangeSet memory bounded by op count & limit matrix \\
+A18 & cancellation-epoch races to corrupt state (T1-adjacent) & epoch is read-only inside operations; cancellation only returns early at poll points --- no partial writes exist to corrupt (transaction rollback covers mutate) & TSan concurrent-cancel suite \\
+A19 & result-URL sharing beyond tenant intent (T3) & expiry + single-audience binding; fetch events audit-logged with IP hash; tenant-configurable expiry down to 1h & endpoint tests; audit assertions \\
+A20 & webhook SSRF: tenant sets callback\_url to internal addresses (T2) & callback targets validated against public-address policy (no RFC-1918/link-local/metadata ranges); redirects not followed; HMAC signing either way & webhook target matrix \\
+\bottomrule
+\end{longtable}
+
+\section{Mitigation-to-test coverage assertion}
+CI joins this appendix's abuse tables (machine form: \texttt{threats.csv}, registry-diff pattern) against the test catalog: every abuse row must name at least one live suite; a row whose suite was deleted or quarantined fails the weekly health gate. The threat model thereby degrades loudly, never silently --- the same principle the engine applies to fidelity, applied to its own security posture.
+
+\section{PR security-review checklist (the two-approval surfaces)}
+The reviewer form for DEV-REQ-4 surfaces --- checked boxes with links, filed with the PR:
+(1) \emph{Input reachability}: can document bytes reach the changed code? If yes: which ceilings bound it, and is there a fuzz target whose corpus exercises the path (link the target)? (2) \emph{Arithmetic}: any new arithmetic on document-derived integers --- checked/widened per the SPEC-14 site table? Site table updated if a new site? (3) \emph{Allocation}: any allocation proportional to untrusted values before a ceiling check? (4) \emph{Unsafe}: new \texttt{unsafe} blocks carry the safety comment template + a Miri/sanitizer run link (FFI crate only; elsewhere unsafe is denied). (5) \emph{Boundary strings}: any new string that crosses to consumers (messages, details) --- content-free rules respected (no document text in logs; document text in \emph{reports} is fine and expected)? (6) \emph{Threat model touch}: does any App H table row's mitigation change? Row updated in the same PR (the mitigation-to-test join will catch a silent gap, but catching it in review is cheaper). (7) \emph{Dependency delta}: cargo-deny clean; new crates justified against the ARCH-REQ-9 bar with the audit note. The checklist is deliberately short --- seven questions a reviewer actually answers beats forty they check blind.
+
+\section{Residual-risk register (v1.9 snapshot)}
+Risks consciously carried, with the accepted-by and revisit trigger --- the honest complement to the mitigations tables:
+\begin{center}
+\begin{tabular}{@{}L{4.6cm}L{4.2cm}L{3.8cm}@{}}
+\toprule
+Residual risk & Why accepted & Revisit trigger \\
+\midrule
+rustybuzz/skrifa parse the most hostile input class (fonts) in-process & pure-Rust, fuzzed, contained; out-of-process would cost the wasm story & any memory-safety CVE class in either crate \\
+PNG encoder byte-pinning couples us to miniz\_oxide internals & determinism worth the coupling; encoder-golden trips changes loudly & dependency EOL or a needed compression upgrade \\
+capture program depends on PowerPoint licensing/automation continuity & no alternative oracle exists; that's the market's structure & licensing terms change; automation API removal \\
+metafile content invisible in v0.1 (posters only) & decode surface deferred deliberately (spike-gated) & spike decision; pilot demand spike \\
+single-op-per-handle serializes some integrator workloads & simplicity + safety of the lifecycle model; multi-handle is the documented pattern & measured pilot demand for intra-handle parallelism \\
+hosted single-region at launch & retention/deletion machinery is hard enough once & first regulated-industry design partner \\
+\bottomrule
+\end{tabular}
+\end{center}
+Register discipline: rows only leave via a change (mitigated) or a decision record (re-accepted at review); a risk quietly disappearing from the table is an audit finding.
+
+\section{Supply-chain walkthrough (the build's threat surface)}
+The path from source to artifact, with the control at each hop: dependencies enter via cargo-deny allowlist + audit note (ARCH-REQ-9) and are lockfile-pinned (hash-verified by cargo); vendored assets via assets.lock SHA-256 pins with licence rows; toolchain via the pinned toolchain file (rustup hash-verifies); CI images by digest (SPEC-10 runner policy); build outputs cross-checked by independent double-build (REL-REQ-2 --- the control that catches a compromised \emph{single} builder); signing offline (SPEC-18); publication verified post-hoc from public channels by the T+1 smoke (the control that catches registry-side tampering). Residual exposure named honestly: a compromise \emph{upstream of both builders} (poisoned crate release that passes review) is mitigated only by review + audit-note discipline and the ecosystem's own advisories --- the register's rustybuzz/skrifa row is the acknowledged concentration of this risk, and the cargo-audit gate in nightly is its tripwire.
+
+\section{Incident response runbook (engine security reports)}
+On a credible report to the SECURITY.md channel: acknowledge $\leq$2 business days; reproduce under sanitizers; score reachability (B.40's classification --- the same tree, formalized here as the severity input); reachable-from-document memory-safety issues are s1: fix on a private branch, full gate list, coordinated release per the 90-day default (reporter's timeline preferences honored within it); advisory published with the release (RUSTSEC + GitHub advisory, CVE requested for s1); the minimized trigger enters 11\_hostile and the fuzz corpus \emph{after} the embargo lifts (corpus entries are public --- an embargoed trigger in a public corpus would be self-defeating, the ordering rule that's easy to get wrong under time pressure, hence written down); credits offered, bounties none (stated plainly on the policy page --- a small project promising bounties it can't sustain is worse than honesty about it). Postmortem for s1s lands in the repo (redacted where the reporter asks) --- the same evidence culture, applied to our own failures.
+
+\section{Personal-data flow table (privacy threat view)}
+Where anything person-adjacent can flow, and the control --- the privacy analog of the trust-boundary walks: document content (may contain anything --- the design treats every deck as PII-bearing): local tier never persists beyond the session, hosted per the retention machinery; \emph{reports} quote document text in messages/details (they must --- findings about text name text): reports inherit the document's sensitivity class and the hosted result store treats them identically to inputs (same encryption, same deletion ledger --- the pairing rule that's easy to miss); logs: content-free by the allowlist (the one flow \emph{designed} to cross sensitivity boundaries, hence the two-layer enforcement); audit: ids/hashes/sizes only, ip \emph{hashed} at ingestion (raw IPs never stored --- rate limiting uses the hash space); bundles: content-free by default, the include-input checkbox is the sole consent gate and its scope is stated at the gate (OBS-REQ-7); capture program: corpus decks only (rights-cleared; the sensitivity scan) --- partner decks never enter captures; support: traces-first workflow (SPEC-19 cookbook) exists to keep files out of tickets. The table's audit use: any new data flow must name its row or add one --- adding one is the escalation trigger (the telemetry checklist's question 2, given a home).
+
+\section{Privacy chaos drill (the boundary-4 exercise)}
+Quarterly, the hosted tier runs the scripted drill proving the privacy SLOs are alarms, not dashboards: (1) inject a synthetic tenant with sentinel-marked decks; (2) suppress the deletion sweeper for the tenant (the break-glass path, itself audited --- the drill exercises the audit trail too); (3) assert \texttt{retention\_overdue} fires within its evaluation window and pages sev-1; (4) run the runbook \emph{as written} (the drill's real product is runbook drift detection --- a step that no longer matches the console is a finding); (5) verify the proactive-notice template renders with the synthetic tenant's data and the notice \emph{would have} sent (dry-run flag); (6) restore, sweep, verify the sentinel decks' deletion receipts, close with the drill report in the ledger (evidence-id \texttt{drill-\{q\}}). Failures classify: alarm-gap (the SLO didn't fire --- sev-1 finding on the monitoring itself), runbook-rot, or tooling-gap; all three feed fixes with the next drill as the verification. The drill's placement in App H rather than SPEC-19: it tests the \emph{threat-model claim} (``we would know''), and threat-model claims live here with their evidence obligations.
+
+\section{Trust decisions register (what we chose to trust, and why)}
+The threat model's complement --- the inputs and infrastructure the design \emph{trusts}, each with its recorded justification and revisit trigger, because an unexamined trust is a residual risk without a row: the Rust compiler and standard library (justification: the ecosystem's shared root of trust; double-build catches builder-side tampering but not toolchain-wide compromise; revisit: never realistically --- listed for completeness and honesty); the pinned Unicode/ICU data (trusted as data: parsing it is in-scope for hardening, its \emph{content} is trusted as the standard's word; revisit on upstream advisory); the capture VM's PowerPoint output (trusted as \emph{evidence about PowerPoint}, never executed --- captures are images and XML, and the harness parses the XML under the same hardened reader as any document; the trust is epistemic, not technical); CI runner images (digest-pinned; trusted between pins; revisit per SPEC-10's drift policy); the two signing officers (procedural trust with dual-log accountability); and the tenant's own decks in the hosted tier (trusted to be \emph{theirs} --- rights assertions are contractual, not verified; the J.12/J.10 terms are where that trust is priced, and the sensitivity scan is a courtesy screen, not a verification). The register's discipline matches the residual-risk table's: rows leave by decision, never by fading --- and a new dependency, data source, or human role must add its row in the same PR that introduces it.

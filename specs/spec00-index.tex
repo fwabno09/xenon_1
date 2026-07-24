@@ -1,0 +1,192 @@
+\chapter{Xenon Software Specifications --- Suite Index (v1.9)}
+
+The v1.9 engine specification suite. Each spec is a technical design spec at implementation grade: it says how a module behaves precisely enough for two independent implementers to converge, cites the design decisions rather than re-arguing them, and ends with a traceability table, open questions, and a test plan. Intent lives in the design-decisions document; realization lives here.
+
+\section{The suite}
+\begin{longtable}{L{0.9cm} L{4.6cm} L{3.0cm} L{1.8cm} L{3.6cm}}
+\toprule
+\textbf{\#} & \textbf{Spec} & \textbf{Module} & \textbf{Status} & \textbf{Depends on} \\
+\midrule
+01 & Document Model & M2 \texttt{xenon-model} & RC v1.9 & --- \\
+02 & System Architecture \& Modules & all / workspace & RC v1.9 & SDD \S 4 \\
+03 & File I/O \& Preservation & M1 \texttt{xenon-opc} & RC v1.9 & 01 \\
+04 & Layout Resolution \& Text Shaping & M3 \texttt{xenon-layout} & RC v1.9 & 01 \\
+05 & Scene Graph \& Raster & M4 \texttt{xenon-scene} & RC v1.9 & 04 \\
+06 & Render-Verify Loop \& Diagnostics & M5 \texttt{xenon-verify} & RC v1.9 & 01, 04, 05 \\
+07 & Public API & M6 \texttt{xenon-api} & RC v1.9 & 01, 03, 04, 05, 06 \\
+08 & Animation Compiler & M8 \texttt{xenon-anim} & RC v1.9 & 01, 06 \\
+09 & Viewer/Verifier (tier 2) & \texttt{xenon-viewer} & RC v1.9 & 07 \\
+10 & Determinism Harness & M7 \texttt{xenon-determinism} & RC v1.9 & 04, 05, 08 \\
+11 & CLI & \texttt{xenon-cli} & RC v1.9 & 07 \\
+12 & Hosted Verification Service & server (Phase 2) & RC v1.9 & 07, 14 \\
+13 & Corpus \& Oracle Infrastructure & harness & RC v1.9 & 06, 10 \\
+14 & Security Model \& Untrusted-Input Hardening & cross-cutting & RC v1.9 & 03, 07, 12 \\
+15 & OOXML Feature Coverage Matrix & governance & RC v1.9 & 01, 04, 05, 08 \\
+16 & Font Resolution \& Text-Fidelity Conformance & program over M3 & RC v1.9 & 04, 13 \\
+17 & Metafile, Media \& Embedded-Object Policy & policy over M2/M4/M5 & RC v1.9 & 01, 03, 05 \\
+18 & Build, Release, Packaging \& Supply Chain & release eng & RC v1.9 & 02 \\
+19 & Observability, Logging, Metrics \& Debug Bundles & cross-cutting & RC v1.9 & 02, 06, 12 \\
+20 & Compatibility Corpus Governance & governance & RC v1.9 & 13 \\
+21 & Developer Workflow \& Contribution Model & process & RC v1.9 & 02, 18 \\
+22 & Commercial Validation \& Pilot Operations & product & RC v1.9 & 06, 12 \\
+\bottomrule
+\end{longtable}
+
+\textbf{Read order for a new engineer:} 01 $\rightarrow$ 03 $\rightarrow$ 04 $\rightarrow$ 05 $\rightarrow$ 06 $\rightarrow$ 07 $\rightarrow$ 08 $\rightarrow$ 09, with 02 for the workspace/build picture; then 14 (security, before writing any parser code), 15--17 (coverage/fonts/media policy), 10/11/13/20 (test infrastructure and governance), 18/19/21 (release, observability, workflow), and 12/22 (Phase-2 commercial surface). SPEC-08 covers the tier-1 half of D12 (compile, never play); SPEC-09 covers the mandatory tier-2 viewer.
+
+\section{Ownership boundaries among overlapping specs (normative)}
+Three deliberate overlaps exist; each has exactly one owner per concern, so no requirement is ever stated twice with different force:
+\begin{longtable}{L{4.2cm} L{4.8cm} L{4.8cm}}
+\toprule
+\textbf{Concern} & \textbf{Owning spec} & \textbf{Consuming spec(s)} \\
+\midrule
+Text/font pipeline behavior (what the engine does) & SPEC-04 (LR-*) & SPEC-16 cites, never restates \\
+Text/font \emph{conformance program} (how fidelity is proven, fixtures, oracle comparison protocol) & SPEC-16 (FONT-*) & SPEC-04 \S 9.3 acceptance table is superseded-by-reference into SPEC-16 \S 9 (same rows, one home) \\
+Corpus \emph{infrastructure} (manifest schema, runners, caches) & SPEC-13 (CO-*) & SPEC-20 cites \\
+Corpus \emph{governance} (rights, intake, labeling, adjudication, versioning, retirement) & SPEC-20 (CORPUS-*) & SPEC-13 cites \\
+Security \emph{mechanisms local to a module} (e.g.\ IO-REQ-21 ceilings) & the module spec & SPEC-14 indexes and binds them to threats \\
+Security \emph{model} (threats, abuse cases, matrix, residual risk) & SPEC-14 (SEC-*) & SPEC-12, Appendix H \\
+Media \emph{engine mechanics} (posters, metafile placeholder rendering) & SPEC-01/03/05 & SPEC-17 indexes \\
+Media \emph{policy} (what is decoded never/later, preservation vs render, phase coverage) & SPEC-17 (MEDIA-*) & --- \\
+\bottomrule
+\end{longtable}
+
+\section{Data flow (which spec owns which stage)}
+\emph{Informative:} beside the production pipeline below runs the harness loop --- SPEC-13 supplies corpus + oracle captures, SPEC-10 replays and compares, SPEC-20 governs what enters and leaves --- feeding evidence back into every stage without touching the deterministic path.
+\begin{lstlisting}
+.pptx --[SPEC-03]--> Document Model --[SPEC-04]--> Resolved Scene --[SPEC-05]--> Frames
+ (M1)                (SPEC-01/M2)         (M3)                          (M4)
+   |                      |                                              |
+   |                      +--[SPEC-08]--> Timeline IR --+       Fidelity Report [SPEC-06]
+   |                      (M8)                          |                |
+   +------- round-trip (SPEC-03) -----------------------+--> Public API [SPEC-07]
+                                                                         |
+                                                    Viewer/Verifier [SPEC-09] (WASM consumer)
+Cross-cutting: SPEC-14 security envelope around SPEC-03/05/12 parsing surfaces;
+SPEC-15 grid governs the typed subset in 01/04/05/08; SPEC-19 side-channel only.
+\end{lstlisting}
+
+\section{Appendix K/L citation rule}
+The Implementation Handbook (Appendix~K, sections B.1--B.14) and the Core API contract (Appendix~L, sections C.0--C.5) are cited throughout as ``App.\,B.\emph{n}'' / ``App.\,C.\emph{n}'' --- those citations resolve to Appendices K and L respectively; the registry and test-matrix appendices are always cited as ``Appendix~B (registry)'' / ``Appendix~C (test matrix)''. Their \normative{} / \spike{} markers carry conformance force: \spike{} values are registered empirical starting constants, promoted per the resolution rule in Appendix~K before v0.1 acceptance.
+
+\section{Conformance language}
+Normative force is carried by bold verbs: \textbf{must} / \textbf{must not} = mandatory (violations are defects); \textbf{should} = target with a defined floor (\S II.4 convention); \textbf{may} = permitted. Requirement IDs (\texttt{XX-REQ-n}, \texttt{XX-INV-n}) mark every normative statement; prose without an ID is informative. Numbered algorithm steps inside a requirement inherit that requirement's force.
+
+\section{Requirement-ID registry}
+\begin{longtable}{L{2.4cm} L{4.6cm} L{2.4cm} L{4.6cm}}
+\toprule
+\textbf{Prefix} & \textbf{Owner} & \textbf{Prefix} & \textbf{Owner} \\
+\midrule
+DM- & SPEC-01 document model & DET- & SPEC-10 determinism harness \\
+ARCH- & SPEC-02 architecture & CLI- & SPEC-11 CLI \\
+IO- & SPEC-03 file I/O & HV- & SPEC-12 hosted verification \\
+LR- & SPEC-04 layout/shaping & CO- & SPEC-13 corpus/oracle infra \\
+RN- & SPEC-05 scene/raster & SEC- & SPEC-14 security model \\
+DX- & SPEC-06 diagnostics & OOXML- & SPEC-15 feature coverage \\
+API- & SPEC-07 public API & FONT- & SPEC-16 text-fidelity conformance \\
+AC- & SPEC-08 animation compiler & MEDIA- & SPEC-17 media policy \\
+VV- & SPEC-09 viewer/verifier & REL- & SPEC-18 build/release/supply chain \\
+SDD-*, TC-*, PH- & the SDD & OBS- & SPEC-19 observability \\
+ &  & CORPUS- & SPEC-20 corpus governance \\
+ &  & DEV- & SPEC-21 developer workflow \\
+ &  & PILOT- & SPEC-22 pilot operations \\
+\bottomrule
+\end{longtable}
+Every normative requirement in the suite carries exactly one ID from this registry; Appendix B is the machine-checkable registry (ID, owner, source decision, tests, phase, gate class, status), and each spec's traceability table binds IDs to decisions and tests. IDs are never renumbered or repurposed; retirement is by explicit strikethrough entry in Appendix B with a successor reference.
+
+\section{Glossary (quick)}
+EMU --- English Metric Unit, OOXML's integer length (914{,}400/inch). OPC --- Open Packaging Conventions (the ZIP+XML container). Part --- one file inside the package. Sidecar --- preserved raw content the typed model doesn't lift. IR --- the compiled animation timeline (SPEC-08). Oracle --- a reference the harness scores against (semantic/geometry/perceptual, D19). Supported subset --- the features v0.1 claims to render (SPEC-15 grid). FontSet --- the fingerprinted set of faces resolution uses (SPEC-04 \S 9.1). Appendix A is the full glossary.
+
+\section{Decision-coverage matrix (reverse: decision $\rightarrow$ spec/plan)}
+Unchanged in substance from v1.5; extended cells only. Every D1--D21 row is either covered by a named spec section or explicitly parked with its phase --- no silent gaps.
+\begin{longtable}{L{2.2cm} L{4.8cm} L{2.2cm} L{4.8cm}}
+\toprule
+\textbf{Decision} & \textbf{Covered by} & \textbf{Decision} & \textbf{Covered by} \\
+\midrule
+D1 stack/targets & SPEC-02, 07, 18 & D12 animation (compiler) & SPEC-08 (player: parked, Phase 4) \\
+D2 format/preservation & SPEC-03, 01, 15 & D13 slideshow & parked (Phase 4) \\
+D3 licence + mechanics & SPEC-02 (ARCH-REQ-9), 18, doc control & D14 media (posters/metafiles) & SPEC-17, SPEC-05 (RN-REQ-1b); full: Phase 2+ \\
+D4 rendering & SPEC-04, 05 & D15 theme/style resolution & SPEC-04 \S 4.1; authoring: parked \\
+D5 document model & SPEC-01 & D16 plugins & parked (Phase 4/5) \\
+D6 UI architecture & parked (Phase 4) & D17 collaboration & parked (Phase 5) \\
+D7 editor pipeline & parked; engine-tier subset: Phase 3 & D18 accessibility & SPEC-06 (DX-REQ-9/10), 09 (VV-REQ-5); full AT: parked \\
+D8 text/fonts & SPEC-04, 16 & D19 testing/oracles & SPEC-06 \S 6, 10, 13, 20; per-spec test plans \\
+D9 i18n split & engine text = D8 (SPEC-04); doc-language metadata (SPEC-01); UI packs parked & D20 distribution & SPEC-18 (engine artifacts); app-tier profiles parked \\
+D10 undo/op-log & SPEC-01 \S 8 hook; parked & D21 AI surface/determinism & SPEC-06, 07, 08, 10; SPEC-04/05 determinism \\
+D11 autosave & parked (Phase 4) & --- & --- \\
+\bottomrule
+\end{longtable}
+
+\section{Conventions}
+Requirement IDs \texttt{<AREA>-REQ-n}, invariants \texttt{<AREA>-INV-n}. Traceability: every spec's table binds requirements to D1--D21, \S II.4, and TC-*. Hard gate vs Target: as \S II.4 / SDD \S 8. Format: LaTeX in this archive, which is the source of truth until repository creation (front-matter clarification; DEV-REQ-1 carries the Markdown migration at Phase-0 W1); this PDF is the rendered artifact. Algorithms are numbered procedures with Input / Preconditions / Steps / Postconditions / Failure modes / Complexity. Edge-case tables state input class, required behavior, diagnostic (if any), and owning requirement.
+
+\section{Open cross-cutting questions (resolved in Spike 1)}
+Eager-vs-lazy parse and raw-tree retention (memory ceiling); deterministic raster backend + glyph rasterizer choice; perceptual-tolerance calibration; font-substitution stability across platforms; hosted worker sandbox mechanism. Each is tracked in the owning spec's open questions and mapped to a Phase-0 spike; none is answered in this volume.
+
+\section{Decision disposition table (D1--D21, v1.9 consistency check)}
+The authoritative mapping is the decision-coverage matrix above (unchanged from v1.5 in substance); this table is its disposition projection, added at v1.9 so ``is every decision implemented, parked, or phase-gated'' is answerable in one column. (The v1.9 draft briefly carried a second, divergent cross-index here; it was removed as a drift instance --- one matrix, one projection.)
+\begin{center}
+\begin{longtable}{@{}L{2.5cm} L{3.2cm} L{7.4cm}@{}}
+\toprule
+\textbf{Decision} & \textbf{Disposition} & \textbf{Where / gate} \\
+\midrule
+D1 stack/targets & implemented & SPEC-02 (workspace, targets, features), 07 (bindings), 18 (artifacts) \\
+D2 format/preservation & implemented & SPEC-03 (write-back, ceilings), 01 (dual model), 15 (variant scope) \\
+D3 licence + mechanics & implemented & SPEC-02 ARCH-REQ-9, SPEC-18 (SBOM/DCO/signing), SPEC-20 (asset provenance); trademark clearance is a Phase-1 launch precondition \\
+D4 rendering & implemented & SPEC-04 (layout), 05 (raster) \\
+D5 document model & implemented & SPEC-01 (typed tree, ObjectId, UnknownBag) \\
+D6 UI architecture & parked & app tier; Phase-4 gate (plan) \\
+D7 editor pipeline & split & engine-tier subset (transactions, SPEC-01/07) implemented; full editor parked, Phase 3+/4 \\
+D8 text/fonts & implemented & SPEC-04 (shaping pipeline), 16 (conformance program) \\
+D9 i18n split & split & engine text via D8 (SPEC-04) + document-language metadata (SPEC-01) implemented; UI language packs parked (viewer localization posture, SPEC-09, is engine-tier readiness only) \\
+D10 undo/op-log & split & the SPEC-01 \S 8 hook + per-session ChangeSet implemented; full op-log/undo parked (reset\_all is the v0.1 surface, stated honestly in SPEC-09) \\
+D11 autosave & parked & app tier; Phase 4 \\
+D12 animation & split & compiler tier implemented (SPEC-08, IR); player parked, Phase 4 \\
+D13 slideshow & parked & app tier; Phase 4 \\
+D14 media & split & posters/preservation/sniffers implemented (SPEC-17, SPEC-05 RN-REQ-1b); decode promotion Phase 2+ behind the spike + sandbox preconditions \\
+D15 theme/style resolution & split & resolution implemented (SPEC-04 \S 4.1, chains + style matrix); template/authoring ecosystem parked, Phase 5 \\
+D16 plugins & parked & Phase 4/5 gate; capability-brokered design deferred to gate-opening \\
+D17 collaboration & parked & Phase 5; text-engine + sequencing spikes are entry preconditions \\
+D18 accessibility & split & semantic classes implemented (SPEC-06 DX-REQ-9/10; SPEC-09 VV-REQ-5 + viewer a11y); full AT parked, Phase 4 \\
+D19 testing/oracles & implemented & SPEC-06 \S 6, 10 (determinism), 13 (oracle infra), 20 (governance); per-spec test plans \\
+D20 tiering/distribution & split & engine-artifact distribution implemented (SPEC-18) + telemetry consent posture (SPEC-19); app-tier profiles and full distribution parked, Phase 4/5 \\
+D21 AI surface/determinism & implemented & SPEC-06 (reports/hints), 07 (API/addressing), 08 (IR), 10 (battery); SPEC-04/05 determinism; the demand-gate property is PILOT-REQ-3's portfolio gate \\
+\bottomrule
+\end{longtable}
+\end{center}
+Disposition vocabulary: \emph{implemented} = the decision's v0.1 scope is fully specified in the named specs; \emph{split} = the engine-tier part is specified and the remainder is explicitly parked with its phase; \emph{parked} = deferred whole, gated by the named phase's entry criteria in the plan. No row is silent: every parked or split remainder names its phase gate, and the plan's phase entries are where those gates live --- including the Phase-1 entry's rule that proceeding without a signed paid pilot requires the written decision forms that preserve PILOT-REQ-3.
+
+\section{Reading paths by audience (v1.9)}
+The suite is a reference; nobody reads it linearly. Recommended paths:
+\textbf{New engine contributor:} SPEC-00 $\rightarrow$ SPEC-01 $\rightarrow$ SPEC-03 $\rightarrow$ App K B.1--B.5 $\rightarrow$ the crate you'll touch (SPEC-02 map) $\rightarrow$ that spec + its App K recipes $\rightarrow$ SPEC-21 (workflow) --- then write code with App B open in a tab.
+\textbf{Integrator (library consumer):} App L C.0--C.2 $\rightarrow$ App F (your language's program) $\rightarrow$ App D (error handling) $\rightarrow$ App E (what diagnostics mean) $\rightarrow$ SPEC-06 \S hints (if building an agent) $\rightarrow$ SPEC-14 (limits you'll hit).
+\textbf{Integrator (hosted API):} SPEC-12 endpoint reference $\rightarrow$ App F HTTP session $\rightarrow$ App D HTTP column $\rightarrow$ HV requirement family in App B (the promises) $\rightarrow$ SPEC-19 \S metrics (what you can observe).
+\textbf{Security reviewer:} App H top-to-bottom $\rightarrow$ SPEC-14 $\rightarrow$ SPEC-03 \S ceilings + SPEC-17 \S sandboxing $\rightarrow$ SPEC-12 \S isolation $\rightarrow$ the sec-* rows in App C $\rightarrow$ ARCH-REQ-17/18 in App B.
+\textbf{Product/pilot roles:} SPEC-22 $\rightarrow$ App J $\rightarrow$ SPEC-15 \S release-blocker semantics (what we may promise) $\rightarrow$ App I (how evidence is recorded) $\rightarrow$ the PILOT family in App B.
+\textbf{Auditor/reviewer of this volume:} front matter (authority order, revision history) $\rightarrow$ App B + \texttt{tools/} (the machine spine) $\rightarrow$ any spec against its App C rows $\rightarrow$ the \pending{} register (what is honestly unknown).
+
+\section{Document conventions (consolidated)}
+Normative verbs: MUST/never = contract; should = strong default requiring recorded justification to deviate; may = genuinely free. \texttt{\pending} marks empirical values not yet measured --- a \pending{} with a number beside it is the registered \emph{threshold or constant}, never a result. \texttt{\spike} marks a registered starting constant subject to a named spike's decision rule. Monospace = literal identifiers (code, JSON keys, error names, requirement IDs). All lengths EMU, angles 60000ths of a degree, font sizes centipoints, percentages thousandths unless stated --- the four unit systems of OOXML, adopted wholesale so no conversion layer exists to get wrong. Requirement IDs are immutable; supersession is a new ID plus a register row, never an edit. ``The engine'' unqualified = the deterministic library (tiers per D20); the hosted tier is always named explicitly.
+
+\section{Suite dependency table (which specs must be read together)}
+\begin{center}
+\begin{tabular}{@{}L{2.8cm}L{5.0cm}L{5.2cm}@{}}
+\toprule
+Reading this & Requires & Because \\
+\midrule
+SPEC-04 (layout) & SPEC-01, SPEC-16 & resolves over the model; text needs font resolution \\
+SPEC-05 (raster) & SPEC-04 & consumes resolved layout only \\
+SPEC-06 (verify) & SPEC-04, SPEC-05 & detectors read resolved layout + scene \\
+SPEC-07 (API) & SPEC-01, SPEC-06, App L & operations orchestrate everything; L is the contract of record \\
+SPEC-12 (hosted) & SPEC-07, SPEC-14 & wraps the API; inherits the security posture \\
+SPEC-15 (coverage) & App G & the grid's human and machine forms \\
+SPEC-20 (corpus) & SPEC-13, SPEC-15 & captures evidence rules; coverage drives composition \\
+App K & the spec it elaborates & recipes cite; specs govern \\
+App F & App L, App D, App E & programs are contract usage \\
+\bottomrule
+\end{tabular}
+\end{center}
+Everything else reads standalone against SPEC-00. This table is the anti-lost-newcomer device; it changes only when ownership boundaries change (which is an RFC-level event).
+
+\section{Proposing changes to this suite (meta-process)}
+The suite's own change process, so contributors don't reverse-engineer it: typo/clarity $\rightarrow$ ordinary PR with docs lints; new normative content within a spec's scope $\rightarrow$ PR + the owning spec's requirement-ID discipline (new IDs, registry row, verifying-test statement); anything touching ownership boundaries, frozen surfaces, D-decisions, or gate bars $\rightarrow$ RFC (SPEC-21); appendix examples $\rightarrow$ remember they're test inputs (B.45 --- schema examples validate in CI). The revision-history discipline in the front matter continues: every released suite version lists its substantive deltas; ``substantive'' = anything a reader relying on the prior version should re-read, and the release editor errs inclusive. This section is deliberately last in SPEC-00: readers who made it here are about to have opinions, and the process is how opinions become text.

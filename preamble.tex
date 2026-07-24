@@ -1,0 +1,66 @@
+\documentclass[10pt,a4paper]{report}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+%\usepackage{lmodern}
+%\usepackage{microtype}
+\usepackage{longtable}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{ragged2e}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage[hidelinks]{hyperref}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+
+\setlist{nosep,leftmargin=1.4em}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\renewcommand{\arraystretch}{1.15}
+
+% Compact chapter headings
+\titleformat{\chapter}[hang]{\LARGE\bfseries}{\thechapter}{0.8em}{}
+\titlespacing*{\chapter}{0pt}{-8pt}{14pt}
+\titlespacing*{\section}{0pt}{10pt}{4pt}
+\titlespacing*{\subsection}{0pt}{8pt}{3pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Xenon --- Software Specifications \& Development Plan}
+\fancyhead[R]{\small v1.9}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  breakatwhitespace=false,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  framerule=0.2pt,
+  rulecolor=\color{black!30},
+  xleftmargin=4pt,
+  aboveskip=6pt,
+  belowskip=6pt,
+  showstringspaces=false
+}
+
+% Requirement macro: \req{DM-REQ-14}{text}
+\newcommand{\req}[2]{\par\textbf{#1} --- #2\par}
+% Invariant macro
+\newcommand{\inv}[2]{\par\textbf{#1} --- \emph{#2}\par}
+% Pending empirical value marker
+\newcommand{\pending}{\textbf{[PENDING --- to be measured; no result claimed]}}
+% Table column types
+\newcolumntype{L}[1]{>{\RaggedRight\arraybackslash}p{#1}}
+
+% Handbook markers (Appendices K/L, integrated from the implementation addenda)
+\providecommand{\normative}{\textbf{[normative]}}
+\providecommand{\spike}{\textbf{[verify-in-spike]}}
+\providecommand{\fn}[1]{\subsection*{\texttt{#1}}}

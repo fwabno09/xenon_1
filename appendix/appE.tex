@@ -1,0 +1,376 @@
+\chapter{Diagnostic Taxonomy Registry}
+
+Normative machine forms for SPEC-06. \texttt{schema\_version} 0.1.0; additive-only within the major (DX-INV-1).
+
+\section{Report JSON Schema (condensed normative form)}
+\begin{lstlisting}
+{ "$id": "xenon-report-0.1.json",
+  "type": "object",
+  "required": ["schema_version","engine_version","input_sha256",
+               "fontset_fingerprint","platform_triple","summary","diagnostics"],
+  "properties": {
+    "schema_version": {"type":"string"},          // semver
+    "engine_version": {"type":"string"},
+    "input_sha256":  {"type":"string"},           // IO-REQ-23
+    "fontset_fingerprint": {"type":"string"},     // LR-REQ-26
+    "platform_triple": {"type":"string"},
+    "oracle_runner_version": {"type":"string"},   // present iff oracle ran (DX-REQ-13)
+    "tolerances_version": {"type":"string"},      // present iff perceptual ran (DX-REQ-14)
+    "skipped_detectors": {"type":"array","items":{"type":"string"}},
+    "oracles": { "type":"object",         // partial-report rule (DX-REQ-19)
+      "properties": {
+        "semantic":   {"$ref":"#/definitions/oracle_section"},
+        "geometry":   {"$ref":"#/definitions/oracle_section"},
+        "perceptual": {"$ref":"#/definitions/oracle_section"} } },
+    "summary": { "type":"object",
+      "required":["slides","errors","warnings","infos","unexplained_losses"],
+      "properties":{ "slides":{"type":"integer"},
+        "errors":{"type":"integer"},"warnings":{"type":"integer"},
+        "infos":{"type":"integer"},"unexplained_losses":{"type":"integer"} } },
+    "diagnostics": { "type":"array", "items": {
+      "type":"object",
+      "required":["diagnostic_id","class","severity","slide","object_id","message"],
+      "properties":{
+        "diagnostic_id":{"type":"string"},  // 128-bit hex (DX-REQ-19)
+        "class":{"enum":["overflow","collision","off-slide","contrast-min-size",
+                 "reading-order","broken-reference","font-substitution",
+                 "unsupported-script","unsupported-feature",
+                 "duplicate-id","invalid-value","invalid-structure",
+                 "duplicate-rel-id","duplicate-part","malformed-part",
+                 "path-traversal","resource-limit","duplicate-placeholder"]},
+        "severity":{"enum":["error","warning","info"]},
+        "escalated_from":{"enum":["warning","info"]},   // recorded cause (DX-REQ-8)
+        "slide":{"type":"integer"},                      // 0 = document-level
+        "object_id":{"type":"string"},
+        "geometry_emu":{"type":"object",
+          "properties":{"x":{},"y":{},"cx":{},"cy":{},
+                        "overflow_cx":{},"overflow_cy":{}}},
+        "message":{"type":"string"},
+        "detail":{"type":"string"},
+        "source":{"type":"object","properties":{"part":{},"path":{}}},
+        "hint":{"type":"object",
+          "required":["action","hints_version"],
+          "properties":{"action":{"enum":["enable_autofit","resize_shape",
+            "move_shape","reduce_text","reorder_z","adjust_color",
+            "adjust_font_size","embed_font","fix_reference","none"]},
+            "hints_version":{"type":"string"},
+            "params":{"type":"object"}}} } } },
+  "definitions": { "oracle_section": {
+      "type":"object","required":["status"],
+      "properties":{
+        "status":{"enum":["ran","not_run","unavailable","failed"]},
+        "detail":{"type":"string"} } } } }
+\end{lstlisting}
+
+\section{One example per emitted class (normative shapes)}
+\begin{lstlisting}
+// 1. overflow (error) -- every example carries diagnostic_id (DX-REQ-19); shown once here
+{"diagnostic_id":"7c1e2f3a4b5c6d7e8f901a2b3c4d5e6f","class":"overflow","severity":"error","slide":3,"object_id":"a3f09c1e5b7d2246889a0c4d1e2f3a4b",
+ "geometry_emu":{"x":838200,"y":5486400,"cx":3657600,"cy":1097280,
+                 "overflow_cy":274320},
+ "message":"text exceeds shape bounds after autofit",
+ "hint":{"action":"adjust_font_size","hints_version":"0.1.0",
+         "params":{"to_centipoints":1600}}}
+
+// 2. collision (warning)
+{"class":"collision","severity":"warning","slide":7,"object_id":"0c7d44e2a1f95b3688d0e1c2a3b4f5d6",
+ "geometry_emu":{"x":914400,"y":914400,"cx":2743200,"cy":1828800},
+ "detail":"occluded_by=<id> opacity=known_opaque overlap_emu={cx:1828800,cy:914400}",
+ "message":"content-bearing shape occluded by opaque shape above it",
+ "hint":{"action":"reorder_z","hints_version":"0.1.0",
+         "params":{"above":"<occluder diagnostic detail id>"}}}
+
+// 3. off-slide (error)
+{"class":"off-slide","severity":"error","slide":2,"object_id":"5e6f70819a2b3c4d5e6f70819a2b3c4d",
+ "geometry_emu":{"x":11430000,"y":1828800,"cx":2743200,"cy":1828800},
+ "message":"shape extends beyond slide bounds",
+ "hint":{"action":"move_shape","hints_version":"0.1.0",
+         "params":{"dx_emu":-2194560,"dy_emu":0}}}
+
+// 4. contrast-min-size (warning)
+{"class":"contrast-min-size","severity":"warning","slide":5,"object_id":"90a1b2c3d4e5f60718293a4b5c6d7e8f",
+ "detail":"ratio=2.9 required=4.5 fg=#9AA0A6 bg=#FFFFFF",
+ "message":"text contrast below threshold",
+ "hint":{"action":"adjust_color","hints_version":"0.1.0",
+         "params":{"target":"text","suggest_srgb":"#5F6368"}}}
+
+// 5. reading-order (info)
+{"class":"reading-order","severity":"info","slide":4,"object_id":"112233445566778899aabbccddeeff00",
+ "detail":"attachment_order=5 derived_order=2",
+ "message":"visual order contradicts derived reading order",
+ "hint":{"action":"reorder_z","hints_version":"0.1.0","params":{}}}
+
+// 6. broken-reference (error)
+{"class":"broken-reference","severity":"error","slide":9,"object_id":"deadbeefcafef00d0123456789abcdef",
+ "source":{"part":"/ppt/slides/slide9.xml","path":"spTree/2/blipFill"},
+ "detail":"rel_id=rId7 target=/ppt/media/image9.png missing",
+ "message":"relationship target missing",
+ "hint":{"action":"fix_reference","hints_version":"0.1.0",
+         "params":{"rel_id":"rId7"}}}
+
+// 7. font-substitution (info)
+{"class":"font-substitution","severity":"info","slide":1,"object_id":"0011223344556677889900aabbccddee",
+ "detail":"requested=Calibri resolved=Carlito score=0.97 rule=metric-compatible",
+ "message":"requested font not available; metric-compatible substitute used",
+ "hint":{"action":"embed_font","hints_version":"0.1.0",
+         "params":{"family":"Calibri"}}}
+
+// 8. unsupported-script (info)
+{"class":"unsupported-script","severity":"info","slide":6,"object_id":"fedcba98765432100123456789abcdef",
+ "detail":"script=Mongolian run_range=[0,14)",
+ "message":"script outside the v0.1 shaping subset; best-effort layout",
+ "hint":{"action":"none","hints_version":"0.1.0"}}
+
+// 9. unsupported-feature (info)
+{"class":"unsupported-feature","severity":"info","slide":8,"object_id":"abcdefabcdefabcdefabcdefabcdefab",
+ "source":{"part":"/ppt/charts/chart1.xml"},
+ "detail":"family=chart state=preserved-opaque coverage_version=0.1",
+ "message":"construct preserved verbatim; not rendered",
+ "hint":{"action":"none","hints_version":"0.1.0"}}
+\end{lstlisting}
+
+\section{Timeline IR JSON Schema (condensed) + example pointer}
+\begin{lstlisting}
+{ "$id":"xenon-ir-0.1.json","type":"object",
+  "required":["ir_version","slide","nodes"],
+  "properties":{
+    "ir_version":{"type":"string"},"slide":{"type":"integer"},
+    "transition":{"type":"object","required":["kind","duration_ms","advance"],
+      "properties":{"kind":{"enum":["none","cut","fade","push","wipe","split"]},
+        "dir":{"type":"string"},"duration_ms":{"type":"integer","maximum":86400000},
+        "advance":{"type":"object","properties":{
+          "on_click":{"type":"boolean"},"after_ms":{"type":"integer"}}}}},
+    "nodes":{"type":"array","items":{"type":"object",
+      "required":["id","kind"],
+      "properties":{"id":{"type":"string"},
+        "kind":{"enum":["seq","par","effect","opaque"]},
+        "effect":{"type":"string"},"class":{"enum":["entrance","emphasis","exit"]},
+        "target":{"type":"object","properties":{"object_id":{"type":"string"}}},
+        "duration_ms":{"type":"integer"},"delay_ms":{"type":"integer"},
+        "dir":{"type":"string"},
+        "iterate":{"type":"object","properties":{
+          "unit":{"enum":["paragraph","word","grapheme"]},
+          "interval_ms":{"type":"integer"}}},
+        "repeat":{"type":"object"},"autoreverse":{"type":"boolean"},
+        "children":{"type":"array","items":{"type":"string"}},
+        "trigger":{"$ref":"#/definitions/edge"},
+        "reason":{"type":"string"},
+        "source":{"type":"object","properties":{"part":{},"path":{}}}}}},
+    "edges":{"type":"array","items":{"$ref":"#/definitions/edge"}},
+    "media_deps":{"type":"array","items":{"type":"string"}}},
+  "definitions":{"edge":{"type":"object","properties":{
+    "edge":{"enum":["on_click"]},"from":{"type":"string"},
+    "relation":{"enum":["with-previous","after-previous","on-begin","on-end"]},
+    "delay_ms":{"type":"integer"}}}} }
+\end{lstlisting}
+The AC-REQ-5a worked example (click-sequence fade + wipe with a with-previous emphasis) is the pinned golden \texttt{ir/example-1.json} in the harness.
+
+\section{LossReport schema (condensed)}
+\begin{lstlisting}
+{ "$id":"xenon-lossreport-0.1.json","type":"object",
+  "required":["explained","unexplained"],
+  "properties":{
+    "explained":{"type":"array","items":{"$ref":"#/definitions/delta"}},
+    "unexplained":{"type":"array","items":{"$ref":"#/definitions/delta"}}},
+  "definitions":{"delta":{"type":"object",
+    "required":["kind","part"],
+    "properties":{"kind":{"enum":["content","added","dropped","renamed",
+                                   "content-type","relationship"]},
+      "part":{"type":"string"},"first_diff_offset":{"type":"integer"},
+      "in_len":{"type":"integer"},"out_len":{"type":"integer"},
+      "changeset_ref":{"type":"string"}}}} }
+\end{lstlisting}
+
+
+\section{Error record schema (condensed; API-REQ-27)}
+\begin{lstlisting}
+{ "$id":"xenon-error-0.1.json","type":"object",
+  "required":["error_version","code","message"],
+  "properties":{
+    "error_version":{"type":"string"},
+    "code":{"type":"integer"},            // Appendix D catalog
+    "name":{"type":"string"},             // e.g. "E_RESOURCE"
+    "message":{"type":"string"},
+    "stage":{"type":"string"},            // e.g. "open.parse_slide"
+    "details":{"type":"object"} } }       // e.g. {budget, limit, observed}
+\end{lstlisting}
+
+\section{Transaction, result, and ChangeSet schemas (condensed; App.\,L C.2)}
+\begin{lstlisting}
+// transaction.schema.json (ops per DM-REQ-17 frozen set)
+{ "type":"object","required":["ops"],
+  "properties":{ "ops":{"type":"array","items":{"oneOf":[
+    {"type":"object","required":["set_run_text"],"properties":{
+      "set_run_text":{"type":"object","required":["target","text"]}}},
+    {"type":"object","required":["set_shape_transform"],"properties":{
+      "set_shape_transform":{"type":"object","required":["target"]}}},
+    {"type":"object","required":["reset_all"]} ]}}}}
+
+// changeset (last_changeset(); API-REQ-17 states)
+{ "type":"object",
+  "required":["transactions","serialized","loss_summary"],
+  "properties":{
+    "transactions":{"type":"array","items":{"type":"object",
+      "required":["txn_id","seq","op","target"],
+      "properties":{"txn_id":{"type":"integer"},   // generation counter
+        "seq":{"type":"integer"},"op":{"type":"string"},
+        "target":{"type":"string"},"old":{},"new":{}}}},
+    "serialized":{"type":"boolean"},
+    "loss_summary":{"anyOf":[{"type":"null"},        // null until first
+                             {"$ref":"xenon-lossreport-0.1.json"}]} } }
+\end{lstlisting}
+The thirteen v0.1 \texttt{.schema.json} artifacts (options, queries, report, error, IR, changeset, loss summary, transaction/result, worker protocol) are repository files produced with the first code and validated in CI against every fixture (App.\,L C.5): CI verifies contracts, it does not design them.
+
+\section{Complete per-class diagnostic examples (v1.9)}
+One full record per taxonomy class, shape-exact against \texttt{report-0.1} (values illustrative; geometry in EMU; every record carries \texttt{diagnostic\_id}).
+\begin{lstlisting}
+// overflow (error)
+{"diagnostic_id":"7c1e2f3a4b5c6d7e8f901a2b3c4d5e6f","class":"overflow",
+ "severity":"error","slide":4,
+ "object_id":"a3f09c1e5b7d2246889a0c4d1e2f3a4b",
+ "geometry":{"x":838200,"y":365125,"cx":10515600,"cy":1325563},
+ "overflow_extent":{"cy":228600},
+ "message":"text exceeds shape bounds vertically by 228600 EMU (0.25 in)",
+ "hint":{"action":"reduce_text","hints_version":"0.1",
+   "params":{"fit_scale_thousandths":92500,
+             "alt":[{"action":"resize_shape",
+                     "params":{"cy":1554163}}]}}}
+// collision (warning)
+{"diagnostic_id":"11aa22bb33cc44dd55ee66ff77881234","class":"collision",
+ "severity":"warning","slide":2,
+ "object_id":"0c7d44e2a1f95b3688d0e1c2a3b4f5d6",
+ "geometry":{"x":4572000,"y":2286000,"cx":3048000,"cy":1524000},
+ "detail":{"occluded_by":"5e6f70819a2b3c4d5e6f70819a2b3c4d",
+   "opacity":"known_opaque","overlap_emu2":1858060800000,
+   "overlap_pct_of_lower":40},
+ "message":"shape is 40% occluded by an opaque shape above it",
+ "hint":{"action":"reorder_z","hints_version":"0.1",
+   "params":{"above":"5e6f70819a2b3c4d5e6f70819a2b3c4d"}}}
+// font-substitution (info, metric-compatible)
+{"diagnostic_id":"9900aabbccddeeff0011223344556677",
+ "class":"font-substitution","severity":"info","slide":0,
+ "object_id":"0011223344556677889900aabbccddee",
+ "detail":{"requested":"Calibri","used":"Carlito",
+   "reason":"not_in_fontset","metric_compatible":true,
+   "layout_affecting":false},
+ "message":"Calibri substituted with metric-compatible Carlito"}
+// font-substitution (warning, tofu)
+{"diagnostic_id":"aa11bb22cc33dd44ee55ff6677889900",
+ "class":"font-substitution","severity":"warning","slide":6,
+ "object_id":"90a1b2c3d4e5f60718293a4b5c6d7e8f",
+ "detail":{"reason":"missing_glyphs","codepoints":["U+0D9E","U+0DA5"],
+   "rendered":"notdef","layout_affecting":true},
+ "message":"2 codepoints have no glyph in any fallback face"}
+// broken-reference (warning)
+{"diagnostic_id":"bb22cc33dd44ee55ff66778899001122",
+ "class":"broken-reference","severity":"warning","slide":3,
+ "object_id":"112233445566778899aabbccddeeff00",
+ "detail":{"rel_id":"rId7","kind":"image",
+   "expected_part":"/ppt/media/image5.png","mode":"missing_part"},
+ "message":"relationship rId7 targets a part absent from the package"}
+// contrast (warning)
+{"diagnostic_id":"cc33dd44ee55ff667788990011223344",
+ "class":"contrast","severity":"warning","slide":1,
+ "object_id":"deadbeefcafef00d0123456789abcdef",
+ "detail":{"fg":"#B9B9B9","bg":"#FFFFFF","ratio_x100":181,
+   "threshold_x100":450,"wcag":"AA-normal-text",
+   "thresholds_version":"wcag-2.1-aa-1"},
+ "message":"contrast 1.81:1 below the 4.5:1 threshold"}
+// contrast abstention (info) -- DX-REQ-15
+{"diagnostic_id":"dd44ee55ff66778899001122334455aa",
+ "class":"contrast","severity":"info","slide":5,
+ "object_id":"fedcba98765432100123456789abcdef",
+ "detail":{"status":"abstained","reason":"gradient_background"},
+ "message":"contrast not scored: effective background is a gradient"}
+// reading-order (info)
+{"diagnostic_id":"ee55ff667788990011223344556677bb",
+ "class":"reading-order","severity":"info","slide":2,
+ "object_id":"abcdefabcdefabcdefabcdefabcdefab",
+ "detail":{"attachment_index":1,"derived_index":3,
+   "derivation":"band_sort_50pct"},
+ "message":"attachment order diverges from derived reading order"}
+// unsupported-feature (info)
+{"diagnostic_id":"ff667788990011223344556677889cc0",
+ "class":"unsupported-feature","severity":"info","slide":7,
+ "object_id":"5e6f70819a2b3c4d5e6f70819a2b3c4d",
+ "detail":{"feature":"media:emf","coverage_state":"preserved",
+   "coverage_version":"0.1"},
+ "message":"EMF metafile preserved; rendered as placeholder bounds"}
+// invalid-value (info)
+{"diagnostic_id":"00112233445566778899aabbccddeef1",
+ "class":"invalid-value","severity":"info","slide":0,
+ "object_id":"a3f09c1e5b7d2246889a0c4d1e2f3a4b",
+ "detail":{"attr":"a:srgbClr/@val","raw":"GGHHII",
+   "handling":"attribute_ignored_default_used"},
+ "message":"unparseable color value; default applied, source preserved"}
+// placeholder-orphan (info)
+{"diagnostic_id":"1122334455667788990011aabbccddf2",
+ "class":"placeholder-orphan","severity":"info","slide":9,
+ "object_id":"0c7d44e2a1f95b3688d0e1c2a3b4f5d6",
+ "detail":{"ph_type":"body","ph_idx":2,
+   "layout_has_match":false},
+ "message":"placeholder has no matching layout placeholder; master chain used"}
+// duplicate-id (warning)
+{"diagnostic_id":"2233445566778899001122bbccddeef3",
+ "class":"duplicate-id","severity":"warning","slide":4,
+ "object_id":"90a1b2c3d4e5f60718293a4b5c6d7e8f",
+ "detail":{"cnvpr_id":7,"ordinal":1,"suffix":":dup1"},
+ "message":"duplicate cNvPr id 7; deterministic :dup1 identity assigned"}
+// autofit-mismatch (warning) -- stored vs recomputed divergence class
+{"diagnostic_id":"33445566778899001122ccddeeff0044",
+ "class":"autofit-mismatch","severity":"warning","slide":8,
+ "object_id":"0011223344556677889900aabbccddee",
+ "detail":{"stored_font_scale":62500,"note":"text_mutated_this_session",
+   "recomputed_font_scale":60000},
+ "message":"recomputed autofit scale differs from stored after text edit"}
+// timing-broken-target (warning) -- emitted inside IR envelope AND report
+{"diagnostic_id":"445566778899001122ddeeff00112255",
+ "class":"broken-reference","severity":"warning","slide":10,
+ "object_id":"112233445566778899aabbccddeeff00",
+ "detail":{"context":"timing","spid":"99","mode":"anim_target_missing"},
+ "message":"animation targets shape id 99 which does not exist"}
+\end{lstlisting}
+Class-completeness rule: this section MUST list one example per row of the taxonomy enum; the schema-stability CI test extracts the class set here and diffs it against \texttt{diagnostics\_version} 0.1's enum --- a taxonomy addition without an example fails docs CI (same pattern as the registry diff).
+
+\section{Suppression files (consumer-side workflow)}
+Integrators who accept certain findings (a template's intentional overflow, a brand color below contrast bars) suppress by \texttt{diagnostic\_id}:
+\begin{lstlisting}
+# .xenon-suppressions (NDJSON; comments with #)
+{"suppress":"7c1e2f3a4b5c6d7e8f901a2b3c4d5e6f",
+ "reason":"hero slide intentional bleed","by":"ana","until":"2027-01-01"}
+{"suppress_class":"contrast","scope":{"slide":0},
+ "reason":"brand palette; design-approved","by":"ana"}
+\end{lstlisting}
+Semantics (CLI \texttt{--suppressions FILE}): suppressed findings move to a \texttt{suppressed[]} report section with their suppression reasons attached --- never deleted (the report stays complete; gating tools count only active findings). \texttt{until} dates expire loudly (an expired suppression re-activates the finding \emph{and} emits a note). Class+scope suppressions exist for template-level acceptance but id-level is preferred (the B.23 quantization makes ids survive patch releases; a class suppression survives \emph{everything}, which is why it demands a reason field --- reviewability of what you've chosen not to see). The engine itself never reads suppression files; they are a CLI/consumer-layer convention with a published schema --- the engine's report is always the whole truth (separation stated so nobody asks for engine-level muting, which would be the first crack in the honesty architecture).
+
+\section{Detail-field dictionaries (per class, normative)}
+The \texttt{detail} object's closed field set per class --- additions are schema-minor events; consumers may rely on presence rules:
+\subsection*{overflow}
+\texttt{overflow\_extent \{cx, cy\}} (required; EMU; non-negative; at least one positive); \texttt{spill} (\texttt{"top"|"bottom"|"both"|"right"}, required --- anchor-derived, SPEC-04); \texttt{fit\_scale\_thousandths} (optional; present when the autofit bisection produced a fitting scale; absent when even the floor scale overflows); \texttt{emergency\_breaks} (optional int; count of B.20 step-4 breaks on the shape).
+\subsection*{collision}
+\texttt{occluded\_by} (required; ObjectId); \texttt{opacity} (required; \texttt{"known\_opaque"|"unknown"}); \texttt{overlap\_pct\_of\_lower} (required; integer 25--100); \texttt{overlap\_emu2} (required; i128-as-string when above i64 --- documented JSON convention for areas); \texttt{pair\_rank} (optional; when one shape collides with several, rank by overlap desc --- lets UIs show the worst first without re-sorting).
+\subsection*{font-substitution}
+\texttt{requested} (required unless \texttt{reason:"missing\_glyphs"}); \texttt{used} (required except tofu case); \texttt{reason} (required; \texttt{"not\_in\_fontset"|"embedding\_restricted"|"missing\_glyphs"|"face\_parse\_failed"}); \texttt{metric\_compatible} (required when \texttt{used} present); \texttt{layout\_affecting} (required; the field agents branch on); \texttt{codepoints[]} (required for \texttt{missing\_glyphs}; U+ strings; capped 32 with \texttt{codepoints\_truncated:true}); \texttt{provenance} (optional; fontmap version string).
+\subsection*{broken-reference}
+\texttt{rel\_id}; \texttt{kind} (\texttt{"image"|"media"|"hyperlink"|"timing"|"layout"|"other"}); \texttt{expected\_part} or \texttt{target} (exactly one, by mode); \texttt{mode} (\texttt{"missing\_part"|"external\_never\_fetched"|"anim\_target\_missing"|"dangling\_id"}); timing context adds \texttt{spid}.
+\subsection*{contrast}
+\texttt{fg}, \texttt{bg} (hex; required when scored); \texttt{ratio\_x100}, \texttt{threshold\_x100}, \texttt{wcag}, \texttt{thresholds\_version} (required when scored); \texttt{status:"abstained"} + \texttt{reason} (\texttt{"gradient\_background"|"image\_background"|"pattern\_background"|"transparent\_stack"}) replaces the scored set when abstaining --- the two shapes are mutually exclusive by schema (\texttt{oneOf}).
+\subsection*{reading-order}
+\texttt{attachment\_index}, \texttt{derived\_index} (required); \texttt{derivation} (required; currently only \texttt{"band\_sort\_50pct"} --- versioned so a future derivation change is visible per record).
+\subsection*{unsupported-feature}
+\texttt{feature} (required; namespaced string: \texttt{media:*}, \texttt{text:*}, \texttt{geom:*}, \texttt{anim:*}); \texttt{coverage\_state} (required; the grid letter); \texttt{coverage\_version} (required); \texttt{part} (optional).
+\subsection*{invalid-value}
+\texttt{attr} (required; element/attr path); \texttt{raw} (required; capped 256 bytes, escaped); \texttt{handling} (required; \texttt{"attribute\_ignored\_default\_used"|"clamped"|"element\_skipped"}); \texttt{clamped\_to} (required when clamped).
+\subsection*{placeholder-orphan / duplicate-id / autofit-mismatch}
+As their Appendix E examples show, respectively: \{\texttt{ph\_type}, \texttt{ph\_idx}, \texttt{layout\_has\_match}\}; \{\texttt{cnvpr\_id}, \texttt{ordinal}, \texttt{suffix}\}; \{\texttt{stored\_font\_scale}, \texttt{recomputed\_font\_scale}, \texttt{note}\}. Presence rules for all three are total (every listed field required).
+\subsection*{Severity policy rationale (per class)}
+Why each class sits at its default severity --- recorded so future re-grading is an argued change, not drift: \emph{overflow} = error (content invisible to the audience is the defect class the product exists for); \emph{collision} = warning (opaque overlap is often intentional design; the 25\% floor and opacity gating already filter obvious intent, but certainty is unavailable without semantics we don't claim); \emph{contrast} = warning (a standards-referenced judgment, not a hard failure --- and abstention exists precisely because false authority is worse than silence); \emph{font-substitution} = info/warning split on \texttt{layout\_affecting} (a metric-compatible swap changes nothing measurable; a metric-breaking one is a layout risk); \emph{broken-reference} = warning (renders degrade but render); \emph{unsupported-feature} = info (honesty notes, not defects); \emph{invalid-value} = info (the producer's bug, absorbed safely; escalation would punish the wrong party); \emph{duplicate-id} = warning (identity ambiguity threatens agent addressing); \emph{reading-order} = info (assistive-order divergence is a review prompt, not a verdict); \emph{autofit-mismatch} = warning (stored-vs-recomputed divergence after edits means the file's own claim is stale). Severity is per-class fixed in 0.x --- per-record severity overrides were considered and rejected (registered decision): they would make gating behavior input-dependent in ways suppression files already handle accountably.
+
+\section{Diagnostic lifecycle (born to resolved, the consumer view)}
+A finding's states across runs, for tooling that tracks them (the diff semantics \texttt{diagnostic\_id} exists to enable): \emph{new} (id absent from the baseline run's report --- baseline chosen by the consumer, envelope-compatible per the comparison rule); \emph{persisting} (present in both); \emph{resolved} (present in baseline, absent now --- with the honesty caveat tooling must carry: absent-because-fixed and absent-because-truncated are distinguishable via \texttt{dropped\_counts}, and diff tools that skip the check will celebrate truncation as progress); \emph{suppressed} (present but listed in \texttt{suppressed[]} --- a state, not an absence); \emph{migrated} (the quantization-boundary case, B.23: geometry moved across a grid line, old id resolved + new id born in one edit --- diff tools may optionally pair them by (class, object) heuristics, and the schema's \texttt{object\_id} field is why the heuristic is reliable). The state vocabulary ships in the integrator docs with reference jq for each --- the report diffing cookbook is three pipelines long, and shipping it beats every consumer rediscovering the truncation caveat in production.
+
+\section{Worked suppression session (transcript form)}
+A team adopts gating; the realistic first week, as CLI transcript logic (fixture-backed like the other executable docs): day 1: \texttt{xenon verify --fail-on error deck.pptx} $\rightarrow$ exit 1, three errors (two overflow, one broken-reference). Day 1 decision: the broken reference is a template bug --- fixed at source (suppression is for \emph{accepted} findings, and the transcript's first lesson is the fix-first reflex); one overflow is the hero-slide bleed --- suppressed by id with reason + owner + until (one year); the second overflow is real --- ticketed, and \texttt{--fail-on error} now\ldots{} still fails (suppression files don't hide unsuppressed findings; the team gates on \texttt{errors - suppressed}? No --- the gate jq reads \texttt{.summary.errors} which counts active findings only when the CLI applied suppressions: \texttt{summary} reflects active counts with \texttt{suppressed\_counts} alongside --- the accounting detail the transcript exists to teach). Day 4: the real overflow is fixed; exit 0. Month 13: the \texttt{until} expires; the hero-slide finding \emph{reactivates loudly} (exit 1 + the expiry note) --- the team re-reviews the bleed (still intentional), renews with a fresh reason --- and the renewal diff is one reviewable line. The transcript's moral, stated: suppressions age like code, and the format's required fields (reason/by/until) are what make the aging visible instead of archaeological.
+
+\section{Class quick-reference (one-line index)}
+The eleven classes on one card --- severity, one-line trigger, the detail field a consumer branches on, and the mechanically-actionable hint if any: overflow (error; laid-out block exceeds box; \texttt{overflow\_extent}; resize\_shape) \textperiodcentered\ collision (warning; opaque overlap $\geq$ floor; \texttt{overlap\_pct\_of\_lower} + tri-state \texttt{opacity}; move/reorder advisory) \textperiodcentered\ contrast (warning; ratio below WCAG bar or abstained; \texttt{ratio\_x100} vs \texttt{status:"abstained"}; none) \textperiodcentered\ font-substitution (info/warning by \texttt{layout\_affecting}; requested face unavailable; \texttt{metric\_compatible}; substitute\_font advisory) \textperiodcentered\ broken-reference (warning; rel target missing/dangling; \texttt{mode}; none) \textperiodcentered\ unsupported-feature (info; P/A/U grid row touched; \texttt{coverage\_state}; none) \textperiodcentered\ invalid-value (info; out-of-grammar attr absorbed; \texttt{handling}; none) \textperiodcentered\ placeholder-orphan (warning; slide ph without layout match; \texttt{layout\_has\_match:false}; none) \textperiodcentered\ duplicate-id (warning; cNvPr id reused in part; \texttt{suffix}; none) \textperiodcentered\ reading-order (info; attachment vs derived order; \texttt{derived\_index}; reorder advisory) \textperiodcentered\ autofit-mismatch (warning; stored vs recomputed scale diverge post-edit; both scales; reduce\_text). The card is intentionally redundant with the full dictionaries above (exemption-register entry: quick-reference projections of in-appendix content are the sanctioned redundancy class) --- integrators skim this, then read the one dictionary they need.

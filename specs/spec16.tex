@@ -1,0 +1,182 @@
+\chapter{SPEC-16 --- Font Resolution \& Text-Fidelity Conformance (new in v1.6)}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine + test lead \; \textbf{Traces to:} D8, D3 (font licensing), \S II.3 (geometry-not-pixels oracle), \S II.4. Ownership boundary (suite index): SPEC-04 owns the \emph{pipeline behavior} (LR-REQ-4..10, 24..30 remain normative there); this spec owns the \emph{conformance program} that proves it --- fixtures, protocols, acceptance rows, and the fidelity-tuning experiments. The v1.5 SPEC-04 \S 9.3 acceptance table now lives here (\S 9), unchanged in content.
+
+\section{Program scope}
+Prove, with versioned evidence: deterministic FontSet construction and substitution; shaping correctness across the script subset; line-breaking fidelity vs the oracle; autofit fidelity; BiDi correctness; CJK behavior incl.\ kinsoku; vertical-text \emph{preservation} honesty (rendering vertical text is not claimed in v0.1 --- it is Preserved/Approximated per the SPEC-15 grid row); missing-font diagnostic completeness.
+
+\section{Requirements}
+\req{FONT-REQ-1}{\textbf{FontSet conformance.} The program maintains canonical FontSets: (a) \texttt{engine-only} (bundled metric-compatible set --- Carlito/Caladea-class + Noto coverage set, exact list versioned with licences recorded per D3; the concrete list + licence records are a repository artifact that must land before v0.1 acceptance --- D3 gate \pending); (b) \texttt{engine+embedded} per fixture; host-font sets are excluded from conformance runs (LR-REQ-24 determinism). Every conformance result records the FontSet fingerprint (LR-REQ-26).}
+\req{FONT-REQ-2}{\textbf{Substitution-table governance.} The metric-compatible substitution table (Calibri$\rightarrow$Carlito, Cambria$\rightarrow$Caladea, + the extended mapping) is a versioned artifact (\texttt{fontmap\_version}); changes require: corpus re-run, geometry-delta review, and a changelog entry (a silent fontmap change is a determinism break by definition --- the D21 quadruple includes the FontSet).}
+\req{FONT-REQ-3}{\textbf{Shaping determinism evidence.} For every script in the LR-REQ-10 subset: a stress fixture (connected forms, marks, ligatures, clusters) must shape to identical glyph streams across the platform trio, 100$\times$ (rides DET-REQ-1/2); the shaping engine is rustybuzz (pure Rust), version-pinned per release and recorded; HarfBuzz C is run as a CI cross-check oracle only and is never linked into the engine (App.\,K B.1).}
+\req{FONT-REQ-4}{\textbf{Line-break comparison protocol.} Against the pinned oracle (CO-REQ-11 captures): per text body, compare the break-position sequence; score = fraction of bodies with identical break sequences under the \texttt{engine-only} FontSet with substitution; per-bucket results published on the dashboard. Metric-compatibility caveat is stated with every number (fidelity is geometry/structure, never pixels --- \S II.3).}
+\req{FONT-REQ-5}{\textbf{Autofit comparison protocol.} For autofit bodies: compare the chosen scale bucket (engine LR-A5 scale vs oracle-observed effective scale within $\pm$2.5\%) and overflow-state agreement; disagreements feed the tuning experiment (registered item; \pending).}
+\req{FONT-REQ-6}{\textbf{Missing-font diagnostics completeness.} Every fixture with a non-resolvable requested face must yield exactly one \texttt{font-substitution} diagnostic per (face, fixture) with the LR-REQ-29 score recorded; absence = defect.}
+\req{FONT-REQ-7}{\textbf{fsType/licensing conformance.} Fixtures with each fsType class (installable/editable/preview-print/restricted/bitmap-only) assert LR-REQ-30 behavior: restricted faces never load; diagnostics carry the reason; no conformance FontSet contains a face whose licence forbids redistribution (D3; SPEC-20 rights review applies to fonts too).}
+\req{FONT-REQ-8}{\textbf{BiDi/CJK/complex-script acceptance families.} The program maintains named fixture families: \texttt{bidi-mixed}, \texttt{cjk-h-kinsoku}, \texttt{arabic-shaping}, \texttt{devanagari-clusters}, \texttt{emoji-zwj} (rendering emoji fallback honestly: monochrome outline set in v0.1, per the grid), each with expected-behavior notes and adjudicated labels where subjective.}
+\req{FONT-REQ-9}{\textbf{Vertical-text honesty.} Fixtures with vertical writing assert: preservation byte-identity + the grid-mandated diagnostic; any accidental ``support'' (rotated horizontal layout) is a defect --- honesty is enforced, not just capability.}
+
+\section{Acceptance rows (moved from SPEC-04 \S 9.3, single home; all \pending)}
+\begin{longtable}{L{3.2cm} L{5.4cm} L{2.4cm} L{2.6cm}}
+\toprule
+\textbf{Row} & \textbf{Metric} & \textbf{v0.1 bar} & \textbf{Class} \\
+\midrule
+TXT-BRK-1 & identical break sequences, engine-only FontSet, corpus text bodies & $\geq$90\% & Target (\S II.4 geometry family) \\
+TXT-FIT-1 & autofit scale agreement $\pm$2.5\% + overflow-state agreement & $\geq$85\% & Target \\
+TXT-GLY-1 & cross-platform glyph-stream equality on script stress set & 100\% & Hard (determinism) \\
+TXT-MISS-1 & missing-font diagnostic completeness & 100\% & Hard (honesty) \\
+\bottomrule
+\end{longtable}
+
+\section{Experiments (registered; no results)}
+Autofit tuning (FONT-REQ-5 disagreement analysis $\rightarrow$ LR-A5 parameter review; owner engine; decision rule: parameter changes only with corpus-wide improvement and no determinism impact). Fontmap extension (which additional metric-compatible substitutes measurably raise TXT-BRK-1; owner engine; adds faces only with cleared licences). Both \pending, Spike wk 3--5.
+
+\section{Test plan \& traceability}
+The program \emph{is} a test plan; it runs in the SPEC-13 harness, versions its fixtures per SPEC-20, and reports to the dashboard. Traceability: FONT-REQ-1/2/7 $\rightarrow$ D3 + LR-REQ-24..30; FONT-REQ-3 $\rightarrow$ DET Hard; FONT-REQ-4/5 $\rightarrow$ \S II.3/\S II.4; FONT-REQ-9 $\rightarrow$ SPEC-15 honesty. Open questions: emoji color-font policy timing; extended-fontmap candidate list; oracle effective-scale extraction method (automation vs measurement).
+
+% ================= v1.9 EXPANSION =================
+\section{FontSet construction (normative algorithm)}
+\textbf{FONT-A1.} Inputs: bundled set manifest; embedded \texttt{fntdata} parts; host directories (only when \texttt{allow\_host\_fonts} --- excluded from conformance runs, LR-REQ-24). Steps: (1) parse each candidate with the pinned skrifa/read-fonts stack inside the SEC-REQ-8 containment (size ceiling 32\,MB/face; parse failure $\Rightarrow$ skip + \texttt{font-substitution} info diagnostic, never abort); (2) for embedded fonts read \texttt{OS/2.fsType} \emph{before} activation --- restricted (0x0002) fonts are never loaded, preview-print (0x0004) and editable (0x0008) load for layout/render but are never re-embedded on serialize beyond verbatim preservation of the original part (LR-REQ-25); (3) key each face by (family name, weight, style, stretch) from \texttt{name}/\texttt{OS/2}, recording PostScript name and full name as aliases; (4) build the cmap union index per face (format 4 + 12; others ignored with a recorded note); (5) compute the FontSet fingerprint = SHA-256 over the sorted list of (face file SHA-256, activation flags) --- any change is a new fingerprint, and a changed fingerprint with an unchanged fontmap version is a determinism break by definition (FONT-REQ-2); (6) freeze: the set is immutable for the engine lifetime; late host-font arrival is invisible by construction.
+
+\section{Resolution \& fallback (worked examples)}
+The six-step order (LR-REQ-28): exact family $\rightarrow$ alias table $\rightarrow$ fontmap substitution (versioned; Calibri$\rightarrow$Carlito class) $\rightarrow$ theme font slot $\rightarrow$ script-ranked fallback $\rightarrow$ last-resort face (always present in the bundled set). Fallback ranking (LR-REQ-29) score = coverage of the run's script buckets (weight 4) + style/weight distance (2) + width distance (1) + declared-vs-inferred script match (1); ties by stable face id.
+\textbf{Example 1:} a Cyrillic run (``Otch\"et Q3'' in Russian script) requests Calibri Bold. Exact miss; alias miss; fontmap hit Carlito; Carlito covers Cyrillic; Bold face exists $\Rightarrow$ Carlito Bold, provenance \texttt{fontmap:carlito-1}, diagnostic \texttt{font-substitution} info with \texttt{metric\_compatible:true}.
+\textbf{Example 2:} run mixes Latin + Devanagari in Arial. Arial absent; fontmap $\rightarrow$ Arimo-class; Arimo lacks Devanagari $\Rightarrow$ per-item split: Latin items Arimo, Devanagari items ranked fallback (Noto Sans Devanagari wins on script weight) --- two \texttt{font-substitution} diagnostics, each with the layout-affecting flag set iff advance widths differ from the requested metrics (unknowable for absent Arial $\Rightarrow$ flag true, \texttt{metric\_compatible:false}).
+\textbf{Example 3:} embedded font with \texttt{fsType=0x0002}: never activated; diagnostic \texttt{font-substitution} warning with \texttt{reason:"embedding\_restricted"}; resolution proceeds as if the part were absent; the part itself round-trips verbatim (preservation is not use).
+
+\section{Script conformance program (per-family detail)}
+For each script family: the fixture bucket, the oracle protocol, and what ``conformant'' means in v0.1.
+\begin{center}
+\begin{tabular}{@{}L{2.4cm}L{4.6cm}L{6.4cm}@{}}
+\toprule
+Family & Fixtures (07\_i18n) & v0.1 conformance statement \\
+\midrule
+Latin/Cyrillic/Greek & mixed-weight paragraphs, ligature stress, kerning pairs & shaped-advance sequences match rustybuzz oracle exactly; line breaks match UAX \#14 vectors \\
+Arabic/Hebrew & bidi runs, lam-alef, diacritic stacking, mirrored punctuation & UAX \#9 reorder exact; joining forms per shaper; mirrored glyph selection recorded \\
+Devanagari + Indic set & conjuncts, reph, matra reordering & cluster integrity: no broken clusters at line edges (TXT-BRK-1 assertion) \\
+CJK & kinsoku opener/closer sets, full-width punctuation, ruby \emph{declared unsupported} & LR-REQ-7a rules; vertical text = honesty fixtures only (FONT-REQ-9: accidental support is a defect) \\
+Thai/Lao/Khmer & dictionary-less break fixtures & breaks only at ICU4X segmentation points; divergences recorded, not hidden \\
+Emoji/symbols & ZWJ sequences, VS16, skin tones & sequence integrity (no split clusters); color rendering declared out (monochrome outlines) with diagnostic \\
+\bottomrule
+\end{tabular}
+\end{center}
+Kinsoku sets (normative, from the JIS-derived common set): line-start prohibited: the ideographic stops and commas (U+3001/3002), closing brackets and quotes (U+300D/300F/FF09/FF5D/3009/300B), middle dot (U+30FB), iteration and prolonged-sound marks (U+30FD/30FE/309D/309E/3005/30FC), the small kana set (U+3041--3049 odd, U+3063, U+3083/3085/3087/308E and katakana counterparts), plus ASCII \texttt{?!)],.:;} and their full-width forms; line-end prohibited: opening brackets and quotes (U+300C/300E/FF08/FF5B/3008/300A) plus ASCII \texttt{([\{} and full-width forms. Resolution: move the offender with its cluster to the previous/next line per LR-REQ-7a; oshidashi/oikomi (squeeze/spread) are \emph{not} implemented in v0.1 --- declared, diagnosed as \texttt{unsupported-feature} info when a line would have needed them (detectable: prohibited char at edge after simple move).
+
+\section{Autofit \& line-break oracle protocols (expanded)}
+\textbf{TXT-FIT-1 (autofit $\pm$2.5\%):} for each autofit fixture, extract PowerPoint's chosen \texttt{fontScale} from the oracle-saved file (capture protocol CO-REQ-11 stores the re-saved deck); pass iff $|scale_{xenon} - scale_{ppt}| \leq 2500$ (thousandths) \emph{and} line counts match; failures bucket into \{quantization, width-clause, spacing-model\} for the spike analysis. \textbf{TXT-BRK-1:} per fixture, compare break-opportunity sets (not chosen breaks) against ICU4X reference, then chosen breaks against the oracle render's line contents (extracted via the SPEC-13 capture harness); the two-stage split separates ``our UAX \#14 is wrong'' from ``PowerPoint deviates from UAX \#14'' --- only the first is a defect; the second lands in the observed-vs-spec register (D19).
+\textbf{TXT-GLY-1 (shaping determinism):} 100$\times$ repeat shaping of the i18n corpus across the platform trio; glyph-id + advance sequences must be bit-identical (Hard); any divergence is a rustybuzz pin violation or a float leak --- both release blockers.
+
+\section{Missing-glyph \& notdef policy}
+A codepoint with no glyph in the resolved face triggers per-item re-resolution (fallback chain); if the terminal last-resort face also lacks it, render \texttt{.notdef} (tofu) --- never drop, never substitute a visually-similar codepoint --- and emit \texttt{font-substitution} warning with \texttt{codepoints:[...]} listed (FONT-REQ-6 completeness: every rendered tofu corresponds to exactly one diagnostic). Control characters and default-ignorable codepoints (ZWJ, ZWNJ, VS) render zero-width, never tofu.
+
+\section{fsType rights matrix (normative)}
+\begin{center}
+\begin{tabular}{@{}lL{4.2cm}L{6.2cm}@{}}
+\toprule
+fsType bits & Meaning & Engine behavior \\
+\midrule
+0x0000 & installable & load; render; layout; may re-embed verbatim on round-trip (we never construct new embeddings in v0.1 anyway) \\
+0x0002 & restricted & never loaded; part preserved; warning diagnostic; resolution proceeds as absent \\
+0x0004 & preview \& print & load for layout/render; verbatim part preservation only \\
+0x0008 & editable & as 0x0004 for our purposes (we do not author new embedded copies) \\
+0x0100 & no subsetting & irrelevant in v0.1 (no subsetting performed); recorded for the Phase-3 embedding feature's gate \\
+0x0200 & bitmap only & outlines unavailable: face skipped for rendering with diagnostic (we do not rasterize embedded bitmaps strikes in v0.1); layout falls back \\
+\bottomrule
+\end{tabular}
+\end{center}
+Combination rule: most-restrictive-wins when bits conflict; the matrix test feeds crafted faces with every row + the illegal combinations and asserts behavior + diagnostic per row.
+\section{BiDi edge-case table (fixture-pinned)}
+\begin{center}
+\begin{tabular}{@{}L{5.0cm}L{7.4cm}@{}}
+\toprule
+Case & Pinned behavior \\
+\midrule
+Latin number inside RTL run & number renders LTR island (UAX \#9 EN handling); order pinned by vector \\
+Paired punctuation at RTL boundary & mirrored glyph selection recorded per bracket pair \\
+\texttt{@rtl} unset, first-strong RTL & paragraph level 1; provenance notes the heuristic fired \\
+Explicit marks (LRM/RLM) in text & honored; zero-width; never tofu \\
+Mixed-direction tab segments & each tab segment resolves independently at its own level (segments are bidi paragraphs in miniature --- documented deviation candidate: capture study ticket open \pending) \\
+RTL + kinsoku interaction & kinsoku classes apply after reorder in visual order (matches capture set) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{UAX \#14 class handling (engine-relevant subset)}
+How the engine treats the line-breaking classes it most often meets (informative digest of the pinned icu\_segmenter behavior + our overlays; the segmenter data version in \texttt{assets.lock} is normative):
+\begin{center}
+\begin{tabular}{@{}L{1.7cm}L{4.6cm}L{6.6cm}@{}}
+\toprule
+Class & Members (examples) & Engine notes \\
+\midrule
+AL/HL & letters (Latin, Hebrew) & break between words at SP; never intra-word (no hyphenation v0.1) \\
+ID & CJK ideographs, most kana & break opportunity between any pair; kinsoku overlay then filters (B.20 step 2) \\
+CJ & small kana, prolonged sound & treated as NS under \texttt{eaLnBrk} strict mode (kinsoku set); as ID when loose (v0.1 pins strict; loose is an unsupported \texttt{lnSpcReduction}-era option, diagnosed) \\
+SP & space & break-after; zero-width at line end for measurement (B.20 step 5) \\
+GL & no-break space, WJ & glue: never break; U+00A0 measured at space width \\
+BA/BB & break-after/before (hyphen, ZWSP) & ZWSP is an unconditional opportunity; SHY (soft hyphen) = opportunity whose visible hyphen is \emph{not} rendered v0.1 (declared + diagnostic when taken --- rendering it requires hyphenation-adjacent metrics we defer) \\
+NU/PO/PR/SY & numbers and affixes & default class rules; decimal tabs interact via the tab engine, not the breaker \\
+QU & ambiguous quotes & default resolution; no language-specific tailoring v0.1 (declared) \\
+CM/ZWJ & combining, joiners & transparent: attach to base; never a break inside a cluster (TXT-BRK-1 asserts cluster integrity) \\
+CB & contingent (inline objects) & v0.1 has no inline objects (text-only bodies); class unreachable, noted for the future \\
+\bottomrule
+\end{tabular}
+\end{center}
+Divergence policy: where PowerPoint observably deviates from the pinned UAX behavior, the observed-vs-spec register decides per case (match observation with a capture-linked note, or match Unicode with a divergence fixture) --- never an undocumented middle path.
+
+\section{Bundled fontmap (v0.1 substitution table)}
+The versioned fontmap (\texttt{fontmap:carlito-1} etc.\ in provenance strings). Metric-compatible = designed to match the target's advance widths; layout-affecting flag is false for these by design (and asserted by an advance-comparison test over the ASCII + Latin-1 range at build time):
+\begin{center}
+\begin{tabular}{@{}L{3.8cm}L{3.8cm}L{4.6cm}@{}}
+\toprule
+Requested family & Substitute (bundled) & Class \\
+\midrule
+Calibri & Carlito & metric-compatible \\
+Cambria & Caladea & metric-compatible \\
+Arial & Liberation Sans & metric-compatible \\
+Times New Roman & Liberation Serif & metric-compatible \\
+Courier New & Liberation Mono & metric-compatible \\
+Helvetica & Liberation Sans & metric-class (documented delta) \\
+Calibri Light & Carlito Light & metric-compatible \\
+Segoe UI & (ranked fallback) & no metric substitute bundled; fallback + layout-affecting true \\
+Wingdings/Webdings & (none) & symbol remap is U; tofu policy + diagnostic \\
+MS Gothic / MS Mincho / SimSun / PMingLiU / Malgun Gothic & Noto CJK members per script & coverage substitute; layout-affecting true (metrics differ; stated) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Rows are honest about class: only the four Chrome-OS-lineage pairs claim metric compatibility; everything else is a coverage substitute that \emph{will} move layout and says so in the diagnostic. The bundled-font \emph{file} list with licences remains \pending{} in \texttt{assets.lock} (F7c); this table is the mapping policy, which is spec content.
+
+\section{fsType handling matrix (normative)}
+\begin{center}
+\begin{tabular}{@{}L{3.6cm}L{2.6cm}L{2.6cm}L{3.0cm}@{}}
+\toprule
+OS/2.fsType & Load for layout? & Render with? & Re-embed on serialize? \\
+\midrule
+0x0000 installable & yes & yes & original part verbatim \\
+0x0002 restricted & \textbf{no} & no (fallback) & original part verbatim \\
+0x0004 preview/print & yes & yes & original part verbatim \\
+0x0008 editable & yes & yes & original part verbatim \\
+bit 8 (no subsetting) & yes & yes & verbatim (we never subset) \\
+bit 9 (bitmap only) & yes & outlines still used; flag recorded & verbatim \\
+multiple bits & most restrictive wins & --- & verbatim \\
+\bottomrule
+\end{tabular}
+\end{center}
+Two principles the matrix encodes: activation asks permission (restricted fonts are never even parsed past OS/2 --- reading fsType requires only the table directory + OS/2, done under the containment); preservation is not use (every \texttt{fntdata} part round-trips verbatim regardless --- deleting a user's embedded font because we refused to \emph{render} with it would be fidelity loss, LR-REQ-25's distinction).
+
+\section{Vertical metrics policy (which numbers layout uses)}
+Line metrics come from, in order: \texttt{OS/2.sTypoAscender/Descender/LineGap} when \texttt{fsSelection.USE\_TYPO\_METRICS} is set; else \texttt{hhea.ascender/descender/lineGap}; \texttt{OS/2.usWinAscent/Descent} are never used for line height (they are clipping metrics; using them is the classic cross-renderer line-height bug). The chosen source is recorded per face in the FontSet report (\texttt{metrics\_source:"typo"|"hhea"}) so a layout delta between two visually-identical fonts is diagnosable from the fonts report alone. All metrics scale via the B.8 exact-factor conversion; negative descenders are normalized to the sign convention at load (one sign rule inside the engine, stated: descent is positive-down).
+
+\section{OpenType feature policy (shaping determinism's fine print)}
+Features requested from the shaper, fixed per script class (the set is part of the determinism envelope's engine-version component --- changing it is an engine change, never a runtime option): defaults on: \texttt{ccmp, locl, rlig, calt, liga, kern, mark, mkmk} (plus per-script requirements: \texttt{init/medi/fina/isol} for joining scripts, \texttt{abvm/blwm/pstf/...} families for Indic per the shaper's script tables); deliberately off: \texttt{dlig} (discretionary), \texttt{hlig}, \texttt{swsh}, stylistic sets \texttt{ss01..} (document text carries no feature markup in the modeled subset --- \texttt{a:rPr} has no feature controls, so any feature beyond defaults would be the engine's invention); \texttt{kern} honors the rPr \texttt{@kern} threshold as documented (SPEC-04 rPr row: always-on via shaper, threshold semantics recorded as delta). Language tags: passed from \texttt{@lang} to the shaper's \texttt{locl} machinery (why \texttt{lang} is Modeled --- Turkish dotless-i and Serbian italics variants are correctness, not decoration); unknown lang strings pass through verbatim (the shaper ignores unknowns; recorded). The full feature set per script ships as a machine table beside the fontmap --- consumers debugging a shaping delta diff engine versions' tables first (the support-path design: most ``font bugs'' are feature-set or fontmap version diffs, findable without a debugger).
+
+\section{Host font discovery (when enabled)}
+Off by default; \texttt{allow\_host\_fonts:true} adds, after bundled and embedded sources: platform directories (the fixed well-known set per OS --- fontconfig's configured dirs on Linux consulted via directory scan, not fontconfig's matcher: the matcher's substitution logic would inject platform-dependent resolution, exactly what the FontSet design exists to exclude; macOS/Windows system+user font dirs), scanned once at \texttt{open}, faces parsed under the same containment and ceilings, keyed identically. Discovery order inside host dirs is \emph{sorted by (file hash)} --- not directory order (filesystem enumeration order is the classic hidden nondeterminism) --- so two machines with identical font files build identical FontSets regardless of inode history; machines with \emph{different} font files differ by fingerprint, which is the honest outcome (host-font mode trades reproducibility-across-machines for coverage, the trade is the caller's, and the fingerprint makes it visible). Conformance runs never enable it (LR-REQ-24); the CLI prints the fingerprint + source counts on \texttt{xenon fonts} so support can spot host-font drift in one paste.
+
+\section{Embedded font part formats (fntdata specifics)}
+\texttt{/ppt/fonts/font*.fntdata} parts arrive in two forms: plain TTF/OTF bytes (modern producers) and the obfuscated form (legacy \emph{eot}-adjacent XOR of the first 32 bytes with a GUID-derived key --- the \texttt{fntdata} obfuscation, detected by signature mismatch + the presence of the embedding GUID in the part's rel/typing context; de-obfuscation is 32 XOR bytes, implemented, and the \emph{de-obfuscated} bytes are what the containment parses while the \emph{original} bytes are what round-trips --- the preservation-vs-use split at its most literal). Collections (TTC) in embeds: face index from the embed record honored; unindexed TTC embeds take face 0 with an \texttt{invalid-value} info (producer sloppiness, absorbed). Per-face activation records (regular/bold/italic/boldItalic slots on \texttt{p:embeddedFont}): slots map to FontSet keys; a slot pointing at a part whose OS/2 disagrees (bold slot, non-bold face) trusts the \emph{slot} for resolution and records the disagreement (capture-linked: PowerPoint trusts slots) --- the kind of two-truths corner where the rule and its evidence citation travel together or the code review argues for a week.
+
+\section{Fallback ranking (the scorer, precisely)}
+When the requested face lacks a codepoint, candidates rank by, in order: (1) script-block coverage of the \emph{run's} script (a face covering the whole block beats one covering the character --- ransom-note prevention is the design goal, stated in FONT-A2; block tables from the pinned Unicode data); (2) same style-class flags (serif/sans via the OS/2 family-class heuristic + monospace via post.isFixedPitch --- declared heuristics with their misclassification honesty note: family-class is producer-populated garbage in the wild, so the heuristic weight is low); (3) metric proximity (x-height ratio to the requested face's, within the recorded band); (4) fontmap adjacency (a substitute's substitute inherits standing); (5) stable tiebreak: FontSet key order (deterministic, of course). The scorer emits its ranking into the trace when \texttt{trace:true} (the ``why this font'' support answer, mechanized); the ranking's weights are a versioned table, not code constants --- fallback quality is a tunable that will get tuned, and the tuning history should read like the tolerance registry's (same file discipline, same changelog rule).
+
+\section{Metrics quick table (the numbers layout reads, per face)}
+The per-face values the FontSet extracts at activation, with source and use --- the one-glance version of the policies above: \texttt{upem} (head; the B.8 divisor) \textperiodcentered\ typo ascender/descender/lineGap (OS/2, when USE\_TYPO\_METRICS; else hhea trio) $\rightarrow$ line metrics (\texttt{metrics\_source} recorded) \textperiodcentered\ \texttt{sxHeight}/\texttt{sCapHeight} (OS/2 v2+; fallback-ranking input; absent $\rightarrow$ the recorded heuristic from glyph bounds with its flag) \textperiodcentered\ underline position/thickness (post) and strikeout position/size (OS/2) $\rightarrow$ the layout-emitted decoration rects (raster never re-derives, SPEC-05 rule) \textperiodcentered\ \texttt{isFixedPitch} (post; fallback scorer) \textperiodcentered\ \texttt{fsType} (OS/2; the activation matrix) \textperiodcentered\ family-class (OS/2; low-weight scorer input, wild-data honesty note applies) \textperiodcentered\ per-glyph advances (hmtx via the shaper at size-fx --- never scaled from a cached 1000-upem table; direct conversion per B.8). Everything else in the face is unread by layout (color tables, GSUB beyond the requested features, hinting programs --- unread is unread on every platform, which is itself a determinism statement). Eight rows; a face whose behavior can't be explained from them plus the shaper's feature set is a bug report with a short suspect list --- the table's diagnostic purpose.

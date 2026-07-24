@@ -1,0 +1,18 @@
+\chapter{Implementation Handbook (Junior Developer Addendum)}
+\label{app:K}
+
+\textbf{Integration note (v1.7).} This appendix integrates, near-verbatim, the Implementation Handbook circulated as ``Appendix B: Implementation Handbook (Junior Developer Addendum)'' (2026-07-22). Its internal section numbers B.1--B.14 are retained because the suite and Appendix~L cite them as ``App.\,B.\emph{n}''; within this volume, ``App.\,B.\emph{n}'' resolves \emph{here} (the v1.6 Appendix~B, the requirement registry, is unaffected and is cited only as ``Appendix~B (registry)''). The handbook was drafted against the v1.4/v1.5 base; its supersessions of base-volume text are \emph{applied} in this v1.7 regeneration (front-matter supersession table) --- the base specs no longer carry the superseded text. The addendum's internal decision citations D22--D25 referenced a later decision-register draft not part of this volume's pinned references; at v1.8 they were remapped \emph{inline} to the Rev~2 register (review finding F1), per this concordance, retained as the audit trail:
+\begin{center}\small
+\begin{tabular}{@{}llp{7.6cm}@{}}
+\toprule
+Addendum id & Remapped to & Suite anchor \\
+\midrule
+D22 & D1/D3 & locked dependency policy: ARCH-REQ-9/18, App.\,K B.1 \\
+D23 & D8 & embedded-font policy: LR-REQ-25--27 \\
+D24 & D14 & poster/no-decode media: RN-INV-3, MEDIA-REQ-1 \\
+D25 & D21 & determinism discipline: ARCH-REQ-18, App.\,K B.2 \\
+\bottomrule
+\end{tabular}
+\end{center} \emph{The addendum's internal version references (v1.4/v1.5) are retained verbatim as historical record --- the executed, authoritative supersession record is in the front matter.} Two rows were amended at v1.8 (review findings F1/F2): the decision-id remap above, and the removal of the \texttt{image} crate from the B.1 manifest (see the note in B.1). Marker semantics (\normative{} / \spike{}) and the \spike{}-resolution rule below are now part of the suite's conformance language for this appendix and Appendix~L.
+
+\input{appendix/appK-body}

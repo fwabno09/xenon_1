@@ -1,0 +1,192 @@
+\chapter{SPEC-05 --- Scene Graph \& Raster}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine \; \textbf{Traces to:} D4, D14, D21. Module M4 \texttt{xenon-scene} --- where the frame-hash determinism gate is won or lost.
+
+\section{Detailed responsibilities}
+\textbf{Owns:} the retained drawable tree built from the resolved scene; the CPU raster backend contract and its pinned AA/color/encode policy; the single EMU$\rightarrow$pixel transform; thumbnails; frame hashing inputs (encoded PNG bytes). \textbf{Must not own:} geometry (RN-INV-2 --- M4 introduces none); media decoding (posters only, RN-INV-3); diagnostics; vector/PDF export (future backend; design must not preclude it). \textbf{Consumes:} \texttt{ResolvedScene}, \texttt{RenderOpts}. \textbf{Emits:} \texttt{Frames} (PNG bytes + metadata), scene-graph introspection for tests. \textbf{Invariants:} RN-INV-1..4. \textbf{Dependents:} SPEC-06 perceptual oracle; SPEC-07 render/thumbnails; SPEC-09 overlay transform parity (VV-REQ-4c); SPEC-10 frame hashes.
+
+\section{Invariants}
+RN-INV-1 (per-platform byte-identical frames across 100 runs --- Hard); RN-INV-2 (geometry faithful; the single normative pixel mapping, amended v1.7 per App.\,K B.10: reference DPI 96 with $px = emu/9525$ exactly; a render scale $k$ is a decimal string parsed to 16.16 fixed point and applied \emph{before} the division; rounding via \texttt{round\_emu} (half-away); applied once per coordinate at drawable construction, no other scaling anywhere; output caps 16384$\times$16384 px); RN-INV-3 (posters, not media); RN-INV-4 (cross-platform pixel identity explicitly not promised) --- as v1.5.
+
+\section{Scene graph --- detailed data structures}
+\begin{longtable}{L{3.2cm} L{3.4cm} L{7.2cm}}
+\toprule
+\textbf{Node} & \textbf{Fields} & \textbf{Semantics} \\
+\midrule
+\texttt{SceneNode} (enum) & --- & \texttt{Group | Path | GlyphRun | ImagePoster | Fill | Clip} \\
+Group & children: \texttt{Vec<NodeId>}, transform: \texttt{Mat2x3Fx} & children in z-order (RN-REQ-1); transform = translate/scale/rotate in 16.16 fixed point derived from LR-A6 output \\
+Path & segments (fixed-point px), fill: \texttt{Paint}, stroke: \texttt{Stroke} & preset geometries evaluated by the single guide-formula evaluator over the generated \texttt{presetShapeDefinitions.xml} table (all 187 presets; App.\,K B.9, normative --- shapes are never hardcoded; the generated table derives from the vendored ECMA-376 Part 1 \texttt{presetShapeDefinitions.xml}, whose SHA-256 is recorded in \texttt{specs/assets.lock} and participates in the determinism envelope --- vendoring + hash recording is a Phase-0 wk-1 ticket \pending); \texttt{custGeom} reuses the same evaluator with inline guides; arcTo converts the OOXML ellipse-arc parameterization to cubics; trig via the B.6 fixed-point table \\
+GlyphRun & face-id, glyph ids, positions (px, 16.16 fixed point), paint & integer-EMU positions from \texttt{ResolvedTextLayout} mapped via the single pixel transform (RN-INV-2); hinting off (RN-REQ-13) \\
+ImagePoster & rect, label, placeholder paint & bounds correct; no decoded pixels (RN-REQ-1b) \\
+Clip & path, children & explicit clip stack (RN-REQ-2) \\
+all nodes & \texttt{src: ObjectId} & diagnostics correlation (RN-REQ-3) \\
+Paint & \texttt{Solid(rgba8) | LinearGrad | RadialGrad | Pattern} & premultiplied alpha; sRGB (RN-REQ-6) \\
+Stroke & width px fx, dash array, cap, join, miter & from resolved line props (RN-REQ-1a grid) \\
+\bottomrule
+\end{longtable}
+\req{RN-REQ-16}{\textbf{Transform stack rules.} Transforms compose top-down at build time into each drawable's final device-space coordinates; the rasterizer receives flat device-space primitives (no runtime matrix stack), eliminating per-backend matrix precision divergence. Rotation applies about the resolved rect center; flips negate the corresponding axis about the same center; composition order: scale/flip, rotate, translate.}
+\req{RN-REQ-17}{\textbf{Z-order rules.} Painting strictly follows resolved z-order; sibling order within a group is the model's ordered children; no z-buffer, no reordering optimizations that could alter output; overdraw is permitted, reordering is not.}
+
+\section{Raster backend contract}
+RN-REQ-4..7 (CPU Canvas-class backend; deterministic AA with documented sampling and fixed rounding; sRGB + premultiplied alpha, blending in the sRGB transfer domain in strict z-order, no ICC nondeterminism; PNG with fixed encoder settings so bytes, not just pixels, are stable --- amended v1.7 per App.\,K B.10: pinned \texttt{png} crate; RGBA8, bit depth 8, filter \texttt{None}, compression level 6, chunk order IHDR$\rightarrow$IDAT$\rightarrow$IEND, \emph{no ancillary chunks} (no tEXt/tIME/gAMA/iCCP) so hashes are pure functions of pixels; nonzero winding fill rule; miter limit 8 default; dash phase 0; clips intersect in premultiplied space; source-over only in v0.1; the pinned tiny-skia version's analytic-coverage AA is contractual \emph{by pin}: the crate version participates in the determinism envelope and upgrades require regenerating goldens) --- plus:
+\req{RN-REQ-18}{\textbf{Backend trait (normative shape).} \texttt{trait RasterBackend \{ fn begin(w,h,dpi); fn fill\_path(..); fn stroke\_path(..); fn blit\_glyphs(..); fn set\_clip(..); fn end() -> RgbaBuf \}} --- every implementation must pass the identical RAS-* acceptance battery; swapping backends (RN-REQ-15 fallback) changes no caller code.}
+\req{RN-REQ-19}{\textbf{Glyph rasterization rules (amended v1.7).} Outlines from the bundled rasterizer, hinting off, grid-fitting off, \emph{no subpixel (color-channel) rendering} --- LCD AA is platform bait (App.\,K B.10); glyphs alpha-composited source-over; per-glyph coverage masks cached keyed by (face-id, glyph-id, size-fx, subpixel-offset-bucket of 1/4 px) --- positional quantization only, so cache reuse cannot alter output; gamma-naive blending (documented; consistent with RN-REQ-6).}
+\req{RN-REQ-20}{\textbf{Clipping/masking.} Clips are path-based, intersected in order, anti-aliased with the same sampling as fills; mask semantics for the supported effect grid only (RN-REQ-1a); unsupported mask constructs render un-masked + \texttt{unsupported-feature} info.}
+
+\section{Thumbnails \& output; performance}
+RN-REQ-9..12 as v1.5 (defaults 96 DPI / 256-px thumbnails; \textbf{RN-REQ-8 amended v1.7:} thumbnails render \emph{at target size directly} --- scale chosen so the longest edge equals \texttt{max\_edge\_px} (default 256), no upscaling, \emph{never} post-downsampled (closes the downscale-filter open item; App.\,L \texttt{thumbnail\_png}); \texttt{max\_edge} $\leq 0$ is \texttt{E\_INVALID\_ARG}; frame hashes over encoded PNG bytes; \S II.4 latency/memory on \texttt{12\_heavy\_60}; no GPU required, GPU never on the deterministic path).
+
+\section{Backend decision, criteria, fallbacks, acceptance}
+\S 9b/9c as v1.5, unchanged and normative: RN-REQ-13 primary = tiny-skia + bundled glyph rasterizer, hinting off, with the ruled-out list; RN-REQ-14 five selection criteria (pure Rust; documented fixed AA byte-identical 100$\times$; wasm32 raster+glyph share $\leq$ 6\,MB of the $\leq$15\,MB budget; heavy-deck latency within floor; MIT/Apache); RN-REQ-15 pre-committed fallbacks (swap glyph rasterizer $\rightarrow$ 2-week window $\rightarrow$ \S III.3 review; WASM size fail $\rightarrow$ feature-gate raster out, verify-only WASM; perf fail $\rightarrow$ floor rule). RAS-DET-1 / RAS-GLY-1 / RAS-AA-1 / RAS-XPLAT-1 / RAS-PERF-1 acceptance table unchanged; all results \pending.
+
+\section{Edge cases (normative outcomes)}
+\begin{longtable}{L{5.6cm} L{5.6cm} L{2.6cm}}
+\toprule
+\textbf{Input class} & \textbf{Required behavior} & \textbf{Note} \\
+\midrule
+Rect fully off-canvas & culled after transform; hash unaffected by culling (asserted: cull on/off identical bytes) & RN-INV-1 \\
+Zero-area path & no-op draw; no NaN paths possible (fixed point) & --- \\
+Dash array with zero entries & entry skipped per spec table; degenerate all-zero $\Rightarrow$ solid & unsupported-feature if approximated \\
+Gradient with 1 stop & solid fill of that stop & --- \\
+Pattern fill unsupported tile mode & nearest supported + diagnostic & RN-REQ-1a \\
+Glyph id absent from face & .notdef rendered; upstream already diagnosed substitution & LR owns diag \\
+1000-node clip nesting & depth ceiling 256; beyond $\Rightarrow$ clip ignored + invalid-structure warn & SEC-REQ-7 \\
+DPI request 1200 & allowed if buffer $\leq$ ceiling; else E\_RESOURCE & IO-REQ-18 posture \\
+Thumbnail \texttt{max\_edge} larger than native size & no upscaling: render at native scale & RN-REQ-8 \\
+EMU at i64 extremes & 128-bit intermediate in the transform; saturating clamp to device bounds + diagnostic & RN-INV-2 \\
+\bottomrule
+\end{longtable}
+
+\section{Security, memory}
+Raster allocates one RGBA buffer per frame: \texttt{w$\times$h$\times$4 $\leq$ 256\,MiB} default ceiling (configurable downward; hosted tighter) else \texttt{E\_RESOURCE} before allocation. No file/network access; fonts already loaded by SPEC-04. Glyph cache bounded (default 64\,MiB, LRU); cache eviction cannot change bytes (RN-REQ-19 quantization).
+
+\section{Interfaces}
+Rust sketch as v1.5 (\texttt{Frames}, \texttt{RenderOpts}, \texttt{render\_scene}, \texttt{frame\_hashes}); CLI: \texttt{xenon render deck.pptx --dpi 96 --out frames/}; frame metadata JSON \{slide, dpi, w, h, sha256\} in \texttt{--json} mode (Appendix F).
+
+\section{Test plan}
+\textbf{Unit:} transform-stack vectors (RN-REQ-16) incl.\ rotation/flip composition; z-order paint-order probes; clip intersection vectors; PNG encoder settings pinned (byte golden of a 4-px fixture). \textbf{Property:} random scenes $\Rightarrow$ cull on/off byte-equal; random node insertion order (same z) $\Rightarrow$ byte-equal. \textbf{Golden:} per-class fixture PNGs (fills, gradients, dashes, glyphs, clips) pinned per platform. \textbf{Replay:} TC-DET-1 pixel half --- 100$\times$ per platform identical hashes (Hard). \textbf{Corpus:} poster check (\texttt{04\_picture} bounded posters, no decode); heavy-deck TC-PERF-1. \textbf{Failure injection:} buffer allocation failure $\Rightarrow$ E\_RESOURCE, engine valid. \textbf{Acceptance:} RAS-* table thresholds; any same-platform hash mismatch = Hard failure.
+
+\section{Requirements register \& traceability}
+RN-INV-1..4, RN-REQ-1..15 as v1.5; new RN-REQ-16..20 (\S 3--\S 4). Traceability: scene/raster $\rightarrow$ D4; determinism $\rightarrow$ \S II.4 Hard, TC-DET-1; latency/memory $\rightarrow$ TC-PERF-1; posters $\rightarrow$ D14; no-pixel-identity $\rightarrow$ D21; frames $\rightarrow$ SPEC-06 oracle; transform $\rightarrow$ SPEC-09 VV-REQ-4c. Open questions as v1.5 (backend confirmation; glyph rasterizer bundling; PNG encoder stability; DPI/thumbnail tuning).
+
+% ================= v1.9 EXPANSION =================
+\section{Raster pipeline pseudocode (reference)}
+\textbf{RN-A1 --- frame render driver.}
+\begin{lstlisting}
+fn render_slide(scene, scale_fx16, caps) -> Png:
+  (w_px, h_px) = px_size(scene.slide_size_emu, scale_fx16)  // B.10 mapping
+  if w_px > 16384 || h_px > 16384 || w_px*h_px > caps.pixels:
+      return E_RESOURCE("pixel_cap", details{w_px,h_px})     // pre-alloc check
+  target = Pixmap::new(w_px, h_px)         // premultiplied RGBA8, sRGB
+  paint_background(target, scene.bg)
+  for node in scene.z_order():             // strict insertion order (RN-REQ-17)
+      match node:
+        Path(p)      => fill_stroke(target, p)     // nonzero winding, miter 8
+        GlyphRun(g)  => composite_glyphs(target, g, cache)   // RN-REQ-19
+        ImagePoster(i)=> draw_poster(target, i)    // bounds + marker, no decode
+        ClipPush(c)  => clip_stack.push(intersect(c))
+        ClipPop     => clip_stack.pop()
+      poll_cancellation()?                  // per-node class poll point
+  return encode_png(target)                 // RN-REQ-7 pinned settings
+\end{lstlisting}
+\textbf{RN-A2 --- glyph compositing with the quantized cache.}
+\begin{lstlisting}
+fn composite_glyphs(target, run, cache):
+  for g in run.glyphs:
+    (px, subpx_bucket) = quantize_quarter_px(g.pos_fx16)
+    key = (run.face_id, g.glyph_id, run.size_fx, subpx_bucket)
+    mask = cache.get_or_render(key, || rasterize_outline(...))  // hint off
+    blend_a8_source_over(target, mask, px, run.paint)  // gamma-naive, doc'd
+\end{lstlisting}
+
+\section{Preset-geometry evaluator detail (B.9 elaborated)}
+Guide-formula operator semantics (all i64 EMU-domain, intermediate i128 where products can overflow; division via the shared rational path with \texttt{round\_emu} at assignment):
+\begin{center}
+\begin{tabular}{@{}llL{7.0cm}@{}}
+\toprule
+Op & Form & Semantics \\
+\midrule
+\texttt{*/} & \texttt{a b c} & $a \cdot b / c$ (the workhorse; i128 product) \\
+\texttt{+-} & \texttt{a b c} & $a + b - c$ \\
+\texttt{+/} & \texttt{a b c} & $(a + b) / c$ \\
+\texttt{?:} & \texttt{a b c} & $a > 0 \mathrel? b : c$ \\
+\texttt{abs/min/max/mod} & \ldots & as named, integer domain \\
+\texttt{sqrt} & \texttt{a} & integer sqrt (floor), documented \\
+\texttt{sin/cos/tan} & \texttt{a ang} & $a \cdot \mathrm{trig}(ang)$ via the B.6 16.16 table; angles in 60000ths of a degree \\
+\texttt{at2} & \texttt{a b} & atan2 in 60000ths via table + octant reduction \\
+\texttt{cat2/sat2} & \texttt{a b c} & $a\cos(\mathrm{at2}(b,c))$ / $a\sin(\mathrm{at2}(b,c))$ \\
+\texttt{pin} & \texttt{a b c} & clamp b into [a, c] (adjust-value guard) \\
+\texttt{val} & \texttt{a} & literal \\
+\bottomrule
+\end{tabular}
+\end{center}
+Evaluation order: \texttt{avLst} (with \texttt{pin} guards) $\rightarrow$ \texttt{gdLst} in declaration order (later guides may reference earlier) $\rightarrow$ path commands consuming guide values. Worked example, \texttt{roundRect} with \texttt{adj=16667}: \texttt{a = pin(0, 16667, 50000)}; corner radius guide \texttt{x1 = ss * a / 100000} where \texttt{ss = min(w,h)}; for a 914400$\times$457200 EMU shape: \texttt{x1 = 457200*16667/100000 = 76202} EMU (integer division after i128 product; exact); the path emits \texttt{moveTo(x1,0)}, arcs via the \texttt{arcTo}-to-cubic conversion with the table trig --- all subsequent numbers pure integer arithmetic, golden-pinned per shape.
+
+\section{PNG encode detail}
+Encoder pipeline: unpremultiply (documented rounding: \texttt{(c*255 + a/2)/a} integer), rows filtered \texttt{None}, zlib level 6 with fixed strategy, single IDAT (no chunk splitting --- pinned for byte identity), IHDR: 8-bit RGBA, no interlace. The encoder-golden test pins a 4-pixel synthetic image's exact bytes so any dependency change that alters the stream --- even pixel-identically --- trips loudly (byte-stability is the contract, DET-REQ-1).
+
+\section{Backend acceptance battery (RN-REQ-18 detail)}
+Any candidate \texttt{RasterBackend} must pass: primitive goldens (filled/stroked paths per cap/join/dash class); AA-profile probes (coverage values on a pinned diagonal-edge fixture --- the profile is the pin, not a quality judgment); clip-stack semantics fixtures; glyph-mask equality against the shared rasterizer (masks are backend-independent by design --- only compositing is backend work); the determinism battery (100$\times$); and the budget rows. The battery is how RN-REQ-15's pre-committed fallback (raqote-class or in-house painter) stays a real option rather than a threat --- switching backends is running the battery, not renegotiating the spec.
+
+\section{Stroke \& dash reference}
+\begin{center}
+\begin{tabular}{@{}llL{6.8cm}@{}}
+\toprule
+Property & Values & Engine mapping \\
+\midrule
+\texttt{a:ln@w} & EMU & stroke width; 0/absent = hairline rule: 9525 EMU (1 px at scale 1.0), documented \\
+\texttt{@cap} & flat, round, sq & butt / round / square caps \\
+\texttt{a:round/bevel/miter} & join & miter limit 8.0 fixed (B.10) \\
+\texttt{a:prstDash@val} & solid, dot, dash, lgDash, dashDot, lgDashDot, lgDashDotDot, sysDash, sysDot, sysDashDot, sysDashDotDot & pattern tables in stroke-width multiples (the standard multipliers; table generated, committed, golden-pinned) \\
+\texttt{a:custDash} & ds/sp pairs & Pct1000 of width; verbatim consumption \\
+compound (\texttt{@cmpd}) & sng, dbl, thickThin, thinThick, tri & v0.1: sng modeled; others A-state (render as sng + diagnostic; grid rows) \\
+\texttt{a:headEnd/tailEnd} & arrow types $\times$ sizes & v0.1: A-state (line without decoration + diagnostic; the decoration geometry is Phase-2 work with its own fixtures) \\
+\bottomrule
+\end{tabular}
+\end{center}
+\section{Gradient rendering (worked example)}
+\texttt{a:gradFill} with two stops: pos 0 \texttt{srgbClr 4472C4}, pos 100000 \texttt{srgbClr FFFFFF}, \texttt{a:lin ang="5400000"} (90 degrees = downward). Engine steps: (1) stops sorted by \texttt{pos} (ties: document order); (2) color at parameter $t$ (Pct1000): linear interpolation per channel in the pinned interpolation space (\spike{} linear-light starting constant, same registry as the tint/shade space --- one space decision governs both); at $t=50000$: sRGB endpoints decode $\rightarrow$ linear, midpoint, re-encode (integer fixed-point path, B.7) --- for this pair the computed midpoint re-encodes to \texttt{A6B9E2}-class values (exact integer output pinned in the gradient vector table; the hex here is illustrative of magnitude, the vector table is normative); (3) the axis: \texttt{ang} in 60000ths clockwise from 3 o'clock; 5400000 = 90 degrees $\Rightarrow$ vertical top-to-bottom; the gradient line spans the shape's bounding box projection (\texttt{scaled="1"} tile-rect interactions are A-state, diagnosed); (4) rasterization walks scanlines with the fixed-point parameter increment --- no per-pixel float, same determinism argument as everything else.
+
+\section{Dash \& arrowhead reference (pinned tables)}
+Preset dash patterns (on/off run lengths in line-width multiples; the ECMA vocabulary rendered per the pinned table --- goldens per class):
+\begin{center}
+\begin{tabular}{@{}L{2.6cm}L{5.4cm}@{}}
+\toprule
+prstDash & Pattern (on,off,\ldots) $\times$ lw \\
+\midrule
+solid & --- \\
+dot & 1,3 \\
+dash & 4,3 \\
+lgDash & 8,3 \\
+dashDot & 4,3,1,3 \\
+lgDashDot & 8,3,1,3 \\
+lgDashDotDot & 8,3,1,3,1,3 \\
+sysDash & 3,1 \\
+sysDot & 1,1 \\
+sysDashDot & 3,1,1,1 \\
+sysDashDotDot & 3,1,1,1,1,1 \\
+\bottomrule
+\end{tabular}
+\end{center}
+Cap interaction: rounded caps extend each on-run by lw/2 per end (documented; the goldens pin it); dash phase starts at path start, resets per subpath (no phase continuity across subpaths --- capture-linked). Arrowheads (\texttt{headEnd/tailEnd}): type $\times$ size grid = \{triangle, stealth, diamond, oval, arrow(open)\} $\times$ \{sm, med, lg\}$^2$ (w$\times$len); marker geometry from the pinned marker table in line-width units, painted as filled paths sharing the line's paint; the line is shortened by the marker's inset so strokes don't poke through open arrows (inset per marker row). Unknown/none $\Rightarrow$ no marker; \texttt{a:miter@lim} beyond the fixed miter-8 policy clamps with a recorded note (RN policy consistency).
+
+\section{Compositing formulas (pinned)}
+Source-over in premultiplied RGBA8, per channel: \texttt{out = src + dst*(255-src\_a)/255} with the documented rounding \texttt{(x + 127)/255}-class (exact expression in code, golden-pinned by the 4-pixel encoder fixture which exercises it); gamma-naive blending declared (no linearization in compositing --- a fidelity trade recorded in the AA-profile notes; matching mainstream rasterizers beats theoretical correctness for a verifier whose references come from those rasterizers). Glyph masks composite as coverage: \texttt{src = paint * mask/255} premultiplied then source-over. Group opacity (where modeled): composited via an offscreen at the group bounds --- never per-shape alpha multiplication (the classic double-blend error at overlaps); offscreen bounds are the clipped union, integer-snapped outward.
+
+\section{Poster marker geometry (placeholder rendering)}
+Media posters (SPEC-17 classes) render as: the shape's device box filled with the neutral poster gray (pinned sRGB B0B0B0), a centered class glyph from the marker set (image / video / audio / object / chart --- five fixed paths in the marker table, sized to 25\% of the shorter box edge, clamped [12\,px, 64\,px]), and the 1\,px inset border in the poster border gray (808080). All constants pinned and golden-covered --- posters participate in frame hashes, so their rendering is as contractual as any shape's; ``placeholder'' describes fidelity intent, not determinism exemption.
+
+\section{Tile scheduling (determinism under parallelism, future-proofing)}
+v0.1 rasterizes single-threaded (wasm parity + simplicity). The tile design is nonetheless specified now so a future parallel backend has its rules waiting: frame divides into fixed 256$\times$256 device-px tiles in row-major index order; compositing \emph{into} a tile follows global z-order regardless of completion order (tiles are independent; parallelism is free at the tile level by construction); the seam rule --- primitives are rasterized per-tile from the same global geometry, never clipped-then-rerasterized (coverage at shared edges must be computed from identical inputs so seams are bitwise invisible); the merge writes tiles in index order into the target. Determinism argument: no step's output depends on scheduling, so thread count is not an envelope key --- and keeping it that way is the acceptance test any parallel backend must pass (the battery run at 1, 2, N threads byte-equal), written down before anyone is tempted.
+
+\section{Text run positioning (raster-side rules)}
+Glyph runs arrive from layout as (face, size-fx, per-glyph advance-accumulated positions in EMU); raster maps to device via the single scale transform then quantizes per B.10/RN-A2 (quarter-px buckets). Rules: baseline positioning (layout supplies baseline y; raster never re-derives from metrics --- one metrics consumer, SPEC-16's policy); underline/strike are \emph{layout}-emitted rects (thickness/position from post tables via layout), rasterized as ordinary fills --- the renderer has no text decorations of its own; highlight rects render behind the run at the run's line box (layout-supplied), before glyphs, after shape fill --- the three-layer order is pinned by a fixture with overlapping highlights. The division (layout owns every text \emph{decision}, raster owns pixels) is what keeps backend swaps (RN-REQ-15) from becoming text-fidelity events.
+
+\section{Clip stack semantics (precise)}
+Clips arise from exactly three sources in v0.1: the frame boundary (implicit root clip), group clips where a group's declared geometry clips children (\emph{only} when the group carries an explicit clipping semantic --- plain \texttt{grpSp} does not clip, the common mis-implementation; fixture pins overflow-visible group children), and text highlight/underline containment (line-box clips for decoration edge cases). Stack ops in the drawable tree: \texttt{ClipPush(path)} intersects (device-space path, integer-snapped per the documented outward rule for the bounding step, exact path for the coverage step); \texttt{ClipPop} restores; pushes/pops are balanced by construction (tree emission, not free-form) and the scene validator asserts balance --- an unbalanced stack is E\_INTERNAL, not a rendering quirk. Intersection is computed as coverage multiplication at raster time (clip coverage $\times$ shape coverage), not geometric boolean ops --- cheaper, exact for AA purposes, and the choice is pinned by the clip-battery goldens (a future geometric-clip backend must match those bytes, RN-REQ-18's battery already covering it).
+
+\section{AA profile (what the frame goldens actually pin)}
+The anti-aliasing behavior, described so backend claims are checkable: analytic coverage per scanline for path edges (tiny-skia's model at the pinned version --- coverage is exact-area-derived, not supersampled; the distinction shows at near-horizontal edges and the probe fixtures include a 1$^\circ$ wedge for exactly that); no edge snapping or stem darkening anywhere (hinting-free rendering, FONT posture consistent); coverage $\rightarrow$ alpha linearly (the gamma-naive declaration, compositing section); conflation artifacts (double-coverage at shared subpath edges) accepted as the backend's documented behavior and pinned by the seam fixtures --- ``accepted and pinned'' rather than ``corrected'' because correction (coverage clamping) trades one artifact class for another and the tie-break rule for such trades is match-the-pinned-backend (RN-A1's authority). The profile section exists for backend-swap evaluations (RN-REQ-15): a candidate backend is scored against these named behaviors first --- byte-parity follows behavior-parity, and the vocabulary here is the checklist's row names.
+
+\section{Glyph mask cache (raster-side policy)}
+Distinct from layout's shaped-run cache (SPEC-01 sidecars): the mask cache stores rasterized coverage bitmaps keyed by (face-id, size-fx, glyph-id, subpixel-bucket) --- session-scoped, no eviction (the SPEC-14 stance: eviction is timing-dependent behavior; the cache is bounded by the key space actually touched, which the runs ceiling bounds transitively, and the accounting bucket ``glyph masks'' in the memory model carries the measured number when it exists \pending{}); masks are immutable post-insert (concurrent readers need no locks in a future parallel raster --- the tile design's companion decision, made now for the same reason); cache hits are the \texttt{cache\_hits} log counter's source (SPEC-19's example line --- a deck with anomalously low hit rates is a size-diversity fact about the deck, occasionally a fingerprint-worth-checking fact about the FontSet). The cache is invisible in output by construction (a mask is a pure function of its key) --- asserted by the cold-vs-warm equality test, which renders with the cache disabled via testhook and byte-compares: the standing proof that ``cache'' here means memoization, never approximation.

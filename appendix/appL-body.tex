@@ -1,0 +1,597 @@
+
+
+
+\section*{C.0 Scope, and corrections to prior drafts}\addcontentsline{toc}{section}{C.0 Scope, and corrections to prior drafts}
+This appendix is the normative public surface of \texttt{xenon-core}: every exported function, its exact contract, and how each is implemented (which internal stages run, in what order, citing SPEC and Appendix B sections). It supersedes the illustrative sketches in SPEC-07 \S9. Three corrections against circulating draft addenda are binding: (1) \textbf{ObjectId is the 128-bit form of App.\,B.4}, not a u64; (2) \textbf{autofit is integer bisection} per App.\,B.8.2, never \texttt{f32}; (3) \textbf{WASM returns copies}; zero-copy \texttt{Uint8Array} views into linear memory are banned (they dangle on memory growth), and v0.1 XML write-back is \textbf{part-granularity re-emission} per App.\,B.5, with byte-splicing as the registered upgrade only.
+
+\paragraph{Supersession table \normalfont(normative; the v1.5 regeneration must remove the superseded text from the base volume rather than rely on this table).}
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}p{6.2cm}lp{5.6cm}@{}}
+\toprule
+Base v1.4 clause & Status & Replacement \\
+\midrule
+SPEC-01 \texttt{ObjectId(u64)} sketch & superseded & App.\,B.4 (128-bit) \\
+LR-REQ-14 26.6 scaling, round-half-even & superseded & App.\,B.2(3), B.8 (direct EMU, half-away) \\
+API-REQ-21 WASM linear-memory views & superseded & App.\,C.4 (copies only) \\
+SPEC-01/03 node-level write-back & superseded & App.\,B.5, C.2 \texttt{serialize} (part-granularity) \\
+SPEC-07 \S9 illustrative API sketches & superseded & App.\,C.2-C.4 \\
+``seven technical design specs'' phrasing & superseded & nine (SPEC-01..09); fix in v1.5 front matter \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section*{C.1 Conventions that govern every function}\addcontentsline{toc}{section}{C.1 Conventions that govern every function}
+\begin{enumerate}[itemsep=1pt]
+  \item \textbf{One options style.} All option and result structures cross every boundary as UTF-8 JSON against published schemas. This keeps the C ABI to a handful of symbols and makes additions non-breaking (SPEC-07 versioning).
+  \item \textbf{Determinism.} Every function's output is a pure function of (input bytes, options JSON, engine version, FontSet, platform for pixels). No wall clock, RNG, or environment reads (App.\,B.2).
+  \item \textbf{Threading.} \texttt{Engine} is \texttt{Send} and \emph{not} \texttt{Sync}: one operation at a time per handle; concurrent handles are fine. Because a \texttt{!Sync} engine cannot soundly expose cross-thread \texttt{\&self} methods, cancellation lives \emph{outside} the engine: \texttt{cancel\_handle()} returns a cloneable \texttt{CancelHandle(Arc<AtomicU64>)}, an \emph{epoch counter}, not a bool; in the FFI the epoch and state atomics live in the registry slot (C.3), never inside the engine. The FFI layer enforces single-operation with an atomic in-use flag: a reentrant call returns \texttt{E\_BUSY} instead of racing.
+  \item \textbf{Cancellation (epoch model).} An operation snapshots \texttt{start\_epoch} at entry; \texttt{cancel()} increments the epoch; every poll point (at least once per part parsed, per paragraph laid out, per shape rastered) compares and returns \texttt{E\_CANCELLED} on mismatch. Idle cancellation is a no-op \emph{by construction}: a later operation snapshots the already-incremented value, so no clearing race exists. Poll-interval invariant: no stage may run longer than 50 ms of work between polls; this bounds both cancellation latency and \texttt{xn\_close} wait time. Browser cancellation cannot ride the worker's message queue (the event loop is blocked inside the synchronous WASM call), so C.4 defines the two working mechanisms.
+  \item \textbf{Errors.} Fixed \texttt{i32} catalog, frozen at v0.1 (additive after):\\[2pt]
+  \setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llp{7.6cm}@{}}
+  \toprule
+  Code & Name & Meaning \\
+  \midrule
+  0 & \texttt{XN\_OK} & success \\
+  1 & \texttt{E\_INVALID\_ARG} & null pointer, bad UTF-8, malformed options JSON \\
+  2 & \texttt{E\_NOT\_OPC} & input is not a readable OPC/ZIP package \\
+  3 & \texttt{E\_MALFORMED\_REQUIRED} & \texttt{presentation.xml} or a required rels part unusable (SPEC-03 fatal set; App.\,C.2 \texttt{open}) \\
+  4 & \texttt{E\_RESOURCE} & a SPEC-03 IO-REQ-21 limit exceeded (size, parts, depth, decompression ratio, memory ceiling) \\
+  5 & \texttt{E\_CANCELLED} & cooperative cancellation observed \\
+  6 & \texttt{E\_RANGE} & slide index out of range \\
+  7 & \texttt{E\_UNKNOWN\_OBJECT} & ObjectId does not resolve \\
+  8 & \texttt{E\_MUTATION\_REJECTED} & transaction failed validation; nothing applied \\
+  9 & \texttt{E\_SERIALIZE} & write-back failed (dirty-part emit or ZIP) \\
+  10 & \texttt{E\_FONT} & FontSet unusable (no fallback face loadable) \\
+  11 & \texttt{E\_QUERY} & ModelView query invalid \\
+  12 & \texttt{E\_BUSY} & reentrant call on a handle in use \\
+  13 & \texttt{E\_ENCRYPTED} & encrypted OOXML (CFB envelope) detected; actionable and distinct from \texttt{E\_NOT\_OPC} per SPEC-03 \\
+  14 & \texttt{E\_INVALID\_HANDLE} & dead or unknown handle (closed, or never issued); distinct from argument errors \\
+  99 & \texttt{E\_INTERNAL} & contained panic (native) or trap (WASM); handle poisoned \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  After \texttt{E\_INTERNAL} the handle is poisoned: every subsequent call returns \texttt{E\_INTERNAL} until \texttt{close}. All other errors leave the handle valid; \texttt{E\_MUTATION\_REJECTED} guarantees the model is unchanged.
+  \textbf{Error details.} A status code alone is not actionable, so every failure also records a structured error against \texttt{error.schema.json}, with fields \texttt{error\_version}, \texttt{code}, \texttt{message}, \texttt{stage}, and \texttt{details}; for example \texttt{stage} \texttt{"open.parse\_slide"} with \texttt{details} carrying \texttt{budget}, \texttt{limit}, \texttt{observed}. It is retrieved with \texttt{xn\_take\_last\_error} (C.3), which drains the record; for failures where no usable handle exists (\texttt{xn\_open}, \texttt{E\_INVALID\_HANDLE}, \texttt{E\_BUSY}), the record is held in thread-local storage and drained by the same call with handle 0. Record rules: latest failure wins if two occur before retrieval; success does not clear a pending record; \texttt{take} drains; records are size-capped at 64\,KB; allocation failure while building a record degrades to code-only.
+  \item \textbf{Resource limits.} Limits are engine-wide, fixed at \texttt{open} (defaults = SPEC-03 IO-REQ-21) and enforced by every heavy operation (\texttt{open}, layout, render, verify, serialize); per-operation overrides may appear in an operation's \texttt{opts\_json} where one exists. This resolves the review's serialize-has-no-limits gap without widening the ABI.
+  \item \textbf{Buffers (C ABI).} Every output buffer is a callee-allocated \texttt{XnBuf} (fields \texttt{ptr}, \texttt{len}, \texttt{cap}), freed only by \texttt{xn\_free\_buf}; it stays valid until freed, independent of later calls and of \texttt{close}, and may be freed from any thread. Callers zero-initialize out-buffers; the callee guarantees \texttt{\{NULL,0,0\}} on every failure path. Freeing a zero buffer is a no-op (and is what the test suite exercises); double-free of a live buffer is caller misuse, documented undefined, and deliberately \emph{not} in the test list. Callee-owned, final (closing SPEC-07's stale open question).
+\end{enumerate}
+
+\section*{C.2 The core API: contract and implementation recipe per function}\addcontentsline{toc}{section}{C.2 The core API: contract and implementation recipe per function}
+The Rust surface below is normative; C and WASM map 1:1 (C.3, C.4).
+\begin{lstlisting}
+pub struct Engine { /* opaque */ }        // Send, !Sync
+
+pub fn version() -> &'static str;          // "xenon-core X.Y.Z"
+pub fn schema_versions() -> String;        // JSON: report/IR/ModelView/changeset
+
+impl Engine {
+  pub fn open(blobs: &[Blob], opts_json: &str) -> Result<Engine, XnError>;
+  //   Blob { name: &str, bytes: &[u8] }; blobs[0].name == "document"
+  pub fn cancel_handle(&self) -> CancelHandle;   // CancelHandle: Clone + Send
+  pub fn slide_count(&self) -> u32;
+  pub fn slide_size_emu(&self) -> (i64, i64);
+  pub fn model_view(&mut self, query_json: &str) -> Result<String, XnError>;
+  pub fn render_png(&mut self, slide: u32, opts_json: &str)
+      -> Result<Vec<u8>, XnError>;
+  pub fn thumbnail_png(&mut self, slide: u32, opts_json: &str)
+      -> Result<Vec<u8>, XnError>;
+  pub fn verify(&mut self, opts_json: &str) -> Result<String, XnError>;
+  pub fn compile_timeline(&mut self, slide: u32) -> Result<String, XnError>;
+  pub fn apply_transaction(&mut self, txn_json: &str)
+      -> Result<String, XnError>;
+  pub fn last_changeset(&self) -> String;
+  pub fn reset_mutations(&mut self) -> Result<(), XnError>;
+  pub fn serialize(&mut self) -> Result<(Vec<u8>, String), XnError>;
+}
+\end{lstlisting}
+
+\fn{open(blobs, opts\_json) -> Engine}
+\textbf{Contract.} Parses a .pptx from memory. \texttt{blobs} are named byte attachments: \texttt{blobs[0]} is \texttt{"document"} (the .pptx); further blobs carry extra fonts and oracle reference renders, referenced \emph{by name} from \texttt{opts\_json}. Attachments are bytes, never filesystem paths, so the contract is identical in WASM (the review's portability defect, fixed). Attachment grammar: names are UTF-8, length-delimited (\texttt{name\_len}, no NUL scanning of untrusted memory), case-sensitive, unique, $\le$256 bytes; \texttt{blobs[0]} must be named \texttt{document}; limits: $\le$64 attachments, $\le$512\,MB total; zero-length blobs, duplicate names, or unknown roles are \texttt{E\_INVALID\_ARG}; attachments referenced by no option are ignored with a diagnostic. \texttt{opts\_json} = \texttt{OpenOptions}: resource limits (engine-wide, C.1), FontSet directives (font blob names, embedded-font policy per D8, substitution table override), \texttt{strictness} (reserved); unknown JSON fields are ignored (forward compatibility); null/empty options means defaults. Errors: 1, 2, 3, 4, 5, 10, 13 (encrypted CFB detected before OPC parsing). Malformed \emph{optional} parts never fail \texttt{open}; they become preserved-opaque plus a \texttt{broken-reference}/\texttt{unsupported-feature} diagnostic (resolves the SPEC-01/03 fatal-vs-recoverable conflict: fatal set = \texttt{[Content\_Types].xml}, root rels, \texttt{presentation.xml}, its rels; everything else recoverable).\\
+\textbf{Implementation.} (1) ZIP open with limit enforcement at every read (B.1 caps); reject entry names with \texttt{..}, absolute paths, or backslashes (\texttt{E\_NOT\_OPC}). (2) Parse content types + rels graph; build the part inventory; store raw bytes per part, all parts clean (B.5.1-2). (3) For each understood part, quick-xml raw events \(\to\) model per the B.3 table; unlisted nodes \(\to\) \texttt{UnknownBag} with insert anchors. (4) Build the ObjectId index (B.4), recording duplicates. (5) Load FontSet: run resolution order B.8.1, de-obfuscate embedded fonts (D8), compute FontSet fingerprint. (6) Materialize masters/layouts eagerly, slides lazily (slide parse completes on first touching call); the raw-tree retention policy follows the Spike week 1-4 register value. No layout, no raster here: \texttt{open} on the reference 20-slide deck must stay under 150 ms of the 400 ms cold budget (II.4).
+
+\fn{cancel\_handle() -> CancelHandle}
+Returns the cloneable, \texttt{Send} cancellation token whose atomic lives outside the engine (C.1). The token's \texttt{cancel()} method is callable from any thread. Epoch semantics per C.1: a running operation observes it at its next poll point and returns \texttt{E\_CANCELLED}; cancelling while idle is a no-op.
+
+\fn{slide\_count() / slide\_size\_emu()}
+Constant-time reads from the parsed presentation part. Never error (post-\texttt{open} they are always defined).
+
+\fn{model\_view(query\_json) -> json}
+\textbf{Contract.} The read/tool-call surface (D21 reads). \texttt{query\_json} selects one of the v0.1 query kinds: \texttt{document} (counts, sizes, part inventory summary), \texttt{slide} \{index\} (shape tree with ObjectIds, resolved bounds if layout has run, authored properties), \texttt{shape} \{object\_id\} (full authored + resolved detail), \texttt{text} \{object\_id\} (paragraphs/runs with effective props), \texttt{diagnostics} \{filter by class/severity/slide\} (last verify's list), \texttt{fonts} (FontSet, substitutions so far). Responses carry \texttt{modelview\_version}; unknown query kinds return \texttt{E\_QUERY} with the supported list in the error detail. Indexes are 0-based everywhere (frozen).\\
+\textbf{Implementation.} Pure projection over the model + caches; \texttt{slide}/\texttt{shape} trigger lazy slide parse and, if \texttt{resolved:true} is requested, the layout stage for that slide (below). Serialization iterates in document order only (B.2). No mutation, no raster.
+
+\fn{render\_png(slide, opts\_json) -> png\_bytes}
+\textbf{Contract.} \texttt{RenderOptions}: \texttt{scale} (default 1.0 at 96 DPI reference), or explicit \texttt{width\_px}; background on/off. Errors: 1, 4, 5, 6, 99. Output PNG is bit-stable per (document, engine, platform, FontSet) (II.4 hard gate).\\
+\textbf{Implementation.} (1) Ensure slide parsed; (2) \emph{layout stage} (cached per slide, invalidated by mutation): SPEC-04 pipeline as specified in B.8: inheritance resolution, bidi/script/font itemization, rustybuzz shaping with the B.8 unit formula, line fill, autofit per B.8.2 honoring stored \texttt{fontScale}, geometry via B.6 fixed-point affine; preset/custom geometry through the B.9 evaluator; colors via B.7. Output: resolved scene (SPEC-05 nodes). (3) \emph{raster stage}: walk scene in z-order into tiny-skia at the B.10 pixel mapping; glyphs through the bundled rasterizer, hinting off; placeholder rendering for media/OLE (no pixel decode; D14). (4) Encode PNG with the fixed encoder settings (B.10). Every loop polls cancel each slide-shape.
+
+\fn{thumbnail\_png(slide, opts\_json)}
+Same pipeline with \texttt{scale} chosen so the longest edge equals \texttt{max\_edge\_px} (default 256), then the deterministic downscale is avoided entirely by rendering at target size directly; no post-filter. (Closes the SPEC-05 thumbnail open item: render-at-size, not downsample.)
+
+\fn{verify(opts\_json) -> report\_json}
+\textbf{Contract.} \texttt{VerifyOptions}: \texttt{raster:bool} (default true), \texttt{slides} subset, and an optional \emph{reference manifest}: JSON naming the oracle runner id and, per slide, the attachment blob name and pixel dimensions of its reference render; blob names resolve against the \texttt{open} attachments, so the contract is directory-free and WASM-identical. Returns the SPEC-06 report. \textbf{Partial-report rule} (closes the review's contradiction): every oracle section carries \texttt{status} in \texttt{\{ran, not\_run, unavailable, failed\}}; with \texttt{raster:false} the perceptual section is \texttt{not\_run}, never zeroed or omitted; with no reference supplied, geometry-vs-reference is \texttt{unavailable} while procedural-geometry checks still run.\\
+\textbf{Implementation.} (1) Layout all requested slides (as in render). (2) Run the detector set over resolved scenes per the B.11 procedures (overflow from autofit results, off-slide, collision, contrast/min-size, reading order, broken references from the rels graph, font-substitution from the FontSet log, unsupported-* from parse/compile records). (3) If \texttt{raster}, render frames and run the mask-based perceptual comparison (B.11) against attached references. (4) Assemble the report: diagnostics sorted by (slide, class, ObjectId) for determinism, each with \texttt{diagnostic\_id} = 128-bit truncated SHA-256 of (class, object\_id, geometry quantized to a 1{,}000-EMU grid); 64 bits is too weak for a long-lived public identity, envelope fingerprint per DX-REQ-14. Never mutates.
+
+\fn{compile\_timeline(slide) -> ir\_json}
+Parses \texttt{p:timing} per the B.12 map, flattens with the B.12 recursion, emits TimelineIR JSON with \texttt{ir\_version}; unsupported constructs compile to opaque entries + diagnostics (AC-REQ-4). Cached per slide; invalidated by mutation of that slide.
+
+\fn{apply\_transaction(txn\_json) -> result\_json}
+\textbf{Contract.} The mutation API (review P0-17). \texttt{txn\_json} = \texttt{\{ "ops": [Op, ...] \}}. v0.1 whitelist, frozen:\\[2pt]
+\begin{tabular}{@{}p{3.4cm}p{9.4cm}@{}}
+\toprule
+Op & Fields and validation \\
+\midrule
+\texttt{set\_run\_text} & \texttt{target} (run ObjectId), \texttt{text} (valid UTF-8, \(\le\) 100k chars). Replaces the run's text. \\
+\texttt{set\_shape\_transform} & \texttt{target} (shape ObjectId); optional \texttt{off\_emu\{x,y\}}, \texttt{ext\_emu\{cx,cy\}} (\(0 < c \le 2^{40}\)), \texttt{rot\_60kdeg}, \texttt{flip\_h}, \texttt{flip\_v}. Sets the shape's own \texttt{a:xfrm}. \\
+\texttt{reset\_all} & no fields; must be the transaction's sole op. Restores the model to as-opened state (equals \texttt{reset\_mutations()}); this is how reset crosses the C ABI. \\
+\bottomrule
+\end{tabular}
+
+Semantics: validate \emph{all} ops first (targets resolve, kinds match, values within range); a failure of any op returns \texttt{E\_MUTATION\_REJECTED} with per-op errors in the result JSON and \emph{nothing applied}. On success all ops apply atomically. Result JSON lists applied ops and the parts marked dirty.\\
+\textbf{Implementation.} (1) Parse + validate against the whitelist schema. (2) Apply to the model, recording an undo entry per op (in-memory rollback guards a mid-apply internal error: on any failure, undo in reverse and return \texttt{E\_INTERNAL} with the model intact). (3) Mark owning parts dirty (B.5), invalidate layout/scene/timeline caches for affected slides, bump the model generation. (4) Append ChangeSet records \texttt{\{txn\_id, seq, op, target, old, new\}} (txn\_id = generation counter, not a timestamp: determinism). New objects are out of v0.1 scope; the whitelist grows additively with the API minor version. WASM trap rule: a trap cannot run rollback guards, so the C.4 client retains the log of \emph{successfully applied} transactions and, after the automatic rebuild, replays it; the in-flight (trapping) transaction is reported failed. If replay itself fails, the handle is invalid and the caller must reopen; mutations are never silently lost, closing the review's supervision-safety objection.
+
+\fn{last\_changeset() -> json}
+Returns the ChangeSet since \texttt{open} (or since \texttt{reset\_mutations}): \emph{all} transactions in order, with \texttt{serialized:bool} and the API-REQ-17 rule: \texttt{loss\_summary} is \texttt{null} until the first \texttt{serialize}, so null is never readable as ``zero loss''. State transitions (closing the review's gap): a mutation after a \texttt{serialize} flips \texttt{serialized} back to \texttt{false} and nulls \texttt{loss\_summary} (the old summary no longer describes the current state); each \texttt{serialize} refreshes both. Empty list + \texttt{serialized:false} for an untouched document.
+
+\fn{reset\_mutations()}
+Restores the model to as-opened state: replays undo entries in reverse, clears dirty flags and the ChangeSet, re-validates generation. Errors: 99 only.
+
+\fn{serialize() -> (bytes, loss\_summary\_json)}
+\textbf{Contract.} Emits the package per the round-trip contract: clean parts byte-identical, dirty parts re-emitted (B.5), ZIP per B.1 deterministic settings. \texttt{loss\_summary} is the zero-silent-loss accounting (SPEC-03 \S7): counts and itemized entries; the hard gate is that this list explains every difference.\\
+\textbf{Implementation.} (1) For each part in original package order: clean \(\to\) stored bytes; dirty \(\to\) writer walks the model subtree for that part, re-inserting \texttt{UnknownBag} nodes at their anchors, prefixes as read from the part root. (2) New parts (none in v0.1) would append in document order. (3) Run the loss detector: parse the emitted package back (cheap structural pass) and diff semantic content + part inventory against the source, writing the summary. (4) Package with fixed ZIP settings. Marks \texttt{last\_changeset().serialized = true} and fills \texttt{loss\_summary}. Failure semantics: if the loss detector finds an \emph{unexplained} difference, \texttt{serialize} returns \texttt{E\_SERIALIZE}, emits no bytes, records the finding in the error detail, and leaves the engine state unchanged; this is the zero-silent-loss hard gate expressed at the API. \texttt{serialize} never rebases: the as-opened document remains the \texttt{reset\_mutations} baseline, and repeated serialization of an unchanged engine is byte-identical (a D19 test hook).
+
+\section*{C.3 C ABI (the final symbol set)}\addcontentsline{toc}{section}{C.3 C ABI (the final symbol set)}
+Fourteen exported symbols; all option/result payloads are JSON in \texttt{XnBuf}s; attachments are \texttt{XnBlob}s. \textbf{Handles are opaque integers, not pointers}: the review is right that a pointer-based registry cannot detect stale-pointer reuse, because the caller never holds the generation to compare. \texttt{XnHandle} therefore packs (slot:u32, generation:u32) into a \texttt{uint64\_t}; the library never dereferences caller-supplied memory to validate identity, and a stale handle fails the generation compare deterministically (\texttt{E\_INVALID\_HANDLE}). The checked-in \texttt{include/xenon.h} additionally carries the version macros \texttt{XENON\_API\_VERSION\_MAJOR/MINOR}, per-platform export and calling-convention macros (Windows: \texttt{\_\_declspec} export/import plus \texttt{\_\_cdecl}; elsewhere: the default-visibility attribute), \texttt{extern "C"} guards, and static layout assertions; those are boilerplate elided here, and the header compiling under C99 and C++ is a CI gate. Signatures:
+\begin{lstlisting}
+typedef uint64_t XnHandle;   /* (slot:u32 << 32) | generation:u32 */
+typedef struct { uint8_t* ptr; size_t len; size_t cap; } XnBuf;
+typedef struct { const char* name; size_t name_len;
+                 const uint8_t* bytes; size_t len; } XnBlob;
+
+int32_t xn_get_library_info(XnBuf* out);   /* pre-open version handshake:
+                                              API/engine/schema versions */
+int32_t xn_open(const XnBlob* blobs, size_t n_blobs,
+                const char* opts_json, XnHandle* out);
+int32_t xn_take_last_error(XnHandle h_or_0, XnBuf* out);
+int32_t xn_close(XnHandle h);   /* cancels, waits <= poll bound, frees slot;
+                                   E_INVALID_HANDLE on dead handle (harmless);
+                                   E_BUSY if called from inside the op thread */
+int32_t xn_cancel(XnHandle h);  /* increments the slot's cancel epoch */
+int32_t xn_slide_count(XnHandle h, uint32_t* out);
+int32_t xn_model_view(XnHandle h, const char* query_json, XnBuf* out);
+int32_t xn_render_png(XnHandle h, uint32_t slide,
+                      const char* opts_json, XnBuf* out);
+int32_t xn_verify(XnHandle h, const char* opts_json, XnBuf* out);
+int32_t xn_compile_timeline(XnHandle h, uint32_t slide, XnBuf* out);
+int32_t xn_apply_transaction(XnHandle h, const char* txn_json, XnBuf* out);
+int32_t xn_last_changeset(XnHandle h, XnBuf* out);
+int32_t xn_serialize(XnHandle h, XnBuf* out_pptx, XnBuf* out_loss);
+void    xn_free_buf(XnBuf b);
+\end{lstlisting}
+(\texttt{thumbnail} rides through \texttt{xn\_render\_png} options; \texttt{slide\_size}, \texttt{version}, and \texttt{schema\_versions} through the read-only \texttt{"meta"} query of \texttt{xn\_model\_view}, with \texttt{xn\_get\_library\_info} as the pre-open handshake for dynamically loaded clients; \texttt{reset\_mutations} through \texttt{xn\_apply\_transaction} as the \texttt{reset\_all} op. Frozen at these fourteen symbols for 0.1. C and Rust have \emph{capability parity}, not method-for-method parity; the parity CI test asserts capabilities.) Lifecycle (P0-18): the registry is a fixed slot table, recorded as the \emph{single sanctioned exception} to SPEC-02's no-global-mutable-state rule (scope: FFI handle validation only). Normative resolution code:
+\begin{lstlisting}
+static REG: OnceLock<Vec<Slot>> = OnceLock::new();
+struct Slot { gen: AtomicU32,
+              state: AtomicU8,          // IDLE|BUSY|POISONED|CLOSED
+              cancel_epoch: AtomicU64,
+              inner: Mutex<Option<Engine>> }
+
+fn resolve(h: u64) -> Result<&'static Slot, i32> {
+    let (slot, gen) = ((h >> 32) as usize, h as u32);
+    let s = REG.get().and_then(|r| r.get(slot))
+                     .ok_or(E_INVALID_HANDLE)?;
+    if s.gen.load(SeqCst) != gen { return Err(E_INVALID_HANDLE); }
+    Ok(s)                        // stale/reused handles fail here
+}
+fn begin_op(s: &Slot) -> Result<u64, i32> {
+    s.state.compare_exchange(IDLE, BUSY, SeqCst, SeqCst)
+           .map_err(|_| E_BUSY)?;
+    Ok(s.cancel_epoch.load(SeqCst))   // start_epoch snapshot
+}
+\end{lstlisting}
+\texttt{xn\_close} resolves, increments the cancel epoch, waits for \texttt{BUSY} to clear (bounded by the C.1 50\,ms poll invariant), bumps \texttt{gen} (retiring every outstanding handle value), drops the engine, and marks the slot reusable: use-after-close, double-close, and slot-reuse ABA are all \emph{defined} failures. Every call other than \texttt{xn\_cancel}, \texttt{xn\_take\_last\_error}, and \texttt{xn\_close} makes the \texttt{IDLE} to \texttt{BUSY} transition or returns \texttt{E\_BUSY}. The full state machine (\texttt{IDLE}, \texttt{BUSY}, \texttt{CANCEL\_REQUESTED}, \texttt{POISONED}, \texttt{CLOSED}) with per-symbol permitted transitions is a checked-in table tested under ASan/TSan: null args, zero lengths, invalid UTF-8, double close, stale handle after slot reuse, concurrent cancel, close-while-busy, panic mid-output, and the freeing of a zeroed buffer. Preconditions in every entry, in order: pointer null checks, handle validation, UTF-8 validation of \texttt{const char*} arguments (NUL-terminated; embedded NUL = \texttt{E\_INVALID\_ARG}), zeroing of out-buffers, \emph{then} \texttt{catch\_unwind} around the body. The FFI crate is the workspace's only \texttt{unsafe}, built from the B.13 templates so amended.
+
+\section*{C.4 WASM / TypeScript surface}\addcontentsline{toc}{section}{C.4 WASM / TypeScript surface}
+\texttt{wasm-bindgen} class with capability parity to C.2; byte results are bindgen-copied \texttt{Uint8Array}s, JSON results are \texttt{string}s; zero-copy views are banned (C.0). \textbf{Normative v0.1 browser architecture: the engine runs in a Web Worker}, and, per the review's correct objection, cancellation cannot ride the worker's own message queue (blocked during a synchronous call). Two mechanisms, feature-detected: \emph{primary}, where cross-origin isolation is available, the cancel epoch lives in a \texttt{SharedArrayBuffer}; the main thread writes it with \texttt{Atomics.add}, and the engine's poll points read it through an imported host function, giving true mid-operation cancellation. \emph{Fallback}, without isolation: chunked execution: the worker runs render/verify one slide per event-loop turn, processing \texttt{cancel} messages between chunks (latency = one chunk, cancellation between slides only, and the capability is reported to the client). The message protocol is \texttt{call\{id, method, args\}}, \texttt{cancel\{id\}}, \texttt{result\{id, ok|error\}}, \texttt{progress\{id, stage\}}; ids are u32, monotone, stale results are dropped by id. Worker scaffold (normative shape):
+\begin{lstlisting}
+onmessage = async (m) => {
+  if (m.data.kind === "cancel") { Atomics.add(cancelSab, 0, 1); return; }
+  const { id, method, args } = m.data;
+  try   { postMessage({ id, ok: engine[method](...args) }); }
+  catch (e) {                     // trap containment
+    postMessage({ id, error: "E_INTERNAL" });
+    engine = reopen(originalBlobs, opts);   // rebuild
+    replay(appliedTxns);                    // C.2 rule: no silent loss
+  }
+};
+\end{lstlisting} Trap containment lives in the worker: a trap returns \texttt{E\_INTERNAL} for the in-flight call, the worker rebuilds from the retained original blobs and \emph{replays the applied-transaction log} (C.2 rule), so committed mutations survive a trap; only if replay fails is the handle invalidated for explicit reopen. Node runs the same class directly, where synchronous use is acceptable. The generated \texttt{.d.ts} and the worker protocol schema are checked in and diffed in CI against this section (parity gate, SPEC-07).
+
+\section*{C.5 Coverage and what remains}\addcontentsline{toc}{section}{C.5 Coverage and what remains}
+This appendix fixes the \emph{intended semantics} of review items P0-16/17/18 and the API rows of P0-04, and resolves the recorded contradictions it touched (mutation API absent; buffer ownership open; partial verify reports; fatal-vs-recoverable parts; thumbnail filter; cancellation soundness; handle lifecycle; encrypted-input error; attachment portability; ZIP slot order). Per the review's correct standard, these items \emph{close} only when the corresponding checked-in artifacts pass CI:
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}lp{10.6cm}@{}}
+\toprule
+Item & Closure evidence (in-repo, CI-gated) \\
+\midrule
+P0-16 & compiling \texttt{include/xenon.h} (C99+C++), checked-in \texttt{.d.ts} + worker protocol, C and TS example programs, capability-parity test \\
+P0-17 & \texttt{transaction.schema.json} + result/changeset schemas, mutation and rollback tests, golden ChangeSets \\
+P0-18 & state-machine table, invalid-handle and concurrency tests green under ASan/TSan \\
+P0-15 & the thirteen JSON Schemas (options, queries, report, error, IR, changeset, loss summary) validating all fixtures \\
+\bottomrule
+\end{tabular}
+\end{center} Still open from the P0 register and correctly \emph{not} in this document: the full compilable model types (P0-04 remainder), the complete \texttt{ooxml-model-mapping} at per-attribute granularity (P0-05, seeded by B.3), the JSON Schema files themselves (P0-15: this appendix fixes their semantics; the \texttt{.schema.json} artifacts are repository files, produced with the first code, validated in CI), and the golden fixture pack (P0-23, a Spike week 1-4 deliverable per B.14). Those are normative source artifacts: designed and reviewed before or alongside implementation, then \emph{validated} by CI; CI verifies contracts, it does not design them.
+
+
+% ================= v1.9 EXPANSION: per-function contract sheets =================
+\section*{C.6 Per-function contract sheets (expanded reference)}\addcontentsline{toc}{section}{C.6 Per-function contract sheets (expanded reference)}
+One sheet per operation: inputs, outputs, ownership, error cases (with the exact code), a usage example, the tests that pin it, and implementation notes. Sheets restate nothing from C.2 that they don't need; where they elaborate, they govern.
+
+\subsection*{C.6.1 \texttt{open}}
+\textbf{Inputs.} \texttt{blobs}: per API-REQ-28 (first = \texttt{document}); \texttt{opts\_json}: \texttt{\{limits?, fonts?:\{allow\_host:bool=false, extra:[names]\}, tolerances\_version?, locale\_hints?\}} --- unknown keys ignored. \textbf{Outputs.} Rust: \texttt{Engine}; C: \texttt{XnHandle} via out-param; WASM: worker-side instance id. \textbf{Ownership.} Input bytes: borrowed for the call in Rust (engine copies what it retains: raw parts, blobs needed for trap-replay in WASM); C: caller's memory, never retained pointers; WASM: transferred ArrayBuffers (caller's reference is detached --- documented loudly). \textbf{Errors.} \texttt{E\_INVALID\_ARG} (grammar), \texttt{E\_NOT\_OPC}, \texttt{E\_ENCRYPTED} (checked before OPC), \texttt{E\_MALFORMED\_REQUIRED}, \texttt{E\_RESOURCE} (ceilings during parse), \texttt{E\_FONT} (no usable fallback face), \texttt{E\_CANCELLED} (a cancel handle from a prior engine cannot affect this one --- epochs are per-slot). \textbf{Tests.} open-contract battery (each error path a fixture); blob-grammar fuzz; open+drop resource-neutrality (OBS local test); 400\,ms cold-budget benchmark row \pending. \textbf{Notes.} \texttt{open} performs: container parse, content-types/rels, part inventory, raw-part retention, model lift, FontSet build, diagnostics from parse --- but \emph{no} layout (lazy per slide; keeps open cheap for read-only metadata consumers).
+
+\subsection*{C.6.2 \texttt{model\_view}}
+\textbf{Inputs.} \texttt{query\_json}: \texttt{\{kind, ...kind-specific, offset?, limit?, schema?:"modelview-0.1"\}}. Kind-specific: \texttt{slide\{index\}}, \texttt{shape\{object\_id\}}, \texttt{text\{object\_id\}}, \texttt{diagnostics\{slide?, class?, min\_severity?\}}. \textbf{Outputs.} JSON string; list kinds return \texttt{\{items,total,offset,limit\}}. \textbf{Errors.} \texttt{E\_QUERY} (unknown kind/params --- \texttt{details.supported} lists them), \texttt{E\_UNKNOWN\_OBJECT}, \texttt{E\_RANGE}. \textbf{Example.} \texttt{\{"kind":"text","object\_id":"a3f0..."\}} $\rightarrow$ paragraphs/runs with resolved props + provenance and per-run source keys (\texttt{:p0:r0}) for transaction targeting --- the read surface and the mutation surface share the same addressing by construction. \textbf{Tests.} golden ModelView per fixture family; pagination properties (concatenation completeness, stable order); addressing round-trip (every returned run key is a valid transaction target). \textbf{Notes.} Responses are assembled from the model + sidecars only --- \texttt{model\_view} never triggers layout except \texttt{kind:"text"} with \texttt{resolved:true}, which runs that slide's layout (documented as the one lazy trigger).
+
+\subsection*{C.6.3 \texttt{render\_png} / \texttt{thumbnail\_png}}
+\textbf{Inputs.} slide index; \texttt{opts\_json}: render \texttt{\{scale?:"1.0"\}}; thumbnail \texttt{\{max\_edge\_px?:256\}}. \textbf{Outputs.} PNG bytes (B.10 encoder rules). \textbf{Errors.} \texttt{E\_RANGE}, \texttt{E\_INVALID\_ARG} (scale grammar: decimal string, $0 <$ parsed-16.16 $\leq$ 16.0; \texttt{max\_edge}$\leq$0), \texttt{E\_RESOURCE} (pixel cap 16384$\times$16384 pre-checked from EMU size $\times$ scale before any allocation), \texttt{E\_CANCELLED}. \textbf{Tests.} frame goldens per fixture; call-order byte-equality (API-REQ-26); scale-grammar fuzz; pixel-cap boundary matrix (at cap passes, +1 px fails with the cap named in details). \textbf{Notes.} Layout cache: slide layout computed at most once per generation (invalidated by any transaction touching the slide's parts); render composes from the cached resolved layout --- so render(3);render(3) does layout once, asserted by the render-trace counters in tests.
+
+\subsection*{C.6.4 \texttt{verify}}
+\textbf{Inputs.} \texttt{\{raster?:true, reference?:\{blob\_names:[...]\}, tolerances\_version?, checks?:[class filter]\}}. \textbf{Outputs.} the SPEC-06 report (determinism envelope + document block + summary + diagnostics + oracle sections with statuses). \textbf{Errors.} \texttt{E\_INVALID\_ARG} (unknown check names --- listed), \texttt{E\_RESOURCE}, \texttt{E\_CANCELLED}; content problems are never errors here (API-REQ-16). \textbf{Example (partial-report rule).} \texttt{raster:false} $\Rightarrow$ \texttt{oracles.perceptual.status="not\_run"}; no \texttt{reference} blobs $\Rightarrow$ \texttt{oracles.geometry.status="unavailable"} while procedural checks still \texttt{ran}. \textbf{Tests.} report goldens per fixture; determinism (report bytes stable); status-matrix tests (all 4 statuses reachable); tolerance-version pinning (requesting unknown version = \texttt{E\_INVALID\_ARG} with supported list). \textbf{Notes.} \texttt{checks} filtering skips detector execution (recorded in \texttt{skipped\_detectors[]}) --- it never silently filters a produced report (honesty: absence-of-finding vs absence-of-looking must be distinguishable downstream).
+
+\subsection*{C.6.5 \texttt{compile\_timeline}}
+\textbf{Inputs.} slide index. \textbf{Outputs.} IR JSON (\texttt{ir-0.1}). \textbf{Errors.} \texttt{E\_RANGE}; broken targets are diagnostics inside the IR envelope, not errors (AC-REQ-2). \textbf{Tests.} IR goldens incl.\ the AC-REQ-5a pinned example; deterministic id tests (AC-REQ-10); \texttt{excl}-as-\texttt{par} fixture with its diagnostic. \textbf{Notes.} Pure function of the model --- no layout dependency; safe pre-layout.
+
+\subsection*{C.6.6 \texttt{apply\_transaction} / \texttt{last\_changeset} / \texttt{reset\_mutations}}
+\textbf{apply\_transaction outputs.} result JSON: \texttt{\{txn\_id, applied:bool, ops:[\{seq, status:"ok"|"rejected", error?\}]\}} --- on \texttt{E\_MUTATION\_REJECTED} the same shape returns \emph{in the error record's details} with per-op reasons (targets that failed resolution name the failing key). \textbf{Errors.} \texttt{E\_MUTATION\_REJECTED}, \texttt{E\_INVALID\_ARG} (JSON grammar before semantic validation), \texttt{E\_INTERNAL} (rollback guaranteed). \textbf{reset\_mutations.} Rebuilds the model from retained raw parts (equivalent to reopen without re-parse cost where cached); clears dirty flags and the ChangeSet; generation increments (layout caches invalidate). \textbf{Tests.} atomicity property tests (random op batches with injected validation failures --- model hash unchanged on any rejection); rollback fault-injection (panic between ops --- model hash unchanged, \texttt{E\_INTERNAL}, poison honored); ChangeSet goldens; undo-log correctness (apply then reset equals never-applied, by serialize bytes).
+
+\subsection*{C.6.7 \texttt{serialize}}
+\textbf{Outputs.} (pptx bytes, loss-summary JSON) --- both or neither. \textbf{Errors.} \texttt{E\_SERIALIZE} (unexplained loss / emit failure: no bytes, state unchanged, findings itemized in details), \texttt{E\_RESOURCE} (output ceilings), \texttt{E\_CANCELLED} (between parts; never a torn archive --- output is assembled in memory or spooled and atomically finalized). \textbf{Tests.} unedited round-trip byte-identity corpus row (Hard); per-op mutation goldens (B.16 recipe pinned); repeated-serialize byte-identity; never-rebase test (serialize; mutate; serialize --- second loss summary is vs the \emph{original} baseline). \textbf{Notes.} The as-opened baseline is immutable for the engine lifetime by design: rebasing would make loss accounting path-dependent and un-auditable.
+
+\subsection*{C.6.8 \texttt{cancel} / \texttt{close} / \texttt{take\_last\_error} (C ABI specifics)}
+\texttt{xn\_cancel}: increments the slot epoch; valid in every state except CLOSED (\texttt{E\_INVALID\_HANDLE}); returns \texttt{XN\_OK} even when idle (no-op by construction). \texttt{xn\_close}: cancel + bounded wait + generation bump + drop; returns \texttt{XN\_OK} on first close, \texttt{E\_INVALID\_HANDLE} after --- teardown code may call it unconditionally. \texttt{xn\_take\_last\_error}: drains; empty record (len 0) if none; with handle 0 drains the thread-local channel. \textbf{Tests.} the lifecycle state-machine suite (every state $\times$ every call, under TSan with concurrent cancel threads); ABA regression (open$\times$2\textsuperscript{32} simulation via generation-forcing test hook).
+
+\subsection*{C.6.9 Option \& query JSON grammar summary}
+All boundary JSON follows: UTF-8; objects only at top level; unknown keys ignored except inside \texttt{ops[]} (mutation is strict: unknown op = rejected --- forward-compat leniency must never make an agent believe an edit happened); numbers that are semantically fixed-point cross as decimal \emph{strings} (\texttt{scale}) to keep floats out of the contract; indexes 0-based; ids are the 32-hex ObjectId strings or run keys. The thirteen schema files (C.5) are the machine form of this paragraph.
+
+% ================= v1.9 EXPANSION: machine contracts in full =================
+\section*{C.7 The C header (\texttt{xenon.h}, full reference listing)}\addcontentsline{toc}{section}{C.7 The C header (full reference listing)}
+The golden-diffed header, in full (comments abridged to fit; the shipped header carries full doc-comments):
+\begin{lstlisting}
+#ifndef XENON_H
+#define XENON_H
+#include <stdint.h>
+#include <stddef.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- versioning ---- */
+#define XN_API_MAJOR 0
+#define XN_API_MINOR 1
+const char* xn_version(void);           /* "0.1.0" engine semver */
+
+/* ---- status codes (frozen catalog, Appendix D) ---- */
+#define XN_OK                    0
+#define XN_E_INVALID_ARG         1
+#define XN_E_NOT_OPC             2
+#define XN_E_MALFORMED_REQUIRED  3
+#define XN_E_RESOURCE            4
+#define XN_E_CANCELLED           5
+#define XN_E_RANGE               6
+#define XN_E_UNKNOWN_OBJECT      7
+#define XN_E_MUTATION_REJECTED   8
+#define XN_E_SERIALIZE           9
+#define XN_E_FONT               10
+#define XN_E_QUERY              11
+#define XN_E_BUSY               12
+#define XN_E_ENCRYPTED          13
+#define XN_E_INVALID_HANDLE     14
+#define XN_E_INTERNAL           99
+
+/* ---- core types ---- */
+typedef uint64_t XnHandle;              /* slot:u32 | generation:u32 */
+
+typedef struct XnBlob {
+    const char*    name;                /* UTF-8, API-REQ-28 grammar   */
+    size_t         name_len;
+    const uint8_t* bytes;               /* caller-owned; never retained */
+    size_t         len;
+} XnBlob;
+
+typedef struct XnBuf {                  /* engine-owned output buffer  */
+    uint8_t* ptr;                       /* free exactly once           */
+    size_t   len;
+    size_t   cap;                       /* opaque to callers           */
+} XnBuf;
+
+/* ---- lifecycle ---- */
+int32_t xn_open(const XnBlob* blobs, size_t n_blobs,
+                const char* opts_json, XnHandle* out);
+int32_t xn_close(XnHandle h);           /* idempotent-safe teardown    */
+int32_t xn_cancel(XnHandle h);          /* epoch bump; ok when idle    */
+
+/* ---- introspection ---- */
+int32_t xn_slide_count(XnHandle h, uint32_t* out);
+int32_t xn_capabilities(XnHandle h, XnBuf* out_json);
+int32_t xn_model_view(XnHandle h, const char* query_json, XnBuf* out_json);
+
+/* ---- rendering ---- */
+int32_t xn_render_png(XnHandle h, uint32_t slide,
+                      const char* opts_json, XnBuf* out_png);
+
+/* ---- verification & timeline ---- */
+int32_t xn_verify(XnHandle h, const char* opts_json, XnBuf* out_json);
+int32_t xn_compile_timeline(XnHandle h, uint32_t slide, XnBuf* out_json);
+
+/* ---- mutation & serialization ---- */
+int32_t xn_apply_transaction(XnHandle h, const char* txn_json,
+                             XnBuf* out_result_json);
+int32_t xn_last_changeset(XnHandle h, XnBuf* out_json);
+int32_t xn_serialize(XnHandle h, XnBuf* out_pptx, XnBuf* out_loss_json);
+
+/* ---- errors & memory ---- */
+int32_t xn_take_last_error(XnHandle h_or_0, XnBuf* out_json);
+void    xn_free_buf(XnBuf buf);         /* {0} buf is a no-op          */
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* XENON_H */
+\end{lstlisting}
+Fourteen callable symbols + \texttt{xn\_version} (the version accessor is symbol 15 in the export list but carries no handle semantics); layout asserts in the conformance test pin \texttt{sizeof(XnBlob)==32}, \texttt{sizeof(XnBuf)==24} on LP64, and the struct field offsets --- an accidental field reorder fails CI before it fails a user.
+
+\section*{C.8 Schema skeletons (report / error / options)}\addcontentsline{toc}{section}{C.8 Schema skeletons}
+Abridged JSON-Schema listings for the three highest-traffic contracts (the full 13-schema set ships as files; these skeletons are the review surface):
+\begin{lstlisting}
+// error-0.1.schema.json
+{"$schema":"https://json-schema.org/draft/2020-12/schema",
+ "type":"object","additionalProperties":false,
+ "required":["error_version","code","name","stage","message"],
+ "properties":{
+   "error_version":{"const":"0.1"},
+   "code":{"type":"integer","enum":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,99]},
+   "name":{"type":"string","pattern":"^E_[A-Z_]+$"},
+   "stage":{"type":"string","pattern":"^[a-z_]+(\\.[a-z_]+)*$"},
+   "message":{"type":"string","maxLength":512},
+   "details":{"type":"object"},          // per-code shapes documented
+   "http_status":{"type":"integer"}}}    // hosted projection only
+// report-0.1.schema.json (envelope level)
+{"type":"object","additionalProperties":false,
+ "required":["report_version","engine","determinism_envelope",
+             "document","summary","oracles","diagnostics"],
+ "properties":{
+   "report_version":{"const":"0.1"},
+   "determinism_envelope":{"type":"object","required":
+     ["engine","fontset_fp","coverage_version","tolerances_version"]},
+   "summary":{"type":"object","required":
+     ["errors","warnings","infos","abstentions","truncated"]},
+   "oracles":{"type":"object","properties":{
+     "semantic":{"$ref":"#/$defs/oracle"},
+     "geometry":{"$ref":"#/$defs/oracle"},
+     "perceptual":{"$ref":"#/$defs/oracle"}}},
+   "diagnostics":{"type":"array","items":{"$ref":"diag-0.1.schema.json"}}},
+ "$defs":{"oracle":{"type":"object","required":["status"],
+   "properties":{"status":{"enum":["ran","not_run","unavailable","failed"]},
+                 "reason":{"type":"string"},"findings":{"type":"integer"}}}}}
+// options-0.1.schema.json (open + per-op unions elided)
+{"type":"object","additionalProperties":true,   // unknown-key tolerance
+ "properties":{
+   "limits":{"$ref":"limits-0.1.schema.json"},
+   "fonts":{"type":"object","properties":{
+     "allow_host":{"type":"boolean","default":false},
+     "extra":{"type":"array","items":{"type":"string"}}}},
+   "tolerances_version":{"type":"string"},
+   "scale":{"type":"string","pattern":"^[0-9]+(\\.[0-9]+)?$"}}}
+\end{lstlisting}
+Schema-evolution tests parse every example in Appendices D--F against these files --- documentation examples are test inputs (the examples cannot rot).
+
+\section*{C.9 TypeScript declarations (the shipped .d.ts, abridged only by banner)}\addcontentsline{toc}{section}{C.9 TypeScript declarations}
+\begin{lstlisting}
+// @xenon/engine -- public surface (0.1). Golden-diffed per ARCH-REQ-16.
+export interface XnBlobInput { name: string; bytes: Uint8Array; }
+export interface XnCapabilities {
+  engine: string; api: string;
+  cancellation: "sab" | "chunked";
+  threads: boolean; simd: boolean;
+  schemas: Record<string, string>;
+}
+export interface XnErrorRecord {
+  error_version: "0.1"; code: number; name: string;
+  stage: string; message: string; details?: unknown;
+}
+export class XnError extends Error {
+  readonly code: number;
+  readonly detail: XnErrorRecord;
+}
+export interface XnCancelHandle { cancel(): void; }
+export interface XnOpenArgs { blobs: XnBlobInput[]; options?: string; }
+export interface XnCallMap {           // op name -> {args, result}
+  open:              { args: XnOpenArgs;               result: void };
+  slide_count:       { args: {};                       result: number };
+  model_view:        { args: { query: string };        result: string };
+  verify:            { args: { options?: string };     result: string };
+  render_png:        { args: { slide: number; options?: string };
+                                                       result: Uint8Array };
+  compile_timeline:  { args: { slide: number };        result: string };
+  apply_transaction: { args: { txn: string };          result: string };
+  last_changeset:    { args: {};                       result: string };
+  serialize:         { args: {};
+                       result: { pptx: Uint8Array; loss: string } };
+  version:           { args: {};                       result: string };
+}
+export class XenonWorker {
+  static create(opts?: { wasmUrl?: string; workerUrl?: string })
+      : Promise<XenonWorker>;
+  readonly capabilities: XnCapabilities;
+  call<K extends keyof XnCallMap>(op: K, args: XnCallMap[K]["args"])
+      : Promise<XnCallMap[K]["result"]>;
+  cancelHandle(): XnCancelHandle;
+  addEventListener(type: "engine_restarted",
+      cb: (e: { replayed_txns: number; replay_ok: boolean }) => void): void;
+  close(): Promise<void>;
+}
+\end{lstlisting}
+Notes: the call map is the parity artifact --- its key set is diffed against the C symbol table and the Rust op enum in CI (capability parity as a type-level fact); \texttt{Uint8Array} results are copies (views are banned by the memory rules); rejections are always \texttt{XnError} (never bare strings), which makes the \texttt{e.code} switch in App F's skeleton total.
+
+\section*{C.10 Transaction and ModelView schema excerpts}\addcontentsline{toc}{section}{C.10 Transaction and ModelView schema excerpts}
+\begin{lstlisting}
+// txn-0.1 (request): strict where it matters
+{ "type":"object", "required":["ops"],
+  "properties":{ "ops": { "type":"array", "maxItems": 10000,
+    "items": { "oneOf": [
+      { "type":"object", "required":["set_run_text"],
+        "additionalProperties": false,
+        "properties": { "set_run_text": {
+          "type":"object", "required":["target","text"],
+          "properties": { "target":{"type":"string"},
+                          "text":{"type":"string"} } } } },
+      { "type":"object", "required":["set_shape_transform"],
+        "additionalProperties": false, "properties": {
+          "set_shape_transform": { "type":"object",
+            "required":["target"], "properties": {
+              "target":{"type":"string"},
+              "off_emu":{"type":"object"},
+              "ext_emu":{"type":"object"},
+              "rot_60kdeg":{"type":"integer"},
+              "flip_h":{"type":"boolean"},
+              "flip_v":{"type":"boolean"} } } } },
+      { "const": "reset_all" } ] } } } }
+// modelview-0.1 (text kind, response excerpt)
+{ "paragraphs": [ { "props": { "align":"ctr",
+      "provenance": { "align":"master.titleStyle.lvl1" } },
+    "runs": [ { "key":"a3f0...:p0:r0", "text":"Quarterly Review",
+      "props": { "sz_centipt":4400, "b":true,
+        "font": { "requested":"Calibri","used":"Carlito",
+                  "provenance":"fontmap:carlito-1" } } } ] } ] }
+\end{lstlisting}
+The \texttt{oneOf + additionalProperties:false} construction is the strictness rule from C.6.9 in schema form: an unknown op shape fails validation \emph{before} semantic checks, so agents get \texttt{E\_INVALID\_ARG} (malformed request) rather than \texttt{E\_MUTATION\_REJECTED} (well-formed but invalid) --- the two codes carry different debugging stories and the schemas keep them separable.
+
+\section*{C.11 Loss-summary and ChangeSet schemas (excerpts)}\addcontentsline{toc}{section}{C.11 Loss-summary and ChangeSet schemas}
+\begin{lstlisting}
+// loss-0.1
+{ "type":"object", "required":["loss_version","explained","unexplained"],
+  "properties": {
+    "loss_version": { "const":"0.1" },
+    "explained": { "type":"array", "items": { "type":"object",
+      "required":["part","kind","by_txn","by_seq"],
+      "properties": { "part":{"type":"string"},
+        "kind": { "enum":["text_content","attr_value","attr_presence",
+                           "element_inserted"] },
+        "by_txn":{"type":"integer"}, "by_seq":{"type":"integer"} } } },
+    "unexplained": { "type":"array",   // non-empty only inside E_SERIALIZE
+      "items": { "type":"object",      //   details; a returned summary's
+        "required":["part","kind"] } } } }   // array is always []
+// changeset-0.1 (row)
+{ "type":"object",
+  "required":["txn_id","seq","op","target"],
+  "properties": { "txn_id":{"type":"integer"},
+    "seq":{"type":"integer"}, "op":{"type":"string"},
+    "target":{"type":"string"},
+    "old":{}, "new":{} } }     // op-specific value shapes; documented per op
+\end{lstlisting}
+The comment on \texttt{unexplained} is normative and subtle: a \emph{returned} loss summary always has an empty unexplained array (because a non-empty one forces \texttt{E\_SERIALIZE} with no bytes); the schema keeps the field so the error-record details reuse the same shape --- one schema, two contexts, the invariant stated where tools will read it.
+
+\section*{C.12 CLI NDJSON framing \& log schema (machine contracts)}\addcontentsline{toc}{section}{C.12 CLI NDJSON framing and log schema}
+\textbf{NDJSON framing (CLI-REQ-8).} Streaming commands under \texttt{--json} emit one JSON object per line; every line carries \texttt{"event"}; the closed event set per command ships in \texttt{cli-events-0.1.schema.json}:
+\begin{lstlisting}
+{"event":"start","command":"render","file_sha256":"3c1d...","slides":12}
+{"event":"slide","index":0,"bytes":18443,"frame_sha256":"aa01..."}
+{"event":"slide_error","index":7,"error":{ /* error-0.1 record */ }}
+{"event":"done","ok":11,"failed":1,"exit":1}
+\end{lstlisting}
+Rules: \texttt{start} first, \texttt{done} last, exactly once each; \texttt{done.exit} equals the process exit code (pipelines can act before process teardown); unknown events must be skipped by consumers (additive evolution); no non-JSON bytes on stdout between \texttt{start} and \texttt{done} --- stderr owns humanity.
+\textbf{log-0.1 (excerpt).}
+\begin{lstlisting}
+{ "type":"object", "additionalProperties":false,
+  "required":["ts","level","trace","op","stage","fields","engine"],
+  "properties":{
+    "ts":{"type":"string","format":"date-time"},
+    "level":{"enum":["error","warn","info"]},   // debug absent in release
+    "trace":{"type":"string","pattern":"^tr_[0-9a-f]{8}$"},
+    "op":{"type":"string"}, "stage":{"type":"string"},
+    "engine":{"type":"string"},
+    "fields":{"type":"object","propertyNames":{
+      "enum":["slide","shapes","paras","runs","glyphs","parts",
+               "bytes","dur_us","peak_rss_delta","count","limit",
+               "observed","code","part_role","cache_hits","iters"]}}}}
+\end{lstlisting}
+The \texttt{propertyNames} enum \emph{is} the content-free allowlist in machine form (OBS-REQ-2) --- the grep-lint and this schema are two enforcement layers over one list, generated from one source file (the third instance of the registry-diff pattern noted in SPEC-14 makes this the fourth).
+
+\section*{C.13 Version negotiation contract}\addcontentsline{toc}{section}{C.13 Version negotiation contract}
+The rules consumers build against, consolidated: \texttt{version()} (all bindings) returns \{engine semver, api major.minor, per-schema versions\}; compatibility promises: same api major.minor $\Rightarrow$ every documented call and schema shape holds; api minor bump $\Rightarrow$ additive only (new ops, new optional fields, new enum members in \emph{open} enums --- the closed enums (error codes, oracle statuses, severities) never grow within 0.x, listed exhaustively in the schema files' \texttt{enum} vs \texttt{x-open-enum} markers); engine patch bump $\Rightarrow$ behavior fixes may change outputs (goldens rev) but never contracts. Consumer patterns blessed: pin engine exactly in pipelines (\texttt{--require}); pin schemas by the shipped tarball; branch on \texttt{capabilities} not on version strings (feature detection over version arithmetic --- version checks rot, capability flags are load-bearing tested surface). The anti-pattern named: parsing the engine semver to predict behavior (``$\geq$0.1.3 has the fix'') --- changelogs are for humans; programs use capabilities and schema versions, and the support policy will say so verbatim when someone's pipeline breaks doing it.
+
+\section*{C.14 Poll-point map (cancellation latency by operation)}\addcontentsline{toc}{section}{C.14 Poll-point map}
+Where the $\leq$50\,ms bound is discharged, per operation --- the map reviewers check when touching loops: \texttt{open}: per part (container walk), per part (parse), per face (fontset); \texttt{model\_view}: per page item batch (list kinds), single check (scalar kinds --- they're fast by construction and the check is entry-only, documented exemption); \texttt{verify}: per shape (layout), per scene node class (raster), per detector per slide, per oracle slide pair; \texttt{render}: per shape (layout if cold), per node class (paint), encode is single-shot (bounded by pixel cap --- the exemption's justification is the cap, stated); \texttt{apply\_transaction}: per op (validation) --- apply itself is not polled (atomicity: once applying, finish or rollback; a cancel between validation and apply returns E\_CANCELLED with nothing applied); \texttt{serialize}: per part (emit), per member (zip); loss detection per part. The worst-case bound argument: the largest un-polled unit is one shape's layout or one 256$\times$256 tile class batch --- both bounded by ceilings (shapes-per-slide, pixel cap), and the instrumented worst-case decks in the poll-bound test are constructed from exactly those ceilings (the test is the map's proof obligation).
+
+\section*{C.15 Schema file index (the thirteen)}\addcontentsline{toc}{section}{C.15 Schema file index}
+\begin{center}
+\begin{tabular}{@{}L{4.6cm}L{7.8cm}@{}}
+\toprule
+File & Governs \\
+\midrule
+error-0.1 & the record every failure returns (App D) \\
+report-0.1 & verify output (envelope/summary/diagnostics/oracles) \\
+diag-0.1 & one diagnostic (classes + detail dictionaries, App E) \\
+modelview-0.1 & every query kind's response \\
+ir-0.1 & compiled timing (SPEC-08) \\
+txn-0.1 & transaction requests (strict ops) \\
+txnresult-0.1 & per-op apply results incl.\ \texttt{new\_key} re-anchoring \\
+changeset-0.1 & audit rows \\
+loss-0.1 & loss summaries (returned and in E\_SERIALIZE details) \\
+options-0.1 & open/op options (tolerant) \\
+limits-0.1 & profiles (SPEC-14 merge rules) \\
+log-0.1 & NDJSON log lines (allowlist as schema, C.12) \\
+cli-events-0.1 & CLI streaming frames (C.12) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Hosted adds job-0.1 and the OpenAPI document (SPEC-12), versioned with the service. The index exists because ``which schema governs this bytes-I'm-holding'' is the first support question; the answer is now a table lookup, and every schema's \texttt{\$id} URL embeds its row here.
+
+\section*{C.16 Concurrency contract (consolidated table)}\addcontentsline{toc}{section}{C.16 Concurrency contract}
+\begin{center}
+\begin{tabular}{@{}L{4.4cm}L{8.0cm}@{}}
+\toprule
+Surface & Contract \\
+\midrule
+Rust \texttt{Engine} & \texttt{Send}, not \texttt{Sync}; one operation at a time by \texttt{\&mut}; move between threads freely between operations \\
+Rust \texttt{CancelHandle} & \texttt{Send + Sync}; callable during any operation from any thread \\
+C handle & any thread may call; concurrent calls on one handle: exactly one proceeds, others get E\_BUSY (the CAS, C.3) --- no queuing, by design (queuing hides caller concurrency bugs) \\
+C \texttt{xn\_cancel} & any thread, any time, lock-free (epoch increment) \\
+C distinct handles & fully independent; the slot registry is sharded and lock-free on the hot path (registered exception's own perf contract) \\
+WASM facade & inherently serialized per worker (message loop); \texttt{call} while busy queues \emph{in the facade} with the queue depth observable (facade-level convenience, distinct from the C no-queue rule --- stated so the asymmetry is a documented choice: JS callers can't do better, C callers must) \\
+callbacks (log stream) & invoked on the operating thread, synchronously, under a re-entrancy ban (calling engine APIs from the callback = E\_BUSY by the same CAS --- the ban is enforced, not advisory) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section*{C.17 Option keys by operation (consolidated)}\addcontentsline{toc}{section}{C.17 Option keys by operation}
+\begin{center}
+\begin{tabular}{@{}L{2.6cm}L{9.8cm}@{}}
+\toprule
+Operation & Recognized keys (all optional; unknown ignored per options-0.1) \\
+\midrule
+open & \texttt{limits}, \texttt{fonts.allow\_host}, \texttt{fonts.extra[]}, \texttt{tolerances\_version}, \texttt{locale\_hints} \\
+verify & \texttt{raster}, \texttt{reference.blob\_names[]}, \texttt{tolerances\_version} (per-call override), \texttt{checks[]}, \texttt{trace} \\
+render/thumbnail & \texttt{scale} | \texttt{thumbnail\_max\_edge\_px} (exclusive), \texttt{trace} \\
+model\_view & (query object, not options --- listed for completeness: \texttt{kind}, kind params, \texttt{offset}, \texttt{limit}, \texttt{resolved}, \texttt{trace} on text kind) \\
+apply\_transaction & (txn object: \texttt{ops[]} only --- strictness rule) \\
+serialize & (none in 0.1 --- serialization has no knobs \emph{on purpose}: output variability is fidelity variability) \\
+\bottomrule
+\end{tabular}
+\end{center}
+The serialize row's parenthetical is the table's thesis: every absent knob is a decision, and the table makes absences visible so ``can we add an option for\ldots'' conversations start from the recorded reasons.
+
+\section*{C.18 Error-record projections per binding (one failure, four surfaces)}\addcontentsline{toc}{section}{C.18 Error-record projections per binding}
+The same \texttt{E\_RESOURCE} ratio rejection as each consumer meets it --- the parity artifact in example form: \emph{Rust}: \texttt{Err(XnError)} where \texttt{e.code()==4}, \texttt{e.record()} = the JSON below; \emph{C}: return \texttt{4}; \texttt{xn\_take\_last\_error} fills the buffer with the same bytes; \emph{WASM}: rejection with \texttt{XnError\{code:4, detail\}} --- \texttt{detail} is the parsed record, identity-equal to the C bytes' parse; \emph{CLI}: exit 2, the record as stdout's sole document under \texttt{--json}, human rendering on stderr otherwise; \emph{hosted}: HTTP 413, body = the record + \texttt{http\_status:413}. The record, once:
+\begin{lstlisting}
+{"error_version":"0.1","code":4,"name":"E_RESOURCE",
+ "stage":"open.container",
+ "message":"decompression ratio 412 exceeds limit 200 for part
+            ppt/slides/slide9.xml",
+ "details":{"limit":"max_ratio","max":200,"observed":412,
+            "part":"/ppt/slides/slide9.xml"}}
+\end{lstlisting}
+The parity suite renders this table mechanically for every catalog code (16 codes $\times$ 5 surfaces) and diffs the records --- this section shows one row of an artifact CI regenerates, and the sentence you just read is the freshness disclaimer pattern (App B's) applied to an appendix example.
+
+\section*{C.19 Stage-to-operation matrix (which stages each op can emit)}\addcontentsline{toc}{section}{C.19 Stage-to-operation matrix}
+The join consumers use to validate traces and route dashboards --- which SPEC-19 stages are reachable per operation (a stage outside its op's row in a log stream indicates a harness bug or version skew, and the trace validator checks exactly this table): \texttt{open} $\rightarrow$ api.*, open.* (all five); \texttt{model\_view} $\rightarrow$ api.*, layout.* (lazy-resolution paths only --- a model\_view emitting raster stages is the skew tell); \texttt{verify} $\rightarrow$ api.*, layout.*, scene.build, raster.* (when raster:true), verify.* (all four); \texttt{render/thumbnail} $\rightarrow$ api.*, layout.*, scene.build, raster.*; \texttt{compile\_timeline} $\rightarrow$ api.*, timeline.compile (the shortest row --- pure model consumer, SPEC-08's independence made checkable); \texttt{apply\_transaction} $\rightarrow$ api.*, mutate.txn; \texttt{serialize} $\rightarrow$ api.*, serialize.* (all three); \texttt{cancel/close/version} $\rightarrow$ api.* only. The matrix ships in machine form beside the log schema (the validator's data); its maintenance rule is the touch-map's: adding a stage to an op's reachable set is a reviewed row edit in the same PR as the code path --- reachability drift between docs and engine is exactly the class the validator exists to catch, so the table it validates against cannot be allowed to rot.

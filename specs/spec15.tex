@@ -1,0 +1,98 @@
+\chapter{SPEC-15 --- OOXML Feature Coverage Matrix (new in v1.6)}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine lead \; \textbf{Traces to:} D2 (interop-first; explicit variant scope), \S II.4 (release blockers), SPEC-01 \S 7 (read subset), SPEC-04/05 grids, SPEC-08 typed sets. This spec turns ``supported subset'' from prose scattered across specs into one governed, versioned grid --- the single answer to ``does Xenon handle X?''.
+
+\section{Coverage states (normative vocabulary)}
+\begin{longtable}{L{3.2cm} L{10.6cm}}
+\toprule
+\textbf{State} & \textbf{Meaning (exact)} \\
+\midrule
+\textbf{Modeled} & lifted into typed model, resolved, rendered per its owning spec; conformance-tested \\
+\textbf{Preserved-opaque} & carried verbatim (sidecar / opaque part); round-trips byte-identically; not interpreted; emits \texttt{unsupported-feature} info where user-visible \\
+\textbf{Approximated} & rendered with documented simplification (SPEC-05 RN-REQ-1a nearest-supported rules); diagnostic emitted \\
+\textbf{Unsupported-diagnosed} & recognized, not rendered, placeholder/poster shown; diagnostic emitted (e.g.\ media streams) \\
+\textbf{Rejected} & input class refused with a fatal code (only: encrypted CFB; non-OPC) \\
+\bottomrule
+\end{longtable}
+\req{OOXML-REQ-1}{Every OOXML construct the corpus exercises must map to exactly one state in the grid; ``not in the grid'' is itself a defect found by the coverage scanner (\S 4). Nothing is ever silently dropped --- Rejected is the only state where content does not survive, and it fails the whole open loudly.}
+
+\section{The grid (v0.1 snapshot; full table: Appendix G)}
+Summary rows (authoritative detail in Appendix G, one row per element family with state, owning spec, phase, diagnostic class, fixture ids):
+\begin{longtable}{L{4.8cm} L{2.8cm} L{2.4cm} L{3.6cm}}
+\toprule
+\textbf{Feature family} & \textbf{v0.1 state} & \textbf{Owner} & \textbf{Phase to Modeled} \\
+\midrule
+Core shapes/text/placeholders/tables (as SPEC-01 \S 7 list) & Modeled & 01/04/05 & now \\
+Preset geometries (full set) & Modeled (path table) & 05 & now \\
+Gradients/dashes beyond grid & Approximated & 05 & Phase 2 \\
+Charts/SmartArt/OLE (GraphicFrame internals) & Preserved-opaque & 01 & Phase 2+ (charts eval) \\
+Math (a:m) & Preserved-opaque & 01 & Phase 3 eval \\
+Media streams (audio/video) & Unsupported-diagnosed (posters) & 17 & app tier (D14) \\
+EMF/WMF/SVG & Preserved-opaque + placeholder & 17 & Phase 2 spike \\
+Animation typed sets & Modeled (compile only) & 08 & player: app tier \\
+Animation exotics & Preserved-opaque & 08 & per demand \\
+Strict OOXML & Modeled (read; written as read) & 03 & Strict-write later \\
+.pptm VBA & Preserved-opaque (never executed) & 03/14 & never (execution) \\
+Legacy .ppt & Rejected (out of scope, D2) & --- & converter later \\
+Password-encrypted & Rejected (E\_ENCRYPTED) & 03 & --- \\
+\bottomrule
+\end{longtable}
+\req{OOXML-REQ-2}{Grid changes are versioned (\texttt{coverage\_version}); a state may only move ``upward'' (toward Modeled) within a minor version; any downward move is a breaking event requiring a major version + migration note (protects integrators' expectations).}
+\req{OOXML-REQ-3}{\textbf{Release blockers.} For v0.1: every family listed Modeled must pass its owning spec's acceptance rows on the corpus; any Modeled-family regression to a lower observed behavior blocks release. The \S II.4 preservation Hard gate covers all Preserved-opaque families by construction.}
+\req{OOXML-REQ-4}{\textbf{Diagnostics binding.} Preserved-opaque and Approximated families emit exactly the diagnostic class listed in their Appendix-G row; the coverage scanner cross-checks emitted classes against the grid on every corpus run (a family emitting nothing where the grid requires a diagnostic is a defect).}
+\req{OOXML-REQ-5}{\textbf{Fixture requirements.} Every grid row names $\geq$1 corpus fixture exercising it (Appendix G column); a row without a fixture is marked \texttt{fixture-gap} and blocks the row's Modeled claim (you cannot claim what you do not test).}
+\req{OOXML-REQ-6}{\textbf{PowerPoint compatibility behavior.} For Modeled families, observed-PowerPoint divergence from the spec reading is recorded per family (observed-vs-spec note in Appendix G); observed behavior is normative only where the design decisions say so (D19 oracle classification: observed $\neq$ specification).}
+
+\section{Phase coverage plan}
+Phase 1 (v0.1): the grid above. Phase 2 (v0.2): gradients/dashes to Modeled; chart evaluation decision (Modeled-vs-opaque) recorded with evidence; EMF/WMF spike per SPEC-17. Phase 3: math evaluation; DSL-driven coverage demands re-prioritized by pilot evidence (SPEC-22 feedback loop). Each promotion lands as: grid row update + fixtures + owning-spec acceptance rows + coverage\_version bump.
+
+\section{The coverage scanner (infrastructure)}
+A corpus pass that inventories every element/attribute namespace+name encountered, joins against the grid, and reports: unlisted constructs (defects), diagnostic mismatches (OOXML-REQ-4), fixture gaps (OOXML-REQ-5). Runs nightly; its report feeds the public dashboard's coverage page (aggregate counts only).
+
+\section{Test plan \& acceptance}
+Scanner correctness unit tests (known-inventory fixture); grid/diagnostic cross-check on the corpus; upward-only version lint on grid diffs. \textbf{Acceptance:} zero unlisted constructs on the corpus at release; zero fixture-gaps among Modeled rows (Hard for the grid's claims).
+
+\section{Traceability}
+OOXML-REQ-1 $\rightarrow$ D2 zero-silent-loss posture; OOXML-REQ-2 $\rightarrow$ integrator compatibility (D21 versioning discipline); OOXML-REQ-3 $\rightarrow$ \S II.4; OOXML-REQ-6 $\rightarrow$ D19 oracle classes; the grid rows $\rightarrow$ SPEC-01 \S 7, SPEC-04 LR-REQ-10, SPEC-05 RN-REQ-1a/1b, SPEC-08 \S 6a, SPEC-17. Open questions: chart evaluation criteria (fidelity value vs effort --- evidence gathered in Phase 2); whether Strict-write demand exists (pilot signal).
+
+% ================= v1.9 EXPANSION =================
+\section{Grid semantics (expanded)}
+\textbf{State transitions in practice.} U$\rightarrow$A$\rightarrow$M is the normal maturation path (unsupported-diagnosed $\rightarrow$ approximated with a documented delta $\rightarrow$ modeled with fixtures); P$\rightarrow$M happens when a preserved family gains a model (charts would); M$\rightarrow$anything within a minor version is forbidden (OOXML-REQ-2) --- a Modeled feature found defective is a defect, not a reclassification. R is terminal by policy (legacy .ppt, encrypted); leaving R requires an RFC because it re-argues a design decision.
+\textbf{The scanner (OOXML-REQ-1) mechanics.} A build-time pass over the reader's element/attribute dispatch tables emits the set of (namespace, element) pairs the code handles; the grid's machine form lists the pairs each row claims; CI diffs the two sets both ways: code-handles-but-grid-silent = process failure (undeclared support); grid-claims-but-code-silent = coverage lie. Attribute-level claims (e.g.\ \texttt{a:gradFill} modeled but path-shade attributes approximated) use per-row attribute masks --- the scanner checks element presence, the per-row conformance tests check attribute behavior (division of labor documented per row).
+\textbf{PowerPoint compatibility notes (per-row).} Each grid row may carry \texttt{ppt\_notes}: observed PowerPoint behaviors that differ from ECMA-376's text (D19 observed-vs-spec register feeds these). Current recorded examples: absent \texttt{sldSz} defaults 16:9 in modern builds (not the spec's implied 4:3 legacy); \texttt{buSzPct} below 25\% renders at 25\% floor in PowerPoint (engine matches ECMA text, difference recorded, fixture pinned); theme font ``+mj-ea'' resolution with an empty ea slot falls through to latin in PowerPoint (engine matches observation, note recorded). These notes are evidence-linked (oracle capture ids), never folklore --- a note without a capture id fails grid review.
+
+\section{Release-blocker semantics}
+A row marked Modeled is a release blocker in the precise sense (OOXML-REQ-3): its conformance tests are in the acceptance row-set for every release; a red row blocks tag creation --- there is no ``known-failure'' release annotation for Modeled rows (that state is spelled A with a documented delta, and moving M$\rightarrow$A is version-gated). Approximated rows block only if their documented delta regresses (the delta is golden-pinned). This is the mechanism that makes the grid a promise rather than an aspiration.
+
+\section{Coverage-driven planning}
+The grid is also the planning instrument: Phase-1 exit requires the P0 read-subset rows Modeled; Phase-2 entry picks the next rows by (pilot-demand weight $\times$ corpus frequency), both measured (PILOT-REQ-11 tags, corpus touch vectors) --- the roadmap is a query over evidence, not a taste debate. The grid's \texttt{coverage\_version} bumps with any row change and is cited in every report envelope, so a report is always interpretable against the exact promise set that produced it.
+
+\section{Worked grid-row lifecycle (end-to-end example)}
+The row \texttt{a:custDash} (custom dash patterns), walked through every state it will occupy: (1) \emph{U at v0.1 planning}: reader preserves; renderer ignores; \texttt{unsupported-feature} info; fixture \texttt{04\_fills/custdash-basic} exists (the U state still requires a fixture --- it tests the diagnostic + preservation, not the feature). (2) \emph{Promotion proposal}: pilot demand tags + corpus frequency cross the planning bar; an issue cites both numbers; the promotion PR targets A (nearest-preset approximation) --- it must land the approximation code, the documented delta (``rendered as nearest preset pattern by on/off ratio distance; exact pattern preserved''), delta goldens, and the grid row edit U$\rightarrow$A in one PR (grid edits never travel alone). (3) \emph{A in service}: the delta golden pins the approximation; a regression in it blocks release (A-row semantics). (4) \emph{M someday}: full pattern rendering; the A-row's delta golden is retired via the re-baseline flow; row A$\rightarrow$M at a minor version with the conformance suite named. (5) \emph{Never backward}: if full rendering proves buggy, the fix is a defect fix at M --- M$\rightarrow$A would need a major version and an RFC, which is the design pressure to promote conservatively. The walk exists because every future promotion argument is this walk with different nouns; contributors should recognize the shape.
+
+\section{Grid machine format (schema excerpt)}
+\begin{lstlisting}
+// coverage-grid-0.1 (one row)
+{ "row": "a:custDash", "family": "fills",
+  "state": "U",                       // M | P | A | U | R
+  "since": "0.1.0",
+  "fixtures": ["04_fills/custdash-basic"],
+  "attr_mask": null,                  // or { attr: state } map (App G)
+  "delta": null,                      // required non-null when state == "A"
+  "ppt_notes": [],                    // capture-id-bearing note refs
+  "tickets": []                       // required non-empty when a gap exists
+}
+\end{lstlisting}
+CI validation: state transitions between grid file versions are checked against the legality table (\S grid semantics) --- an illegal transition (M$\rightarrow$A within 0.x) fails the build with the rule cited; \texttt{delta} non-null iff A; \texttt{fixtures} non-empty for M and A. The grid is thereby self-policing at the same standard as the registry.
+
+\section{Scanner output format \& coverage-version discipline}
+Scanner emission (\texttt{coverage-scan.json}, per build): \texttt{\{engine, handled: [\{ns, element, reader\_table, crate\}], generated\_at\_commit\}} --- the \texttt{reader\_table} field names the dispatch table entry so a grid-vs-code diff points at code, not just at existence. \texttt{coverage\_version} discipline: bumps on any row-state change, attr-mask change, or ppt\_note addition (notes change interpretation); does \emph{not} bump on fixture additions (evidence growth isn't promise change); every bump lands a \texttt{COVERAGE-CHANGELOG.md} fragment (one line: row, transition, PR) --- the grid's history is readable without git archaeology, which matters because reports in the wild cite coverage versions for years.
+
+\section{Per-report coverage section (the grid, consumer-facing)}
+Every report's envelope-adjacent \texttt{coverage} block: \texttt{coverage\_version}, plus the deck-specific projection --- the grid rows this document actually touched, each with its state letter and, for non-M rows, the count of touching objects (``this deck uses 3 features we preserve-but-don't-model: \texttt{media:emf} $\times$2, \texttt{text:vert} $\times$1'') --- computed from the touch-vector machinery corpus tooling already runs, surfaced per-document because integrators need ``what didn't you check \emph{about my file}'', not the global grid. The J.13 report generator's unremovable honesty page renders exactly this block --- one mechanism, three consumers (CI reports, pilot reports, the viewer's coverage panel), zero drift by construction. Size note: the block lists touched non-M rows only (touched-M is the normal case and listing it would bury the signal); a fully-Modeled deck's block is empty-and-said-so (\texttt{"all\_touched\_rows\_modeled":true}) --- the good news is stated, not implied.
+
+\section{Planning weights (the coverage-driven formula)}
+The intake queue's priority number, defined so it's arguable: weight = corpus frequency percentile (from the wild-scan feature census, 0--40 points) + pilot demand (10 per distinct requesting pilot, capped 30) + risk class (grid rows whose mis-handling corrupts rather than degrades: +20 --- writer-path-adjacent rows carry it) + strategic tag (roadmap-designated families: +10). Recomputed monthly from the census + ledger; ties break by registry order (deterministic queues, of course). The formula is deliberately crude and published --- a crude public formula beats a clever private one because the arguments it provokes (``why is frequency capped at 40?'') are exactly the planning conversations worth having, held against numbers everyone can see. Changing the weights is an ordinary PR to the formula file with the re-sorted queue attached as the diff's consequence --- planning changes show their work like everything else.
+
+\section{Wild-feature census (methodology)}
+The corpus-frequency numbers feeding planning weights come from the census: the touch-vector scan (B.70) run over the census corpus --- which is \emph{distinct from} the test corpus (census decks need only rights-to-scan, not rights-to-redistribute; the lighter clearance tier is why the census can be 100$\times$ larger, and the tier split is recorded so nobody promotes census decks to fixtures without full clearance); aggregation: per-triple document-frequency (in how many decks) and instance-frequency, published as the census table with its collection-bias disclosure (the census over-represents whatever channels supplied it --- pilot-segment decks, public corpora; the disclosure names the channels and their proportions because a frequency number without its sampling frame is the statistics version of an unregistered benchmark). Census refresh: quarterly or on a new supply channel; planning weights recompute on refresh (SPEC-15's formula consumes the percentile, so a census refresh visibly re-sorts the intake queue --- planning follows evidence around, which is the sentence this whole spec keeps making true in different clothes).

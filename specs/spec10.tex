@@ -1,0 +1,97 @@
+\chapter{SPEC-10 --- Determinism Harness}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} test lead \; \textbf{Traces to:} D21 determinism statement, D19, \S II.4 Hard gates. Module M7 \texttt{xenon-determinism}: the machinery that makes the two determinism claims continuously verified facts.
+
+\section{Detailed responsibilities}
+\textbf{Owns:} the determinism corpus definition; the repeated-run and cross-platform protocols; hash rules; environment/font pinning; failure bundles; the benchmark procedure and regression thresholds. \textbf{Must not own:} corpus rights/governance (SPEC-20); oracle scoring (SPEC-06); CI tiering (SPEC-21/18). \textbf{Consumes:} engine outputs (frames, reports, IR, geometry). \textbf{Emits:} pass/fail per gate; failure bundles; benchmark series. \textbf{Dependents:} the v0.1 gate itself.
+
+\section{Requirements (v1.5 retained)}
+DET-REQ-1 (per-platform bit-stability, 100$\times$, frames + reports + IR --- Hard); DET-REQ-2 (cross-platform geometry equality --- Hard; pixel identity explicitly untested cross-platform); DET-REQ-3 (\texttt{geometry\_fingerprint}: canonical serialization of resolved geometry --- rects, transforms, per-line glyph ids + advances --- hashed SHA-256; the cross-platform comparand); DET-REQ-4 (failure bundle: platform, engine hash, FontSet fingerprint, input id, run indexes, first divergent artifact + byte offset, diff summary --- auto-attached); DET-REQ-5 (CI cadence: every-merge 10-deck subset; nightly full corpus 100$\times$; release gate full matrix).
+
+\section{New normative detail}
+The engine-side determinism guardrails (banned \texttt{HashMap}/\texttt{HashSet}, no floats in resolved geometry, \texttt{round\_emu} single rounding site, tie-broken sorts, rayon rules) are ARCH-REQ-18 / App.\,K B.2; this spec verifies their effect.
+\req{DET-REQ-6}{\textbf{Determinism corpus definition.} The corpus = the SPEC-13 buckets 01--12 plus: the synthetic 500-slide streaming deck; the duplicate-id fixture; the RTL/CJK/complex-script stress decks; the animation-injected corpus (AC-TC-1); minimum 60 decks / 1{,}500 slides. Membership changes are versioned (\texttt{det\_corpus\_version}) and any removal requires a SPEC-20 retirement record.}
+\req{DET-REQ-7}{\textbf{Platform matrix.} x86\_64-linux-gnu, aarch64-apple-darwin, x86\_64-windows-msvc (reference trio) + wasm32 (run under a pinned Node); aarch64-linux added at Phase 1 exit. Geometry fingerprints must be equal across all; frame hashes equal within each platform only (RN-INV-4).}
+\req{DET-REQ-8}{\textbf{Hash rules.} SHA-256 over: encoded PNG bytes per frame; canonical report JSON bytes (the engine's serialization is already canonical --- asserted); IR bytes; the geometry fingerprint. Hashes are recorded per (input\_sha256, engine\_version, platform, fontset\_fingerprint) --- the D21 quadruple.}
+\req{DET-REQ-9}{\textbf{Environment pinning.} Runners record and pin: OS build, CPU model, rustc + target, engine git hash, locale (forced \texttt{C.UTF-8}), TZ (forced UTC), and the FontSet (bundled fonts only --- host fonts disabled in harness runs, LR-REQ-24). Any unpinned variable observed to correlate with a divergence is promoted to the pin list.}
+\req{DET-REQ-10}{\textbf{Repeated-run protocol.} 100 sequential runs per deck per platform in one process + 10 fresh-process runs (catches init-order nondeterminism); comparison is hash equality; first divergence stops the run and emits the DET-REQ-4 bundle.}
+\req{DET-REQ-11}{\textbf{Benchmark procedure.} Wall-clock per stage (parse, resolve, raster, verify, serialize) on pinned hardware classes; warmup 3, samples 20, report median + IQR; store as a historical series keyed by engine hash. Regression thresholds: median regression $>$10\% on any \S II.4-relevant scenario opens a review; $>$25\% blocks release until reviewed (no auto-fail on noise: IQR overlap check first).}
+\req{DET-REQ-12}{\textbf{Font pinning.} Harness FontSets are content-addressed (LR-REQ-26 fingerprint); a fingerprint change without an intentional font update is itself a failure.}
+
+\section{Edge cases}
+A deck that is nondeterministic only under memory pressure (harness re-runs the failing deck under the streaming trigger forced on --- both modes must be stable); divergence only in fresh-process runs (init-order bug class --- bundle marks \texttt{fresh\_process\_only}); WASM trap during a run (poisoned instance $\Rightarrow$ counted as failure with the trap message in the bundle).
+
+\section{Test plan \& acceptance}
+The harness self-tests: injected nondeterminism (a test-only feature flag flips one AA rounding) must be caught within 100 runs on the 4-px fixture (detector sensitivity check). \textbf{Acceptance:} DET-REQ-1/2 green = the \S II.4 determinism Hard gates; harness sensitivity test green.
+
+\section{Traceability}
+DET-REQ-1/2 $\rightarrow$ \S II.4 Hard, TC-DET-1, D21 property 3; DET-REQ-3 $\rightarrow$ SPEC-04 LR-INV-2; DET-REQ-11 $\rightarrow$ D19 benchmark classes, \S II.4 latency Targets; DET-REQ-6 $\rightarrow$ SPEC-13/20. Open questions: aarch64-windows timing; whether report canonicality needs an explicit canonicalizer (currently asserted by construction).
+
+% ================= v1.9 EXPANSION =================
+\section{Determinism harness pseudocode}
+\begin{lstlisting}
+fn determinism_battery(corpus, platform) -> Report:
+  for deck in corpus:
+    let mut hashes = Set::new()
+    for i in 0..100:                       // same-process runs
+      hashes.insert(run_all_ops_hash(deck))    // frames+reports+IR+bytes
+    for i in 0..10:                        // fresh-process runs
+      hashes.insert(spawn_self_hash(deck))
+    assert hashes.len() == 1, bundle(deck) // divergence => auto-bundle
+  emit fingerprint_file(platform)          // per-deck hash vectors
+// cross-platform step (CI join):
+compare fingerprint_files(linux, macos, windows, wasm):
+  geometry/report/IR/bytes: must be equal          (DET-REQ-2 Hard)
+  frame hashes: equal unless AA-profile exception  (documented per-backend)
+\end{lstlisting}
+The \texttt{run\_all\_ops\_hash} covers: open $\rightarrow$ model\_view (all kinds) $\rightarrow$ layout all slides $\rightarrow$ render all $\rightarrow$ verify $\rightarrow$ compile\_timeline all $\rightarrow$ a fixed mutation script $\rightarrow$ serialize --- one hash over the concatenated canonical outputs, so \emph{any} nondeterminism anywhere in the surface trips the battery, not just the op under suspicion.
+
+\section{Platform matrix (expanded)}
+\begin{center}
+\begin{tabular}{@{}L{3.2cm}L{4.4cm}L{5.2cm}@{}}
+\toprule
+Platform & CI runner & Notes \\
+\midrule
+linux-x86\_64 (glibc) & primary; all tiers & sanitizer + fuzz home \\
+linux-x86\_64 (musl) & tier 2 & static-link packaging check \\
+macos-aarch64 & tier 2 & the historical trig/libm trap platform --- fixed-point tables make it boring by design; determinism join mandatory \\
+windows-x86\_64 (msvc) & tier 2 & CRLF/locale hygiene checks ride here (harness asserts no text-mode IO) \\
+wasm32-unknown & tier 2 & node harness + headless-browser smoke; copies-only rule asserted by wrapper tests \\
+linux-aarch64 & tier 3 (weekly) & pre-promotion; promotion to tier 2 is a REL decision when a consumer materializes \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{CI wiring detail}
+Merge queue (tier 1): single serialized pipeline; budget 15 min \pending{} enforced by trend alarm, not by skipping tests (a slow suite gets optimized or resharded, never quietly dropped --- test-integrity rule). Nightly (tier 2): full corpus, determinism battery, cross-platform join, sanitizer matrix (ASan/UBSan always; TSan on the FFI/lifecycle suites; Miri on \texttt{unsafe} modules). Weekly (tier 3): 24h fuzz soak per target with corpus minimization + auto-issue on new crashers (dedup by stack hash); chaos suite (hosted); dependency-audit refresh. Every tier publishes the same artifact shape (junit + fingerprints + bundles) so triage tooling is tier-agnostic.
+
+\section{Platform runner matrix (operational)}
+\begin{center}
+\begin{tabular}{@{}L{3.2cm}L{4.6cm}L{5.0cm}@{}}
+\toprule
+Runner & Pinning & Notes \\
+\midrule
+linux-x86\_64 & container digest-pinned; glibc fixed & the reference runner; fuzz + sanitizers live here \\
+linux-aarch64 & container digest-pinned & cross-ISA integer-math tripwire \\
+macos-aarch64 & runner image + Xcode pinned & the shaping-scale divergence class historically appears here first (App I example's scenario) \\
+windows-x86\_64 & runner image pinned; CRT static & path/newline discipline tests double here \\
+wasm32 & node version pinned; both simd bundles & frame-hash parity vs linux reference \\
+\bottomrule
+\end{tabular}
+\end{center}
+Runner drift policy: image updates are PRs with the full Tier-2 suite as evidence; an image update that changes any digest is a determinism finding (investigate, never wave through) --- REL-REQ-6's compiler-bump matrix rule generalized to the whole runner.
+
+\section{Flake and quarantine mechanics}
+Quarantine = a labeled skip with an issue link and a 7-day timer; the harness report lists quarantined suites on every run (invisible quarantine is the failure mode being designed against); timer expiry without resolution escalates to the weekly health gate (DEV-REQ-10). Determinism suites are unquarantinable by policy --- a flaky determinism test is by definition a real defect somewhere (test, harness, or engine), and hiding it defeats the program's core promise.
+
+\section{Harness report format (determinism runs as data)}
+Each battery run emits \texttt{det-run-\{id\}.json}: the envelope quadruple, platform list, per-deck per-artifact digest matrix, and the verdict block \{intra\_platform: pass/fail per platform, fresh\_process: ..., cross\_geometry: ..., cross\_frames: pass/floor/fail with the divergence inventory\}. Runs are append-only artifacts in CI storage; the trend job reads the last N to chart: divergence-class frequencies, time-to-green after failures, and floor-pass debt (open Target divergences by age --- the App I ``loan'' metaphor as a chart). Comparing two runs is only legal with equal envelopes (the tool refuses otherwise, same rule as the engine); the refusal message names the differing key --- the harness teaches the envelope discipline to everyone who touches it.
+
+\section{Quadruple-keying worked example}
+Why all four keys, by counterexample --- each key exists because comparing across it produced a false alarm or false comfort in the design analysis: \emph{engine version} (obvious); \emph{corpus version} (a fixture edit changes digests with zero engine change --- comparing across corpus versions once ``detected'' a phantom regression in the dry-run design review); \emph{FontSet fingerprint} (a bundled-font point release changes advances legitimately; without the key, a font update looks like an engine determinism break); \emph{tolerances/coverage versions} (report bytes embed both; a tolerance bump changes report digests while frames stay identical --- the key split lets the harness say ``frames stable, reports changed by declared tolerance rev'' instead of ``something changed''). The quadruple is the smallest set under which ``digest differs'' always means ``engine behavior differs'' --- which is the only alarm worth waking anyone for.
+
+\section{Local determinism loop (developer workflow)}
+The fast path developers actually run (\texttt{just det}): current platform only, 10$\times$ repeat + 3 fresh-process, smoke fixture set (12 decks), $\sim$90 seconds --- catches the iteration-order and uninitialized-state classes (the common ones) before CI; \texttt{just det --full} = the local platform's full battery. Habits the loop encodes: run it after touching anything in the layout/raster path (the touch map runs it in CI regardless; locally is faster feedback); on failure, the harness's first-divergence pointer plus \texttt{git stash} bisection usually beats printf (deterministic engines make ``which change'' a binary search --- the payoff of the whole program, experienced daily); never ``fix'' a local divergence by re-running until green (it's 10$\times$ for exactly that reason --- a 1-in-10 flake is a bug with a 90\% disguise). Cross-platform checks stay CI-side (developers don't own the trio) --- the loop's honest scope is stated so nobody mistakes local-green for done on geometry-affecting changes.
+
+\section{Harness CLI reference (det-tool)}
+The determinism harness's own commands (tools/, not shipped to users --- documented here because contributors drive it weekly): \texttt{det run [--platform P|--all] [--corpus SET] [--n N] [--fresh K]} (the battery; writes det-run-\{id\}.json); \texttt{det compare RUN\_A RUN\_B} (envelope-checked diff; refuses mismatched envelopes naming the key); \texttt{det bisect --deck D --good RUN --bad RUN} (walks commits between two runs' engine versions re-running the single deck --- the B.54/git-bisect marriage, automated for the one-deck case); \texttt{det inventory RUN} (the divergence inventory extractor for ledger annotations); \texttt{det floors} (current Target-floor debt chart --- the App I loan ledger as a command). Each subcommand's JSON output is schema'd (harness schemas live beside it, versioned informally --- tools get the discipline-lite tier: schemas yes, frozen catalogs no, and the tier distinction is stated so nobody cargo-cults full API ceremony onto internal tools).

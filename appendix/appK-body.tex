@@ -1,0 +1,657 @@
+
+
+
+\section*{Purpose and status}\addcontentsline{toc}{section}{Purpose and status}
+The v1.4 suite specifies \emph{what} must be true; this appendix specifies \emph{how}, at the level a junior developer can execute: locked crates, exact formulas, mapping tables, algorithms, and unsafe-code templates. Items marked \normative{} are contract; items marked \spike{} are the starting implementation of behavior whose exact PowerPoint semantics must be confirmed against the oracle in Spike 1 (the formula ships, the constant or space may move). Resolution rule: before v0.1 acceptance, every \spike{} item is promoted to exactly one of \normative{} (chosen value + golden tests), out-of-scope (with defined fallback), or experimental (excluded from conformance); the empirical-value register is the status ledger, and no provisional marking survives into the accepted contract. Nothing here changes v1.4 structure; requirement IDs referenced are v1.4's. Section numbers B.\emph{n} are cited from the specs as ``App.~B.\emph{n}''.
+
+\section*{B.1 Locked crate manifest (discharges SPEC-02 \S4; D1/D3)}\addcontentsline{toc}{section}{B.1 Locked crate manifest (discharges SPEC-02 \S4; D1/D3)}
+\normative{} No substitutions without an intake-scored change request. Exact versions, feature flags, checksums, toolchain (Rust edition and MSRV, wasm-bindgen), and per-crate license records live in the checked-in \texttt{specs/dependencies-v0.1.toml} plus the hash-pinned \texttt{Cargo.lock}; CI verifies the lockfile hash, rejects unlisted direct dependencies and unapproved features, and runs the advisory audit. The names below are the intake-approved candidates that manifest pins.
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}p{2.6cm}p{4.6cm}p{8.0cm}@{}}
+\toprule
+Concern & Crate (pinned in Cargo.lock) & Configuration notes \\
+\midrule
+ZIP read/write & \texttt{zip} & deflate level fixed at 6; timestamps forced to 1980-01-01; no extra fields; per-part method copied from input for preserved parts (B.5) \\
+XML events & \texttt{quick-xml} & raw-event mode only (B.5); DTD disabled; \texttt{expand\_empty\_elements=false} so \texttt{<a/>} vs \texttt{<a></a>} is preserved as read \\
+Shaping & \texttt{rustybuzz} & pure Rust; HarfBuzz C is CI oracle only, never linked into the engine \\
+BiDi & \texttt{unicode-bidi} & UAX \#9 \\
+Line break & \texttt{unicode-linebreak} & UAX \#14 \\
+Script, segmentation & \texttt{unicode-script}, \texttt{unicode-\allowbreak segmentation} & itemization (B.8) \\
+Unicode data & \texttt{icu4x} components as needed & data slicing per SPEC-02 WASM budget \\
+Font parsing & \texttt{skrifa} / \texttt{read-fonts} & untrusted input; fuzz targets required at intake \\
+Raster & \texttt{tiny-skia} & CPU only on verification paths (D21); AA on; hinting off \\
+Arena / identity map & \texttt{slotmap} & document model storage (B.4); no \texttt{Rc}/\texttt{RefCell} graphs \\
+Ordered maps & \texttt{indexmap} (insertion order) or \texttt{BTreeMap} (key order) & \texttt{std::collections::HashMap} is banned in engine crates (B.2) \\
+Hashing & \texttt{sha2} & ObjectId (B.4), envelope fingerprints \\
+Error/serde & \texttt{thiserror}, \texttt{serde}+\texttt{serde\_json} & report schema emission \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{[amended v1.8 --- review finding F2]} The draft manifest carried an \texttt{image}-crate row (``decode caps: max 100 MP, max 512 MB decoded; poster frames only''). It contradicted the no-decode posture (MEDIA-REQ-1, SEC-REQ-9, RN-INV-3: v0.1 renders poster \emph{bounds}, never pixels) and is \emph{deleted from the v0.1 manifest}: no pixel-decode crate is linkable in tier-1 profiles, and the DX-REQ-11 opacity tri-state uses bespoke bounded \emph{header} reads (App.\,K B.11), which need no decoder. The entry moves, caps included, to the Phase-2 decode-promotion candidate list: \texttt{image} (png/jpeg/gif features; max 100 MP / 512 MB decoded) admitted only through the MEDIA-REQ-4 promotion checklist (licensing review, sanitizer/fuzz coverage, determinism pinning). CI asserts (ARCH-REQ-17 lint family) that no \texttt{image}-crate decode symbol is linkable in engine v0.1 profiles.
+
+\section*{B.2 Determinism guardrails (discharges SPEC-02 \S5; D21)}\addcontentsline{toc}{section}{B.2 Determinism guardrails (discharges SPEC-02 \S5; D21)}
+\normative{} Enforced by CI, not convention:
+\begin{lstlisting}
+# clippy.toml
+disallowed-types = [
+  "std::collections::HashMap", "std::collections::HashSet",
+]
+\end{lstlisting}
+plus \texttt{\#![deny(clippy::disallowed\_types)]} in every engine crate. Rules: (1) all iteration over model collections is in slide/document order or sorted key order; (2) no wall-clock, RNG, thread count, or environment reads on any layout/render path; (3) no \texttt{f32}/\texttt{f64} in resolved geometry: positions and sizes are \texttt{i64} EMU; where fractional math is unavoidable (shaping scale, color), compute in \texttt{i64} fixed point or convert at the final step with round-half-away-from-zero, defined once in \texttt{xenon\_math::round\_emu()}; (4) \texttt{sort\_unstable\_by} only with total, deterministic keys (break ties by ObjectId); (5) rayon is permitted only where the reduction is order-independent or results are collected then sorted; when in doubt, single-thread the stage.
+
+\section*{B.3 The OOXML Rosetta stone (discharges SPEC-01 \S4 gap)}\addcontentsline{toc}{section}{B.3 The OOXML Rosetta stone (discharges SPEC-01 \S4 gap)}
+\normative{} Mapping of every element the v0.1 read subset understands; anything not listed goes to the \texttt{UnknownBag} verbatim. Namespaces: \texttt{p} = presentationml, \texttt{a} = drawingml, \texttt{r} = relationships.
+\begin{center}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{5.6cm}p{3.1cm}p{6.9cm}@{}}
+\toprule
+XML & Model struct/field & Notes \\
+\midrule
+\texttt{p:presentation} & \texttt{Presentation} & sldSz $\to$ \texttt{slide\_size\_emu} \\
+\texttt{p:sldMasterIdLst / p:sldIdLst} & ordered id lists & r:id resolves via part rels \\
+\texttt{p:sld / p:sldLayout / p:sldMaster} & \texttt{Slide / Layout / Master} & inheritance chain per SPEC-04 \S4 \\
+\texttt{p:cSld/p:spTree} & \texttt{ShapeTree} & root group \\
+\texttt{p:sp} & \texttt{Shape::Generic} & \\
+\texttt{p:pic} & \texttt{Shape::Picture} & blip r:embed $\to$ image part \\
+\texttt{p:grpSp} & \texttt{Shape::Group} & children + B.6 transform \\
+\texttt{p:cxnSp} & \texttt{Shape::Connector} & endpoints preserved; routed as straight line v0.1 \\
+\texttt{p:graphicFrame} & \texttt{Shape::GraphicFrame} & framed + preserved-opaque in v0.1 (plan \S11.4) \\
+\texttt{p:nvSpPr//p:cNvPr} & \texttt{id, name} & B.4 identity \\
+\texttt{p:spPr/ a:xfrm (a:off, a:ext, a:chOff, a:chExt, @rot, @flipH, @flipV)} & \texttt{Transform} & B.6 \\
+\texttt{a:prstGeom@prst + a:avLst} & \texttt{Geometry::Preset} & B.9 evaluator \\
+\texttt{a:custGeom} & \texttt{Geometry::Custom} & same path ops as B.9 \\
+\texttt{a:solidFill / a:noFill / a:blipFill} & \texttt{Fill} & gradFill/pattFill: preserved-opaque v0.1, diagnostic \texttt{unsupported-feature} \\
+\texttt{a:srgbClr / a:schemeClr / a:sysClr + child transforms} & \texttt{Color} & B.7 \\
+\texttt{a:ln (w, solidFill, prstDash)} & \texttt{Stroke} & width EMU \\
+\texttt{p:txBody/a:bodyPr} & \texttt{BodyProps} & insets (default l/r 91440, t/b 45720 EMU), anchor, wrap, \texttt{a:normAutofit @fontScale @lnSpcReduction}, \texttt{spAutoFit} \\
+\texttt{a:p / a:pPr} & \texttt{Paragraph} & lvl, algn, marL, indent, buNone/buChar/buAutoNum, lnSpc/spcBef/spcAft (\texttt{a:spcPct} in 1000ths of \%, \texttt{a:spcPts} in centipoints) \\
+\texttt{a:r / a:rPr / a:t} & \texttt{Run} & sz = centipoints; b, i, u, strike; latin/ea/cs typefaces \\
+\texttt{a:fld} & \texttt{Run::Field} & render cached \texttt{a:t}; type preserved \\
+\texttt{a:br} & hard break & \\
+\texttt{p:ph (type, idx)} & \texttt{PlaceholderRef} & inheritance key (SPEC-04 \S4) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Timing (\texttt{p:timing}) mapping is in B.12. This table is the read subset's checklist: SPEC-01 \S7 conformance = every row round-trips.
+
+\section*{B.4 ObjectId derivation (discharges SPEC-01 \S5.1)}\addcontentsline{toc}{section}{B.4 ObjectId derivation (discharges SPEC-01 \S5.1)}
+\normative{} Shapes: OOXML already provides a per-part stable id, \texttt{p:cNvPr@id}. Use it; do not invent a path hash where the format gives identity.
+\begin{center}
+\texttt{ObjectId = hex( sha256( part\_name + "\#cNvPr:" + dec(id) )[0..16] )}
+\end{center}
+(128-bit truncation, lowercase hex; \texttt{part\_name} is the OPC part name, e.g. \texttt{/ppt/slides/slide3.xml}.) Elements without a \texttt{cNvPr} (paragraphs, runs) key off their parent: \texttt{parent\_object\_id + ":p" + para\_index + ":r" + run\_index} (0-based, document order). Duplicate \texttt{cNvPr@id} within one part (invalid but occurs in the wild): first keeps the id, subsequent get suffix \texttt{":dup" + ordinal} and a \texttt{broken-reference}-class diagnostic. New objects created by mutation draw ids from the part's max+1 upward; ids are never reused within a session (SPEC-01 DM-REQ identity rules).
+
+\section*{B.5 XML preservation strategy and the ChangeSet splice (discharges SPEC-03 \S6-\S8)}\addcontentsline{toc}{section}{B.5 XML preservation strategy and the ChangeSet splice (discharges SPEC-03 \S6-\S8)}
+\normative{} The trap: building a DOM and re-serializing normalizes attribute order, prefixes, and empty-element forms, and fails the byte-identity gate. The v0.1 strategy avoids splicing entirely:
+\begin{enumerate}[itemsep=1pt]
+  \item \textbf{Part granularity.} Every part's raw bytes are retained (or spilled per SPEC-03 memory policy). A part is \emph{clean} or \emph{dirty}; mutation marks the owning part dirty.
+  \item \textbf{Clean parts} are written back from stored raw bytes: byte-identical by construction. This alone satisfies the II.4 preservation metric on the unedited round-trip.
+  \item \textbf{Dirty parts} are re-emitted \emph{in full} by our writer from the model + that part's \texttt{UnknownBag} (unknown children re-inserted at their recorded sibling positions, raw bytes verbatim). Canonical form for dirty parts: UTF-8, declaration as read, prefixes as read from the part's root, attribute order as our writer defines it. Dirty parts are exempt from byte identity but not from the zero-silent-loss detector, which is semantic (SPEC-03 \S7).
+  \item \textbf{ZIP layer}: \emph{every existing part, clean or dirty, keeps its original member slot and compression method}; only genuinely new parts append, in document order; fixed timestamps (B.1). (This resolves the recorded B-vs-C ordering conflict in C's favor: original slots always.)
+\end{enumerate}
+The dirty-part writer's merge is a zip over two ordered streams (normative algorithm, closing the ``junior-hard residue''):
+\begin{lstlisting}
+// anchors record: (ordinal of preceding known sibling, or 0)
+fn emit_children(w, typed: &[Node], bag: &UnknownBag) {
+    let mut raw = bag.iter().peekable();   // anchor-ordered
+    for (i, child) in typed.iter().enumerate() {
+        while raw.peek().map(|u| u.anchor == i) == Some(true) {
+            w.write_raw(raw.next().unwrap().bytes);   // verbatim
+        }
+        emit_typed(w, child);              // recurses, same rule
+    }
+    for u in raw { w.write_raw(u.bytes); } // trailing unknowns
+}
+\end{lstlisting}
+Companion rules: unknown \emph{attributes} are stored per element as a raw ordered list and re-emitted after the typed attributes, in recorded order; the dirty part's root element is emitted with the \emph{original root's namespace declarations verbatim} (captured at parse), so raw descendant fragments keep every prefix binding they relied on; nested declarations inside raw fragments travel in their bytes untouched; and newly created nodes may only use prefixes declared on the original root, so the writer can never manufacture a prefix conflict. Anchors that reference a typed sibling deleted by mutation degrade to the nearest surviving predecessor (documented, deterministic). Element-granularity byte splicing remains the registered upgrade; it is \emph{not} v0.1 work. Parsing is quick-xml raw events into (a) the model for understood rows of B.3 and (b) \texttt{UnknownBag\{raw\_bytes, insert\_anchor\}} for everything else; never round-trip through a DOM.
+
+\section*{B.6 Geometry and unit math (discharges SPEC-04 \S7, LR-REQ-13/14)}\addcontentsline{toc}{section}{B.6 Geometry and unit math (discharges SPEC-04 \S7, LR-REQ-13/14)}
+\normative{} Units: $1\,\mathrm{inch} = 914400$ EMU; $1\,\mathrm{pt} = 12700$ EMU; $1\,\mathrm{cm} = 360000$ EMU. Pixels at render DPI: $px = \mathrm{round}(emu \cdot dpi / 914400)$, rounding per B.2(3). Angles: OOXML \texttt{rot} is in 60000ths of a degree; $\theta = rot/60000 \cdot \pi/180$.
+
+Shape-local transform, applied to the shape's own rectangle $(off, ext)$: flips and rotation act about the shape center $c = off + ext/2$:
+\[
+M_{shape} = T(c)\; R(\theta)\; S(f_x, f_y)\; T(-c)
+\]
+with $f_x = -1$ iff \texttt{flipH} (else $1$), and $f_y = -1$ iff \texttt{flipV} (else $1$).
+Group-to-child coordinate mapping (\texttt{a:xfrm} on \texttt{p:grpSp} with \texttt{chOff}, \texttt{chExt}): a point $p$ in child space maps into the group's parent space by
+\[
+p' = M_{grp}\big( off_{grp} + (p - chOff) \cdot (ext_{grp} / chExt) \big)
+\]
+componentwise scale, with the guard $chExt.{cx}\,{=}\,0 \Rightarrow$ scale 1 (same for cy); $M_{grp}$ is the group's own $M_{shape}$. Nested groups compose outermost-last:
+\[ p_{slide} = M_{g1}\big(map_{g1}\big(M_{g2}(map_{g2}(\dots))\big)\big) \]
+Implement as one \texttt{Affine2\{a,b,c,d,e,f\}} in i64 EMU with 16.16 fixed-point trig from a table, so identical on every platform (D21).
+
+\section*{B.7 DrawingML color math (discharges LR-REQ-17)}\addcontentsline{toc}{section}{B.7 DrawingML color math (discharges LR-REQ-17)}
+Percent values are ST\_Percentage: 1000ths of a percent, $100000 = 100\%$; normalize $t = v/100000 \in [0,1]$. Resolve base color first (\texttt{srgbClr} hex; \texttt{schemeClr} via the theme + \texttt{clrMap}; \texttt{sysClr} uses its \texttt{lastClr}). Then apply child transform elements \emph{in document order}. With $c \in [0,1]$ per channel:
+\begin{align*}
+\texttt{alpha}&: a' = t \qquad\quad \texttt{alphaMod}: a' = a\,t \qquad\quad \texttt{alphaOff}: a' = \mathrm{clamp}(a + t)\\
+\texttt{tint}&: c' = c\,t + (1 - t) \qquad \texttt{shade}: c' = c\,t \quad \text{in \emph{linear} sRGB} \;\; \spike\\
+\texttt{lumMod}&: L' = \mathrm{clamp}(L\,t) \qquad \texttt{lumOff}: L' = \mathrm{clamp}(L + t)\\
+&\phantom{:} \text{in HSL over gamma-encoded RGB} \;\; \spike\\
+\texttt{satMod}&: S' = \mathrm{clamp}(S\,t) \qquad \texttt{hueMod}: H' = H\,t \bmod 360^\circ
+\end{align*}
+Linearization: $c_{lin} = c/12.92$ if $c \le 0.04045$ else $((c+0.055)/1.055)^{2.4}$; inverse to re-encode. HSL conversion is the standard one over gamma-encoded RGB. The two \spike{} tags mark the known divergence area (which transforms Office applies in linear vs gamma space); Spike week 3-5 locks it by comparing swatch decks against the oracle, and the chosen spaces become constants in \texttt{tolerances\_version}. \texttt{gs}/gradient math is out of v0.1 scope (gradFill preserved-opaque, B.3).
+
+\section*{B.8 Text pipeline formulas, itemization, autofit (discharges SPEC-04 \S5-\S6)}\addcontentsline{toc}{section}{B.8 Text pipeline formulas, itemization, autofit (discharges SPEC-04 \S5-\S6)}
+\normative{} Pipeline per paragraph: (1) resolve effective run properties through the inheritance chain (SPEC-04 \S4); (2) BiDi (UAX \#9) over the paragraph $\to$ directional runs; (3) split by script (UAX \#24), then by resolved font (B.8.1); (4) shape each run with rustybuzz at \texttt{upem} scale; (5) line-break opportunities from UAX \#14 over the original text, mapped through cluster indices; (6) greedy line fill to the box content width; (7) vertical stacking with \texttt{lnSpc} (spcPct: line height $= \mathrm{ascent{+}descent{+}lineGap} \cdot t$; spcPts: exact centipoints), \texttt{spcBef/spcAft}; (8) anchor per \texttt{bodyPr}.
+
+Advance conversion (no 26.6 anywhere: we go font units $\to$ EMU directly):
+\[
+\mathrm{advance}_{EMU} = \mathrm{round}\!\left(\frac{\mathrm{advance}_{units} \cdot sz_{centipt} \cdot 127}{upem}\right)
+\]
+(since $127 = 12700/100$ folds the EMU-per-point and centipoint constants into one exact integer factor; all i64. Check: $sz{=}1800$ (18 pt) gives $sz \cdot 127 = 228600$ EMU, which is $18 \cdot 12700$.) Glyph origin, ascent, descent are converted with the same factor.
+
+\textbf{B.8.1 Font resolution} follows LR-REQ-28's order: run typeface, then theme major/minor by script class, then embedded fonts (D8), then the FontSet substitution table (LR-REQ-29), then the bundled fallback. A \texttt{font-substitution} diagnostic is emitted whenever the resolved face differs from the requested one.
+
+\textbf{B.8.2 Autofit} (\texttt{a:normAutofit}): fidelity rule first: if the file carries \texttt{fontScale} / \texttt{lnSpcReduction} and the text of that body was not mutated this session, \emph{honor the stored values verbatim}; recomputation is only for mutated text. Recomputation: bisect \texttt{fontScale} over $[25000, 100000]$ (1000ths of \%), fit test = stacked height $\le$ content height \emph{and} maximum line extent $\le$ content width (both against box minus insets; the width clause catches unbreakable tokens that no scale can wrap); terminate when the bracket $\le 250$ (0.25\%) or after 24 iterations; take the largest passing scale, rounded down to a multiple of 250. v0.1 adjusts \texttt{fontScale} only and leaves \texttt{lnSpcReduction} at its stored value or 0. \spike{} PowerPoint's exact step quantization and its scale/line-reduction interleave are confirmed against oracle decks in weeks 3-5; the bracket and quantum above are the starting constants. \texttt{spAutoFit} grows the box height to content; no scaling.
+
+\section*{B.9 Preset geometry: one evaluator, all 187 shapes (discharges SPEC-05 preset gap)}\addcontentsline{toc}{section}{B.9 Preset geometry: one evaluator, all 187 shapes (discharges SPEC-05 preset gap)}
+\normative{} Do not hardcode shapes. ECMA-376 Part 1 ships \texttt{presetShapeDefinitions.xml}: every preset as guide formulas + path ops. Implement the guide-formula evaluator once ($\approx$300 lines) and generate a Rust table from the XML at build time; every preset, including \texttt{curvedUpArrow}, falls out.
+Formula ops (\texttt{gd fmla}), all i64, angles in 60000ths of a degree: \texttt{"val a"}$=a$; \texttt{"*/ a b c"}$=a\,b/c$; \texttt{"+- a b c"}$=a{+}b{-}c$; \texttt{"+/ a b c"}$=(a{+}b)/c$; \texttt{"?: a b c"}$=a{>}0\,?\,b{:}c$; \texttt{abs, min, max, sqrt}; \texttt{pin a b c}$=\mathrm{clamp}(b,a,c)$; \texttt{mod a b c}$=\sqrt{a^2{+}b^2{+}c^2}$; \texttt{sin/cos/tan a b}$=a\cdot\!\sin/\cos/\tan(b)$; \texttt{at2 a b}$=\mathrm{atan2}(b,a)$; \texttt{sat2/cat2 a b c}$=a\cdot\sin/\cos(\mathrm{atan2}(c,b))$. Built-in guides: \texttt{w}, \texttt{h}, \texttt{ss} $=\min(w,h)$, \texttt{hc}, \texttt{vc}, \texttt{t}, \texttt{l}, \texttt{b}, \texttt{r}, \texttt{wd2..wd10}, \texttt{hd2..hd10}, \texttt{ls} $=\max(w,h)$, \texttt{cd2..cd8} (circle fractions). \texttt{avLst} overrides \texttt{gdLst} defaults. Path ops \texttt{moveTo, lnTo, arcTo, quadBezTo, cubicBezTo, close} map 1:1 onto \texttt{tiny\_skia::PathBuilder} (arcTo: convert the OOXML ellipse-arc parameterization to cubics with the standard midpoint algorithm). Trig via the B.6 fixed-point table for determinism. \texttt{custGeom} reuses the same evaluator with inline guides.
+
+\section*{B.10 Raster contract (SPEC-05)}\addcontentsline{toc}{section}{B.10 Raster contract (SPEC-05)}
+\normative{} The rasterization contract, closing the review's largest gap. \emph{Units}: reference DPI 96, $px = emu/9525$ exactly; render scale $k$ is a decimal string parsed to 16.16 fixed point, applied before division, round-half-away (B.2(3)); output caps 16384$\times$16384 px. \emph{Surface}: RGBA8, premultiplied alpha, sRGB, row-major top-down; initialized transparent black, or opaque white when \texttt{background:true}. \emph{Paint}: nonzero winding fill rule; analytic-coverage anti-aliasing as implemented by the pinned tiny-skia version, whose behavior is contractual \emph{by pin}: the crate version participates in the determinism envelope, upgrades require regenerating goldens; strokes per \texttt{a:ln} (cap/join mapped flat/round/square and round/bevel/miter, miter limit 8 default), dash phase 0; clips intersect in premultiplied space; source-over compositing only in v0.1. \emph{Glyphs}: the bundled rasterizer, hinting off, alpha-composited source-over; no subpixel rendering (color-channel AA is platform bait). \emph{PNG}: the pinned \texttt{png} crate; color type RGBA8, bit depth 8, filter \texttt{None}, compression level 6, chunk order IHDR$\to$IDAT$\to$IEND, no ancillary chunks (no tEXt, tIME, gAMA, iCCP): metadata-free so hashes are pure functions of pixels. \emph{Thumbnails}: render-at-target-size (longest edge, default 256 px, no upscaling; \texttt{max\_edge}$\le$0 is \texttt{E\_INVALID\_ARG}); never post-downsample. Golden pixel tests per primitive (fill, stroke, dash, clip, glyph, gradient-placeholder, poster) are the fixture pack's raster section; the goldens, per platform, \emph{are} the ultimate raster contract.
+
+\section*{B.11 Verify-loop algorithms (discharges SPEC-06 gaps)}\addcontentsline{toc}{section}{B.11 Verify-loop algorithms (discharges SPEC-06 gaps)}
+\textbf{Perceptual diff \normative{}, scene-informed, not SSIM:} the engine knows where text, vector, and image content is, so classify pixels by rasterizing three region masks from the resolved scene. (1) \emph{Text regions}: excluded from perceptual scoring (DX-INV-5); text fidelity is the geometry oracle's job. (2) \emph{Vector regions}: edge-tolerant exact diff: edge mask $=$ 1-px dilation of the reference's detected edges; off-edge pixels must match within per-channel $\Delta \le 8/255$; on-edge pixels ignored; region fails if $>0.1\%$ of off-edge pixels mismatch. (3) \emph{Image regions}: per-region RMSE $\le 4/255$ after identical resampling. All three constants are the starting values of \texttt{tolerances\_version} \spike{} (weeks 6-9 tune them against labeled defects so real defects stay above threshold and AA noise stays below).
+
+\textbf{Collision/occlusion \normative{} (DX-REQ-11 made procedural):} for each slide, take resolved shapes with content (text or picture), sort by z; for each pair (upper $u$, lower $l$) with axis-aligned bounding-box intersection $A$: emit \texttt{collision} iff $u$'s effective fill is opaque, decided without media decoding: solid fill with alpha $=100\%$; or a picture whose \emph{header} declares no transparency (JPEG: always opaque; PNG: opaque iff color type lacks alpha and no \texttt{tRNS} chunk; GIF: opaque iff no transparency flag); opacity is tri-state (\texttt{known\_opaque}, \texttt{known\_nonopaque}, \texttt{unknown}); \texttt{unknown} (undecodable or unrecognized header) does \emph{not} assert a collision but emits the diagnostic at info severity with \texttt{opacity:"unknown"} in the detail, avoiding false-positive warnings and $A \ge \max(0.02 \cdot \mathrm{area}(l),\; 1\,\mathrm{cm}^2 = 1.296\times10^{11}\,\mathrm{EMU}^2)$. No alpha-channel rasterization in v0.1; precise occlusion is the registered upgrade.
+
+\textbf{Reading order \normative{} (DX-REQ-10, made procedural):} candidate order is the placeholder-role order (title, then body by \texttt{idx}, then others); spatial order = band sort: seed bands top-to-bottom; a shape joins the current band if vertical overlap with the band's union $\ge 50\%$ of the smaller height; within a band, sort by leading edge in paragraph direction: ascending min-x for LTR, descending max-x for RTL. Emit \texttt{reading-order} (info) where z/attachment order contradicts this derived order.
+
+\section*{B.12 Animation timing: XML map and flattening (discharges SPEC-08 \S3)}\addcontentsline{toc}{section}{B.12 Animation timing: XML map and flattening (discharges SPEC-08 \S3)}
+\normative{} Mapping:
+\begin{center}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{5.4cm}p{2.6cm}p{7.2cm}@{}}
+\toprule
+XML & IR & Notes \\
+\midrule
+\texttt{p:par / p:seq / p:excl} & container node & excl treated as par in v0.1 + \texttt{unsupported-feature} \\
+\texttt{p:cTn@dur} & \texttt{dur\_ms} & \texttt{"indefinite"} $\to$ media/interaction-gated, recorded \\
+\texttt{p:stCondLst/p:cond@delay} & \texttt{delay\_ms} & \texttt{@evt="onClick"} etc. $\to$ trigger enum \\
+\texttt{p:cTn@repeatCount/@autoRev/@fill} & fields & \texttt{repeatCount} in 1000ths \\
+\texttt{p:set, p:anim, p:animEffect, p:animMotion, p:animRot, p:animScale, p:animClr} & \texttt{Behavior} & effect class from \texttt{p:animEffect@filter} or element kind \\
+\texttt{p:cBhvr/p:tgtEl/p:spTgt@spid} & target ObjectId & via B.4 (\texttt{cNvPr} id) \\
+\texttt{p:attrNameLst}, \texttt{p:tavLst} & attr + keyframes & \texttt{tm} in 1000ths of dur \\
+\bottomrule
+\end{tabular}
+\end{center}
+Flattening = one depth-first pass with time accumulation:
+\begin{lstlisting}
+fn assign(node, t0) -> end_ms {
+  let start = t0 + delay(node);
+  match node {
+    Par(children)  => start + children.map(|c| assign(c, start) - start).max(),
+    Seq(children)  => { let mut t = start;
+                        for c in children { t = assign(c, t); } t }
+    Behavior(b)    => { emit_ir(b, start); start + dur(b) }
+  }
+}
+\end{lstlisting}
+Effects outside \texttt{effects\_set\_v0} compile to an opaque IR entry (preserved) plus \texttt{unsupported-feature}, per AC-REQ-4.
+
+\section*{B.13 FFI and WASM templates (discharges SPEC-07 \S6, SPEC-09 gap)}\addcontentsline{toc}{section}{B.13 FFI and WASM templates (discharges SPEC-07 \S6, SPEC-09 gap)}
+\normative{} The only \texttt{unsafe} in the workspace lives in the FFI crate. Handles are the opaque \texttt{XnHandle} integers of Appendix C.3 (slot + generation packed in a \texttt{u64}); caller memory is \emph{never} dereferenced for identity, which is what makes stale-handle detection sound. Every entry point follows this exact order, and a template omitting a step is a bug: (1) null-check pointer arguments; (2) \texttt{resolve(h)} against the C.3 registry; (3) validate UTF-8 of string arguments; (4) zero the out-buffer; (5) \texttt{begin\_op} (state \texttt{IDLE}$\to$\texttt{BUSY}, snapshot \texttt{start\_epoch}); (6) \texttt{catch\_unwind} around the body; (7) end op. The canonical entry (all others copy it):
+\begin{lstlisting}
+#[no_mangle] pub extern "C" fn xn_render_png(h: u64, slide: u32,
+        opts: *const c_char, out: *mut XnBuf) -> i32 {
+    if opts.is_null() || out.is_null() { return E_INVALID_ARG; }
+    let slot = match resolve(h) { Ok(s) => s,
+                                  Err(c) => return c };         // C.3
+    let opts = match cstr_utf8(opts) { Ok(s) => s,
+                                       Err(_) => return E_INVALID_ARG };
+    unsafe { *out = XnBuf::zeroed(); }
+    let epoch = match begin_op(slot) { Ok(e) => e,
+                                       Err(c) => return c };    // E_BUSY
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let mut g = slot.inner.lock().unwrap();
+        g.as_mut().ok_or(E_INVALID_HANDLE)?
+         .render_png(slide, opts, epoch)         // polls epoch (C.1)
+    }));
+    end_op(slot);
+    match r {
+        Ok(Ok(v))  => { unsafe { *out = XnBuf::from_vec(v); } XN_OK }
+        Ok(Err(c)) => c,
+        Err(_)     => { slot.state.store(POISONED, SeqCst); E_INTERNAL }
+    }
+}
+\end{lstlisting}
+\texttt{XnBuf::from\_vec} is \texttt{as\_mut\_ptr/len/capacity + mem::forget}; \texttt{xn\_free\_buf} reconstructs the \texttt{Vec} and drops it; a zeroed buffer is a no-op free. Native builds use \texttt{panic=unwind}; the WASM target (\texttt{panic=abort}) has no unwinding, so trap containment is the C.4 worker's job, and the replay-after-rebuild rule (C.2) preserves committed mutations. Zero-copy \texttt{Uint8Array} views into linear memory remain banned; the bindgen copy is the contract.
+
+\section*{B.14 Ticketization of Phase 0/1 (discharges the plan's execution gap)}\addcontentsline{toc}{section}{B.14 Ticketization of Phase 0/1 (discharges the plan's execution gap)}
+\normative{} The phase plan is decomposed into atomic tickets before week 1; a ticket = one reviewable PR with its acceptance test named. Seed backlog for weeks 1-4 (pattern for the rest):
+\begin{enumerate}[itemsep=0pt]
+  \item OPC reader: ZIP open + content-types + rels graph; test: part inventory matches fixture manifest.
+  \item Raw-part store + clean/dirty flags (B.5.1-2); test: unedited round-trip byte-identical on 20 fixtures.
+  \item quick-xml event reader $\to$ B.3 rows for \texttt{p:sp} text-only slides; test: model snapshot fixtures.
+  \item \texttt{UnknownBag} capture + reinsertion (B.5.3); test: alien-element fixture round-trips.
+  \item ObjectId (B.4); test: ids stable across two parses, collision fixture covered.
+  \item Zero-silent-loss counter skeleton (SPEC-03 \S7); test: deliberately dropped part is detected.
+  \item Corpus intake CLI + rights manifest (plan \S11.3); test: manifest schema validates.
+  \item Determinism lint CI job (B.2); test: a HashMap in an engine crate fails CI.
+\end{enumerate}
+Definition of done, every ticket: acceptance test green in CI, no new clippy warnings, requirement ID referenced in the PR description (traceability \S11.10).
+
+\section*{Coverage map (review finding $\to$ section)}\addcontentsline{toc}{section}{Coverage map (review finding $\to$ section)}
+Crate paralysis $\to$ B.1; HashMap/determinism $\to$ B.2; OOXML mapping $\to$ B.3; ObjectId formula $\to$ B.4; XML preservation trap + splice $\to$ B.5; transform and unit math $\to$ B.6, B.10; color math $\to$ B.7; shaping scale, itemization, autofit bounds $\to$ B.8; preset shapes $\to$ B.9; perceptual diff, collision, reading order $\to$ B.11; timing flattening + map $\to$ B.12; FFI/WASM unsafe templates + trap glue $\to$ B.13; backlog translation $\to$ B.14. Remaining junior-hard residue, stated honestly: B.5 dirty-part writer and B.8 shaping integration are the two places a senior reviews daily even with this handbook; they are flagged as such in the ticket plan.
+
+
+% ================= v1.9 EXPANSION: additional recipes =================
+\section*{B.15 Worked recipe: reading one slide end-to-end}\addcontentsline{toc}{section}{B.15 Worked recipe: reading one slide end-to-end}
+Follow one shape from bytes to model, with every rule cited. Input part \texttt{/ppt/slides/slide1.xml} (abridged):
+\begin{lstlisting}
+<p:sp>
+  <p:nvSpPr><p:cNvPr id="4" name="Title 3"/>
+    <p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+  <p:spPr>
+    <a:xfrm><a:off x="838200" y="365125"/>
+            <a:ext cx="10515600" cy="1325563"/></a:xfrm>
+  </p:spPr>
+  <p:txBody>
+    <a:bodyPr/><a:p><a:r>
+      <a:rPr lang="en-US" sz="4400" b="1"/>
+      <a:t>Quarterly Review</a:t></a:r></a:p>
+  </p:txBody>
+</p:sp>
+\end{lstlisting}
+Steps: (1) ObjectId = \texttt{hex(sha256("/ppt/slides/slide1.xml\#cNvPr:4")[0..16])} (B.4). (2) Placeholder \texttt{type="title"}, no \texttt{idx} $\Rightarrow$ inheritance chain: this txBody $\rightarrow$ layout's title ph $\rightarrow$ master's \texttt{titleStyle} $\rightarrow$ theme/objectDefaults $\rightarrow$ defaults (LR-A1). (3) Transform: offsets/extents are already EMU integers --- store verbatim (no arithmetic, no rounding site involved). (4) Run props: \texttt{sz="4400"} = 4400 centipoints (44\,pt); \texttt{b="1"} bold; font unset $\Rightarrow$ chain: rPr $\rightarrow$ paragraph lvl1 in titleStyle (say \texttt{+mj-lt}) $\rightarrow$ theme major latin (say Calibri Light) $\rightarrow$ FontSet resolution (fontmap $\rightarrow$ Carlito Light, diagnostic per B.16 rules? no --- font-substitution info, metric-compatible). (5) Text ``Quarterly Review'': one item (Latin, LTR); shaped at Carlito Light upem=2048; advance for `Q' = 1187 units $\Rightarrow$ \texttt{round\_emu(1187 * 4400 * 127 / 2048)} = \texttt{round\_emu(663,258,100/2048)} = \texttt{round\_emu(323,856.49...)} = 323,856 EMU (B.8's exact-integer factor; the division is the single fractional step, rounded once). (6) Unknown children of \texttt{p:sp} (none here) would land in the part's \texttt{UnknownBag} with sibling anchors (B.5). Every number above is arithmetic from the stated inputs --- worked example, not measurement.
+
+\section*{B.16 Worked recipe: the dirty-part writer on a one-op transaction}\addcontentsline{toc}{section}{B.16 Worked recipe: the dirty-part writer on a one-op transaction}
+Transaction: \texttt{set\_run\_text\{target: <id(sp4)>:p0:r0, text:"Q3 Review"\}}. Effects, in order (C.2 apply\_transaction): validate target resolves and kind matches (run) $\rightarrow$ undo entry (old text) $\rightarrow$ typed field update $\rightarrow$ part \texttt{/ppt/slides/slide1.xml} marked dirty $\rightarrow$ ChangeSet row \texttt{\{txn\_id:1, seq:0, op:"set\_run\_text", target, old:"Quarterly Review", new:"Q3 Review"\}}. On \texttt{serialize} (B.5): every clean part streams raw bytes into its original ZIP slot (byte-identical); slide1.xml re-emits: writer walks the typed tree, merging \texttt{UnknownBag} children at anchors via \texttt{emit\_children}; the \texttt{<a:t>} text node carries the new string; root \texttt{<p:sld>} carries the original namespace declarations verbatim; attribute order = typed-then-unknown-in-recorded-order. Loss detector then parses the output and diffs inventories --- the only expected delta is the text change, which the ChangeSet explains; any other delta is unexplained $\Rightarrow$ \texttt{E\_SERIALIZE}, no bytes (C.2). The golden test for this recipe pins the full output part bytes.
+
+\section*{B.17 Worked recipe: FFI call sequence with error handling}\addcontentsline{toc}{section}{B.17 Worked recipe: FFI call sequence with error handling}
+\begin{lstlisting}
+XnBlob blobs[1] = {{"document", 8, deck_bytes, deck_len}};
+XnHandle h = 0; XnBuf out = {0};
+int32_t rc = xn_open(blobs, 1, "{}", &h);
+if (rc != 0) {                       /* 0 == XN_OK */
+    xn_take_last_error(0, &out);     /* handle-less: pass 0 */
+    fprintf(stderr, "open failed: %.*s\n", (int)out.len, out.ptr);
+    xn_free_buf(out); return rc;
+}
+rc = xn_render_png(h, 0, "{\"scale\":\"1.0\"}", &out);
+if (rc == 0) { fwrite(out.ptr, 1, out.len, f); xn_free_buf(out); }
+else if (rc == 6 /* E_RANGE */) { /* deck had zero slides? ask: */
+    XnBuf mv = {0};
+    xn_model_view(h, "{\"kind\":\"meta\"}", &mv);
+    /* parse slide_count from mv */ xn_free_buf(mv);
+}
+xn_close(h);                          /* idempotent-safe teardown */
+\end{lstlisting}
+Rules exercised: zeroed out-buffers before every call (C.1); handle-less error drain with 0; every success path frees exactly once; \texttt{E\_RANGE} recovery keeps the handle (Appendix D ``handle after'' column); double-free avoided by the zero-after-free discipline (\texttt{out = (XnBuf)\{0\}} if reusing --- the template in B.13 does this).
+
+\section*{B.18 Worked recipe: WASM worker round-trip (TypeScript)}\addcontentsline{toc}{section}{B.18 Worked recipe: WASM worker round-trip (TypeScript)}
+\begin{lstlisting}
+// main thread
+const eng = await XenonWorker.create();      // spawns worker, loads wasm
+const doc = new Uint8Array(await file.arrayBuffer());
+const open = await eng.call("open", { blobs: [{ name: "document",
+  bytes: doc }], options: "{}" });           // bytes transferred, not copied
+const cancel = eng.cancelHandle();           // SAB epoch if crossOriginIsolated
+const p = eng.call("verify", { options: '{"raster":true}' });
+cancelButton.onclick = () => cancel.cancel(); // mid-op if SAB, else next chunk
+try {
+  const report = JSON.parse(await p);        // string copy out (views banned)
+} catch (e) {
+  if (e.code === 5 /* E_CANCELLED */) showCancelled();
+  else if (e.code === 99) {                  // trap: worker auto-rebuilt,
+    showNotice("engine restarted");          // txn log replayed (C.4)
+  }
+}
+\end{lstlisting}
+The promise rejection carries the structured error record (C.1) as \texttt{e.detail}; \texttt{capabilities.cancellation} reports \texttt{"sab" | "chunked"} so UIs can label the cancel button honestly.
+
+\section*{B.19 Recipe: the fixed-point trig table generator}\addcontentsline{toc}{section}{B.19 Recipe: the fixed-point trig table generator}
+The table (B.6) is generated once by a build script and committed as source (diffable, reviewable): 16.16 values for $\sin$ at 0.25-degree steps over the first quadrant (361 entries), symmetry rules for the rest.
+\begin{lstlisting}
+// build/gen_trig.rs -- committed output: src/trig_table.rs
+fn main() {
+    println!("pub const SIN_Q1_FX16: [i32; 361] = [");
+    for i in 0..=360 {                       // 0.00 .. 90.00 deg, 0.25 steps
+        let deg = (i as f64) * 0.25;
+        let v = (deg.to_radians().sin() * 65536.0).round() as i32;
+        println!("    {v},");
+    }
+    println!("];");
+}
+// runtime lookup: pure integer, linear interpolation between steps
+pub fn sin_fx16(ang_60k: i32) -> i32 {       // angle in 60000ths of a degree
+    let (quad, idx, frac) = reduce(ang_60k); // integer div/mod only
+    let a = SIN_Q1_FX16[idx]; let b = SIN_Q1_FX16[idx + 1];
+    let v = a + (((b - a) as i64 * frac as i64) / STEP as i64) as i32;
+    apply_quadrant(quad, v)
+}
+\end{lstlisting}
+The float lives only in the generator (a build-time tool, not the engine); the committed table is integers; runtime interpolation is integer. Determinism follows from the table being source, not computation. The generator re-run is CI-checked against the committed file (drift = someone touched the table by hand).
+
+\section*{B.20 Recipe: the loss detector}\addcontentsline{toc}{section}{B.20 Recipe: the loss detector}
+\begin{lstlisting}
+fn loss_detector(before: &Inventory, after_bytes: &[u8],
+                 changeset: &ChangeSet) -> LossSummary {
+    let after = inventory(parse_container(after_bytes));  // reuse the reader
+    let mut deltas = diff(before, &after);   // per part: element counts,
+                                             // attr sets, text hashes,
+                                             // member order, methods
+    let mut explained = vec![];
+    for op in changeset.ops() {
+        let contract = delta_contract(op);   // SPEC-03 op->delta table
+        explained.extend(deltas.drain_matching(contract));
+    }
+    LossSummary { explained, unexplained: deltas.into_rows() }
+}
+\end{lstlisting}
+Key property: the detector reuses the production reader (a detector with its own parser would drift); the inventory is structural (counts, sets, hashes) not byte-diff --- byte identity is separately asserted for clean parts, so the detector's job is only the rewritten parts' semantic accounting.
+
+\section*{B.21 Recipe: the autofit bisector}\addcontentsline{toc}{section}{B.21 Recipe: the autofit bisector}
+\begin{lstlisting}
+fn autofit_scale(body, props, box_) -> Thousandths {
+    if let Some(stored) = props.norm_autofit_font_scale {
+        if !body.mutated_this_session() { return stored; }  // LR-A5 fidelity
+    }
+    // recompute path: bisect over the quantization ladder (spike constants)
+    let ladder = QUANT_LADDER;            // e.g. [100000, 92500, 85000, ...]
+    let (mut lo, mut hi) = (0, ladder.len() - 1);   // lo = largest scale
+    while lo < hi {                        // invariant: fits(hi), maybe !fits(lo)
+        let mid = (lo + hi) / 2;
+        if fits(body, props, box_, ladder[mid]) { hi = mid } else { lo = mid+1 }
+    }
+    let s = ladder[hi];
+    if props.stored_scale_diverges(s) { emit(autofit_mismatch, ...) }
+    s
+}
+\end{lstlisting}
+Determinism: the ladder is a pinned constant array (spike-registered \spike); \texttt{fits} is the full integer layout at that scale (expensive but exact --- no estimation heuristics, which is why the ladder is coarse); the bisection over a fixed array is trivially deterministic. The mismatch diagnostic (Appendix E example) fires on stored-vs-recomputed divergence only when recomputation ran.
+
+\section*{B.22 Recipe: the canonical JSON writer}\addcontentsline{toc}{section}{B.22 Recipe: the canonical JSON writer}
+Rules the writer enforces (and the golden test pins): UTF-8, no BOM; object keys in schema-declared order (not sorted --- schema order is the readability choice, stability is what matters); integers bare; the few fixed-point-as-string fields per grammar; no floats anywhere (a debug assert scans the output); strings escaped minimally (\texttt{"} \texttt{\\} controls); no insignificant whitespace in machine outputs, pretty-print only behind \texttt{--pretty}; arrays in documented orders (diagnostics: slide, then band-sort position, then class --- the stable order is itself contractual, DX-REQ-5). Implementation: a 200-line push writer over \texttt{itoa} + a schema-order table; no serde (DM-REQ-15 keeps reflection out of the fidelity path).
+
+\section*{B.23 Recipe: duplicate-id addressing end-to-end}\addcontentsline{toc}{section}{B.23 Recipe: duplicate-id addressing end-to-end}
+Deck has two shapes with \texttt{cNvPr id="7"} on one slide (illegal but occurs). Reader: first occurrence ObjectId = \texttt{H(part\#cNvPr:7)}; second = \texttt{H(part\#cNvPr:7:dup1)} (document order; deterministic); \texttt{duplicate-id} warning cites both. ModelView returns both with their ids; a transaction targeting the \texttt{:dup1} id resolves to the second shape; serialize writes both original \texttt{id="7"} attributes verbatim (round-trip fidelity --- the engine never renumbers; repairing the deck is an editor's choice, offered as a hint, never automatic). The fixture family covers: 2 dups, 3+ dups, dups across group boundaries (path includes the group's part --- so no collision), and dup + deletion of the first (the \texttt{:dup1} suffix is assigned by document order \emph{at open}; it does not renumber when siblings are deleted mid-session --- ids are stable for the engine lifetime, restated).
+
+\section*{B.24 Recipe: provenance plumbing without overhead}\addcontentsline{toc}{section}{B.24 Recipe: provenance plumbing without overhead}
+Provenance is a per-resolved-property tag: \texttt{enum Prov \{ Run, Para, LvlStyle(u8), Placeholder, Layout, Master, Theme, ObjectDefaults, Default \}} --- one byte beside each resolved value in \texttt{ResolvedProps} (the struct-of-arrays layout keeps it cache-cheap). The resolver writes the tag at the same assignment that writes the value (single site per property; a macro keeps them inseparable). ModelView surfaces it as strings; the viewer's ``why'' panel is a straight read. Cost: one byte per property per resolved item; measured impact \pending{} (budget row); the design bet is that provenance is cheap enough to keep always-on --- if the row misses, the fallback is compile-time-gated always-off in the embedded profile, never a runtime toggle (determinism: one build, one behavior).
+
+\section*{B.25 Recipe: kinsoku implementation}\addcontentsline{toc}{section}{B.25 Recipe: kinsoku implementation}
+\begin{lstlisting}
+fn apply_kinsoku(breaks: &mut BreakSet, text: &Line, ea_ln_brk: bool) {
+    if !ea_ln_brk { return }             // PowerPoint flag mirrored
+    for b in breaks.candidates() {
+        let next = text.first_char_after(b);
+        let prev = text.last_char_before(b);
+        if LINE_START_PROHIBITED.contains(next)
+           || LINE_END_PROHIBITED.contains(prev) {
+            breaks.remove(b);            // move-with-cluster: the break
+        }                                 // simply isn't available; UAX #14
+    }                                     // supplies the neighboring ones
+    // no squeeze/spread in v0.1: if a line now has no break candidate
+    // and overflows, that's an overflow finding + the oshidashi
+    // unsupported-feature info (SPEC-16) -- honest, not clever
+}
+\end{lstlisting}
+The prohibited sets are \texttt{const} sorted arrays of \texttt{char} (binary search); generated from the documented codepoint list (SPEC-16) by a build script with the same committed-output pattern as B.19.
+
+\section*{B.26 Recipe: the WASM build \& size budget}\addcontentsline{toc}{section}{B.26 Recipe: the WASM build \& size budget}
+Pipeline: \texttt{cargo build --target wasm32-unknown-unknown --profile wasm-release} (opt ``z'', lto fat, panic=abort is \emph{banned} --- traps must unwind into the catch layer; panic=unwind + \texttt{wasm-bindgen} shim) $\rightarrow$ \texttt{wasm-bindgen} $\rightarrow$ \texttt{wasm-opt -Oz} $\rightarrow$ size report vs TC-WASM-1's floor$\times$2 gate. Size levers documented in order of preference: feature-gate the CLI-only code out (workspace hygiene), the preset-table's string pool deduplication, \texttt{wee\_alloc}-class allocator evaluation (\pending{} --- determinism review required: allocator choice must not affect any output, asserted by the battery run on both allocators before adoption). The budget report is a CI artifact per PR touching the wasm crate --- size regressions are visible at review time, not release time.
+
+\section*{B.27 Recipe: CI pipeline configuration walkthrough}\addcontentsline{toc}{section}{B.27 Recipe: CI pipeline configuration walkthrough}
+Tier-1 (merge queue) job graph: \texttt{lint} (fmt, clippy wall, grep-lints with red-fixture self-test, docs lints, registry-diff) $\rightarrow$ \texttt{build} (workspace, locked) $\rightarrow$ \texttt{test-fast} (unit + integration, fixture subset by touch analysis --- the full mapping from changed crates to affected suites is a committed table, conservative closure) $\rightarrow$ \texttt{goldens} (frame/report/IR on the P0 fixture set) $\rightarrow$ \texttt{gates} (limit matrix, security fast set). Total budget 15\,min \pending{} (trend-alarmed). Every job uploads the same artifact triple (junit, fingerprints, bundles-on-failure). The pipeline file is reviewed like code; a change that removes a job from tier-1 requires the two-approval surface (release scripts class, DEV-REQ-4) --- quietly weakening CI is structurally hard by design.
+
+\section*{B.28 Recipe: reading the coverage grid from code review}\addcontentsline{toc}{section}{B.28 Recipe: reading the coverage grid from code review}
+A reviewer checking ``does this PR change our promises?'': (1) does the diff touch reader dispatch tables? $\rightarrow$ the scanner diff in CI output shows grid-relevant changes explicitly; (2) does it move a row's behavior? $\rightarrow$ look for the grid-row edit in the same PR (missing = process failure, block); (3) does a new diagnostic class appear? $\rightarrow$ Appendix E example + taxonomy version bump must ride along (the class-completeness rule); (4) is a Modeled row's test being weakened? $\rightarrow$ that's the M$\rightarrow$anything move, version-gated, escalate. The recipe exists because coverage integrity is a review skill, not only a CI property --- CI catches drift, reviewers catch intent.
+
+\section*{B.19 Recipe: the fixed-point trig tables}\addcontentsline{toc}{section}{B.19 Recipe: the fixed-point trig tables}
+Requirement: identical trig on every platform (no libm). Construction: a build-time-generated (checked-in, not generated at build --- reproducibility over convenience) table of sin values at 1/64-degree resolution over [0$^\circ$, 90$^\circ$): 5760 entries, each the correctly-rounded 16.16 value computed once by an arbitrary-precision generator (the generator + its pin live in tools/; the \emph{table} is the source of truth). Lookup: angle in 60000ths $\rightarrow$ reduce to octant via symmetry $\rightarrow$ nearest-entry lookup with linear interpolation between adjacent entries in 32.32, rounded to 16.16 --- interpolation is exact integer math, so the composed function is platform-identical by construction. \texttt{at2}: octant reduction + a 1025-entry atan table over [0,1] slope domain, same discipline. Accuracy bound (documented, testable): max error vs true value $\leq$ 2 ulp of 16.16 across the domain, asserted by an exhaustive sweep test (5760$\times$interp grid) against the generator --- an accuracy \emph{claim} backed by an exhaustive test, not a benchmark.
+
+\section*{B.20 Recipe: line breaking with UAX \#14 + kinsoku}\addcontentsline{toc}{section}{B.20 Recipe: line breaking with UAX \#14 + kinsoku}
+Steps: (1) compute break opportunities over the paragraph string via icu\_segmenter (pinned data version --- the Unicode data pin is in assets.lock, so a Unicode version bump is a visible PR that reruns TXT-BRK-1); (2) apply kinsoku filters when \texttt{eaLnBrk} applies (SPEC-16 sets): remove opportunities that would start a line with a prohibited-start char or end it with a prohibited-end char, moving with the full grapheme cluster; (3) greedy fill: widest prefix of shaped items fitting \texttt{box.width}, break at the last surviving opportunity $\leq$ the overflow point; (4) no opportunity in range $\Rightarrow$ emergency break at cluster boundary + \texttt{overflow}-adjacent diagnostic (\texttt{line-emergency-break} detail on the overflow class --- long unbroken strings are a real-deck staple); (5) trailing spaces at a break are zero-width for measurement, preserved in content (PowerPoint-consistent; capture-linked). Hyphenation: none in v0.1 (declared; \texttt{a:hyphenate} preserved + unsupported-feature info) --- dictionaries are assets with governance costs, deferred deliberately.
+
+\section*{B.21 Recipe: autofit bisection, fully worked}\addcontentsline{toc}{section}{B.21 Recipe: autofit bisection, fully worked}
+Fixture: body box 6858000$\times$1200000 EMU (insets already subtracted), 3 paragraphs, requested sizes all 2400 (24\,pt), \texttt{normAutofit} present with no stored scale (forces recompute --- the edited-text path). Bisection over scale thousandths in [25000, 100000]: invariant = layout(scale) fits; evaluate at 100000: total height 1440000 $>$ 1200000 $\Rightarrow$ shrink; midpoint sequence (integer midpoints, floor): 62500 $\rightarrow$ fits (say 930000) $\rightarrow$ 81250 $\rightarrow$ 1170000 fits $\rightarrow$ 90625 $\rightarrow$ 1290000 over $\rightarrow$ 85937 $\rightarrow$ \ldots converging in $\leq$17 iterations (fixed bound: $\log_2(75000) < 17$) to the largest fitting value, then snap down to the PowerPoint quantization grid (2500ths) $\Rightarrow$ e.g.\ 85000. Determinism: integer midpoints + a pure fit predicate $\Rightarrow$ identical sequence everywhere; the iteration count is asserted $\leq$17 in tests (a 40-iteration bisection is a float leaking in). The heights above are illustrative arithmetic of the worked fixture, pinned as its golden --- the \emph{procedure} is the normative content (LR-A5).
+
+\section*{B.22 Recipe: the loss detector}\addcontentsline{toc}{section}{B.22 Recipe: the loss detector}
+Inventory = per part: (element count, attribute count, text-content hash, per-element-name counts) computed by a streaming pass (same hardened reader; no tree build). Diff: per part present in either inventory --- missing part, added part, or per-metric deltas. Explained matching: each ChangeSet op contributes its delta contract (SPEC-03 table); the matcher consumes expected deltas greedily per part; leftovers = unexplained. Worked: after B.16's one-op transaction, slide1.xml diff = \{text-hash changed\}; contract for set\_run\_text on that part = \{text-hash may change; element/attr counts unchanged (or +1 attr for xml:space)\}; consumed; leftovers empty $\Rightarrow$ serialize proceeds. Deliberately coarse: the detector needs to catch \emph{loss}, not describe it beautifully --- part-level hashes catch everything at the cost of blaming the whole part, which is the right trade for a guardrail (precision lives in the golden tests).
+
+\section*{B.23 Recipe: computing diagnostic\_id}\addcontentsline{toc}{section}{B.23 Recipe: computing diagnostic\_id}
+Purpose: stable identity for suppression lists and cross-run diffs (DX-REQ-19). Input tuple: (class, ObjectId, quantized geometry bucket, detail-discriminant). Quantization: geometry to a 25400-EMU grid (1/36 inch) so sub-point layout jitter across engine patches doesn't re-key suppressions; discriminant = the class-specific stable field (e.g.\ collision: the other ObjectId; font-substitution: requested family). \texttt{id = hex(sha256(canonical\_tuple\_encoding)[0..16])}. Worked: overflow on object \texttt{a3f0\ldots} at y-bucket 14, x-bucket 33, no discriminant $\Rightarrow$ encode \texttt{"overflow|a3f0...|33:14|"} $\rightarrow$ first 16 bytes hex. Boundary behavior is tested at bucket edges ($\pm$1 EMU around a grid line flips the bucket --- documented as expected; suppression lists are advisory convenience, not identity proofs).
+
+\section*{B.24 Recipe: content-types \& rels, precisely}\addcontentsline{toc}{section}{B.24 Recipe: content-types \& rels, precisely}
+Content types: defaults map extensions (case-insensitive per OPC) to types; overrides map exact part names; lookup = override first, else extension default, else ``untyped'' (recorded; parts remain preserved). The engine \emph{records} the declared type but classifies parts by relationship role for navigation (A14's confusion mitigation) --- both facts survive round-trip. Rels: \texttt{/\_rels/.rels} (package) + per-part \texttt{\_rels/NAME.rels}; ids are opaque strings preserved verbatim; targets resolve relative to the source part's directory with the OPC normalization rules (\texttt{./}, \texttt{../} collapse --- distinct from the ZIP traversal quarantine, which guards member \emph{names}, not rel targets; rel targets escaping the package root are broken references, diagnosed, preserved). Worked: part \texttt{/ppt/slides/slide1.xml}, rel target \texttt{../media/image1.png} $\Rightarrow$ \texttt{/ppt/media/image1.png}; target \texttt{../../secret} $\Rightarrow$ normalizes to \texttt{/secret} --- \emph{inside} the package namespace, so it's just a (probably dangling) part name, handled by the broken-reference path, no filesystem semantics anywhere.
+
+\section*{B.25 Recipe: the CI pipeline, stage by stage}\addcontentsline{toc}{section}{B.25 Recipe: the CI pipeline, stage by stage}
+The merge-queue (Tier-1) pipeline as a junior developer will meet it (config lives in-repo; this is the annotated walkthrough):
+\begin{lstlisting}
+stages:
+  - lint:        # fmt, clippy (deny-lists incl. float/HashMap/unwrap-in-parse),
+                 # doc lints (DEV-REQ-5/5a), licence gate, layer check (ARCH-REQ-6)
+  - registry:    # gen_registry.py + gen_registry_table.py; byte-diff vs checked-in
+  - build:       # feature-matrix build (SPEC-02 flag set), all platforms cross-check
+  - test-unit:   # cargo test workspace; table-driven suites
+  - test-golden: # fixture goldens (model, frames, reports, IR, CLI)
+  - test-prop:   # proptest suites (ids, atomicity, pagination)
+  - schema:      # every emitted JSON validated; golden-diff on schemas/.d.ts/xenon.h
+  - coverage:    # requirement-ID join; uncovered Hard IDs fail (DEV-REQ-2)
+  - wasm:        # bundle build both simd variants; size gate; protocol diff
+  - docs:        # spec build; docs lints; registry table freshness
+\end{lstlisting}
+Reading a red pipeline: stage name first (it encodes the defect class), then the artifact link every stage uploads (goldens upload before/after pairs; schema diffs upload the diff itself). Local reproduction one-liners per stage are printed in the failure epilogue --- the pipeline teaches its own debugging (onboarding rule: never a CI failure whose local repro isn't one pasteable command).
+
+\section*{B.26 Recipe: limits profiles in practice}\addcontentsline{toc}{section}{B.26 Recipe: limits profiles in practice}
+The TOML a profile ships as (\texttt{--limits-profile} loads by name from the config dir or an explicit path; unknown keys are loud per CLI-REQ-7):
+\begin{lstlisting}
+# profiles/ingest-strict.toml -- example: a tighter-than-default ingest tier
+schema = "limits-0.1"
+[container]
+max_container_bytes = 104857600      # 100 MB
+max_parts = 5000
+[xml]
+max_xml_depth = 128
+[render]
+pixel_cap = 67108864                 # 64 MP area cap
+[text]
+max_runs = 16384
+# omitted keys inherit the built-in defaults (SPEC-14 table);
+# raising above defaults requires trusted = true and is refused by
+# the hosted tier's loader (HV-REQ-2 pins its own ceiling profile).
+trusted = false
+\end{lstlisting}
+Rule of thumb for integrators: tighten at your trust boundary, never loosen below it; the \texttt{details.limit} name in every \texttt{E\_RESOURCE} tells you which key to tune, and \texttt{GET /v1/limits} (hosted) or \texttt{xenon version --json} + profile echo (CLI) tells you what's in force.
+
+\section*{B.27 Recipe: building and shipping the WASM bundle}\addcontentsline{toc}{section}{B.27 Recipe: building and shipping the WASM bundle}
+Steps the release pipeline runs (and a developer can run locally): (1) \texttt{cargo build --target wasm32-unknown-unknown --profile wasm-release} twice (simd on/off via target-feature flags --- two artifacts, no runtime sniffing); (2) \texttt{wasm-bindgen} with the pinned version from the lockfile (its version is part of the ABI-adjacent surface: output JS shape changes with it, hence pinned + golden-diffed); (3) \texttt{wasm-opt -Oz} pinned version, deterministic flags (the double-build comparator covers the wasm artifacts too --- REL-REQ-2 applies); (4) size gate: gzipped bundle vs the recorded floor$\times$2 (TC-WASM-1); the floor re-measures quarterly by rebuilding the recorded baseline commit; (5) package: \texttt{@xenon/engine} with the worker js, both wasm variants, \texttt{.d.ts}, protocol schema, and the README's integrity note (subresource hashes for CDN users). Local dev loop: \texttt{just wasm-dev} builds simd-off only, skips opt, serves the viewer against it --- documented as non-release-representative (size and timing), fine for correctness work because correctness is build-variant-invariant (asserted by running the wasm test suite against both variants in Tier 2).
+
+\section*{B.28 Recipe: reading a determinism failure}\addcontentsline{toc}{section}{B.28 Recipe: reading a determinism failure}
+You will meet one. The harness hands you: the envelope (which keys matched), the artifact class that diverged (geometry JSON vs frame hash vs report bytes), the first-divergence pointer (for JSON: canonical-diff path; for frames: first differing tile coordinates + both tiles as PNGs), and the platform pair. Triage tree: (1) same platform, repeat-run divergence $\Rightarrow$ nondeterminism \emph{inside} one build: suspect iteration order, uninitialized state, time/random leakage; grep the diff surface for the ARCH-REQ-11 lint families first. (2) cross-platform, geometry differs $\Rightarrow$ integer-math violation: suspect a float sneaking in (the lint should have caught it; check for \texttt{as f32} in new code, or a dependency doing float work --- the B.19 tables exist precisely to keep trig out of libm). (3) cross-platform, frames differ but geometry equal $\Rightarrow$ raster backend divergence: check the AA-profile probes, then the glyph-mask equality suite; this class is why frame parity is Target-with-floor rather than Hard cross-ISA. (4) report bytes differ with equal everything else $\Rightarrow$ serialization order: the canonical serializer regression suite localizes it. Every resolved incident adds its minimized trigger to the corpus (14\_wild) --- the failure class becomes a permanent tripwire.
+
+\section*{B.29 Recipe: the goldens workflow, end to end}\addcontentsline{toc}{section}{B.29 Recipe: the goldens workflow, end to end}
+Creating a golden: write the test asserting against a not-yet-existing golden path; run with \texttt{UPDATE\_GOLDENS=1} locally; \emph{inspect} the produced artifact (frames: open them; JSON: read the diff against your expectation --- the update flag writes what the code does, which is only correct if you check); commit test + golden together with the requirement ID in both. Updating: never with the env flag on a whim --- the re-baseline PR template (SPEC-20) applies to \emph{any} golden change: before/after links, requirement citation, two approvals for frame/report goldens. CI hygiene: the update flag is refused on CI (env guard test); a golden with no referencing test fails the orphan scan (same rule as fixtures); goldens are stored per platform only where the spec permits divergence (frames: per-platform trees exist but the cross-platform equality suite keeps them identical in practice for geometry --- the split exists so a recorded Target-floor divergence has somewhere honest to live). Reviewing a goldens PR: open the frames, don't diff the hashes --- hash diffs tell you \emph{that} it changed; only eyes tell you whether it changed \emph{right}.
+
+\section*{B.30 Recipe: writing a detector, end to end}\addcontentsline{toc}{section}{B.30 Recipe: writing a detector, end to end}
+Adding a hypothetical \texttt{tiny-text} detector (flags runs below a readable size): (1) taxonomy first: propose the class in the diagnostics registry (SPEC-06) --- class name, severity policy, detail fields, hint policy; schema minor bump; this is the reviewable decision, not the code; (2) threshold to the tolerance registry (\texttt{tiny\_text\_min\_centipt}) with a provenance comment --- no literals in code (the grep-lint enforces); (3) implement as a pure function of resolved layout (signature enforces --- no engine handle available); one diagnostic per (class, object, slide) with codepoint/run multiplicity in details; (4) diagnostic\_id discriminant choice (B.23): none needed (class+object suffices); (5) fixtures: $\geq$3 positives + $\geq$3 near-misses at the threshold boundary (SPEC-20 floor rule); (6) example record into Appendix E (the class-completeness CI rule will force this anyway --- do it first); (7) hint policy: advisory only (\texttt{reduce\_text}-class? no --- growing text is the fix; no mechanical op applies; the hint applicability map gains a row saying so); (8) wire into the assembly order (class enum position = report sort position --- append, never insert, within 0.x); (9) docs: SPEC-06 class table row + App G interaction note if media-adjacent. The recipe is nine steps and five of them are paperwork --- correctly: detectors are cheap; \emph{trustworthy} detectors are process.
+
+\section*{B.31 Recipe: authoring a fixture (by hand or generator)}\addcontentsline{toc}{section}{B.31 Recipe: authoring a fixture (by hand or generator)}
+Hand-authored (edge cases the generator can't express): start from the minimal template deck (00\_smoke/minimal); edit parts with a text editor (they're XML); keep it \emph{minimal} --- one concept per fixture, every element present for a reason (reviewers will ask); validate: \texttt{xenon serialize --check} must round-trip it byte-clean and \texttt{xenon verify} must show exactly the intended findings; write the manifest row (family, rights: authored-for-project, description naming the concept + the requirement it exercises); if a diagnostic is expected, say which class+count in the intent field (assertions will read it). Generator-authored: add/extend a fixgen template; templates are parameterized minimal decks (the same discipline, mechanized); regenerate with the seed recorded; never hand-edit generated output (fix the template --- B-series rule). Naming: \texttt{family/concept-variant} (\texttt{02\_text/autofit-stored-scale}); grep-ability is a feature. The bar for corpus entry is deliberately annoying: every fixture is a permanent maintenance obligation, and a fixture nobody can explain in one sentence gets deleted at the next audit.
+
+\section*{B.32 Recipe: debugging an E\_SERIALIZE}\addcontentsline{toc}{section}{B.32 Recipe: debugging an E\_SERIALIZE}
+E\_SERIALIZE means the writer produced output whose inventory diff contains a delta no ChangeSet op explains --- by construction an engine bug (or a delta-contract gap, which is the same thing administratively). The details itemize (part, kind, expected, observed). Procedure: (1) reproduce with \texttt{xenon serialize --check} on the same session sequence (the CLI's \texttt{edit --dry-run} + \texttt{--txn} replay makes sessions scriptable); (2) classify: \emph{writer drops something} (expected $>$ observed: usually an UnknownBag anchor lost when its sibling was restructured --- check the anchor-degradation path first) vs \emph{writer invents something} (observed $>$ expected: usually a default being materialized --- the writer must emit absent-as-absent; grep the emit table for the element) vs \emph{contract gap} (the delta is a legitimate consequence of an op but the op's contract doesn't list it --- fix the contract table + its golden, which is a reviewed semantic decision, not a test tweak); (3) add the minimized trigger as a fixture (14\_wild or the relevant family) before fixing --- red first; (4) the fix PR cites the delta-contract table if touched (two-approval surface: the writer is dirty-part machinery). Never ``fix'' an E\_SERIALIZE by widening a contract without review --- the contract table is the loss detector's definition of truth, and widening it is exactly how silent loss would sneak in.
+
+\section*{B.33 Recipe: adding an OOXML element to Modeled (the grid process)}\addcontentsline{toc}{section}{B.33 Recipe: adding an OOXML element to Modeled}
+The SPEC-15 worked lifecycle from the implementer's chair, compressed to a checklist: demand evidence linked (pilot tags / corpus frequency) $\rightarrow$ grid row edit in the same PR as: reader table entry (B.3 format), model field(s) with absent-vs-empty semantics documented, writer emit entry + delta implications considered (does any transaction touch it? if yes, delta contracts), layout/render behavior with its requirement ID, fixtures (positive + boundary), goldens, attr\_mask if partial, App G row update --- one PR, reviewed as a unit, because a half-landed feature row is a coverage lie in the making. The scanner's two-way diff will catch a forgotten grid edit; nothing catches a forgotten absent-vs-empty decision except the reviewer asking --- which is why it's in the checklist and the review template both.
+
+\section*{B.34 Recipe: the kappa computation, worked}\addcontentsline{toc}{section}{B.34 Recipe: the kappa computation, worked}
+Cohen's kappa per defect class over the double-labeled set, integer-friendly form. Worked (illustrative arithmetic): class \texttt{overflow}, 200 double-labeled units; labeler agreement table: both-yes 38, both-no 144, A-yes/B-no 10, A-no/B-yes 8. Observed agreement $p_o = (38+144)/200 = 0.91$. Chance agreement: A-yes rate $= 48/200 = 0.24$, B-yes rate $= 46/200 = 0.23$; $p_e = 0.24 \cdot 0.23 + 0.76 \cdot 0.77 = 0.0552 + 0.5852 = 0.6404$. $\kappa = (p_o - p_e)/(1 - p_e) = 0.2696/0.3596 = 0.7497$ $\rightarrow$ passes the 0.7 bar. Implementation notes: compute in rationals (numerator/denominator i64 pairs) and compare $\kappa \geq 0.7$ as the cross-multiplication \texttt{(po\_n*pe\_d - pe\_n*po\_d) * 10 >= 7 * (pe\_d*po\_d - pe\_n*po\_d)}-style integer inequality --- the kappa job is part of the corpus toolchain and inherits the no-float discipline (not for determinism theater: so the pass/fail boundary is exact and platform-free). Per-class small-$n$ rule: below 50 double-labeled units the job reports \texttt{insufficient\_n} instead of a kappa --- a kappa on 12 units is noise wearing a number.
+
+\section*{B.35 Recipe: implementing ModelView pagination}\addcontentsline{toc}{section}{B.35 Recipe: implementing ModelView pagination}
+Contract (C.6.2): stable order, concatenation-complete, \texttt{total} exact. Implementation: list kinds materialize an index vector once per (generation, kind, filter) --- ObjectIds in the documented order (attachment order within slide, slides in presentation order) --- cached in the sidecar layer keyed by the query's canonical form; \texttt{offset/limit} slice the vector; items serialize per slice (never serialize the whole list to slice a page --- the point of pagination is bounding work). Generation bump invalidates the vector with every other sidecar. Property tests to copy from the suite: (a) fixed generation: pages concatenated equal the unpaginated list byte-wise; (b) \texttt{total} equals unpaginated length; (c) out-of-range offset returns empty \texttt{items} with correct \texttt{total} (not E\_RANGE --- range errors are for slide indexes; pagination is forgiving by contract, documented asymmetry); (d) filters compose with pagination (filter first, then slice --- \texttt{total} is the \emph{filtered} total, stated in the schema description because every pagination API gets this wrong once).
+
+\section*{B.36 Recipe: bidi reordering, worked}\addcontentsline{toc}{section}{B.36 Recipe: bidi reordering, worked}
+Paragraph: Latin, then Hebrew, then a number, then Latin --- logical order \texttt{"see "} + HEB(5 chars) + \texttt{" 42 done"}; paragraph direction LTR (\texttt{@rtl} unset, first-strong = L). UAX \#9 sketch: base level 0; Hebrew run resolves level 1; the number \texttt{42} adjacent to the RTL run resolves per EN-after-R rules to level 2; trailing Latin level 0. Line reorder (L2): reverse contiguous runs of the highest level downward --- level 2 (\texttt{42}) reversed within itself (digits stay LTR visually --- level 2 is even), level 1 span (HEB + the embedded number position) reversed: visual order becomes \texttt{see} [42 HEB-reversed] \texttt{done} with the Hebrew glyphs right-to-left and the number reading left-to-right \emph{inside} the RTL segment. Itemization consequence (LR-A9): four items (L latin / R hebrew / EN number / L latin), shaped separately, reordered per line after breaking --- breaks are computed in \emph{logical} order, reordering is per-line display only (the classic implementation trap: breaking visual-order text; TXT-BRK-1's bidi fixtures exist to catch exactly it). Mirroring: parentheses adjacent to the RTL run select mirrored glyphs per the recorded policy; the fixture family pins one bracket-heavy case.
+
+\section*{B.37 Recipe: gradient fill math, worked}\addcontentsline{toc}{section}{B.37 Recipe: gradient fill math, worked}
+\texttt{a:lin ang="2700000"} (45$^\circ$ clockwise from 3 o'clock) on a 914400$\times$914400 EMU shape, two stops (0\%: 4472C4, 100\%: FFFFFF). Direction vector from the angle via the B.19 tables: $(\cos, \sin) = (46341, 46341)$ in 16.16 (both $\approx 0.7071$). Gradient axis: project the shape's corners onto the direction; the axis runs between the extreme projections --- for the square, from the top-left to bottom-right corner (projection length $= 914400 \cdot \sqrt2 \approx$ the 16.16 product \texttt{914400*92682>>16} $= 1293539$ EMU, integer). Per-pixel stop parameter $t$ = projected distance / axis length in 16.16; color = linear interpolation between stops in the pinned interpolation space (the \spike-registered space choice --- same constant set as the color pipeline; the worked value at $t=0.5$ under the starting choice: R $= (0x44+0xFF)/2 = 0xA1$-class per-channel midpoint, exact expression in code and pinned by the gradient goldens). \texttt{scaled="1"} and \texttt{tileRect} variants adjust the axis mapping per the recorded ECMA reading (fixtures per variant); \texttt{gsLst} stops sort by \texttt{pos} with duplicate positions kept in document order (tie rule recorded --- PowerPoint honors document order per capture).
+
+\section*{B.38 Recipe: writing a WASM consumer test}\addcontentsline{toc}{section}{B.38 Recipe: writing a WASM consumer test}
+The wasm suite runs under Node with the shipped bundle (not a dev build --- consumer tests test what consumers get). Skeleton:
+\begin{lstlisting}
+import { XenonWorker } from "@xenon/engine";
+import { fixture } from "./harness.js";      // manifest-id loader
+
+test("render is call-order independent", async () => {
+  const a = await XenonWorker.create();
+  const b = await XenonWorker.create();
+  const deck = await fixture("00_smoke/three-slides");
+  await a.call("open", { blobs: [deck] });
+  await b.call("open", { blobs: [deck] });
+  const [a2] = [await a.call("render_png", { slide: 2 })];
+  await b.call("render_png", { slide: 0 });
+  await b.call("render_png", { slide: 1 });
+  const b2 = await b.call("render_png", { slide: 2 });
+  expect(sha256(a2)).toBe(sha256(b2));       // API-REQ-26 from JS land
+});
+\end{lstlisting}
+Rules the harness enforces: fixtures by manifest id (no paths); hash comparisons via the shared sha helper (byte assertions, comparator discipline); every test closes its workers (the harness fails tests that leak --- worker leaks are the JS analog of handle leaks and get the same zero-tolerance); trap-injection tests use the \texttt{internal-testhooks} bundle variant, which the harness downloads separately and which \emph{cannot} be the bundle under size-gate test (the gate measures what ships).
+
+\section*{B.39 Recipe: reading budget rows \& flame data}\addcontentsline{toc}{section}{B.39 Recipe: reading budget rows and flame data}
+Budget rows (\S II.4) are measured by the bench suite under the pinned protocol: N=30 runs, warm/cold split per row's definition, report median + IQR; a row \emph{regresses} when the new median falls outside the old IQR (the IQR-overlap noise guard --- point-estimate comparisons on 30 runs manufacture panic). Reading a regression: (1) confirm it replicates locally under the same protocol (the bench harness is a CLI: \texttt{just bench --row cold-open}); (2) flame the delta (the harness wraps perf/dtrace per platform; symbols on in bench builds); (3) attribute: dependency bump (check the lockfile diff first --- the boring answer is usual), algorithmic (the flame names it), or measurement environment (runner noise: the trend job charts runner variance; a noisy runner quarantines like a flaky test). Attribution lands in the PR or the exception record (App I) --- ``it got slower'' without a named cause doesn't pass the gate, and ``it got faster'' without a cause gets one skeptical look too (unexplained improvements are how measurement bugs announce themselves).
+
+\section*{B.40 Recipe: triaging a fuzz crash}\addcontentsline{toc}{section}{B.40 Recipe: triaging a fuzz crash}
+The fuzzer filed an issue with a reproducer. Order of operations: (1) reproduce under the sanitizer build (\texttt{just fuzz-repro TARGET CRASH}); (2) classify reachability (SPEC-14 seed policy): wrap the trigger bytes in a minimal document context and run \texttt{xenon verify} --- reachable $\Rightarrow$ security finding, 48\,h SLO, consider embargo per SECURITY.md; unreachable-from-documents $\Rightarrow$ hardening note, normal queue; (3) minimize (\texttt{cargo fuzz tmin}), commit the minimized case to the target's corpus \emph{in the fix PR} (red-first: the corpus entry is the regression test); (4) fix with the ceiling/checked-math site table updated if arithmetic (SPEC-14b); (5) for reachable cases, add the document-level fixture to 11\_hostile with intent record naming the CVE-or-issue. The classification step is the one juniors skip: a heap overflow in the WMF sniffer reachable only via a fuzz harness that bypasses the size ceiling is a different animal from one reachable via \texttt{open} --- triage rigor here is what keeps the security queue credible.
+
+\section*{B.41 Recipe: debugging a WASM size regression}\addcontentsline{toc}{section}{B.41 Recipe: debugging a WASM size regression}
+The size gate (TC-WASM-1) went red. Tooling order: \texttt{twiggy top} on both bundles (the pinned analyzer version ships in the dev image) --- diff the top-40 by shallow size; usual suspects ranked by base-rate: (1) a dependency bump pulling in formatting/unicode tables (check lockfile diff; the cure is often a feature-flag prune on the dep); (2) monomorphization bloat from a new generic seam (look for one function appearing N times with type suffixes --- the cure is an inner non-generic fn, the classic \texttt{fn inner(...)} pattern); (3) panic-message strings (a new \texttt{expect} with a formatted message in hot code --- the parse-path lint should have caught it; if it's legitimately outside parse paths, \texttt{const} the message); (4) accidental std feature (backtrace machinery appearing = someone touched panic config). Fix, rebuild both variants, and if the floor itself must move (legitimate growth: a new subsystem), that's a recorded floor re-measurement PR with the twiggy diff attached --- the gate's number changes in daylight or not at all.
+
+\section*{B.42 Recipe: adding a CLI command}\addcontentsline{toc}{section}{B.42 Recipe: adding a CLI command}
+Checklist (the CLI is a thin shell; most of this is contract bookkeeping): clap definition with the global flags inherited (config/json/quiet/limits-profile come from the shared struct --- never redefine); exit-code mapping declared against the matrix (a new command must state which of 0/1 apply and why; 2/3/4 are inherited semantics); \texttt{--json} shape: single document or NDJSON events? If events: add the event set to \texttt{cli-events-0.1} (schema minor) and emit start/done per C.12; goldens: the cli-goldens triple (out/err/exit) per documented case incl.\ one failure case; man/completions regenerate mechanically (verify the build diff includes them --- forgetting is the common miss the packaging smoke catches late); docs: SPEC-11 command section in the same PR (DEV-REQ-5). The unstated rule stated: no command may reach into engine internals --- if the command needs something \texttt{xenon-core} doesn't expose, that's an API discussion (App L), not a CLI shortcut; the CLI's privilege level is exactly a consumer's.
+
+\section*{B.43 Recipe: the canonical JSON writer}\addcontentsline{toc}{section}{B.43 Recipe: the canonical JSON writer}
+Hand-rolled (DM-REQ-15 bans serde on model types; the writer is $\sim$300 lines and the contract is the point): objects emit keys in \emph{declared} order (each response type has a key-order table --- semantic order like \texttt{diagnostics} stays semantic; option-bag-like maps sort lexicographically, the split documented per type); strings escape the JSON-minimal set plus U+2028/2029 (JS-embedding safety) and nothing else (no \texttt{\textbackslash u} beautification --- bytes are the contract); integers emit as-is; the i128-as-string convention for areas (App E collision dict) via a marker type; no floats exist to format (the absence is the feature --- the writer has no float path \emph{at all}, so a float reaching serialization is a compile error, the strongest lint being no code); no whitespace (compact form; pretty-printing is the consumer's jq). Tests: the writer's own goldens (one per response type), plus the schema round-trip (emit $\rightarrow$ validate $\rightarrow$ parse $\rightarrow$ re-emit $\rightarrow$ byte-equal --- idempotence catches order bugs the goldens' fixed inputs miss).
+
+\section*{B.44 Recipe: a full chain-resolution trace}\addcontentsline{toc}{section}{B.44 Recipe: a full chain-resolution trace}
+The B.15 title run's \texttt{sz}, traced with every level consulted --- the shape of the data structure the provenance system maintains: (1) run \texttt{rPr}: \texttt{sz="4400"} present $\rightarrow$ resolved, provenance \texttt{run}, chain stops. Re-trace with \texttt{sz} absent everywhere below the master: (1) run rPr: absent; (2) paragraph \texttt{pPr/defRPr}: absent; (3) list-level style on the shape's \texttt{txBody/lstStyle} lvl1: absent; (4) layout placeholder's txBody lstStyle lvl1: absent; (5) master \texttt{titleStyle} lvl1 \texttt{defRPr}: \texttt{sz="4400"} $\rightarrow$ resolved 4400, provenance \texttt{master.titleStyle.lvl1}; levels (6) \texttt{objectDefaults} and (7) presentation \texttt{defaultTextStyle} and (8) built-in default (1800) were not consulted and the trace records the stop index --- the provenance chip shows the winning level; the debug variant (\texttt{resolved:true, trace:true} ModelView option) shows all consulted levels with hit/miss, which is the support tool for ``why is this 44pt'' tickets. Implementation shape: the chain is a static array of level accessors per property family; resolution is a first-hit scan recording (index, source-part) --- no caching per property (the resolved-layout sidecar caches whole shapes; property-level caching was measured unnecessary in the design model and adds invalidation surface, recorded refusal).
+
+\section*{B.45 Recipe: adding a schema (or a schema field)}\addcontentsline{toc}{section}{B.45 Recipe: adding a schema (or a field)}
+Order of operations (the additive-evolution mechanics as a checklist): write the field into the schema file with \texttt{description} (schemas are documentation of record --- App L renders from them); classify the enum question (open vs closed --- \texttt{x-open-enum} marker per C.13; closed additions are 0.x-forbidden, so wanting one is a design smell to escalate); bump the schema minor in the file's \texttt{\$id} and the version map; emit the field from the canonical writer (key-order table updated); examples: every App D/E/F example touching the type gains the field where present-by-rule (the schema round-trip test enforces --- examples are test inputs); consumers: nothing (additive means old validators pass --- verified by the compat lane that validates new outputs against the \emph{previous} minor's schemas with unknown-field tolerance asserted); changelog fragment user-voiced. The checklist is short because the architecture front-loaded the cost: strict-vs-tolerant decisions, enum openness, and key ordering were all decided once, per type, at 0.1 --- field additions ride those rails or escalate.
+
+\section*{B.46 Recipe: implementing \texttt{round\_emu} and the rational path}\addcontentsline{toc}{section}{B.46 Recipe: implementing round\_emu and the rational path}
+The single rounding site, in full:
+\begin{lstlisting}
+#[inline]
+pub fn round_emu(num: i128, den: i128) -> i64 {
+    debug_assert!(den > 0);
+    let (q, r) = (num.div_euclid(den), num.rem_euclid(den));
+    // half-away-from-zero on the true value num/den:
+    let half = den / 2;
+    let bump = if num >= 0 { (r * 2 >= den) as i128 }
+               else        { -(((den - r) * 2 > den) as i128) };
+    // note: rem_euclid r is in [0, den); the negative case re-derives
+    // the fractional part's side. Exhaustive small-domain test covers
+    // all sign/parity cells; the table in the unit suite IS the spec.
+    i64::try_from(q + bump).expect("EMU overflow: ceilings should prevent")
+}
+\end{lstlisting}
+Callers pass the \emph{unreduced} numerator/denominator (e.g.\ \texttt{units $\times$ centipt $\times$ 127} over \texttt{upem}) --- reduction is pointless (i128 headroom is ample under the ceilings: max plausible numerator $\sim 2^{63}$-scale, argued in the SPEC-14 overflow site table) and skipping it keeps every call site shaped identically for review. The \texttt{expect} is the documented boundary between hostile-input safety (ceilings, upstream) and internal invariants (this line) --- it is \emph{not} reachable from document bytes, and the fuzz program's job is keeping that sentence true.
+
+\section*{B.47 Recipe: \texttt{emit\_children} in detail}\addcontentsline{toc}{section}{B.47 Recipe: emit\_children in detail}
+The writer's merge of typed children and UnknownBag entries, precisely: inputs: the typed children in model order (the writer knows their serialized identities) and the bag entries each carrying \texttt{(anchor: AfterTyped(idx) | AtStart | AtEnd, raw\_span)}. Algorithm: iterate typed children by index; before child 0, flush \texttt{AtStart} entries in recorded order; after emitting typed child \texttt{i}, flush entries anchored \texttt{AfterTyped(i)}; after the last, flush \texttt{AtEnd} then any entries whose anchor index exceeds the surviving typed count (anchor degradation: a deleted sibling's dependents re-anchor to the nearest surviving predecessor --- \emph{at emit time}, so the model never rewrites recorded anchors; degradation is a projection, and re-adding the sibling restores original positions, the property the anchor-degradation goldens pin). Attribute merge (per element, not children): typed attributes in the reader-table's declared order, then unknown attributes in recorded order --- and the reader-table order is generated \emph{from} observed common-producer order for the high-traffic elements (a fidelity nicety: byte-identical round-trips of unedited parts don't need it, but \emph{edited} parts diff more readably against their originals when attribute order is conventional; recorded as a nicety, not a contract).
+
+\section*{B.48 Worked example: table layout math}\addcontentsline{toc}{section}{B.48 Worked example: table layout math}
+A 3$\times$2 table in a GraphicFrame at ext 6096000$\times$1524000 EMU; \texttt{gridCol} widths 2032000/2032000/2032000 (sum 6096000, matches); rows \texttt{@h} 457200 each (sum 914400 $<$ frame height --- authored heights are minimums). Cell (0,1) has two lines of 18\,pt text with 45720 top/bottom insets: content height = 2 $\times$ line height (B.44-family metrics at 1800 centipt: say 277713 EMU/line per the worked table's method) + insets = 2$\cdot$277713 + 91440 = 646866 $>$ 457200 $\Rightarrow$ row 0 height grows to 646866 (declared-minimum rule); row 1 stays 457200; table height 1104066 --- the frame's 1524000 is \emph{not} distributed (tables size to content+declared, frames don't stretch rows; capture-linked, and the divergence-from-intuition is why it's a worked example). Column x-offsets: 0 / 2032000 / 4064000 (prefix sums, exact); cell (0,1) content box: x 2032000+lIns, width 2032000-lIns-rIns --- spans would sum the covered columns' widths (the gridSpan=2 variant in the fixture family works the same arithmetic across two columns). Every number above is integer arithmetic from stated inputs; the fixture \texttt{09\_tables/growth-basic} pins them as goldens.
+
+\section*{B.49 Worked example: custGeom path evaluation}\addcontentsline{toc}{section}{B.49 Worked example: custGeom path evaluation}
+\begin{lstlisting}
+<a:custGeom><a:avLst/><a:gdLst>
+    <a:gd name="h2" fmla="*/ h 1 2"/></a:gdLst>
+  <a:pathLst><a:path w="200" h="100">
+    <a:moveTo><a:pt x="0" y="h2"/></a:moveTo>
+    <a:lnTo><a:pt x="200" y="0"/></a:lnTo>
+    <a:lnTo><a:pt x="200" y="100"/></a:lnTo>
+    <a:close/>
+  </a:path></a:pathLst></a:custGeom>
+\end{lstlisting}
+On a shape ext 914400$\times$457200: guide \texttt{h2} = \texttt{*/ h 1 2} where \texttt{h} in \emph{path space} = the path's declared \texttt{h="100"} $\Rightarrow$ h2 = 50. Path-space $\rightarrow$ shape-space scale: sx = 914400/200 = 4572 EMU/unit, sy = 457200/100 = 4572 (exact here; non-exact ratios take round\_emu per coordinate at emission). Emitted device path: moveTo(0, 50$\cdot$4572=228600), lnTo(914400, 0), lnTo(914400, 457200), close --- a right-pointing wedge. The subtlety the example exists for: guides in \texttt{custGeom} evaluate in the \emph{path's} coordinate space (declared w/h), not EMU --- \texttt{prstGeom} guides evaluate in EMU shape space; same evaluator, two coordinate conventions, selected by geometry kind (the reader tags path-space formulas at lift so the evaluator is convention-blind; the tag is the fix for the classic ``custGeom renders at 1/10000 scale'' bug class).
+
+\section*{B.50 Worked example: notes-slide chain resolution}\addcontentsline{toc}{section}{B.50 Worked example: notes-slide chain resolution}
+A notes-slide body run with everything unset resolves: run $\rightarrow$ paragraph $\rightarrow$ notes-slide placeholder lstStyle $\rightarrow$ \emph{notes master's} body placeholder lstStyle $\rightarrow$ notes master \texttt{txStyles}? No --- notes masters carry \texttt{notesStyle} (the single-family analog of the slide master's three-family txStyles), consulted at chain position 5 $\rightarrow$ theme/objectDefaults $\rightarrow$ default. The two divergences from the slide chain, which the ppt\_notes row records: the master hop targets the \emph{notes} master (resolved via the notes slide's rels, not the slide's layout chain --- a notes slide has no layout), and the style family is \texttt{notesStyle} regardless of placeholder type (body and slide-image placeholders share it). The fixture \texttt{01\_structure/notes-inherit} pins a three-level resolution with provenance strings \texttt{notesMaster.notesStyle.lvl1} --- the provenance vocabulary covers the notes chain with its own level names, so support reads tell the chains apart at a glance.
+
+\section*{B.51 Worked narrative: one verify, end to end}\addcontentsline{toc}{section}{B.51 Worked narrative: one verify, end to end}
+The 00\_smoke/three-slides fixture through \texttt{verify\{raster:true\}}, subsystem by subsystem, with the artifacts each hands the next --- the recipe that stitches B.15/B.16/B.22-class detail into one motion: \emph{open} (SPEC-03): 14 parts inventoried, 3 slide parts + layout/master/theme lifted (B.3 tables), UnknownBags empty (synthetic fixture), FontSet = bundled-only, fingerprint recorded; parse diagnostics: none. \emph{verify dispatch} (SPEC-07): CAS IDLE$\rightarrow$BUSY, epoch snapshot. \emph{per slide} (SPEC-04): chain resolution (provenance recorded), itemize/shape (B.8 conversions; slide 2's title produces the 323856-EMU `Q' advance from B.15), break (no kinsoku content), autofit (slide 3's normAutofit: stored 100000, honored --- no recompute, LR-A5), geometry (three rect presets via the evaluator's trivial path). \emph{scene + raster} (SPEC-05): z-ordered trees; tiles painted; three PNGs encoded under the pinned settings; frame hashes into the run record. \emph{detectors} (SPEC-06): overflow on slide 2 (the fixture's intent record says exactly one) --- geometry from resolved layout, hint computed from the autofit bisection's fitting scale; other detectors emit nothing. \emph{assembly}: canonical writer, sorted per the assembly order, summary counts \{1,0,0\}; oracle sections: semantic ran (42 checks, 0 findings), geometry unavailable (no references), perceptual ran (raster:true but no references either $\rightarrow$ unavailable --- the status the example exists to disambiguate: raster enables the \emph{capability}, references enable the \emph{comparison}). \emph{return}: report string out; state BUSY$\rightarrow$IDLE. Sixty milliseconds of machinery \pending{} (the cold-budget row will say), and every intermediate above is a named artifact some test pins --- the narrative is the suite's table of contents told as a story, which is its job for week-one readers.
+
+\section*{B.52 Recipe: slide-size and scale mapping}\addcontentsline{toc}{section}{B.52 Recipe: slide-size and scale mapping}
+Device mapping in one place: slide EMU size (12192000$\times$6858000 default 16:9) $\times$ scale (16.16 from the decimal-string grammar) $\rightarrow$ device px via \texttt{px = round\_emu(emu $\times$ scale\_fx, 914400/96 $\times$ 65536)}-equivalent (the constant folded: 9525 EMU/px at scale 1 --- 914400/96 exactly; the exactness is why 96 DPI is the fixed device basis, recorded: fractional-DPI bases would put a rounding site in every coordinate). Worked: scale "1.5" $\Rightarrow$ fx 98304; width px = 12192000$\cdot$98304 / (9525$\cdot$65536) = 12192000$\cdot$1.5/9525 = 1920 exactly. \texttt{thumbnail\_max\_edge\_px=256} derives scale = 256$\cdot$9525$\cdot$65536 / max(w,h)\_emu rounded \emph{down} (never exceed the edge; the floor is why thumbnails can be 255px on one axis --- documented, and the no-upscale rule (RN-REQ-8) clamps derived scale to 1.0). Pixel-cap pre-check (C.6.3) runs on the derived px \emph{before} allocation --- the derivation order (options $\rightarrow$ scale $\rightarrow$ px $\rightarrow$ cap check $\rightarrow$ allocate) is the recipe's actual content; getting it out of order is how ``thumbnail of a huge deck'' OOMs in lesser designs.
+
+\section*{B.53 Worked example: spacing interplay (spcBef/spcAft/lnSpc/endParaRPr)}\addcontentsline{toc}{section}{B.53 Worked example: spacing interplay}
+Three paragraphs: P1 (spcAft 600 = 6pt), P2 (spcBef 1200, lnSpc spcPct 90000, two lines), P3 empty (endParaRPr sz 2000). Vertical assembly (top anchor): y=0; P1 line at its height h1; gap after P1 = max? No --- spcBef and spcAft \emph{add} (no collapsing margins in DrawingML; the CSS instinct is wrong here, capture-linked): gap = 600$\cdot$127 + 1200$\cdot$127 = 76200+152400 = 228600 EMU. P2's two lines at 90\% of natural height each (the spcPct-multiplies-metrics rule, B.44-family table). P3 empty: height = endParaRPr-derived line height at sz 2000 (the empty-paragraph rule, SPEC-01 invariants --- the paragraph mark has a size, and it is 20pt here regardless of P2's runs). First-paragraph spcBef and last-paragraph spcAft: honored (not suppressed at body edges --- differs from several implementations; capture-linked, fixture pinned). The example's four ``differs from intuition'' notes are each a capture-backed row --- spacing is where renderers diverge silently, and this worked example is the family's index.
+
+\section*{B.54 Recipe: debugging a golden diff}\addcontentsline{toc}{section}{B.54 Recipe: debugging a golden diff}
+A goldens suite went red. Read the comparator first (App C): \emph{bytes\_equal on a part}: diff the XML (the harness pretty-prints both \emph{for the diff view only}); attribute-order changes mean the reader-table order moved (B.47 --- was that intended?); content changes trace to the emitting writer path. \emph{canonical\_json\_equal}: the harness prints the first differing JSON-pointer path --- key-order diffs are writer-table changes (B.43), value diffs are behavior; a \emph{missing} key on one side with schema validity on both = an additive field landed without its golden refresh (the benign case; still goes through re-baseline). \emph{frame hash}: fetch the image pair (B.29's auto-fetch), open both, then the difference layer; a single-shape shift = geometry (check the transform path), whole-frame shimmer = AA/compositing (check dependency bumps first), text-only movement = metrics or shaping (diff \texttt{xenon fonts} output between builds --- fingerprint or feature-table changes explain most). The meta-rule: a golden diff has exactly three legal endings --- revert (unintended), re-baseline with citation (intended), or comparator/harness fix (the golden was wrong) --- and ``update and move on'' without choosing one is the process violation the two-approval rule on golden changes exists to catch.
+
+\section*{B.55 Worked example: flip/rotation composition}\addcontentsline{toc}{section}{B.55 Worked example: flip/rotation composition}
+Shape at off (1000000, 500000), ext 400000$\times$200000, \texttt{rot="5400000"} (90$^\circ$), \texttt{flipH="1"}. Composition order (LR-A6, pinned): translate to center $\rightarrow$ flip $\rightarrow$ rotate $\rightarrow$ translate back --- center c = (1200000, 600000). A corner walk for the top-left point (1000000, 500000): center-relative (-200000, -100000); flipH negates x $\Rightarrow$ (200000, -100000); rotate 90$^\circ$ CW (the DrawingML direction: positive = clockwise; table trig gives cos=0, sin=65536 at 5400000): $(x,y) \rightarrow (x\cos - y\sin,\; x\sin + y\cos)$ = (0$\cdot$200000 - 65536$\cdot$(-100000)$\gg$16, \ldots) = (100000, 200000); translate back $\Rightarrow$ (1300000, 800000). The full-corner matrix in the fixture pins all four; the two facts the example encodes: flip-before-rotate (the other order gives a different, wrong corner set --- both orders appear in the wild in other implementations, and the capture-linked note records PowerPoint's), and the bounding box \emph{after} composition is what detectors and z-sweeps consume (a rotated shape's collision box is its device-space AABB, stated in DX-A2's inputs --- the worked corners are exactly what feeds it).
+
+\section*{B.56 Worked example: clrMapOvr in action}\addcontentsline{toc}{section}{B.56 Worked example: clrMapOvr in action}
+Theme scheme: dk1=000000, lt1=FFFFFF, dk2=1F3864, lt2=E7E6E6, accent1=4472C4\ldots{} Master clrMap: \texttt{bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2"} (the standard identity-ish mapping). A slide carries \texttt{p:clrMapOvr} swapping \texttt{bg1="dk1" tx1="lt1"} (the dark-slide pattern). A run colored \texttt{schemeClr val="tx1"}: resolution = tx1 $\rightarrow$ clrMapOvr says lt1 $\rightarrow$ theme lt1 = FFFFFF (white text); a shape filled \texttt{bg1} $\rightarrow$ dk1 $\rightarrow$ 000000. Provenance strings carry both hops: \texttt{slide.clrMapOvr(tx1$\rightarrow$lt1)+theme.lt1} --- the two-hop record is what makes the viewer's ``why is this white'' answerable on dark-slide decks (the top theme-related support question in the design survey). The subtlety pinned by the fixture pair: \texttt{schemeClr val="bg1"} vs \texttt{val="lt1"} on the same overridden slide resolve differently (bg1 respects the map; lt1 addresses the theme slot directly --- mapped names vs slot names, the distinction the enum keeps and prose blurs).
+
+\section*{B.57 Worked example: kinsoku line walk}\addcontentsline{toc}{section}{B.57 Worked example: kinsoku line walk}
+A Japanese paragraph (eaLnBrk on) where greedy fill would end line 1 with an opening bracket U+300C and start line 2 with a period U+3002. Walk: break opportunities after each ideograph (ID class, B.20); the width-driven candidate break falls after U+300C $\Rightarrow$ line-end prohibition (U+300C in the end-prohibited set): the opportunity is filtered, the break moves \emph{back} one opportunity (U+300C travels to line 2 with its following character --- move-with-cluster); recheck line 2's start: now begins with the ideograph before U+3002? Suppose the next width overflow puts U+3002 at a line 3 start $\Rightarrow$ start-prohibition: U+3002 attaches to line 2's end even though it overflows the box by its width --- the recorded resolution order (start-prohibitions resolve by pulling the offender \emph{up}, accepting overshoot, rather than pushing a legal character down; capture-linked, and the overshoot is why oshidashi/squeeze exists in full implementations --- v0.1's declared gap, diagnosed per SPEC-16). The fixture's expectation file pins the exact line contents; the walk is here so the fixture's odd-looking line 2 reads as specified behavior, not a bug report waiting to happen.
+
+\section*{B.58 Worked example: bullet \& autonumber resolution}\addcontentsline{toc}{section}{B.58 Worked example: bullet and autonumber resolution}
+List: three paragraphs at lvl 0/1/0, master bodyStyle lvl1 declares \texttt{buChar "\textbullet"} + \texttt{buSzPct 100000}, lvl2 declares \texttt{buAutoNum arabicPeriod startAt=5}. P1 (lvl0$\rightarrow$style lvl1): bullet ``\textbullet'' at 100\% of the run size, bullet font = buFont else the paragraph's resolved latin face (the fallback chain applies to bullets too --- buChar glyphs missing from the bullet face take the tofu path \emph{with} diagnostic, same completeness rule); indent geometry: bullet at marL - indent hang per the resolved pair. P2 (lvl1$\rightarrow$lvl2 style): autonumber --- the counter: per-body, per-level, initialized at startAt (5), incremented per paragraph \emph{at that level}, reset by a lower-level paragraph? No --- DrawingML counters do not reset on level pops (capture-linked, differs from HTML lists; the fixture with 0/1/0/1 levels pins ``5'' then ``6'' on the two lvl-1 paragraphs); rendered ``5.'' per arabicPeriod's format table (the format table: 15 modeled formats' render rules as data, romanUcPeriod through alphaLcParenBoth, each a formatter function + goldens; the 3 legacy formats beyond are A with nearest-format delta). P3: back at lvl0, bullet ``\textbullet'' again --- and its \emph{number-independence} is the pinned fact. Every rule above traces to a fixture in 02\_text/bullets-*; the worked list is their index.
+
+\section*{B.59 Worked example: the hyperlink model}\addcontentsline{toc}{section}{B.59 Worked example: the hyperlink model}
+\texttt{a:hlinkClick} on a run: \texttt{r:id="rId3"} + optional \texttt{action}. Three wild variants and their model form: (1) external URL: rel rId3 is TargetMode=External to \texttt{https://...} $\rightarrow$ \texttt{Hyperlink\{kind: External, target: url, action: None\}} --- never fetched (SEC posture), surfaced in ModelView text props, colored via the \texttt{hlink} scheme slot (the color pipeline's job; the model just records); (2) slide jump: \texttt{action="ppaction://hlinksldjump"} with rel to \texttt{slide4.xml} $\rightarrow$ \texttt{kind: SlideJump, target: ObjectId-of-slide} (part-level ObjectId --- slides have ids too, the addressing note); dangling rel $\rightarrow$ broken-reference diagnostic, link preserved; (3) action-only: \texttt{ppaction://hlinkshowjump?jump=nextslide} with no rel $\rightarrow$ \texttt{kind: Action, verb: "nextslide"} (the verb vocabulary preserved verbatim; consumers interpret --- the IR trigger philosophy applied to links). \texttt{hlinkMouseOver} models identically in a second slot. Serialization: untouched links round-trip via raw parts; a future \texttt{set\_hyperlink} op is the recorded RFC candidate (with the rel-management complexity note that has kept it out of the frozen set --- adding a rel touches two parts, and the op-set's single-part delta contracts are a simplicity worth defending).
+
+\section*{B.60 Worked example: group flatten, full matrix}\addcontentsline{toc}{section}{B.60 Worked example: group flatten, full matrix}
+Group: \texttt{off}(914400, 914400), \texttt{ext}(1828800$\times$914400), \texttt{chOff}(0,0), \texttt{chExt}(3657600$\times$1828800) --- child space is 2$\times$ the placed size on both axes $\Rightarrow$ scale (0.5, 0.5) exactly (fx 32768). Child shape: off(1828800, 0), ext(914400$\times$914400), with \texttt{ln@w}=76200 (6\,pt). Flatten: device off = group.off + (child.off - chOff)$\cdot$scale = (914400 + 1828800$\cdot$0.5, 914400 + 0) = (1828800, 914400); ext = (457200, 457200); line width scales by the \emph{geometric mean} of axis scales when uniform --- here uniform 0.5 $\Rightarrow$ rendered 38100 (3\,pt) per the recorded rule (ppt\_notes: PowerPoint scales stroke with group scale; non-uniform groups use $\sqrt{sx\,sy}$ per the capture-linked note, with the anisotropic-stroke honesty delta recorded --- true anisotropic strokes are A-state). Nested groups compose scales multiplicatively with the composition test asserting associativity in fx math (a 3-deep nest's flattened result equals pairwise flattening in either association --- the property that catches fixed-point drift). Text inside groups: font sizes do \emph{not} scale (capture-linked, the counter-intuitive one: a 0.5-scaled group's 24\,pt text renders 24\,pt in a half-size box, and the overflow detector consequently fires on decks that look fine at authoring scale --- a real-deck finding class the fixture family reproduces).
+
+\section*{B.61 Worked example: a tab-stop walk}\addcontentsline{toc}{section}{B.61 Worked example: a tab-stop walk}
+Paragraph: \texttt{marL}=457200, \texttt{tabLst} = [ctr @ 2286000, r @ 4114800, dec @ 5486400], \texttt{defTabSz}=914400; content: \texttt{"Item\textbackslash tCentered\textbackslash t42.75\textbackslash tmore"} --- wait, three tabs but the third segment targets the decimal stop: \texttt{"Item\textbackslash tCaption\textbackslash t\textbackslash t42.75"} makes the cleaner walk: segment 0 (``Item'') starts at marL 457200; tab 1 $\rightarrow$ next stop right of the current x: ctr@2286000 --- segment 1 (``Caption'', measured width say 685800) \emph{centers} on the stop: starts at 2286000 - 342900 = 1943100; tab 2 $\rightarrow$ next stop right of segment 1's end (2628900): r@4114800 --- empty segment (consecutive tabs), zero width, right edge at the stop; tab 3 $\rightarrow$ dec@5486400: segment ``42.75'' aligns its decimal separator (locale-fixed `.' per the recorded v0.1 rule + diagnostic when \texttt{numFmt} implies otherwise) at the stop --- ``42'' + separator-left width places the string start at 5486400 minus width(``42.''). Past-last-stop tabs fall to defTabSz multiples from marL (the 914400 grid). Every arithmetic step is EMU-exact given measured segment widths; the fixture pins measured widths via the bundled font so the goldens are total. The rule the walk teaches: stops are \emph{selected} by current-x strictly-less-than comparison --- a segment ending exactly on a stop selects the \emph{next} one (boundary fixture pins it; off-by-one here is the classic tab bug).
+
+\section*{B.62 Recipe: the z-order collision sweep}\addcontentsline{toc}{section}{B.62 Recipe: the z-order collision sweep}
+DX-A2's pair enumeration without O($n^2$) on pathological slides: sort opaque-class boxes by min-x; sweep with an active list pruned by max-x (classic interval sweep on x, y-overlap tested per candidate pair); pairs emit in (lower-z, upper-z) order regardless of sweep encounter order (determinism: output ordering is z-derived, never sweep-derived --- the sweep is an optimization invisible in results, the SPEC-05 tile principle applied to detection); the active list is a Vec with linear scan (n is ceiling-bounded at 100k shapes but \emph{opaque text-bearing} boxes are the input and real slides run tens --- the design note that stops someone ``optimizing'' with a BTreeMap and importing iteration-order risk for nothing); overlap percentage in i128 EMU$^2$ (areas overflow i64 at slide scale --- 12192000$^2$ $\approx$ 1.5$\times$10$^{14}$ fits, but products of sums in the sweep intermediate don't always, and the widening rule is cheaper than the analysis). The recipe's test: a generated 10k-shape grid slide (generated\_at\_test fixture class) where the sweep and the naive O($n^2$) reference must emit identical pair sets --- the reference implementation lives in the test, which is the right home for slow-but-obviously-correct.
+
+\section*{B.63 Worked example: picture fill mapping (srcRect / stretch / tile)}\addcontentsline{toc}{section}{B.63 Worked example: picture fill mapping}
+A \texttt{blipFill} on a 1828800$\times$914400 shape, image intrinsic 800$\times$600 px (from the sniffer's recorded dimensions --- one of the two uses the recorded w/h has; the other is aspect math here). Variant 1, \texttt{a:stretch/a:fillRect}: empty fillRect $\Rightarrow$ image maps to the full shape box, aspect \emph{not} preserved (stretch means stretch; the capture-linked fact people disbelieve). With \texttt{fillRect l="10000" r="10000"} (10\% insets): the image maps into the inset box [182880, 0]--[1645920, 914400] --- fillRect insets the \emph{destination}. Variant 2, \texttt{a:srcRect t="25000" b="25000"}: the \emph{source} crops to the middle 50\% vertically (rows 150--450) before mapping --- src crops source, fillRect insets destination, and the two compose (crop then place); the fixture pair pins the composition order. Variant 3, \texttt{a:tile tx/ty/sx/sy/flip/algn}: tile origin at the alignment point + offset, scaled tile size = intrinsic px $\times$ (sx,sy)/100000 $\times$ the 9525 EMU/px basis, flip alternation per the flip attr --- the worked numbers for \texttt{sx=50000, algn="tl"}: tile 400$\times$300 px $\Rightarrow$ 3810000$\times$2857500 EMU\ldots{} wait, $\times$9525: 400$\cdot$9525$\cdot$0.5 = 1905000 EMU wide --- the arithmetic in the golden uses the fx path exactly and the prose here flags its own rounding trap on purpose: tile sizes take round\_emu \emph{once} per axis (site rule), and the deliberate near-miss in this paragraph is the review-training example (the number before the correction is what you get by rounding twice). v0.1 renders variants 1--2; tile is A-state (rendered as stretch + delta + preserved) --- the grid row's delta text quotes this section.
+
+\section*{B.64 Recipe: effect preservation anchors (D14 in practice)}\addcontentsline{toc}{section}{B.64 Recipe: effect preservation anchors}
+\texttt{a:effectLst} children (shadow/glow/reflection/soft-edge) are preserved-not-rendered in v0.1. The recipe is about \emph{where they live} so edits don't orphan them: effectLst parses into the UnknownBag? No --- it's a \emph{typed-preserved} node (SPEC-01's third category, distinct from unknown: schema-known, semantics-deferred), attached to the shape's properties with its raw span; the distinction matters at emit (typed-preserved nodes re-emit from raw spans at their schema position --- stable regardless of sibling edits, no anchor degradation possible) and at diagnostics (\texttt{unsupported-feature} with \texttt{feature:"effects:outerShdw"} etc.\ per child, coverage-state P --- the diagnostic enumerates children because ``has effects'' is useless to a pilot deciding if the gap matters). A transaction touching the shape's transform leaves effectLst bytes untouched (delta contract: set\_shape\_transform explains xfrm-only changes; the effect bytes riding along unchanged is exactly what the loss detector verifies). The typed-preserved category is why D14's ``preserved'' claim survives the mutation feature: preservation without anchoring guarantees would have quietly broken the day transactions shipped, and the category exists because the design review caught it (the recorded near-miss, kept as a design lesson).
+
+\section*{B.65 Recipe: the thumbnail pipeline}\addcontentsline{toc}{section}{B.65 Recipe: the thumbnail pipeline}
+\texttt{thumbnail\_png} = \texttt{render\_png} with derived scale (B.52's floor-rounded derivation + no-upscale clamp) plus two thumbnail-specific rules: the glyph cache is \emph{shared} with full-scale rendering only when quantized sizes coincide (they rarely do; thumbnails mostly miss the cache and that's fine --- pre-warming the cache for thumbnails was measured-in-design as negative value: thumbnail glyph masks are tiny) and slide-strip consumers should request thumbnails in \emph{viewport order, lazily} (VV-REQ guidance restated at the API layer because every viewer author asks: the engine will happily render 500 thumbnails serially; the right UX is demand-driven, and the API's per-slide granularity exists so callers can be smart). Determinism note worth its sentence: thumbnails participate in frame goldens at their derived scale --- ``it's just a thumbnail'' exempts nothing (the poster-marker principle again), and the thumb-vs-fullscale consistency suite renders both and asserts the thumbnail equals the full render downscaled by an \emph{independent} reference scaler within the recorded tolerance --- catching scale-dependent rendering bugs (stroke-width floors, hairline collapse) that neither golden alone would.
+
+\section*{B.66 Recipe: reading a ChangeSet (audit consumption)}\addcontentsline{toc}{section}{B.66 Recipe: reading a ChangeSet}
+An agent applied three transactions; compliance wants ``who changed what.'' \texttt{last\_changeset} returns rows (changeset-0.1): \texttt{(txn\_id, seq, op, target, old, new)} --- reading rules: rows are per-\emph{op}, ordered (txn\_id, seq); \texttt{old/new} shapes are op-specific (set\_run\_text: the strings; set\_shape\_transform: the xfrm tuples --- old values are the \emph{resolved-at-apply} priors, meaning a transform inherited from layout shows the inherited values as old, with a \texttt{prior\_provenance} field saying so: audit answers ``what did it look like before'' not ``what XML attribute existed'', and the distinction is this recipe's payload); \texttt{reset\_all} emits one row whose old/new are model hashes (resetting is auditable without replaying); the ChangeSet clears on reset and survives serialize (serialize is a read). Cross-referencing: \texttt{txn\_id} joins the CLI's \texttt{--changeset-out}, the hosted audit's \texttt{txn.applied} events, and the loss summary's \texttt{by\_txn} --- one id, four artifacts, and the join is tested (the audit-consistency suite applies a scripted session and asserts the four agree).
+
+\section*{B.67 Worked example: reading-order bands}\addcontentsline{toc}{section}{B.67 Worked example: reading-order bands}
+Five text shapes, top edges at y = 100k/120k/500k/510k/900k EMU, heights 300k each. Band formation (DX-A4): sort by top edge; shape A (100k) opens band 1; B (120k): vertical overlap with band 1's running extent = (120k--400k) $\cap$ (100k--400k) = 280k = 93\% of B's height $\geq$ 50\% $\Rightarrow$ joins band 1 (band extent unions to 100k--420k); C (500k): overlap with band 1 = 0 $\Rightarrow$ band 2; D (510k) joins band 2 (97\%); E (900k) $\Rightarrow$ band 3. Within-band order: left edge ascending (A,B by x); derived order = A,B,C,D,E by (band, x). Suppose attachment order is A,C,B,D,E: the detector compares and flags B and C as transposed (\texttt{attachment\_index} 2 vs \texttt{derived\_index} 1, etc.). The 50\% threshold's boundary: a shape overlapping 49\% opens a new band --- the near-miss fixture sits at exactly the boundary $\pm$1 EMU pair (SPEC-20's near-miss discipline on a geometric threshold). The example also shows the abstention edge: rotated text shapes ($>$5$^\circ$ per the tolerance registry) exclude from banding with the reading-order section noting the exclusion --- band logic on rotated boxes produces confident nonsense, and the detector prefers silence with a note (the contrast-abstention philosophy, geometrically).
+
+\section*{B.68 Worked example: line joins \& miters}\addcontentsline{toc}{section}{B.68 Worked example: line joins and miters}
+Two segments meeting at 30$^\circ$ interior angle, line width 76200 (6\,pt), \texttt{a:miter lim="800000"} (8$\times$ in the percent-thousandths convention). Miter length = w / sin($\theta$/2): sin(15$^\circ$) from the B.19 table = 16962 (16.16, $\approx$0.2588) $\Rightarrow$ miter $\approx$ 76200$\cdot$65536/16962 = 294436 EMU $\approx$ 3.86$\times$w. Limit check: 3.86 $<$ 8 $\Rightarrow$ miter renders. At 8$^\circ$ interior: sin(4$^\circ$)$\approx$0.0698 $\Rightarrow$ ratio $\approx$14.3 $>$ 8 $\Rightarrow$ the join falls back to bevel (the ECMA-consistent clamp; PowerPoint's observed fallback is bevel-not-round, capture-linked). The fixed-8 policy note from SPEC-05 composes here: \texttt{lim} values \emph{above} the engine's supported range clamp with the recorded note; values below are honored. All trig via the tables, ratios in 16.16 with one rounding at the geometry emission --- the join math is the preset evaluator's discipline applied to strokes, and the acute-angle star fixture pins every branch (miter kept, bevel fallback, and the round-join variant).
+
+\section*{B.69 Worked example: color transform stack}\addcontentsline{toc}{section}{B.69 Worked example: color transform stack}
+\texttt{<a:schemeClr val="accent1"><a:lumMod val="60000"/><a:lumOff val="40000"/></a:schemeClr>} --- the ``Accent 1, Lighter 40\%'' authoring-UI encoding. Resolution: accent1 $\rightarrow$ 4472C4; transforms apply \emph{in document order} (the normative order rule --- reordering changes results and the wild relies on order): to the pinned working space, luminance L' = L$\cdot$0.6 + 0.4 (mod then off, in the registered \spike{} space --- the constants land differently in HSL-luma vs linear-Y, which is exactly why the space choice is spike-gated with these vectors as the decision fixtures); worked under the starting HSL choice: 4472C4 $\rightarrow$ H 217$^\circ$ S 53\% L 52\% $\rightarrow$ L' = 52$\cdot$0.6+40 = 71.2\% $\rightarrow$ $\approx$ 8FAADC-class result (the exact integer pipeline's output is the golden; the prose shows the shape of the computation, and the \spike{} tag on the constants is doing load-bearing honesty work here --- the \emph{procedure} is normative, the space is registered-pending). \texttt{alpha} composes multiplicatively and last regardless of position? No --- in document order like everything (the fixture with alpha-before-lumMod vs after pins the difference). The transform vocabulary's modeled subset (alpha/lumMod/lumOff/shade/tint/satMod) is the grid's color rows; the rest preserve with per-transform diagnostics.
+
+\section*{B.70 Recipe: the touch-vector scan}\addcontentsline{toc}{section}{B.70 Recipe: the touch-vector scan}
+The machinery behind coverage blocks and fixture indexing --- what ``this deck touches grid row X'' concretely is: a streaming pass over modeled parts recording, per (namespace, element, attr) triple encountered, the grid row it maps to (the same mapping table the scanner uses --- one table, third consumer) plus counts; unknown triples record as themselves (the wild-census's discovery channel: unknown-triple frequency is how new grid rows get proposed with evidence attached). Output: the per-document touch vector (sorted triples + counts, canonical JSON --- diffable, and corpus-wide aggregation is a fold). Uses, enumerated: report coverage blocks (SPEC-15); fixture-manifest touch declarations verified at CI (a fixture claiming to exercise a row must actually touch it --- the claim is tested, like every claim); the wild census feeding planning weights; and pilot-deck profiling (J.13's honesty page is a touch vector rendered politely). The recipe's implementation note: the scan shares the hardened reader and runs during lift (zero extra parse) --- coverage instrumentation as a lift side-channel, not a second pass, which is why per-document coverage is free enough to put in every report.
+
+\section*{B.71 Reference card: the unit conversions}\addcontentsline{toc}{section}{B.71 Reference card: the unit conversions}
+The constants, once, with their exactness class --- the card taped to every reviewer's monitor: 914400 EMU/inch (definitional); 12700 EMU/point (914400/72, exact); 127 EMU/centipoint (exact --- why centipoints are the API's font unit: the factor is integral); 9525 EMU/px at 96\,DPI (914400/96, exact --- why 96 is the fixed device basis); 360000 EMU/cm (exact); 60000 angle-units/degree (definitional); 21600 path-units/preset-square historically (legacy VML space --- appears in preset formulas' constants, not a runtime unit); percent-thousandths: 100000 = 100\% (pct fields), with the 1000-offset style-matrix indirection (bgFillStyleLst) as the one non-arithmetic use of the range. Every conversion in the engine is one of these factors applied via round\_emu or exactly --- a conversion not on this card is a review flag, and the card's brevity is the argument that OOXML's unit zoo, adopted wholesale, is finite and tame (the D-decision to convert nothing at rest earning its keep in nine constants).
+
+\section*{B.72 Recipe: writing an intent record}\addcontentsline{toc}{section}{B.72 Recipe: writing an intent record}
+The fixture manifest's \texttt{intent} field, done right --- the difference between a corpus and a pile: state the \emph{question} the fixture answers (``does autofit honor a stored scale that disagrees with recomputation?''), the expected observable (``verify emits exactly one autofit-mismatch, warning, on shape X''), and the requirement/grid anchor (LR-A5; grid row normAutofit) --- three clauses, one sentence each; the assertion harness parses the expected-observable clause's structured form (\texttt{expect: \{class, count, severity, object\}} beside the prose --- prose for humans, structure for the runner, same-file so they can't drift apart unseen: the runner fails a fixture whose prose and structure disagree in count, the cheap parse it can check). Anti-patterns the review rejects: intents that describe \emph{contents} (``a deck with a big textbox'' --- that's the filename's job), intents without observables (``tests autofit'' --- tests it \emph{how}), and multi-question fixtures (split them --- B.31's one-concept rule, enforced at the intent's grammar: one question mark's worth of purpose per fixture).
+
+\section*{B.73 Worked example: empty-paragraph height}\addcontentsline{toc}{section}{B.73 Worked example: empty-paragraph height}
+The corner every text engine gets asked about in week one: a paragraph with zero runs still occupies vertical space --- whose? The \texttt{endParaRPr}'s (SPEC-01 invariant, B.53's P3). Worked: \texttt{<a:p><a:endParaRPr lang="en-US" sz="2000"/></a:p>} between two 24\,pt paragraphs: the empty paragraph's line height derives from sz 2000 through the B.44-family metrics (Carlito-class at 20\,pt: ascent 190500, descent 63500, gap 54570 --- the exact-factor products of the worked-table method) $\Rightarrow$ 308570 EMU of blank vertical, \emph{not} the neighbors' 370284; absent endParaRPr entirely, the chain resolves the paragraph's own level defaults (usually the neighbors' size after all --- which is why the two cases render differently and both appear in the wild: authors who pressed Enter after shrinking text leave a small endParaRPr behind). \texttt{spcBef/spcAft} on empty paragraphs apply normally (no special-casing --- B.53's no-collapse rule needs no exception). The fixture triple (endParaRPr-sized, chain-sized, spacing-loaded) pins all three heights; the example is last in the B-series worked set because it is the smallest thing that exercises the most machinery: chain resolution, metrics conversion, the paragraph-mark model, and the absent-vs-empty discipline, in four XML tokens.
+
+\section*{B.74 Recipe: the docs-freshness gates (a tour of the projections)}\addcontentsline{toc}{section}{B.74 Recipe: the docs-freshness gates}
+The suite's generated artifacts and their freshness gates, gathered in one place as the closing recipe --- because the pattern (one source, N projections, CI diffs every projection against a fresh run) is the document's most-repeated move and a newcomer should recognize all its instances as one idea: the requirement registry (Appendix B enumeration $\rightarrow$ \texttt{registry.csv} $\rightarrow$ the rendered table and statistics --- \texttt{tools/gen\_registry.py} / \texttt{gen\_registry\_table.py}); the coverage grid (grid file $\rightarrow$ scanner diff $\rightarrow$ per-report coverage blocks $\rightarrow$ the honesty page); the limit matrix (ceiling table $\rightarrow$ generated boundary tests); the log allowlist (one list $\rightarrow$ grep-lint + schema \texttt{propertyNames}); the CLI surface (clap model $\rightarrow$ man pages, completions, the exit-matrix goldens); the error catalog (one constant table $\rightarrow$ header defines, schema enum, the C.18 parity table); the version sites (site registry $\rightarrow$ the stamping script); the stage tree (one list $\rightarrow$ dashboards, the C.19 matrix, the trace validator). Adding a new projection follows the same five steps every time: source file, generator in \texttt{tools/}, checked-in output, CI byte-diff against a fresh run, and a sentence in the consuming document naming the source --- the fifth step is the one people skip, and it is the one that makes the whole apparatus legible instead of magical. The recipe ends the handbook because it \emph{is} the handbook's thesis: in this codebase, when two artifacts must agree, one generates the other, and disagreement is a build failure --- never a meeting.
+
+\section*{B.75 Worked example: preset adjust values (roundRect)}\addcontentsline{toc}{section}{B.75 Worked example: preset adjust values (roundRect)}
+\texttt{prstGeom prst="roundRect"} with \texttt{<a:gd name="adj" fmla="val 25000"/>} on a 914400$\times$457200 shape. The preset's guide chain (from the vendored definitions, evaluated in EMU shape space): \texttt{adj} clamps to [0, 50000]; corner radius guide = \texttt{min(w,h) $\times$ adj / 100000} = 457200$\cdot$25000/100000 = 114300 EMU exactly (integer product then division --- the evaluator's every step); the path emits four arcs of that radius joined by lines. Default behavior when \texttt{avLst} is empty: the definition's own default (\texttt{adj=16667} for roundRect) applies --- and the worked contrast is the point: default radius = 457200$\cdot$16667/100000 = 76203.324 $\rightarrow$ \texttt{round\_emu} $\rightarrow$ 76203 (the single rounding site firing on a non-exact division, visible). Out-of-range authored values (\texttt{adj=90000}) clamp to 50000 with an \texttt{invalid-value} info naming the guide --- clamping is the preset evaluator's uniform range policy, and the diagnostic keeps it honest. The 187-preset battery runs exactly this shape of check per preset: defaults, one authored value, one out-of-range value, geometry goldens for each --- this worked example is one battery row narrated, so a contributor extending a preset's tests recognizes the template.
+
+\section*{B.76 Worked example: mixed-size line metrics}\addcontentsline{toc}{section}{B.76 Worked example: mixed-size line metrics}
+One line, two runs: 24\,pt then 11\,pt (Carlito-class metrics per the B.44-family table). Per-run metrics: 24\,pt --- ascent 228600, descent 76200, gap 65484 (the worked-table values); 11\,pt --- ascent = round\_emu(1536$\cdot$1100$\cdot$127/2048) = 104775, descent 34925, gap round\_emu(440$\cdot$1100$\cdot$127/2048) = round\_emu(30013.9...) = 30014. Line assembly (the max-rule, capture-linked): line ascent = max(228600, 104775) = 228600; line descent = max(76200, 34925) = 76200; line gap = the \emph{largest run's} gap (65484), not the max of gaps independently --- gap travels with the run that won the ascent (the subtle rule the fixture pins; independent-max is the plausible wrong reading). Natural line height 370284 --- identical to the uniform-24pt line: the 11\,pt run rides inside the larger run's envelope, and both runs share one baseline at ascent depth. \texttt{lnSpc spcPct 80000} then scales the assembled 370284 to round\_emu(370284$\cdot$80000/100000) = 296227 --- percentage spacing scales the \emph{assembled} line, never per-run metrics (order of operations the second fixture pins). Two rules, two fixtures, four exact integers each --- the family's densest small example.

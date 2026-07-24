@@ -1,0 +1,202 @@
+\chapter{Glossary}
+
+\begin{longtable}{L{4.0cm} L{10.2cm}}
+\toprule
+\textbf{Term} & \textbf{Definition (project-specific)} \\
+\midrule
+Adjudicated label & A defect label finalized by the test lead after two independent labellers disagreed (CORPUS-REQ-5); the sole ground truth for recall/FP. \\
+Appendix-D code & One of the eleven permanent \texttt{E\_*} error codes (API-REQ-25). \\
+Autofit & OOXML text-body sizing behavior; stored \texttt{fontScale} honored verbatim for unmutated text; recomputation by integer bisection over $[25000,100000]$, bracket 250, $\leq$24 iterations (LR-A5, App.\,K B.8.2). \\
+ChangeSet & The record of every mutation the model performed, at (part, node-path) granularity (IO-REQ-22); the loss detector's ``explanation'' source. \\
+Coverage grid & The SPEC-15 matrix mapping every OOXML construct to Modeled / Preserved-opaque / Approximated / Unsupported-diagnosed / Rejected. \\
+Corpus version & The versioned unit of fixtures + manifests + labels + guidelines (CORPUS-REQ-7); all metrics cite one. \\
+Determinism quadruple & (document, engine version, platform, font set) --- the tuple within which bit-stability is promised (D21). \\
+Diagnostic & One machine-readable finding in the report: class, severity, ObjectId, EMU geometry, message, optional hint. \\
+EMU & English Metric Unit; $914{,}400$ per inch; the engine's universal integer length. \\
+Engine-only FontSet & The bundled metric-compatible font set used for conformance runs; host fonts excluded (FONT-REQ-1). \\
+Evidence ledger & The per-gate record of metrics, artifact hashes, results, and sign-offs (Appendix I). \\
+Explained delta & A byte difference between input and output covered by a ChangeSet record; the only permitted kind (IO-A4). \\
+Fidelity report & The versioned JSON the verify loop emits (SPEC-06); the product's moat artifact. \\
+FontSet fingerprint & SHA-256 over the ordered font binaries + metadata (LR-REQ-26); part of the determinism quadruple. \\
+Frame hash & SHA-256 of encoded PNG bytes per slide (DET-REQ-8). \\
+Geometry fingerprint & Canonical serialized resolved geometry, hashed; the cross-platform determinism comparand (DET-REQ-3). \\
+Hard gate & A \S II.4 metric whose failure blocks release absolutely (vs Target, which has a floor and review path). \\
+Hint & A machine-actionable repair suggestion attached to a diagnostic (DX-REQ-12/18); never applied by M5. \\
+IR & The compiled animation timeline (SPEC-08); versioned; serialization byte-stable. \\
+Kinsoku & CJK line-breaking prohibition rules (LR-REQ-7a). \\
+LossReport & The detector's categorized output: explained vs unexplained deltas (IO-A4). \\
+ModelView & The read-API JSON projection of the document model (API-REQ-4/5). \\
+ObjectId & 128-bit stable identity derived from source bytes: sha256-truncated over the part name + \texttt{cNvPr} id (or parent-relative \texttt{:p/:r} keys); lowercase hex in every JSON surface (DM-A1, App.\,K B.4); never allocation-ordered. \\
+OPC / Part & Open Packaging Conventions; a part is one file inside the package. \\
+Oracle & A reference the harness scores against: semantic (loss), geometry (positions/breaks), perceptual (pixels with per-class tolerances). \\
+Poisoned handle & An engine handle invalidated by a trap/internal error; all further ops return E\_INVALID\_HANDLE (API-REQ-24). \\
+Preserved-opaque & Carried verbatim, round-trips byte-identically, not interpreted (grid state). \\
+Quarantined name & An invalid OPC part name kept for round-trip but never used as a path (SEC-REQ-3). \\
+Sidecar & The preservation store for content the typed model doesn't lift, with owner anchors and invalidation rules (DM-REQ-11/16). \\
+Streaming trigger & The condition ($>$200 slides or $>$25\% memory ceiling) switching to per-slide materialization (IO-A5). \\
+Supported subset & The features v0.1 claims to render --- exactly the grid's Modeled rows. \\
+Target (metric class) & A \S II.4 metric with a target value and a floor; floor breach fires \S III.3 rules. \\
+Trace id & Random per-operation id joining logs/bundles/audits without content (OBS-REQ-4). \\
+Transaction & The atomic validated mutation unit (\texttt{apply\_transaction}); all ops apply or none (DM-REQ-18, App.\,L C.2). \\
+Diagnostic id & 128-bit stable public identity of a finding: sha256-truncated over (class, object id, 1000-EMU-quantized geometry) (DX-REQ-19). \\
+Epoch (cancellation) & The monotone counter outside the engine that operations snapshot and poll; increment = cancel (App.\,L C.1). \\
+Dirty part & A part whose owning content was mutated; re-emitted in full by the anchor-merge writer; clean parts write back raw bytes (App.\,K B.5). \\
+Unexplained delta & A byte difference with no covering ChangeSet record; count $>$ 0 = zero-silent-loss failure. \\
+Verbatim-unless-changed & The write-path law: unedited parts emit original bytes (IO-REQ-6). \\
+Whitelist (mutation) & The frozen v0.1 transaction op set: \texttt{set\_run\_text}, \texttt{set\_shape\_transform}, \texttt{reset\_all} (DM-REQ-17, App.\,L C.2). \\
+Zero silent loss & The Hard gate: every content difference is reported; silence is the failure. \\
+\bottomrule
+\end{longtable}
+
+\section{Extended glossary (v1.9)}
+\begin{longtable}{L{3.6cm} L{9.8cm}}
+\toprule
+\textbf{Term} & \textbf{Definition} \\
+\midrule
+\endhead
+Anchor (UnknownBag) & The recorded position of an unknown XML node relative to its typed siblings, used by \texttt{emit\_children} to reinsert it; degrades to nearest surviving predecessor on sibling deletion (App.\,K B.5). \\
+Attachment (blob) & A named byte input to \texttt{open} per the API-REQ-28 grammar; roles: document, font, reference. \\
+Band sort & The DX-REQ-10 reading-order derivation: top-to-bottom bands via the 50\%-vertical-overlap rule, then leading-edge order within a band. \\
+Capability parity & The binding-parity standard: every capability reachable from each binding, not method-for-method symmetry (App.\,L C.3). \\
+Capture id & The oracle-run identifier linking an observed-vs-spec note or fixture expectation to the exact reference render/save that evidenced it (CO-REQ-11). \\
+Clean part & A part whose content was not mutated this session; written back from stored raw bytes, byte-identical (App.\,K B.5). \\
+Cold budget & The \S II.4 latency budget measured from process start including first \texttt{open} (400\,ms reference deck) \pending. \\
+Content-free (logging) & The OBS-REQ-2 property: log fields drawn from a closed allowlist of counts/durations/ids/hashes; no document-derived strings. \\
+Coverage state & One of M/P/A/U/R per OOXML feature row (SPEC-15); the release-blocker semantics attach to M. \\
+Fatal set & The four parts whose unusability fails \texttt{open}: content types, root rels, presentation.xml, its rels (E\_MALFORMED\_REQUIRED). \\
+Fingerprint (FontSet) & SHA-256 over sorted (face-hash, flags) pairs; part of the determinism envelope quadruple (FONT-A1). \\
+Fixture-gap & A grid row lacking an exercising fixture; blocks Modeled claims; carries an intake ticket (OOXML-REQ-5). \\
+Generation (handle) & The u32 counter in XnHandle that retires all outstanding handle values at close, making stale use a defined failure (App.\,L C.3). \\
+Intent record & The JSON emitted with each synthetic fixture describing what it exercises and expected structural facts; assertions read it, not hard-coded values (SPEC-20). \\
+Lease (job) & The worker's time-bounded claim on a queued job; expiry re-queues with retry accounting (SPEC-12 lifecycle). \\
+Loss summary & The serialize-time JSON pairing explained deltas (ChangeSet-backed) with unexplained ones (which force E\_SERIALIZE). \\
+Minimization & Reducing a defect-triggering wild deck to the smallest fixture preserving the trigger, engine version held fixed (CORPUS-REQ-8). \\
+Observed-vs-spec note & A capture-linked record of PowerPoint behavior diverging from ECMA-376 text; feeds \texttt{ppt\_notes} (D19). \\
+Op (transaction) & One entry of the frozen mutation set: set\_run\_text, set\_shape\_transform, reset\_all (DM-REQ-17). \\
+Oracle section & The per-oracle report block carrying \texttt{status} $\in$ ran/not\_run/unavailable/failed (DX-REQ-19 partial-report rule). \\
+Poll point & A cancellation check site; the $\leq$50\,ms inter-poll bound is contractual (App.\,L C.1). \\
+Poison (handle) & The post-E\_INTERNAL state: every call fails until close; prevents building on unknown state (API-REQ-24). \\
+Provenance (property) & The recorded source of a resolved value: which chain level supplied it (LR-REQ-3); powers the viewer's ``why this value'' panel. \\
+Quarantine (member name) & Storing a traversal-style ZIP member under a safe synthetic name while preserving bytes for round-trip (SEC-REQ-3). \\
+Re-baseline & The documented golden-update PR flow (frames linked, requirement cited, two approvals); silent re-baselining is prohibited (CORPUS-REQ-10). \\
+Result URL & The tenant-bound expiring capability URL for job outputs (HV-REQ-1/9). \\
+Slot (FFI) & The registry cell addressed by the handle's upper 32 bits; owns the engine box, state machine, epoch atomics (App.\,L C.3). \\
+Soft-lock & The abuse response restricting a key to GET; always audit-visible, always reversible (SPEC-12 abuse). \\
+Stage (error/log) & The dotted operation-tree position (\texttt{open.parse\_part}) shared by error records and logs; documented closed set. \\
+Tofu & The \texttt{.notdef} glyph rendered for unmapped codepoints; bijective with font-substitution diagnostics (FONT-REQ-6). \\
+Touch vector & The set of coverage-grid rows a corpus deck exercises; drives composition planning (SPEC-20 intake). \\
+Wedge (commercial) & The free deck-report instrument exchanging calibration data for demonstrated value under NDA-light terms (SPEC-22). \\
+\bottomrule
+\end{longtable}
+
+\section{Extended glossary, second tranche (v1.9)}
+\begin{longtable}{L{3.6cm} L{9.8cm}}
+\toprule
+\textbf{Term} & \textbf{Definition} \\
+\midrule
+\endhead
+Baseline (loss) & The as-opened part inventory against which every serialize's loss summary is computed; immutable per engine lifetime (never-rebase rule, C.6.7). \\
+Bucket (glyph cache) & The quarter-pixel subposition class in the glyph-mask cache key; identical buckets guarantee identical masks (RN-REQ-19). \\
+Chunked cancellation & The WASM fallback mode: work sliced at poll-point granularity across microtasks so a cancel message can land between slices (vs SAB epoch's mid-slice reach). \\
+Claim (expectation file) & One machine-checkable assertion tied to a capture id (SPEC-13 format); the unit of oracle-derived truth. \\
+Degenerate transform & The absent-xfrm handling rule (SPEC-01 table): inherit for placeholders, zero-box + diagnostic otherwise. \\
+Delta contract & The per-op declaration of which XML changes it explains (SPEC-03); the loss matcher's vocabulary. \\
+Emergency break & A cluster-boundary line break taken when no UAX \#14 opportunity fits (B.20 step 4); always diagnosed. \\
+Envelope (report) & The comparability header: engine + corpus + fontset + coverage/tolerances versions; reports differing in any key are incomparable by definition. \\
+Equivalence class (placeholder) & The type sets that inter-match in layout linking (SPEC-04 table), e.g.\ title/ctrTitle. \\
+Floor-pass & A Target-gate outcome between floor and bar; requires the four annotations (App I second example); ``a loan, not a write-off.'' \\
+Golden & A pinned expected artifact (bytes or canonical JSON) whose change requires the re-baseline flow. \\
+Grid (coverage) & The SPEC-15 machine table; \emph{the} promise surface for OOXML support. \\
+Intra-platform / cross-platform & The two determinism strengths: bit-stability on one platform (Hard everywhere) vs equality across platforms (Hard for geometry/reports, Target-with-floor for frames). \\
+Lift & Parsing a part's XML into typed model structures + UnknownBag (B.3); inverse of emit. \\
+Marker (arrowhead) & The line-end geometry from the pinned marker table (SPEC-05); painted with the line's paint. \\
+Op contract sheet & The C.6 per-function specification unit. \\
+Orphan (corpus) & A fixture file without a manifest row or vice versa; CI-fatal both directions (CO-REQ-1). \\
+Poll bound & The $\leq$50\,ms maximum between cancellation checks (API-REQ-25); tested via instrumented worst-case decks. \\
+Provenance chip & The viewer UI element showing a resolved value's chain source (Flow 2); reads LR-REQ-3 data. \\
+Quantization grid (diagnostic\_id) & The 25400-EMU bucket grid stabilizing ids across patch-level layout jitter (B.23). \\
+Raw-span capture & The \texttt{xenon-xml} facility recording exact byte ranges for unknown constructs, enabling byte-verbatim UnknownBag round-trips. \\
+Rehearsal release & A full runbook execution flagged \texttt{rehearsal:true} in its release record (SPEC-18); practice with the real machinery. \\
+Scanner (coverage) & The build-time dispatch-table walk emitting handled (namespace, element) pairs for the two-way grid diff (SPEC-15). \\
+Slot registry & The FFI global table mapping handle slots to engine instances; the registered exception to no-global-state (API-REQ-22). \\
+Stage & The within-operation position vocabulary shared by logs/errors/traces (SPEC-19 tree). \\
+Sweeper (corpus) & The janitor job deleting artifacts lacking manifest rows (SPEC-13 checklist); enforcement arm of the orphan rule. \\
+Tier (CI) & Merge-queue (1) / nightly (2) / weekly (3) suite placement (App C catalog column). \\
+Touch (dirty) & Marking a part rewritten-on-serialize because a transaction modified its content (B.5). \\
+Undo log & The per-transaction old-value records enabling atomic rollback (C.2); distinct from ChangeSet (audit) though built together. \\
+Wild deck & A real-world-origin corpus member (14\_wild), always minimized + rights-cleared before entry. \\
+\bottomrule
+\end{longtable}
+
+\section{Extended glossary, third tranche (v1.9)}
+\begin{longtable}{L{3.6cm} L{9.8cm}}
+\toprule
+\textbf{Term} & \textbf{Definition} \\
+\midrule
+\endhead
+Abstention & A detector declining to score with a recorded reason (contrast on gradients); distinct from not-run and from pass (DX-REQ-15). \\
+Attr mask & The per-row attribute-state map refining an element-level grid claim (App G tables; SPEC-15 machine field). \\
+Break opportunity & A position where a line may legally break (UAX \#14 + kinsoku overlays); stage-1 object of TXT-BRK-1. \\
+Canonical JSON & The engine's fixed serialization (key order, number forms); what report/ModelView goldens byte-compare (comparator rules, App C). \\
+Deletion ledger & The hosted store's at-write record of each object's scheduled deletion; the sweeper enforces it; \texttt{retention\_overdue} measures it (SPEC-12). \\
+Detail dictionary & The closed per-class field set for diagnostic \texttt{detail} objects (App E). \\
+Divergence inventory & The per-deck listing attached to any cross-platform or floor-pass result (SPEC-10 harness report; App I annotations). \\
+Feature set (shaping) & The fixed per-script OpenType feature list the engine requests (SPEC-16); part of engine-version identity. \\
+Idempotency key & The hosted header making job POSTs retry-safe (App F agent guide). \\
+Intent field & The fixture-manifest declaration of expected findings; assertions read it (B.31). \\
+Kappa job & The corpus-toolchain computation of per-class inter-labeler agreement (B.34); gate for label usability. \\
+Marker table & The pinned arrowhead/poster glyph geometry set (SPEC-05). \\
+Near-miss fixture & A negative fixture authored just under a detector threshold (SPEC-20 floor rule); the FP-rate instrument. \\
+Pagination vector & The cached stable-order id list backing ModelView list kinds (B.35). \\
+Prefix (requirement) & The family code before \texttt{-REQ-} (IO, LR, DX, ...); the registry's grouping key (App B). \\
+Projection (registry) & Any generated rendering of \texttt{registry.csv} (App B table, coverage joins); projections may not be hand-edited. \\
+Skip-on-fail & The open-path policy of absorbing non-fatal part failures with a logged would-be code + diagnostic (SPEC-03; SPEC-19 example). \\
+Trace vector & The per-slide stage-duration/counter tuple from the render trace (SPEC-19 cookbook unit of analysis). \\
+Verdict band & The perceptual oracle's three-way outcome (pass/review/fail) from the tolerance registry (SPEC-06). \\
+Would-be code & The error code a skipped failure would have carried had it been fatal; logged for triage joins (SPEC-19). \\
+\bottomrule
+\end{longtable}
+
+\section{Extended glossary, fourth tranche (v1.9)}
+\begin{longtable}{L{3.6cm} L{9.8cm}}
+\toprule
+\textbf{Term} & \textbf{Definition} \\
+\midrule
+\endhead
+Anchor degradation & The emit-time re-anchoring of UnknownBag entries whose typed sibling was deleted (B.47); a projection, never a model rewrite. \\
+Band (reading order) & A vertical group formed by the 50\%-overlap rule during derived-order computation (DX-A4). \\
+Calibration probe & The known-geometry rectangles in every capture deck enabling the pixel-to-EMU fit (SPEC-13). \\
+Chain (resolution) & The ordered property-source list from run to built-in default (LR-A1; B.44 trace). \\
+Coverage block & The per-report projection of touched grid rows (SPEC-15); the honesty page's data. \\
+Drained (queue) & The blue-green deploy state where a worker color accepts no new leases (SPEC-12 rollout). \\
+Edge precedence (tables) & The per-edge border conflict order: cell $>$ row-band $>$ table-style (App G table inventory). \\
+Fit predicate & The pure fits/doesn't function the autofit bisection queries (B.21); its purity is the determinism argument. \\
+Growth rule (rows) & Table row height = max(declared, content) (B.48). \\
+Path space & custGeom's declared w/h coordinate system, distinct from EMU shape space (B.49). \\
+Re-anchoring key & \texttt{new\_key} in transaction results letting agents follow run renumbering (SPEC-01 edge rules; txnresult-0.1). \\
+Sharded registry & The FFI slot table's contention design (C.16). \\
+Site registry (versions) & The stamping script's list of version locations (SPEC-18); grep-stamping's replacement. \\
+Stop index & The recorded chain position where resolution succeeded (B.44); the provenance chip's source. \\
+Tile & The 256$\times$256 device-px unit of the (future-proofed) parallel raster design (SPEC-05). \\
+Trusted profile & A limits profile marked loadable-with-raises; refused by hosted (SPEC-14 merge). \\
+\bottomrule
+\end{longtable}
+
+\section{Extended glossary, fifth tranche (v1.9)}
+\begin{longtable}{L{3.6cm} L{9.8cm}}
+\toprule
+\textbf{Term} & \textbf{Definition} \\
+\midrule
+\endhead
+Census (wild-feature) & The touch-vector aggregation over the scan-rights corpus tier (SPEC-15 methodology); planning's frequency source. \\
+Clearance tier & The rights level of a corpus item: scan-only (census) vs redistribute (fixtures) vs pending-quarantined (SPEC-13 workflow). \\
+Drill (privacy chaos) & The quarterly scripted exercise proving retention alarms and runbooks work (App H). \\
+Gold set & Adjudicated labels used for labeler calibration (SPEC-20). \\
+Miter ratio & w / sin(half-angle); bevel fallback beyond the limit (B.68). \\
+Sentinel string & A unique marker embedded in red fixtures so leak scans are greps (SPEC-19 bundle audit). \\
+Touch vector & The per-document (ns, element, attr) $\rightarrow$ count map from the lift-time scan (B.70); coverage blocks' source. \\
+Two-truths pattern & Recording both a document's claim and the engine's computation when they disagree (field caches, slot-vs-OS/2, cache-vs-computed). \\
+Typed-preserved & The third node category: schema-known, semantics-deferred, raw-span re-emitted at schema position (B.64). \\
+Verdict (parity) & The per-artifact match result in double-build and hosted-parity checks. \\
+\bottomrule
+\end{longtable}

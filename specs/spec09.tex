@@ -1,0 +1,100 @@
+\chapter{SPEC-09 --- Viewer/Verifier (Tier 2)}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine (viewer sub-team) \; \textbf{Traces to:} D21 (human supervision surface), D1 (TS UI over the versioned API), D18 (semantic classes). \texttt{xenon-viewer}: a browser app over the WASM engine --- local-only by default (VV-INV-2), never a second rendering implementation (VV-INV-1: slide pixels come from the engine).
+
+\section{Detailed responsibilities}
+\textbf{Owns:} the review UX: load, render display, report display, overlay drawing, triage state (session-local), report export, agent-edit review view. \textbf{Must not own:} any layout/render logic; any mutation of decks (v0.2 read-only; Phase-3 adds command review, still through the API); any network I/O by default. \textbf{Consumes:} WASM API (open/render/verify/read). \textbf{Emits:} nothing off-machine; exported report files (user action). \textbf{Invariants:} VV-INV-1..3 (engine pixels only; local-only; report verbatim --- never re-scores or hides diagnostics by default). \textbf{Dependents:} pilot workflows (SPEC-22), agent supervision (D21 property 4).
+
+\section{User flows (exact, normative)}
+\begin{enumerate}
+\item \textbf{Open \& inspect:} drag/drop or file-pick \texttt{.pptx} $\rightarrow$ engine open $\rightarrow$ first slide rendered $\leq$ 1 frame after open completes $\rightarrow$ slide strip (thumbnails) populates progressively (streaming API-REQ-26). Fatal open errors show the \S 8 error screen with the \texttt{E\_*} code and the actionable message from Appendix D.
+\item \textbf{Verify \& triage:} Verify button $\rightarrow$ report panel lists diagnostics grouped by slide, ordered (slide, severity desc, class, ObjectId); clicking a diagnostic (a) jumps the main view to its slide, (b) draws its geometry overlay, (c) focuses the detail card (class, severity, message, hint + params, source part). Keyboard: \texttt{j/k} next/previous diagnostic, \texttt{J/K} next/previous error-severity, \texttt{Enter} jump, \texttt{f} filter cycle (all/errors/warnings/info), \texttt{e} export, arrows = slide nav. Full map: \S 5.
+\item \textbf{Filter/search:} by class, severity, slide range, free-text over messages; filters affect the list only --- the exported report is always the verbatim engine report (VV-INV-3).
+\item \textbf{Export:} report JSON verbatim; optionally a rendered HTML summary (self-contained, no external resources).
+\item \textbf{Before/after repair comparison (agent supervision):} load deck A (before) and deck B (after) $\rightarrow$ side-by-side slides at matched indices; per-slide badge: resolved (diagnostic in A absent in B), new (in B only), unchanged; the \texttt{last\_changeset} view lists touched parts/nodes between the pair when B derives from A via the engine. No merge/apply capability exists here in v0.2.
+\end{enumerate}
+
+\section{Requirements}
+VV-REQ-1..6 as v1.5 (v0.2 scope: open/render/navigate; report display with jump-to-object; overlay toggles; export; WASM within \S II.4 budgets; local-only; op-log diff stub $\rightarrow$ the \S 2.5 flow), plus:
+\req{VV-REQ-7}{\textbf{Dense-report handling.} Lists virtualize; grouping collapses classes $>$50 per slide behind a count expander; per-slide cap of overlay simultaneously drawn = 200 with an explicit ``+N more'' toggle; no diagnostic is ever dropped from export.}
+\req{VV-REQ-8}{\textbf{Keyboard completeness.} Every action reachable by keyboard; focus order follows the visual order; the overlay canvas is not a focus trap.}
+\req{VV-REQ-9}{\textbf{Accessibility behavior.} Report list and detail cards are semantic HTML with ARIA roles; diagnostics announce class + severity + slide; color is never the only severity channel (icons + text); contrast of viewer chrome meets WCAG AA (the engine's own contrast \emph{diagnostics} concern deck content, not viewer chrome --- distinct).}
+\req{VV-REQ-10}{\textbf{Large-deck performance.} 500-slide deck: slide strip virtualized; thumbnails requested lazily at $\leq$ 4 concurrent; main-view render round-trip target $\leq$ 500\,ms after WASM warm (\pending, measured Spike wk 12--13; floor: 2$\times$).}
+\req{VV-REQ-11}{\textbf{Error screens.} Every fatal \texttt{E\_*} has a dedicated screen: code, plain-language cause, the action(s) a user can take (e.g.\ E\_ENCRYPTED: ``remove the password in PowerPoint and retry''), and a copyable detail block. A trapped WASM instance shows an ``engine restarted'' notice; the worker rebuilds from the retained original blobs and \emph{replays the applied-transaction log} (App.\,L C.4) so committed edits survive; only if replay fails does the viewer surface the failure and require an explicit reopen.}
+\req{VV-REQ-12}{\textbf{Overlay transform parity} (restates VV-REQ-4c as its own requirement): overlays use the engine's EMU$\rightarrow$px transform parameters returned in frame metadata --- the viewer implements no independent scaling; misalignment beyond $\pm$1 px on the parity fixture is a defect.}
+
+\section{Keyboard map (normative)}
+\begin{longtable}{L{2.6cm} L{4.6cm} L{2.6cm} L{3.8cm}}
+\toprule
+\textbf{Key} & \textbf{Action} & \textbf{Key} & \textbf{Action} \\
+\midrule
+$\leftarrow$/$\rightarrow$ & prev/next slide & j / k & next/prev diagnostic \\
+Home/End & first/last slide & J / K & next/prev error \\
+Enter & jump to focused diagnostic & f & cycle severity filter \\
+o & toggle overlays & e & export report \\
++ / $-$ / 0 & zoom in/out/reset & ? & shortcut help \\
+\bottomrule
+\end{longtable}
+
+\section{Edge cases}
+Deck with 0 slides (empty state, verify allowed, empty report); report with 0 diagnostics (explicit ``no issues found at taxonomy v\ldots''--- never ``perfect deck''); diagnostic on an object whose slide failed to render (list entry present, jump shows placeholder frame + note); mismatched pair in before/after (different slide counts: align by index, mark extras); WASM out-of-memory on open (E\_RESOURCE screen with the deck-size guidance).
+
+\section{Security}
+Local-only: no network requests at runtime (CSP \texttt{connect-src 'none'} in the packaged build); files never leave the machine; exported files are user-initiated downloads. The viewer treats the deck as hostile only via the engine (all parsing in WASM sandbox).
+
+\section{Test plan}
+Playwright flows for \S 2.1--2.5 incl.\ keyboard-only traversal (VV-REQ-8) and screen-reader smoke (VV-REQ-9 roles present); overlay parity fixture $\pm$1 px (VV-REQ-12); dense-report fixture (10k diagnostics) virtualization + full export equality; large-deck budget (VV-REQ-10, \pending); error-screen coverage: one test per \texttt{E\_*} code. \textbf{Acceptance:} all flows green; export byte-equals the engine report (VV-INV-3, Hard for the viewer's release).
+
+\section{Requirements register \& traceability}
+VV-INV-1..3, VV-REQ-1..6 as v1.5; new VV-REQ-7..12. Traceability: \S 2.5 $\rightarrow$ D21 provenance/property 4; VV-INV-1 $\rightarrow$ D4/D21; budgets $\rightarrow$ \S II.4 WASM; VV-REQ-9 $\rightarrow$ D18; Phase-3 gate consumes \S 2.2 triage flow. Open questions: HTML summary scope; before/after pairing heuristics beyond index; thumbnail cache eviction policy.
+
+% ================= v1.9 EXPANSION =================
+\section{Viewer flows (normative detail)}
+\textbf{Flow V1 --- open \& triage.} Drop/pick file $\rightarrow$ worker open $\rightarrow$ slide strip renders thumbnails progressively (per-slide render calls; failed slides show the error record inline, never a blank) $\rightarrow$ findings panel populates from \texttt{verify\{raster:false\}} (fast pass) $\rightarrow$ background \texttt{raster:true} upgrade when idle (statuses upgrade visibly; the panel labels which oracles ran --- the partial-report rule made visible). \textbf{Flow V2 --- inspect a finding.} Click finding $\rightarrow$ slide canvas navigates + overlay draws the diagnostic geometry ($\pm$1 px vs engine EMU per VV-REQ-12's mapping test) $\rightarrow$ ``why'' panel shows provenance for the implicated properties (the LR-REQ-3 payoff) $\rightarrow$ hint display distinguishes mechanical hints (offer ``apply'' when the op set covers them) from advisory ones (display only). \textbf{Flow V3 --- apply a hint.} Apply $\rightarrow$ dry-run transaction (C.6.6) $\rightarrow$ preview diff (re-render affected slide to an offscreen compare) $\rightarrow$ confirm $\rightarrow$ apply + re-verify $\rightarrow$ download via serialize (loss summary shown; unexplained loss is impossible by contract but the UI still surfaces the summary --- trust through visibility). \textbf{Flow V4 --- compare renders.} Load reference PNGs $\rightarrow$ geometry oracle runs $\rightarrow$ side-by-side with difference toggle (SSIM-lite map is presentational only; verdicts come from the report, never the UI's own math --- VV-INV-2).
+\section{Accessibility \& state rules}
+Keyboard: full traversal (strip, findings, canvas overlays focusable in reading order); findings announce class+severity+slide via ARIA labels; canvas alternatives: the findings list \emph{is} the accessible surface (documented stance). State: the viewer holds no document state outside the worker (refresh = reopen); crash of the worker surfaces the restart event with replayed-txn count (SPEC-07 protocol) --- the UI must display it, not mask it (VV-REQ-9 honesty).
+\section{Overlay math (the one place the viewer computes)}
+EMU $\rightarrow$ CSS px: \texttt{px = emu * scale / 914400 * 96} done in integer-safe JS (BigInt path for the multiply; division last; rounding half-away documented to mirror \texttt{round\_emu}) --- the mapping test renders a probe deck and asserts overlay corners within $\pm$1 px of engine-reported pixel geometry at three zoom levels.
+
+\section{Viewer architecture constraints}
+The viewer consumes only public surfaces (WASM facade + schemas) --- it is deliberately buildable by a third party from the shipped artifacts (dogfooding the API is its second job; anything the viewer needed that the API lacked becomes an API issue, never a private hook). State: single store keyed by (doc session, slide, selection); all engine strings escaped at render; no HTML injection paths from document content (the H-boundary test drives this with hostile names). Bundle: viewer code separate from engine bundle; engine version displayed from \texttt{version()}, never assumed.
+
+\section{Viewer state shape \& component tree (reference)}
+\begin{lstlisting}
+// state (single store)
+{ session: { engineVersion, capabilities, docName } | null,
+  slides:  { count, thumbs: Map<index, ObjectURL|Loading> },
+  current: { index, frame: ObjectURL|Loading, zoom, pan },
+  findings:{ status: "idle"|"running"|"done",
+             items: Diagnostic[],            // engine order preserved
+             filter: { severity, classes },
+             selectedId: diagnostic_id|null },
+  edits:   { txnCount, lastResult|null, dirty: boolean },
+  failure: { code, record } | null }
+// component tree
+<App>
+  <Header/>            // doc name, engine version, severity counts
+  <SlideStrip/>        // virtualized; drives thumbs fetching
+  <Canvas>             // frame + <Overlay/> (geometry boxes; parity-tested)
+  <FindingsPanel>      // list -> <FindingDetail/> (message, provenance
+                       //   chips, raw JSON, hint actions)
+  <ExportBar/>         // serialize + loss summary modal
+  <FailureScreen/>     // per-code (VV-REQ-11); replaces <Canvas/> region
+\end{lstlisting}
+State rules: engine JSON is stored verbatim and projected at render (no lossy normalization into view models --- the raw record is always one click away, Flow 2); ObjectURLs revoked on slide eviction (the strip is the only cache); all cross-component communication through the store (no engine calls from leaf components --- one integration module owns the worker, which is also where the escaping boundary lives).
+
+\section{Error-screen copy (per-code, normative baseline)}
+The shipped copy per failure screen (VV-REQ-11); products embedding the viewer may re-voice but not change substance (the remedy must stay true):
+\texttt{E\_ENCRYPTED}: ``This file is password-protected. Xenon can't open encrypted files --- remove the password in PowerPoint (File $\rightarrow$ Info $\rightarrow$ Protect) and try again.'' \texttt{E\_NOT\_OPC}: ``This doesn't look like a .pptx file. If it's an older .ppt file, save it as .pptx first; if it was renamed, restore the original extension.'' \texttt{E\_MALFORMED\_REQUIRED}: ``A required part of this file is damaged and it can't be opened safely. The producing tool has a bug --- the details below identify the broken part.'' [details expander] \texttt{E\_RESOURCE}: ``This file exceeds a processing limit ([limit name]: [observed] vs [max]). Large files can be processed with a raised limit profile where you control the environment.'' \texttt{E\_FONT}: ``No usable font could be loaded, so text can't be laid out. This usually means a broken installation --- reinstall or attach fonts explicitly.'' \texttt{E\_INTERNAL}: ``Something went wrong inside the engine and this session was reset. Your file wasn't changed. [Send a debug bundle] helps us fix it --- it contains logs, never your slides, unless you check the include-file box.'' Copy rules: name the actor honestly (producer bug vs our bug vs environment), always offer the next action, never blame the user, and never promise the bundle excludes the file when the box is checked (the checkbox text carries the disclosure).
+
+\section{Performance budget rules (viewer-side)}
+The viewer's own budgets (engine budgets are \S II.4's): first slide visible $\leq$ open latency + one render (no viewer-added round trips --- thumbnails must not block the primary frame); interaction-to-overlay $\leq$ one frame (overlay math is local; only \emph{new} data fetches may await the worker); findings re-run after an edit scoped to the touched slide (the generation model makes whole-deck re-verify a bug, not a convenience). Enforcement: the viewer-flows suite records worker-call counts per flow and pins them (call-count goldens --- a UI perf regression usually appears as chatter before it appears as milliseconds, and call counts are deterministic where timings aren't; the determinism program's measurement taste applied to UI).
+
+\section{Viewer localization posture (v0.1)}
+UI strings ship English-only with the string table externalized (the localization-\emph{ready} posture: keys, ICU-message formatting for counts, no concatenation-built sentences --- the three decisions that are cheap now and brutal later); locale-sensitive \emph{display} (dates in the audit view, byte counts) uses the browser locale via Intl; the error-copy deck (this spec's per-code baseline) is part of the string table --- localizers translate substance-locked strings (the remedy-truth rule survives translation review by marking remedy clauses \texttt{do-not-alter-meaning} in the table's translator notes). Engine strings (messages, class names) are \emph{not} localized in 0.x (they're contract-adjacent, App D style guide) --- the viewer displays them verbatim with the UI chrome localized around them, the split stated so localization requests route correctly (viewer strings: yes, engine strings: an API-versioning conversation).
+
+\section{Slide-strip virtualization rules}
+The strip renders windows, not decks: mounted thumbnails = viewport $\pm$ one overscan page; eviction beyond 3 pages (ObjectURL revocation on evict --- the B.65 cache note's consumer half); scroll velocity gates requests (fast flings render placeholders and settle before fetching --- request cancellation via the facade's cancel handle, exercising API-REQ-25 from the UI, which is why the viewer is the cancellation path's best test); placeholder = slide number on the neutral ground (never a spinner per slide --- spinner fields are motion noise; one strip-level progress affordance suffices); a failed thumbnail shows the error class glyph inline and does not retry automatically (manual retry affordance --- automatic retries on a deterministic engine repeat the failure and burn the budget; the determinism-aware UI rule, stated because it inverts web-dev instinct). The strip's call pattern is one of the call-count goldens (perf budget section) --- ``scroll to end of a 200-slide deck'' has a pinned request count, and virtualization regressions fail a test instead of a demo.
+
+\section{Self-contained engine-surface reference (v1.9)}
+The complete engine surface the viewer consumes, inline so this spec reads without Appendix L open: \textbf{operations} --- \texttt{open} (blobs), \texttt{slide\_count}, \texttt{thumbnail\_png} (per strip entry, lazy), \texttt{render\_png} (canvas), \texttt{model\_view} (kinds \texttt{meta}, \texttt{shape}, \texttt{text}, \texttt{diagnostics} --- provenance chips read the \texttt{text} kind's provenance strings), \texttt{verify} (findings panel; \texttt{raster:false} fast pass then \texttt{raster:true} upgrade), \texttt{apply\_transaction} + \texttt{last\_changeset} (hint application + the edit badge), \texttt{serialize} (export + loss summary), \texttt{cancel} (scroll-abandoned thumbnails), \texttt{version} (header display). \textbf{Worker events consumed:} \texttt{result/progress} per call id; the single unsolicited event \texttt{engine\_restarted\{replayed\_txns, replay\_ok\}}, which the UI must surface verbatim (VV-REQ-9). \textbf{Data the viewer touches, by schema:} report-0.1 (findings, severities, hints, \texttt{suppressed[]}), modelview-0.1 (geometry for overlays, provenance), error-0.1 (the per-code screens), txnresult-0.1 (\texttt{new\_key} re-anchoring after edits --- the viewer must re-key its selection by it or a second hint application targets a stale id). \textbf{The one computation the viewer owns} (restated from the overlay-math section so both live here): EMU$\rightarrow$px at zoom $z$ is \texttt{px = emu $\times$ z / 9525} in integer-safe arithmetic, rounding half-away to mirror \texttt{round\_emu}; everything else is display of engine output. Appendix L governs the contracts' bytes; this list is complete as an inventory --- a viewer feature needing a call outside it is an API request, not a workaround (the dogfooding rule).

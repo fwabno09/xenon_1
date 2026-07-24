@@ -1,0 +1,420 @@
+\chapter{SPEC-01 --- Document Model}
+
+\textbf{Status:} v1.9 --- Release candidate (pending sign-off) \; \textbf{Owner:} engine \; \textbf{Traces to:} D5 (internal document model), D2 (file format \& preservation); feeds D4/D8 (rendering, text). \; \textbf{Audience:} engine engineers implementing or consuming the model.
+
+\section{Detailed responsibilities}
+\subsection{The module owns}
+(a) the typed, in-memory semantic representation of a parsed \texttt{.pptx}: presentation $\rightarrow$ masters/layouts/slides/notes $\rightarrow$ shape trees $\rightarrow$ text; (b) stable object identity (\texttt{ObjectId} derivation, uniqueness, and the index that resolves references); (c) the preservation sidecar's \emph{ownership semantics} (source anchors, owner ids, invalidation rules --- DM-REQ-11); (d) the D5 state-category mapping (DM-REQ-12); (e) the single mutation choke point and its ChangeSet emission; (f) derived-form schema-version constants (DM-REQ-10); (g) the object-graph validation pass (\S 10, Algorithm DM-A2).
+
+\subsection{The module must not own}
+Byte-level package I/O or ZIP concerns (SPEC-03); any resolution of theme/font/inheritance references to concrete values (SPEC-04; INV-5); geometry computation or rasterization (SPEC-04/05); diagnostics scoring or oracles (SPEC-06); FFI marshalling (SPEC-07); animation semantics beyond holding the raw timing trees for M8 (SPEC-08); any editing UX, undo history, or collaboration semantics (parked D10/D17 --- only the choke-point hook exists).
+
+\subsection{Data consumed / data emitted}
+\begin{longtable}{L{3.4cm} L{5.4cm} L{5.4cm}}
+\toprule
+\textbf{Direction} & \textbf{Datum} & \textbf{Contract} \\
+\midrule
+Consumes & \texttt{OpcPackage} (parts, content types, relationship graph) & from SPEC-03 \texttt{parse\_package}; raw trees lazily materialized (IO-REQ-13) \\
+Consumes & whitelisted mutation requests & only via the choke point (\S 8); each yields ChangeSet touch records (IO-REQ-22 granularity) \\
+Emits & \texttt{DocumentModel} read views (\& references) & \texttt{\&self} accessors; deterministic iteration (INV-4/6) \\
+Emits & \texttt{ChangeSet} & sole carrier of mutation/invalidation events (DM-REQ-11) \\
+Emits & parse diagnostics & recoverable issues as SPEC-06 \texttt{Diagnostic} values with \texttt{ObjectId}/part anchors \\
+Emits & ModelView JSON (via SPEC-07 \texttt{read}) & versioned per DM-REQ-10 \\
+\bottomrule
+\end{longtable}
+
+\subsection{Invariants preserved and downstream dependents}
+INV-1..6 (\S 3) are preserved by every operation. Dependents: SPEC-03 (serialization authority + ChangeSet), SPEC-04 (read-only traversal), SPEC-05 (ObjectId on every drawable), SPEC-06 (identity in every diagnostic), SPEC-07 (ModelView), SPEC-08 (animation target resolution), SPEC-10 (geometry fingerprint keys).
+
+\section{Position in the pipeline}
+As v1.5: built once per open; read concurrently by resolution and diagnostics; serialized on write; depends on no downstream stage.
+
+\section{Invariants}
+\inv{INV-1 --- Read-subset typing}{Every part and element is either lifted into a typed object or retained verbatim in the sidecar; no third state; nothing dropped.}
+\inv{INV-2 --- Lossless round-trip}{\texttt{serialize(parse(pkg))} on an unedited package reproduces every part byte-identically except where a byte difference is reported (targets: $\geq$99.5\% parts byte-identical, 0 unreported losses --- \S II.4).}
+\inv{INV-3 --- Stable identity}{Every modeled object has an \texttt{ObjectId} stable across parse$\rightarrow$serialize$\rightarrow$parse, derived deterministically from the source, never from allocation order.}
+\inv{INV-4 --- Deterministic construction}{Same bytes $\Rightarrow$ field-for-field equal model with identical ordered collections, on every platform and run; no hash-ordered iteration on any output-affecting path.}
+\inv{INV-5 --- References, not values}{Theme/style/inheritance stored symbolically exactly as authored; the model never resolves.}
+\inv{INV-6 --- Ordered collections are explicit}{Z-order, paragraph/run order, slide order are explicit ordered sequences with stable indices.}
+
+\section{Core data model --- detailed data structures}
+Types below are \textbf{normative in shape and semantics}; exact Rust field names may vary only where noted. All integers crossing any boundary are EMU (\texttt{i64}) or counts (\texttt{u32}) unless stated.
+
+\subsection{Entity tree}
+As v1.5 \S 4.1 (Presentation / SlideMaster / SlideLayout / Slide / ShapeTree / Shape subtypes / NotesMaster / PreservationSidecar; TextBody $\rightarrow$ Paragraph $\rightarrow$ Run).
+
+\subsection{Field tables (normative)}
+\begin{longtable}{L{2.6cm} L{2.6cm} L{2.4cm} L{6.2cm}}
+\toprule
+\textbf{Type.field} & \textbf{Rust type} & \textbf{Default / null} & \textbf{Meaning, valid range, serialization} \\
+\midrule
+ObjectId.0 & \texttt{[u8; 16]} (128-bit) & none (always set) & sha256-truncated per \S 5 (App.\,K B.4); rendered as 32 lowercase hex chars in every JSON surface; opaque; \texttt{Copy+Eq+Hash+Ord}; ordering is byte order of the 128-bit value --- used \emph{only} for deterministic map iteration, never semantic \\
+Presentation.slide\_size & \texttt{SizeEmu\{cx,cy: i64\}} & required & authored \texttt{p:sldSz}; valid $914400/8 \le v \le 914400\times 224$ (OOXML bounds); out-of-range clamps + diagnostic \texttt{invalid-value} \\
+Presentation.slide\_ids & \texttt{Vec<ObjectId>} & may be empty & document order (INV-6); duplicates forbidden (validated, DM-A2) \\
+Slide.layout\_ref & \texttt{Ref<SlideLayout>} & required; may dangle & dangling preserved + \texttt{broken-reference} diagnostic; never pruned \\
+Shape.id & \texttt{ObjectId} & required & see \S 5 \\
+Shape.name & \texttt{String} & \texttt{""} allowed & authored \texttt{@name}; not identity; preserved verbatim incl.\ whitespace \\
+Shape.transform & \texttt{Option<Xfrm>} & \texttt{None} = inherit & authored off/ext/rot/flip; \texttt{rot} in 1/60000 deg, any i32 accepted, normalized only at resolution (SPEC-04) \\
+Xfrm.off/ext & \texttt{PointEmu/SizeEmu} & 0/0 if absent-in-source & negative extents \emph{preserved} in model; clamped only in resolution (LR degenerate rule) \\
+GroupShape.child\_xfrm & \texttt{Option<ChildXfrm>} & \texttt{None} & chOff/chExt exactly as authored \\
+Picture.media\_ref & \texttt{RelRef} & required; may dangle & relationship Id string; bytes never decoded (D14) \\
+GraphicFrame.graphic\_ref & \texttt{GraphicRef} & required & URI + rel Id; internals preserved-opaque in v0.1 (\S 7) \\
+TextBody.autofit & \texttt{Autofit} enum & \texttt{None} variant & \texttt{None | Normal\{scale?, lnSpcReduction?\} | Shape}; stored, not applied (INV-5) \\
+Paragraph.level & \texttt{u8} & 0 & valid 0..=8; $>$8 preserved + diagnostic \\
+Run (enum) & --- & --- & \texttt{TextRun\{text, props\} | LineBreak | Field\{kind, cached\_text\} | MathRun(opaque)}; \texttt{text} is the authored UTF-8, no normalization ever applied (NFC/NFD preserved as-is) \\
+CharacterProps.* & symbolic refs & all \texttt{Option} & color/font/size/weight refs exactly as authored; size in centipoints \texttt{u32}, valid 100..=400000, out-of-range preserved + diagnostic \\
+UnknownBag & \texttt{Vec<RawNodeRef>} & empty & ordered; each entry = (part, node path, original position); re-emitted in place (\S 6.2) \\
+Ref<T> & \texttt{enum\{Id(ObjectId), Rel(RelKey)\}} & --- & resolved through \texttt{ModelIndex}; \texttt{resolve} returns \texttt{None} + diagnostic on dangle \\
+\bottomrule
+\end{longtable}
+
+\req{DM-REQ-14}{\textbf{Equality/hash/order (normative).} Model equality is field-for-field structural equality over typed fields and \texttt{UnknownBag} node identities (part + path), excluding lazily-dropped raw trees. \texttt{ObjectId} is the only hashable identity; no typed entity implements \texttt{Hash} over its contents. Any container iterated on an output-affecting path \textbf{must} be \texttt{Vec} or an ordered map keyed by \texttt{ObjectId} byte order (INV-4).}
+\req{DM-REQ-15}{\textbf{Serialization of the model itself is forbidden.} The typed model has no serde derive on any public type; PPTX is the only user format (D2) and the ModelView/report/IR/ChangeSet are the only derived serializations (DM-REQ-10). A build in which \texttt{DocumentModel: Serialize} compiles is non-conformant (CI lint, SPEC-02).}
+
+\section{Object identity \& references}
+\subsection{Derivation algorithm (normative; v1.7, App.\,K B.4)}
+Shapes: OOXML already provides a per-part stable id, \texttt{p:nvSpPr/p:cNvPr@id}; the engine uses it rather than inventing a path hash where the format gives identity:
+\begin{center}
+\texttt{ObjectId = hex( sha256( part\_name + "\#cNvPr:" + dec(id) )[0..16] )}
+\end{center}
+(128-bit truncation, lowercase hex; \texttt{part\_name} is the OPC part name, e.g.\ \texttt{/ppt/slides/slide3.xml}.) Elements without a \texttt{cNvPr} (paragraphs, runs) key off their parent: \texttt{parent\_object\_id + ":p" + para\_index + ":r" + run\_index} (0-based, document order). Id-less structural nodes outside text (list-style nodes, etc.) key off their owning part + ordinal path, hashed the same way (rare; recorded in the ModelView \texttt{source}).
+
+\textbf{Worked example 1 (shape with explicit id).} Part \texttt{/ppt/slides/slide3.xml}, \texttt{cNvPr@id="5"} $\Rightarrow$ hash input \texttt{"/ppt/slides/slide3.xml\#cNvPr:5"}; stable under slide reordering (part name unchanged), re-serialization, and edits to sibling shapes.
+
+\textbf{Worked example 2 (run identity).} The third run of the first paragraph of that shape $\Rightarrow$ \texttt{<id(sp5)> + ":p0:r2"} --- stable so long as preceding paragraphs/runs are unchanged; a text edit that renumbers runs legitimately changes downstream run ids (identity is per package bytes; INV-3 binds parse$\rightarrow$serialize$\rightarrow$parse, not edit sessions).
+
+\textbf{Worked example 3 (duplicate ids, normative handling).} Two shapes in one part both carry \texttt{cNvPr@id="7"} (invalid but occurs in the wild): the first keeps the id; subsequent ones get suffix \texttt{":dup" + ordinal} (\texttt{"\#cNvPr:7:dup1"}, \ldots) and a \texttt{broken-reference}-class diagnostic (severity warning) recording the collision. Serialization re-emits both original nodes verbatim --- the \emph{source} is never repaired (INV-1). New objects created by mutation draw \texttt{cNvPr} ids from the part's max+1 upward; ids are never reused within a session.
+
+\subsection{Algorithm DM-A1 --- identity assignment}
+\textbf{Input:} lifted raw tree of one part. \textbf{Preconditions:} part classified XML-lifted (SPEC-03 table). \textbf{Steps:}
+\begin{enumerate}
+\item Walk the raw tree in document order (single pass).
+\item For each element to be lifted, compute the key per \S 5.1: \texttt{cNvPr@id} where present; parent-relative \texttt{:p/:r} keys for text nodes; part+ordinal-path for the id-less remainder.
+\item Compute the candidate 128-bit \texttt{ObjectId}; insert into the per-part set.
+\item On collision (duplicate \texttt{cNvPr@id}): append \texttt{:dup<ordinal>} to the key, recompute, emit the \texttt{duplicate-id} warning; at most one retry per ordinal by construction.
+\item Register (id $\rightarrow$ arena slot) in \texttt{ModelIndex}.
+\end{enumerate}
+\textbf{Postconditions:} id set injective within the package; every lifted object registered. \textbf{Failure modes:} none fatal; pathological duplicate storms bounded by input size. \textbf{Complexity:} $O(n)$ time in lifted elements, $O(n)$ memory; SHA-256 per element (streaming, fixed buffers).
+
+\section{Preservation sidecar}
+As v1.5 \S 6 (structure; UnknownBag; serialization contract; DM-REQ-11 ownership \& invalidation), plus:
+
+\req{DM-REQ-16}{\textbf{Sidecar worked example (normative shape).} For a slide whose shape \texttt{sp5} carries \texttt{<p:extLst><p:ext uri="\{X\}">...</p:ext></p:extLst>}: the lift captures one \texttt{UnknownBag} entry \{owner: id(sp5), part: /ppt/slides/slide3.xml, path: spTree/3/extLst, pos: after(txBody)\}. (a) Unedited round-trip: the whole part emits from original bytes (IO-REQ-6); the bag is untouched. (b) Whitelisted edit to sp5's run text: only slide3.xml re-serializes; the rewritten \texttt{sp} node re-emits the extLst bytes verbatim at the recorded position; ChangeSet records (part, node-path) touch. (c) Deletion of sp5 (outside the v0.1 whitelist but the rule is fixed): the bag entry is removed \emph{with} a ChangeSet removal record and a report entry --- never silently.}
+
+\section{Read subset (v0.1) vs preserved-opaque}
+As v1.5 \S 7; membership is governed by the SPEC-15 grid (which now owns the feature-by-feature table); the policy rule stands: subset membership changes what can be \emph{said}, never whether content \emph{survives} (DM-REQ-8).
+
+\section{Mutation surface (v0.1)}
+As v1.5 \S 8 (immutable-after-parse default; whitelisted choke point; op-log hook parked) and \S 8.1 (derived-form schema versioning, DM-REQ-10), plus:
+\req{DM-REQ-17}{\textbf{Mutation surface v0.1 (frozen; App.\,L C.2).} Mutation crosses every boundary as one \texttt{apply\_transaction(txn\_json)} call: \texttt{\{"ops": [...]\}} over the frozen v0.1 op set --- \texttt{set\_run\_text\{target, text $\leq$ 100k chars UTF-8\}}, \texttt{set\_shape\_transform\{target, off\_emu?, ext\_emu? ($0 < c \leq 2^{40}$), rot\_60kdeg?, flip\_h?, flip\_v?\}}, and \texttt{reset\_all} (sole op in its transaction; equals \texttt{reset\_mutations}). All ops are validated first (targets resolve, kinds match, ranges hold); any failure returns \texttt{E\_MUTATION\_REJECTED} with per-op errors and \emph{nothing applied}. The op set grows additively with the API minor version and must extend the ChangeSet mapping and the SPEC-09 supervision view together. Diagnostic hints whose action is expressible in this op set (\texttt{move\_shape}, \texttt{resize\_shape} via \texttt{set\_shape\_transform}; \texttt{reduce\_text} via \texttt{set\_run\_text}) are mechanically applicable in v0.1; the remaining hint actions (\texttt{adjust\_font\_size}, \texttt{enable\_autofit}, \texttt{reorder\_z}, \texttt{adjust\_color}, \texttt{embed\_font}, \texttt{fix\_reference}) are advisory until the op set grows --- recorded, never silently dropped.}
+\req{DM-REQ-18}{\textbf{Transaction atomicity.} A transaction either fully applies (all ops; typed fields updated; per-op undo entries recorded; owning parts marked dirty; ChangeSet records \texttt{\{txn\_id, seq, op, target, old, new\}} appended with \texttt{txn\_id} = generation counter, never a timestamp) or leaves the model unchanged (\texttt{E\_MUTATION\_REJECTED} on validation failure; internal failure mid-apply rolls back via the undo entries and returns \texttt{E\_INTERNAL} with the model intact). No partial state is observable from any read accessor.}
+
+\section{Interfaces}
+Rust sketch as v1.5 \S 9 (handles/arena; read contract; build contract; ownership \& memory, incl.\ DM-REQ-13 lazy-materialization posture), plus a ModelView JSON example (authoritative schema in SPEC-07/Appendix F):
+\begin{lstlisting}
+{ "modelview_version": "0.1.0",
+  "op": "object", "object_id": "a3f09c1e5b7d2246889a0c4d1e2f3a4b", "kind": "GenericShape",
+  "rect_emu": {"x":838200,"y":1524000,"cx":3657600,"cy":1097280},
+  "has_text": true,
+  "source": {"part": "/ppt/slides/slide3.xml", "ooxml_id": 5} }
+\end{lstlisting}
+
+\section{Error handling \& recovery}
+As v1.5 \S 10 (fatal vs recoverable; report-don't-crash posture), bound to exact codes:
+\begin{longtable}{L{4.4cm} L{2.6cm} L{2.2cm} L{4.6cm}}
+\toprule
+\textbf{Condition} & \textbf{Class} & \textbf{Code (App.~D)} & \textbf{Behavior} \\
+\midrule
+not OPC / fatal-set part unusable & fatal & E\_NOT\_OPC / E\_MALFORMED\_REQUIRED & abort parse (SPEC-03 owns detection) \\
+dangling Ref & recoverable & --- & \texttt{resolve()=None}; diagnostic \texttt{broken-reference} \\
+duplicate id & recoverable & --- & DM-A1 step 4; \texttt{duplicate-id} warning \\
+unknown well-formed element & recoverable & --- & UnknownBag capture; optional \texttt{unsupported-feature} info per SPEC-15 grid \\
+out-of-range typed value & recoverable & --- & preserve authored value; \texttt{invalid-value} info; resolution-time clamp is SPEC-04's \\
+op outside the frozen set / validation failure & API error & E\_MUTATION\_REJECTED & model unchanged (DM-REQ-18) \\
+\bottomrule
+\end{longtable}
+
+\section{Algorithms}
+\subsection{Algorithm DM-A2 --- object-graph validation (post-lift)}
+\textbf{Input:} lifted model + index. \textbf{Preconditions:} DM-A1 complete for all lifted parts. \textbf{Steps:}
+\begin{enumerate}
+\item Verify \texttt{Presentation.slide\_ids} entries are unique and each resolves to a \texttt{Slide} (else \texttt{broken-reference} error-severity; entry \emph{retained}).
+\item For each slide: verify \texttt{layout\_ref} and layout's \texttt{master\_ref} resolvability (diagnose, retain).
+\item Walk each shape tree; verify parent/child arena links are acyclic by depth-first visit with an on-stack set; a cycle is a lift bug $\Rightarrow$ fatal \texttt{E\_INTERNAL} in debug, break-edge + \texttt{invalid-structure} error diagnostic in release (never infinite loop).
+\item Verify every \texttt{UnknownBag} owner id exists (else re-home to part-level sidecar + \texttt{invalid-structure} warning).
+\item Verify placeholder indices are within \texttt{u32}; duplicates across a slide diagnosed \texttt{duplicate-placeholder} info (resolution handles matching, SPEC-04).
+\end{enumerate}
+\textbf{Postconditions:} model traversals by SPEC-04/05/06 cannot loop or panic on structure. \textbf{Complexity:} $O(n)$ time, $O(depth)$ extra memory.
+
+\subsection{Algorithm DM-A3 --- deterministic model equality (test oracle)}
+Compare presentations, then ordered slide lists, then per-slide shape trees in z-order, then text trees in paragraph/run order, comparing typed fields exactly and UnknownBag entries by (part, path, pos). Used by the parse/reparse stability tests; \textbf{not} exposed in the public API. Complexity $O(n)$.
+
+\section{Edge cases (normative outcomes)}
+\begin{longtable}{L{5.2cm} L{5.2cm} L{3.4cm}}
+\toprule
+\textbf{Input class} & \textbf{Required behavior} & \textbf{Diagnostic / req} \\
+\midrule
+Empty presentation (0 slides) & valid model; empty ordered list; renders 0 frames downstream & --- / INV-6 \\
+Slide listed in sldIdLst but part missing & entry retained; resolve=None & broken-reference error / IO-REQ-3 \\
+Shape with rot $= 21{,}600{,}000\times k$ & preserved exactly; normalization is SPEC-04's & --- / INV-5 \\
+Negative extent & preserved in model & --- (clamp at resolution) / \S 4 \\
+Paragraph level 14 & preserved; treated as 8 at resolution & invalid-value info \\
+Run text with lone surrogates in source escapes & bytes preserved via sidecar path if XML-invalid; else preserved string & unsupported-feature info \\
+Math \texttt{a:m} & MathRun opaque; sidecar authoritative & unsupported-feature info / \S 7 \\
+GraphicFrame with unknown graphic URI & framed; internals opaque & unsupported-feature info / DM-REQ-8 \\
+extLst everywhere (master+layout+slide) & one bag entry per site, owner-anchored & --- / DM-REQ-11 \\
+10{,}000 shapes on one slide & model builds; memory within IO-REQ-18 budgets or E\_RESOURCE & --- / \S 13 \\
+Duplicate ZIP member for a slide part & SPEC-03 last-wins content; model lifts from that content & duplicate-part warning / IO-REQ-21 \\
+Notes slide without notes master & modeled; dangling ref diagnosed & broken-reference \\
+Group nested 64 deep & lifted; DFS depth bound = 256, beyond $\Rightarrow$ invalid-structure error + subtree opaque & SEC-REQ-7 (SPEC-14) \\
+\bottomrule
+\end{longtable}
+
+\section{Security and safety}
+The model layer parses nothing from bytes (SPEC-03 does) but bounds structure: \req{DM-REQ-19}{Structural ceilings (defaults; per-Engine configurable downward): max lifted elements per part $2^{22}$; max tree depth 256; max UnknownBag entries per object $2^{16}$. Breach $\Rightarrow$ stop lifting that part, retain bytes opaque, emit \texttt{resource-limit} warning; never unbounded recursion or allocation (with SPEC-14 SEC-REQ-7).}
+
+\section{Performance and memory}
+Budgets are owned by SPEC-03 IO-REQ-18 (model + sidecar indexes $\leq 4\times$ decompressed XML; streaming trigger $>$200 slides or $>$25\% ceiling). \req{DM-REQ-20}{The arena \textbf{must} support (a) reserve-by-estimate from part sizes, (b) per-slide subgraph materialization and release (DM-REQ-13), (c) $O(1)$ id$\rightarrow$object lookup. Iteration allocates nothing.} Complexity: parse-lift $O(n)$; all read accessors $O(1)$ or $O(k)$ in returned items. \pending{} applies to all absolute numbers; the Spike-1 experiment is IO-REQ-18's.
+
+\section{Test plan}
+\textbf{Unit:} DM-A1 derivation vectors (the three worked examples + 20 generated); collision handling; whitelist atomicity (DM-REQ-18) under injected mid-mutation panics (must not corrupt --- catch + assert unchanged). \textbf{Property:} random well-formed trees $\Rightarrow$ DM-A3(parse(x), parse(serialize(parse(x)))) holds; id stability across the cycle (DM-REQ-2). \textbf{Fuzz:} structure-level (SPEC-14 semantic-fuzz family): duplicate ids, cycles via crafted rels, depth bombs $\Rightarrow$ never panic, diagnostics emitted. \textbf{Corpus:} full-corpus round-trip identity (TC-PRES-1/2); notes fixture; sidecar invalidation fixtures per DM-REQ-11/16. \textbf{Golden:} ModelView JSON goldens for 10 corpus decks pinned to \texttt{modelview\_version} 0.1 (DM-REQ-10). \textbf{Deterministic replay:} 100$\times$ parse equality per platform + cross-platform field equality (feeds TC-DET-1). \textbf{Failure injection:} arena allocation failure at each lift stage $\Rightarrow$ E\_RESOURCE, valid engine (API-INV-5). \textbf{Acceptance:} all of the above green; any DM-A3 inequality across runs = defect (hard, determinism gate); any unexplained byte delta = zero-silent-loss failure (hard).
+
+\section{Requirements register (formal)}
+DM-REQ-1..13 as v1.5 (unchanged text and meaning). New in v1.6: DM-REQ-14 (\S 4.3), DM-REQ-15 (\S 4.3), DM-REQ-16 (\S 6), DM-REQ-17/18 (\S 8), DM-REQ-19 (\S 12), DM-REQ-20 (\S 13). Verification bindings: DM-REQ-14 $\rightarrow$ determinism suite; 15 $\rightarrow$ CI lint; 16 $\rightarrow$ sidecar fixtures; 17/18 $\rightarrow$ mutation unit tests + parity CI; 19 $\rightarrow$ fuzz; 20 $\rightarrow$ perf harness. Full registry: Appendix B.
+
+\section{Traceability}
+\begin{longtable}{L{7.0cm} L{7.0cm}}
+\toprule
+\textbf{This spec} & \textbf{Decision / metric / test} \\
+\midrule
+\S 4 model, \S 4.3 equality & D5; TC-DET-1 \\
+\S 5 identity + DM-A1 & D5, D19, D21 (diagnostics address identity) \\
+\S 6 sidecar + DM-REQ-16 & D2; \S II.4 preservation (Hard); TC-PRES-1/2 \\
+\S 8 whitelist DM-REQ-17 & D21 repair loop; SPEC-06 hints; Phase-3 command layer \\
+\S 10 DM-A2 & SDD-IO-3 posture; robustness \\
+\S 11 edge cases, \S 12 ceilings & SPEC-14 SEC-REQ-7; D19 fuzz \\
+\S 13 memory & \S II.4 ceilings; IO-REQ-18 \\
+\bottomrule
+\end{longtable}
+
+\section{Open questions (Spike 1)}
+Unchanged from v1.5 \S 12 (eager vs lazy; GraphicFrame promotion; math promotion; id-less derivation confirmation on corpus; sidecar memory cost).
+
+% ================= v1.9 EXPANSION =================
+\section{Core model types (reference listing)}
+The typed tree, as the crate defines it (field-level; abbreviated doc-comments cite owners):
+\begin{lstlisting}
+pub struct Document {
+    pub kind: DocKind,                  // pptx | ppsx | potx | pptm (type preserved)
+    pub slide_size: SizeEmu,            // from sldSz or the documented default
+    pub slides: Vec<SlideId>,           // presentation order (sldIdLst)
+    pub masters: Vec<MasterId>,
+    pub notes_masters: Vec<NotesMasterId>,
+    pub theme_by_master: Map<MasterId, ThemeId>,   // deterministic map (indexmap)
+    pub parts: PartStore,               // raw bytes + clean/dirty (SPEC-03)
+    pub sidecars: Sidecars,             // diagnostics-from-parse, provenance
+}
+pub struct Slide {
+    pub id: ObjectId, pub part: PartId,
+    pub layout: LayoutId,
+    pub shapes: Vec<ShapeNode>,         // attachment order = document order
+    pub clr_map_ovr: Option<ClrMapOvr>,
+    pub timing_raw: Option<RawTreeRef>, // compiled on demand (SPEC-08)
+    pub notes: Option<NotesSlideId>,
+}
+pub enum ShapeNode {
+    Shape(Shape), Group(GroupShape), Connector(Shape),
+    Picture(Picture), GraphicFrame(GraphicFrame),
+}
+pub struct Shape {
+    pub id: ObjectId, pub cnvpr_id: u32, pub name: String,
+    pub placeholder: Option<PhRef>,      // type + idx
+    pub xfrm: Option<Xfrm>,              // absent => degenerate rule
+    pub geom: Geometry,                  // Preset{id, av: Vec<(GuideName,i64)>}
+                                         // | Custom(PathSpec) | None
+    pub fill: Option<FillRef>, pub line: Option<LineRef>,
+    pub style_refs: Option<StyleMatrixRefs>,   // fillRef/lnRef/effectRef/fontRef
+    pub body: Option<TextBody>,
+    pub unknown: UnknownAttrs,           // raw ordered attrs (B.5)
+}
+pub struct TextBody {
+    pub body_pr: BodyPr,                 // insets, anchor, wrap, autofit
+    pub paragraphs: Vec<Paragraph>,
+}
+pub struct Paragraph { pub props: ParaProps, pub runs: Vec<Run>, /*..*/ }
+pub struct Run { pub props: RunProps, pub text: String, pub kind: RunKind }
+pub struct Xfrm { pub off: PointEmu, pub ext: SizeEmu,
+                  pub rot_60kdeg: i32, pub flip_h: bool, pub flip_v: bool }
+\end{lstlisting}
+Notes: ids that must round-trip verbatim (\texttt{cnvpr\_id}) are stored beside the derived \texttt{ObjectId}; every \texttt{Option} documents its absent-vs-empty semantics in rustdoc (the review checklist asks); no field is \texttt{f32/f64} (ARCH-REQ-18); all maps are ordered (\texttt{indexmap}) per DM-REQ-5.
+
+\section{Sidecar reference}
+\begin{center}
+\begin{tabular}{@{}L{3.4cm}L{5.2cm}L{4.6cm}@{}}
+\toprule
+Sidecar & Content & Invalidation \\
+\midrule
+parse-diagnostics & findings emitted during open, keyed by part & never (facts about input bytes) \\
+resolved-layout (per slide) & \texttt{ResolvedTextLayout}, resolved props with provenance & any transaction touching the slide's part chain; generation bump \\
+scene (per slide) & drawable tree & with resolved-layout \\
+timing-IR (per slide) & compiled IR & model edits to the slide (text edits don't touch timing; transform edits don't either --- IR is model-topology-dependent only) \\
+coverage-touch & grid rows exercised (corpus tooling) & engine version change \\
+\bottomrule
+\end{tabular}
+\end{center}
+Ownership rule restated concretely: sidecars are caches of pure functions of (model, engine version); deleting all sidecars must be behaviorally invisible except for time --- a CI test does exactly that mid-sequence and asserts byte-identical outputs.
+
+\section{Worked OOXML lift examples (v1.9)}
+\textbf{Group with child offset space.}
+\begin{lstlisting}
+<p:grpSp>
+ <p:grpSpPr><a:xfrm>
+   <a:off x="1000000" y="1000000"/><a:ext cx="4000000" cy="2000000"/>
+   <a:chOff x="0" y="0"/><a:chExt cx="2000000" cy="1000000"/>
+ </a:xfrm></p:grpSpPr>
+ <p:sp>... <a:off x="500000" y="250000"/>
+           <a:ext cx="1000000" cy="500000"/> ...</p:sp>
+</p:grpSp>
+\end{lstlisting}
+Lift: the group stores both coordinate spaces verbatim; the child's model transform stays in child space; flattening to device space happens at scene build (RN-REQ-16) as: scale $sx = 4000000/2000000 = 2$ (exact rational, 16.16), child device offset $= (1000000 + 500000 \cdot 2, 1000000 + 250000 \cdot 2) = (2000000, 1500000)$ EMU, extent $(2000000, 1000000)$ --- integers throughout; a non-exact ratio takes the single \texttt{round\_emu} site per coordinate at flatten time (LR-A6).
+\textbf{Field run.}
+\begin{lstlisting}
+<a:fld id="{5AC53BD0-...}" type="slidenum"><a:t>4</a:t></a:fld>
+\end{lstlisting}
+Lift: \texttt{RunKind::Field\{ftype:"slidenum", cached:"4"\}}; layout renders the \emph{cached} text (v0.1 policy: field recomputation is not layout's job; the cached value is what the file asserts); a \texttt{fld} whose cached text is empty renders empty with an \texttt{invalid-value} info. Round-trip: the \texttt{id} GUID round-trips verbatim (unknown-attr path if unmodeled).
+\textbf{Master text-style chain node.}
+\begin{lstlisting}
+<p:txStyles><p:titleStyle>
+  <a:lvl1pPr algn="ctr"><a:defRPr sz="4400"/></a:lvl1pPr>
+</p:titleStyle>...</p:txStyles>
+\end{lstlisting}
+Lift: stored as the master's per-family level table; LR-A1 consults it at chain position 3; provenance for a title run's 44pt when nothing closer supplies \texttt{sz} reads \texttt{master.titleStyle.lvl1}.
+
+\section{Attribute-lift tables (per element family)}
+The normative attr $\rightarrow$ model $\rightarrow$ default $\rightarrow$ round-trip mapping for the P0 read subset. Round-trip classes: V = verbatim (value preserved as read); T = typed (parsed, re-emitted canonically equal); U = unknown-bag (unmodeled, preserved raw). Defaults cite their source (ECMA default, observed default with capture link, or engine-documented default).
+\subsection*{\texttt{a:xfrm} (2D transform)}
+\begin{center}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Attr/child & Model field & Type & Default & RT \\
+\midrule
+\texttt{a:off@x,y} & \texttt{off.x,.y} & i64 EMU & 0 (ECMA) & T \\
+\texttt{a:ext@cx,cy} & \texttt{ext.cx,.cy} & i64 EMU & 0 $\Rightarrow$ degenerate rule & T \\
+\texttt{@rot} & \texttt{rot\_60kdeg} & i32 & 0 & T \\
+\texttt{@flipH,@flipV} & \texttt{flip\_h,\_v} & bool & false & T \\
+\texttt{a:chOff/chExt} & group child space & i64 EMU & = off/ext (identity) & T \\
+\bottomrule
+\end{tabular}
+\end{center}
+\subsection*{\texttt{a:rPr} (run properties, subset)}
+\begin{center}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Attr/child & Model field & Type & Default & RT \\
+\midrule
+\texttt{@sz} & \texttt{sz\_centipt} & i32 & chain (1800 terminal) & T \\
+\texttt{@b,@i} & \texttt{bold,italic} & bool & chain (false) & T \\
+\texttt{@u} & \texttt{underline} & enum(17) & none & T \\
+\texttt{@strike} & \texttt{strike} & enum(3) & noStrike & T \\
+\texttt{@spc} & \texttt{tracking\_centipt} & i32 & 0 & T \\
+\texttt{@baseline} & \texttt{baseline\_pct1000} & i32 & 0 & T \\
+\texttt{@cap} & \texttt{caps} & enum(3) & none & T \\
+\texttt{@lang,@altLang} & \texttt{lang,alt\_lang} & string & absent & V \\
+\texttt{a:latin/ea/cs@typeface} & \texttt{face\_req[family]} & string & theme slot & T \\
+\texttt{a:solidFill} & \texttt{color} & ColorSpec & chain & T \\
+\texttt{a:highlight} & \texttt{highlight} & ColorSpec & absent & T \\
+\texttt{a:hlinkClick@r:id} & \texttt{hlink\_rel} & RelId & absent & V \\
+(other children) & --- & --- & --- & U \\
+\bottomrule
+\end{tabular}
+\end{center}
+\subsection*{\texttt{a:pPr} (paragraph properties, subset)}
+\begin{center}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Attr/child & Model field & Type & Default & RT \\
+\midrule
+\texttt{@algn} & \texttt{align} & enum(l,ctr,r,just,dist,...) & l (chain) & T \\
+\texttt{@lvl} & \texttt{level} & u8 0--8 & 0 & T \\
+\texttt{@marL,@marR,@indent} & margins/indent & i64 EMU & 0 & T \\
+\texttt{@rtl} & \texttt{rtl} & bool & first-strong heur. & T \\
+\texttt{@defTabSz} & \texttt{def\_tab} & i64 EMU & 914400 (ECMA) & T \\
+\texttt{a:lnSpc,spcBef,spcAft} & spacing & Pct1000|CentiPt & 100\%/0/0 & T \\
+\texttt{a:buNone/buChar/buAutoNum} & \texttt{bullet} & enum+payload & inherit & T \\
+\texttt{a:buSzPct/buSzPts} & bullet size & Pct1000|CentiPt & 100\% & T \\
+\texttt{a:buFont,buClr} & bullet face/color & string/ColorSpec & follow-text & T \\
+\texttt{a:tabLst} & tab stops & Vec & absent & T \\
+\bottomrule
+\end{tabular}
+\end{center}
+\subsection*{\texttt{a:bodyPr} (text body properties)}
+\begin{center}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Attr & Model field & Type & Default & RT \\
+\midrule
+\texttt{@lIns,tIns,rIns,bIns} & insets & i64 EMU & 91440/45720/91440/45720 (ECMA) & T \\
+\texttt{@anchor} & \texttt{anchor} & enum(t,ctr,b,just,dist) & t & T \\
+\texttt{@anchorCtr} & \texttt{anchor\_ctr} & bool & false & T \\
+\texttt{@wrap} & \texttt{wrap} & enum(square,none) & square & T \\
+\texttt{@vert} & \texttt{vert} & enum(7) & horz (others: honesty path) & T \\
+\texttt{@numCol,@spcCol} & columns & u8 / i64 & 1 / 0 (numCol$>$1: declared A) & T \\
+\texttt{a:normAutofit@fontScale,@lnSpcReduction} & autofit stored & Pct1000 & 100000/0 & T \\
+\texttt{a:spAutoFit / a:noAutofit} & autofit mode & enum & noAutofit & T \\
+\texttt{a:prstTxWarp} & --- & --- & --- & U (declared A-row) \\
+\bottomrule
+\end{tabular}
+\end{center}
+\subsection*{\texttt{p:pic} (picture)}
+\begin{center}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Attr/child & Model field & Type & Default & RT \\
+\midrule
+\texttt{p:blipFill/a:blip@r:embed} & \texttt{image\_rel} & RelId & required & V \\
+\texttt{a:blip@r:link} & \texttt{image\_link} & RelId & absent (external; MEDIA-REQ-6) & V \\
+\texttt{a:srcRect} & crop rect & Pct1000$\times$4 & 0,0,0,0 & T \\
+\texttt{a:stretch/a:tile} & fill mode & enum+payload & stretch & T \\
+\texttt{a:blip} compression/effects children & --- & --- & --- & U \\
+\bottomrule
+\end{tabular}
+\end{center}
+Every U row above corresponds to an Appendix G grid entry (P or A state) --- the lift table and the grid are cross-checked by the scanner (attribute masks).
+
+\section{Enumerations \& absent-vs-empty reference}
+\begin{lstlisting}
+pub enum RunKind { Text, Field { ftype: String, guid: String },
+                   LineBreak }         // a:br is a run-level node
+pub enum Geometry { Preset { id: PresetId, av: Vec<(SmolStr, i64)> },
+                    Custom(PathSpec), None }
+pub enum FillRef { Solid(ColorSpec), Gradient(GradSpec),
+                   Pattern(PattSpec), Picture(PicFillSpec),
+                   Group,               // grpFill: inherit from group
+                   None }               // a:noFill -- distinct from absent!
+\end{lstlisting}
+Absent-vs-empty decisions of record (the ones that bite):
+\begin{center}
+\begin{tabular}{@{}L{4.2cm}L{8.6cm}@{}}
+\toprule
+Field & Semantics \\
+\midrule
+\texttt{fill: Option<FillRef>} & \texttt{None} (absent) = inherit via style matrix / theme; \texttt{Some(FillRef::None)} = explicit noFill terminates the chain --- two different renders \\
+\texttt{xfrm: Option<Xfrm>} & absent = the degenerate-transform rule (placeholder inherits layout xfrm; non-placeholder gets zero-box + diagnostic) \\
+\texttt{Run.text == ""} & legal (empty run); preserved; measures zero; distinct from a deleted run (ChangeSet knows the difference) \\
+\texttt{ph: Option<PhRef>} & absent = not a placeholder (no layout-link resolution at all) --- never ``placeholder with defaults'' \\
+\texttt{a:bodyPr} absent & defaults table applies; \emph{empty} \texttt{<a:bodyPr/>} is the same as absent for resolution but round-trips as written (IO-REQ-25 empty-form preservation) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{ObjectId edge rules (renumbering \& collisions)}
+Rules that make ids agent-safe: ids derive from (part, cNvPr id) --- so ids are stable under \emph{content} edits (text, transforms) and change only when identity-bearing structure changes (a shape moved between slides is a new id: correct, it \emph{is} a different object address). Run keys (\texttt{:pN:rM}) renumber within their paragraph when runs split/merge --- documented consequence: after \texttt{set\_run\_text}, previously-fetched run keys for \emph{that paragraph} may be stale; the transaction result echoes the target's post-apply key (\texttt{new\_key}) so agents re-anchor without a full re-query (the C.6.6 result schema carries it). Hash-collision posture: 64-bit truncated SHA-256 over a namespace the author controls; accidental collision within a document is astronomically unlikely and \emph{detected} (the lift pass asserts uniqueness post-derivation; a detected collision is E\_INTERNAL --- fail loud, never disambiguate silently, because a silent tiebreak would make ids input-order-dependent).
+
+\section{TextBody invariants (the model's own rules)}
+Invariants the lift enforces and the mutation layer preserves (each with its test family): every \texttt{Paragraph} has $\geq$0 runs and exactly one \texttt{ParaProps} (absent \texttt{a:pPr} lifts to the empty props value --- absent-vs-empty is resolved at lift for paragraphs because the chain treats them identically, recorded asymmetry vs bodyPr); \texttt{Run.text} is the decoded XML text content with entity references resolved and \texttt{xml:space} honored (preservation of significant whitespace is a lift-time decision recorded per run --- the writer re-emits \texttt{xml:space="preserve"} iff the content requires it, delta-contract-visible); line breaks (\texttt{a:br}) are run-position nodes, not characters (no \texttt{\textbackslash n} ever appears in \texttt{Run.text} --- the invariant that keeps break semantics out of string processing); \texttt{endParaRPr} is stored on the paragraph (it styles the paragraph mark: empty-paragraph height, B-series worked example, and the properties a run appended at paragraph end inherits --- the two jobs OOXML gives it, both modeled); run merging is \emph{never} performed at lift (adjacent identically-styled runs stay distinct --- fidelity beats normalization; merging is a mutation the op set doesn't offer, so it never happens, full stop). The last invariant is the load-bearing one for round-trip: run structure is authored structure.
+
+\section{Notes \& comments model (read surfaces)}
+Notes slides: full \texttt{TextBody} model (the notes placeholder's chain runs through the notes master --- ppt\_notes row); modeled because pipelines mine speaker notes (ModelView \texttt{kind:"text"} works on notes ObjectIds identically) and because notes text participates in loss detection like any text. Comments (modern \texttt{p:cm} + threaded \texttt{commentAuthors}): preserved parts surfaced read-only via \texttt{kind:"comments"} --- \{author (by index into the authors part, both surfaced), timestamp string verbatim, anchor (slide + optional ObjectId when \texttt{spid} resolves), text\} --- untrusted strings all (the viewer escapes; the schema description warns); comment \emph{mutation} is out of the frozen op set (recorded op-set-RFC candidate alongside tags --- the agent-workflow pull is real and the answer is the RFC process, not scope creep). Neither surface affects layout or rendering --- they are document \emph{facts} the read API carries because ``what does this deck say about itself'' is half of verification's client base.
+
+\section{Sidecar memory notes (the model's runtime shape)}
+The sidecar layers over the immutable-ish model: resolved-layout per slide (built lazily at first need, retained for the engine lifetime --- the SPEC-14 no-eviction rule's data structure), scene per (slide, scale-bucket) where thumbnail and full-scale coexist, the ModelView pagination vectors (B.35), and the FontSet's shaped-run cache keyed by (face, size-fx, feature-set-hash, text-hash) --- the one content-keyed cache, bounded by the runs ceiling and cleared on generation bump like everything else. Generation bump granularity: per-\emph{slide} where the transaction's touched parts permit (a slide-scoped edit invalidates one slide's sidecars; a master edit invalidates its dependents via the dependency map the chain resolver already maintains --- reuse, not new machinery), whole-document for structural ops. The notes are here rather than SPEC-14 because the sidecar \emph{shapes} are model-adjacent design (what exists) while SPEC-14 owns the accounting (what it costs) --- the boundary sentence that keeps two specs from growing the same section.

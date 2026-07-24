@@ -1,0 +1,88 @@
+\chapter{Phase-Gate Evidence Ledger Template}
+
+One instance per phase gate (and per \S II.5 spike gate within Phase 0). The filled ledger is the artifact reviewers sign --- a gate without a complete ledger cannot be signed. Blank cells are the point: this volume ships the template empty; results exist only when measured.
+
+\section{Header block}
+\begin{longtable}{L{4.0cm} L{9.8cm}}
+\toprule
+Gate & \emph{(e.g.\ Phase 0 $\rightarrow$ 1; Spike Gate 3 --- determinism)} \\
+Date opened / closed & \\
+Engine version + git hash & \\
+Corpus version (CORPUS-REQ-7) & \\
+FontSet fingerprint(s) & \\
+Platform matrix run & \\
+Artifact digests (per REL matrix cell, if applicable) & \\
+\bottomrule
+\end{longtable}
+
+\section{Metric rows (one per gate-relevant metric)}
+\begin{longtable}{L{3.4cm} L{2.0cm} L{1.8cm} L{1.8cm} L{1.6cm} L{2.6cm}}
+\toprule
+\textbf{Metric (source \S)} & \textbf{Class} & \textbf{Bar / floor} & \textbf{Measured} & \textbf{Pass?} & \textbf{Evidence ref} \\
+\midrule
+\emph{e.g.\ parts byte-identical (\S II.4)} & Target & $\geq$99.5\% / 99\% & \emph{blank} & \emph{blank} & \emph{run id / dashboard link} \\
+\emph{e.g.\ unexplained losses} & Hard & 0 & & & \\
+\emph{e.g.\ 100$\times$ bit-stability} & Hard & 100\% & & & \\
+\emph{\ldots} & & & & & \\
+\bottomrule
+\end{longtable}
+
+\section{Exception records (if any)}
+Per D19 \texttt{TestException} schema --- one block per exception: requirement/test id \textperiodcentered\ reason \textperiodcentered\ risk assessment \textperiodcentered\ mitigation \textperiodcentered\ owner \textperiodcentered\ approver \textperiodcentered\ expiry date. An expired exception at the next gate is an automatic red.
+
+\section{Commercial evidence block (gates that require it)}
+Interviews (count / qualified / scores summary) \textperiodcentered\ decks received under the wedge \textperiodcentered\ strong-interest accounts \textperiodcentered\ pilots signed/active/complete + criteria outcomes (PILOT-REQ-6 per pilot) \textperiodcentered\ conversion states \textperiodcentered\ revenue booked \textperiodcentered\ ledger delta since last gate.
+
+\section{Decision block}
+Outcome: pass / pass-with-exceptions / fail (\S III.3 rule invoked: \emph{name it}) \textperiodcentered\ narrative (5 lines max) \textperiodcentered\ sign-offs: engine lead / test lead / security reviewer (where required by the sign-off matrix) / product owner, each with date. A signature asserts: ``the evidence above is real, current, and complete to my knowledge.''
+
+\section{Filled example (ILLUSTRATIVE --- fictitious values, not evidence)}
+Every value below is invented to show reviewers what a \emph{complete} ledger looks like; nothing here has been measured, and this section may never be cited as a result (the \pending{} register remains the truth). The example gate: Spike Gate 3 (determinism), hypothetical.
+
+\subsection*{Header block (example)}
+Gate: Spike Gate 3 --- determinism \textperiodcentered\ Opened 20XX-W6 / closed 20XX-W7 \textperiodcentered\ Engine 0.0.3-spike+g1a2b3c4 \textperiodcentered\ Corpus corpus-v3 (61 decks / 1{,}544 slides) \textperiodcentered\ FontSet fp:9a8b\ldots (engine-only) \textperiodcentered\ Platforms: linux-x86\_64, macos-aarch64, windows-x86\_64, wasm32 \textperiodcentered\ Artifacts: n/a (spike gate).
+
+\subsection*{Metric rows (example)}
+\begin{longtable}{L{4.2cm} L{1.4cm} L{2.2cm} L{2.2cm} L{1.2cm} L{2.2cm}}
+\toprule
+Metric & Class & Bar & Measured & Pass? & Evidence \\
+\midrule
+100$\times$ bit-stability per platform & Hard & 100\% & 100\% (3$\times$100 runs) & yes & run det-0142 \\
+Fresh-process stability (10$\times$) & Hard & 100\% & 100\% & yes & run det-0142 \\
+Cross-platform geometry equality & Hard & 100\% & 99.87\% (2 decks diverge) & \textbf{no} & run det-0143; bundles b-77, b-78 \\
+WASM frame-hash parity & Target & 100\% / 99\% & 99.94\% & floor-pass & run det-0144 \\
+\bottomrule
+\end{longtable}
+
+\subsection*{Exception records (example)}
+None --- the failed Hard row cannot be excepted (Hard gates take no exceptions); the gate outcome below reflects it.
+
+\subsection*{Decision block (example)}
+Outcome: \textbf{fail} (\S III.3 invoked: pre-committed fallback = font-loading path audit before backend re-evaluation). Narrative: two CJK-heavy decks produce 1-EMU advance divergence on macos-aarch64 only; bisect localizes to platform-conditional compilation in the shaping scale path; fix identified; gate re-run scheduled W8. Sign-offs: engine lead (sig, date), test lead (sig, date). \emph{Note the shape of an honest failure: localized, bundled, scheduled --- the ledger's job is to make this boring.}
+
+\section{Second filled example: Phase-1 exit (ILLUSTRATIVE --- fictitious)}
+Same rules as the first example: invented values, never citable, shown so reviewers know a \emph{passing} ledger's shape too (the first example shows failure).
+\textbf{Header:} Phase-1 exit gate \textperiodcentered\ 20XX-W18 \textperiodcentered\ engine 0.1.0-rc2+gdeadbee \textperiodcentered\ corpus-v7 (188 decks / 5{,}102 slides) \textperiodcentered\ platforms trio+wasm \textperiodcentered\ artifacts: release-candidate set rc2.
+\textbf{Selected metric rows (of the full \S II.4 table):} round-trip byte-identity 188/188 (Hard, pass; run rt-0912); unexplained loss 0 (Hard, pass); determinism battery pass all platforms (det-0311); Modeled-row conformance 100\% of P0 grid rows green (cov-0288); report-schema validity 100\%; catch-rate on labelled defect corpus 74.2\% vs bar 70\% (Target, pass; labels corpus-v7/$\kappa$ log attached); FP rate 6.1\% vs bar $\leq$8\% (Target, pass); P50 open+verify 412\,ms vs budget 600\,ms (Target, pass; bench-0177 with IQR log); WASM budget 1.9$\times$ floor vs $\leq$2$\times$ (pass).
+\textbf{Exceptions:} one Target exception recorded: autofit TXT-FIT-1 agreement 96.8\% vs 98\% target --- exception \#E-014, expiry Phase-2 gate, owner layout lead, remediation: quantization-ladder recalibration against capture run 3 (ticket linked). Hard rows: no exceptions (none permitted).
+\textbf{Decision:} pass-with-exception (Target-class only); sign-offs: four roles, dated. \emph{Note what the exception is not: it is not a quiet tolerance edit --- the bar stayed, the miss is recorded, the fix has an owner and an expiry.}
+
+\section{Second filled example (ILLUSTRATIVE): a passed Target gate with a floor-pass}
+Same fictitious-values rule as above; shown because floor-passes are the subtlest ledger entry and get recorded wrong most often.
+\textbf{Header:} Gate: Phase-2 exit, WASM parity row \textperiodcentered\ Engine 0.1.0-rc2 \textperiodcentered\ corpus-v5 (88/2{,}410) \textperiodcentered\ envelope keys recorded.
+\textbf{Row:} WASM frame-hash parity vs linux reference --- class Target (bar 100\%, floor 99\%) --- measured 99.62\% (9 decks / 2{,}410 diverge) --- \textbf{floor-pass}.
+\textbf{Required floor-pass annotations (all present or the entry is invalid):} (1) divergence inventory: the 9 decks listed by manifest id with first-divergence tiles bundled; (2) classification: all 9 in one class (gradient-heavy fills; backend AA difference on the wasm build's opt level) --- a floor-pass spanning \emph{unrelated} classes is treated as a fail regardless of percentage (heterogeneous divergence means we don't understand it; the rule is written here because it bit once in the spike, per the register); (3) the tracking issue + target release for closing to 100\%; (4) sign-off by \emph{both} engine and test leads (Target floor-passes need two signatures precisely because they are the tempting place to hide drift).
+\textbf{Decision:} pass-at-floor recorded; the gate proceeds; the row stays open in the ledger until 100\% or a documented re-classification --- floor-pass is a loan, not a write-off.
+
+\section{Exception-record filled example (ILLUSTRATIVE)}
+The one ledger artifact not yet shown filled. Exception records apply to \emph{Soft} metrics only (Hard takes none; Target uses the floor mechanism); fictitious values as before:
+\textbf{Exception EX-7 (example).} Metric: cold-start latency, reference deck, \S II.4 Soft row (budget 400\,ms). Measured: 462\,ms (run bench-0311). Exception requested by: engine lead. Rationale: the W13 FontSet fingerprint addition moved face hashing into open; the 62\,ms delta is attributable (flame-graph linked) and the planned lazy-hash change (issue \#412) removes it; carrying the miss for one gate beats landing a rushed cache. Scope: this gate only; auto-expires at the next gate (exceptions never roll forward silently --- re-request or fix). Compensating evidence: warm-path budgets all pass; the regression is cold-only. Sign-off: test lead (the \emph{other} lead signs exceptions --- the requester never approves their own). Disposition at next gate: [to be filled --- an exception record without its follow-up disposition is an audit finding after the gate closes].
+
+\section{Ledger storage format \& gate schedule}
+\textbf{Format.} The ledger is a directory of per-gate TOML files (\texttt{ledger/\{gate-id\}.toml}) --- diffable, greppable, PR-reviewed like everything else; sign-offs are commit trailers by the signing leads (\texttt{Gate-signoff: engine-lead <..>}) so authorship is git-verifiable; the ledger renderer produces the human tables in this appendix's format from the TOML (projection rule --- the appendix examples are what renders look like, the TOML is truth). Schema: header block fields as C.6-style requireds; metric rows keyed by registry metric ids; exception records embedded with their expiry. \textbf{Schedule.} Gates in dependency order with their opening criteria: Spike Gates 1--4 (Phase 0, open when their protocol's inputs exist); Phase-0 exit (all spike gates dispositioned --- dispositioned, not necessarily passed: a documented fail-and-fallback is a valid disposition, \S III.3); Phase-1 exit (\S II.4 corpus rows); Phase-2 exit (binding parity + external-integrator smoke); Phase-3 (hosted security matrix + privacy drill); Phase-4 (pilot instrumentation live); release gates per SPEC-18 at every cut. The schedule is reproduced here from \S II.5/III \emph{by reference} --- this appendix owns evidence \emph{format}; the plan owns \emph{criteria}; the sentence exists because that boundary is the one auditors probe first.
+
+\section{Evidence artifact naming (the ledger's pointers)}
+Evidence links in ledger rows use the stable id schemes, catalogued: CI runs \texttt{ci-\{n\}}; determinism runs \texttt{det-\{n\}} (SPEC-10 report files); bench runs \texttt{bench-\{n\}} (protocol-stamped); capture runs \texttt{cap-\{run\}-*} (SPEC-13); bundles \texttt{b-\{n\}} (failure bundles archived by the harness); fuzz crashers \texttt{fz-\{target\}-\{n\}}. Rules: ids are immutable pointers into append-only stores (re-running produces a new id --- evidence is never overwritten, the ledger discipline's storage-layer half); a ledger row citing an id that doesn't resolve fails the ledger renderer's link check (broken evidence = invalid entry, mechanically); retention: evidence stores outlive the gates citing them by policy (release-cited evidence retained for the support window minimum --- an auditable gate whose evidence expired is un-audited retroactively, the failure the retention rule exists to prevent).
+
+\section{Reading a ledger (the auditor's five minutes)}
+The closing note for this appendix's audience --- an auditor or new lead opening the ledger cold, the five-minute read that the format guarantees: (1) the gate index (one file per gate, dated) answers ``where is the program'' at a glance --- the newest file's header is the current state; (2) any file's metric rows answer ``on what evidence'' --- every row's evidence id resolves (the link check's guarantee) and every number carries its class letter, so Hard misses jump out structurally; (3) floor-passes and exceptions are the audit's actual work: each carries its mandatory annotations (the loan metaphor's paperwork) and each has a disposition-by date --- an expired disposition is the finding to write first; (4) the \pending{} register cross-read: values still pending at a gate that claims them measured is the contradiction class the format makes greppable (\texttt{grep -l pending} against the gate's metric ids --- a one-line audit); (5) the sign-off trailers are git-verifiable (the commit-trailer rule) --- authorship questions have cryptographic answers. What the five minutes cannot tell an auditor, stated honestly: whether the evidence itself is good --- the ledger proves \emph{that} claims trace to artifacts, and sampling the artifacts is the audit's irreducible second hour. The format's whole ambition is making the first five minutes mechanical so the second hour goes where judgment is actually needed.

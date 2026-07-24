@@ -1,0 +1,148 @@
+\chapter{SPEC-19 --- Observability, Logging, Metrics \& Debug Bundles (new in v1.6)}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine \; \textbf{Traces to:} D19 (ReproBundle discipline), D20 (telemetry consent posture: off by default), ARCH-REQ-2 (logging isolated from outputs), DET-REQ-4 (failure bundles).
+
+\section{Posture}
+\req{OBS-REQ-1}{\textbf{Local-only by default.} The engine, CLI, and viewer emit no telemetry, no crash upload, no network diagnostics --- ever, in any default configuration. Observability features are sinks the \emph{embedder or operator} attaches (feature \texttt{obs}); the hosted service is the only first-party operator of them.}
+\req{OBS-REQ-2}{\textbf{Content-free discipline.} Logs and metrics never contain deck bytes, text runs, media, filenames beyond what the caller passed as an explicit label, or any content-derived string other than: SHA-256 fingerprints, ObjectIds, part names, sizes, counts, codes, and durations. A grep-lint over log call sites enforces the allowlist (same mechanism as ARCH-REQ-17d).}
+
+\section{Structured logging}
+\req{OBS-REQ-3}{Log records are structured (JSON lines when \texttt{obs} sink active): \texttt{\{ts, level, target, event, trace\_id?, input\_sha256?, object\_id?, code?, dur\_ms?, fields...\}}; levels error/warn/info/debug/trace; \texttt{XENON\_LOG} filters by target/level (CLI-REQ-9's one env var). Logging must be off the deterministic output path: enabling any log level changes no output byte (asserted by a determinism run with trace logging on).}
+\req{OBS-REQ-4}{\textbf{Trace IDs.} Every top-level operation gets a \texttt{trace\_id} (random, never content-derived); it appears in logs, error details, debug bundles, and hosted audit records --- the join key for support without content.}
+
+\section{Metrics}
+\req{OBS-REQ-5}{Engine counters/timers (exposed via the \texttt{obs} sink; hosted scrapes them): per-stage durations (parse/resolve/raster/verify/serialize), memory high-water, diagnostic counts by class, cache hit rates, ceiling-trip counts, error-code counts. Hosted adds: queue depth, job latency percentiles, sandbox recycle counts, per-tenant usage (metering). Metric names are a versioned contract (\texttt{metrics\_version}).}
+
+\section{Render trace \& debug bundles}
+\req{OBS-REQ-6}{\textbf{Render trace capture (opt-in).} With \texttt{--debug-trace} (CLI) or the API flag: the engine records the stage timeline + per-slide stage durations + resolved-scene statistics (counts only) into a trace JSON --- content-free, safe to attach to public issues.}
+\req{OBS-REQ-7}{\textbf{Debug bundle.} \texttt{xenon debug-bundle <file> --out bundle.zip} produces: version triple, platform, FontSet fingerprint, limits in effect, the report JSON, the LossReport, the render trace, and (only with explicit \texttt{--include-input}) the input deck. Default excludes the deck --- privacy-safe reproducible bug reports; the bundle README states exactly what is inside. DET-REQ-4 failure bundles are this format + the divergence section.}
+\req{OBS-REQ-8}{\textbf{Reproducibility.} A bundle (with input included, or with the reporter re-supplying the deck) + the pinned engine version must reproduce the reported behavior deterministically --- the D19 one-command repro posture: \texttt{xenon repro bundle.zip} re-runs and diffs.}
+
+\section{Hosted-service observability}
+\req{OBS-REQ-9}{The service logs per OBS-REQ-2/3 with tenant + trace\_id; audit records per HV-REQ-11 are a separate, stricter stream; dashboards cover the OBS-REQ-5 hosted metrics; alerts: error-rate, queue-latency, sandbox-failure, retention-sweep-failure (a missed deletion deadline pages --- privacy is an SLO).}
+
+\section{Edge cases}
+Log sink slow/blocked (bounded buffer, drop-with-counter --- engine latency never depends on sinks); trace flag on a poisoned handle (static info only); bundle of a deck that no longer reproduces after engine upgrade (bundle records the exact version; repro tool refuses version mismatch unless \texttt{--force}, printing the caveat).
+
+\section{Test plan}
+Grep-lint (OBS-REQ-2) with red fixtures; logging-on determinism run (OBS-REQ-3); bundle round-trip test (create $\rightarrow$ repro $\rightarrow$ identical outcome); metrics-contract golden (names/types); hosted alert rules fire on injected failures (chaos suite with SPEC-12). \textbf{Acceptance:} determinism-with-logging green (Hard family); content-free lint green per merge.
+
+\section{Traceability}
+OBS-REQ-1 $\rightarrow$ D20 telemetry posture; OBS-REQ-2/7 $\rightarrow$ privacy rules (D11-class honesty, HV-REQ-4); OBS-REQ-3 $\rightarrow$ ARCH-REQ-2; OBS-REQ-7/8 $\rightarrow$ D19 ReproBundle, DET-REQ-4. Open questions: OpenTelemetry-compatible sink shape; trace sampling for hosted volume; whether the viewer gets an in-page debug panel (likely Phase 3).
+
+% ================= v1.9 EXPANSION =================
+\section{Structured log schema (normative)}
+NDJSON, one event per line, against \texttt{log-0.1.schema.json}:
+\begin{lstlisting}
+{"ts":"2026-07-22T14:03:11.204Z","level":"info","trace":"tr_8c1f22ab",
+ "op":"verify","stage":"layout.slide","fields":{"slide":3,
+ "shapes":14,"dur_us":8123},"engine":"0.1.0"}
+\end{lstlisting}
+Field rules: \texttt{trace} random per operation (OBS-REQ-4); \texttt{stage} from the documented stage tree (\texttt{open.\{container,content\_types,rels,parse\_part\}}, \texttt{layout.\{resolve,itemize,shape,break,autofit\}}, \texttt{scene.build}, \texttt{raster.\{tile,encode\}}, \texttt{verify.\{semantic,geometry,perceptual\}}, \texttt{mutate.txn}, \texttt{serialize.\{emit,zip,loss\}}); \texttt{fields} values restricted to the content-free allowlist (counts, durations, sizes, ids, hashes, enum names --- the OBS-REQ-2 grep-lint enforces the closed key set, red fixtures included). Forbidden forever: text content, font family names from documents, part names beyond the standard skeleton, anything derived from deck strings. Levels: \texttt{error} = operation-fatal; \texttt{warn} = degraded (skip-on-fail paths); \texttt{info} = stage summaries; \texttt{debug} = off in release builds and absent from the deterministic path either way (OBS-REQ-3: logging runs on a side channel fed by value snapshots, never interleaved with computation).
+
+\section{Render trace (opt-in, content-free)}
+\texttt{trace:"render"} option emits per-stage timing + counter records: per slide \{resolve\_us, itemize\_us, shape\_us, break\_us, autofit\_iters, scene\_nodes, raster\_us, encode\_us, peak\_rss\_delta\}. Purpose: pilot latency triage without content exposure. The trace is deterministic in structure (same stages, same order) but not in timing values --- timing fields are excluded from any hash and marked \texttt{nondeterministic:true} in the schema so no tooling ever gates on them (DET separation).
+
+\section{Failure bundle (normative layout)}
+\texttt{xenon-bundle-\{trace\}.zip}:
+\begin{lstlisting}
+manifest.json      # bundle-0.1: versions, platform, fingerprints,
+                   # op, options (redacted per allowlist), error record
+log.ndjson         # the operation's structured log
+report.json        # if produced (may be absent)
+stage_trace.json   # render trace if enabled
+repro.sh           # exact CLI invocation to replay (paths templated)
+input/             # ABSENT by default (OBS-REQ-7); included only with
+                   # --bundle-include-input after an explicit prompt
+\end{lstlisting}
+\texttt{repro.sh} example: \texttt{xenon verify --json --tolerances 1 --limits-profile default \$INPUT > report.json} --- one command, engine version asserted first (\texttt{xenon version --require 0.1.0}). OBS-REQ-8 acceptance: a bundle produced on machine A replays on machine B with byte-identical report (given the input file), asserted in CI with a bundle round-trip test.
+
+\section{Hosted metrics contract (OBS-REQ-5)}
+Prometheus-style, versioned as \texttt{metrics-0.1}; aggregates only, no per-document labels:
+\texttt{xn\_jobs\_total\{state,op,tier\}}, \texttt{xn\_job\_duration\_seconds} (histogram, per op), \texttt{xn\_queue\_depth\{tenant\_bucket\}} (bucketed, never per-tenant-id in shared dashboards), \texttt{xn\_engine\_errors\_total\{code\}}, \texttt{xn\_sandbox\_kills\_total\{reason\}}, \texttt{xn\_retention\_deletions\_total}, \texttt{xn\_retention\_overdue} (gauge --- the page-worthy one), \texttt{xn\_result\_url\_404\_rate}, \texttt{xn\_parity\_check\_failures\_total} (from the continuous sampled hosted-vs-local comparison). Alert rules ship with the service: \texttt{retention\_overdue > 0} pages (privacy promise breach is a sev-1); \texttt{parity\_check\_failures\_total} increase pages (fidelity promise breach); sandbox kill-rate anomaly warns.
+
+\section{Operational dashboards (hosted tier)}
+Four boards, all aggregate: (1) \emph{Reliability} --- job success rate, duration percentiles per op, worker-loss retries; (2) \emph{Privacy SLOs} --- deletion latency histogram, overdue gauge, audit-log write failures (zero-tolerance); (3) \emph{Abuse} --- limit rejections by code, soft-locks active, result-URL 404 anomalies; (4) \emph{Fidelity} --- parity sample pass rate, error-code mix shift week-over-week (a drifting E\_MALFORMED\_REQUIRED rate is an early corpus-drift signal feeding SPEC-20 intake). Dashboard queries are repository files (reviewable, versioned) --- operations config follows the same docs-with-change rule as code (DEV-REQ-5).
+
+\section{Local observability surface}
+The engine library itself exposes only: the structured log stream (callback or file), the render trace option, and the debug-bundle builder. No metrics endpoint, no background threads, no periodic anything --- a library that phones nowhere and does nothing when idle (OBS-REQ-1; a CI test asserts zero file descriptors and zero threads created by \texttt{open}+\texttt{drop} beyond the caller's).
+
+\section{Stage tree (complete enumeration)}
+The closed \texttt{stage} vocabulary shared by logs, error records, and traces (SPEC-07's dispatch tags ops; stages are within-op):
+\begin{center}
+\begin{tabular}{@{}L{3.8cm}L{8.8cm}@{}}
+\toprule
+Stage & Covers \\
+\midrule
+api.validate / api.resolve / api.dispatch & argument grammar; id resolution; lifecycle CAS \\
+open.container & EOCD scan, CD walk, member checks \\
+open.content\_types / open.rels & the two navigation structures \\
+open.parse\_part & per-part XML lift (part name in fields) \\
+open.fontset & FONT-A1 construction \\
+layout.resolve & LR-A1 chain per shape \\
+layout.itemize / layout.shape / layout.break / layout.autofit & LR-A9 / shaping / LR-A10+breaking / LR-A5 \\
+layout.geom & preset evaluation + flatten \\
+scene.build & drawable tree \\
+raster.tile / raster.encode & backend painting; PNG \\
+verify.semantic / verify.geometry / verify.perceptual & the three oracle tiers \\
+verify.assemble & report construction \\
+timeline.compile & IR \\
+mutate.txn & validation + apply + undo bookkeeping \\
+serialize.emit / serialize.zip / serialize.loss & part emit; archive; detector \\
+\bottomrule
+\end{tabular}
+\end{center}
+Adding a stage is additive (consumers must tolerate unknown stages --- stated in the log schema); renaming is 0.x-forbidden (dashboards and alert rules key on these strings).
+
+\section{Alert runbooks (hosted; one per shipped alert)}
+Each shipped alert rule carries a runbook file; the four that page: \textbf{retention\_overdue $>$ 0} (sev-1): confirm via the deletion-queue dashboard; if the sweeper is wedged, run the manual sweep with the audited break-glass role; every affected tenant gets a proactive notice with the overdue window --- the privacy promise includes telling people when we missed it; postmortem mandatory. \textbf{parity\_check\_failures $>$ 0} (sev-1): freeze the deploy pipeline (parity failure = hosted differs from engine = the product promise is broken); capture the failing sample's bundle; bisect service-side (the engine is deterministic --- parity failures are service bugs by strong prior); unfreeze only with the fix + a parity re-run. \textbf{sandbox kill-rate anomaly} (sev-2): distinguish one-tenant (abuse flow) from cross-tenant (engine or limits regression --- check the last engine bump); the abuse path is the soft-lock flow, the regression path is a rollback candidate. \textbf{audit-log write failure} (sev-1): the service refuses new mutating work when audit writes fail (fail-closed --- an unauditable action is worse than a rejected one, stated as policy); runbook = restore the audit store, then drain the refused-request backlog metric. Non-paging alerts (queue-age warnings, 404-rate) route to the weekly review with trend charts.
+
+\section{Log-line examples per stage family (reference)}
+One representative line per family (all fields from the allowlist; abbreviated \texttt{ts}/\texttt{engine}):
+\begin{lstlisting}
+{"level":"info","trace":"tr_8c1f22ab","op":"open","stage":"open.container",
+ "fields":{"parts":214,"bytes":8388608,"dur_us":9120}}
+{"level":"warn","trace":"tr_8c1f22ab","op":"open","stage":"open.parse_part",
+ "fields":{"part_role":"media","code":0,"count":1}}   // skip-on-fail path
+{"level":"info","trace":"tr_8c1f22ab","op":"verify","stage":"layout.autofit",
+ "fields":{"slide":3,"iters":11,"dur_us":842}}
+{"level":"info","trace":"tr_8c1f22ab","op":"verify","stage":"raster.tile",
+ "fields":{"slide":3,"cache_hits":412,"dur_us":18773}}
+{"level":"error","trace":"tr_8c1f22ab","op":"serialize",
+ "stage":"serialize.loss","fields":{"count":1,"code":9}}
+{"level":"info","trace":"tr_8c1f22ab","op":"verify","stage":"verify.assemble",
+ "fields":{"count":14,"dur_us":903}}
+\end{lstlisting}
+Reading rules: \texttt{part\_role} is the enum (never a part name --- names identify documents); \texttt{code} in a warn line is the would-be error code of the absorbed failure (skip-on-fail paths log what they absorbed --- silence about degradation would be the logging system contradicting the report's honesty); every op's lines share one \texttt{trace} (the join key to error records and bundles).
+
+\section{Trace analysis cookbook (pilot latency triage)}
+The three questions the render trace answers without content access, with the recipe each: \emph{``Why is this deck slow?''} --- sum stage \texttt{dur\_us} per slide; the dominant stage names the subsystem (autofit-dominant $\Rightarrow$ check \texttt{iters} outliers, a 17-iteration ceiling deck is bisection-bound text; raster-dominant $\Rightarrow$ check pixel dimensions vs scale). \emph{``Why is slide N slower than the rest?''} --- per-slide stage vector vs the deck median; an outlier \texttt{shapes} or \texttt{glyphs} count is a content-shape fact the partner can act on (their generator emitting 4{,}000 tiny shapes is a real finding from a content-free trace --- the design's payoff). \emph{``Did the upgrade regress us?''} --- trace vectors across engine versions on the partner's fixed decks; stage-level diffs localize before anyone reads code. The cookbook ships in the integrator docs; the recipes deliberately never require the deck --- support asks for traces first, bundles second, files never-by-default (OBS-REQ-7 as a support workflow, not just a flag).
+
+\section{Telemetry privacy-review checklist (new-signal gate)}
+Any PR adding a log field, metric, trace counter, or audit event answers, in the PR body (the OBS analog of the security checklist): (1) which closed list does it join (log allowlist / metrics catalog / audit events) --- free-floating signals don't exist; (2) can the value, alone or joined with existing signals, identify a document, tenant content, or person (counts and durations no; any string derived from document bytes yes and rejected; cardinality analysis for label values --- a label with tenant-count cardinality is identification by another name); (3) retention class inherited or new (new = a policy decision, escalate); (4) does the hosted/local split hold (library signals must satisfy OBS-REQ-1's nothing-when-idle); (5) red fixture updated if the allowlist grew. Two reviewers for audit-event additions (they're tenant-visible contract). The checklist's existence is itself the control: privacy erosion happens one reasonable-sounding field at a time, and the gate makes each one a decision instead of a drift.
+
+\section{Bundle privacy audit (the release-time check)}
+Per release, the bundle builder's output is audited mechanically: build bundles from the red-fixture set (hostile names, script-bearing text, PII-shaped strings in decks) with default flags $\rightarrow$ scan every bundle file against the content-detector battery (the deck strings must appear \emph{nowhere}: not in logs (allowlist), not in repro.sh (paths templated), not in manifest options (redaction list) --- the scan greps for the fixtures' known sentinel strings, which the fixtures embed for exactly this purpose); then rebuild \emph{with} \texttt{--bundle-include-input} and assert the input appears \emph{only} under \texttt{input/} (consent's scope is a directory, verified). The sentinel-string technique is the audit's cleverness worth naming: fixtures carry unique markers designed to be found, so ``content-free'' is a grep result, not a review opinion --- and a new bundle file type that leaks will fail the release gate the week it's written.
+
+\section{Metrics catalog (hosted; the complete v0.1 set)}
+Every exported metric, its type, and its cardinality budget --- the closed list (additions via the telemetry checklist):
+\begin{center}
+\begin{tabular}{@{}L{5.2cm}L{2.0cm}L{5.2cm}@{}}
+\toprule
+Metric & Type & Labels (bounded) \\
+\midrule
+requests\_total & counter & route, method, status\_class, scope \\
+request\_stage\_seconds & histogram & stage (the anatomy's list) \\
+engine\_result\_total & counter & op, code (17 values) \\
+job\_queue\_depth / job\_queue\_age\_seconds & gauge / histogram & size\_class \\
+sandbox\_spawn\_seconds / sandbox\_kills\_total & histogram / counter & cold\_warm; kill\_reason (enum) \\
+retention\_overdue & gauge & (none --- the number) \\
+parity\_check\_failures\_total & counter & (none) \\
+audit\_write\_failures\_total & counter & (none) \\
+rate\_limited\_total & counter & scope, bucket \\
+webhook\_deliveries\_total & counter & outcome (delivered/retried/dead) \\
+store\_bytes & gauge & object\_class \\
+\bottomrule
+\end{tabular}
+\end{center}
+No tenant-id labels anywhere (cardinality \emph{and} privacy --- per-tenant investigation goes through audit queries, not metrics; the split is the checklist's question 2 pre-answered for the whole catalog). The catalog is the alert rules' vocabulary and the dashboard's row source --- three artifacts, one table, and the table is this one.

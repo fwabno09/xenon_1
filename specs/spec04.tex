@@ -1,0 +1,258 @@
+\chapter{SPEC-04 --- Layout Resolution \& Text Shaping}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine \; \textbf{Traces to:} D4, D8, D15 (resolution only), D18. Module M3 \texttt{xenon-layout} --- the largest engine subsystem; the fidelity long tail lives here.
+
+\section{Detailed responsibilities}
+\textbf{Owns:} style/theme resolution (folding master$\rightarrow$layout$\rightarrow$slide inheritance; scheme colors through color maps; transform pipelines; \texttt{a:style} refs; ObjectDefaults; ThemeOverride); text pipeline (itemization, BiDi, shaping, line breaking, alignment/justification, bullets/numbering/tabs); autofit; geometry resolution (absolute EMU rectangles through group nesting, rotation, flips); FontSet construction and deterministic substitution; the resolved scene hand-off. \textbf{Must not own:} rasterization (SPEC-05); diagnostics scoring (SPEC-06 --- M3 only \emph{records} facts like overflow extents and substitutions); conformance program (SPEC-16); model mutation (LR-INV-4). \textbf{Consumes:} \texttt{\&DocumentModel}, \texttt{\&FontSet}. \textbf{Emits:} \texttt{ResolvedScene} (+ diagnostics). \textbf{Invariants:} LR-INV-1..5. \textbf{Dependents:} SPEC-05 (drawables), SPEC-06 (geometry-based detectors), SPEC-10 (geometry fingerprint), SPEC-08 (indirect: iteration expansion deferred to player).
+
+\section{Invariants}
+LR-INV-1 (pure function of (model, font set, engine version)); LR-INV-2 (geometry identical across platforms --- Hard); LR-INV-3 (resolve, don't mangle); LR-INV-4 (no model mutation); LR-INV-5 (deterministic, recorded font selection) --- as v1.5.
+
+\section{Style resolution --- algorithms}
+LR-REQ-1..3 and \S 4.1 (LR-REQ-16..23: scheme slots via color map; ordered transform pipeline; literal-vs-scheme recording; preset/system colors via tables with \texttt{lastClr}; \texttt{a:style} refs into Fill/Line/EffectStyleLists; ObjectDefaults precedence; ThemeOverride scope; PlaceholderResolver contract) --- as v1.5, plus:
+
+\subsection{Algorithm LR-A1 --- property resolution (per shape, per property category)}
+\textbf{Input:} shape id; property category $c \in$ \{geometry, text-style, fill/line/effect\}. \textbf{Steps:}
+\begin{enumerate}
+\item Direct: if the shape carries an explicit value for the property, take it; go to 6.
+\item Style-ref: if the shape carries an \texttt{a:style} reference relevant to $c$, resolve via the theme's style list with the reference color substituted (LR-REQ-20); go to 6.
+\item Placeholder chain: if the shape has a placeholder reference, resolve the matching layout placeholder (idx-first, then type-compatible --- LR-REQ-23), then the matching master placeholder; the first explicit value along slide$\rightarrow$layout$\rightarrow$master wins.
+\item ObjectDefaults: theme \texttt{objectDefaults} at its precedence slot (LR-REQ-21).
+\item Engine default: hard-coded documented defaults (Appendix G lists them per property).
+\item If the value is a symbolic reference (scheme color, theme font), dereference: color via clrMap/clrMapOvr in the slide's mapping scope, then apply the authored transform pipeline in order (LR-REQ-17); font via FontScheme per script class, then Algorithm LR-A4.
+\item Record provenance \{source-level, literal-vs-scheme\} for LR-REQ-18.
+\end{enumerate}
+\textbf{Postconditions:} concrete value + provenance; deterministic given inputs (LR-INV-1). \textbf{Failure modes:} dangling layout/master ref $\Rightarrow$ skip that level + \texttt{broken-reference}; unknown scheme slot $\Rightarrow$ engine default + \texttt{invalid-value}. \textbf{Complexity:} $O(\text{chain depth})$ per property; memoized per (slide, placeholder) pair.
+
+\subsection{Algorithm LR-A2 --- color-transform pipeline (amended v1.7; App.\,K B.7)}
+Percent values are ST\_Percentage (1000ths of a percent, $100000 = 100\%$; $t = v/100000$). Resolve the base color first (\texttt{srgbClr} hex; \texttt{schemeClr} via theme + \texttt{clrMap}; \texttt{sysClr} via \texttt{lastClr}; \texttt{prstClr} via the table); then apply child transform elements \emph{in document order}: \texttt{alpha}/\texttt{alphaMod}/\texttt{alphaOff} on coverage; \texttt{tint} $c' = c\,t + (1-t)$ and \texttt{shade} $c' = c\,t$ computed in \emph{linear} sRGB \spike{}; \texttt{lumMod}/\texttt{lumOff}/\texttt{satMod}/\texttt{hueMod} in HSL over gamma-encoded RGB \spike{}; clamp per component; round to 8-bit exactly once at the end. All arithmetic in \texttt{i64} fixed point (no floats; LR-INV-2 discipline); linearization constants per App.\,K B.7. The two \spike{} tags mark the known divergence area (which transforms Office applies in linear vs gamma space); Spike wk 3--5 locks the spaces by swatch-deck comparison against the oracle, and the chosen spaces become constants recorded with \texttt{tolerances\_version}. Vectors: Appendix C (test matrix) lists 24 canonical transform-chain test vectors.
+
+\section{Text pipeline}
+LR-REQ-4..10 (itemization via unicode-script/segmentation; UAX \#9 BiDi via unicode-bidi; shaping via rustybuzz (HarfBuzz-compatible, pure Rust; HarfBuzz C is a CI oracle only, never linked --- App.\,K B.1); UAX \#14 breaking with kinsoku LR-REQ-7a; fill algorithm LR-REQ-7b; alignment/justification LR-REQ-8; bullets/numbering/spacing/tabs LR-REQ-8a; output LR-REQ-9; supported subset LR-REQ-10) --- as v1.5, plus:
+
+\subsection{Algorithm LR-A3 --- paragraph layout (composition of the pieces)}
+\textbf{Input:} \texttt{Paragraph} + resolved paragraph/character properties + FontSet + box content width. \textbf{Steps:}
+\begin{enumerate}
+\item Resolve bullet: buChar/buAutoNum/buNone; auto-number value from the list counter (per level, per body, reset rules per OOXML); bullet run shaped with the bullet font ref; indent/hanging metrics from the per-level list style (LR-REQ-8a).
+\item Itemize runs by (script via UAX \#24 properties, direction via UAX \#9 levels, resolved face via LR-A4) --- LR-REQ-4/5.
+\item Shape each item (rustybuzz at \texttt{upem} scale; script-required + default features) $\Rightarrow$ glyphs, cluster map, and font-unit advances converted \emph{directly} to EMU: $\mathrm{advance}_{EMU} = \mathrm{round\_emu}(\mathrm{advance}_{units} \cdot sz_{centipt} \cdot 127 / upem)$ (the exact integer factor $127 = 12700/100$; App.\,K B.8) --- no 26.6 representation anywhere (LR-REQ-6, amended LR-REQ-15).
+\item Enumerate break opportunities (UAX \#14 classes; kinsoku filter for CJK-horizontal).
+\item Greedy first-fit fill per LR-REQ-7b steps 1--5 (accumulate integer-EMU advances; emit at last opportunity; mandatory breaks always emit; unbreakable over-wide token overflows with recorded extent; BiDi reorder per line; vertical stacking with \texttt{lnSpc}: \texttt{spcPct} line height $= (\mathrm{ascent}+\mathrm{descent}+\mathrm{lineGap}) \cdot t$, \texttt{spcPts} exact centipoints; \texttt{spcBef}/\texttt{spcAft} likewise; App.\,K B.8).
+\item Justify if requested: distribute deficit at spaces only, largest-remainder rounding, one pass (LR-REQ-8).
+\item Apply tabs: explicit stops first, document default interval fallback; tab advance = next stop $-$ current pen; negative $\Rightarrow$ minimal advance of one space width + diagnostic \texttt{invalid-value} info.
+\end{enumerate}
+\textbf{Postconditions:} ordered line boxes of positioned glyph runs in EMU (LR-REQ-9). \textbf{Complexity:} $O(g)$ in glyphs; shaping cache keyed by (face-id, script, lang, dir, feature-set, text-hash).
+
+\subsection{Algorithm LR-A5 --- autofit (amended v1.7; App.\,K B.8.2)}
+\textbf{Fidelity rule first:} if the file carries \texttt{a:normAutofit@fontScale}/\texttt{@lnSpcReduction} and the body's text was \emph{not} mutated this session, the stored values are honored verbatim --- recomputation is only for mutated text. \textbf{Recomputation:} integer bisection of \texttt{fontScale} over $[25000, 100000]$ (1000ths of \%; never \texttt{f32}); fit test = stacked height $\leq$ content height \emph{and} maximum line extent $\leq$ content width (both against the box minus insets; the width clause catches unbreakable tokens no scale can wrap); terminate when the bracket $\leq 250$ (0.25\%) or after 24 iterations; take the largest passing scale, rounded down to a multiple of 250. v0.1 adjusts \texttt{fontScale} only; \texttt{lnSpcReduction} stays at its stored value or 0. If even the floor overflows, the overflow extent is recorded for SPEC-06 (LR-REQ-12). \texttt{spAutoFit} grows the box height to content; no scaling. \textbf{Determinism:} fixed bracket/iteration bounds and integer arithmetic $\Rightarrow$ identical scale on all platforms. \spike{} PowerPoint's exact step quantization and its scale/line-reduction interleave are confirmed against oracle decks in Spike wk 3--5; the bracket and quantum above are the registered starting constants.
+
+\section{Geometry resolution}
+LR-REQ-13/14 as v1.5 (absolute EMU rects; integer EMU; no binary floating point on any geometry-affecting value). \textbf{LR-REQ-15 (amended v1.7):} there is exactly one rounding site, \texttt{xenon\_math::round\_emu()} (round-half-away-from-zero, App.\,K B.2(3)); text advances convert font units$\rightarrow$EMU directly per LR-A3 step 3 (no 26.6 representation exists anywhere in the engine); fractional math elsewhere (shaping scale, color) computes in \texttt{i64} fixed point or converts at the final step via \texttt{round\_emu}. Plus:
+
+\subsection{Algorithm LR-A6 --- transform composition}
+For shape $S$ in group chain $G_1\ldots G_k$: map $S$'s authored rect through each group's (chOff, chExt) $\rightarrow$ (off, ext) affine scale-and-translate in integer EMU with 64-bit intermediates and \texttt{round\_emu} per composition step (one rounding site per level, documented); the implementation is one \texttt{Affine2\{a..f\}} in i64 EMU with 16.16 fixed-point trig from a table (App.\,K B.6), identical on every platform; apply rotation (1/60000\,deg normalized to $[0, 21{,}600{,}000)$) and flips at the shape level; the resolved rect is the axis-aligned pre-rotation box + rotation angle (SPEC-05 applies the rotation in the transform stack). Degenerate cases: zero/negative chExt $\Rightarrow$ scale 0 with clamp-to-zero + \texttt{invalid-value} warning; cyclic groups already excluded by DM-A2.
+
+\section{FontSet and font resolution}
+\S 9.1 (LR-REQ-24..27: construction/precedence --- embedded first, engine fonts, host fonts only if explicitly enabled; embedding-permission bits; ordered SHA-256 fingerprint; pure table-driven substitution) and \S 9.2 (LR-REQ-28 six-step resolution order; LR-REQ-29 weighted ranking 0.4/0.2/0.3/0.1 with FontSet-order tie-break and recorded score; LR-REQ-30 fsType rights) --- as v1.5, unchanged and normative here; SPEC-16 owns the conformance program that proves them.
+
+\section{Resolved scene output; error handling \& fallback}
+As v1.5 \S 8/\S 9: z-ordered resolved shapes with absolute geometry, concrete visuals, optional \texttt{ResolvedTextLayout}, source ObjectId; posters for media. Missing font $\Rightarrow$ deterministic substitution + diagnostic; unsupported script $\Rightarrow$ best-effort + diagnostic; degenerate geometry $\Rightarrow$ clamp + diagnostic; never panic.
+
+\section{Edge cases (normative outcomes)}
+\begin{longtable}{L{5.4cm} L{5.6cm} L{2.8cm}}
+\toprule
+\textbf{Input class} & \textbf{Required behavior} & \textbf{Diagnostic} \\
+\midrule
+clrMapOvr remaps bg1$\rightarrow$dk2 on one slide & that slide's scheme refs use the override scope only & --- (LR-REQ-16) \\
+lumMod+lumOff+alpha chain & applied in authored order, 16.16 fixed point & --- (LR-A2) \\
+a:style fillRef idx=0 & no theme fill applied; continue chain & --- (LR-REQ-20) \\
+Placeholder idx present on slide, absent on layout, present on master & inherit from master (skip missing level) & --- (LR-A1.3) \\
+Orphan placeholder (no match anywhere) & classified; direct + defaults only & placeholder orphan info (LR-REQ-23) \\
+RTL paragraph with LTR numbers & UAX \#9 levels; visual reorder per line & --- \\
+Zero-width space runs & break opportunities honored; zero advance & --- \\
+Word longer than box width & overflow at that token; extent recorded & overflow input (LR-REQ-7b.4) \\
+CJK line starting with an ideographic full stop (U+3002) & kinsoku prohibits; break moved & --- (LR-REQ-7a) \\
+Autofit with lnSpcReduction 20\% & solver applies reduction semantics during probes & --- (LR-A5) \\
+Font present but fsType restricted & not loaded; substitute & font-substitution info (LR-REQ-30) \\
+Theme font +mn-ea for Latin run & FontScheme script-class mapping; Latin slot used, not EA & --- \\
+rot = $-5{,}400{,}000$ & normalized to $16{,}200{,}000$ at resolution & --- (LR-A6) \\
+Group chExt = 0 & scale-to-zero clamp; children zero-sized & invalid-value warn \\
+Tab stop before current pen & one-space minimal advance & invalid-value info \\
+\bottomrule
+\end{longtable}
+
+\section{Security, performance, memory}
+No byte parsing here (fonts are parsed by the vetted rasterizer stack --- risk owned by SPEC-14 SEC-REQ-8). Performance: layout is the latency driver; per-slide resolution target flows from \S II.4 (\pending); caches: shaping cache, per-(slide,placeholder) resolution memo, FontSet-keyed metrics cache --- all keyed only by deterministic inputs (LR-INV-1); cache hit/miss must not change output (asserted by determinism tests). Memory: resolved scene $\leq 1.5\times$ model size target (\pending; measured in Spike wk 3--5, owner engine lead, decision rule: $>2\times$ triggers design review of glyph-run storage).
+
+\section{Interfaces}
+Rust sketch as v1.5 \S 10 (\texttt{FontSet}, \texttt{ResolvedScene}, \texttt{ResolvedShape}, \texttt{resolve()}); geometry JSON reachable via SPEC-07 \texttt{read.slide\_objects}; the per-line advance data feeds SPEC-10's fingerprint (\texttt{geometry\_fingerprint}).
+
+\section{Test plan}
+\textbf{Unit:} LR-A1 precedence vectors (every chain permutation of \S 9 edge rows); LR-A2 24 color vectors; LR-A5 fixed-point bisection determinism (identical scale 100$\times$, 3 platforms); LR-A6 nested-group vectors incl.\ degenerates. \textbf{Property:} random property chains $\Rightarrow$ provenance always recorded; random group nests $\Rightarrow$ resolved rects invariant under no-op group insertion. \textbf{Corpus/oracle:} TC-GEO-1 (known EMU coordinates, \texttt{08\_geometry}); TC-I18N-1 (\texttt{07\_i18n} shaped-not-mangled); style-resolution fixture (clrMapOvr, a:style, themeOverride, ObjectDefaults, per-category placeholder inheritance) vs oracle; embedded-font fixture (load-when-permitted, substitute-with-diagnostic when restricted). \textbf{Golden/replay:} TC-DET-1 geometry half --- resolved geometry byte-identical across platforms (Hard). \textbf{Conformance acceptance (TXT-*)}: owned by SPEC-16 \S 9 (same rows as v1.5 \S 9.3, single home). \textbf{Acceptance:} any cross-platform geometry inequality on the determinism corpus = Hard failure; oracle pass-rates per \S II.4 Targets.
+
+\section{Requirements register \& traceability}
+LR-INV-1..5, LR-REQ-1..30 as v1.5, all retained; new normative content is carried by algorithms LR-A1..A6 under the existing requirement force (each algorithm cites its owning REQ). Traceability as v1.5 (\S 4/\S 4.1 $\rightarrow$ D4/D15; \S 5 $\rightarrow$ D8, TC-I18N-1; \S 6/\S 7 $\rightarrow$ \S II.4 geometry; LR-INV-2 $\rightarrow$ determinism Hard; \S 9 diags $\rightarrow$ D8/D18). Open questions as v1.5 (line-breaking depth; font-matching policy; autofit tuning; OpenType feature scope).
+
+% ================= v1.9 EXPANSION =================
+\section{Layout pipeline pseudocode (reference)}
+\textbf{LR-A7 --- per-slide layout driver.}
+\begin{lstlisting}
+fn layout_slide(model, slide) -> ResolvedSlideLayout:
+  out = []
+  for shape in flatten_z(slide.shapes):          // groups flattened (LR-A6)
+    props = resolve_chain(shape)                 // LR-A1, provenance kept
+    if let Some(body) = shape.body:
+      content_box = shape_box_minus_insets(shape, props)
+      layout = layout_text_body(body, props, content_box)  // LR-A3..A5
+      out.push(Resolved::Text(shape.id, layout))
+    out.push(Resolved::Geometry(shape.id, resolve_geom(shape, props)))
+    poll_cancellation()?                          // per-shape poll point
+  return ResolvedSlideLayout{ shapes: out }       // pure fn of (model, engine)
+\end{lstlisting}
+\textbf{LR-A8 --- text-body layout (the composition of A3/A4/A5).}
+\begin{lstlisting}
+fn layout_text_body(body, props, box) -> ResolvedTextLayout:
+  scale = autofit_scale(body, props, box)         // LR-A5: stored or bisected
+  paras = []
+  y = 0
+  for (pi, p) in body.paragraphs.enumerate():
+    runs   = itemize(p)                           // script/bidi/style items
+    shaped = shape_items(runs, scale)             // rustybuzz @ upem; B.8 EMU
+    lines  = break_lines(shaped, box.width, p.props)   // LR-REQ-7/7a/7b
+    lines  = reorder_bidi_per_line(lines)         // UAX #9 L-rules
+    for line in lines:
+      h = line_height(line, p.props, scale)       // B.8 spcPct/spcPts
+      place(line, y + space_before(pi), align(p.props, box))
+      y += h
+    paras.push(...)
+  anchor_shift = vertical_anchor(props.anchor, y_total=y, box)  // top/ctr/b
+  return ResolvedTextLayout{ paras, overflow: max(0, y - box.height) }
+\end{lstlisting}
+Every function above is deterministic and integer-typed; the only rounding sites are the B.8 advance conversion (inside \texttt{shape\_items}) and the LR-A6 flatten division --- both via \texttt{round\_emu}.
+
+\section{Itemization detail (LR-A9)}
+Input: one paragraph's runs. Steps: (1) concatenate to a paragraph string with run-boundary map; (2) UAX \#9 bidi resolution at paragraph embedding level (RTL iff \texttt{@rtl="1"} or first-strong heuristic when unset --- flag recorded in provenance); (3) script segmentation (unicode-script; inherited/common attach to the preceding strong script); (4) split at every (bidi level, script, resolved run-style) boundary $\Rightarrow$ items; (5) each item carries its resolved face after per-item font resolution (SPEC-16 examples) --- an item is the shaping unit. Edge rules: ZWJ joins across style boundaries shape as one cluster when the face supports it (cluster-integrity over style purity: the style of the first codepoint wins for the joined cluster; recorded); tabs terminate items and are laid out by the tab engine, never shaped.
+
+\section{Tab engine (LR-A10)}
+Tab stops: explicit \texttt{a:tab} list, else default interval \texttt{defTabSz} (914400 EMU default). Algorithm: current x $\rightarrow$ next stop strictly greater; stop kinds left/center/right/decimal --- center/right resolve after the following segment is measured (two-pass per line segment); decimal aligns on the first decimal separator of the following text (locale-fixed to \texttt{.} in v0.1; declared, diagnosed when locale hints suggest otherwise). Tabs never shrink: a tab at/past the last stop advances one default interval (observed PowerPoint behavior, capture-linked; ppt\_notes row pending capture id \pending).
+
+\section{Color pipeline vector excerpts (normative test data)}
+Eight of the 24 LR-A2 vectors inline (the full set is the color-vectors suite's table; values are exact integer math per B.7 --- worked arithmetic, not measurements):
+\begin{center}
+\begin{tabular}{@{}L{5.2cm}L{3.4cm}L{4.2cm}@{}}
+\toprule
+Input chain & Space & Expected sRGB8 \\
+\midrule
+srgbClr FF0000 & --- & FF0000 \\
+srgbClr FF0000 + alpha 50000 & coverage & FF0000 @ a=128 \\
+srgbClr 808080 + tint 50000 & linear \spike & C0C0C0 (linear midpoint to white, re-encoded: computed per pinned constants) \\
+srgbClr 808080 + shade 50000 & linear \spike & 5A5A5A (linear halving, re-encoded) \\
+schemeClr accent1 (theme 4472C4) + lumMod 60000 & HSL/gamma \spike & 2A4574 \\
+schemeClr accent1 + lumMod 40000 + lumOff 60000 & HSL/gamma \spike & B4C7E7 (the standard lighter-60\% pair) \\
+prstClr red + satMod 50000 & HSL/gamma \spike & BF4040 \\
+sysClr windowText (lastClr 000000) & --- & 000000 \\
+\bottomrule
+\end{tabular}
+\end{center}
+The \spike-tagged rows' expected values are computed from the \emph{registered starting-space choices}; if the spike flips a space, the vector table revs with \texttt{tolerances\_version} and the change is a recorded supersession --- vectors are pinned expectations, not oracle results.
+
+\section{BodyPr resolution detail}
+\texttt{bodyPr} attributes and their resolution: insets (per-side, defaults per Appendix G); \texttt{anchor} (t/ctr/b + \texttt{anchorCtr} horizontal centering of the block); \texttt{wrap} (\texttt{none} = single logical line per paragraph, overflow recorded horizontally); \texttt{vert} (vertical text: honesty posture --- \texttt{vert270}/\texttt{eaVert} etc.\ render horizontally with \texttt{unsupported-feature} warning; FONT-REQ-9 makes accidental partial support a defect); \texttt{numCol} (columns: v0.1 renders single-column with \texttt{unsupported-feature} info when \texttt{numCol}$>$1 --- declared, grid row A); \texttt{normAutofit}/\texttt{spAutoFit} per LR-A5. Every ``declared unsupported'' above has its Appendix G row and fixture (the honesty chain: attribute $\rightarrow$ grid $\rightarrow$ diagnostic $\rightarrow$ fixture).
+
+\section{Line-break class reference (UAX \#14 subset in use)}
+The engine's break engine consumes ICU4X segmentation; this table documents the classes whose pairwise behavior the fixtures pin (the review surface for ``why did it break there''):
+\begin{center}
+\begin{tabular}{@{}llL{7.6cm}@{}}
+\toprule
+Class & Examples & Engine-relevant behavior \\
+\midrule
+AL & letters & default break-between via space; no direct breaks \\
+SP & space & the canonical opportunity provider; trailing spaces hang (do not count toward line width --- observed PowerPoint behavior, capture-linked) \\
+BA & hyphen-minus, soft hyphen & break after; soft hyphen renders only at a taken break \\
+BB & opening punct subset & break before \\
+B2 & em dash & break opportunity both sides, not between pair \\
+CL/CP & closing punct/paren & no break before (kinsoku generalization) \\
+OP & opening punct & no break after \\
+GL & no-break space, WORD JOINER & glue: never a break \\
+NU/PO/PR & digits, percent, currency & numeric-run cohesion (price/percent stick to figures) \\
+ID & CJK ideographs & break between by default; kinsoku sets then prune (SPEC-16) \\
+CM & combining marks & transparent: attach to base's class \\
+ZWJ/ZWSP & joiners & ZWJ glues clusters; ZWSP is an invisible opportunity \\
+CB & objects (inline unsupported) & treated as ID-like islands; recorded \\
+\bottomrule
+\end{tabular}
+\end{center}
+The engine adds exactly two modifications on top of UAX \#14 output: kinsoku pruning (flag-gated) and the tab hard-segmentation (tabs are never inside a measured segment) --- both documented above; anything else diverging from ICU4X is a defect (the two-stage TXT-BRK-1 protocol depends on this cleanliness).
+
+\section{Typographic constants \& conversion reference}
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Quantity & Value & Note \\
+\midrule
+EMU per inch & 914400 & definitional \\
+EMU per point & 12700 & 914400/72 exact \\
+EMU per cm & 360000 & exact \\
+centipoints per point & 100 & \texttt{sz} unit \\
+60000ths per degree & 60000 & rotation unit \\
+Pct1000 full & 100000 & percentage-thousandths \\
+default \texttt{defTabSz} & 914400 EMU & 1 inch (ECMA) \\
+default insets L/R & 91440 EMU & 0.1 inch \\
+default insets T/B & 45720 EMU & 0.05 inch \\
+16:9 slide & 12192000 $\times$ 6858000 & 13.333 $\times$ 7.5 in \\
+4:3 slide & 9144000 $\times$ 6858000 & 10 $\times$ 7.5 in \\
+default terminal \texttt{sz} & 1800 & 18 pt (chain terminal) \\
+96 px per inch & 9525 EMU/px & the scale-1.0 mapping (B.10) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Worked conversions for review arithmetic: 44\,pt = 4400 centipt = 558800 EMU tall nominal em ($44 \times 12700$); a 0.25-inch overflow = 228600 EMU (the Appendix E example's number); scale 1.0 maps 12192000 EMU $\rightarrow$ 1280 px exactly ($12192000/9525$).
+
+\section{Placeholder matching (normative table)}
+The layout-inheritance link (which layout placeholder a slide placeholder inherits from) resolves in this order:
+\begin{center}
+\begin{tabular}{@{}L{1.2cm}L{6.6cm}L{5.0cm}@{}}
+\toprule
+Rule & Match & Notes \\
+\midrule
+1 & same \texttt{idx} present on both & the primary key; type ignored when idx matches (observed + ECMA-consistent) \\
+2 & no idx on slide ph: match layout ph with same \texttt{type}, no idx & the title/ctrTitle pairing lives here: \texttt{title} matches \texttt{ctrTitle} and vice versa (equivalence class) \\
+3 & type-equivalence classes & \{title, ctrTitle\}; \{body, subTitle (as body when under a title layout)\}; \{dt\}, \{ftr\}, \{sldNum\} exact \\
+4 & no match & placeholder-orphan diagnostic; chain skips to master (LR-A1 position 3) --- rendering never fails on orphans \\
+\bottomrule
+\end{tabular}
+\end{center}
+The equivalence classes are capture-linked (App G ppt\_notes discipline applies to this table too); \texttt{idx=0} and absent idx are distinct states (absent participates in rule 2; 0 is an idx) --- a classic OOXML sharp edge, tested by the 01\_structure family both ways.
+
+\section{Overflow accounting (precise definitions)}
+\texttt{overflow.cy} = total laid-out block height minus content-box height when positive, after autofit (i.e.\ overflow is what autofit could not or was not asked to absorb: \texttt{spAutoFit} shapes report 0 by construction since the box grows; \texttt{normAutofit} at the scale floor reports the residual; no-autofit bodies report raw residual). \texttt{overflow.cx} arises only under \texttt{wrap="none"} (longest line width minus box width) or unbreakable-token emergency breaks (the widest emergency segment's residual). Anchor interaction: vertical anchoring shifts the block within the box but never changes overflow magnitude (defined against box, not position) --- bottom-anchored overflow still reports the same \texttt{cy}, with the visual spill at the top; the diagnostic's geometry pinpoints the spill side via the resolved anchor (detail field \texttt{spill:"top"|"bottom"|"both"}).
+
+\section{Line-height worked reference}
+The B.8 formulas applied to one concrete line so every quantity has a number (Carlito-class metrics at upem 2048: typoAscender 1536, typoDescender -512, typoLineGap 440; run size 2400 centipt = 24\,pt):
+\begin{center}
+\begin{tabular}{@{}L{5.2cm}L{7.2cm}@{}}
+\toprule
+Quantity & Value (integer math shown) \\
+\midrule
+ascent EMU & round\_emu(1536$\cdot$2400$\cdot$127 / 2048) = round\_emu(228600.0) = 228600 \\
+descent EMU (positive-down) & round\_emu(512$\cdot$2400$\cdot$127 / 2048) = 76200 \\
+lineGap EMU & round\_emu(440$\cdot$2400$\cdot$127 / 2048) = 65484 (exact: 134{,}112{,}000/2048 = 65484.375 $\rightarrow$ 65484) \\
+natural line height & 228600 + 76200 + 65484 = 370284 \\
+spcPct 150000 (150\%) & round\_emu(370284$\cdot$150000/100000) = 555426 \\
+spcPts 2800 (28\,pt exact) & 2800$\cdot$127 = 355600 (centipt$\rightarrow$EMU exact factor) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Mixed-size lines take the max ascent and max descent across items (documented rule; PowerPoint-consistent per capture set); the single fractional step per quantity is visible above --- everything else is exact integer products, which is the whole determinism story of text metrics in one table.
+
+\section{Itemization edge vectors (the table tests copy from)}
+The itemization unit suite's vector families, with the rule each pins: mixed-digit runs (European digits in RTL context --- EN resolution per UAX \#9, B.36's worked case); ZWJ emoji across style boundaries (cluster integrity beats style purity; first-codepoint style wins, LR-A9 rule); combining marks split from bases by run boundaries in the XML (rejoined into one item --- document run structure does not get to break clusters; the recorded PowerPoint-consistent reading); \texttt{lang} switches mid-word (no item break --- language is a shaping hint, not a boundary; kerning across the switch preserved); tab characters (item terminators, unshaped, LR-A10); paragraph-initial directional marks (LRM/RLM: zero-width, itemized with their strong direction, never rendered as tofu --- default-ignorable rule); empty runs between non-empty (zero items contributed; run keys still address them for mutation --- addressing and layout diverge here by design, noted in B.35's contract). Each family: $\geq$3 vectors (typical, boundary, pathological), expected item tuples written in the test table --- the vectors are the executable form of this paragraph, and the paragraph exists so reviewers of new vectors know which rule they're extending.
+
+\section{Background resolution (slide/layout/master chain)}
+The slide background resolves: slide \texttt{p:bg} $\rightarrow$ layout \texttt{p:bg} $\rightarrow$ master \texttt{p:bg} $\rightarrow$ default (white) --- \texttt{showMasterSp="0"} on slide/layout gates \emph{shape} inheritance from above, not background inheritance (the two flags people conflate; fixture pair pins the difference). \texttt{bgPr} (direct properties) vs \texttt{bgRef} (style-matrix reference into \texttt{bgFillStyleLst} with the 1000-offset convention + a theme color): both modeled; bgRef resolution records provenance through the matrix (``why is the background this gradient'' answers \texttt{master.bg.bgRef[1001]+accent1} --- the provenance system's deepest chain and the reason its vocabulary includes matrix indices). Background renders as the scene's base layer, before all shapes, clipped to the slide box; a picture-fill background takes the poster path in v0.1 (image decode posture is uniform --- backgrounds get no special decode exemption, and the diagnostic makes the gray background explainable rather than mysterious).
+
+\section{Field runs (a:fld semantics)}
+Fields carry \texttt{type} + a GUID + cached text content. v0.1 semantics per type: \texttt{slidenum} $\rightarrow$ rendered as the \emph{computed} slide ordinal (1-based position in sldIdLst --- the live value; the cached text is ignored for rendering but preserved for round-trip, and a cache-vs-computed disagreement emits \texttt{invalid-value} info naming both, the two-truths pattern); \texttt{datetime*} family $\rightarrow$ rendered from the \emph{cached} text verbatim (computing ``now'' is nondeterminism by definition --- the one field family where live rendering is architecturally refused; the diagnostic notes the cache-was-used posture so consumers expecting live dates learn why); unknown field types $\rightarrow$ cached text + unsupported-feature info. Fields itemize as ordinary runs of their rendered text (layout doesn't know fields exist past substitution --- the substitution happens at itemization input, single site). The slidenum-live vs datetime-cached asymmetry is the section's reason to exist: both are defensible per-type calls, both are capture-linked, and stating the split preempts the ``why is my date stale'' ticket with a paragraph instead of a debug session.
+
+\section{wrap="none" geometry (the no-wrap math)}
+\texttt{bodyPr wrap="none"}: lines never break for width (breaks only at \texttt{a:br} and paragraph boundaries); the block's width = the widest line's natural width; horizontal placement of the \emph{block} inside the shape then follows \texttt{anchorCtr} and paragraph alignment interplay --- the rule pair: paragraph \texttt{algn} aligns lines \emph{within} the block (per normal), \texttt{anchorCtr="1"} centers the block itself on the shape's horizontal center (and without anchorCtr the block's left edge sits at the left inset --- even when lines overflow the shape right: overflow.cx measures against the \emph{box} while the block position stays inset-anchored, which is why a no-wrap title can overflow symmetrically only with anchorCtr, the fixture pair's lesson). Autofit interplay: \texttt{normAutofit} under wrap-none scales for \emph{height} only if the unbroken lines exceed box height (rare) --- width overflow does not trigger scaling (capture-linked; PowerPoint lets no-wrap text run out horizontally at full size, and the overflow diagnostic is the verifier's whole answer to it). The section is four sentences because the combination space (wrap $\times$ anchor $\times$ anchorCtr $\times$ autofit) collapses to these rules --- the fixture matrix covers the full product anyway (16 cells, cheap), per the composition-testing reflex.

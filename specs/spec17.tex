@@ -1,0 +1,99 @@
+\chapter{SPEC-17 --- Metafile, Media \& Embedded-Object Policy (new in v1.6)}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine lead \; \textbf{Traces to:} D14 (media architecture --- app-tier engines; engine-tier posture), D2/D5 (preservation), \S II.1 (MVP media policy), D3 (codec licensing gate). Ownership: SPEC-01/03/05 own the \emph{mechanics} (resource model, byte retention, placeholder rendering); this spec owns the \emph{policy}: what is decoded never / later / how, preservation-vs-render behavior per asset class, sandboxing preconditions for any future decoding, and phase coverage. It is the engine-tier execution of D14's boundaries.
+
+\section{Asset-class policy table (normative)}
+\begin{longtable}{L{3.0cm} L{3.4cm} L{4.0cm} L{3.8cm}}
+\toprule
+\textbf{Class} & \textbf{v0.x render} & \textbf{Preservation} & \textbf{Diagnostic} \\
+\midrule
+Raster images (PNG/JPEG/GIF/BMP/TIFF) & \textbf{not decoded}; bounded placeholder w/ correct rect + label (RN-REQ-1b) & bytes verbatim (media parts never re-encoded) & unsupported-feature info per instance \\
+SVG & not decoded/rendered & verbatim & unsupported-feature info \\
+EMF/WMF/EMF+ & not interpreted; placeholder & verbatim & unsupported-feature info \\
+Video & poster policy: placeholder rect (no stream decode, no frame extraction --- D14/D3) & stream parts verbatim; marked present-but-not-rendered in the report (\S II.1) & unsupported-feature info + media\_deps (SPEC-08) \\
+Audio & metadata only (name, rels); icon-placeholder where anchored & verbatim & unsupported-feature info \\
+OLE/embedded objects & framed placeholder (GraphicFrame bounds) & verbatim, incl.\ preview images as opaque bytes & unsupported-feature info \\
+Charts/SmartArt & framed placeholder & verbatim & unsupported-feature info \\
+Fonts (embedded) & \emph{parsed} --- the one exception --- by the vetted stack only & verbatim & font-substitution when applicable \\
+\bottomrule
+\end{longtable}
+\req{MEDIA-REQ-1}{The table is exhaustive for v0.x: no asset-class bytes other than fonts are parsed/decoded by any tier-1 code path, in any configuration. ``Rendering the picture'' in v0.1 means rendering its \emph{bounds} correctly (geometry fidelity) --- never its pixels. (Raster-image decode is the first candidate promotion; see \S 4.)}
+\req{MEDIA-REQ-2}{\textbf{Preservation-vs-render separation.} Render behavior may change by phase; preservation behavior may not: media/object parts round-trip byte-identically under the zero-silent-loss gate regardless of render support. Replace-style mutations are out of scope for the engine whitelist (DM-REQ-17) --- no code path rewrites media bytes.}
+\req{MEDIA-REQ-3}{\textbf{Poster honesty.} The fidelity report marks every media instance \texttt{present-but-not-rendered} with its class and bounds (\S II.1 wording); the placeholder paint is deterministic (fixed hatch + label) so frames stay bit-stable.}
+\req{MEDIA-REQ-4}{\textbf{Sandboxing precondition for any future decoder.} Before any class moves to ``decoded'': (a) SPEC-15 grid update (upward move, versioned); (b) a SPEC-14 review adding the decoder as a fuzz target with sanitizer coverage; (c) licensing review per D3/D14 for the exact decoder build (codecs especially); (d) determinism review (decoded output on the frame path must be bit-stable --- decoder version pinned and recorded like fonts); (e) resource ceilings (pixel-count budget: decoded W$\times$H $\leq$ 100\,MP default, dimension ceilings, per-deck decoded-bytes budget). Raster-image decode via a pure-Rust, fuzzed decoder set is the expected Phase-2 promotion \emph{candidate}; the decision is taken then with this checklist, not now.}
+\req{MEDIA-REQ-5}{\textbf{Metafile spike (Phase 2, gated).} The D14 EMF/WMF posture applies at engine tier: an implementation spike with a fidelity/security corpus precedes any interpretation; stable target = high-fidelity static rendering of the common subset; originals always preserved; honest placeholders for unsupported records. No completeness promise before evidence. Owner: engine lead; the spike's corpus lands under SPEC-20 governance.}
+\req{MEDIA-REQ-6}{\textbf{External media links.} Externally-linked media (rel mode External) is never fetched (SEC-REQ-4); the diagnostic detail distinguishes \texttt{embedded} vs \texttt{external-link} so integrators can act.}
+\req{MEDIA-REQ-7}{\textbf{Phase coverage.} v0.1: the table above. v0.2 candidates (each via MEDIA-REQ-4): raster decode; SVG safe-subset static rendering; metafile spike. App tier (D14): stream decoding, playback, capture --- never tier 1.}
+
+\section{Edge cases}
+Image part with wrong extension vs content bytes (class by relationship/content-type; pixel-content sniffing is \emph{not} performed; mismatch preserved + diagnosed \texttt{invalid-value} info --- the single sanctioned exception is the collision detector's bounded \emph{header} inspection for the opacity tri-state, fixed-size header reads with no pixel decode, per DX-REQ-11/App.\,K B.11, fuzz-covered under SEC-REQ-12); 2\,GB embedded video (bytes retained under ceilings; streaming write path never loads it fully --- IO streaming applies to media parts too); GIF used as slide background (placeholder paint as background fill region); OLE object with no preview (label-only placeholder); duplicate media part referenced by 40 instances (single Part, many instances --- resource/instance separation per D14, realized by rel indirection).
+
+\section{Test plan}
+Placeholder determinism goldens per class; preservation byte-identity per class (rides TC-PRES-1); report marking completeness (every media instance $\Rightarrow$ exactly one present-but-not-rendered entry); external-link non-fetch assertion (network-denying sandbox); ceiling tests (giant media parts under streaming). \textbf{Acceptance:} preservation Hard covers all classes; marking completeness 100\% (honesty Hard, same family as TXT-MISS-1).
+
+\section{Traceability}
+Table + MEDIA-REQ-1/3 $\rightarrow$ \S II.1, RN-INV-3/RN-REQ-1b; MEDIA-REQ-2 $\rightarrow$ D2/D5, zero-silent-loss; MEDIA-REQ-4 $\rightarrow$ D3/D14/SEC-REQ-9; MEDIA-REQ-5 $\rightarrow$ D14 steering; MEDIA-REQ-6 $\rightarrow$ SEC-REQ-4. Open questions: pure-Rust decoder set selection for the Phase-2 candidate; SVG safe-subset definition; whether poster \emph{frame extraction} (first-frame decode) ever enters tier 1 or stays app-tier (current answer: app-tier, per D3 codec gate).
+
+% ================= v1.9 EXPANSION =================
+\section{Per-format policy detail}
+\subsection{Raster images (PNG/JPEG/GIF/BMP/TIFF/WebP)}
+v0.1 posture: bytes preserved; posters rendered from \emph{bounds} only; the sole read is the DX-REQ-11 header sniff (fixed-size reads: PNG 8-byte signature + IHDR (25 bytes) + chunk scan for tRNS capped at 4\,KB; JPEG SOI check only (always opaque); GIF header + logical screen descriptor + first graphic-control extension capped at 1\,KB). BMP/TIFF/WebP: no sniff (opacity \texttt{unknown}). Dimensions for poster \emph{bounds} come from the shape transform, never from the image header --- a mismatch between stored extent and intrinsic pixel size is invisible to v0.1 and explicitly out of scope until decode promotion (recorded limitation).
+\subsection{EMF / WMF / EMF+ (metafiles)}
+Class P (preserved-opaque). Threat notes for the Phase-2 spike: WMF is a 16-bit GDI record stream with known hostile-record history; EMF adds 32-bit records; EMF+ embeds GDI+ records inside EMF comment records --- a conformant renderer must parse \emph{both} layers. The MEDIA-REQ-5 spike therefore evaluates: (a) subset-rasterization behind sandbox+fuzz (record whitelist: header, palette, moveto/lineto, polyline, polygon, rect, textout subset), (b) conversion-at-import to the internal path model with the same whitelist, (c) permanent placeholder. Decision metric: corpus frequency of metafile-bearing decks $\times$ whitelist coverage of observed records; threshold: promote only if $\geq$60\% of observed metafile content renders under the whitelist \pending; owner: engine lead + security reviewer (joint, since the attack surface is the point).
+\subsection{SVG (asvg extension)}
+Modern decks may carry \texttt{svgBlip} alongside a raster fallback. v0.1: render the \emph{raster fallback}'s poster bounds; preserve the SVG part; diagnostic \texttt{unsupported-feature} info naming the SVG. Phase-2 spike: usvg-class static subset (no scripts, no external refs, no animation) behind the same promotion checklist.
+\subsection{Video/audio}
+Poster policy: the stored \texttt{p:videoFile}/\texttt{p:audioFile} relationship and any \texttt{posterFrame} blip are preserved; v0.1 renders the placeholder glyph + bounds (never the posterFrame pixels --- that would require decode). Media \emph{metadata} (duration, dimensions) is never parsed from the container in tier 1; timing-IR media triggers reference the media by ObjectId only (AC-REQ-9).
+\subsection{OLE objects \& ActiveX}
+Preserved-opaque including the CFB payload; placeholder render = bounds + type label from the relationship, never from parsing the payload; \texttt{progId} string surfaced in ModelView as untrusted text (escaped by consumers; the viewer does). ActiveX parts additionally listed in the report envelope's \texttt{risk\_notes[]} (informational --- presence only, no analysis).
+\subsection{Charts, SmartArt, GraphicFrames}
+\texttt{c:chart}/\texttt{dgm:*} parts preserve verbatim; the GraphicFrame renders as bounds + label. The frequently-requested upgrade path (chart rasterization) is a Phase-2/3 evaluation gated on pilot demand (PILOT-REQ-11 feeds it); any implementation would be a new module with its own spec --- it does not extend SPEC-17's scope by amendment (scope rule).
+\subsection{Tables inside GraphicFrames}
+\texttt{a:tbl} is \emph{not} media --- it is modeled content (SPEC-01/04/05 own it); listed here only to mark the boundary: a GraphicFrame containing \texttt{a:tbl} takes the table path; anything else in a GraphicFrame takes this spec's class table.
+
+\section{Diagnostics binding (per class)}
+\begin{center}
+\begin{tabular}{@{}L{4.0cm}L{4.6cm}L{4.6cm}@{}}
+\toprule
+Media event & Diagnostic & Detail fields \\
+\midrule
+poster rendered for class X & \texttt{unsupported-feature} info & \texttt{feature:"media:X"}, object id, part name \\
+opacity unknown in collision & (folded into the collision diagnostic) & \texttt{opacity:"unknown"} \\
+external media reference & \texttt{broken-reference} warning & \texttt{target}, \texttt{mode:"external\_never\_fetched"} (MEDIA-REQ-6) \\
+missing media part (dangling rel) & \texttt{broken-reference} warning & rel id, expected part name \\
+metafile present & \texttt{unsupported-feature} info & \texttt{feature:"metafile:emf|wmf"} \\
+restricted embedded font (media-adjacent, cross-ref) & \texttt{font-substitution} warning & \texttt{reason:"embedding\_restricted"} \\
+\bottomrule
+\end{tabular}
+\end{center}
+Completeness rule: every poster placeholder in a rendered frame corresponds to exactly one \texttt{unsupported-feature} diagnostic (MEDIA-REQ-3's marking-completeness test asserts the bijection).
+
+\section{Sandboxing posture for future decoders}
+Any promoted decoder runs: (1) in-process only if pure-Rust with \texttt{forbid(unsafe)} transitively (else out-of-process); (2) under per-image ceilings (pixels, bytes, time) with \texttt{E\_RESOURCE} semantics; (3) behind a feature flag default-off for one minor release (canary); (4) with its own fuzz target and corpus seeded from the wild-deck media inventory; (5) with determinism goldens (decode output participates in frame hashes once rendered). The MEDIA-REQ-4 checklist is the gate; this section is its engineering elaboration.
+
+\section{EMF record whitelist (spike instrument)}
+The Phase-2 metafile spike's candidate whitelist --- listed here so the spike measures against a reviewable, pre-registered set (changing the set mid-spike is a recorded protocol amendment, D19 discipline):
+\begin{center}
+\begin{tabular}{@{}L{4.4cm}L{8.2cm}@{}}
+\toprule
+Record class & Members (EMF) \\
+\midrule
+control & EMR\_HEADER, EMR\_EOF \\
+state (subset) & SAVEDC/RESTOREDC, SETWORLDTRANSFORM, MODIFYWORLDTRANSFORM, SETPOLYFILLMODE, SETBKMODE, SETMITERLIMIT \\
+objects (subset) & CREATEPEN, EXTCREATEPEN (solid/dash subset), CREATEBRUSHINDIRECT (solid), SELECTOBJECT, DELETEOBJECT \\
+path geometry & BEGINPATH/ENDPATH, MOVETOEX, LINETO, POLYLINE(16), POLYGON(16), POLYPOLYGON(16), POLYBEZIER(16), RECTANGLE, ELLIPSE, ROUNDRECT, CLOSEFIGURE, FILLPATH, STROKEPATH, STROKEANDFILLPATH \\
+clip (subset) & INTERSECTCLIPRECT, SELECTCLIPPATH \\
+explicitly out & all text records (font machinery duplication), all raster ops (BITBLT family --- decode surface), GDI+ comment payloads (EMF+ = separate decision), palette ops, escape records \\
+\bottomrule
+\end{tabular}
+\end{center}
+The out-list is the security argument in table form: everything excluded is excluded because it either duplicates an engine subsystem (text) or opens a decode surface (raster) --- the whitelist buys vector fidelity only, which the corpus-frequency measurement will price (MEDIA-REQ-5's $\geq$60\% observed-record coverage bar).
+
+\section{OLE \& chart part inventories (preservation detail)}
+What ``preserved-opaque'' concretely spans per family --- listed so the round-trip tests enumerate rather than sample: \emph{OLE}: the \texttt{oleObject} rel target (CFB or open-format payload), its poster \texttt{blip} part if present, the \texttt{progId}/\texttt{shapeId} attributes, \texttt{p:oleObj} embed-vs-link mode (link mode additionally hits the external-reference diagnostic --- never fetched); ActiveX: \texttt{control} parts + their property-bag parts, flagged in \texttt{risk\_notes}. \emph{Charts}: \texttt{c:chart} part, its \texttt{colors*.xml} and \texttt{style*.xml} companions, embedded workbook (\texttt{embeddings/*.xlsx} --- a whole nested OPC package preserved as bytes, never recursed into: recursion would be a second document model's attack surface for zero v0.1 value, recorded refusal), and the \texttt{chartUserShapes} overlay part when present. \emph{SmartArt}: the four-part set (\texttt{data/layout/quickStyle/colors}) plus the \texttt{drawing} cache part --- the cache is what PowerPoint renders from, noted because a future SmartArt evaluation would start by rendering the cache (cheap fidelity) rather than evaluating the layout algorithm (a research project); the note is planning honesty, not a commitment.
+
+\section{Image sniffer byte layouts (DX-REQ-11 implementation reference)}
+The exact reads, so ``bounded'' is auditable per format: \emph{PNG}: bytes 0--7 signature \texttt{89 50 4E 47 0D 0A 1A 0A}; IHDR at offset 8 (length 13 chunk): width/height u32be at 16/20 (recorded, unused for bounds --- SPEC-17 poster rule), bit depth at 24, color type at 25 (types 4/6 $\Rightarrow$ alpha-capable); tRNS scan: iterate chunk headers (len u32be + type) from offset 33, cap 4\,KiB total scanned, stop at IDAT --- tRNS presence $\Rightarrow$ alpha-capable. \emph{JPEG}: bytes 0--1 \texttt{FF D8} $\Rightarrow$ opaque, done (no further read --- progressive/EXIF parsing is decode-adjacent and refused). \emph{GIF}: bytes 0--5 \texttt{GIF87a|GIF89a}; logical screen descriptor at 6 (canvas w/h u16le at 6/8); first Graphic Control Extension scan (introducer \texttt{21 F9}) within the 1\,KiB cap: transparency flag bit 0 of the packed field $\Rightarrow$ alpha-capable. \emph{BMP/TIFF/WebP}: no sniff --- \texttt{opacity:"unknown"} (BMP alpha is version-dependent, TIFF is a container of containers, WebP requires chunk walking into VP8X; each is a real parser, and the tri-state exists so refusing to write one costs honesty nothing). Every sniffer: fixed-size reads at fixed offsets, no seeks driven by file-declared lengths beyond the caps, fuzzed by \texttt{fuzz\_sniff} with the harness asserting read-bounds via an instrumented reader (the ``bounded'' claim is asserted, not trusted).
+
+\section{External-reference URL policy}
+Media/hyperlink rels with TargetMode=External carry arbitrary URLs. Policy: never fetched (stated thrice across the suite; here is the normative home for \emph{recording} rules): schemes recorded verbatim; the diagnostic for external media includes the scheme but message text truncates URLs at 128 chars with hash suffix (URLs are the wild's favorite place for tokens and PII --- reports quote document content by design, but the truncation-plus-hash rule keeps accidental secrets out of \emph{casually shared} reports while preserving identity for matching; recorded as a deliberate, arguable line --- full URLs remain available via ModelView for consumers who need them, so the report is the conservative surface and the API the complete one); \texttt{file://} and UNC targets additionally flag \texttt{risk\_notes} (decks that phone home to file shares are an exfil/beacon pattern the hosted tier's tenants care about); javascript:-scheme links flag likewise (defense-in-depth for viewer embedders --- the viewer never navigates engine-provided URLs without the documented allowlist, VV security section, and the risk note is the engine's contribution to that chain).

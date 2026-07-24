@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xenon-opc",
+    "crates/xenon-xml",
+    "crates/xenon-model",
+    "crates/xenon-layout",
+    "crates/xenon-raster",
+    "crates/xenon-verify",
+    "crates/xenon-anim",
+    "crates/xenon-core",
+    "crates/xenon-ffi",
+    "crates/xenon-wasm",
+    "crates/xenon-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false

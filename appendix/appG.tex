@@ -1,0 +1,327 @@
+\chapter{OOXML Coverage Table}
+
+The full grid behind SPEC-15 \S 2 (\texttt{coverage\_version} 0.1). States: M = Modeled, P = Preserved-opaque, A = Approximated, U = Unsupported-diagnosed, R = Rejected. ``Diag'' = the diagnostic class the state mandates (OOXML-REQ-4); ``Fixture'' = corpus bucket/family satisfying OOXML-REQ-5 (\texttt{gap} = fixture-gap, blocks a Modeled claim). Observed-vs-spec notes (OOXML-REQ-6) are kept in the machine grid; material ones are footnoted here.
+
+\subsection*{Reading this appendix (self-contained legend, v1.9)}
+This appendix is usable without SPEC-15 open; the semantics its tables assume, in full: \textbf{State letters} --- M \emph{Modeled}: parsed to typed fields, participates in layout/render/diagnostics, conformance-tested; P \emph{Preserved}: round-trips byte- or value-faithfully (typed field or UnknownBag/typed-preserved node) with no layout effect; A \emph{Approximated}: rendered with a documented, golden-pinned delta from full semantics, original always preserved; U \emph{Unsupported-diagnosed}: preserved plus an \texttt{unsupported-feature} diagnostic; R \emph{Rejected-class}: recorded metadata the engine will not act on (e.g.\ write-protection crypto), preserved verbatim. \textbf{Legal state transitions} within 0.x: U$\rightarrow$A$\rightarrow$M and U$\rightarrow$M (promotions, minor versions, fixtures+grid edit in one PR); demotions (M$\rightarrow$A, A$\rightarrow$U) require a major version --- the grid file's CI validates transitions against this rule. \textbf{Attr masks}: where an element row says M but the table lists per-attribute letters, the mask governs attribute-by-attribute; an unlisted attribute on a Modeled element is P by default (preserved via the unknown-attribute path). \textbf{ppt\_notes citations}: rows tagged with note ids record an observed-vs-spec adjudication; each note carries capture evidence and a decision (\texttt{match\_observation} / \texttt{match\_spec} / \texttt{diverge\_documented}) per the note format specified later in this appendix. \textbf{Floors}: every M and A row must cite at least one exercising fixture; a row without one is a build failure, so the tables below are load-bearing test inventory, not documentation garnish.
+
+\section{The grid (v0.1)}
+\begin{longtable}{L{4.6cm} L{0.8cm} L{1.6cm} L{1.6cm} L{2.6cm} L{2.2cm}}
+\toprule
+\textbf{Feature family} & \textbf{St} & \textbf{Owner} & \textbf{Phase$\rightarrow$M} & \textbf{Diag} & \textbf{Fixture} \\
+\midrule
+Presentation/slide structure (sldIdLst, sldSz, masters, layouts) & M & 01/03 & now & --- & 01\_minimal \\
+Placeholders (idx/type matching, inheritance) & M & 04 & now & placeholder-orphan info on anomaly & 02\_text \\
+Text bodies: paragraphs, runs, fields, breaks & M & 01/04 & now & --- & 02\_text \\
+Character props (font, size, weight, style, color, spacing, baseline) & M & 04 & now & --- & 02\_text \\
+Paragraph props (align, indent, spacing, tabs, levels) & M & 04 & now & --- & 02\_text \\
+Bullets: buChar, buAutoNum, buNone, per-level styles & M & 04 & now & --- & 02\_text \\
+Autofit: none/normal/shape & M & 04 & now & overflow on breach & 05\_autofit \\
+List styles (master txStyles, lstStyle) & M & 04 & now & --- & 02\_text \\
+Theme: color scheme, font scheme, format scheme & M & 04 & now & --- & 03\_theme \\
+clrMap / clrMapOvr & M & 04 & now & --- & 03\_theme \\
+themeOverride parts & M & 04 & now & --- & 03\_theme \\
+a:style refs (fillRef/lnRef/effectRef/fontRef) & M & 04 & now & --- & 03\_theme \\
+ObjectDefaults & M & 04 & now & --- & 03\_theme \\
+Color types: srgbClr, schemeClr, sysClr, prstClr + transform chains & M & 04 & now & --- & 03\_theme \\
+scrgbClr, hslClr color types & M & 04 & now & --- & 03\_theme \\
+Solid fills, no-fill & M & 04/05 & now & --- & 06\_shapes \\
+Gradient fills (linear/radial, $\leq$8 stops, grid modes) & M & 05 & now & --- & 06\_shapes \\
+Gradient exotic modes (path shade variants beyond grid) & A & 05 & P2 & unsupported-feature & 06\_shapes \\
+Pattern fills & A & 05 & P2 & unsupported-feature & 06\_shapes \\
+Picture fills (blipFill as shape fill) & U & 05/17 & P2 (with raster decode) & unsupported-feature & 04\_picture \\
+Line props: width, cap, join, miter, compound (grid), dashes (preset) & M & 05 & now & --- & 06\_shapes \\
+Custom dash patterns & A & 05 & P2 & unsupported-feature & 06\_shapes \\
+Preset geometries (187 shapes, full table) & M & 05 & now & --- & 06\_shapes \\
+Custom geometry (custGeom paths) & M & 05 & now & --- & 06\_shapes \\
+Adjust values (avLst/gdLst formulas) & M & 05 & now & --- & 06\_shapes \\
+Shape transforms: off/ext/rot/flip; group chOff/chExt & M & 01/04 & now & --- & 08\_geometry \\
+Group shapes (nesting) & M & 01/04 & now & --- & 08\_geometry \\
+Connectors (as shapes; no reroute logic) & M & 01/05 & now & --- & 06\_shapes \\
+Shadows/glow/reflection/soft-edge effects & A & 05 & P2 eval & unsupported-feature & 06\_shapes \\
+3-D (scene3d, sp3d, bevels) & P & 01 & --- & unsupported-feature & 10\_preservation \\
+Tables (a:tbl: grid, spans, cell props, table styles) & M & 01/04/05 & now & --- & 09\_tables \\
+Charts (c:chart) & P & 01 & P2 eval & unsupported-feature & 10\_preservation \\
+SmartArt (dgm:*) & P & 01 & --- & unsupported-feature & 10\_preservation \\
+OLE objects & P & 01/17 & --- & unsupported-feature & 10\_preservation \\
+Math (a:m / m:oMath) & P & 01 & P3 eval & unsupported-feature & 10\_preservation \\
+Raster images (blip embeds) & U & 17/05 & P2 (MEDIA-REQ-4) & unsupported-feature & 04\_picture \\
+SVG extensions (asvg) & P & 17 & P2 spike & unsupported-feature & 04\_picture \\
+EMF/WMF/EMF+ & P & 17 & P2 spike (MEDIA-REQ-5) & unsupported-feature & 10\_preservation \\
+Video/audio media & U & 17 & app tier & unsupported-feature & 11\_media \\
+Media triggers in timing & M (compile) & 08 & now & --- & 11\_media \\
+Hyperlinks (hlinkClick/hlinkHover) & M (model+preserve; no action exec) & 01 & now & --- & 02\_text \\
+Slide transitions (common set) & M (compile) & 08 & now & --- & 12\_anim \\
+Exotic transitions & P & 08 & demand & unsupported-feature & 12\_anim \\
+Animation typed effect set (effects\_set\_v0) & M (compile) & 08 & now & --- & 12\_anim \\
+Animation exotics (attribute-level anim, motion paths beyond set) & P & 08 & demand & unsupported-feature & 12\_anim \\
+Animation \texttt{excl} containers (compiled as \texttt{par}, App.\,K B.12) & A & 08 & demand & unsupported-feature & 12\_anim \\
+Notes slides + notes masters & M (model; render P3) & 01 & now(model) & --- & 01\_minimal \\
+Comments (modern + legacy parts) & P & 01 & --- & unsupported-feature & 10\_preservation \\
+Sections (p14:sectionLst) & P & 01 & P2 (read API eval) & unsupported-feature & 10\_preservation \\
+Ink (inkml) & P & 01 & --- & unsupported-feature & 10\_preservation \\
+extLst everywhere & P (sidecar) & 01 & --- & --- (silent by design: extension mechanism) & 10\_preservation \\
+Embedded fonts (fntdata) & M (load per fsType) & 04/16 & now & font-substitution on restriction & 07\_i18n \\
+Document properties (core/app/custom) & P & 03 & --- & --- & 01\_minimal \\
+Strict OOXML namespaces & M (read; written as read) & 03 & now & --- & 13\_strict (gap) \\
+.pptm (VBA parts) & P (never executed) & 03/14 & never (execution) & --- & 10\_preservation \\
+.ppsx / .potx variants & M (same model; type preserved) & 03 & now & --- & 01\_minimal \\
+Legacy .ppt (CFB binary) & R & 03 & --- & E\_NOT\_OPC path w/ detail & security set \\
+Password-encrypted (CFB envelope) & R & 03 & --- & E\_ENCRYPTED & security set \\
+\bottomrule
+\end{longtable}
+Notes: (1) the \texttt{13\_strict} fixture bucket is a recorded fixture-gap at v1.6 --- Strict-variant fixtures must land before the Modeled claim counts (OOXML-REQ-5); intake task is on the Phase-0 wk-1--2 list. (2) ``M (compile)'' for animation families means the SPEC-08 boundary: IR compilation is claimed, playback is not. (3) extLst preservation intentionally emits no diagnostic: extension lists are the format's own escape hatch, and flagging every one would bury real findings (DX signal-to-noise; revisit if pilots ask).
+
+\section{Engine defaults per property (LR-A1 step 5)}
+The documented hard defaults used only when the entire resolution chain is silent. Sources: ECMA-376 stated defaults where they exist; PowerPoint-observed conventions where the spec is silent (marked $\dagger$ --- observed, not specified; D19 classification).
+\begin{longtable}{L{4.6cm} L{4.2cm} L{4.6cm}}
+\toprule
+\textbf{Property} & \textbf{Engine default} & \textbf{Basis} \\
+\midrule
+Fill (shape, no chain value) & no fill & ECMA-376 (spPr absent semantics)$\dagger$ \\
+Line & no line & $\dagger$ \\
+Line width (when line present, no width) & 9{,}525 EMU (0.75\,pt) & ECMA-376 default \\
+Line cap / join & flat / round & ECMA-376 \\
+Font size & 1{,}800 centipoints (18\,pt) & ECMA-376 defTabSz-family defaults$\dagger$ \\
+Font family & +mn-lt (minor latin) & theme convention \\
+Bold / italic / underline / strike & off / off / none / none & ECMA-376 \\
+Text color & tx1 scheme slot & convention$\dagger$ \\
+Paragraph alignment & left (LTR) / right (RTL para) & ECMA-376 + UAX \#9 \\
+Line spacing & 100\% & ECMA-376 \\
+Space before/after & 0 & ECMA-376 \\
+Indent / margin-left & 0 / 0 & ECMA-376 \\
+Default tab size & 914{,}400 EMU (1'') & ECMA-376 (defTabSz) \\
+Bullet (body placeholder lvl 1) & per master txStyles; absent $\Rightarrow$ buNone & chain, then none \\
+Autofit & none & ECMA-376 \\
+Text anchor (vertical) & top & ECMA-376 \\
+Wrap & square (wrap on) & ECMA-376 \\
+Body insets (l/t/r/b) & 91{,}440 / 45{,}720 / 91{,}440 / 45{,}720 EMU & ECMA-376 \\
+Transform (absent xfrm, non-placeholder) & 0,0 offset; 0 extent + invalid-value info & degenerate rule \\
+Rotation / flips & 0 / none & ECMA-376 \\
+Slide size (absent sldSz) & 12{,}192{,}000 $\times$ 6{,}858{,}000 EMU (16:9) & observed$\dagger$ \\
+Placeholder type (absent) & body & ECMA-376 \\
+Theme absent entirely & bundled fallback theme (versioned asset) & engine policy (recorded in report envelope when used) \\
+\bottomrule
+\end{longtable}
+Every $\dagger$ row is a candidate for oracle confirmation in Spike wk 1--4; a divergence found there updates this table with an observed-vs-spec note, never silently (\pending{} where unconfirmed).
+
+\section{Compatibility notes column (v1.9 grid extension)}
+The machine grid gains a \texttt{ppt\_notes} field per row (SPEC-15 \S grid semantics); the currently recorded, capture-linked notes:
+\begin{longtable}{L{4.2cm} L{9.4cm}}
+\toprule
+\textbf{Row} & \textbf{Observed PowerPoint note (capture-linked; D19 register)} \\
+\midrule
+Slide size default & absent \texttt{sldSz} renders 16:9 (12192000$\times$6858000) in current builds; legacy text implies 4:3 --- engine follows observation, note recorded \\
+Bullet size floor & \texttt{buSzPct} $<$ 25000 renders at the 25\% floor; ECMA text states no floor --- engine follows ECMA, divergence fixture pinned \\
+Theme EA fallthrough & \texttt{+mj-ea} with empty ea slot falls through to latin; engine matches observation \\
+Autofit persistence & PowerPoint recomputes \texttt{fontScale} only on edit, honors stored value on open --- exactly the LR-A5 fidelity rule's origin \\
+Line-spacing metric & \texttt{spcPct} multiplies (ascent+descent+lineGap), not em-size; confirmed by capture set; B.8 formula matches \\
+Gradient angle basis & \texttt{a:lin@ang} measured clockwise from 3 o'clock in rendered output, consistent with spec; noted because several libraries get it wrong \\
+Kinsoku scope & PowerPoint applies kinsoku only when \texttt{eaLnBrk} enabled (default on for ea runs); engine mirrors the flag \\
+Notes-slide text styles & notes masters' \texttt{txStyles} apply where slide masters' would; same chain code path, note recorded for reviewers \\
+Hyperlink color & followed-link color slot (\texttt{folHlink}) only applies in live sessions; renders as \texttt{hlink} in static output --- engine renders \texttt{hlink} \\
+Empty paragraph height & an empty \texttt{a:p} takes the height of its \texttt{endParaRPr} size; engine matches (fixture 02\_text/empty-para) \\
+Group scale of line widths & child line widths scale with group \texttt{chExt} ratio in rendered output; engine matches (fixture 08\_geometry/group-line) \\
+tblPr band flags & banding flags interact with explicit cell fills by explicit-wins; ECMA ambiguous; observation recorded, engine matches \\
+\bottomrule
+\end{longtable}
+Every note cites a capture id in the machine grid; a note without one fails grid review (SPEC-15 rule). This table is regenerated from the machine grid --- prose and grid cannot drift (registry-diff pattern).
+
+\section{Fixture-gap register (v1.9 snapshot)}
+Open gaps blocking Modeled claims (OOXML-REQ-5): \texttt{13\_strict} (Strict-namespace variants --- intake ticket, Phase-0 wk 1--2); vertical-anchor + insets combination matrix (02\_text extension); RTL table column order (09\_tables); \texttt{themeOverride} on notes slides (03\_theme). Each gap row carries its intake ticket id in the machine grid; an empty gap register is \emph{not} a goal --- it is a snapshot honesty device (the goal is that every gap has a ticket).
+
+\section{Attribute-level coverage detail (v1.9): text \& geometry families}
+Element-level rows above; the attribute masks for the highest-traffic elements, in full. Legend: M modeled (typed, layout-affecting), P preserved (round-trips via typed field or UnknownAttrs; no layout effect), A approximated (documented delta), U unsupported-diagnosed.
+\subsection*{\texttt{a:bodyPr}}
+\begin{center}
+\begin{tabular}{@{}L{3.4cm}L{0.7cm}L{8.6cm}@{}}
+\toprule
+Attr & St & Note \\
+\midrule
+lIns/tIns/rIns/bIns & M & EMU insets; defaults 91440/45720 per side pair \\
+anchor & M & t/ctr/b; \texttt{just}/\texttt{dist} treated as t with diagnostic (U-sub) \\
+anchorCtr & M & horizontal block centering \\
+wrap & M & square/none; none = no-wrap layout \\
+vert & U & vertical text: rendered horizontal + warning (FONT-REQ-9) \\
+rot & M & body rotation composed with shape rot \\
+numCol/spcCol & U & single-column render + info \\
+normAutofit@fontScale & M & stored-value fidelity (LR-A5) \\
+normAutofit@lnSpcReduction & M & applied with fontScale \\
+spAutoFit & M & shape-grows path \\
+upright & P & preserved; no layout effect v0.1 (interacts with vert) \\
+compatLnSpc & P & legacy flag preserved \\
+\bottomrule
+\end{tabular}
+\end{center}
+\subsection*{\texttt{a:rPr} (run properties)}
+\begin{center}
+\begin{tabular}{@{}L{3.4cm}L{0.7cm}L{8.6cm}@{}}
+\toprule
+Attr/child & St & Note \\
+\midrule
+sz & M & centipoints; the B.8 conversion input \\
+b/i & M & weight/style selection into FontSet \\
+u & A & single underline class rendered; 17 ECMA styles collapse to \{none, single, double\} with per-value diagnostic; full set preserved \\
+strike & A & single/double rendered; noStrike modeled \\
+cap & M & all/small caps via case mapping (small caps = scaled uppercase; documented approximation, delta pinned) \\
+spc & M & tracking in centipoints added post-advance \\
+baseline & M & super/subscript percent offset + documented scale \\
+lang/altLang & M & itemization hints (script inference input) \\
+latin/ea/cs typeface & M & per-script face slots (SPEC-16 resolution) \\
+sym typeface & A & symbolic runs resolve via the same chain; legacy symbol-encoding remap is U (diagnosed) \\
+solidFill etc.\ (children) & M & text paint via the color pipeline \\
+highlight & M & run highlight rect behind glyphs \\
+hlinkClick/hlinkMouseOver & P & preserved; hlink color slot applied to text \\
+kern & A & pair-kerning always on via shaper; the attr's threshold semantics recorded as delta \\
+kumimoji & P & preserved (interacts with vertical text, U) \\
+outline (ln child on text) & U & text outlines diagnosed + preserved \\
+effectLst on text & U & per D14 class \\
+\bottomrule
+\end{tabular}
+\end{center}
+\subsection*{\texttt{a:pPr} (paragraph properties)}
+\begin{center}
+\begin{tabular}{@{}L{3.4cm}L{0.7cm}L{8.6cm}@{}}
+\toprule
+Attr/child & St & Note \\
+\midrule
+algn & M & l/ctr/r/just (just: inter-word only; thai/dist variants A with delta) \\
+marL/marR/indent & M & EMU margins + first-line indent \\
+lvl & M & chain level selector (0--8) \\
+lnSpc/spcBef/spcAft & M & spcPct via B.8; spcPts exact \\
+buNone/buChar/buAutoNum & M & bullet render; autonum formats: arabic/roman/alpha families M, others A with per-format rows \\
+buClr/buSzPct/buSzPts/buFont & M & bullet styling (floor note: App G ppt\_notes) \\
+tabLst & M & the LR-A10 engine \\
+defTabSz & M & default interval \\
+rtl & M & paragraph direction \\
+eaLnBrk & M & kinsoku enable \\
+latinLnBrk & P & preserved (no latin kinsoku v0.1) \\
+hangingPunct & U & diagnosed; preserved \\
+\bottomrule
+\end{tabular}
+\end{center}
+\subsection*{\texttt{a:xfrm}, \texttt{a:prstGeom}, \texttt{a:ln}}
+\begin{center}
+\begin{tabular}{@{}L{3.4cm}L{0.7cm}L{8.6cm}@{}}
+\toprule
+Attr/child & St & Note \\
+\midrule
+off/ext & M & EMU verbatim \\
+rot & M & 60000ths; table trig \\
+flipH/flipV & M & composed per LR-A6 \\
+chOff/chExt & M & group child space (worked example, SPEC-01) \\
+prstGeom@prst & M & all 187 via evaluator; per-shape goldens \\
+avLst/gd & M & adjust values + guides (B.9 semantics) \\
+custGeom & M & path model reuse (pathLst/moveTo/lnTo/arcTo/cubicBezTo/quadBezTo/close); fillRule per path \\
+ln@w & M & EMU width; scales under group flatten (ppt\_notes row) \\
+ln@cap/cmpd/algn & A & cap M; cmpd (double lines) A rendered single + delta; algn ctr only (in/out A) \\
+prstDash/custDash & M/A & preset dashes M via pinned pattern table; custDash A (nearest preset + delta + preserve) \\
+headEnd/tailEnd & M & arrowhead family via preset markers; size grid per ECMA \\
+gradFill/pattFill on ln & A & solid approximation + delta; preserved \\
+\bottomrule
+\end{tabular}
+\end{center}
+These masks are the per-row attribute detail SPEC-15's scanner division-of-labor references: element presence by scanner, attribute conformance by the family suites named in the catalog.
+
+\section{Presentation-level element inventory (v1.9 addition)}
+Coverage states for the package-structure elements above shape level (complementing the shape-level grids):
+\begin{center}
+\begin{tabular}{@{}L{4.6cm}L{0.7cm}L{7.4cm}@{}}
+\toprule
+Element & St & Note \\
+\midrule
+p:presentation/@sldSz, @notesSz & M & defaults documented (16:9 note) \\
+p:sldIdLst / p:sldMasterIdLst / p:notesMasterIdLst & M & ordering authoritative \\
+p:handoutMasterIdLst & P & preserved; no handout rendering v0.1 \\
+p:embeddedFontLst & M & the SPEC-16 activation path \\
+p:custShowLst & P & custom shows preserved; not navigated \\
+p:photoAlbum & P & metadata; preserved \\
+p:kinsoku (@lang, @invalStChars, @invalEndChars) & M & overrides the default sets when present \\
+p:defaultTextStyle & M & chain terminal before built-ins \\
+p:modifyVerifier & R & write-protection crypto: rejected-class metadata; preserved; documented as not enforced (we are not a DRM enforcement point --- stated) \\
+p:sldSyncPr / p:custDataLst & P & preserved verbatim \\
+p:notesMaster / p:notesSlide trees & M & notes text chains (ppt\_notes row) \\
+p:handoutMaster tree & P & preserved whole \\
+p:cmAuthorLst + comment parts & P & comments preserved; surfaced read-only in ModelView (\texttt{kind:"comments"}) as untrusted text \\
+p:tagLst (+ tag parts) & P & key-value tags preserved; ModelView-readable (agent workflows use tags; mutation of tags is an op-set RFC candidate, recorded) \\
+sections (p14:sectionLst ext) & P & extLst-carried; preserved via the ext round-trip rule \\
+extLst (everywhere) & P & the universal extension escrow: verbatim, anchored, never interpreted except registered exts \\
+\bottomrule
+\end{tabular}
+\end{center}
+The \texttt{extLst} row is the load-bearing one: OOXML's extension mechanism is where modern PowerPoint hides features, and the verbatim-escrow rule is why the engine round-trips decks whose features postdate it --- preservation as forward compatibility.
+
+\section{Theme element inventory (a:theme tree)}
+\begin{center}
+\begin{tabular}{@{}L{4.6cm}L{0.7cm}L{7.4cm}@{}}
+\toprule
+Element & St & Note \\
+\midrule
+a:clrScheme (12 slots) & M & the color pipeline's scheme source; clrMap indirection modeled \\
+a:fontScheme (mj/mn $\times$ latin/ea/cs) & M & the +mj-lt-style slot vocabulary (ea fallthrough note) \\
+a:fmtScheme/fillStyleLst (3) & M & style-matrix fill targets (fillRef idx) \\
+a:fmtScheme/lnStyleLst (3) & M & line targets (lnRef) \\
+a:fmtScheme/effectStyleLst (3) & P & effects preserved per D14; refs resolve to preserved values \\
+a:fmtScheme/bgFillStyleLst (3) & M & background fillRef indirection (1000+ idx rule modeled) \\
+a:objectDefaults & M & chain participant (LR-A1 position) \\
+a:extraClrSchemeLst & P & preserved; never applied (legacy mapping) \\
+a:custClrLst & P & named custom colors preserved; not a resolution source (recorded --- they are authoring-UI palette, not document semantics) \\
+themeOverride parts & M & per-master/layout override chains (03\_theme fixtures) \\
+themeManager (potx) & P & template-manager metadata; preserved \\
+\bottomrule
+\end{tabular}
+\end{center}
+The style-matrix indirection rows (fillRef/lnRef idx resolution incl.\ the background 1000-offset convention) are the most defect-prone corner of theme handling in surveyed implementations --- called out so the fixture family's density there reads as intentional, not obsessive.
+
+\section{Table (a:tbl) element inventory}
+\begin{center}
+\begin{tabular}{@{}L{4.6cm}L{0.7cm}L{7.4cm}@{}}
+\toprule
+Element/attr & St & Note \\
+\midrule
+a:tbl/a:tblPr flags (firstRow, bandRow, ...) & M & style-part band/first/last resolution; explicit-wins note (ppt\_notes) \\
+a:tblPr/@rtl & M & column order mirrors (09\_tables RTL fixtures) \\
+a:tblGrid/a:gridCol/@w & M & column widths EMU; sum vs frame width divergence recorded as-authored (no normalization) \\
+a:tr/@h & M & row height = max(declared, content) per the stored-value-plus-growth rule; capture-linked \\
+a:tc (cell) & M & cell = a TextBody container + cell props \\
+a:tc/@gridSpan, @rowSpan & M & span matrix; covered cells (@hMerge/@vMerge) modeled as span shadows \\
+a:tcPr insets, anchor & M & per-cell bodyPr-analog \\
+a:tcPr/a:ln* (per-edge borders) & M & edge precedence: cell over row-band over table-style; shared-edge conflict rule = later-in-paint-order wins, capture-linked \\
+a:tcPr fills & M & cell fill over band fill over table fill \\
+a:tableStyles part + styleId & M & the style resolution source \\
+a:tcPr/@horzOverflow & P & preserved; clip behavior v0.1 = clip (single behavior, diagnosed when attr requests otherwise) \\
+tcTxStyle (style-part text props) & M & feeds the cell chain between table-style and cell \\
+\bottomrule
+\end{tabular}
+\end{center}
+Tables are the densest Modeled family after text itself; the per-edge border precedence row is the one worth reading twice (it is the top defect source in surveyed implementations, and the fixture family's edge-conflict matrix exists because of that survey).
+
+\section{Relationship-type inventory (the roles the engine navigates by)}
+The rels-type registry (SPEC-03's classification precedence resolves through these; full URIs abbreviated to their final segment):
+\begin{center}
+\begin{tabular}{@{}L{4.2cm}L{0.7cm}L{7.8cm}@{}}
+\toprule
+Rel type (\ldots/relationships/*) & St & Role in the engine \\
+\midrule
+officeDocument & M & package root $\rightarrow$ presentation part \\
+slide / slideLayout / slideMaster & M & the structural spine \\
+notesSlide / notesMaster / handoutMaster & M/P & notes modeled; handout preserved \\
+theme / themeOverride & M & resolution sources \\
+image & M & blip targets (poster path) \\
+audio / video / media & P & media rel triple (the modern \texttt{media} + legacy pairs both honored; the duplicate-rel pattern recorded) \\
+font & M & fntdata activation \\
+tableStyles / viewProps / presProps & M/P & tableStyles modeled; view/pres props preserved \\
+oleObject / package / control & P & OLE + ActiveX preservation classes \\
+chart / diagramData (+3 SmartArt) & P & GraphicFrame payload families \\
+hyperlink & M & external targets (B.59) \\
+customXml / customXmlProps & P & custom XML parts preserved whole \\
+commentAuthors / comments & P & the read-only comment surface \\
+tags & P & tag parts (ModelView-readable) \\
+thumbnail & P & package thumbnail preserved; never regenerated (regenerating would be an unrequested edit --- the identity-transform principle at the package level) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Unknown rel types: target part preserved, rel preserved, role \texttt{"unknown"} in the inventory --- forward-compatibility via the same escrow logic as extLst, completing the pattern at the package layer.
+
+\section{ppt\_notes format (the observed-vs-spec note, specified)}
+The notes this appendix cites throughout have a fixed shape (they are registry rows, not prose asides): \texttt{\{id: pn-NNN, clause: (ECMA section ref), observed: (one-sentence behavior statement), evidence: [capture ids], decision: match\_observation | match\_spec | diverge\_documented, consequence: (the engine rule that resulted), fixtures: [ids]\}} --- the \texttt{decision} enum is the D19 register's local projection: every note records \emph{which truth won} and why the loser lost (match\_spec with an observation to the contrary means we judged the observation version-specific or erroneous --- the note says which, with the multi-version protocol's variance rows linked where that's the reason). Notes are immutable by id (supersession, like requirements); the grid's \texttt{ppt\_notes} arrays cite ids; and the notes file ships with releases beside the grid --- a consumer disputing a rendering gets pointed at a note with capture evidence, which either ends the dispute or starts a \emph{good} one (a new capture contradicting a note is corpus gold, and the intake path for it is the note id + their deck, minimized).

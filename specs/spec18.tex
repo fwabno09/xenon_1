@@ -1,0 +1,90 @@
+\chapter{SPEC-18 --- Build, Release, Packaging \& Supply Chain (new in v1.6)}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine lead (release engineering) \; \textbf{Traces to:} D3 (licence/SBOM/DCO), D20 (distribution architecture --- engine-artifact scope only; app-tier profiles stay parked), D19 (packaged-artifact testing), SPEC-02 (target/feature matrices).
+
+\section{Scope}
+Engine-tier artifacts only: crates, C-ABI cdylibs + headers, WASM bundle, CLI binaries, container image for the hosted service, and the viewer web bundle. App-tier installers/stores/updaters are D20's parked territory.
+
+\section{Requirements}
+\req{REL-REQ-1}{\textbf{Artifact matrix.} Per release: crates to the registry (\texttt{xenon-*}); cdylib + header per SPEC-02 native triple; \texttt{xenon.wasm} + JS glue (npm package); CLI per triple; OCI image (server feature) with digest pinning; viewer bundle. Every artifact carries the same engine version and git hash; the matrix is CI-produced --- no hand-built releases.}
+\req{REL-REQ-2}{\textbf{Reproducible builds (goal + verification).} Builds are containerized with pinned toolchains (rustc version, exact target images); \texttt{SOURCE\_DATE\_EPOCH} fixed; the release pipeline rebuilds each artifact twice on independent runners and compares digests --- mismatches are investigated and documented (unavoidable nondeterminism recorded per artifact, per D19's provenance-vs-reproducibility separation). Reproducibility is tracked as a goal; \emph{provenance is required} regardless.}
+\req{REL-REQ-3}{\textbf{SBOM + provenance.} Every artifact ships an SPDX SBOM and build-provenance attestation (builder identity, source commit, inputs digest); generated in the pipeline, published alongside artifacts; provenance is \emph{verified} against expected policy at release gate (generating alone is insufficient --- D19).}
+\req{REL-REQ-4}{\textbf{Signing.} Release artifacts and container images are signed (keyless CI-identity signing acceptable initially; key custody plan documented before any offline-key scheme); signature verification commands are documented per artifact class. Platform code-signing/notarization (installers) is app-tier/D20 --- out of scope here.}
+\req{REL-REQ-5}{\textbf{Dependency review.} \texttt{cargo deny} policy (ARCH-REQ-9/17) enforced per merge; new dependencies require a review note (licence, maintenance, unsafe surface); \texttt{cargo vet}-style audit records for parser-adjacent deps (the font stack, ZIP, XML) --- security-sensitive deps get the SPEC-14 fuzz-target treatment before adoption.}
+\req{REL-REQ-6}{\textbf{MSRV \& toolchain policy.} MSRV pinned per ARCH-REQ-14 (bump = minor version + changelog); the release toolchain is byte-pinned (exact rustc archive digest); toolchain bumps re-run the full determinism matrix before adoption (the engine's fixed-point discipline means a compiler change should not alter any output byte; the matrix re-run is a low-cost verification of that expectation rather than a response to a known risk, and any divergence it finds is treated as a determinism defect, not a toolchain fact of life.).}
+\req{REL-REQ-7}{\textbf{CI gates (release).} A release requires green: full test suite; determinism matrix (DET-REQ-5 release tier); parity CI (API-REQ-23); security matrix (SEC-REQ-12 release tier); packaged-artifact tests --- the \emph{exact} shipped binaries re-run the smoke corpus (D19: source-tree tests are never treated as equivalent); SBOM/provenance verification; licence scan. One red = no release.}
+\req{REL-REQ-8}{\textbf{Versioning \& channels.} Engine semver per API-REQ-13/14; pre-1.0: minor = features, patch = fixes, breaking allowed only at minor with migration notes (documented posture); channels: \texttt{stable} tags + \texttt{nightly} builds (nightly unsigned-for-release, clearly marked); schema versions (report/ModelView/IR/changeset) evolve per their own rules and are printed by \texttt{xenon version}.}
+\req{REL-REQ-9}{\textbf{Release branch policy.} \texttt{main} is always releasable (gates enforced per merge); release branches \texttt{release/x.y} cut at freeze; fixes land on main and cherry-pick to the branch; tags are signed and immutable.}
+\req{REL-REQ-10}{\textbf{Supply-chain incident response.} A documented runbook: dependency advisory triage SLA (48\,h assess), yanked-release procedure, key-compromise procedure (re-sign + advisory), and the disclosure policy pointer (SPEC-21 SECURITY.md).}
+
+\section{Build differences per target (normative notes)}
+Native: panic=unwind + catch (ARCH-REQ-12); LTO thin; symbols stripped in release with split debuginfo archived per release (debug bundles, SPEC-19). WASM: panic=abort-to-trap; \texttt{wasm-opt} pinned version + flags (size budget \S II.4); no threads/SIMD v0.1. Server image: distroless base, non-root, read-only FS, healthcheck endpoint; image digest recorded in HV audit metadata.
+
+\section{Edge cases}
+Registry outage mid-release (pipeline is resumable per artifact; partial releases forbidden --- either full matrix publishes or the tag is rolled back); a dep yanked upstream after pin (lockfile + vendored mirror for release builds); CI runner architecture drift (runner images digest-pinned like toolchains).
+
+\section{Test plan \& acceptance}
+Pipeline rehearsal per RC (dry-run release to a staging registry); double-build digest comparison (REL-REQ-2); artifact smoke per matrix cell; signature + provenance verification tests. \textbf{Acceptance:} REL-REQ-7 gate list green; rehearsal completed for v0.1.
+
+\section{Traceability}
+REL-REQ-3/4/5 $\rightarrow$ D3; REL-REQ-2/7 $\rightarrow$ D19 packaged-artifact + provenance rules; REL-REQ-8 $\rightarrow$ API-REQ-13/14, D21 versioning; matrix $\rightarrow$ SPEC-02/ARCH-REQ-15/16. Open questions: registry choice for cdylib distribution; keyless-vs-key signing endgame; nightly determinism budget.
+
+% ================= v1.9 EXPANSION =================
+\section{Release runbook (step-by-step)}
+\textbf{T-5 days.} Cut \texttt{release/vX.Y}; freeze scope (only gate-fix commits enter, cherry-picked with the RFC-lite note); run tier-2 on the branch nightly.
+\textbf{T-3.} Gate list execution begins (REL-REQ-7 rows): full corpus round-trip; determinism battery + cross-platform join; coverage grid green for Modeled rows; sanitizer matrix; fuzz-crasher queue empty at triage-SLO; docs lints; registry-diff; licence/SBOM audit; benchmark rows vs budgets (comparisons recorded; regressions need a written waiver by the release owner --- waivers are public in the release notes, never quiet).
+\textbf{T-1.} Double-build verification (REL-REQ-2): two independent builders, digest comparison per artifact; divergence is a release blocker with a mandatory root-cause (a nondeterministic build is a supply-chain smell first, an inconvenience second).
+\textbf{T-0.} Sign artifacts; assemble the coordinated set (crate, npm package, container image, C header bundle, CLI archives per platform); publish in dependency order (crate $\rightarrow$ npm/container/archives); tag; release notes generated from the changelog + gate-evidence links (every Hard gate row links its CI run --- the ledger habit applied to releases).
+\textbf{T+1.} Packaged-artifact smoke on clean images (the ``works on a machine that isn't CI'' gate); docs site version switch; announce.
+\textbf{Rollback.} Publishing is append-only (no unpublishing): a bad release gets a fast-follow patch release through the \emph{same} full gate list, plus a yanked-version advisory (crates yank + npm deprecate) --- the runbook has no shortcut path by design.
+\section{Support \& deprecation policy}
+Two most-recent minors receive fixes (REL-REQ-8); security fixes backport one further when feasible (effort-bounded, decided per-CVE with a written note). Deprecations: announced in release notes + a \texttt{deprecated} marker in the machine-readable version endpoint/CLI output for one full minor before removal; the API stability contract (API-REQ-14) means removal within 0.x still follows the additive discipline --- ``deprecated'' things keep working until the next major.
+
+\section{Release record manifest (shape)}
+\begin{lstlisting}
+{ "release": "0.1.0", "tag_commit": "...", "cut_commit": "...",
+  "gates": [ { "id": "REL-G-01", "name": "tier12-full",
+               "run": "ci-88213", "result": "pass" }, .../* all rows */ ],
+  "determinism_envelope": { "corpus": "corpus-v5",
+      "fontset": "9a8b...", "coverage": "0.1", "tolerances": "1" },
+  "double_build": { "builder_a": "...", "builder_b": "...",
+      "artifacts": [ { "name": "libxenon-linux-x86_64.a",
+                       "sha256": "...", "match": true }, ... ] },
+  "sbom": "sbom-0.1.0.spdx.json", "signatures": [ ... ],
+  "publish": [ { "channel": "crates", "at": "...", "verify_run": "..." }, ... ],
+  "notes": "CHANGELOG-0.1.0.md" }
+\end{lstlisting}
+The record is the release: an artifact claiming version 0.1.0 that does not appear in a signed release record is counterfeit by definition (support policy references the record, not the version string). Records are append-only in the repository; the rehearsal (W43) produces one marked \texttt{"rehearsal": true} --- practiced with the real machinery, flagged so it can never be mistaken for a shipped release.
+
+\section{SBOM \& signing detail}
+SBOM: SPDX JSON generated from the lockfiles + assets.lock (fonts and vendored data are components too --- an SBOM that lists crates but not the bundled fonts would misstate the supply chain); diffed against the previous release's SBOM in the release record (new components highlighted for the reviewer). Signing: per-platform artifact signatures + a detached checksums file signed as a unit; keys held offline by two officers (either signs; both are logged); public keys published in-repo and on the site (two channels, changed only together); verification instructions in the README are tested (the packaged-artifact smoke verifies signatures as its first step --- installation docs that skip verification teach bad habits).
+
+\section{Artifact matrix (what a release ships, exactly)}
+\begin{center}
+\begin{tabular}{@{}L{4.2cm}L{8.6cm}@{}}
+\toprule
+Channel & Artifacts \\
+\midrule
+crates.io & \texttt{xenon-core} (+ the internal crates it re-exports per the public-surface policy) \\
+npm & \texttt{@xenon/engine}: worker js, wasm (simd $\times$ 2), \texttt{.d.ts}, protocol schema \\
+header bundle & \texttt{xenon.h}, static+dynamic libs per platform triple (linux x86\_64/aarch64 gnu+musl, macos aarch64/x86\_64, windows x86\_64 msvc), checksums \\
+container & CLI image (distroless-class base, pinned digest) \\
+archives & CLI per platform + completions + man pages \\
+schema set & the 13 JSON schemas + OpenAPI (hosted) + fontmap/feature tables, one versioned tarball (integrators pin it in CI) \\
+release record & the SPEC-18 manifest, signed \\
+\bottomrule
+\end{tabular}
+\end{center}
+The schema tarball earns its row: consumers who validate against pinned schemas (App F agent rules) need them as a versioned artifact, not a docs page --- publishing contracts as artifacts is the API-first posture applied to distribution.
+
+\section{Changelog fragment format}
+Per PR: \texttt{changelog/\{pr\}.md}, one of the four headers (\texttt{Added/Changed/Fixed/Security}), one to three user-voiced lines (``\texttt{verify} now reports \ldots'' not ``refactored the \ldots''), requirement IDs in parentheses where they anchor. Release assembly concatenates by header, newest first; the lint rejects fragments with developer-voice tells (``refactor'', ``cleanup'', file paths) --- mechanical style enforcement because release notes are the most-read prose the project ships and the least-loved to write.
+
+\section{Version-stamping script (specification)}
+\texttt{tools/stamp-version NEW\_SEMVER}: rewrites the version at every registered site --- workspace \texttt{Cargo.toml} versions, \texttt{XN\_API\_VERSION\_*} when api changes (separate flag; engine and api version independently), npm \texttt{package.json}, header comment banner, schema \texttt{engine} defaults, container labels, docs conf --- from a \emph{site registry file} the script reads (adding a version site = adding a registry row; the script grepping for version-shaped strings was considered and rejected: false positives in test fixtures make grep-stamping a fixture-corruption generator). Verification mode (\texttt{--check}) asserts all sites agree --- run in CI always, so a hand-edited version anywhere fails the next pipeline; golden-tested against a fixture tree with deliberate mismatches. The script is boring on purpose and specified anyway: version skew across artifacts is the release-day failure mode with the worst blast-radius-to-cause ratio, and the fix is a registry, like everything else in this program.
+
+\section{Crate re-export policy (the public Rust surface)}
+\texttt{xenon-core} is the only published entry crate in 0.x; internal crates publish (crates.io requires it for path deps) but carry \texttt{\#[doc(hidden)]}-free \emph{honest} docs stating ``internal; no stability promises; depend on xenon-core'' in the crate root (hiding them would violate the doc(hidden) rule; \emph{labeling} them is the honest alternative) plus a semver policy note that their versions move in lockstep with the workspace (version-stamped together, SPEC-18 stamping). \texttt{xenon-core}'s re-exports define the supported surface: \texttt{pub use} of the model types, error type, and Engine --- the semver-check tool runs against \emph{core's} surface only (internal crate churn is free by declaration). The policy's edge: a user depending on \texttt{xenon-layout} directly gets working code and zero promises --- and when they file the inevitable breakage issue, the answer is a documented policy link, not a debate (the support-cost argument for writing policies down, in its purest form).
+
+\section{Self-contained release-gate list (REL-REQ-7, enumerated inline)}
+The gate rows a release must show green, stated here rather than by reference so the runbook executes from this spec alone: (1) Tier-1+2 suites green on the release branch across the platform matrix; (2) full-corpus round-trip with zero unexplained loss (\texttt{serialize --check} over every fixture); (3) determinism battery pass with envelope keys recorded (intra-platform Hard; cross-platform geometry Hard; frames at Target with any floor-pass carrying its four annotations); (4) coverage grid fixture-complete for Modeled rows (OOXML-REQ-5) and grid-vs-scanner diff clean; (5) sanitizer matrix green; (6) fuzz-crasher queue empty at triage SLO; (7) limit matrix green (every ceiling's at-cap/over-cap pair); (8) schema + header + \texttt{.d.ts} golden diffs clean, parity table regenerated; (9) docs lints + registry projections fresh; (10) licence/SBOM audit clean, SBOM diffed against prior release; (11) benchmark rows compared under bench-protocol (regressions carry written waivers, public in the notes) --- comparisons recorded even while absolute \S II.4 values remain \pending; (12) double-build byte-identity per artifact; (13) packaged-artifact smoke from the actual artifacts on clean images, signature verification as its first step; (14) version-stamp \texttt{--check} across the site registry. \textbf{Signature verification, inline:} fetch \texttt{SHA256SUMS} + \texttt{.sig}; verify against the published keys (two channels); \texttt{sha256sum -c} the artifact --- the same three steps the README teaches and the smoke executes. Rows 1--14 are the checklist the release record's \texttt{gates[]} array serializes, one entry per row, each with its run id --- the list and the record schema are the same fourteen items by construction.

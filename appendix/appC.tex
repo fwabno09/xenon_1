@@ -1,0 +1,259 @@
+\chapter{Test Matrix}
+
+Every named test family, grouped by module, with phase and gate class. Suite membership is machine-derived (test attributes cite requirement ids --- DEV-REQ-3); this table is the human index.
+
+\section{Named corpus/system test cases (TC-*)}
+\begin{longtable}{L{2.4cm} L{6.2cm} L{2.2cm} L{1.4cm} L{1.8cm}}
+\toprule
+\textbf{ID} & \textbf{Assertion} & \textbf{Module} & \textbf{Phase} & \textbf{Gate} \\
+\midrule
+TC-PRES-1 & full-corpus round-trip: unexplained deltas $=0$; parts byte-identical $\geq$ bar & M1/M2 & 0--1 & Hard \\
+TC-PRES-2 & preservation bucket (\texttt{10\_preservation}) exotic parts verbatim & M1 & 0--1 & Hard \\
+TC-GEO-1 & known-coordinate fixtures within $\pm$1\% & M3 & 0--1 & Target \\
+TC-I18N-1 & script stress decks shaped-not-mangled (adjudicated) & M3 & 0--1 & Target \\
+TC-DET-1 & 100$\times$ per-platform bit-stability (frames/reports/IR) + cross-platform geometry equality & M3--M5, M8 & 0--1 & Hard \\
+TC-OVF-1 & seeded overflow decks detected per labels & M5(verify) & 0--1 & Target \\
+TC-WASM-1 & size/init/latency within budget (floor 2$\times$) & M6 & 0--1 & Target \\
+TC-PERF-1 & \texttt{12\_heavy\_60} latency/memory within \S II.4 & M4/M3 & 1 & Target \\
+AC-TC-1..6 & animation compiler battery (typed IR; opaque round-trip; broken target; iteration; media deps; IR determinism) & M8 & 1 & Hard$\times$3 + Target \\
+RAS-DET/GLY/AA/XPLAT/PERF & raster backend acceptance battery & M4 & 0--1 & Hard/Target per row \\
+TXT-BRK/FIT/GLY/MISS-1 & text conformance rows (SPEC-16 \S 9) & M3 & 0--1 & 2 Target, 2 Hard \\
+\bottomrule
+\end{longtable}
+
+\section{Per-module suites (families)}
+\begin{longtable}{L{2.4cm} L{11.8cm}}
+\toprule
+\textbf{Module} & \textbf{Families (type: unit / prop / fuzz / corpus / golden / replay / fault)} \\
+\midrule
+M2 model & DM-A1 vectors (unit); parse--serialize--parse equality (prop); structure fuzz (duplicate ids, depth, cycles); ModelView goldens; mutation atomicity under injected panics (fault); 100$\times$ parse equality (replay) \\
+M1 opc & IO-A1..A5 vectors (unit); member-order/compression permutation (prop); ZIP/rels/XML fuzz + truncation sweep; LossReport goldens per whitelisted mutation; writer double-run byte-equality; IO-fault injection mid-parse/serialize \\
+M3 layout & LR-A1 precedence vectors; LR-A2 24 canonical color-chain vectors (base $\times$ \{tint, shade, lumMod, lumOff, satMod, hueMod, alpha, inverse-order pairs, 3-transform chains\} enumerated in the harness); LR-A5 bisection determinism; LR-A6 group vectors; no-op-group invariance (prop); style/theme corpus fixture; embedded-font fixtures; oracle comparisons (SPEC-16 protocols) \\
+M4 scene & transform/z/clip vectors; cull-invariance + insertion-order invariance (prop); per-class PNG goldens; encoder-pin golden; allocation-fault; TC-DET-1 pixel half \\
+M5 verify & per-detector rule vectors + edge rows; report-order canonicality under shuffled execution (prop); nine per-class JSON goldens; recall/FP vs adjudicated labels; schema-stability consumers \\
+M6 api & three-binding contract battery; lifecycle state-machine property runs; per-slide call-order byte-equality; FFI/WASM no-abort fuzz; error-mapping matrix (16 codes $\times$ 4 boundaries, Appendix~D); lifecycle state-machine suite under ASan/TSan; TC-WASM-1 \\
+M8 anim & AC-TC battery; attribute-order-shuffle IR equality (prop); timing-tree fuzz; IR golden \\
+M7 determinism & harness sensitivity self-test (injected nondeterminism caught); fresh-process runs; benchmark series \\
+CLI & per-command \texttt{--json} stdout goldens; exit-code matrix; config precedence; network-denial run; NDJSON framing \\
+Viewer & Playwright flows \S 2.1--2.5; keyboard-only traversal; overlay parity $\pm$1 px; dense-report virtualization + export equality; per-code error screens \\
+Hosted & endpoint contracts; local-vs-hosted parity; isolation red-team; retention sweep; rate/idempotency; worker-kill chaos \\
+Security & A1--A13 red-team fixtures per merge; nightly coverage-guided fuzz per SEC-REQ-12 target list with sanitizers; release zero-crasher gate \\
+Corpus infra & generator seed determinism; manifest CI; capture-protocol smoke; comparator vectors; cache invalidation \\
+Release & double-build digest comparison; artifact smoke per matrix cell; signature/provenance verification; pipeline rehearsal \\
+Observability & content-free grep-lint red fixtures; logging-on determinism run; bundle round-trip repro; metrics-contract golden \\
+\bottomrule
+\end{longtable}
+
+\section{Gate mapping}
+Per-merge (PR tier): affected families + core invariants + A-suite + short fuzz. Nightly: full corpus, 100$\times$ determinism, long fuzz, benchmarks. Release: REL-REQ-7 list = every Hard row above on the exact artifacts + parity + isolation + zero crashers. Exceptions only via the D19 \texttt{TestException} schema with expiry.
+
+% ================= v1.9 EXPANSION: full test catalog =================
+\section{Full test catalog (v1.9)}
+The complete named-suite catalog. Columns: suite id; what it asserts (with requirement anchors); tier (1 = merge queue, 2 = nightly, 3 = weekly); kind (U unit, I integration, G golden, P property, F fuzz, D determinism, S security, H hosted, B benchmark).
+
+\begin{longtable}{L{2.6cm} L{7.6cm} L{0.8cm} L{0.8cm}}
+\toprule
+\textbf{Suite} & \textbf{Asserts} & \textbf{Tier} & \textbf{K} \\
+\midrule
+\endhead
+opc-unit & ZIP walk, content types, rels parse; duplicate-rel tie-break (IO-A1) & 1 & U \\
+opc-bomb & ratio/size/count ceilings each rejected with E\_RESOURCE + named limit (IO-REQ-21) & 1 & S \\
+opc-traversal & \texttt{../}, absolute, drive-letter member names quarantined (SEC-REQ-3) & 1 & S \\
+opc-encrypted & CFB envelope detected pre-OPC; E\_ENCRYPTED with remedy (IO-REQ-20) & 1 & U \\
+opc-zip64 & ZIP64 read/write boundary cases (4\,GB-2, member count 65535$\pm$1) & 2 & I \\
+xml-hardening & DTD reject, entity reject, depth/attr/name ceilings (SEC-REQ-2) & 1 & S \\
+xml-empty-forms & \texttt{<a/>} vs \texttt{<a></a>} preserved as read (IO-REQ-25) & 1 & U \\
+model-lift & B.3 row conformance per fixture family; snapshot goldens & 1 & G \\
+model-ids & ObjectId stability, duplicate-id :dup path, run-key addressing (DM-A1) & 1 & P \\
+model-unknown & UnknownBag capture/reinsert incl.\ anchors + attr order (B.5) & 1 & G \\
+model-serde-lint & no serde derives on model types; red fixture (DM-REQ-15) & 1 & U \\
+roundtrip-clean & unedited round-trip: byte-identity per part, whole corpus (Hard \S II.4) & 1/2 & G \\
+roundtrip-loss & loss detector: seeded-drop fixtures each caught; zero unexplained on corpus & 1 & I \\
+mutate-atomic & random txn batches + injected failures: model hash unchanged on reject (DM-REQ-18) & 1 & P \\
+mutate-goldens & per-op output-part bytes pinned (B.16) & 1 & G \\
+mutate-rollback & mid-apply panic injection: rollback + E\_INTERNAL + poison (C.6.6) & 2 & P \\
+resolve-chain & LR-A1 provenance vectors; placeholder matching table & 1 & U \\
+color-vectors & 24 transform-chain vectors; single-rounding assertion (LR-A2) & 1 & U \\
+text-itemize & script/bidi itemization vectors (UAX \#9 suite subset) & 1 & U \\
+text-shape & TXT-GLY-1 bit-identical shaping, i18n corpus, 100$\times$ (FONT-REQ-3) & 2 & D \\
+text-break & TXT-BRK-1 two-stage protocol (opportunities vs oracle lines) & 2 & I \\
+text-kinsoku & prohibited-char edge fixtures; move-with-cluster; oshidashi diagnostic & 1 & U \\
+text-autofit & LR-A5: stored-value fidelity, bisect determinism, width clause; TXT-FIT-1 $\pm$2.5\% & 2 & I \\
+text-notdef & tofu-diagnostic bijection (FONT-REQ-6) & 1 & U \\
+font-set & FONT-A1 construction; fingerprint change detection; fsType matrix (FONT-REQ-7) & 1 & U \\
+font-fallback & ranking vectors (LR-REQ-29 worked examples pinned) & 1 & U \\
+font-fuzz & face parser under sanitizers, malformed corpus (SEC-REQ-8) & 3 & F \\
+geom-transform & LR-A6 composition vectors incl.\ flip/rot fixed-point trig (B.6) & 1 & U \\
+geom-preset & all-187 evaluator outputs vs generated table goldens; custGeom reuse (B.9) & 1 & G \\
+scene-build & drawable tree goldens; clip stack; z-order insertion property (RN-REQ-17) & 1 & G \\
+raster-goldens & frame hashes per fixture $\times$ platform (RN battery) & 1/2 & G \\
+raster-aa & AA policy probes; glyph-cache bucket reuse cannot alter bytes (RN-REQ-19) & 2 & D \\
+raster-caps & pixel-cap boundary matrix; scale-grammar fuzz (C.6.3) & 1 & S \\
+png-encode & encoder settings pinned; chunk sequence exact; no ancillary (RN-REQ-7) & 1 & U \\
+thumb-target & render-at-target-size; no upscale; hash stability (RN-REQ-8) & 1 & G \\
+diag-detectors & per-class detector vectors incl.\ collision tri-state, band order (DX-REQ-10/11) & 1 & U \\
+diag-schema & report schema validation on every produced report; additive-evolution tests (DX-REQ-3/4) & 1 & I \\
+diag-id & diagnostic\_id stability across runs/patches; quantization boundaries (DX-REQ-19) & 1 & P \\
+diag-hints & hint completeness per class; no-safe-hint paths; op-set applicability map (DX-REQ-18) & 1 & U \\
+verify-status & oracle-section status matrix (ran/not\_run/unavailable/failed) & 1 & I \\
+api-contract & every op $\times$ every documented error path (C.6 sheets) & 1 & I \\
+api-lifecycle & 5-state machine $\times$ all calls under ASan/TSan; ABA hook (C.6.8) & 1/2 & P \\
+api-parity & capability parity Rust/C/WASM; call-order byte-equality (API-REQ-23/26) & 1 & I \\
+api-stability & 0.1-pinned consumer programs across minors (API-REQ-14) & 2 & I \\
+ffi-fuzz & argument fuzz at the C boundary; no-abort under panics (API-REQ-20) & 3 & F \\
+ffi-header & xenon.h C99+C++ compile; layout asserts; golden diff (ARCH-REQ-16) & 1 & U \\
+wasm-budget & bundle size floor$\times$2 gate (TC-WASM-1); .d.ts + protocol diff & 1 & I \\
+wasm-trap & trap injection: rebuild + replay; replay-failure surfacing (API-REQ-11) & 2 & I \\
+wasm-cancel & SAB mid-op cancel; chunked fallback; capability report & 2 & I \\
+cli-goldens & command output goldens; exit-code matrix; NDJSON framing (CLI-REQ-2/3/8) & 1 & G \\
+cli-nonet & network-denial harness around every command (CLI-REQ-5) & 2 & S \\
+cli-config & TOML precedence + unknown-key loudness (CLI-REQ-7) & 1 & U \\
+det-stability & 100$\times$ + 10 fresh-process per platform; quadruple keying (DET-REQ-1/10) & 2 & D \\
+det-cross & cross-platform geometry equality; fingerprint comparison (DET-REQ-2) & 2 & D \\
+det-env & env pinning verification; ambient-input grep-lints red fixtures (ARCH-REQ-11) & 1 & U \\
+bench-suite & latency/memory rows vs \S II.4 budgets; IQR-overlap noise guard; results \pending until run & 2 & B \\
+corpus-manifest & manifest schema; orphan detection both ways; rights fields present (CO-REQ-1/2) & 1 & I \\
+corpus-gen & fixgen seed determinism; intent-record conformance (CO-REQ-9) & 1 & U \\
+corpus-label & labeling-tool round-trip; kappa computation vectors (CORPUS-REQ-4) & 2 & U \\
+coverage-scan & scanner two-way diff vs grid; attribute masks (OOXML-REQ-1) & 1 & I \\
+sec-fuzz-zip/xml & structure-aware fuzzers, sanitizers, corpus-seeded (SEC-REQ-12) & 3 & F \\
+sec-sniff-fuzz & image-header sniffers fuzzed (bounded reads asserted by harness) & 3 & F \\
+sec-depth & 256-depth ceilings per surface (SEC-REQ-7) & 1 & S \\
+hosted-authz & endpoint $\times$ credential matrix (SPEC-12 \S security tests) & 1H & H \\
+hosted-isolation & 4 sandbox properties, attack jobs (SEC-REQ-10) & 2H & S \\
+hosted-retention & deletion windows, receipts, backup absence (HV-REQ-3) & 3H & H \\
+hosted-parity & hosted report bytes $\equiv$ local, 50-deck sample (HV-REQ-6) & 1H & H \\
+hosted-limits & per-limit accept/reject matrix (HV-REQ-2) & 1H & H \\
+hosted-webhook & HMAC, retry, dead-letter & 2H & H \\
+viewer-flows & normative user flows; keyboard traversal; a11y smoke (VV suite) & 2 & I \\
+viewer-parity & overlay $\pm$1 px vs engine geometry (VV-REQ-12) & 2 & I \\
+obs-loglint & content-free allowlist grep with red fixtures (OBS-REQ-2) & 1 & U \\
+obs-bundle & failure-bundle round-trip replay byte-equality (OBS-REQ-8) & 2 & I \\
+rel-doublebuild & independent double-build digest comparison (REL-REQ-2) & release & I \\
+rel-packaged & packaged-artifact smoke on clean images (REL gate) & release & I \\
+docs-lints & DEV-REQ-5a interrogative + mechanics-without-citation; red fixtures & 1 & U \\
+registry-diff & appendix enumeration vs tools/registry.csv byte-diff (F7a bridge) & 1 & U \\
+\bottomrule
+\end{longtable}
+Suite membership is machine-derived (test names cite requirement IDs; the join is the coverage report); this catalog is the human-readable index and is CI-diffed against the derived list the same way Appendix B is against \texttt{registry.csv}.
+
+\section{Load-bearing suite specification sheets (v1.9)}
+One-page specifications for the twenty suites that carry the most contract weight. Format: purpose / setup / fixtures / key assertions / failure playbook.
+
+\subsection*{roundtrip-clean}
+\textbf{Purpose.} The foundational fidelity promise: open + serialize with no mutations is byte-identical per part and member-order-identical per archive (IO Hard). \textbf{Setup.} Whole corpus, per-deck; runs in tier 1 on the P0 subset, tier 2 full. \textbf{Fixtures.} Every manifest row; adversarial ZIP variants (comment tails, data descriptors, mixed methods, ZIP64). \textbf{Assertions.} SHA-256 per part before/after; member order; method preservation; timestamp normalization only where documented. \textbf{Playbook.} A failure names the first divergent part + byte offset; classify: writer bug (fix) vs new container feature (grid/scope discussion) --- never ``close enough''.
+
+\subsection*{mutate-atomic}
+\textbf{Purpose.} Transaction atomicity under adversarial partial validity (DM Hard). \textbf{Setup.} Property-based: random op batches (sizes 1--50) over random fixtures, with injected invalidity at random positions. \textbf{Assertions.} On any rejection: model content-hash identical to pre-call; ChangeSet unchanged; no dirty flags added. On success: exactly the batch's effects. \textbf{Playbook.} Shrunk counterexample auto-committed as a regression fixture; atomicity bugs are release blockers by class.
+
+\subsection*{det-stability / det-cross}
+\textbf{Purpose.} The determinism battery (DET Hard rows). \textbf{Setup.} 100$\times$ same-process + 10$\times$ fresh-process per platform; fingerprint join across platforms. \textbf{Assertions.} One hash per deck per platform; cross-platform equality for geometry/report/IR/bytes; frame equality modulo the documented per-backend AA exception (currently none --- single backend). \textbf{Playbook.} Divergence auto-produces paired bundles + a bit-position diff report; triage owner assigned same day (this suite red is the project's loudest alarm).
+
+\subsection*{api-lifecycle}
+\textbf{Purpose.} The 5-state FFI machine under concurrency (API Hard). \textbf{Setup.} TSan build; threads hammer one handle with all calls while cancel/close race; ABA generation-forcing hook. \textbf{Assertions.} Every call returns a catalog code (no UB, no abort); state sequencing per C.3; poisoning latches; stale handles always E\_INVALID\_HANDLE. \textbf{Playbook.} TSan traces attach to the issue; FFI races are two-approval-surface fixes.
+
+\subsection*{raster-goldens}
+\textbf{Purpose.} Frame byte-stability (RN Hard). \textbf{Setup.} Per-fixture PNG hashes per platform, committed. \textbf{Assertions.} Exact hash match. \textbf{Playbook.} The re-baseline flow with frames linked --- reviewers eyeball before/after; unexplained visual deltas escalate to the requirement discussion, never silent regeneration.
+
+\subsection*{diag-schema / diag-id}
+\textbf{Purpose.} Machine-readability promises: every report validates; diagnostic\_id stable across runs and patch versions (DX Hard). \textbf{Setup.} Validation wired into every report-producing test (piggyback); id stability compares across a stored prior-version run set. \textbf{Assertions.} Zero schema violations; id sets equal for unchanged inputs across patch releases; quantization boundary cases pinned. \textbf{Playbook.} Id drift = agent-memory breakage: treat as API break, root-cause the derivation input that moved.
+
+\subsection*{opc-bomb / xml-hardening / sec-depth}
+\textbf{Purpose.} Ceiling enforcement (SEC Hard). \textbf{Setup.} Generator-produced attack files per ceiling, at-cap and over-cap. \textbf{Assertions.} At-cap accepted; over-cap rejected with E\_RESOURCE naming the key; memory high-water under the harness bound during rejection (rejecting a bomb must itself be cheap). \textbf{Playbook.} Any ceiling found unenforced $\Rightarrow$ incident-class fix + a new red fixture proving the gap stays closed.
+
+\subsection*{text-shape / text-break / text-autofit}
+\textbf{Purpose.} The text stack's determinism and oracle alignment (FONT/LR Hard+Target). \textbf{Setup.} i18n corpus; oracle capture set for break/autofit comparisons. \textbf{Assertions.} Shaping bit-identity (Hard); break-opportunity equality vs ICU4X (Hard); chosen-breaks and autofit scale vs oracle within the registered tolerances (Target --- misses are findings for the register, not auto-failures, per the two-stage protocol). \textbf{Playbook.} Divergences classify into \{our-bug, PowerPoint-deviation, tolerance-tune\}; only the first is a defect; the other two feed D19 and the tolerance registry respectively.
+
+\subsection*{hosted-parity}
+\textbf{Purpose.} The hosted tier adds zero interpretation (HV Hard). \textbf{Setup.} 50-deck rotating sample; hosted submit vs local CLI, same engine build. \textbf{Assertions.} Byte-equal reports. \textbf{Playbook.} Any inequality is a sev-1 for the hosted tier (the product promise is parity; a hosted-only ``improvement'' is a violation by definition).
+
+\subsection*{obs-loglint / obs-bundle}
+\textbf{Purpose.} Privacy of telemetry; reproducibility of failures (OBS Hard). \textbf{Setup.} Allowlist lint with red fixtures; bundle round-trip on a failure-injected run, replayed on a second machine. \textbf{Assertions.} No non-allowlisted keys; replay byte-identity. \textbf{Playbook.} A leaked field is a privacy incident (fix + audit of shipped logs); replay drift means the bundle is missing an input --- close the gap, never ship a bundle that lies about sufficiency.
+
+\subsection*{registry-diff / docs-lints / coverage-scan}
+\textbf{Purpose.} The document-integrity trio: prose $\equiv$ machine registry; mechanics carry citations; grid $\equiv$ code. \textbf{Setup.} Generators + greps in tier 1. \textbf{Assertions.} Byte-equal CSV regeneration; zero interrogative-mood spec lines; zero uncited mechanics paragraphs; two-way grid/dispatch diff empty. \textbf{Playbook.} These failing means the \emph{document} regressed --- fix the doc or the code to match, in the same PR, with the mismatch quoted in the commit message.
+
+\section{Fixture family catalog (v1.9)}
+\begin{longtable}{L{2.6cm} L{5.4cm} L{4.8cm}}
+\toprule
+Family & Exercises & Notable fixtures \\
+\midrule
+01\_minimal & smallest valid decks; empty slides; single shape & one-shape; zero-slide (E\_RANGE probe); no-theme \\
+02\_text & runs, paragraphs, bullets, spacing, insets, anchor, autofit, tabs & empty-para; endParaRPr-height; tab-past-last-stop; autofit ladder set \\
+03\_theme & schemes, font slots, clrMapOvr, themeOverride & ea-slot-empty fallthrough; override-on-notes (gap ticket) \\
+04\_masters & inheritance chains, placeholder matching, txStyles & orphan placeholder; idx-vs-type matrix; multi-master \\
+05\_media & rasters, posters, external refs, dangling rels & header-sniff set (tRNS, GIF gce); external-image; missing-part \\
+06\_geometry & presets (all-187 battery lives here), custGeom, transforms & roundRect adj sweep; arcTo conversion; flip+rot compositions \\
+07\_i18n & scripts, bidi, kinsoku, emoji, vertical-text honesty & lam-alef; conjunct clusters; ZWJ families; kinsoku edges \\
+08\_groups & nesting, chOff spaces, line-width scaling & depth-64 boundary; non-exact ratios (rounding site probe) \\
+09\_tables & a:tbl grid, spans, band flags, RTL columns (gap) & explicit-vs-band fill; merged spans \\
+10\_timing & seq/par/excl, conditions, targets, media nodes & excl-as-par; broken spid; indefinite durations \\
+11\_adversarial & bombs, traversal, DTD, depth, dup ids, LH/CD tricks & the SEC red set; every ceiling's at/over pair \\
+12\_wild & rights-cleared real-world decks & minimized regression set \\
+13\_strict & Strict-namespace variants & intake open (gap register) \\
+\bottomrule
+\end{longtable}
+Family membership is manifest data (\texttt{family} field); this catalog is the reader's map, regenerated from the manifest at doc build.
+
+\section{Fixture-family index (v1.9)}
+The corpus bucket structure the catalog's suites draw from (manifest is authoritative; this index is the human map):
+\begin{center}
+\begin{tabular}{@{}L{2.6cm}L{6.0cm}L{4.4cm}@{}}
+\toprule
+Family & Exercises & Notable members \\
+\midrule
+00\_smoke & minimal decks; every suite's sanity row & 1-slide empty; 1 title; ascii text \\
+01\_structure & parts/rels topology; masters/layouts; notes & multi-master; notes-only; rel cycles \\
+02\_text & runs, paragraphs, bodyPr, autofit, tabs & empty-para; autofit-basic; tab-kinds; wrap-none \\
+03\_theme & schemes, fontScheme slots, overrides & clrMapOvr; themeOverride; ea-fallthrough \\
+04\_fills & solid/gradient/pattern/picture fills, lines & gradient-angles; band-vs-explicit \\
+05\_media & posters, external refs, metafiles, OLE & missing-part; external-video; emf-basic \\
+06\_fonts & embedding, fsType matrix, fallback & restricted-font; devanagari-mix; tofu-set \\
+07\_i18n & scripts, bidi, kinsoku, breaking & rtl-para; kinsoku-edge; thai-break; zwj-emoji \\
+08\_geometry & presets (all 187), custGeom, groups, transforms & roundrect-adj; group-line; flip-rot \\
+09\_tables & a:tbl grids, spans, band flags, RTL & span-matrix; rtl-cols \\
+10\_charts & GraphicFrame preservation cases & chart-basic (preserve-only) \\
+11\_hostile & bombs, traversal, depth, confusion, hostile names & ratio-bomb; ct-confusion; script-name \\
+12\_anim & timing trees incl.\ excl, broken targets & excl-as-par; dangling-spid; motion-path \\
+13\_strict & Strict-namespace variants (gap: intake ticket) & \pending \\
+14\_wild & minimized wild-derived regressions & grows per CORPUS-REQ-8 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Goldens store layout \& comparators (reference)}
+\begin{lstlisting}
+goldens/
+  parts/<fixture>/<part-path>          # byte goldens (writer outputs)
+  frames/<platform>/<fixture>/slideN.png.sha256   # hash-only (size discipline;
+                                       # full PNGs cached by CI, fetch-on-diff)
+  reports/<fixture>.report.json        # canonical-JSON goldens
+  ir/<fixture>.slideN.ir.json
+  modelview/<fixture>.<query-id>.json
+  cli/<command-case>.{out,err,exit}
+\end{lstlisting}
+Comparators (the only sanctioned assertion functions): \texttt{bytes\_equal} (parts, PNG via hash), \texttt{canonical\_json\_equal} (parses both, re-emits via the canonical serializer, byte-compares --- so formatting-only golden churn is impossible), \texttt{cli\_triple\_equal} (out+err+exit with the documented normalization: strip trailing whitespace, no other mercy). String-contains assertions on any golden artifact are lint-denied (test rule 5, mechanized) --- partial matching is how tests rot into tautologies. Frame goldens store hashes with the full images in the CI artifact cache keyed by hash: the repository stays small, and a hash miss auto-fetches both images into the PR's artifact bundle for eyes (B.29's review rule made cheap).
+
+\section{Red-fixture catalog (the lints' own tests)}
+Every mechanical rule ships with fixtures proving it fires --- the catalog, so ``is this lint alive'' is auditable: determinism lints (a HashMap in model code; an \texttt{f32} in layout; \texttt{SystemTime} anywhere in engine crates; iteration over an unordered set feeding output); parse-path safety (an \texttt{unwrap} in a reader; slice indexing on document bytes); logging allowlist (a part name in fields; a free-string key); docs lints (a requirement stated interrogatively; mechanics paragraph without a requirement citation; a one-site deprecation); serde-on-model; layer back-edge (a test crate importing raster from opc); golden string-contains; config unknown-key acceptance; changelog developer-voice. Each red fixture is a minimal file under \texttt{ci/lint-fixtures/} with a manifest row naming the lint and the expected message substring; the meta-test runs every lint against its fixtures and fails if any lint passes its red case --- lints rot like tests do, and unwatched lints rot into green paint.
+
+\section{Suite-to-requirement join (sample rows)}
+The coverage report's join, sampled so the mechanism is concrete (full output is a CI artifact per run):
+\begin{lstlisting}
+IO-REQ-21  opc-bomb            9 tests   last-green ci-88213
+LR-A5      text-autofit       14 tests   last-green ci-88213
+DX-REQ-15  diag-detectors      4 tests   last-green ci-88213
+API-REQ-26 api-parity          3 tests   last-green ci-88213
+HV-REQ-3   hosted-retention    6 tests   last-green ci-88190 (weekly)
+PILOT-REQ-9  --                0 tests   PROCESS (ledger-audited, not CI)
+\end{lstlisting}
+The \texttt{PROCESS} marker matters: requirements verified by human process (ledger audits, review rules) are declared as such in the registry's test-family column --- zero-test rows are only legal with the marker, so ``uncovered'' always means \emph{forgotten}, never \emph{non-code} (the distinction that keeps the uncovered-Hard-blocks-release rule enforceable without exemption sprawl).
+
+\section{Benchmark protocol (the perf suite's rules)}
+The rows' shared protocol, versioned as \texttt{bench-protocol-1}: pinned runner class per platform (bare-metal class for the reference numbers; the trend job tracks runner variance and flags noisy hosts); N=30, alternating A/B when comparing builds (temporal drift shows as A/B interleave divergence); cold rows: fresh process per iteration, page cache dropped where the OS permits (the harness records whether it could --- ``cold'' with a warm cache is labeled \texttt{cold\_besteffort}, never silently conflated); warm rows: 5 discarded warmup iterations; medians + IQR reported, comparisons by IQR overlap (B.39); memory rows via peak-RSS sampling at 10\,ms with the sampler's own overhead measured and stated. Every \S II.4 number, when it finally exists, cites the protocol version + runner class + run id --- a benchmark without its protocol is a rumor with digits, and the \pending{} register stays empty of rumors by construction.
+
+\section{Tier scheduling rationale (why each suite sits where it sits)}
+The Tier-1/2/3 placements follow three rules, recorded so placement debates have premises: (1) \emph{merge-blocking (T1) = fast + deterministic + high change-coupling} --- goldens, unit tables, lints, schema diffs: minutes, zero flake tolerance, and failures point at the merging change; (2) \emph{nightly (T2) = expensive or broad} --- full corpus round-trips, determinism battery, sanitizer matrix, both-wasm-variant runs: hours are fine nightly, and a red nightly gates the \emph{next} merge window rather than the current merge (the freshness contract: no PR merges onto a red nightly without the on-call's classification --- unrelated-red is a quarantine decision, related-red blocks); (3) \emph{weekly (T3) = soak or external} --- fuzz soaks, packaged-artifact smokes against public channels, capture re-runs: their failures are programs, not PRs. The anti-pattern the rules exist against: promoting a flaky T2 suite to T3 to see it less (movement between tiers changes \emph{cost}, never \emph{obligation} --- a suite's gate class travels with it, and T3 Hard rows block releases exactly as T1's do).
+
+\section{Corpus growth policy (how big is big enough)}
+The corpus's size is governed by coverage, not ambition --- the three sufficiency tests, checked at each phase gate: (1) \emph{grid sufficiency}: every Modeled row's fixture floor met, every detector's positive/near-miss floor met (SPEC-20's composition rules --- the mechanical minimum); (2) \emph{census representativeness}: the fixture corpus's touch-vector distribution covers every triple above the census's 5\%-document-frequency line (fixtures may lag the census's long tail --- that's what the intake queue is for --- but a \emph{common} wild feature with zero fixtures is a gate finding); (3) \emph{regression retention}: every resolved wild-origin defect's minimized trigger present (14\_wild is append-mostly by definition). What the policy deliberately omits: a target fixture \emph{count} --- counts incentivize padding, and a 400-fixture corpus meeting the three tests beats a 4{,}000-fixture pile that doesn't (the v1.5-page-count lesson, applied to test data; the symmetry is intentional and this sentence is the cross-reference). Pruning is legal and encouraged at the annual audit under the explain-it-or-lose-it bar --- corpora, like documents, are honest at the size their content earns.

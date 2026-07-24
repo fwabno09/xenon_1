@@ -1,0 +1,158 @@
+\chapter{Phased Development Plan (v1.9 --- operational grade)}
+
+Six phases. Phases 0--4 as structured in v1.5, expanded here with the operational apparatus (entry/exit criteria, artifacts, owners, sign-offs, staffing, cut/no-cut, kill rules, evidence, security, release readiness); Phase 5 is added as an explicitly \textbf{future, gated} placeholder. Nothing beyond Phase 0 is authorized by this document; each phase starts only when its predecessor's exit gate is signed in the evidence ledger (Appendix I). All dates are durations, not calendar commitments; all budget figures are the Part IV planning ranges (hypotheses, not commitments).
+
+\section*{Phase 0 --- Spike \& validation (13 weeks, 1--2 engineers)}
+\textbf{Objective.} Convert the four \S II.5 spike gates and the \S II.4 metrics from hypotheses into measured results; run discovery in parallel; produce the v0.1 go/no-go.
+
+\textbf{Entry criteria.} Portfolio gate open (written decision); prior-art re-scan (\S III.2) re-confirmed or repositioning memo adopted; corpus intake process live (CORPUS-REQ-1); oracle runners provisioned (CO-REQ-4); this suite at RC.
+
+\textbf{Workstreams \& weeks (as \S III.1, normative).}
+\begin{longtable}{L{1.6cm} L{5.6cm} L{7.0cm}}
+\toprule
+\textbf{Wks} & \textbf{Workstream} & \textbf{Deliverable (gate/metric fed)} \\
+\midrule
+1--2 & Container + corpus + oracle setup & unedited re-emit byte-identical on 50 files; manifests; pinned runners (preservation gate; \S II.4) \\
+3--4 & OOXML package-preservation spike & 1{,}000-file round-trip; sidecar; fidelity report; loss detector reading 0 (Gate 2) \\
+3--5 & Text shaping / layout spike (parallel) & HarfBuzz + Unicode services; ResolvedTextLayout v0 for Latin, CJK-h, RTL, one complex script; autofit (Gate 1) \\
+5--7 & Retained scene graph + raster & theme/layout resolution $\rightarrow$ scene $\rightarrow$ PNG of a real slide (latency/perceptual) \\
+6--8 & Visual-regression harness & three-oracle scaffolding; env-pinned goldens; geometry + perceptual diff vs PowerPoint on 100 slides \\
+8--9 & Diagnostics-taxonomy prototype & schema v0; detectors for the classes; recall/FP measured on the labelled corpus (D21) \\
+9--11 & WASM build spike & size / cold-init / per-slide latency measured; in-browser render (Gate 4) \\
+10--12 & Render-determinism spike & 100-run frame-hash stability; cross-platform geometry stability (Gate 3) \\
+12--13 & Viewer demo + go/no-go & minimal tier-2 viewer; review against the four gates + \S II.4 \\
+\bottomrule
+\end{longtable}
+
+\textbf{Discovery workstream (parallel, product owner).} Per SPEC-22: $\geq$20 outreach from the 40-target list; $\geq$12 qualified interviews scored; free-report instrument live by wk 6; ledger current weekly. Signals to gates: the quantified discovery thresholds of PILOT-REQ-3 (SPEC-22 is their single home; this plan cites, never restates).
+
+\textbf{Exit criteria (v0.1 declaration).} All four \S II.5 gates passed \emph{and} \S II.4 hard gates met (preservation $\geq$ floor; zero silent loss; determinism 100\%; WASM within floor), or a documented, reviewed exception recorded; results ledger table (empty by design in \S III.1) filled with real data; any floor breach $\Rightarrow$ \S III.3 rule fires (pre-committed).
+
+\textbf{Artifacts.} Spike results ledger; corpus v1 with manifests; the four spike codebases merged or archived-with-notes; discovery ledger; go/no-go memo.
+
+\textbf{Owners \& sign-offs.} Engine lead (gates 1--4 evidence); test lead (oracle validity, corpus rights); product owner (discovery evidence); all three sign the go/no-go.
+
+\textbf{Staffing/time/budget.} 1--2 engineers $\times$ 13 wks; infra $\approx$\$1.5--4k/mo (oracle runners, CI); Phase-0 total $\approx$\$75--95k (Part IV ranges). Budget-estimation method where unknown: bottom-up from runner-hours + headcount, revised monthly in the ledger.
+
+\textbf{Cut / no-cut.} May cut: viewer polish; extra script coverage beyond the four; perceptual-oracle breadth. Must not cut: preservation 1{,}000-file run; determinism 100$\times$ protocol; loss detector; corpus provenance; the discovery interviews.
+
+\textbf{Kill/pause/pivot.} \S III.3 verbatim (preservation $<$99\% $\Rightarrow$ pivot-narrow; silent loss unclosable $\Rightarrow$ kill/re-scope; WASM $>2\times$ $\Rightarrow$ native-first pivot; shaping cost $>$ a quarter $\Rightarrow$ script-narrowing pivot; MS headless API $\Rightarrow$ repositioning; $<$3 qualified partners after 25 attempts $\Rightarrow$ DSL pause).
+
+\textbf{Security requirements.} SEC-REQ-1/2/3/5/6 implemented in the container spike (hardening is not deferred); fuzz targets stood up for ZIP/XML by wk 4.
+
+\textbf{Ticketization (App.\,K B.14, normative).} The phase plan is decomposed into atomic tickets before wk 1; a ticket = one reviewable PR with its acceptance test named. Seed backlog wks 1--4 (pattern for the rest): (1) OPC reader (ZIP + content types + rels; part inventory matches manifest); (2) raw-part store + clean/dirty flags (unedited round-trip byte-identical on 20 fixtures); (3) quick-xml events $\rightarrow$ B.3 rows for text-only slides (model snapshot fixtures); (4) \texttt{UnknownBag} capture + reinsertion (alien-element fixture round-trips); (5) ObjectId (ids stable across two parses; collision fixture); (6) zero-silent-loss counter skeleton (dropped part detected); (7) corpus intake CLI + rights manifest (schema validates); (8) determinism lint CI (a \texttt{HashMap} in an engine crate fails CI). Definition of done, every ticket: acceptance test green in CI, no new clippy warnings, requirement ID cited in the PR description. The two flagged senior-review surfaces --- the B.5 dirty-part writer and the B.8 shaping integration --- get daily senior review in the ticket plan (stated honestly in the handbook's coverage map).
+
+\textbf{Risk level.} High (by design --- the risky bets front-loaded). Evidence ledger: Appendix I instance per gate.
+
+\section*{Phase 1 --- MVP headless library (v0.1 hardening, $\approx$ 1 quarter, 2 eng)}
+\textbf{Objective.} Spike code $\rightarrow$ maintainable v0.1: the SPEC-01..08, 10--11 surfaces at their acceptance bars; CLI + C-ABI + WASM shipping artifacts.
+
+\textbf{Entry.} Phase-0 exit signed; $\geq$1 signed paid pilot --- the PILOT-REQ-3 portfolio gate, and the normal path. Proceeding \emph{without} a signed paid pilot does not relax that gate; it is possible only via an explicit written portfolio decision that names PILOT-REQ-3 and takes exactly one of two forms: (a) it cites \emph{shared-substrate maturity} as the investment rationale --- the engine advancing as the portfolio's common substrate on engineering evidence, with the commercial gate explicitly \emph{deferred, not waived}, to a named later checkpoint recorded in the decision; or (b) it records an explicit, dated \emph{exception to the portfolio-gate rule}, with rationale and a revisit trigger. Either form is entered in the evidence ledger (Appendix I) and flagged as increasing commercial risk (R8 note). A written decision that does neither is not a valid Phase-1 entry; silence, ambiguity, or an unminuted verbal go is not an exception --- this entry gate cannot weaken PILOT-REQ-3 by omission, and an auditor reading the ledger must find either the pilot or one of the two decision forms.
+
+\textbf{Exit gate (v0.1 release).} All Hard gates green on the release artifact matrix (REL-REQ-7 list); SPEC-15 grid claims fixture-complete (OOXML-REQ-5); Appendix B registry status ``verified'' for every v0.1-phase requirement; security matrix green with zero crashers (SEC-REQ-12); packaged-artifact smoke on exact binaries; documentation: quickstart + API reference published.
+
+\textbf{Artifacts.} v0.1 artifact matrix + SBOM/provenance; public repo \emph{only if} trademark clearance complete (D3 --- otherwise release waits: launch precondition); dashboard live on corpus v1.
+
+\textbf{Owners/sign-offs.} Engine lead + test lead + security reviewer (first full security sign-off) + product owner (launch preconditions). \textbf{Staffing:} +1 engineer (per the Part IV milestone: unlocked by gates + pilot). \textbf{Cut:} extra CLI conveniences; viewer beyond v0.2 scope. \textbf{No-cut:} parity CI; error-mapping matrix; zero-silent-loss CI (\texttt{serialize --check}). \textbf{Kill rules:} \S III.3 continues to apply; additionally, two consecutive missed exit-gate attempts trigger a scope review. \textbf{Security:} SPEC-14 fully in force; SPEC-18 pipeline rehearsal. \textbf{Release readiness checklist:} REL-REQ-7 + trademark + SECURITY.md + DEV-REQ checks live.
+
+\section*{Phase 2 --- Feature expansion + hosted MVP ($\approx$ 2 quarters, 2--3 eng + GTM)}
+\textbf{Objective.} v0.2: coverage promotions per SPEC-15 \S 3 (gradients/dashes Modeled; chart decision with evidence; metafile spike per MEDIA-REQ-5; raster-decode candidate per MEDIA-REQ-4); hosted verification MVP (SPEC-12); 2--3 pilots running.
+
+\textbf{Entry.} v0.1 released; PILOT-REQ-3 evidence gate met (the hard commercial gate); sandbox-mechanism experiment (SPEC-14 \S 9) resolved.
+
+\textbf{Exit.} v0.2 metrics per \S II.4 progression (targets re-stated in the release's ledger --- no number invented here); hosted MVP: parity + isolation + retention suites green, pen-test highs resolved; $\geq$2 pilots at criteria-measurement stage; demand gate review: \$150k booked or funding committed unlocks scaling (Part IV milestone).
+
+\textbf{Artifacts.} v0.2 matrix; hosted service (invite-only); pilot reports (before/after metrics per PILOT-REQ-6); pricing-experiment records (PILOT-REQ-9). \textbf{Owners:} + service eng owner for SPEC-12. \textbf{Cut:} chart Modeled promotion (may stay opaque with evidence recorded); multi-region. \textbf{No-cut:} retention sweep; isolation suite; pilot data terms. \textbf{Kill rules:} \S III.3 no-signed-pilot rule (if somehow entered without it, re-evaluated here); hosted-security failure blocks tenant onboarding, not the OSS release. \textbf{Security:} SPEC-12/14 suites are release gates; audit logging live. \textbf{Risk:} medium-high (two new surfaces: service + promotions).
+
+\section*{Phase 3 --- Viewer/verifier maturity + agent surface ($\approx$ 2 quarters)}
+\textbf{Objective.} The D21 surface completed: Deck DSL past prototype (authorized only by the signed-pilot gate --- restated); the command layer applying DX hints through the SPEC-01 whitelist path grown per pilot demand; viewer triage/before-after flows at SPEC-09 full scope; convergence metric measured (target $\geq$80\% clean $\leq$3 iterations, floor 60\%).
+
+\textbf{Entry.} Phase-2 exit; DSL demand evidence current (pilot accounts naming it). \textbf{Exit.} DSL v0 (parse/typecheck/validate/apply atomically over the open document per D21 property 1) with its capability boundary documented; convergence measured on pilot decks with the ledger recording per-run data; agent-integration reference (MCP-style adapter) published. \textbf{Cut:} DSL vocabulary breadth. \textbf{No-cut:} whole-program validation before execution; provenance of agent edits (op-log hook realized to the extent D10's parked scope allows --- attribution + changeset review in the viewer). \textbf{Kill rules:} convergence floor breach $\Rightarrow$ \S III.3 review; DSL pause rule remains live. \textbf{Security:} DSL programs are untrusted input --- SEC-REQ-1/11 apply; new fuzz target (DSL parser) before exposure.
+
+\section*{Phase 4 --- Authoring application \& GUI (app tier; gated on \$400k ARR trigger)}
+\textbf{Objective.} The deferred app tier (D6/7/9-UI/10/11/13, D12 player, D14 full media, D18 full AT) begins only on the Part IV trigger: hosted verify in $\geq$2 paying accounts or $\geq$\$400k ARR pipeline, and an explicit written portfolio decision. \textbf{Entry.} Trigger evidence in the ledger; app-tier design decisions un-parked by their own review. \textbf{Exit/detail.} Owned by the app-tier planning documents when authorized --- this plan deliberately does not pre-specify app-tier milestones beyond the trigger (no fake planning). \textbf{No-cut principle carried in:} the engine remains the renderer (D4/D21); the app consumes the versioned API.
+
+\section*{Phase 5 --- Ecosystem, plugins, collaboration \& enterprise scale (\textbf{future; gated; not authorized})}
+Marked explicitly future: nothing in Phases 0--4 depends on it; no resource is allocated by this document.
+\textbf{Scope when its gate opens:} D16 plugin architecture (tiered, capability-brokered) for the app tier; D17 collaboration (C0--C3 phasing; AGPL server per the open-core line); D20 full distribution profiles (stores, updaters, enterprise policy); D15 template ecosystem; enterprise-scale hosted offering (multi-region, SSO, compliance programs). \textbf{Gate:} app tier shipped and stable (Phase-4 exit); a written portfolio decision citing demand evidence for each pillar independently (plugins, collab, enterprise are separately gated --- one does not authorize the others); the D17 text-engine and sequencing spikes run before any collaboration commitment. \textbf{Kill posture:} each pillar carries its own \S III.3-style pre-committed rules, drafted at gate-opening --- not invented here. \textbf{Security:} each pillar re-opens the threat model (Appendix H revision is an entry criterion).
+
+\section*{Cross-phase apparatus}
+\textbf{Evidence ledger.} One Appendix-I instance per phase gate; entries: metric, corpus version, artifact hashes, result, reviewer, date, exception records. \textbf{Dependencies.} Phase $n$ entry = phase $n-1$ exit signature; external: trademark clearance (blocks any public repo, not internal work); oracle licences (blocks corpus runs); pilot signatures (block DSL + hiring). \textbf{Customer validation per phase.} P0 interviews $\rightarrow$ P1 pilot signature $\rightarrow$ P2 pilot outcomes + booking gate $\rightarrow$ P3 DSL demand $\rightarrow$ P4 revenue trigger. \textbf{Risk register.} The \S II.7 register with triggers applies across phases (shaping stall $\rightarrow$ script-narrowing; perceptual stuck $\rightarrow$ feature-narrowing; WASM $\rightarrow$ native-first; competitor adoption $\rightarrow$ accelerate DSL/verify; MS API $\rightarrow$ repositioning); reviewed at every gate. \textbf{Sign-off matrix.} Engine lead: technical gates all phases; test lead: corpus/oracle/metrics all phases; security reviewer: P1+ releases, P2 service, P3 DSL exposure, P5 threat-model revisions; product owner: discovery/pilot/commercial gates and all launch preconditions.
+
+% ================= v1.9 EXPANSION =================
+\section*{Per-week task breakdown (Phases 0--2)}\addcontentsline{toc}{section}{Per-week task breakdown (Phases 0--2)}
+Granularity note: rows are planning units with named exit artifacts; they are not promises of calendar dates --- phase gates, not weeks, govern progression (\S III). Owners use the role names of \S IV. Numbering note: the phase headers state conservative calendar envelopes (Phase 0: 13 weeks); this table plans the \emph{work-week} sequence, which is shorter than the envelope --- the difference is the phase's slack plus discovery/gate-execution time that has no task rows by design (spike gates are protocol-driven, \S III, not task-listed). Where table and envelope differ, the envelope governs commitments.
+
+\subsection*{Phase 0 (weeks 1--6): spikes \& scaffolding}
+\begin{longtable}{L{1.2cm} L{6.2cm} L{5.6cm}}
+\toprule
+Wk & Tasks & Exit artifacts \\
+\midrule
+1 & repo scaffolding: crate DAG, CI skeleton (tier-1 pipeline), lints (float/HashMap/ambient grep-lints + red fixtures), licence gates & green pipeline on empty crates; lint red-fixture proof \\
+1--2 & corpus intake round 1: CC/PD deck hunt + rights review; fixgen v0 (5 templates); 13\_strict intake ticket & corpus-v1 manifest ($\geq$40 decks); intent-record schema \\
+2 & OPC reader spike-hardening: EOCD scan, ceilings, quarantine; fuzz\_zip target live & opc-unit + opc-bomb green; first fuzz soak \\
+2--3 & XML layer: hardened wrapper, RawTree, empty-form fidelity; fuzz\_xml & xml-hardening suite; B.5 anchor semantics demo \\
+3--4 & model lift P0 subset (sp/pic/grpSp, txBody, xfrm); ObjectId; UnknownBag; round-trip skeleton & roundtrip-clean green on corpus-v1 P0 decks \\
+4 & Spike Gate 1 (autofit): capture run 1, stored-value study, bisect prototype, quantization ladder experiment & gate ledger entry; LR-A5 constants pinned or fallback invoked \\
+5 & Spike Gate 2 (color): linear-vs-gamma matrix vs captures; pick spaces; vector table rev & ledger entry; color-vectors suite pinned \\
+5--6 & shaping integration: rustybuzz seam, TXT-GLY-1 rig; FontSet v0 (bundled set only) & text-shape determinism green on i18n subset \\
+6 & Spike Gate 3 (determinism): full battery on the trio + wasm; Gate 4 (perf floor): budget rows first measurement & ledger entries; \S II.4 numbers move from \pending{} to measured-v1 \\
+\bottomrule
+\end{longtable}
+
+\subsection*{Phase 1 (weeks 7--18): the verifying core}
+\begin{longtable}{L{1.2cm} L{6.2cm} L{5.6cm}}
+\toprule
+Wk & Tasks & Exit artifacts \\
+\midrule
+7--8 & resolution chains + provenance; placeholder matching; bodyPr; defaults tables & resolve-chain suite; provenance goldens \\
+8--9 & line breaking (UAX \#14 + kinsoku); tabs; itemization edge set & text-break, text-kinsoku green \\
+9--10 & autofit productionization per gate constants; overflow detector & text-autofit; DX-A1 live \\
+10--11 & geometry: preset evaluator + generated table; custGeom; transforms & geom-preset all-187 goldens \\
+11--12 & scene + tiny-skia backend + glyph cache + PNG pinning & raster-goldens on P0 corpus \\
+12--13 & diagnostics suite v1 (collision, contrast+abstain, broken-ref, reading-order, dup-id); tolerance registry; report assembly + diagnostic\_id & diag-* suites; report goldens \\
+13--14 & mutation: txn validation/apply/undo; ChangeSet; dirty-writer; loss detector & mutate-atomic, mutate-goldens, roundtrip-loss \\
+14--15 & timing lift + IR compiler & IR goldens incl. pinned example \\
+15--16 & Rust API assembly (C.2 semantics); canonical JSON writer; api-contract suite & api-contract, api-stability green \\
+16--17 & hardening pass: full fuzz soak week, sanitizer matrix, limit matrix completion, SEC checklist review & sec suites green; threat-model tests joined \\
+17--18 & Phase-1 gate execution: corpus targets (\S II.4 rows), evidence assembly & Phase-1 ledger entry, signed \\
+\bottomrule
+\end{longtable}
+
+\subsection*{Phase 2 (weeks 19--30): bindings, CLI, pilot instrument}
+\begin{longtable}{L{1.2cm} L{6.2cm} L{5.6cm}}
+\toprule
+Wk & Tasks & Exit artifacts \\
+\midrule
+19--20 & C ABI: registry, dispatch, header golden, lifecycle suite under TSan/ASan; ffi-fuzz target & api-lifecycle green; xenon.h frozen \\
+20--22 & WASM: copies-only wrapper, worker protocol, SAB/chunked cancel, trap replay; bundle budget & wasm-* suites; TC-WASM-1 measured \\
+22--23 & CLI: verbs, exit codes, NDJSON, config, no-net harness; completions/man from parser & cli-* suites \\
+23--24 & viewer: flows V1--V4, overlay parity, a11y smoke & viewer-flows, viewer-parity \\
+24--25 & observability: log allowlist lint, bundles + replay test, render trace & obs-* suites \\
+25--26 & metafile/media spike (MEDIA-REQ-5): corpus frequency study, whitelist coverage measurement, decision & spike ledger entry; SPEC-17 rev if promoted \\
+26--28 & pilot instrument: report polish, deck-report generator, SOW/terms docs finalized; outreach wave 1 (\S SPEC-22 ops) & first 10 interviews ledgered \\
+28--30 & hosted alpha (if pilot demand): SPEC-12 core endpoints, isolation acceptance suite, retention sweep & hosted-* tier-1 suites; or a recorded deferral decision \\
+\bottomrule
+\end{longtable}
+Phases 3--5 remain milestone-planned (pilot conversion, coverage expansion by demand, 1.0 hardening); week-level planning that far out would be theater --- the grid + pilot evidence pick the work (SPEC-15 coverage-driven planning).
+
+
+\section*{Risk register (execution risks; snapshot)}\addcontentsline{toc}{section}{Risk register (execution risks)}
+Distinct from App H's security residual-risk table: these are \emph{schedule and viability} risks, each with owner, early signal, and pre-committed response --- the \S III.3 fallback discipline extended to the whole plan:
+\begin{center}
+\begin{tabular}{@{}L{3.8cm}L{3.4cm}L{5.2cm}@{}}
+\toprule
+Risk & Early signal & Pre-committed response \\
+\midrule
+autofit fidelity misses the $\pm$2.5\% bar broadly & TXT-FIT-1 failure clusters span all three buckets & the LR-A5 spike's registered fallback: stored-value-fidelity-only mode for v0.1, recompute marked Approximated (honesty over parity theater) \\
+shaping-stack determinism breaks cross-platform & TXT-GLY-1 divergence outside the known macOS class & pin investigation window 1 wk; if unresolved, vendor the shaper at a fixed commit (cost accepted in ARCH-REQ-9 terms) \\
+capture program blocked (licensing/automation) & W3 capture run cannot be produced & proceed with ECMA-text-only expectations, mark every affected fixture's expectation provenance \texttt{spec\_only}, and record the fidelity-claim downgrade in the coverage grid notes \\
+wild-corpus rights clearance too slow & 14\_wild growth $<$ 1 fixture/wk by Phase 2 & shift budget to synthetic re-creation of reported structures (B.31 discipline); the pilot channel supplies structures under J.12 terms \\
+pilot conversion below floor & two consecutive met-but-declined outcomes & the SPEC-22 declined-interview protocol; re-examine wedge/pricing before building more engine (the plan's own kill-criteria culture, IV.5) \\
+single-maintainer bus factor on layout & review latency on layout PRs $>$ SLO for 2 wks & pairing rotation + the App K recipes as the explicit knowledge-transfer artifact (their second job) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section*{Hiring profiles (the first three seats)}\addcontentsline{toc}{section}{Hiring profiles (the first three seats)}
+Seat 1 (Phase 0--1): systems engineer, Rust-fluent, with \emph{format archaeology} temperament --- the work is reading ECMA-376 against hostile reality and writing tables; portfolio signal: parser/codec work with fidelity obsessions (emulator, archival, font tooling backgrounds outperform web-scale backgrounds for this seat, stated because recruiting will default otherwise). Seat 2 (Phase 1--2): text/typography specialist --- shaping, bidi, Unicode; the layout core's risk concentration (the plan's bus-factor row) is this seat's reason; signal: HarfBuzz/ICU-adjacent contributions or type-tooling work. Seat 3 (Phase 2--3): the test-infrastructure owner --- CI, corpus tooling, determinism harness; temperament: finds flaky tests personally offensive; this seat co-owns gates with the leads (App I's second signature). Deliberately absent until revenue: dedicated frontend (the viewer is a spec-driven build the systems seats share), sales (founder-led per SPEC-22's protocols), and ops (the hosted tier is Phase 3 and its first operator is seat 3 by design --- the person who built the harness runs the parity checks, keeping the determinism culture unified across tiers).

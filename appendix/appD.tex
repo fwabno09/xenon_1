@@ -1,0 +1,202 @@
+\chapter{Error-Code Registry}
+
+The frozen v0.1 engine error catalog (API-REQ-25, amended v1.7; App.\,L C.1). Codes are permanent \texttt{i32} values; additions are appended, never renumbered. \textbf{Renumbering note:} the v1.6 registry (codes 0--10) is superseded per the front-matter supersession record; no artifact ever shipped with it, so the freeze applies to the catalog below. ``Handle after'' states whether the handle remains usable; recoverable \emph{conditions} in content are diagnostics, not codes (API-REQ-16). Every failure also records a structured error (\texttt{error\_version, code, message, stage, details}) drained via \texttt{take\_last\_error} (API-REQ-27).
+
+\begin{longtable}{L{0.7cm} L{3.6cm} L{4.6cm} L{1.6cm} L{3.0cm}}
+\toprule
+\textbf{\#} & \textbf{Code} & \textbf{Meaning} & \textbf{Handle after} & \textbf{Boundary mapping} \\
+\midrule
+0 & XN\_OK & success & valid & FFI 0; WASM normal return; CLI exit 0/1 per \texttt{--fail-on}; HTTP 200/202 \\
+1 & E\_INVALID\_ARG & null pointer, bad UTF-8, malformed options JSON, bad blob grammar, \texttt{max\_edge} $\leq$ 0 & valid & CLI 2; HTTP 400 \\
+2 & E\_NOT\_OPC & input is not a readable OPC/ZIP package (incl.\ traversal-style entry names) & no handle & CLI 2; HTTP 422 \\
+3 & E\_MALFORMED\_REQUIRED & a fatal-set part unusable: \texttt{[Content\_Types].xml}, root rels, \texttt{presentation.xml}, its rels (all other malformed parts are recoverable diagnostics) & no handle & CLI 2; HTTP 422 \\
+4 & E\_RESOURCE & an IO-REQ-21 / engine-wide limit exceeded (size, parts, depth, ratio, memory, pixels) & valid (op aborted) & CLI 2; HTTP 413 (size) / 408 (time) per detail \\
+5 & E\_CANCELLED & cooperative cancellation observed at a poll point & valid & CLI 2 (timeout path removes partial outputs); HTTP 499 \\
+6 & E\_RANGE & slide index out of range & valid & CLI 2; HTTP 422 \\
+7 & E\_UNKNOWN\_OBJECT & ObjectId does not resolve & valid & CLI 2; HTTP 422 \\
+8 & E\_MUTATION\_REJECTED & transaction failed validation; nothing applied (per-op errors in the result JSON) & valid, model unchanged & CLI 2; HTTP 409 \\
+9 & E\_SERIALIZE & write-back failed: dirty-part emit, ZIP, or an \emph{unexplained} loss-detector finding (the zero-silent-loss gate at the API --- no bytes emitted) & valid, state unchanged & CLI 2; HTTP 500 \\
+10 & E\_FONT & FontSet unusable (no fallback face loadable) & no handle (open) & CLI 2; HTTP 422 \\
+11 & E\_QUERY & ModelView query invalid (supported list in detail) & valid & CLI 2; HTTP 400 \\
+12 & E\_BUSY & reentrant call on a handle in use (never races) & valid & CLI n/a (single-threaded); HTTP 409 --- unreachable via the hosted surface by construction (HV-REQ-7 one-job-per-sandbox); listed for completeness \\
+13 & E\_ENCRYPTED & encrypted OOXML (CFB envelope) detected before OPC parsing; actionable, distinct from E\_NOT\_OPC & no handle & CLI 2; HTTP 422; remedy named in message \\
+14 & E\_INVALID\_HANDLE & dead or unknown handle (closed, stale generation, never issued); distinct from argument errors & n/a & FFI code; WASM throw; HTTP n/a \\
+99 & E\_INTERNAL & contained panic (native) or trap (WASM); handle poisoned until close & poisoned & CLI 2; HTTP 500; debug-bundle guidance in detail \\
+\bottomrule
+\end{longtable}
+
+\textbf{Severity/recoverability summary.} Fatal-for-the-document: 2, 3, 10, 13. Fatal-for-the-operation, engine fine: 1, 4, 5, 6, 7, 8, 9, 11, 12. Fatal-for-the-handle: 99 (and 14 as its access consequence). \textbf{Diagnostic linkage.} Codes are operation outcomes; diagnostics are content findings. Overlaps: \texttt{E\_RESOURCE} may co-occur with a partial report where a sub-operation was bounded (envelope \texttt{skipped\_detectors[]}); the no-handle codes produce no report; \texttt{E\_SERIALIZE}'s error detail itemizes the unexplained findings. Every code's \texttt{stage}/\texttt{details} strings use stable documented prefixes (machine-matchable). The CLI prints the symbolic name on stderr (CLI-REQ-2); \texttt{include/xenon.h} defines the same numeric constants (ARCH-REQ-16 golden).
+
+\section{Per-code error-record examples (v1.9)}
+One concrete record per code, exactly as \texttt{take\_last\_error} returns it (values illustrative of shape; \texttt{stage} strings are from the documented stage tree).
+\begin{lstlisting}
+// 1 E_INVALID_ARG
+{"error_version":"0.1","code":1,"name":"E_INVALID_ARG",
+ "stage":"api.validate","message":"options JSON invalid at byte 41",
+ "details":{"field":"scale","expected":"decimal string"}}
+// 2 E_NOT_OPC
+{"error_version":"0.1","code":2,"name":"E_NOT_OPC",
+ "stage":"open.container","message":"no end-of-central-directory found",
+ "details":{"scanned_tail_bytes":66560}}
+// 3 E_MALFORMED_REQUIRED
+{"error_version":"0.1","code":3,"name":"E_MALFORMED_REQUIRED",
+ "stage":"open.content_types","message":"[Content_Types].xml unparseable",
+ "details":{"part":"[Content_Types].xml","xml_error":"unexpected EOF"}}
+// 4 E_RESOURCE
+{"error_version":"0.1","code":4,"name":"E_RESOURCE",
+ "stage":"open.parse_part","message":"decompression ratio ceiling",
+ "details":{"limit":"max_ratio","max":200,"observed":1024,
+            "part":"/ppt/media/image3.png"}}
+// 5 E_CANCELLED
+{"error_version":"0.1","code":5,"name":"E_CANCELLED",
+ "stage":"layout.shape","message":"cancelled at poll point",
+ "details":{"epoch_seen":7,"epoch_started":6}}
+// 6 E_RANGE
+{"error_version":"0.1","code":6,"name":"E_RANGE",
+ "stage":"api.validate","message":"slide 12 out of range",
+ "details":{"slide_count":10}}
+// 7 E_UNKNOWN_OBJECT
+{"error_version":"0.1","code":7,"name":"E_UNKNOWN_OBJECT",
+ "stage":"api.resolve","message":"object id does not resolve",
+ "details":{"object_id":"00ff...","hint":"ids change when text edits renumber runs"}}
+// 8 E_MUTATION_REJECTED
+{"error_version":"0.1","code":8,"name":"E_MUTATION_REJECTED",
+ "stage":"mutate.txn","message":"1 of 3 ops failed validation; nothing applied",
+ "details":{"ops":[{"seq":0,"status":"ok"},{"seq":1,"status":"rejected",
+  "error":"ext_emu.cx out of range"},{"seq":2,"status":"ok"}]}}
+// 9 E_SERIALIZE
+{"error_version":"0.1","code":9,"name":"E_SERIALIZE",
+ "stage":"serialize.loss","message":"1 unexplained inventory delta; no bytes emitted",
+ "details":{"unexplained":[{"part":"/ppt/slides/slide2.xml",
+  "kind":"element_count","expected":41,"observed":40}]}}
+// 10 E_FONT
+{"error_version":"0.1","code":10,"name":"E_FONT",
+ "stage":"open.fontset","message":"no fallback face loadable",
+ "details":{"attempted":3,"last_error":"truncated head table"}}
+// 11 E_QUERY
+{"error_version":"0.1","code":11,"name":"E_QUERY",
+ "stage":"api.validate","message":"unknown query kind 'slides'",
+ "details":{"supported":["document","slide","shape","text",
+                          "diagnostics","fonts","meta"]}}
+// 12 E_BUSY
+{"error_version":"0.1","code":12,"name":"E_BUSY",
+ "stage":"api.dispatch","message":"handle has an operation in flight",
+ "details":{"state":"BUSY"}}
+// 13 E_ENCRYPTED
+{"error_version":"0.1","code":13,"name":"E_ENCRYPTED",
+ "stage":"open.container","message":"encrypted OOXML (CFB envelope)",
+ "details":{"remedy":"remove password protection and resubmit"}}
+// 14 E_INVALID_HANDLE
+{"error_version":"0.1","code":14,"name":"E_INVALID_HANDLE",
+ "stage":"api.dispatch","message":"stale or unknown handle",
+ "details":{"reason":"generation_mismatch"}}
+// 99 E_INTERNAL
+{"error_version":"0.1","code":99,"name":"E_INTERNAL",
+ "stage":"raster.tile","message":"contained panic; handle poisoned",
+ "details":{"bundle_hint":"run with --bundle to capture a debug bundle"}}
+\end{lstlisting}
+
+\section{Cross-boundary walkthrough}
+The same failure seen from all five surfaces, using \texttt{E\_RESOURCE} above: \textbf{Rust:} \texttt{Err(XnError\{code:4,..\})} with the record via \texttt{err.record()}. \textbf{C:} return value 4; record via \texttt{xn\_take\_last\_error(h,\&buf)}. \textbf{WASM:} rejected promise, \texttt{e.code==4}, \texttt{e.detail} = record. \textbf{CLI:} exit 2; stderr line \texttt{E\_RESOURCE: decompression ratio ceiling (max\_ratio: 200, observed: 1024)}; \texttt{--json} puts the record on stdout as the sole document. \textbf{HTTP:} status 413; body = record + \texttt{http\_status:413}. One catalog, five projections --- the mapping tests assert all five agree on code and details.
+
+\section{Operation $\times$ error applicability matrix}
+Which catalog codes each operation can return (\checkmark{} = documented path exists; the api-contract suite exercises every checked cell; an unchecked cell returned in practice is a contract bug):
+\begin{center}
+\small
+\begin{tabular}{@{}lccccccccccccccc@{}}
+\toprule
+ & 1 & 2 & 3 & 4 & 5 & 6 & 7 & 8 & 9 & 10 & 11 & 12 & 13 & 14 & 99 \\
+\midrule
+open & \checkmark & \checkmark & \checkmark & \checkmark & \checkmark & & & & & \checkmark & & & \checkmark & & \checkmark \\
+slide\_count & & & & & & & & & & & & \checkmark & & \checkmark & \checkmark \\
+capabilities & & & & & & & & & & & & \checkmark & & \checkmark & \checkmark \\
+model\_view & \checkmark & & & \checkmark & \checkmark & \checkmark & \checkmark & & & & \checkmark & \checkmark & & \checkmark & \checkmark \\
+render\_png & \checkmark & & & \checkmark & \checkmark & \checkmark & & & & & & \checkmark & & \checkmark & \checkmark \\
+verify & \checkmark & & & \checkmark & \checkmark & & & & & & & \checkmark & & \checkmark & \checkmark \\
+compile\_timeline & & & & \checkmark & \checkmark & \checkmark & & & & & & \checkmark & & \checkmark & \checkmark \\
+apply\_transaction & \checkmark & & & \checkmark & \checkmark & & & \checkmark & & & & \checkmark & & \checkmark & \checkmark \\
+last\_changeset & & & & & & & & & & & & \checkmark & & \checkmark & \checkmark \\
+serialize & & & & \checkmark & \checkmark & & & & \checkmark & & & \checkmark & & \checkmark & \checkmark \\
+cancel & & & & & & & & & & & & & & \checkmark & \checkmark \\
+close & & & & & & & & & & & & & & \checkmark & \checkmark \\
+take\_last\_error & & & & & & & & & & & & & & & \\
+\bottomrule
+\end{tabular}
+\end{center}
+Notes: \texttt{take\_last\_error} itself never fails (it returns an empty record rather than erroring --- the error channel must be unconditionally usable); \texttt{E\_BUSY} (12) applies to every handle-taking op because the single-flight rule is uniform; \texttt{E\_ENCRYPTED} (13) appears only at open (encryption is a container property).
+
+\section{CLI exit-code $\times$ command matrix}
+\begin{center}
+\begin{tabular}{@{}lL{7.8cm}@{}}
+\toprule
+Exit & Meaning (uniform across commands) \\
+\midrule
+0 & operation succeeded; for \texttt{verify}, no findings at/above \texttt{--fail-on} \\
+1 & operation succeeded; findings at/above the bar (\texttt{verify}), or partial batch failures (\texttt{render --all}) \\
+2 & operation failed; the Appendix-D record is on stdout (\texttt{--json}) or summarized on stderr \\
+3 & precondition failure before any work: \texttt{--version --require} mismatch, config parse error, unknown flags \\
+\bottomrule
+\end{tabular}
+\end{center}
+The uniformity is the point: pipeline authors branch on 0/1/2/3 without per-command tables; per-command nuances live in \emph{which} operations can produce findings, never in re-numbered exits (CLI-REQ-2's stability promise).
+
+\section{Recoverability \& severity reference (all codes)}
+\begin{center}
+\begin{tabular}{@{}L{3.4cm}L{2.2cm}L{2.4cm}L{4.6cm}@{}}
+\toprule
+Code & Handle after & Retry sensible? & Operator guidance \\
+\midrule
+E\_INVALID\_ARG & unchanged & after fixing call & caller bug; never rate-limit-retry \\
+E\_NOT\_OPC & no handle & no & wrong file class; check rename/.ppt \\
+E\_MALFORMED\_REQUIRED & no handle & no & producer bug; capture for corpus intake \\
+E\_RESOURCE & unchanged (op aborted) & with smaller input / higher profile & tune the named limit knowingly \\
+E\_CANCELLED & unchanged & yes (caller chose it) & normal control flow \\
+E\_RANGE & unchanged & after re-query & stale index; re-read counts \\
+E\_UNKNOWN\_OBJECT & unchanged & after re-query & stale ObjectId post-edit \\
+E\_MUTATION\_REJECTED & unchanged (atomic) & after fixing ops & read per-op detail; never blind-retry \\
+E\_SERIALIZE & unchanged & no (file a bug) & engine defect by definition; bundle it \\
+E\_FONT & no handle & with font blobs & environment gap; attach fonts or fix bundle \\
+E\_QUERY & unchanged & after fixing query & caller bug; details list supported \\
+E\_BUSY & unchanged & yes, after in-flight op & serialize your calls per handle \\
+E\_ENCRYPTED & no handle & after decrypting & user remediation; remedy text shipped \\
+E\_INVALID\_HANDLE & n/a & no & lifecycle bug in caller \\
+E\_INTERNAL & POISONED & reopen fresh & engine defect; bundle + report; close handle \\
+\bottomrule
+\end{tabular}
+\end{center}
+The ``retry sensible?'' column is the agent-author contract: exactly three codes ever justify automatic retry (CANCELLED by the canceller, BUSY after completion, RESOURCE with a \emph{changed} input) --- retrying anything else is either a loop or a bug amplifier, and the hosted tier's abuse layer treats it as such (systematic-probe cutoff).
+
+\section{Diagnostic vs.\ error: the decision tree (normative)}
+The one confusion every integrator hits once, as a tree: \emph{Is the problem with the request or environment (bad JSON, bad handle, missing fonts, resource ceilings, cancellation)?} $\rightarrow$ error (the operation cannot produce its artifact). \emph{Is the problem inside the document but the operation can still produce its artifact (broken rel, invalid color, overflowing text, unsupported feature)?} $\rightarrow$ diagnostic inside a successful result (API-REQ-16: content problems are results, not failures). \emph{Did the engine itself break (panic, unexplained loss)?} $\rightarrow$ error (E\_INTERNAL / E\_SERIALIZE) --- our bugs are never diagnostics (a diagnostic blames the document; blaming the document for our bug would be the worst lie the product could tell). Litmus: ``could a perfectly-implemented engine, given this same input and request, have produced the artifact?'' Yes $\rightarrow$ whatever's wrong is a diagnostic. No $\rightarrow$ error. The tree is restated here (its normative home is SPEC-06/07) because Appendix D is where integrators land when confused --- a deliberate redundancy, marked as such, exempted from the single-home lint by the exemption register (the lint has a register; even exceptions are enumerated).
+
+\section{Error-message style guide (the strings themselves)}
+Messages are contract-adjacent (consumers display them; support quotes them), so they follow rules: present tense, no exclamation, no blame-the-user phrasing, $\leq$512 bytes (schema-capped), name the noun from the caller's world (part names yes --- errors go to the document's owner; internal type names no); numbers in messages duplicate \texttt{details} fields (messages are for eyes, details for programs --- a consumer parsing numbers out of messages is doing it wrong, and keeping the duplication rule explicit lets messages improve without breaking anyone honest); remedy phrasing only when a remedy exists and is the caller's to take (E\_ENCRYPTED yes; E\_INTERNAL points at the bundle, not at hope). The catalog's message strings are goldens (cli-goldens pins them in context) --- improving one is a visible diff with a changelog fragment, because somewhere a runbook screenshot quotes the old one.
+
+\section{Details-object key reference (per code)}
+The closed \texttt{details} vocabulary per error code --- the App E dictionary pattern applied to errors (consumers may rely on presence rules; additions are schema-minor):
+\begin{center}
+\begin{tabular}{@{}L{3.6cm}L{9.0cm}@{}}
+\toprule
+Code & Keys (r = required when code occurs) \\
+\midrule
+E\_INVALID\_ARG & \texttt{field} (r), \texttt{expected} (r), \texttt{supported[]} (when enum-valued) \\
+E\_NOT\_OPC & \texttt{scanned\_tail\_bytes} (r) \\
+E\_MALFORMED\_REQUIRED & \texttt{part} (r), \texttt{xml\_error} (r when XML-level) \\
+E\_RESOURCE & \texttt{limit} (r; the SPEC-14 key name), \texttt{max} (r), \texttt{observed} (r), \texttt{part} (when part-scoped) \\
+E\_CANCELLED & \texttt{epoch\_seen}, \texttt{epoch\_started} (both r) \\
+E\_RANGE & \texttt{slide\_count} (r) \\
+E\_UNKNOWN\_OBJECT & \texttt{object\_id} (r), \texttt{hint} \\
+E\_MUTATION\_REJECTED & \texttt{ops[]} (r; per-op status table incl.\ \texttt{new\_key} on ok rows) \\
+E\_SERIALIZE & \texttt{unexplained[]} (r; loss-0.1 rows) \\
+E\_FONT & \texttt{attempted} (r), \texttt{last\_error} (r) \\
+E\_QUERY & \texttt{supported[]} (r) \\
+E\_BUSY & \texttt{state} (r) \\
+E\_ENCRYPTED & \texttt{remedy} (r) \\
+E\_INVALID\_HANDLE & \texttt{reason} (r; \texttt{generation\_mismatch|unknown\_slot|closed}) \\
+E\_INTERNAL & \texttt{bundle\_hint}; never internal identifiers (frames, addresses --- the one details object that is deliberately vague: internals in error strings become load-bearing consumer parses, and E\_INTERNAL's contract is ``file the bundle'') \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Worked ticket triage (error records in support)}
+A support ticket arrives: ``verification randomly fails on our pipeline.'' The record-driven walk (the workflow App D's machinery exists to enable): (1) ask for the error record JSON, not a screenshot (the intake macro says why: records carry \texttt{stage}, details, and join keys; screenshots carry pixels); (2) record says \texttt{code:4, stage:"open.container", details:\{limit:"max\_ratio", observed:412, max:200\}} --- not random at all: some of their decks are high-ratio (auto-generated decks with massive repeated XML compress brutally); (3) the triage fork: is 412 hostile or legitimate? Their decks are their own $\Rightarrow$ legitimate producer verbosity; remedy = a raised-ratio limits profile at \emph{their} trust boundary (B.26's rule of thumb, applied verbatim), plus the note that their generator's output is pathological-but-safe and a producer-side fix would help every consumer; (4) the ticket closes with the profile snippet and links this appendix --- and the pattern (ratio ceilings vs generated decks) gets a docs-FAQ row if it recurs (support patterns are docs backlog, the SPEC-22 loop). Elapsed: minutes, no logs requested, no files requested --- the content-free support path working as designed, which is why the worked ticket is in the book.

@@ -1,0 +1,139 @@
+\chapter{SPEC-11 --- Command-Line Interface}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine \; \textbf{Traces to:} D21 (agent/CI ergonomics), D1. \texttt{xenon-cli}: a thin, scriptable wrapper over SPEC-07 --- no capability of its own (CLI-INV-1); deterministic output (CLI-INV-2: same input + flags $\Rightarrow$ byte-identical stdout in \texttt{--json} mode).
+
+\section{Requirements (v1.5 retained)}
+CLI-REQ-1 (command set = the API operation set); CLI-REQ-2 (exit codes 0 success / 1 diagnostics-at-or-above threshold via \texttt{--fail-on} / 2 fatal with \texttt{E\_*} name on stderr); CLI-REQ-3 (\texttt{--json} = machine mode: engine JSON verbatim on stdout, logs on stderr only); CLI-REQ-4 (\texttt{--limits} + \texttt{--timeout} map to API-REQ-19); CLI-REQ-5 (no network I/O ever); CLI-REQ-6 (\texttt{--version} prints engine + schema versions triple).
+
+\section{Command reference (normative)}
+Global flags: \texttt{--json} \textperiodcentered\ \texttt{--fail-on error|warning|info} (default error) \textperiodcentered\ \texttt{--limits mem=<MB>,parts=<N>} \textperiodcentered\ \texttt{--timeout <s>} \textperiodcentered\ \texttt{--quiet} \textperiodcentered\ \texttt{--config <path>}.
+
+\begin{longtable}{L{3.6cm} L{6.4cm} L{4.0cm}}
+\toprule
+\textbf{Command} & \textbf{Args / flags} & \textbf{Output / exit} \\
+\midrule
+\texttt{xenon open <file>} & --- & validates; summary line or JSON \{slides, parts, variant\}; exit 0/2 \\
+\texttt{xenon verify <file>} & \texttt{--no-raster} (API-REQ-2 mode) & report JSON (\texttt{--json}) or human summary; exit per \texttt{--fail-on} \\
+\texttt{xenon render <file>} & \texttt{--dpi <n>} (default 96) \textperiodcentered\ \texttt{--slides a..b} \textperiodcentered\ \texttt{--out <dir>} & PNGs \texttt{slide-\%04d.png} + \texttt{frames.json} metadata; exit 0/1/2 \\
+\texttt{xenon thumbnails <file>} & \texttt{--px <n>} (default 256) \textperiodcentered\ \texttt{--out <dir>} & PNGs + metadata \\
+\texttt{xenon read <file>} & \texttt{--query <op>} \textperiodcentered\ \texttt{--slide <n>} \textperiodcentered\ \texttt{--object <id>} \textperiodcentered\ \texttt{--offset/--limit} & ModelView JSON; exit 0/2 \\
+\texttt{xenon timeline <file>} & \texttt{--slide <n>} & IR JSON \\
+\texttt{xenon serialize <file>} & \texttt{--out <file>} \textperiodcentered\ \texttt{--check} (round-trip + loss report, write nothing) & LossReport JSON in \texttt{--json}; exit 1 if unexplained $>$ 0 \\
+\texttt{xenon schema} & \texttt{--kind report|modelview|ir|changeset} & the JSON Schema document \\
+\texttt{xenon version} & --- & versions triple \\
+\bottomrule
+\end{longtable}
+
+\req{CLI-REQ-7}{\textbf{Config file.} \texttt{--config} points to a TOML file mirroring the global flags (\texttt{dpi}, \texttt{fail\_on}, \texttt{limits.mem\_mb}, \texttt{timeout\_s}); precedence: flag $>$ config $>$ default; unknown keys are an error (\texttt{E\_INVALID\_ARG}, exit 2) --- config drift must be loud in CI.}
+\req{CLI-REQ-8}{\textbf{stdout/stderr discipline.} \texttt{--json}: stdout carries exactly one JSON document (or NDJSON with \texttt{--stream} for render metadata), nothing else; all human text, progress, and logs go to stderr; \texttt{--quiet} silences stderr except fatal errors. Human mode: concise tables, no ANSI when not a TTY.}
+\req{CLI-REQ-9}{\textbf{Scripting behavior.} No interactive prompts ever; no environment-variable behavior switches except \texttt{XENON\_LOG} (SPEC-19); paths are taken literally (no globbing by the tool); \texttt{-} means stdin/stdout for single-file commands.}
+\req{CLI-REQ-10}{\textbf{JSON output schemas.} Every \texttt{--json} document is one of the published schemas (report / ModelView / IR / LossReport / frames-metadata / version) --- no CLI-private JSON shapes; \texttt{xenon schema} can print each (CLI is self-describing for agents).}
+
+\section{CI usage examples (informative)}
+\begin{lstlisting}
+# Gate a generation pipeline on layout errors:
+xenon verify out/deck.pptx --json --fail-on error > report.json || exit 1
+
+# Round-trip safety check on every artifact:
+xenon serialize out/deck.pptx --check --json | jq -e '.unexplained | length == 0'
+
+# Render review images for PR comments:
+xenon render out/deck.pptx --dpi 96 --slides 1..5 --out review/
+\end{lstlisting}
+
+\section{Edge cases}
+File not found (exit 2, \texttt{E\_INVALID\_ARG}, message names the path); \texttt{--slides 9..3} (E\_INVALID\_ARG); output dir not writable (exit 2 before any engine work); stdin deck with \texttt{--out -} for render (refused: multi-file output needs a dir); timeout expiry mid-render (exit 2, E\_CANCELLED, partial files removed --- no torn outputs).
+
+\section{Test plan}
+Golden stdout tests per command in \texttt{--json} mode (byte-stable, CLI-INV-2); exit-code matrix (every \texttt{E\_*} $\times$ every command); config precedence tests; stdin/stdout mode tests; no-network assertion (runs under a network-denying sandbox in CI); NDJSON stream framing test. \textbf{Acceptance:} all golden + matrix tests green; CLI ships with the engine artifact (SPEC-18 matrix).
+
+\section{Traceability}
+CLI-REQ-2/3 $\rightarrow$ D21 agent ergonomics; CLI-REQ-5 $\rightarrow$ SEC-REQ-4 posture; schemas $\rightarrow$ SPEC-06/07; \texttt{serialize --check} $\rightarrow$ zero-silent-loss Hard in CI form. Open questions: shell completion scripts; a \texttt{diff} subcommand for before/after report pairs (viewer parity).
+
+% ================= v1.9 EXPANSION =================
+\section{Per-command reference (expanded)}
+\subsection*{\texttt{xenon verify}}
+\texttt{xenon verify [--json] [--no-raster] [--reference DIR] [--checks LIST] [--fail-on error|warning|never] [--tolerances V] [--limits-profile P] [--bundle] FILE}. Exit: 0 clean (per \texttt{--fail-on}), 1 findings at/above the bar, 2 operation error. \texttt{--json}: the report is stdout's only content; progress/logs to stderr (pipeline rule CLI-REQ-3). \texttt{--reference DIR}: loads \texttt{slideN.png} files as reference blobs (name grammar documented); missing files $\Rightarrow$ geometry oracle \texttt{unavailable}, exit unaffected.
+\subsection*{\texttt{xenon render}}
+\texttt{xenon render FILE [--slide N | --all] [--scale S | --thumb-edge PX] -o PATH\_OR\_DIR}. \texttt{--all} writes \texttt{slide\%03d.png}; partial failure policy: continue, report per-slide errors on stderr, exit 1 if any failed (batch semantics documented; \texttt{--fail-fast} flips it).
+\subsection*{\texttt{xenon inspect}}
+\texttt{xenon inspect FILE [--query JSON | --kind K ...] [--paginate]}: thin \texttt{model\_view} passthrough; \texttt{--paginate} streams NDJSON pages (CLI-REQ-8 framing) for large decks.
+\subsection*{\texttt{xenon edit}}
+\texttt{xenon edit FILE --txn TXN.json -o OUT.pptx [--changeset-out CS.json] [--dry-run]}: \texttt{--dry-run} validates and prints the would-be result JSON without serializing (agent preflight); rejection prints the per-op table (C.6.6) and exits 1.
+\subsection*{\texttt{xenon serialize --check}}
+Round-trip + loss summary, no output file unless \texttt{-o}; the CI-friendly ``is this deck cleanly preservable'' probe.
+\subsection*{\texttt{xenon fixgen / xenon corpus}}
+Tooling subcommands (feature-gated build): fixture generation (CO-REQ-9) and manifest operations (validate, orphan scan, touch-vector report). Excluded from the minimal distribution; documented here because pilots use them for minimized repro submission.
+\subsection*{Global flags}
+\texttt{--config PATH} (TOML; precedence flags $>$ env \texttt{XENON\_*} $>$ file $>$ defaults; unknown keys are errors --- config typos must not silently no-op, CLI-REQ-7); \texttt{--log FILE|-} (NDJSON stream); \texttt{--quiet}; \texttt{--version --require SEMVER} (pipeline pinning: exits 3 on mismatch before doing any work).
+\section{Shell-completion \& packaging notes}
+Completions generated from the clap model at build (bash/zsh/fish/powershell) and shipped in the release archive; man pages generated from the same model --- the CLI's own docs cannot drift from its parser (single-source rule, the CLI analog of registry-diff).
+
+\section{Exit-code matrix (normative)}
+0 success-and-clean; 1 operation-succeeded-with-findings (verify/edit semantics above); 2 operation failed (error record on stderr, or stdout under \texttt{--json}); 3 usage error (bad flags; argument parsing only); 4 I/O error outside the engine (file unreadable, out-path unwritable). Codes 3/4 exist so wrappers can distinguish ``engine said no'' from ``you invoked it wrong'' without parsing text --- the matrix is golden-tested per command (cli-goldens).
+
+\section{Configuration file reference (TOML)}
+\begin{lstlisting}
+# ~/.config/xenon/config.toml (or --config PATH); all keys optional;
+# unknown keys are ERRORS (CLI-REQ-7 -- typos must not silently no-op)
+schema = "cli-config-0.1"
+[defaults]
+json = false            # --json default
+fail_on = "error"       # verify gating default
+tolerances = "1"
+limits_profile = "default"   # name resolved in profiles_dir, then built-ins
+[paths]
+profiles_dir = "~/.config/xenon/profiles"
+suppressions = ".xenon-suppressions"   # relative = CWD-relative, documented
+[render]
+scale = "1.0"
+thumb_edge_px = 256
+[output]
+color = "auto"          # auto|always|never (stderr human output only)
+progress = "auto"       # NDJSON events unaffected (machine surface is fixed)
+[log]
+file = ""               # empty = no log stream
+\end{lstlisting}
+Precedence restated with the example: a \texttt{--fail-on warning} flag beats \texttt{XENON\_FAIL\_ON=never} beats the file's \texttt{"error"} beats the built-in. The \texttt{[output]} keys affect only the human surface --- a config file can never change machine output shape (JSON mode, NDJSON events, exit codes are flag/contract-governed), which is what makes configs safe to vary across machines in one pipeline.
+
+\section{Pipeline worked example (exit codes in anger)}
+A deck-gating shell fragment exercising the matrix, annotated:
+\begin{lstlisting}
+xenon version --require 0.1.0 || exit 70        # 3 -> config error class
+for f in decks/*.pptx; do
+  xenon verify --json --fail-on error "$f" > "out/$f.json"
+  case $? in
+    0) ;;                                        # clean
+    1) echo "::warning:: findings in $f" ;;      # gate: findings
+    2) jq -r '.name+": "+.message' "out/$f.json" # engine said no --
+       broken="$broken $f" ;;                    #   record is on stdout
+    3|4) echo "harness bug near $f"; exit 70 ;;  # our invocation/IO, not
+  esac                                           #   the deck's fault
+done
+[ -z "$broken" ] || { echo "unopenable:$broken"; exit 1; }
+\end{lstlisting}
+The case arms are the matrix's point: 1 gates, 2 triages the \emph{deck}, 3/4 triage the \emph{pipeline} --- and the \texttt{--json} rule (record as stdout's sole document on 2) is what makes the \texttt{jq} line safe without sniffing. This fragment is a cli-goldens fixture (run against a directory of one clean, one finding-laden, one corrupt deck) --- the docs' own examples are executable, per the schema-examples precedent.
+
+\section{Man-page excerpt (generated-docs sample)}
+The generated \texttt{xenon-verify(1)} opening, as the single-source pipeline renders it (clap model $\rightarrow$ roff; sample pinned as a docs golden):
+\begin{lstlisting}
+XENON-VERIFY(1)              Xenon Manual              XENON-VERIFY(1)
+
+NAME
+    xenon-verify - verify a .pptx document and emit a findings report
+
+SYNOPSIS
+    xenon verify [--json] [--no-raster] [--reference DIR]
+                 [--checks LIST] [--fail-on LEVEL] [--tolerances V]
+                 [--suppressions FILE] [--limits-profile NAME] FILE
+
+EXIT STATUS
+    0  operation succeeded; no findings at or above --fail-on
+    1  operation succeeded; findings at or above --fail-on
+    2  operation failed; an error record was emitted
+    3  usage error        4  I/O error outside the engine
+\end{lstlisting}
+The excerpt earns spec space for one reason: the EXIT STATUS block is generated from the same matrix the code returns and the goldens test --- when a support thread quotes the man page, it quotes the contract, and the generation pipeline is why that sentence stays true without vigilance.
+
+\section{Self-contained machine-output contract (v1.9)}
+The CLI's machine surface in one place (Appendix L C.12 owns the byte-level schemas; this summary is complete for pipeline authors): \textbf{single-document commands} (\texttt{verify}, \texttt{inspect} without pagination, \texttt{serialize --check}, \texttt{timeline}, \texttt{fonts}, \texttt{version}): under \texttt{--json}, stdout carries exactly one JSON document --- the operation's result on success, the error-0.1 record on exit 2 --- and nothing else; humans live on stderr. \textbf{Streaming commands} (\texttt{render --all}, paginated \texttt{inspect}): NDJSON, one object per line, \texttt{"event"} on every line, \texttt{start} first and \texttt{done} last exactly once, \texttt{done.exit} equal to the process exit code, unknown events skippable by contract. \textbf{Exit codes} (the normative matrix, also in this spec's earlier section): 0 clean; 1 succeeded-with-findings at/above \texttt{--fail-on}; 2 operation failed (record on stdout under \texttt{--json}, stderr otherwise); 3 usage; 4 I/O outside the engine. \textbf{Determinism:} same input + flags $\Rightarrow$ byte-identical stdout in \texttt{--json} mode (CLI-INV-2) --- which is why progress, timing, and color never touch the machine stream. \textbf{Schema shipping:} \texttt{cli-events-0.1} and the engine schemas arrive in the release schema tarball; pipelines pin the tarball and \texttt{xenon version --require} the binary. A pipeline author needs nothing beyond this paragraph, the exit-code matrix, and the schemas themselves.

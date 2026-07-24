@@ -1,0 +1,238 @@
+\chapter{SPEC-12 --- Hosted Verification Service (Phase 2)}
+
+\textbf{Status:} v1.9 RC (build gated on Phase-2 entry: demand evidence per \S IV.2) \; \textbf{Owner:} product + engine \; \textbf{Traces to:} D21, Part IV revenue line 1, D3 (open-core line: the service is operations, never a capability carved out of the OSS engine --- HV-INV-1).
+
+\section{Detailed responsibilities}
+\textbf{Owns:} the HTTP surface over the engine; authn/authz; tenant isolation; retention/deletion; queueing; worker sandboxing; quotas/abuse control; audit logging; service metrics. \textbf{Must not own:} any engine behavior difference (HV-INV-2: hosted results byte-equal local results for the same engine version + inputs); customer-corpus governance terms (SPEC-22/20 own the legal terms; this spec implements them). \textbf{Consumes:} SPEC-07 server facade. \textbf{Emits:} reports/frames per API; audit + operational logs (SPEC-19). \textbf{Dependents:} pilots (SPEC-22), revenue line 1.
+
+\section{Requirements (v1.5 retained)}
+HV-REQ-1 (TLS $\geq$1.2; auth required; per-tenant isolation of data and queues); HV-REQ-2 (payload cap 200\,MB default; tighter engine limits than local defaults; per-tenant rate limits); HV-REQ-3 (retention: process-and-delete default, deck bytes deleted $\leq$24\,h after job completion, configurable to 0; deletion includes queue copies and temp files, verified $\leq$72\,h); HV-REQ-4 (no training/analysis on customer content; aggregate operational metrics only, no deck content in logs); HV-REQ-5 (job model: sync $\leq$25\,MB, async above with signed status/result URLs); HV-REQ-6 (result parity with local --- CI-verified per release); HV-REQ-7 (isolation: each job in a sandboxed worker, one job at a time per sandbox, recycled between tenants); HV-REQ-8 (availability/SLA language is commercial, not engineering, in v0; no uptime claims pre-pilot).
+
+\section{API endpoints (normative)}
+\begin{longtable}{L{4.6cm} L{9.6cm}}
+\toprule
+\textbf{Endpoint} & \textbf{Contract} \\
+\midrule
+\texttt{POST /v1/verify} & body: deck bytes (or multipart incl.\ named attachment blobs per API-REQ-28); query \texttt{no\_raster}; 200 report JSON; errors per the Appendix~D HTTP mapping (frozen catalog); sync path only if size $\leq$ sync cap \\
+\texttt{POST /v1/render} & query \texttt{dpi, slides}; 200 multipart frames+metadata or 202 job \\
+\texttt{POST /v1/jobs} & async submit \{op, opts\}; 202 \{job\_id, status\_url\} \\
+\texttt{GET /v1/jobs/\{id\}} & \{status: queued|running|done|failed|cancelled, result\_url?, error?\}; tenant-scoped \\
+\texttt{DELETE /v1/jobs/\{id\}} & cancel (maps to API cancellation) + immediate data deletion \\
+\texttt{GET /v1/schemas/\{kind\}} & published schemas (public, unauthenticated) \\
+\texttt{GET /v1/version} & engine + schema versions (public) \\
+\bottomrule
+\end{longtable}
+\req{HV-REQ-9}{\textbf{AuthN/AuthZ.} Bearer API keys per tenant, hashed at rest, rotatable, revocable; every request authorized against the tenant of the key; job and result URLs are unguessable, tenant-bound, and expire $\leq$24\,h.}
+\req{HV-REQ-10}{\textbf{Queue \& worker isolation.} FIFO per tenant with global fair-share; a worker sandbox (mechanism \pending{} --- registered empirical item: container + seccomp vs microVM, selected at Phase-2 entry by the SPEC-14 \S 9 experiment) has: no network egress, read-only engine image, tmpfs workspace wiped after each job, CPU/memory/time ceilings mapped to API-REQ-19 limits.}
+\req{HV-REQ-11}{\textbf{Audit logs.} Per request: tenant, timestamp, endpoint, input SHA-256 (the fingerprint only --- never bytes), sizes, engine version, outcome code, duration; retained 90 days; exportable to the tenant on request.}
+\req{HV-REQ-12}{\textbf{Abuse prevention.} Per-tenant and per-IP rate limits; anomaly cutoffs (sustained E\_RESOURCE storms trip a cooldown); oversized bodies rejected before buffering (413 streaming check); no free-tier anonymous uploads in v0.}
+\req{HV-REQ-13}{\textbf{Private-corpus handling.} A tenant flag \texttt{retain\_for\_regression} (default off) implements the SPEC-22 pilot data terms: when on, decks enter the tenant's private regression store (never the public corpus --- CORPUS-REQ-3), encrypted at rest, deleted on contract end.}
+\req{HV-REQ-14}{\textbf{Logging rules.} Service logs follow SPEC-19: structured, content-free (fingerprints, sizes, codes only); a debug bundle for a failed job contains engine outputs only if the tenant opts in per job.}
+
+\section{Edge cases}
+Upload interrupted mid-body (no job created, no bytes retained); duplicate submission of identical bytes (allowed; jobs are independent; idempotency via client-supplied \texttt{Idempotency-Key} honored 24\,h); worker OOM-killed (job failed with E\_RESOURCE semantics; sandbox recycled); result fetched after expiry (410 + regenerate-by-resubmit guidance); tenant deletion request (all jobs, results, audit-content pointers purged $\leq$72\,h; audit \emph{metadata} retained per HV-REQ-11 legal basis).
+
+\section{Security}
+Threats and the test matrix are SPEC-14's (\S 8--9 there): hostile decks (engine hardening), tenant crossover (isolation tests), SSRF (no egress), key theft (hashing/rotation), queue poisoning (per-tenant FIFO). Pen-test before first paying tenant is a Phase-2 exit requirement (plan).
+
+\section{Performance}
+Sync verify p95 target: engine time + $\leq$300\,ms service overhead (\pending, measured at Phase-2 MVP; owner service eng); autoscaling policy documented before GA; cold sandbox start $\leq$2\,s target.
+
+\section{Test plan}
+Contract tests per endpoint (incl.\ the full HTTP error mapping); parity CI (HV-REQ-6): same decks local vs hosted byte-equal reports; isolation red-team suite (job A cannot read job B's tmpfs/results across tenants --- fixture attack jobs); retention verification (automated sweep asserts deletion deadlines); rate-limit and idempotency tests; chaos: kill workers mid-job (job fails cleanly, retries per policy, no orphan data). \textbf{Acceptance (Phase-2 exit):} parity green; isolation suite green; retention sweep green; pen-test findings at severity high resolved.
+
+\section{Traceability}
+HV-INV-1/2 $\rightarrow$ D3 open-core + D21; HV-REQ-3/4/13 $\rightarrow$ Part IV pilot data terms + SPEC-22; HV-REQ-7/10 $\rightarrow$ SPEC-14; endpoints $\rightarrow$ SPEC-07/API-REQ-25. Open questions: sandbox mechanism (registered); multi-region residency; usage metering granularity for pricing experiments (SPEC-22).
+
+% ================= v1.9 EXPANSION =================
+\section{Endpoint reference (expanded, normative)}
+Every endpoint below: bearer auth (\texttt{Authorization: Bearer xn\_live\_...} or \texttt{xn\_test\_...}); TLS 1.2+; request ids echoed as \texttt{X-Xn-Request-Id}; all errors are the Appendix~D catalog rendered as the API-REQ-27 error record with an added \texttt{http\_status} field; all timestamps RFC 3339 UTC.
+
+\subsection{POST /v1/verify (synchronous)}
+\textbf{Request.} \texttt{Content-Type: application/zip} raw deck bytes, or \texttt{multipart/form-data} with parts \texttt{document} (required), \texttt{font:*} and \texttt{reference:*} attachments (API-REQ-28 grammar), and \texttt{options} (JSON part). Size $\leq$ the sync cap (tier default 25\,MB); above it the response is \texttt{413} with \texttt{details.suggestion:"use /v1/jobs"}.
+\begin{lstlisting}
+POST /v1/verify?schema=report-0.1 HTTP/1.1
+Authorization: Bearer xn_live_k1...
+Content-Type: multipart/form-data; boundary=B
+
+--B
+Content-Disposition: form-data; name="document"; filename="deck.pptx"
+Content-Type: application/zip
+<bytes>
+--B
+Content-Disposition: form-data; name="options"
+Content-Type: application/json
+
+{"raster": true, "tolerances_version": "1"}
+--B--
+\end{lstlisting}
+\textbf{Response 200} \texttt{application/json}: the SPEC-06 report, unmodified --- the hosted tier never rewrites, filters, or re-scores engine output (HV-INV parity; byte-equal to local CLI \texttt{--json} for identical inputs and engine version, asserted by parity CI).
+\textbf{Failure examples.} \texttt{422} + \texttt{\{code:13, name:"E\_ENCRYPTED", stage:"open.container", message:"encrypted OOXML (CFB envelope)", details:\{remedy:"remove password protection and resubmit"\}\}}; \texttt{413} + \texttt{\{code:4, name:"E\_RESOURCE", details:\{limit:"sync\_max\_bytes", observed:31457280, max:26214400\}\}}.
+
+\subsection{POST /v1/render}
+Query: \texttt{slide} (0-based, required for sync), \texttt{scale} (decimal string, default \texttt{"1.0"}), \texttt{thumbnail\_max\_edge} (px, mutually exclusive with \texttt{scale}). Response 200 \texttt{image/png} + headers \texttt{X-Xn-Engine-Version}, \texttt{X-Xn-Slide-Count}, \texttt{X-Xn-Frame-Hash} (SHA-256 of the PNG bytes --- the determinism handle). \texttt{E\_RANGE} $\rightarrow$ 422 with \texttt{details.slide\_count}.
+
+\subsection{POST /v1/jobs (asynchronous)}
+Body: multipart as above plus \texttt{job} JSON part: \texttt{\{"op":"verify"|"render\_all"|"serialize\_check", "options":\{...\}, "retain\_for\_regression": false, "callback\_url": null\}}. Response \texttt{202}:
+\begin{lstlisting}
+{"job_id":"jb_9f2c...","state":"queued","created":"2026-07-22T14:03:11Z",
+ "estimate_hint":null,"result_url":null}
+\end{lstlisting}
+\texttt{estimate\_hint} is null until queue telemetry exists (never fabricated; OBS-REQ-5). \texttt{callback\_url}, if set, receives at-least-once POSTs on terminal states with HMAC signature header \texttt{X-Xn-Signature} (key = tenant webhook secret; retries 5$\times$ exponential, then dead-lettered to the audit log).
+
+\subsection{GET /v1/jobs/\{id\}}
+\texttt{200}: \texttt{\{job\_id, state, created, started, finished, result\_url, error\}} where \texttt{state} $\in$ \texttt{queued|running|succeeded|failed|cancelled|expired}. \texttt{result\_url} is a tenant-bound, single-audience, expiring URL (default 24\,h, tenant-configurable down to 1\,h); fetching it requires no bearer (supports pipeline handoff) but embeds an unguessable 256-bit capability and is bound to the tenant's result store. \texttt{DELETE /v1/jobs/\{id\}}: cancels if non-terminal (maps to engine epoch cancellation within one poll bound); always deletes stored inputs/results (idempotent; \texttt{204}).
+
+\subsection{GET /v1/schemas/\{kind\}, GET /v1/version, GET /v1/limits}
+\texttt{schemas}: kinds \texttt{report|error|modelview|ir|changeset|loss|options|job}; content-addressed ETags; immutable per version. \texttt{version}: engine semver, API major/minor, schema versions, \texttt{coverage\_version}, \texttt{tolerances\_version}. \texttt{limits}: the caller's effective limit set (tier defaults $\times$ tenant overrides) --- machine-readable so integrators never hard-code caps.
+
+\section{Job lifecycle (normative state machine)}
+\begin{center}
+\begin{tabular}{@{}llll@{}}
+\toprule
+From & Event & To & Side effects \\
+\midrule
+--- & POST /v1/jobs accepted & queued & input persisted (encrypted, tenant store); audit \texttt{job.created} \\
+queued & worker lease & running & lease id + deadline recorded; audit \texttt{job.started} \\
+queued & DELETE & cancelled & input deleted; audit \\
+running & engine XN\_OK & succeeded & result persisted; result\_url minted; input deleted unless \texttt{retain\_for\_regression} \\
+running & engine E\_* & failed & error record persisted; input deleted (same rule); audit \texttt{job.failed} \\
+running & DELETE & cancelled & epoch cancel; bounded wait; artifacts deleted \\
+running & lease expiry (worker death) & queued & retry count++; at 2 retries $\rightarrow$ failed \texttt{E\_INTERNAL} + \texttt{details.reason:"worker\_lost"} \\
+succeeded/failed & retention window end & expired & results deleted; audit \texttt{job.expired} \\
+\bottomrule
+\end{tabular}
+\end{center}
+Retries never relax limits (SEC posture); a job that kills two workers is a suspect input, quarantined for offline analysis under the tenant's retention terms, flagged in the abuse ledger.
+
+\section{Queue behavior \& fairness}
+Per-tenant FIFO sub-queues; global scheduler = weighted round-robin over tenants with in-flight cap per tenant (default 4) and burst credit (token bucket: rate = tier requests/min, burst = 2$\times$rate). No tenant can starve another regardless of submission rate (HV-REQ-12); the scheduler is work-conserving. Priority classes: \texttt{interactive} (sync endpoints reserve worker headroom, target reserve 20\% \pending{} tune in Phase 2 load tests) vs \texttt{batch} (jobs). Queue depth and age per tenant are exported metrics (OBS-REQ-5); the only user-visible ordering promise is per-tenant FIFO within a priority class.
+
+\section{Worker isolation (normative properties, mechanism per Phase-2 experiment)}
+Each job runs in a single-use sandbox with: no network egress (verified by a canary probe in CI chaos runs); read-only engine image; job input mounted read-only; writable scratch wiped by sandbox destruction; memory/CPU/time rlimits from the tenant's limit set; no shared filesystem or cache between jobs; worker identity rotated per job. The isolation acceptance suite (SEC-REQ-10) runs attack jobs asserting: cross-job file probe fails, egress probe fails, resource-bomb is killed at the rlimit with \texttt{E\_RESOURCE} not worker death, scratch from job N is unreadable in job N+1. Mechanism selection (\pending, Phase-2 registered experiment): candidates microVM vs container+gVisor-class vs process-jail; decision rule = weakest mechanism that passes the acceptance suite with $<$15\% latency overhead on the reference corpus; owner: security reviewer.
+
+\section{Retention, deletion, private corpus}
+Default: inputs deleted at terminal state; results at result-URL expiry; nothing survives 24\,h without an explicit tenant setting. \texttt{retain\_for\_regression:true} moves input+report into the tenant's private regression store (HV-REQ-13): encrypted, tenant-scoped keys, listable and deletable via \texttt{GET/DELETE /v1/corpus} (per-item and bulk), never readable by other tenants, never entering shared caches or the public corpus (CORPUS-REQ-3), never used for anything but that tenant's replays. Deletion: hard-delete within 72\,h including backups rotation (HV-REQ-3); a deletion receipt (\texttt{deletion\_id}, completion timestamp) is written to the audit log and retrievable. Verified-deletion test: chaos suite creates/deletes fixtures and asserts absence in every store + backup snapshot after the window.
+
+\section{Audit log (tenant-facing)}
+Append-only, 90-day retention (HV-REQ-11), content-free (names sizes, hashes, ids --- never deck content): events \texttt{auth.key\_used}, \texttt{job.*}, \texttt{result.fetched}, \texttt{corpus.item\_added/deleted}, \texttt{deletion.completed}, \texttt{limit.rejected}, \texttt{abuse.flagged}. \texttt{GET /v1/audit?since=...} pages newest-first. Example row:
+\begin{lstlisting}
+{"ts":"2026-07-22T14:07:02Z","event":"result.fetched",
+ "job_id":"jb_9f2c...","request_id":"rq_77aa...",
+ "actor":"result_url","ip_hash":"h:ab12...","bytes":184223}
+\end{lstlisting}
+
+\section{Abuse prevention}
+Layered: (1) authn edge --- key hashing at rest, rotation without downtime (two active generations), automatic disable on leak-list match; (2) rate limits per key and per tenant (429 + \texttt{Retry-After}); (3) anomaly cutoffs --- submission-rate spikes, systematic limit probing (many E\_RESOURCE in sequence), worker-killing inputs $\Rightarrow$ soft-lock the key (only \texttt{GET} allowed) + operator page; (4) content ceilings tighter than local defaults (HV-REQ-2); (5) result-URL brute-force alarms (404-rate per prefix). Every cutoff is reversible by support and visible to the tenant in the audit log --- silent throttling is prohibited (honesty posture applies to operations too).
+
+\section{Hosted security test matrix (standing)}
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Suite & Asserts & Cadence \\
+\midrule
+isolation red-team & the 4 sandbox properties above & per release + weekly \\
+authz matrix & every endpoint $\times$ \{no key, wrong tenant key, expired key, result-URL\} & per release \\
+retention sweep & deletion windows + receipts + backup absence & weekly chaos \\
+parity & hosted report bytes $\equiv$ local CLI bytes, 50-deck sample & per release \\
+limit matrix & each limit: accept at cap, reject over, correct code+details & per release \\
+webhook & HMAC verify, retry, dead-letter & per release \\
+TLS/config & protocol floor, HSTS, cipher policy & weekly scan \\
+\bottomrule
+\end{tabular}
+\end{center}
+All rows are release gates for the hosted tier only; the engine ships independently (D20 tiering).
+
+\section{API description (condensed OpenAPI-style listing)}
+The service ships \texttt{openapi.yaml}; the review-surface condensation:
+\begin{lstlisting}
+paths:
+  /v1/verify:
+    post: {auth: bearer, body: zip|multipart, query: [schema],
+           200: report-0.1, 4xx/5xx: error-0.1+http_status,
+           limits: sync_max_bytes}
+  /v1/render:
+    post: {auth: bearer, query: [slide!, scale|thumbnail_max_edge],
+           200: image/png (+X-Xn-Frame-Hash), errors: catalog}
+  /v1/jobs:
+    post: {auth: bearer, body: multipart(document, job, fonts*, refs*),
+           202: job-0.1, callbacks: hmac-signed}
+    get:  {auth: bearer, query: [state?, page?], 200: job-list}
+  /v1/jobs/{id}:
+    get:    {auth: bearer, 200: job-0.1}
+    delete: {auth: bearer, 204: cancel+delete, idempotent: true}
+  /v1/corpus:
+    get:    {auth: bearer, 200: corpus-item list (tenant-scoped)}
+  /v1/corpus/{id}:
+    delete: {auth: bearer, 204: hard-delete receipt in audit}
+  /v1/audit:
+    get: {auth: bearer, query: [since], 200: ndjson page}
+  /v1/schemas/{kind}: {get: public, etag: content-addressed}
+  /v1/version:  {get: public}
+  /v1/limits:   {get: bearer, 200: effective-limits}
+components:
+  securitySchemes: {bearer: {type: http, scheme: bearer}}
+  headers: [X-Xn-Request-Id, X-Xn-Engine-Version, Retry-After]
+conventions:
+  errors: Appendix-D records + http_status; 429 carries Retry-After;
+  pagination: opaque cursors; timestamps: RFC3339 UTC;
+  idempotency: POST /v1/jobs accepts Idempotency-Key (24h window)
+\end{lstlisting}
+The YAML is CI-validated against the deployed router's route table (the hosted analog of the C-header golden) --- endpoint drift between docs and service is a build failure, not a support ticket.
+
+\section{Idempotency \& retry semantics (client contract)}
+\texttt{Idempotency-Key} on job creation: same key + same body hash within 24h returns the original job (200, not 202 --- the replay marker header \texttt{X-Xn-Idempotent-Replay: true} distinguishes); same key + different body is 409 (the client has a bug; the service refuses to guess). Client retry guidance (documented, not enforced): retry 429/503 with the server's \texttt{Retry-After}; never retry 4xx validation errors; treat 5xx + \texttt{E\_INTERNAL} as retryable once, then bundle-and-report. Webhook consumers must be idempotent by \texttt{job\_id} (at-least-once delivery, stated plainly).
+
+\section{OpenAPI skeleton (hosted-0.1 excerpt)}
+The service ships a full OpenAPI document at \texttt{GET /v1/openapi.json} (content-addressed ETag, immutable per version); the review-surface excerpt:
+\begin{lstlisting}
+openapi: 3.1.0
+info: { title: Xenon Hosted API, version: "0.1" }
+paths:
+  /v1/verify:
+    post:
+      requestBody: { content: {
+        application/zip: { schema: { type: string, format: binary } },
+        multipart/form-data: { schema:
+          { $ref: "#/components/schemas/MultipartVerify" } } } }
+      responses:
+        "200": { content: { application/json:
+                 { schema: { $ref: "report-0.1.schema.json" } } } }
+        "413": { $ref: "#/components/responses/EngineError" }
+        "422": { $ref: "#/components/responses/EngineError" }
+  /v1/jobs:
+    post: { responses: { "202": { content: { application/json:
+             { schema: { $ref: "#/components/schemas/Job" } } } } } }
+  /v1/jobs/{id}:
+    get:    { responses: { "200": { $ref: "#/components/schemas/Job" } } }
+    delete: { responses: { "204": { description: cancelled+deleted } } }
+components:
+  responses:
+    EngineError: { content: { application/json:
+      { schema: { $ref: "error-0.1.schema.json" } } } }
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+security: [ { bearer: [] } ]
+\end{lstlisting}
+Rule: the OpenAPI document is \emph{generated} from the service's route table + the shipped engine schemas (the registry-diff pattern again) --- a hand-edited OpenAPI file would be a second source of truth, which this program does not allow.
+
+\section{Tenant \& key lifecycle}
+Tenant creation issues: a tenant id, an initial live key + test key (test keys hit an isolated environment with synthetic quotas; test-key results carry \texttt{"environment":"test"} in the audit log --- never intermixed). Key operations (\texttt{/v1/keys}): create (scoped: full / verify-only / read-results-only), rotate (two-generation overlap window, tenant-set 1--72\,h; both valid during overlap; audit rows name the generation used), disable (immediate; in-flight jobs complete), delete (after disable only). Scopes are enforced at the route layer and covered by the authz matrix suite (every endpoint $\times$ every scope). Key material: shown once at creation, stored hashed (argon2id-class), prefix-searchable (\texttt{xn\_live\_k1...} prefixes are non-secret routing hints). Compromise flow: disable + rotate + audit export for the exposure window --- documented in the tenant-facing security page, because a provider that makes incident response easy is part of the product (SEC posture as UX).
+
+\section{Result store design (tenant data plane)}
+Layout: per-tenant logical store (prefix isolation at minimum, per-tenant keys always); objects: \texttt{jobs/\{id\}/input} (deleted at terminal state), \texttt{jobs/\{id\}/result}, \texttt{corpus/\{item\}/\{deck,report\}}, \texttt{audit/\{month\}.ndjson}. Every object: tenant-scoped encryption key (KMS-class), content-hash name component (integrity check on read), and a \emph{deletion ledger} entry at write time carrying its scheduled deletion --- deletion is planned at creation, not discovered by a sweeper (the sweeper enforces the ledger; the ledger is the promise; \texttt{retention\_overdue} measures ledger-vs-reality). Result-URL serving: a thin gateway exchanging the capability token for a single object read; no listing, no ranging beyond the object, audit row per fetch. Backups: same encryption, same deletion ledger (backup rotation is part of the 72\,h hard-delete math, HV-REQ-3 --- a backup regime incompatible with the deletion promise would be a design rejection, stated so infrastructure choices inherit the constraint).
+
+\section{Deployment \& rollout (service change management)}
+Engine bumps in the hosted tier follow: deploy to the canary pool (5\% of workers) $\rightarrow$ the parity harness runs the 50-deck sample against \emph{both} pools continuously $\rightarrow$ canary-vs-stable report divergence beyond declared changes (engine changelog's golden revs) freezes rollout automatically $\rightarrow$ full rollout only after 24\,h clean canary. Service-code deploys: blue-green with the job queue drained per color (jobs are single-worker and short; draining beats migration); result-store and audit schemas migrate additively only (the API's additive discipline applied to internals --- destructive migrations require a maintenance window, which requires the status page, which requires honesty about it). Engine version is per-job recorded (audit + result envelope) --- during rollout windows, tenants see mixed versions labeled truthfully rather than a fictional single version; pipelines that pin (\texttt{X-Xn-Require-Engine} header, 409 on mismatch) get determinism across the window at the cost of availability during it, their choice, documented.
+
+\section{Status page \& SLO definitions}
+Published SLOs (the ones the status page measures, with definitions --- an SLO without a measurement definition is marketing): API availability (5xx rate on authenticated requests, excluding 4xx and excluding jobs' \emph{engine} failures --- E\_* results are successful API operations, the distinction integrators need spelled); job latency (queue-entry to terminal, percentiles per size class); deletion timeliness (the retention SLO surfaced publicly --- \texttt{retention\_overdue} as a public number, because a privacy promise measured privately is half a promise). Incidents: status page entries follow the postmortem-summary discipline (what, impact, duration, fix, prevention) --- the App H incident culture, tenant-facing.
+
+\section{Audit export format}
+\texttt{GET /v1/audit/export?from=..\&to=..}: NDJSON stream of the tenant's rows (the same event schema as the paged endpoint), plus a trailing integrity record: \texttt{\{"event":"\_export\_summary","rows":N,"sha256":"...","from":...,"to":...\}} --- the hash covers the preceding bytes, so an export archived by the tenant is self-verifying (dispute-resolution design: both sides can prove what an export contained without trusting each other's storage). Exports are themselves audit events (\texttt{audit.exported} with row-range --- watching the watchers, turtle-limited by the event not including its own export). Retention interaction: an export does not extend the 90-day window (the window is a privacy bound, not a convenience bound); tenants wanting longer keep their exports --- stated in the docs where the retention number is, because the question is always asked in the same breath.
+
+\section{Request anatomy (one sync verify, traced through the service)}
+The lifecycle of \texttt{POST /v1/verify}, service-side, so operators and integrators share a mental model: edge (TLS, tenant key resolve, scope check, rate-bucket debit --- 429 exits here with Retry-After); intake (size gate against the sync ceiling --- 413 with the jobs-endpoint hint in details; content-length lies get caught by the streaming counter); sandbox lease (a warm sandbox from the pool or a cold spawn --- the pool-hit ratio is a capacity metric; the lease binds job id, tenant, limits profile); engine run (the CLI-equivalent invocation inside the sandbox; stdout captured as the result; the engine's own cancellation wired to the request's deadline --- client disconnect cancels via the same epoch path, no orphaned work); result write (store + deletion-ledger row) --- for sync, the response streams as the store write completes (the write is not skipped for sync: crash-after-respond must not lose the audit trail's referent); audit append (request row with timing decomposition per stage above --- the service's own trace vocabulary mirrors the engine's stage discipline); sandbox disposition (single-use: torn down; the teardown latency is why the pool exists). Every stage's latency is a labeled histogram; the anatomy \emph{is} the dashboard's row order --- docs and dashboards drawn from one list, the stage-tree discipline at the service layer.
+
+\section{Job size classes (the queue's fairness unit)}
+Jobs classify at intake by input bytes: S ($\leq$5\,MB), M ($\leq$25\,MB), L ($\leq$100\,MB), XL ($\leq$512\,MB, jobs-endpoint only) --- classes drive per-tenant concurrency slots (fairness is per-class round-robin so one tenant's XL batch can't starve everyone's S traffic --- the scheduling rule stated because ``my small jobs are stuck behind someone's export'' is the multi-tenant complaint the design pre-empts), the latency SLO buckets (the status page's percentiles are per-class --- a blended P95 across S and XL is a number that informs no one), and the deadline defaults (wall-clock scales by class from the 120\,s base). Class boundaries are profile constants (SPEC-14 discipline; the rejection at each boundary names \texttt{max\_sync\_bytes}-family keys); re-classing a running job is impossible by construction (class binds at intake with the audit row) --- the boring sentence that closes a billing-dispute category before it opens.

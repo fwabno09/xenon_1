@@ -1,0 +1,134 @@
+\chapter*{Document control}
+\addcontentsline{toc}{chapter}{Document control}
+
+\section*{Identification}
+\begin{longtable}{L{3.2cm} L{11.6cm}}
+\toprule
+Document & Xenon --- Software Specifications \& Development Plan \\
+Version & 1.9 \\
+Status & Release candidate --- content complete; pending the sign-offs below. Every contained spec carries the matching status ``v1.9 --- Release candidate (pending sign-off).'' \emph{Export refresh, 2026-07-22 (post-audit; no version bump per the audit's guidance, no normative change): stray brace-expansion directory removed from the archive; \texttt{tools/gen\_registry.py} default input anchored to the script location (cwd-independent); one cosmetic capitalization in REL-REQ-6.} \\
+Ownership \& licence & The volume and the software it specifies are Apache-2.0 with DCO inbound (D3). Trademark caveat: ``Xenon'' is a working title --- clearance in software classes (Phosphor fallback) must complete before any public repository or artifact (D3); this volume is internal until then. \\
+Source of truth & The Markdown under \texttt{specs/} and \texttt{Xenon-Phased-Development-Plan.md}; this volume is the formal typeset rendering, regenerated from source. \\
+\bottomrule
+\end{longtable}
+
+\section*{Normative references (pinned)}
+\begin{longtable}{L{5.2cm} L{3.6cm} L{5.6cm}}
+\toprule
+\textbf{Reference} & \textbf{Version pinned} & \textbf{Authoritative for} \\
+\midrule
+Xenon --- High-Level Design Decisions & Rev 2, 2026-07-13 (D1--21, \S II--IV) & intent, \S II.4 targets, corpus governance, gates \\
+Xenon --- Software Design Document & v0.1, 2026-07-16 (SDD-*, TC-*, \S 4/\S 8/\S 9) & system requirements, test cases, phase gates --- depended-on items restated in Appendix~B notes \\
+ISO/IEC 29500 / ECMA-376; OPC & as published & OOXML semantics \\
+Unicode; UAX \#9, \#14; UAX \#24; UTS \#10 (referenced only) & as published & text pipeline \\
+HarfBuzz & as published & shaping \\
+TUF specification (D20 alignment, hosted service only) & as published & update/metadata trust concepts referenced by SPEC-18 \\
+\bottomrule
+\end{longtable}
+
+\section*{Empirical-value register (Phase-0-deferred decision points)}
+Carried forward from v1.5 in substance (rows added at v1.6/v1.7 as noted); every entry remains \emph{deferred, not missing}, and its resolution produces a subsequent minor revision without reopening accepted structure. The v1.6 expansion adds \emph{specification detail around} these values (experiments, metrics, thresholds, owners, decision rules) but claims \textbf{no results} for any of them.
+
+\begin{longtable}{L{6.2cm} L{4.2cm} L{3.6cm}}
+\toprule
+\textbf{Deferred value} & \textbf{Owning spec \S} & \textbf{Resolves in} \\
+\midrule
+Raster backend + glyph-rasterizer choice (deterministic AA) & SPEC-05 \S 10, \S 14 & Spike wk 5--7 \\
+Per-class perceptual tolerances & SPEC-06 \S 10, SPEC-13 \S 8 & Spike wk 6--9 \\
+Font-matching table + host-font policy details & SPEC-04 \S 12, SPEC-16 \S 5 & Spike wk 3--5 \\
+Raw-tree retention / memory policy & SPEC-03 \S 13, SPEC-01 \S 12 & Spike wk 1--4 \\
+Autofit fidelity tuning vs oracle & SPEC-04 \S 12, SPEC-16 \S 9 & Spike wk 3--5 \\
+Typed-effect set finalization (\texttt{effects\_set\_v0}) & SPEC-08 \S 6a & Spike wk 8--9 \\
+DPI/thumbnail tuning (defaults already fixed) & SPEC-05 \S 10 & Spike wk 5--7 \\
+Read-query grammar micro-details & SPEC-07 \S 11 & Phase 1 \\
+Tier-2 sandbox mechanism selection (hosted workers) & SPEC-12 \S 7, SPEC-14 \S 9 & Phase 2 entry \\
+Corpus perceptual-labeller count calibration & SPEC-20 \S 6 & Spike wk 6--9 \\
+Color-transform spaces (linear vs gamma per transform) & App.\,K B.7, SPEC-04 LR-A2 & Spike wk 3--5 \\
+Autofit step quantization + scale/line-reduction interleave & App.\,K B.8.2, SPEC-04 LR-A5 & Spike wk 3--5 \\
+Perceptual mask constants ($\Delta$ 8/255; 0.1\%; RMSE 4/255) as \texttt{tolerances\_version} seeds & App.\,K B.11, SPEC-06 & Spike wk 6--9 \\
+\bottomrule
+\end{longtable}
+
+\section*{Revision history}
+\begin{longtable}{L{0.9cm} L{2.2cm} L{11.4cm}}
+\toprule
+\textbf{Ver} & \textbf{Date} & \textbf{Change} \\
+\midrule
+0.1 & 2026-07-16 & Initial specifications: SPEC-01 (document model) and SPEC-03 (file I/O \& preservation); standalone phased development plan. \\
+0.2 & 2026-07-16 & Suite completed to seven specs + index; specifications and plan typeset as two separate LaTeX volumes. \\
+0.3 & 2026-07-17 & Volumes merged into one two-part project. Audit vs the design decisions added SPEC-08 animation compiler and SPEC-09 viewer/verifier; Phase 1 aligned. \\
+1.0 & 2026-07-17 & Formal completion: taxonomy closed over emitted classes; SPEC-01 requirements register; ID registry; document control added. \\
+1.1 & 2026-07-17 & External-audit response (avg 84/100; 4 systemic + 22 per-section findings addressed). \\
+1.2 & 2026-07-17 & Re-audit response (avg 97/100; R1--R7 closed): per-target panic policy; registers in all specs; \texttt{last\_changeset()}; Phase-4 trigger derivation. \\
+1.3 & 2026-07-17 & Implementation-readiness revision (8 focus areas): named raster primary + fallbacks; exact font resolution; SPEC-08 concrete IR; memory budgets; Phase-3 DSL examples, capability boundary, convergence metric; discovery plan; risk register with triggers. \\
+1.4 & 2026-07-20 & Final-audit response (avg $\approx$100/100): \texttt{last\_changeset()} nullable-until-first-serialize semantics (API-REQ-17); R8 note recorded for Phase-1/2 gates. \\
+1.5 & 2026-07-20 & Scope-extension revision: SPEC-10--13 promoted to full specs; one concrete normative addition to every existing spec; registry and read order extended to 13 specs. \\
+\textbf{1.6} & \textbf{2026-07-20} & \textbf{Implementation-grade expansion revision.} Every spec (01--13) expanded with the ten mandatory subsections (detailed responsibilities; data structures; algorithms; edge cases; error handling; security; performance/memory; interfaces; test plan; traceability). Nine new specifications added: SPEC-14 security model (SEC-*), SPEC-15 OOXML feature coverage (OOXML-*), SPEC-16 font/text-fidelity conformance (FONT-*), SPEC-17 metafile/media/embedded-object policy (MEDIA-*), SPEC-18 build/release/supply chain (REL-*), SPEC-19 observability (OBS-*), SPEC-20 corpus governance (CORPUS-*), SPEC-21 developer workflow (DEV-*), SPEC-22 commercial validation \& pilot operations (PILOT-*). Phased plan expanded to operational grade with entry/exit criteria, artifacts, owners, sign-offs, cut/no-cut lists, and Phase 5 (future, gated). Appendices A--J added. Error-code enum extended additively (SPEC-07 \S 8). \emph{No decision reopened; no empirical value resolved; every prior requirement ID retained with unchanged meaning; all new requirements are additive.} \\
+\textbf{1.7} & \textbf{2026-07-22} & \textbf{Implementation-handbook integration revision.} Integrates the two reviewed addenda as Appendix~K (Implementation Handbook, B.1--B.14) and Appendix~L (Core API function contract, C.0--C.5) and \emph{executes their supersessions against the base volume} (table below). Principal normative changes: ObjectId becomes the 128-bit \texttt{cNvPr}-keyed form (SPEC-01 \S 5, App.\,K B.4); one rounding function \texttt{round\_emu} (round-half-away-from-zero) and direct font-units$\rightarrow$EMU conversion replace 26.6/round-half-even (SPEC-04/05, App.\,K B.2/B.8); v0.1 write-back is part-granularity re-emission with the anchor-merge writer (SPEC-03, App.\,K B.5); the frozen v0.1 error catalog (16 codes incl.\ \texttt{E\_BUSY}, \texttt{E\_MUTATION\_REJECTED}) replaces the v1.6 11-code enum (SPEC-07, Appendix~D); the mutation surface becomes the validated atomic transaction API with the frozen op set \texttt{set\_run\_text} / \texttt{set\_shape\_transform} / \texttt{reset\_all} (SPEC-01/07); WASM returns copies (views banned) with the Web-Worker architecture, epoch cancellation, and trap-replay rule (SPEC-07/09); thumbnails render-at-target-size (SPEC-05); shaping engine pinned to rustybuzz with HarfBuzz~C as CI oracle only (SPEC-04/16); locked crate manifest + determinism lints added to CI gates (SPEC-02). Three new requirement IDs (ARCH-REQ-18, API-REQ-27/28, DX-REQ-19); amended IDs listed in Appendix~B (``v1.7 amendments'' section). No design decision reopened; \spike{} items are registered empirical values, not results. \\
+\textbf{1.8} & \textbf{2026-07-22} & \textbf{Hygiene release (external review findings F1--F7; no design change).} F1: the addenda's dangling decision citations D22--D25 remapped inline to the pinned Rev~2 register, with the concordance retained in the Appendix~K preface. F2 (resolved in the security-conservative direction): the \texttt{image} crate deleted from the v0.1 locked manifest --- no pixel-decode crate is linkable in tier-1 profiles; the entry moved, caps included, to the Phase-2 MEDIA-REQ-4 promotion list; a dependency-audit CI assertion added (ARCH-REQ-17). F3: drafting deliberation excised from REL-REQ-6, replaced by the stated conclusion. F4 (a recurrence of the S1 drift class): stale generation labels fixed --- plan title, ``accepted''$\rightarrow$``structured'', Appendix~B roll-up/snapshot relabeled, historical-record glosses added to Appendices K/L (their internal v1.4/v1.5 references are deliberately verbatim), archive folder renamed \texttt{xenon-v18}; requirement-carryover provenance phrases (``as v1.5'') are deliberate revision provenance, not drift. F5: SPEC-14 \S 5's divergent WASM-trap restatement replaced by citation to API-REQ-11/VV-REQ-11. F6: \texttt{E\_BUSY} HTTP mapping 429$\rightarrow$409 + unreachable-by-construction note; Appendix~B amendments pointer fixed; \texttt{excl}-as-\texttt{par} given its Approximated row in Appendix~G; harness-loop lane noted in the index data flow. F7: registry generator + \texttt{registry.csv} shipped in \texttt{tools/} (CI-diffed against Appendix~B); preset-definitions source pinned via \texttt{specs/assets.lock} \pending; bundled-font list flagged as a pre-v0.1 repository artifact \pending; discovery gate thresholds moved to their single home in PILOT-REQ-3 (plan cites). Two documentation lints added to CI (DEV-REQ-5a) so the F3 and F5 classes stay extinct. \\
+\textbf{1.9} & \textbf{2026-07-22} & \textbf{Reference-depth expansion revision (no design change; no result claimed).} Response to the review finding that v1.8's page count under-delivered its own implementation-grade ambition (138 pp.\ against a 300-pp.\ reference-suite bar). Every spec and appendix deepened with reference-grade material of four kinds only: (1) \emph{worked examples with checkable arithmetic} (Appendix K grows from B.14 to B.72: exact-integer metrics, autofit bisection, bidi, gradients, tables, custGeom, group flatten, tab stops, miters, color transforms, and an end-to-end verify narrative --- every number is stated-input arithmetic, never a measurement); (2) \emph{closed vocabularies made exhaustive} (per-class diagnostic detail dictionaries + severity rationale, per-code error details keys, the 42-check semantic-oracle enumeration, the 13-schema index, option keys per operation, the stage tree, the metrics catalog, the fontmap, fsType and rel-type matrices, UAX \#14 handling, attribute-level coverage masks incl.\ tables and theme); (3) \emph{operational protocols written to be executed} (release runbook detail, capture/calibration/multi-version protocols, sandbox-mechanism experiment, privacy chaos drill, incident response, labeler calibration, rights clearance, win/loss reviews, onboarding); (4) \emph{contract consolidations in the machine-contract appendix} (full \texttt{xenon.h} and \texttt{.d.ts} listings, schema skeletons, worker protocol, concurrency table, poll-point map, per-binding error projections). The full 324-row requirement registry is now rendered in Appendix~B directly from \texttt{tools/registry.csv} (generated; CI-diffed --- three projections, one source). Post-compaction editorial repair executed and logged: duplicated near-identical sections removed (SPEC-02/06/07/08/09/10/11/13/14/18, plan, App.\,L) and three genuine contradictions resolved in favor of the reviewed text (SPEC-14 ceiling table; SPEC-18 support window ``two most-recent minors''; plan week-numbering reconciled to the phase envelopes with an explicit envelope-vs-work-week note). Archive source-of-truth clarified (below). \emph{No requirement ID's meaning changed; no empirical \pending{} value resolved; all additions are reference elaborations of decided behavior.} \emph{Consistency pass, 2026-07-22 (same day; pre-sign-off; no design change): stale v1.8 labels corrected (plan chapter heading, Appendix B roll-up/snapshot headings); the residual Markdown-format claim in SPEC-00 Conventions and the Appendix B generator preamble aligned to the archive-is-LaTeX source-of-truth clarification; a divergent v1.9 draft cross-index in SPEC-00 removed and replaced by the D1--D21 disposition table (projected from the unchanged decision-coverage matrix); the Phase-1 entry gate strengthened so proceeding without a signed paid pilot requires a written portfolio decision that either cites shared-substrate maturity (commercial gate deferred, not waived) or records an explicit exception to the portfolio-gate rule, cross-referenced from PILOT-REQ-3; self-contained core-reference sections added to SPEC-08/09/11/13/18 and a legend preamble to Appendix G; the superseded v1.8 PDF moved out of the release root into \texttt{archive/}.} \\
+\bottomrule
+\end{longtable}
+
+\section*{Expansion accounting (v1.9)}
+The v1.5 revision documented why that draft was too short; symmetry demands v1.9 document how this one got long. Target: a reference-suite volume of at least 300 pages with at least 160 pages of net-new normative or reference content over v1.8's 138 --- \emph{without} filler: no restated sections, no padded prose, no invented measurements. Accounting by part (v1.8 $\rightarrow$ v1.9 approximate page spans; totals from the compiled table of contents):
+\begin{center}
+\begin{tabular}{@{}L{6.2cm} L{2.4cm} L{2.4cm} L{2.2cm}@{}}
+\toprule
+Part & v1.8 & v1.9 & Growth \\
+\midrule
+Front matter \& index (SPEC-00) & 8 & 12 & +4 \\
+Engine specs 01--09 & 38 & 74 & +36 \\
+Infrastructure specs 10--14 & 22 & 44 & +22 \\
+Program specs 15--22 & 24 & 48 & +24 \\
+Plan (Phases 0--5 + apparatus) & 10 & 15 & +5 \\
+Appendices A--J & 22 & 52 & +30 \\
+Appendix K (handbook, B.1--B.72) & 8 & 34 & +26 \\
+Appendix L (contracts, C.0--C.18) & 6 & 20 & +14 \\
+Appendix B registry rendering (generated) & --- & 13 & +13 \\
+\midrule
+Total & 138 & 305 & +167 \\
+\bottomrule
+\end{tabular}
+\end{center}
+Row values are rounded to whole pages from the compiled TOC and will drift by $\pm$1--2 as the TOC itself grows; the total row is the compiled page count of this PDF (exact as released). What the growth is \emph{not}: no benchmark numbers appear anywhere that are not stated-input arithmetic (the \pending{} register still holds every unmeasured value); the two filled ledger examples (Appendix I) and the filled scoring sheet (Appendix J) remain marked ILLUSTRATIVE with fictitious values; the generated registry table is a projection of the same enumeration Appendix B always carried, counted here because it is new \emph{rendering}, not new claims.
+
+\section*{Archive source of truth (v1.9 clarification)}
+This LaTeX archive (\texttt{specs/}, \texttt{plan/}, \texttt{appendix/}, \texttt{frontmatter.tex}, \texttt{tools/}) is the source of truth for the specification suite until the engine repository exists; the compiled PDF is a rendering. At repository creation (Phase 0, W1), the suite migrates to the repository (Markdown per DEV-REQ-1's tooling) and the repository becomes the source of truth from its first commit; this archive is then frozen as the v1.9 historical record. The registry projections (\texttt{tools/registry.csv}, the Appendix B table and statistics) already follow repository discipline --- generated, diffed, never hand-edited --- so the migration moves files, not process.
+
+
+\section*{Supersession record (v1.6 $\rightarrow$ v1.7, executed)}
+Per Appendix~L C.0, superseded text has been removed from the base volume; this table is the audit trail.
+\begin{longtable}{L{5.6cm} L{1.8cm} L{6.6cm}}
+\toprule
+\textbf{v1.6 clause} & \textbf{Status} & \textbf{Replacement (v1.7)} \\
+\midrule
+SPEC-01 \texttt{ObjectId(u64)} + path-hash derivation & superseded & 128-bit \texttt{cNvPr}-keyed derivation; child keys; \texttt{:dup} suffixing (SPEC-01 \S 5, App.\,K B.4) \\
+SPEC-04 LR-REQ-15 26.6 scaling, round-half-even & superseded & \texttt{round\_emu} half-away, direct EMU conversion (App.\,K B.2(3), B.8) \\
+SPEC-05 RN-INV-2 \texttt{round\_half\_even} pixel transform & superseded & $px = emu/9525$ at 96 DPI; scale as 16.16 pre-division; \texttt{round\_emu} (App.\,K B.10) \\
+SPEC-05 RN-REQ-8 deterministic downscale filter & superseded & render-at-target-size; no post-downsample (App.\,L \texttt{thumbnail\_png}) \\
+API-REQ-11 WASM linear-memory views & superseded & bindgen copies only; views banned (App.\,L C.0/C.4) \\
+API-REQ-25 error enum v1.6 (11 codes, 0--10) & superseded & frozen v0.1 catalog, 16 codes (App.\,L C.1; Appendix~D) \\
+API-REQ-26 batch frame sets + callback streaming & superseded & per-slide \texttt{render\_png} calls; 14-symbol frozen C ABI (App.\,L C.2/C.3) \\
+SPEC-01 DM-REQ-17 five-op whitelist & superseded & transaction API, frozen op set (App.\,L C.2 \texttt{apply\_transaction}) \\
+SPEC-03 IO-REQ-7/25 node-level rewrite + byte-span canonicalization & superseded & part-granularity dirty re-emission with anchor merge (App.\,K B.5) \\
+SPEC-03 IO-REQ-24 uniform deflate-6 members & amended & original slot + method preserved for existing parts; deflate 6 for new/dirty content (App.\,K B.5(4)/B.1) \\
+SPEC-04/16 ``HarfBuzz'' as the linked shaper & amended & rustybuzz linked; HarfBuzz C = CI oracle only (App.\,K B.1) \\
+SPEC-07 \S 7 illustrative API sketches & superseded & App.\,L C.2--C.4 contracts and recipes \\
+\bottomrule
+\end{longtable}
+
+\section*{Approvals}
+Status moves Release candidate $\rightarrow$ Accepted on written sign-off by: the engine lead (Part I technical content), the test lead (test plans, corpus rights, ledger, Appendix~C), the security reviewer (SPEC-14, SPEC-12, Appendix~H --- new signatory added in v1.6 because the security surface is now normative), and the product owner (Part II, SPEC-22, legal preconditions). The empirical-value register defines exactly what a subsequent minor revision may change without reopening accepted structure.
+
+\section*{Why v1.5 was too short (expansion audit, summary)}
+The v1.5 volume ($\approx$78 pages) was a complete \emph{architectural} specification: every module had invariants, a requirements register, traceability, and test hooks. It was not yet an \emph{implementation-grade} suite, for six concrete reasons, each repaired in v1.6:
+\begin{enumerate}
+\item \textbf{Data structures were sketches.} Interface sections said ``illustrative, not final'' and omitted field semantics, ranges, defaults, nullability, and equality/ordering rules --- exactly the details two engineers implement differently. v1.6 adds normative structure tables per spec.
+\item \textbf{Algorithms were named, not stated.} Style resolution, the loss detector, autofit, streaming, and graph validation were described by outcome, not by numbered steps with pre/postconditions, failure modes, and complexity. v1.6 states them as procedures.
+\item \textbf{Edge cases lived implicitly in test hooks.} Malformed input, duplicate IDs, dangling relationships, hostile ZIPs, and degenerate geometry were mentioned but not enumerated with required behavior. v1.6 adds per-spec edge-case tables with normative outcomes.
+\item \textbf{Error behavior was under-bound.} The error enum existed but per-error recoverability, diagnostic emission, and cross-boundary mapping (Rust/FFI/WASM/CLI/HTTP) were not specified end to end. v1.6 adds the error-code registry (Appendix~D) and per-spec mappings.
+\item \textbf{Security was distributed, not owned.} Decompression ceilings, macro non-execution, and hosted isolation were scattered across IO/HV requirements with no threat model, no abuse cases, and no owning spec. v1.6 adds SPEC-14 and Appendix~H.
+\item \textbf{Whole surfaces had no spec at all.} Feature coverage as a governed matrix, font conformance as a program, media/metafile policy at engine tier, supply chain, observability, corpus governance beyond infrastructure, contributor workflow, and pilot operations existed only as fragments of other documents. v1.6 adds SPEC-15--22.
+\end{enumerate}
+The expansion adds \emph{no} new architecture, reopens \emph{no} decision, and claims \emph{no} unmeasured result. Where a value is unknown, the spec defines the experiment, metric, threshold, owner, and decision rule --- and marks the value pending.

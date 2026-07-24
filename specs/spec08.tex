@@ -1,0 +1,124 @@
+\chapter{SPEC-08 --- Animation Compiler}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine \; \textbf{Traces to:} D12 (compiler tier 1 / player tier 3), D2, D21. Module M8 \texttt{xenon-anim}: parse \texttt{p:timing} into a validated, versioned timeline IR --- never play it.
+
+\section{Detailed responsibilities}
+\textbf{Owns:} timing-tree parse; target resolution to ObjectIds; time normalization (ms); trigger-edge normalization; typed-vs-opaque classification against \texttt{effects\_set\_v0}/\texttt{transitions\_set\_v0}; IR serialization + \texttt{ir\_version}. \textbf{Must not own:} playback, interpolation, iteration expansion (player tier; AC-REQ-7 boundary), raw-XML preservation (sidecar does it regardless --- AC-INV-2). \textbf{Consumes:} \texttt{\&DocumentModel}. \textbf{Emits:} \texttt{Vec<TimelineIR>} + diagnostics. \textbf{Invariants:} AC-INV-1..4. \textbf{Dependents:} SPEC-07 \texttt{timeline()}; SPEC-10 IR determinism; the future player.
+
+\section{Invariants \& design}
+AC-INV-1..4 and AC-REQ-1..9 as v1.5 in full: parse containers/behaviors/conditions; resolve targets (unresolvable $\Rightarrow$ \texttt{broken-reference} + opaque node); normalize times to ms with document order preserved; classify support (outside the set $\Rightarrow$ opaque + \texttt{unsupported-feature}); output serializable IR with \texttt{ir\_version}; transitions compiled (common set typed, else opaque); text iteration recorded as declaration \texttt{iterate\{unit, interval\}}, never expanded; containers/condition edges with the normative trigger-normalization table; media triggers $\Rightarrow$ \texttt{requires\_media\_runtime} + \texttt{media\_deps}; AC-REQ-5a concrete IR example (unchanged). Typed sets and the tier-boundary table as v1.5 \S 6a. \textbf{v1.7 (App.\,K B.12, normative):} the XML$\rightarrow$IR mapping table (\texttt{p:par/seq/excl} containers --- \texttt{excl} treated as \texttt{par} in v0.1 + \texttt{unsupported-feature}; \texttt{cTn@dur} with \texttt{indefinite} media/interaction-gated; \texttt{stCondLst/cond@delay} + \texttt{@evt} to the trigger enum; \texttt{repeatCount} in 1000ths; behaviors \texttt{set/anim/animEffect/animMotion/animRot/animScale/animClr} with effect class from \texttt{@filter} or element kind; targets via \texttt{spTgt@spid} through the B.4 \texttt{cNvPr} identity; \texttt{attrNameLst}/\texttt{tavLst} keyframes with \texttt{tm} in 1000ths of dur) and the single depth-first flattening pass with time accumulation (\texttt{assign(node, t0)}: Par = start + max child span; Seq = sequential accumulation; Behavior = emit at start, return start + dur) are the normative compilation procedure.
+
+\section{IR full schema (normative)}
+Appendix E \S 3 carries the JSON Schema; summary of the objects:
+\begin{longtable}{L{3.0cm} L{10.8cm}}
+\toprule
+\textbf{Object} & \textbf{Fields (types; constraints)} \\
+\midrule
+TimelineIR & \texttt{ir\_version} (semver string); \texttt{slide} (u32); \texttt{transition?} (Transition); \texttt{nodes[]}; \texttt{edges[]}; \texttt{media\_deps[]} (part names) \\
+Node (kind=seq/par) & \texttt{id} (string, unique per slide, "n"+ordinal --- deterministic); \texttt{trigger?} (Edge); \texttt{children[]} (ids; ordered) \\
+Node (kind=effect) & \texttt{effect} (enum of the typed set); \texttt{class} (entrance/emphasis/exit); \texttt{target\{object\_id\}}; \texttt{duration\_ms} (u32 $\leq$ 86{,}400{,}000); \texttt{delay\_ms?}; \texttt{dir?} (8-way); \texttt{iterate?\{unit: paragraph|word|grapheme, interval\_ms\}}; \texttt{repeat?\{count|until\_next\_click\}}; \texttt{autoreverse?} (bool) \\
+Node (kind=opaque) & \texttt{reason} (string, prefixed \texttt{unsupported-effect:} or \texttt{broken-target:}); \texttt{source\{part, path\}} --- no raw XML in the IR (content stays in the sidecar) \\
+Edge & \texttt{\{edge:"on\_click"\} | \{from, relation: with-previous|after-previous|on-begin|on-end, delay\_ms?\}}; \texttt{from} resolves to a node id or the edge compiles opaque \\
+Transition & \texttt{kind} (none/cut/fade/push/wipe/split); \texttt{dir?}; \texttt{duration\_ms}; \texttt{advance\{on\_click: bool, after\_ms?\}} \\
+\bottomrule
+\end{longtable}
+\req{AC-REQ-10}{\textbf{Ordering rules.} Node ids are assigned by a deterministic pre-order walk of the authored timing tree; \texttt{nodes[]} serializes in id order; \texttt{edges[]} in (from, to) order; \texttt{media\_deps[]} sorted lexicographically --- byte-stable serialization (AC-INV-1, DET-REQ-3).}
+\req{AC-REQ-11}{\textbf{Timing normalization rules.} \texttt{indefinite} durations map to \texttt{repeat.until\_next\_click}; negative delays clamp to 0 + \texttt{invalid-value} info; percentage-of-parent times resolve against the parent's normalized duration where defined, else compile opaque; clock values beyond 24\,h clamp + diagnostic.}
+
+\section{Edge cases (normative outcomes)}
+\begin{longtable}{L{5.8cm} L{5.6cm} L{2.4cm}}
+\toprule
+\textbf{Case} & \textbf{Behavior} & \textbf{Ref} \\
+\midrule
+Empty \texttt{p:timing} & IR with no nodes; no diagnostics & --- \\
+Trigger referencing later node & edge compiled; forward reference legal & AC-REQ-8 \\
+Trigger referencing missing node & opaque edge + unsupported-feature & table \\
+Effect on deleted shape & broken-reference with the unresolved key in detail; node opaque & AC-REQ-2 \\
+Nested seq 40 deep & compiled; depth ceiling 256 (SEC-REQ-7) beyond $\Rightarrow$ subtree opaque + invalid-structure & --- \\
+\texttt{spiral} exotic effect & opaque + unsupported-feature; round-trip byte-identical & AC-TC-2 \\
+Paragraph iteration on shape without text & declaration retained; player-tier concern; info diagnostic & AC-REQ-7 \\
+Media trigger to absent part & broken-reference; \texttt{media\_deps} still lists the name & AC-REQ-9 \\
+Transition on only some slides & per-slide \texttt{transition} present/absent accordingly & AC-REQ-6 \\
+\bottomrule
+\end{longtable}
+
+\section{Error handling, security, performance}
+Compilation never fails the open (problems are diagnostics); fatal only via shared resource ceilings (E\_RESOURCE). No new parsing surface beyond the already-hardened XML layer. Complexity $O(\text{timing nodes})$; IR memory $\leq 2\times$ timing-XML size target (\pending, Spike wk 8--9, owner engine lead; breach revises the register).
+
+\section{Interfaces}
+Rust as v1.5 (\texttt{compile\_animations}); read access via SPEC-07 \texttt{timeline(slide)}; CLI \texttt{xenon timeline deck.pptx --slide 3 --json}.
+
+\section{Test plan}
+AC-TC-1..6 as v1.5 (typed IR on injected corpus --- Hard; exotic effect opaque + byte-identical round trip --- Hard; broken target with correct ObjectId; iteration declaration not expanded; media deps populated; 100$\times$3-platform identical serialized IR --- Hard), plus: unit vectors for AC-REQ-11 normalizations; property test: shuffled attribute order in source XML $\Rightarrow$ identical IR bytes; golden IR JSON for the AC-REQ-5a example; fuzz over timing trees (SPEC-14 target list) $\Rightarrow$ never panic, always classify. \textbf{Acceptance:} the three Hard rows green; IR schema 0.1-pinned consumer parses all 0.1.x.
+
+\section{Requirements register \& traceability}
+AC-INV-1..4, AC-REQ-1..9 as v1.5; new AC-REQ-10/11 (\S 3). Traceability: whole spec $\rightarrow$ D12 tier split; AC-INV-2 $\rightarrow$ D2 + zero-silent-loss Hard; AC-REQ-2/4 $\rightarrow$ D21/SPEC-06 classes; AC-INV-1 $\rightarrow$ determinism Hard; AC-INV-4 $\rightarrow$ D21 versioning. Open questions as v1.5 (final typed set; IR shape vs player prototype; animation fixture sourcing).
+
+% ================= v1.9 EXPANSION =================
+\section{Complete node mapping table (B.12 normative form)}
+\begin{center}
+\begin{tabular}{@{}L{3.6cm}L{5.0cm}L{4.4cm}@{}}
+\toprule
+Source (p:timing) & IR node & Notes / lossy marks \\
+\midrule
+\texttt{p:par} & \texttt{\{"t":"par", ch:[...]\}} & --- \\
+\texttt{p:seq} & \texttt{\{"t":"seq", ch:[...]\}} & \texttt{prevCondLst/nextCondLst} recorded as raw conditions \\
+\texttt{p:excl} & \texttt{par} + \texttt{approx:"excl\_as\_par"} & diagnostic per instance (App.\,G row) \\
+\texttt{p:anim} & \texttt{anim\{attr, from, to, by\}} & attribute names normalized to the documented set; unknown attr = raw + approx mark \\
+\texttt{p:animEffect} & \texttt{effect\{filter, transition\}} & filter string preserved verbatim \\
+\texttt{p:animMotion} & \texttt{motion\{path\}} & path string preserved; not parsed in v0.1 (declared) \\
+\texttt{p:animRot/animScale} & \texttt{rot/scale} nodes & 60000ths / percent-thousandths kept integer \\
+\texttt{p:set} & \texttt{set\{attr, to\}} & --- \\
+\texttt{p:cmd} & \texttt{cmd\{type, cmd\}} & verbatim; playback semantics out of scope \\
+\texttt{p:audio/p:video} & \texttt{media\{object\_id\}} & target by ObjectId; media itself per SPEC-17 \\
+\texttt{cTn@dur="indefinite"} & \texttt{dur:"indefinite"} & string form, never a sentinel number (AC-REQ-4) \\
+\texttt{cTn@repeatCount} & \texttt{repeat\{count\_x1000\}} & thousandths integer; \texttt{"indefinite"} as string \\
+delays/conditions & \texttt{cond\{evt, delay\_ms\}} & clock values parsed to ms integers; unparseable = raw + diagnostic \\
+\texttt{spTgt/@spid} & \texttt{target:ObjectId} & broken target $\Rightarrow$ node kept + broken-reference (AC-REQ-2) \\
+\texttt{p:tgtEl/inkTgt etc.} & raw-preserved & unmodeled target kinds: raw + approx mark \\
+\bottomrule
+\end{tabular}
+\end{center}
+The table is exhaustive over elements observed in the corpus; unlisted timing elements take the generic raw-preserve path with \texttt{approx:"unmapped\_element"} --- the IR can always say what it didn't understand (AC-REQ-3's contract).
+
+\section{Worked IR example}
+Source (abridged): click-triggered sequence, fade then fly-in on the same shape.
+\begin{lstlisting}
+{"ir_version":"0.1","slide":2,
+ "root":{"t":"seq","id":"t01","trigger":{"evt":"onClick"},
+  "ch":[
+   {"t":"par","id":"t02","ch":[
+     {"t":"effect","id":"t03","target":"a3f0...","dur_ms":500,
+      "effect":{"transition":"in","filter":"fade"}}]},
+   {"t":"par","id":"t04","ch":[
+     {"t":"anim","id":"t05","target":"a3f0...","dur_ms":750,
+      "attr":"ppt_x","from":"raw:#ppt_x-0.25","to":"raw:#ppt_x",
+      "approx":["calc_expr_raw"]}]}]},
+ "diagnostics":[]}
+\end{lstlisting}
+Notes: node ids \texttt{tNN} are deterministic pre-order ordinals (AC-REQ-10); the motion \texttt{from} keeps PowerPoint's calc-expression raw with an approx mark rather than pretending to evaluate it --- consumers get the string and the honesty flag.
+
+
+\section{Trigger \& condition mapping (expanded)}
+\begin{center}
+\begin{tabular}{@{}L{4.4cm}L{4.2cm}L{4.0cm}@{}}
+\toprule
+OOXML condition & IR trigger & Notes \\
+\midrule
+\texttt{cond@delay="N"} & \texttt{\{on:"auto", delay\_ms:N\}} & delay alone = after-previous \\
+\texttt{cond@delay="indefinite"} & \texttt{\{on:"click"\}} & the click-to-advance encoding \\
+\texttt{cond/tgtEl + evt="onClick"} & \texttt{\{on:"click\_target", target:id\}} & interactive trigger; target resolved or diagnosed \\
+\texttt{evt="onBegin"/"onEnd" + tn="id"} & \texttt{\{on:"node\_begin"|"node\_end", node:irId\}} & tn resolves via the deterministic id map; dangling = diagnostic + \texttt{node:null} \\
+\texttt{evt="onPrev"/"onNext"} & \texttt{\{on:"nav\_prev"|"nav\_next"\}} & sequence navigation \\
+\texttt{p:seq@prevCondLst/nextCondLst} & group-level \texttt{nav\_triggers} & attached to the seq group, not children \\
+repeat + end conditions & \texttt{\{repeat\_x1000, end:trigger?\}} & \texttt{endSync} recorded verbatim (consumer semantics) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Consumer contract restated: the IR is a faithful \emph{structure}; playback semantics (what ``click'' does in a viewer) are consumer-defined --- the IR's job is that two consumers reading the same IR agree on the tree, targets, and trigger kinds, byte-for-byte (deterministic ids make IR diffs meaningful across engine versions, which is the actual product feature here: animation regression testing for deck pipelines).
+
+\section{IR consumer guidance (a player skeleton, informative)}
+For consumers building playback (the viewer doesn't; agents evaluating ``what animates'' don't need to) --- the shape of a conforming player, so the IR's design intent is legible: a scheduler walking the tree with a clock: \texttt{par} children start together; \texttt{seq} children chain on prior completion; triggers gate starts (click triggers park the walk at the node until the host delivers the interaction event --- the IR says \emph{what} gates, the host owns input); per-\texttt{anim} nodes interpolate their attr over dur with calcmode (discrete/linear per node); \texttt{indefinite} durations resolve by their end conditions or host navigation. What the IR deliberately does \emph{not} give a player: attribute application semantics (what \texttt{"style.opacity"} means on a shape is renderer territory), easing beyond calcmode (preserved strings carry the rest), and media clock sync (media nodes name targets; A/V transport is entirely host-side). The skeleton paragraph exists because ``is the IR enough to build playback'' is a roadmap question with a factual answer: yes for structure and timing, no for rendering semantics --- and the boundary is drawn where AC-REQ-1's fidelity-of-structure promise ends.
+
+\section{Self-contained core reference (v1.9)}
+So this spec stands alone for implementation: \textbf{IR envelope fields} --- \texttt{\{ir\_version:"0.1", slide, root, diagnostics[], requires\_media\_runtime:bool, media\_deps[]\}}; nodes carry \texttt{\{id, mode|kind, dur\_ms|null, repeat\_x1000|null, trigger?, children[]\}} with behavior nodes adding \texttt{\{attr, from/to/by, calcmode, target\}}. \textbf{Deterministic node ids (AC-REQ-10, restated in full):} an id is the node's \emph{path} in the timing tree --- \texttt{t\{slide\}.\{child-index chain\}} (e.g.\ \texttt{t0.0.2.1}), assigned during the single depth-first compilation pass; consequences an implementer needs: ids are stable under edits to \emph{other} subtrees (sibling indices don't shift when a cousin changes), renumber only within an edited subtree, and are identical across platforms because child order is document order and the pass is single-threaded by construction. \textbf{The flattening pass, restated:} \texttt{assign(node, t0)} returns the node's span end --- Par: \texttt{max} over children of \texttt{assign(child, t0 + child.delay)}; Seq: fold \texttt{t = assign(child, t)}; Behavior: emit at \texttt{t0}, return \texttt{t0 + dur}; \texttt{indefinite} propagates as null and never participates in \texttt{max}/folds numerically (null-absorbing, so a click-gated child doesn't corrupt sibling arithmetic). \textbf{Target resolution:} \texttt{spTgt@spid} $\rightarrow$ slide shape table $\rightarrow$ ObjectId; failure emits the broken-reference diagnostic \emph{into the IR's own diagnostics array} with \texttt{target:null} on the node --- the IR never omits a node it parsed. Appendix K B.12 remains the full mapping table of record for element-by-element cases; nothing in it contradicts this section, and an implementer can build the compiler skeleton from this page plus the table.

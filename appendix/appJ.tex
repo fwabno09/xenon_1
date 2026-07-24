@@ -1,0 +1,176 @@
+\chapter{Customer Discovery \& Pilot Templates}
+
+Operational instruments for SPEC-22, restating Part IV's script and rubric verbatim-in-substance so the field materials and the spec cannot drift.
+
+\section{J.1 --- Interview script (30 minutes)}
+\textbf{Setup (2 min).} ``We're researching how teams that generate or process PowerPoint files programmatically deal with rendering and layout problems. Nothing to sell today --- I want to understand how this works for you.''
+
+\textbf{Pain discovery (10 min).}
+\begin{enumerate}
+\item Walk me through what happens after your system generates a deck. Who sees it first?
+\item When did a generated/processed deck last look wrong --- broken layout, overflowing text, wrong fonts? What happened?
+\item How did you find out? (Before or after the customer/exec saw it?)
+\item How often does that class of problem occur? (per week / month / release)
+\item What does one incident cost --- time, escalation, reputation? Who pays that cost?
+\end{enumerate}
+\textbf{Current solution (8 min).}
+\begin{enumerate}\setcounter{enumi}{5}
+\item What do you do today to catch these? (manual review? screenshots? nothing?)
+\item What have you tried that didn't work? Why not?
+\item If you use LibreOffice/Aspose/Syncfusion/PowerPoint automation --- what's the gap?
+\end{enumerate}
+\textbf{Urgency \& buying (8 min).}
+\begin{enumerate}\setcounter{enumi}{8}
+\item Is fixing this on anyone's roadmap or budget this year?
+\item Who would decide to buy a tool here? What's the approval path and typical range?
+\item If a service could verify every deck before it ships and tell your pipeline exactly what to fix --- machine-readable --- what would that be worth per month?
+\end{enumerate}
+\textbf{Close (2 min).} ``Would you send us 10 representative decks? We'll return a fidelity + diagnostics report at no cost --- it helps us calibrate and shows you what we see.'' (Consent + NDA-light terms, J.4.) Record everything in the ledger within 48\,h (PILOT-REQ-1).
+
+\section{J.2 --- Scoring rubric (0--3 per axis; max 15)}
+\begin{longtable}{L{2.6cm} L{2.6cm} L{2.8cm} L{2.8cm} L{2.8cm}}
+\toprule
+\textbf{Axis} & \textbf{0} & \textbf{1} & \textbf{2} & \textbf{3} \\
+\midrule
+Pain & none/hypothetical & annoyance, rare & recurring, measurable cost & recent incident with named cost/escalation \\
+Urgency & ``interesting'' & backlog someday & this year's roadmap & actively seeking now \\
+Budget & none exists & could find some & range identified & owner + range confirmed \\
+Buying process & unknown/blocked & long procurement & known path & interviewee can approve or champion \\
+Fit (persona) & no match & adjacent & matches a UP persona & matches a BP economic buyer \\
+\bottomrule
+\end{longtable}
+Qualified $\geq$8; strong interest $\geq$11 \emph{plus} a volunteered concrete next step (decks sent, pilot conversation, intro to buyer). Scores are evidence, not vibes: each axis cites a quote or fact in the ledger row.
+
+\section{J.3 --- Paid pilot mini-SOW skeleton (6--8 weeks)}
+\textbf{Parties / term / fee.} Nominal fee \emph{(amount per pricing experiment --- recorded, PILOT-REQ-9)}; term 6--8 weeks; named contacts both sides (partner: one integration engineer + business owner).
+\textbf{Scope.} (1) Integrate \texttt{verify} (API or hosted) into partner's generation pipeline for \emph{[named pipeline]}; (2) baseline: partner supplies a labelled sample of recently-shipped defective decks; (3) measurement: catch-rate on the baseline; repair-loop reduction on live traffic; latency in the partner environment; (4) weekly 30-min review with the open-issue list (PILOT-REQ-10).
+\textbf{Success criteria (pre-agreed, PILOT-REQ-6).} $\geq$70\% catch-rate on the labelled baseline; $\geq$50\% broken-slide reduction; latency within the agreed budget; at completion, a conversion conversation within 30 days (PILOT-REQ-8).
+\textbf{Data handling.} The J.4 terms, quoted verbatim, are part of this SOW (PILOT-REQ-7).
+\textbf{Out of scope.} Feature development beyond the published roadmap; exclusivity; claims of PowerPoint pixel-identity (DX-INV-5 --- we verify geometry/semantics/structure and report honestly).
+\textbf{Exit.} Either party may end with 1 week's notice; data deletion per terms regardless of exit reason.
+
+\section{J.4 --- Data-handling terms (NDA-light; used for the wedge and pilots)}
+(1) Decks you send are used solely to produce your reports and, if you enable it, your private regression runs (HV-REQ-13). (2) They are never added to any shared or public corpus, never used to train anything, and never shown outside the engagement team, without separate written consent (CORPUS-REQ-3). (3) Storage: encrypted at rest, per-tenant isolated; retention: processed-and-deleted within \emph{[24\,h default / negotiated]}, or retained only under your \texttt{retain\_for\_regression} flag. (4) Deletion on request within 72\,h, verified (HV-REQ-3). (5) Access is logged; you may request the log (HV-REQ-11). (6) You warrant you may share the decks; we don't inspect content beyond automated processing and engagement-team debugging. (7) Mutual confidentiality over the engagement's findings; publication of aggregate results only with both parties' consent (PILOT-REQ-12).
+
+\section{J.5 --- Pilot agreement checklist (run before signature)}
+Named integration engineer confirmed \; \textperiodcentered \; economic buyer engaged (BP persona identified) \; \textperiodcentered \; labelled baseline sample feasible \; \textperiodcentered \; success criteria numbers agreed in writing \; \textperiodcentered \; environment/latency budget stated \; \textperiodcentered \; data terms accepted (or partner-environment deployment chosen) \; \textperiodcentered \; fee + conversion-conversation date set \; \textperiodcentered \; legal review of SOW complete (Phase-0 exit item) \; \textperiodcentered \; ledger row created.
+
+\section{J.6 --- Success rubric at pilot close}
+\begin{longtable}{L{4.4cm} L{4.6cm} L{4.4cm}}
+\toprule
+\textbf{Outcome} & \textbf{Definition} & \textbf{Consequence} \\
+\midrule
+Converted & criteria met; paid contract signed $\leq$30 days & reference-ability conversation; case-study consent (PILOT-REQ-12) \\
+Met-but-declined & criteria met; no conversion & the key failure signal: \S III.3 review + pricing/positioning analysis (PILOT-REQ-8) \\
+Missed-technical & a criterion failed on our side & defect/coverage analysis $\rightarrow$ SPEC-15/06 proposals (PILOT-REQ-11); re-run offer if fixed within term \\
+Missed-structural & partner couldn't integrate/staff & partner-profile learning; counts against segment, not product \\
+\bottomrule
+\end{longtable}
+
+\section{J.7 --- Scoring sheet (field form)}
+Per interview, one sheet, filed with the ledger row:
+\begin{lstlisting}
+Account: ____________  Interviewee/role: ____________  Date: ______
+Axis scores (0-3) + the quote/fact that justifies each:
+  Pain:    _  evidence: ______________________________________
+  Urgency: _  evidence: ______________________________________
+  Budget:  _  evidence: ______________________________________
+  Buying:  _  evidence: ______________________________________
+  Fit:     _  evidence: ______________________________________
+Total: __/15   Qualified (>=8)? __   Strong (>=11 + step)? __
+Volunteered next step (verbatim): _____________________________
+Decks offered? __  Terms sent? __  Ledger row id: _____________
+\end{lstlisting}
+An axis score without its evidence line is invalid (rubric rule); the ledger tool rejects the row.
+
+\section{J.8 --- Follow-up email templates}
+The four field templates (post-interview, report delivery, pilot proposal cover, met-but-declined) are normative in SPEC-22 \S follow-up templates; this appendix carries them by reference to prevent drift (single-home rule). Local adaptation is allowed for voice, prohibited for substance: the honesty lines (coverage listed honestly; ``if we miss on our side, the report will say so'') are not editable --- they are the product's positioning.
+
+\section{J.9 --- Pilot weekly-review agenda (fixed form)}
+(1) Criteria dashboard (catch-rate to date, repair-loop delta, latency percentiles --- partner-measured where possible); (2) open issues by age with dispositions; (3) disputed findings review (label-definition evidence; recorded); (4) integration next step + owner; (5) risks to the 30-day conversion conversation. Time-boxed 30 minutes; notes to the ledger same day.
+
+\section{J.10 --- Pilot SOW (full template text)}
+\begin{lstlisting}
+STATEMENT OF WORK -- Xenon Verification Pilot
+Parties: [Vendor] and [Partner].  Term: [6-8] weeks from kickoff.
+Fee: [amount], invoiced [50/50 kickoff/completion].
+
+1. Scope. Vendor provides: engine binaries [versions pinned at
+   kickoff]; integration support [<=N hrs/wk]; hosted tenant
+   [if applicable] under the Data Terms below.
+   Partner provides: labelled baseline set [>=200 slides];
+   staging traffic access; a named technical owner.
+
+2. Success criteria (measured jointly, defined at kickoff):
+   a. Catch-rate >= 70% of defects in the labelled baseline
+      at tolerances v[N], measured by [joint review].
+   b. Broken-slide rate reduction >= 50% on [staging pipeline]
+      over the final [2] weeks vs the kickoff baseline window.
+   c. P95 verify latency <= [partner budget] on [profile].
+   Criteria misses are reported as misses. No renegotiation
+   of definitions after kickoff; amendments require both
+   signatures and are appended, never edited in place.
+
+3. Data terms. Partner decks: processed only for this pilot;
+   retention [default: deleted at term end + 72h]; never enter
+   any shared corpus; minimized synthetic re-creations may be
+   proposed for Vendor's regression suite, each requiring
+   Partner's written approval per fixture. Audit log available
+   on request. Subprocessors: [list or none].
+
+4. Support. Shared channel; first-response 1 business day;
+   weekly 30-min review (fixed agenda, J.9).
+
+5. Conversion. Within 30 days of term end the parties meet to
+   decide: convert [terms sheet attached], extend [once, <=4
+   weeks], or conclude. Criteria-met + no-convert triggers the
+   honest-exit interview (J.8 template) -- contractually light,
+   deliberately: the pilot's job is evidence, not lock-in.
+
+6. IP. Engine remains Vendor's [Apache-2.0 core + commercial
+   terms for hosted]. Partner's decks and labels remain
+   Partner's. Aggregate, de-identified findings may inform
+   Vendor's public roadmap; publishable claims require J.8's
+   claims-review consent flow.
+\end{lstlisting}
+Bracketed fields are the negotiable surface; everything unbracketed is standard --- a pilot that needs the unbracketed text changed is flagged to the honesty gate (changed success-criteria semantics are the usual smell).
+
+\section{J.10 --- Pilot SOW template (full text skeleton)}
+The complete section skeleton with normative language; bracketed fields are per-pilot:
+\textbf{1. Parties \& term.} [Partner] and [Company]; [start] to [start+6--8 weeks]; either party may terminate with 7 days' notice (data deletion obligations survive).
+\textbf{2. Scope.} Integration of the Xenon verification engine into [named pipeline stage] for [deck class]; modes in scope: [verify / verify+render / private-corpus regression]; excluded: production write-path edits unless separately agreed (pilot is read/verify-first by default --- edits raise the stakes and the price).
+\textbf{3. Success criteria (measured, pre-agreed).} (a) catch-rate $\geq$ [70]\% on the partner-labelled baseline of [N] decks (label protocol: Appendix J.4 rubric; adjudication by partner with [Company] observing); (b) broken-deck incidents on the pilot traffic segment reduced $\geq$ [50]\% vs the trailing-[4]-week baseline the partner measures; (c) P95 verify latency $\leq$ [X] on partner-representative decks in the partner's environment. Where a criterion cannot be measured for reasons outside both parties' control, it is recorded as unmeasured --- not deemed met.
+\textbf{4. Data handling.} Partner decks remain partner property; processing only for pilot purposes; no partner deck enters any shared corpus; deletion within [7] days of term end with written confirmation; the private-corpus option, if elected, is governed by the hosted terms (HV-REQ-13 semantics) with partner-controlled deletion. Personnel access limited to named engineers [list].
+\textbf{5. Fees.} [Fee] for the term, invoiced [schedule]; fee is for the pilot service and support SLO, not contingent on criteria (the criteria gate the \emph{conversion conversation}, not the invoice --- stated so neither side is tempted to bend measurements).
+\textbf{6. Support.} SPEC-22 support workflow incorporated (SLO: first response 1 business day; weekly review per J.9).
+\textbf{7. Conversion.} Within 30 days of term end, a written go/no-go from the partner; if criteria were met and the answer is no, the met-but-declined follow-up (J.8) is the agreed next step --- the honest-signal clause both sides sign up to.
+\textbf{8. Publicity.} None without separate written consent (PILOT-REQ-12 incorporated).
+
+\section{J.11 --- Interview question bank (supplement to J.1)}
+Beyond the core script, per-segment probes (use at most 3; the interview is 30 minutes):
+\emph{Doc-gen SaaS:} ``Walk me through the last deck-rendering bug that reached a customer --- who found it, how long to fix?''; ``What does your template QA look like when a designer ships a new master?''; ``Which OOXML features do your templates actually use --- do you know?''
+\emph{RevOps/enablement:} ``When reps clone-and-edit decks, what breaks?''; ``Who owns brand compliance and how is it checked today?''
+\emph{BI/reporting:} ``Your PPT export --- hand-rolled XML or a library? What's the maintenance cost been?''; ``What's the worst layout bug your export has shipped?''
+\emph{Agencies:} ``How many hours/week is deck QA across accounts?''; ``What would a machine-readable defect list change about your review workflow?''
+\emph{AI platforms:} ``When your agent emits a deck, what validates it before the user sees it?''; ``What failure rate do you observe, and how do you know?''
+Every probe targets evidence for a scoring axis (J.4) --- a probe that produces no scoreable evidence gets cut from the bank (the bank is versioned with the ledger).
+
+\section{J.12 --- Deck-report data terms (one-pager, full text skeleton)}
+The lightweight terms accompanying the free deck-report wedge (a page, not a contract --- lawyers get involved at pilot stage, deliberately not before):
+``\emph{What you send:} 5--10 representative .pptx files, chosen by you, containing nothing you wouldn't email a vendor. \emph{What we do with them:} run them through our verification engine on isolated infrastructure; produce your report; use aggregate, non-identifying observations (feature frequencies, defect-class counts) to calibrate our engine. \emph{What we never do:} share your files or file contents with anyone; use your slides' text, images, or branding anywhere; add your files to any shared test corpus. \emph{Retention:} files deleted within 14 days of report delivery; written confirmation on request. \emph{If a file triggers an engine bug:} we may create a synthetic re-creation of the triggering \emph{structure} (never your content) for our test suite --- we'll tell you if we do. \emph{Questions or deletion requests:} [contact]. No signature needed; sending files constitutes acceptance of exactly this page.''
+The synthetic-re-creation clause is the honesty-forward version of what every vendor does silently; stating it is both ethical and a selling point with engineering audiences (the segment can smell quiet data hoarding).
+
+\section{J.13 --- Deck-report template (structure of the deliverable)}
+The report the wedge delivers, standardized so quality doesn't depend on who runs it: (1) \emph{cover}: deck count, slide count, engine version, run date, this-report-is-not-a-sales-doc note; (2) \emph{summary table}: per deck --- findings by severity, top classes, fidelity notes; (3) \emph{findings gallery}: the top N findings with slide thumbnails + plain-language explanations (rendered from the machine report; the generator is \texttt{tools/pilot-report}); (4) \emph{coverage honesty page}: what the engine could not assess in their decks (features hit that are P/A/U on the grid, listed with the grid's own language) --- this page is mandatory and unremovable in the generator (the honesty gate applied to marketing artifacts, mechanically); (5) \emph{appendix}: the raw JSON reports, because the audience is engineers and the machine-readable artifact \emph{is} the product being demonstrated.
+
+\section{J.14 --- Scoring worked example (ILLUSTRATIVE)}
+A filled sheet with fictitious content, showing evidence-line discipline (the rubric's teeth): Account: [DocGen SaaS Co] \textperiodcentered\ Role: VP Eng \textperiodcentered\ Pain 3 --- ``we hotfix template regressions weekly; last one reached [large customer]'' \textperiodcentered\ Urgency 2 --- ``it's on the H2 quality OKR'' (OKR presence = 2; active budget line would be 3, per the rubric anchors) \textperiodcentered\ Budget 2 --- ``we pay [vendor] \$X for visual testing today'' (existing spend on the category) \textperiodcentered\ Buying 1 --- ``I'd need my CTO for anything with a data-processing agreement'' (single-approver would be 2+) \textperiodcentered\ Fit 3 --- programmatic pipeline, 4k decks/month, no pixel-parity requirement \textperiodcentered\ Total 11/15, strong-qualified; volunteered next step: ``send the terms, I'll pick ten ugly decks'' (the volunteered-step bonus criterion, met). The counter-example that fails review: ``Pain 3 --- they seemed frustrated'' --- no quotable evidence, score invalid, and the rubric's whole function is making that sentence impossible to file.
+
+\section{J.15 --- Partner-facing security one-pager (skeleton)}
+The pre-sales security summary (the full questionnaire answers derive from it; this page is what engineers actually read): \emph{Architecture}: your files are processed by a memory-safe engine (Rust, \texttt{forbid(unsafe)} outside one audited FFI boundary) inside single-use sandboxes with no network egress; \emph{Isolation}: per-job sandboxes, per-tenant storage and keys, the four tested isolation properties listed with their test cadence (weekly red-team suite --- the tests are named, not vaguely gestured at); \emph{Data handling}: deletion timelines with the receipt mechanism; the audit log you can read; the ``never enters shared corpora'' rule; \emph{Verification}: hosted-vs-local parity is continuously sampled --- the engine you can run yourself is bit-identical to what we run (the auditable-by-construction pitch, which for this audience outperforms certification logos); \emph{Disclosures}: single region at launch; the residual-risk register is public (linking App H) --- ``here is what we have consciously not solved yet'' closes more security reviews than pretending completeness (field-tested claim \pending{} --- track close rates once pilots run; the one-pager's own effectiveness is a measurable). Compliance roadmap (SOC2-class) stated as roadmap with the honest trigger (first partner requiring it funds it).
+
+\section{J.16 --- Reference-check protocol (design-partner diligence, reversed)}
+Before a pilot, \emph{we} get checked too; the protocol for making that easy is a growth asset: the reference kit --- two prior-pilot contacts (with their standing permission, refreshed per use --- reference fatigue is real and burning references is how small vendors die), the security one-pager, the public residual-risk register link, and the ``ask them about'' honesty list (we \emph{suggest} hard questions: ``ask them how the coverage gaps showed up in practice''; ``ask what broke''). Reversed diligence as differentiation: prospects expect reference-management theater; handing them the hard questions signals the evidence culture better than any deck --- and it only works if the answers survive it, which is the point (the practice is a forcing function on pilot quality, aimed at ourselves). Ledger integration: reference uses are logged per contact with cooldown tracking; a reference row also records what the prospect asked --- the questions prospects actually ask are discovery data about what the market fears, fed back into J.15 and the objection scripts quarterly.
+
+\section{J.17 --- Pilot retrospective template (the term-end artifact)}
+The document both parties co-write in the final pilot week, structured so conversion decisions are made on shared facts: (1) \emph{criteria table}: each J.10 \S 3 criterion with its measured value, measurement evidence link, and met/unmet/unmeasured status --- co-signed per row (disagreement on a row is recorded as disagreement, with both readings; an unresolvable row is ``unmeasured'' by definition, and the SOW's deemed-not-met rule applies); (2) \emph{surprises register}: what the pilot found that neither party predicted --- coverage gaps hit, integration friction, workflow effects (the register feeds intake tickets, the pitfalls list, and the J.11 question bank: pilots are the program's best instrument and the retrospective is its readout); (3) \emph{effort actuals}: integration person-days measured vs the champion kit's estimate (the estimate improves or the kit lies); (4) \emph{the conversion page}: the partner's go/no-go with their stated reasons verbatim (J.8's met-but-declined protocol triggers from this page when applicable); (5) \emph{mutual references}: what each party authorizes the other to say (PILOT-REQ-12's consent, gathered while goodwill is warm rather than requested cold months later). The template is two pages filled; the discipline is that it exists at all --- pilots that end in a document convert or decline on evidence, and pilots that end in a feeling just end.

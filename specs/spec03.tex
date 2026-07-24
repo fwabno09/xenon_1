@@ -1,0 +1,248 @@
+\chapter{SPEC-03 --- File I/O \& Preservation}
+
+\textbf{Status:} v1.9 RC \; \textbf{Owner:} engine \; \textbf{Traces to:} D2, D5, D19. Module M1 \texttt{xenon-opc} --- the only module that touches the byte stream.
+
+\section{Detailed responsibilities}
+\textbf{Owns:} ZIP/OPC container open/enumerate; content-type map; relationship graph; original-bytes retention (the serialization authority); namespace-preserving raw XML trees (lazy); the write path (verbatim-unless-changed); the zero-silent-loss detector; container-level resource ceilings; encrypted-envelope detection; format-variant acceptance (IO-REQ-19). \textbf{Must not own:} typed lifting (SPEC-01), any content interpretation, media decoding, package ``repair''. \textbf{Consumes:} byte stream (\texttt{Read+Seek}); ChangeSet from the model choke point. \textbf{Emits:} \texttt{OpcPackage}; serialized bytes; \texttt{LossReport}; input SHA-256 fingerprint (IO-REQ-23); diagnostics. \textbf{Invariants:} IO-INV-1..5. \textbf{Dependents:} SPEC-01 (produces/serializes its model), SPEC-06 (loss counter, relationship graph), SPEC-07 (open/serialize wrappers), SPEC-12 (fingerprint idempotency).
+
+\section{Invariants}
+IO-INV-1 (part-content round-trip), IO-INV-2 (explained differences only), IO-INV-3 (structure preservation), IO-INV-4 (container identity not promised), IO-INV-5 (deterministic writer) --- as v1.5, unchanged.
+
+\section{Detailed data structures}
+\begin{longtable}{L{3.0cm} L{3.2cm} L{2.2cm} L{5.6cm}}
+\toprule
+\textbf{Type.field} & \textbf{Rust type} & \textbf{Default/null} & \textbf{Meaning / range / serialization} \\
+\midrule
+PartName.0 & \texttt{String} & required & normalized OPC name: leading \texttt{/}, no \texttt{.}/\texttt{..} segments, case-preserved, compared case-insensitively per OPC; invalid names rejected at read with diagnostic, stored verbatim in a quarantine list \\
+Part.bytes & \texttt{Bytes} & required & original decompressed content; the serialization authority (IO-REQ-6) \\
+Part.xml & \texttt{OnceCell<RawTree>} & unset & lazily parsed (IO-REQ-13); droppable-after-lift under memory policy (IO-REQ-16) \\
+Part.variant & \texttt{OoxmlVariant} & Transitional & \texttt{Transitional | Strict | NA}; recorded per part (IO-REQ-14/19) \\
+OpcPackage.parts & \texttt{Vec<Part>} & --- & input member order preserved (IO-INV-5) \\
+ContentTypeMap & defaults + overrides & --- & extension$\rightarrow$type + partname$\rightarrow$type; emitted verbatim unless structurally mutated (IO-REQ-8) \\
+RelEdge & \{source, id, type\_uri, target, mode\} & --- & mode $\in$ \{Internal, External\}; external targets never fetched (SEC-REQ-4) \\
+ChangeSet & touch + structure records & empty & (part, node-path) touches; part/rel/content-type add/remove/rename (IO-REQ-22) \\
+LossReport & categorized deltas & --- & dropped/added/renamed parts; content-type changes; rel changes; per-part byte deltas; each mapped-or-unexplained \\
+\bottomrule
+\end{longtable}
+
+\section{OPC package model \& relationship validation}
+IO-REQ-1..3 as v1.5 (ordered parts; graph as navigational spine; dangling rels retained + reported), part-classification table as v1.5, plus:
+
+\subsection{Algorithm IO-A1 --- relationship-graph validation}
+\textbf{Input:} parsed \texttt{[Content\_Types].xml}, package \texttt{.rels}, all per-part rels. \textbf{Steps:}
+\begin{enumerate}
+\item Build edge list preserving file order per rels part (INV-4).
+\item Detect duplicate \texttt{Id} within one rels part $\Rightarrow$ keep both edges, diagnostic \texttt{duplicate-rel-id} warning; resolution uses the first (documented tie-break).
+\item Classify each internal target: resolvable / dangling (target part absent) / self-loop / cross-part cycle (cycles are legal in OPC --- recorded, no diagnostic).
+\item Verify exactly one package-level \texttt{officeDocument} edge; zero $\Rightarrow$ fatal \texttt{E\_MALFORMED\_REQUIRED}; multiple $\Rightarrow$ first in file order + \texttt{invalid-structure} warning.
+\item External-mode targets: record URI verbatim; never dereference (SPEC-14).
+\end{enumerate}
+\textbf{Postconditions:} graph navigable; every anomaly either diagnosed or fatal per \S 9. \textbf{Complexity:} $O(E)$.
+
+\section{Read path (\texttt{parse\_package})}
+Steps 1--6 as v1.5, IO-REQ-4/5 (deterministic parse; malformed part doesn't abort), IO-REQ-21 (ZIP64, data descriptors, duplicate members last-wins + diagnostic, decompression ceilings), plus:
+
+\subsection{Algorithm IO-A2 --- bounded decompression}
+\textbf{Input:} ZIP central directory + configured ceilings \{\texttt{max\_total\_inflated}, \texttt{max\_part\_ratio}, \texttt{max\_parts}\} (defaults: 4\,GiB, 1000:1, 65{,}536; hosted overrides tighter per HV-REQ-2). \textbf{Steps:} (1) sum declared uncompressed sizes; if $>$ ceiling, abort \texttt{E\_RESOURCE} before inflating; (2) inflate each member streaming with a hard counter; counter exceeding declared-size or ratio $\Rightarrow$ abort that member \texttt{E\_RESOURCE} (declared sizes are untrusted); (3) nested-container contents (embedded ZIPs inside parts) are \emph{not} inflated --- they are opaque bytes. \textbf{Failure modes:} hostile bombs terminate in $O(\text{ceiling})$ work. \textbf{Complexity:} $O(\text{output bytes})$, constant memory per member streaming.
+
+\subsection{Algorithm IO-A3 --- encrypted-envelope detection (IO-REQ-20)}
+Before ZIP open: read first 8 bytes; if CFB signature \texttt{D0 CF 11 E0 A1 B1 1A E1}, return \texttt{E\_ENCRYPTED} with detail ``OOXML password encryption (CFB envelope)''; never the confusing ``not a ZIP''. If ZIP signature \texttt{PK\textbackslash x03\textbackslash x04}/\texttt{PK\textbackslash x05\textbackslash x06} absent too $\Rightarrow$ \texttt{E\_NOT\_OPC}.
+
+\section{Write path (\texttt{serialize\_package})}
+IO-REQ-6 (verbatim-unless-changed, part level --- the load-bearing decision) and IO-REQ-8 (content types/rels verbatim unless structural change) as v1.5. \textbf{IO-REQ-7 (amended v1.7; App.\,K B.5).} A part is \emph{clean} or \emph{dirty}; mutation marks the owning part dirty. Clean parts are written back from stored raw bytes --- byte-identical by construction. Dirty parts are re-emitted \emph{in full} by the writer from the model + that part's \texttt{UnknownBag}: unknown children re-inserted at their recorded sibling anchors via the two-stream merge (\texttt{emit\_children}, App.\,K B.5, normative); unknown \emph{attributes} stored per element as a raw ordered list re-emitted after the typed attributes in recorded order; the dirty part's root element carries the \emph{original root's namespace declarations verbatim}, and newly created nodes may only use prefixes declared on that root; anchors referencing a deleted typed sibling degrade to the nearest surviving predecessor (deterministic). Canonical dirty form: UTF-8, declaration as read, prefixes as read from the part root, attribute order as the writer defines. Dirty parts are exempt from byte identity but not from the loss detector. Element-granularity byte splicing is the registered upgrade, \emph{not} v0.1 work. \textbf{IO-REQ-9 (amended):} every existing part, clean or dirty, keeps its original member slot; only genuinely new parts append, in document order. Never round-trip through a DOM (quick-xml raw events only).
+
+\subsection{ZIP writing rules (normative)}
+\req{IO-REQ-24}{\textbf{(amended v1.7)} Writer emits: members in original slot order (IO-REQ-9); \emph{per-part compression method copied from input for preserved parts}; deflate level fixed at 6 for dirty/new content; no data descriptors; ZIP64 iff required; timestamps fixed to 1980-01-01T00:00:00 (IO-INV-4/5); no extra fields except ZIP64 where required; UTF-8 name flag iff non-ASCII.}
+
+\subsection{XML canonicalization policy (dirty parts)}
+\req{IO-REQ-25}{\textbf{(amended v1.7)} The parse must preserve what the dirty-part writer needs to avoid the DOM-normalization trap: \texttt{expand\_empty\_elements=false} so \texttt{<a/>} vs \texttt{<a></a>} is preserved as read; root namespace declarations captured verbatim; unknown nodes/attributes captured as raw bytes with anchors. The dirty-part writer applies the canonical form of IO-REQ-7; no pretty-printing, no namespace normalization of raw fragments, ever. Clean-part byte identity is by construction (raw-byte write-back), which alone satisfies the \S II.4 preservation metric on the unedited round-trip.}
+
+\subsection{Algorithm IO-A4 --- zero-silent-loss detector (\texttt{detect\_losses})}
+\textbf{Input:} input \texttt{OpcPackage}, output bytes, ChangeSet. \textbf{Steps:}
+\begin{enumerate}
+\item Parse output bytes as OPC (must succeed --- else \texttt{InvalidOutput}, release blocker).
+\item Join input/output part sets by normalized name; classify added / dropped / renamed (rename = dropped+added with identical bytes; heuristic recorded, both raw classifications retained).
+\item For common parts: byte-compare content; on difference, record (part, first-diff offset, lengths).
+\item For every delta from steps 2--3: find a covering ChangeSet record (touch on that part, or structure record). Covered $\Rightarrow$ \emph{explained}; else \emph{unexplained}.
+\item Compare content-type map and relationship edge sets; deltas classified likewise.
+\item Emit \texttt{LossReport\{explained[], unexplained[]\}}; \texttt{unexplained.len()>0} = zero-silent-loss failure (Hard, \S II.4). At the API this is \texttt{E\_SERIALIZE}: \texttt{serialize} returns the error, emits \emph{no} bytes, records the finding in the error detail, and leaves engine state unchanged (App.\,L C.2). Repeated serialization of an unchanged engine is byte-identical; \texttt{serialize} never rebases the as-opened baseline.
+\end{enumerate}
+\textbf{Complexity:} $O(\text{total bytes})$ time, streaming compare, $O(\text{parts})$ memory.
+
+\section{Preservation \& fingerprint}
+IO-REQ-10 (detector in test + runtime), IO-REQ-11 (opaque parts byte-verbatim), IO-REQ-23 (input SHA-256 into report envelope + D19 fingerprint) --- as v1.5.
+
+\section{XML handling, memory \& streaming}
+IO-REQ-12..14 (namespace-preserving parser; lazy raw trees; Strict+Transitional parse, variant recorded) and IO-REQ-16..18 (retention baseline; budgets: original bytes $\times 1.0$; raw trees $\leq 2.0\times$ aggregate decompressed XML with drop-after-lift; model+sidecar $\leq 4\times$; streaming trigger $>$200 slides or $>$25\% ceiling; \texttt{E\_RESOURCE} with valid engine state; spike experiment on \texttt{12\_heavy\_60} + synthetic 500-slide deck, metric peak RSS / decompressed size, thresholds the ratios above, decision rule: out-of-bounds revises the register before v0.1 freeze) --- as v1.5, plus:
+
+\subsection{Algorithm IO-A5 --- per-slide streaming materialization}
+\textbf{Preconditions:} streaming trigger met. \textbf{Steps:} (1) eagerly parse presentation.xml, masters, layouts, themes, content types, rels (the ``spine'', typically $<$5\% of bytes); (2) slides' raw trees remain unparsed; \texttt{Part.bytes} retained (always); (3) on first access to slide $k$ (render/verify/read), parse its raw tree, lift its subgraph, register ids (DM-A1); (4) after the consuming operation completes, if aggregate raw-tree budget exceeded, drop trees of untouched slides in LRU order (never the bytes); (5) mutation targeting slide $k$ pins its tree until serialize. \textbf{Postconditions:} peak memory bounded by spine + working set; identity unchanged vs eager parse (INV-3/4 --- asserted by test). \textbf{XML parser hardening} is SPEC-14's (SEC-REQ-2): no DTD, no entity expansion, no external entities, depth/attribute/name-length ceilings.
+
+\section{Error handling \& recovery}
+Class table as v1.5 (fatal: not ZIP/OPC, missing content types, missing presentation.xml, no officeDocument rel; fatal-encrypted: IO-A3; recoverable: malformed part, dangling rel, duplicate part name, unknown content type, Strict oddities $\Rightarrow$ retain bytes, skip lift, diagnose, continue). IO-REQ-15 (never panic/abort on any parseable container). Cross-boundary mapping: all fatal classes surface as the SPEC-07 error enum; recoverables are report content, never errors (API-REQ-16).
+
+\section{Edge cases (normative outcomes)}
+\begin{longtable}{L{5.4cm} L{5.4cm} L{3.0cm}}
+\toprule
+\textbf{Input class} & \textbf{Required behavior} & \textbf{Diagnostic/code} \\
+\midrule
+ZIP64 archive, 5\,GB deck & opens if ceilings permit; else E\_RESOURCE pre-inflate & IO-A2 \\
+1000:1 deflate bomb part & member aborted at ratio ceiling & E\_RESOURCE \\
+Duplicate member name (same part) & last wins content; both recorded & duplicate-part warn \\
+Member name \texttt{../evil} & entry quarantined (never a filesystem path anywhere); part inaccessible by name; bytes preserved for round-trip & path-traversal warn (SEC-REQ-3) \\
+Zero-byte slide part & bytes retained; lift fails gracefully & malformed-part warn \\
+Part valid XML, wrong root & retained; lift skipped & malformed-part warn \\
+Strict-namespace slide & parsed; variant=Strict recorded; written as read & --- (IO-REQ-19) \\
+\texttt{.pptm} with VBA & content model opens; VBA part verbatim; never executed & --- (IO-REQ-19) \\
+Missing \texttt{[Content\_Types].xml} & fatal & E\_MALFORMED\_REQUIRED \\
+CFB (password) file & fatal, actionable & E\_ENCRYPTED \\
+rels edge to external http target & recorded verbatim; never fetched & --- (SEC-REQ-4) \\
+Interleaved/unordered central directory & member order = central-directory order, recorded once, reproduced by writer & --- (IO-INV-5) \\
+Comment field 60\,KB in EOCD & ignored for content; not reproduced (container identity not promised) & --- (IO-INV-4) \\
+\bottomrule
+\end{longtable}
+
+\section{Security and safety}
+Local mechanisms: IO-A2 ceilings; IO-A3 detection; quarantine of traversal names; parser hardening via SPEC-14 SEC-REQ-2; macro non-execution (IO-REQ-19); external targets never fetched. SPEC-14 binds these to the threat model and owns the test matrix.
+
+\section{Interfaces}
+Rust sketch as v1.5 \S 11 (\texttt{Part}, \texttt{OpcPackage}, \texttt{parse\_package}, \texttt{serialize\_package}, \texttt{detect\_losses}; ChangeSet granularity IO-REQ-22). CLI surface: \texttt{xenon open deck.pptx} validates and exits per CLI-REQ-2; \texttt{xenon serialize} round-trips. JSON: \texttt{LossReport} schema in Appendix E alongside the report envelope.
+
+\section{Performance and memory}
+Budgets: \S 8. Throughput targets \pending; the Spike-1 experiment: parse+serialize wall-clock on the corpus, metric MB/s per platform, threshold none pre-spike (recorded, trend-tracked), owner engine lead, decision rule: regressions $>$20\% vs recorded baseline require review (DET/benchmark infrastructure, SPEC-10).
+
+\section{Test plan}
+\textbf{Unit:} IO-A1..A5 vectors incl.\ every edge-case row above. \textbf{Property:} arbitrary permutations of member order/compression parse to equal packages (IO-REQ-4); writer determinism: serialize twice byte-equal (IO-INV-5). \textbf{Fuzz:} ZIP layer + relationship parser + XML parser (SPEC-14 targets); truncations at every offset $\Rightarrow$ clean fatal or model+diagnostics, never panic (IO-REQ-15). \textbf{Corpus:} TC-PRES-1 (full corpus, zero unexplained), TC-PRES-2 (\texttt{10\_preservation}), Keynote-export bucket verbatim. \textbf{Golden:} LossReport JSON goldens for seeded mutation fixtures (each whitelisted mutation $\Rightarrow$ exactly its explained delta). \textbf{Replay:} package determinism across platforms. \textbf{Failure injection:} allocation/IO faults mid-parse and mid-serialize $\Rightarrow$ error, engine valid, no partial output file. \textbf{Acceptance:} unexplained delta count $= 0$ on the full corpus (Hard); $\geq$99.5\% parts byte-identical (Target, floor 99\%).
+
+\section{Requirements register \& traceability}
+IO-INV-1..5, IO-REQ-1..23 as v1.5; new IO-REQ-24 (\S 6.1), IO-REQ-25 (\S 6.2). Traceability as v1.5 (\S II.4 preservation Hard; D2; D5 refs; SDD-IO-1/3; determinism) with IO-A2/A3 additionally bound to SPEC-14 SEC-REQ-1/5. Open questions as v1.5 (raw-tree retention; ZIP writer determinism cross-platform; Strict translation need; media retention form; streaming threshold).
+
+% ================= v1.9 EXPANSION =================
+\section{Container algorithms (pseudocode reference)}
+\textbf{IO-A5 --- central-directory walk (robust read).}
+\begin{lstlisting}
+fn read_container(bytes) -> Result<PartInventory>:
+  eocd = scan_tail_for_eocd(bytes, max_scan=66560)   // comment-tolerant
+    ?: return E_NOT_OPC("no end-of-central-directory")
+  if eocd.needs_zip64: eocd = read_zip64_locator(bytes, eocd)?
+  entries = []
+  cursor = eocd.cd_offset
+  for i in 0..eocd.count:
+    e = parse_cd_entry(bytes, cursor)?               // ceilings: name<=1KiB
+    check(e.name)                                    // traversal quarantine
+    entries.push(e); cursor += e.len
+    if entries.len > MAX_PARTS: return E_RESOURCE("max_parts")
+  // local headers are consulted per-entry at extraction; CD is authoritative
+  // for names/sizes; declared sizes untrusted: inflate under ratio ceiling
+  return inventory(entries)   // preserving CD order = member order (IO-REQ-9)
+\end{lstlisting}
+\textbf{IO-A6 --- streaming inflate with ceilings.}
+\begin{lstlisting}
+fn read_part(entry) -> Bytes:
+  out = Vec::with_capacity(min(entry.declared, PREALLOC_CAP)) // untrusted
+  loop:
+    chunk = inflate_next(...)?          // hostile stream => E_MALFORMED path
+    out.extend(chunk)
+    if out.len > MAX_PART: return E_RESOURCE("max_part_bytes")
+    if out.len > entry.compressed * MAX_RATIO:
+        return E_RESOURCE("max_ratio")
+    poll_cancellation()?                // per-part poll point (C.1)
+\end{lstlisting}
+\textbf{IO-A7 --- writer assembly (B.5 operationalized).}
+\begin{lstlisting}
+fn serialize(model, parts) -> (Bytes, LossSummary):
+  plan = []
+  for slot in parts.original_order():           // original slots (IO-REQ-9)
+      plan.push(if parts.dirty(slot): Emit::Rewrite(slot)
+                else:                 Emit::Raw(slot))
+  for new in parts.added_in_document_order(): plan.push(Emit::New(new))
+  buf = ZipWriter::fixed_settings()             // 1980 ts, methods per IO-REQ-24
+  for e in plan:
+      match e:
+        Raw(s)     => buf.copy_member_verbatim(s)      // method preserved
+        Rewrite(s) => buf.add(s.name, emit_part(model, s), Deflate6)
+        New(s)     => buf.add(s.name, s.bytes, Deflate6)
+      poll_cancellation()?                       // never a torn archive:
+  bytes = buf.finalize_in_memory()               // atomic finalization
+  loss = loss_detector(original_inventory, parse(bytes))
+  if loss.unexplained.non_empty(): return E_SERIALIZE(loss)  // no bytes
+  return (bytes, loss)
+\end{lstlisting}
+
+\section{Relationship-graph edge cases (expanded table)}
+\begin{center}
+\begin{tabular}{@{}L{4.6cm}L{4.4cm}L{4.0cm}@{}}
+\toprule
+Case & Behavior & Anchor \\
+\midrule
+Duplicate rel id in one part & first occurrence wins for navigation; both preserved; diagnostic & IO-A1 tie-break \\
+Rel to absent part & navigational nil; broken-reference diagnostic; rel round-trips & IO-REQ-3 \\
+Rel cycle (A$\rightarrow$B$\rightarrow$A) & navigation is demand-driven with a visited set; cycles are data, not errors & IO-A1 bounded \\
+External-mode rel & recorded; never fetched; diagnostic on media/image roles & MEDIA-REQ-6 \\
+Rel with fragment/query in target & target string preserved verbatim; navigation uses the part-name prefix only & IO-REQ-12 posture \\
+Package-level rel to nonstandard root & preserved; navigation only for known roles; unknown roles inert & IO-REQ-3 \\
+Self-referential rel & navigational nil + diagnostic; preserved & IO-A1 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{ChangeSet mapping detail (op $\rightarrow$ expected XML delta)}
+The loss detector's \emph{explained} matching is a per-op contract: \texttt{set\_run\_text} explains exactly \{one text-node content change under the targeted run's \texttt{a:t}; possible \texttt{xml:space} attribute addition when leading/trailing spaces appear\}; \texttt{set\_shape\_transform} explains \{attribute value changes on \texttt{a:off}/\texttt{a:ext}, presence changes of \texttt{@rot}/\texttt{@flipH}/\texttt{@flipV} between absent and non-default, insertion of an \texttt{a:xfrm} where none existed (degenerate-shape edit)\}; \texttt{reset\_all} explains nothing (clean tree by construction). Any delta outside the union of applied ops' contracts is unexplained. The contracts are table-driven in code and golden-tested per op (mutate-goldens suite) --- adding a whitelist op without its delta contract fails the build (exhaustive match).
+
+\section{Content-types resolution (IO-A8 pseudocode)}
+\begin{lstlisting}
+fn content_type_of(part_name) -> Ct:
+  // Overrides win over Defaults (OPC rule); both maps built at open
+  if let Some(ct) = overrides.get(part_name):  return ct
+  let ext = extension_of(part_name).ascii_lowercase()  // cmp is
+  if let Some(ct) = defaults.get(ext):         return ct  // case-insens.
+  return Ct::Unknown    // part preserved; role from rels if known;
+                        // unknown+unreferenced = opaque baggage (kept)
+\end{lstlisting}
+Edge rules pinned by fixtures: override for a part that doesn't exist (kept verbatim; harmless); two Defaults for one extension differing only by case (first wins, diagnostic); a slide part whose content type disagrees with its rel role (A14's confusion case: rels-first for role, both facts recorded, diagnostic emitted, no dual-parse).
+\section{ZIP local-header vs central-directory discrepancies}
+Policy (fixture-pinned): CD is authoritative for existence, names, and offsets; per-member extraction reads the local header for the data offset only; mismatched sizes between LH and CD are tolerated during read (the inflate ceilings are the real guard) but recorded as a container note; mismatched \emph{names} (LH name differs from CD name) follow CD with a diagnostic (a known smuggling pattern --- the note lands in \texttt{risk\_notes}); data descriptors honored when the LH flags them. Round-trip: writer always emits consistent LH/CD (normalization documented --- one of the few permitted byte-level changes, and only for \emph{rewritten} parts; clean parts copy their original member bytes wholesale including their quirks).
+
+\section{Part-name normalization \& classification reference}
+Normalization applied to ZIP member names before OPC interpretation (bytes preserved regardless; this is the \emph{lookup} form): forward-slash separators required (backslash members quarantined); leading slash added for part-name form; percent-encoding left as stored (OPC part names compare code-point-wise; the engine never decodes \%-sequences --- decoding creates aliasing attacks, A-class); case preserved and significant for parts (extension matching for content-type \emph{defaults} is the single case-insensitive comparison, per OPC). Classification precedence (the A14 rule, normative): a part's \emph{role} comes from the relationship(s) targeting it; its \emph{declared type} from content types; both recorded; navigation and modeling key on role; a role/type mismatch emits \texttt{invalid-value} info naming both. Interleaved \texttt{[trash]}/junk members (present in wild files): preserved in slot order like any member, never parsed (no rel targets them), listed in the part inventory with \texttt{role:"none"} --- wild-deck fidelity beats tidiness.
+
+\section{ZIP writer settings (pinned table)}
+\begin{center}
+\begin{tabular}{@{}L{4.6cm}L{8.2cm}@{}}
+\toprule
+Setting & Pinned value \\
+\midrule
+timestamps & 1980-01-01 00:00 DOS epoch, all members (determinism; original timestamps are not fidelity --- OPC consumers ignore them, recorded rationale) \\
+method (rewritten/new parts) & Deflate, miniz\_oxide level 6, fixed strategy \\
+method (raw parts) & original method + bytes verbatim (Stored stays Stored) \\
+general-purpose flags & data-descriptor off (sizes in local header; single-pass in-memory assembly permits it) \\
+version-needed & minimum for features used (ZIP64 only when required) \\
+extra fields & none emitted; original extras on raw members preserved verbatim \\
+member order & original slots, then new parts in document order (IO-REQ-9) \\
+archive comment & none; original comment preserved on round-trip \\
+\bottomrule
+\end{tabular}
+\end{center}
+The table is the byte-identity contract's other half: raw members guarantee unedited-part identity; these pins guarantee \emph{rewritten}-part stability across runs and platforms (the repeated-serialize test's foundation).
+
+\section{Content-types worked example}
+\begin{lstlisting}
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="png"  ContentType="image/png"/>
+  <Default Extension="xml"  ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml"
+    ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml"
+    ContentType="application/vnd...slide+xml"/>
+</Types>
+\end{lstlisting}
+Lookups under the rules: \texttt{/ppt/slides/slide1.xml} $\rightarrow$ override wins (declared slide type recorded); \texttt{/ppt/media/image1.PNG} $\rightarrow$ extension default, case-insensitively (\texttt{png} entry matches \texttt{.PNG} --- the single case-insensitive comparison, called out); \texttt{/ppt/slides/slide2.xml} with no override $\rightarrow$ the \texttt{xml} default (\texttt{application/xml}) --- \emph{declared} generically while the rels say slide: the A14 mismatch case, role wins for modeling, both recorded, \texttt{invalid-value} info emitted. Writer side: the content-types part is regenerated only when parts were added (new entries appended in document order); otherwise raw bytes stream back like any clean part --- even \texttt{[Content\_Types].xml} obeys the dirty-part rule (it is a part, not metadata; treating it specially was considered and rejected as a second code path to get wrong).
+
+\section{ZIP64 specifics (the boundary cases)}
+Read: ZIP64 EOCD locator honored when the classic EOCD carries sentinel values (0xFFFF/0xFFFFFFFF); mixed archives (ZIP64 CD, classic local headers where sizes fit) accepted --- wild files exhibit every combination and the reader trusts the CD per IO-A5; member counts $>$65{,}535 and offsets $>$4\,GiB handled to the package ceiling (512\,MB default makes giant offsets rare-but-legal under raised profiles). Write: ZIP64 records emitted \emph{only when required} (any size/offset/count exceeding classic fields) --- gratuitous ZIP64 breaks naive consumers and changes bytes for no fidelity; the decision is per-field at finalization, deterministic given content. The boundary tests (opc-zip64): member count 65{,}535 and 65{,}536; a part ending exactly at 4\,GiB-1 and crossing it (raised-profile fixtures, Tier-2 only --- multi-GB fixtures are generated, never stored: fixgen emits them from a seed at test time, the one sanctioned non-stored fixture class, manifest-flagged \texttt{generated\_at\_test:true}).
+
+\section{Relationship-id allocation (writer-side)}
+New rels (added parts) allocate ids by scanning the part's existing id set for the lowest free \texttt{rIdN} (numeric suffix scan; non-numeric ids left untouched and never generated) --- deterministic given the document, stable across runs, and collision-proof by construction; ids are never reused within an engine session even after (hypothetical future) rel-removing ops --- the session tracks a per-part high-water mark so audit trails never see an id mean two things (the generation-counter philosophy, applied to rIds). The scan-vs-counter choice is recorded: a pure counter drifts from wild files' sparse id spaces (\texttt{rId2, rId7, rId100} is a normal wild rels file), and matching the sparse space's gaps keeps diffs minimal against the original --- the B.47 attribute-order nicety's sibling.
+
+\section{EOCD scan (the container's first read, precisely)}
+Opening bytes: seek to end; scan backward for the EOCD signature within the last 66\,KB (the 64\,KB max-comment + 22-byte record + margin --- the bound that makes the scan constant-time; a file whose EOCD sits deeper is not a ZIP by this reader's definition, E\_NOT\_OPC with \texttt{scanned\_tail\_bytes} in details); signature collisions inside comments are disambiguated by validating the candidate record's self-consistency (CD offset + size land inside the file; entry count sane) and preferring the \emph{last} valid candidate (matching the reference tooling consensus; the wild fixture with an embedded fake EOCD in a comment pins the choice); ZIP64 locator checked at the fixed offset preceding a validated EOCD when sentinels demand it (the B-series ZIP64 section's entry point). The scan's determinism note: backward scanning visits identical offsets regardless of platform (chunked reads with fixed chunk size --- I/O chunking is invisible in behavior, asserted by the truncation battery which slices files at every boundary $\pm$1 around the EOCD region). Truncated-tail files (the download-died classic) thereby fail with the most accurate cheap message available, and the details' scanned-bytes count tells support instantly whether the tail is missing or the file was never a ZIP.
