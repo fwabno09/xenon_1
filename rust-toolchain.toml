@@ -1,0 +1,14 @@
+# W1 toolchain pin (plan.tex Phase-0 W1 row; SPEC-02 "Toolchain & build
+# profiles": MSRV pinned exactly, bumped only by PR with the REL-REQ-6 matrix
+# re-run).
+#
+# 1.97.1 is the version verified working in this repo on 2026-07-24
+# (cargo build + cargo test green). On the reference Windows dev machine the
+# host triple is x86_64-pc-windows-gnu — a deliberate choice recorded in
+# docs/PROGRESS.md: MSVC Build Tools are absent, so the msvc toolchain cannot
+# link. The machine's rustup default-host is set to x86_64-pc-windows-gnu so
+# this channel pin resolves to the gnu toolchain there; CI hosts resolve the
+# same version for their own host triple.
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]
