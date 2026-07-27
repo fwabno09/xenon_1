@@ -81,6 +81,17 @@ pub struct RectPath {
     pub h: f32,
 }
 
+/// Four device-pixel corners in perimeter order (a valid, non-self-
+/// intersecting polygon winding) — RN-REQ-16's true rotated/flipped
+/// quadrilateral (`xenon-layout::scene::ResolvedShape::device_corners`,
+/// device-px-mapped), not just its axis-aligned bounding box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuadPath {
+    /// The four corners, in order (no closing repeat — the backend
+    /// closes the path itself).
+    pub corners: [(f32, f32); 4],
+}
+
 /// RN-REQ-18's backend trait (see module docs for the adaptation note).
 pub trait RasterBackend {
     /// Allocate the target at `width_px x height_px` and paint the
@@ -109,6 +120,12 @@ pub trait RasterBackend {
     /// Stroke the ellipse inscribed in `path`'s bounding rectangle, same
     /// hairline-default posture as [`Self::stroke_path`].
     fn stroke_ellipse(&mut self, path: &RectPath, paint: Rgba8, width_px: f32);
+    /// Fill an arbitrary (typically rotated/flipped) quadrilateral —
+    /// RN-REQ-16's true device-space corners rather than a bounding box.
+    fn fill_quad(&mut self, quad: &QuadPath, paint: Rgba8);
+    /// Stroke a quadrilateral's outline, same hairline-default posture
+    /// as [`Self::stroke_path`].
+    fn stroke_quad(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32);
     /// RN-REQ-19 glyph compositing — no-op (no `GlyphRun` nodes exist).
     fn blit_glyphs(&mut self);
     /// RN-REQ-20 clip-stack push (`true`) / pop (`false`) — no-op (no
@@ -184,6 +201,18 @@ impl TinySkiaBackend {
     }
 }
 
+/// Build a closed polygon path visiting `quad`'s four corners in order.
+fn quad_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    let [(x0, y0), (x1, y1), (x2, y2), (x3, y3)] = quad.corners;
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    pb.line_to(x2, y2);
+    pb.line_to(x3, y3);
+    pb.close();
+    pb.finish()
+}
+
 impl RasterBackend for TinySkiaBackend {
     fn begin(
         &mut self,
@@ -216,6 +245,36 @@ impl RasterBackend for TinySkiaBackend {
 
     fn stroke_ellipse(&mut self, path: &RectPath, paint: Rgba8, width_px: f32) {
         self.stroke_shape(path, paint, width_px, PathBuilder::push_oval);
+    }
+
+    fn fill_quad(&mut self, quad: &QuadPath, paint: Rgba8) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        if let Some(sk_path) = quad_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &sk_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn stroke_quad(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        let stroke = Stroke {
+            width: width_px,
+            ..Stroke::default()
+        };
+        if let Some(sk_path) = quad_path(quad) {
+            pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
+        }
     }
 
     fn blit_glyphs(&mut self) {}
@@ -349,6 +408,59 @@ mod tests {
             &buf.pixels[corner_i..corner_i + 4],
             &[255, 255, 255, 255],
             "the corner sits outside even the stroked ellipse's outline"
+        );
+        let has_non_white = buf
+            .pixels
+            .chunks_exact(4)
+            .any(|p| p != [255, 255, 255, 255]);
+        assert!(has_non_white, "stroking should darken at least one pixel");
+    }
+
+    /// The discriminating property for `fill_quad`: a diamond (a square
+    /// rotated 45 degrees, corners at the midpoints of a 20x20 bounding
+    /// box's edges) must leave the *bounding box's own corners* white
+    /// (outside the diamond) while its center is filled — proving a real
+    /// quad painted, not the bounding rectangle under a different name.
+    #[test]
+    fn fill_quad_paints_the_true_quad_not_its_bounding_rect() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        let diamond = QuadPath {
+            corners: [(10.0, 0.0), (20.0, 10.0), (10.0, 20.0), (0.0, 10.0)],
+        };
+        backend.fill_quad(&diamond, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+        assert_eq!(
+            px(0, 0),
+            [255, 255, 255, 255],
+            "the bounding box's corner is outside the diamond"
+        );
+        assert_eq!(px(10, 10), [0, 0, 0, 255], "the diamond's center is filled");
+    }
+
+    #[test]
+    fn stroke_quad_darkens_the_outline_but_not_the_bounding_corner() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        let diamond = QuadPath {
+            corners: [(10.0, 1.0), (19.0, 10.0), (10.0, 19.0), (1.0, 10.0)],
+        };
+        backend.stroke_quad(&diamond, Rgba8::BLACK, 1.0);
+        let buf = backend.end().expect("end ok");
+        let corner_i = 0usize;
+        assert_eq!(
+            &buf.pixels[corner_i..corner_i + 4],
+            &[255, 255, 255, 255],
+            "the bounding box's corner sits outside the stroked diamond"
         );
         let has_non_white = buf
             .pixels

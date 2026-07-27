@@ -7,7 +7,7 @@
 use xenon_layout::math::emu_to_px;
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
-use crate::backend::{RasterBackend, RectPath, Rgba8, TinySkiaBackend};
+use crate::backend::{QuadPath, RasterBackend, RectPath, Rgba8, TinySkiaBackend};
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds, paint_order, PathKind, SceneNode};
 
@@ -63,28 +63,45 @@ fn render_scene_png_core(
     let mut backend = TinySkiaBackend::default();
     backend.begin(w, h, Rgba8::WHITE)?;
     for node in paint_order(&scene) {
-        let SceneNode::Path { rect_px, src, kind } = node else {
+        let SceneNode::Path {
+            rect_px,
+            quad_px,
+            src,
+            kind,
+        } = node
+        else {
             continue; // no other node kind is ever built in this slice
         };
-        let (x, y, cx, cy) = *rect_px;
-        let (Some(x), Some(y), Some(cx), Some(cy)) =
-            (i64_to_f32(x), i64_to_f32(y), i64_to_f32(cx), i64_to_f32(cy))
-        else {
-            continue;
-        };
-        if cx <= 0.0 || cy <= 0.0 {
-            continue; // zero/negative extent after conversion: nothing to draw
-        }
-        let rect = RectPath { x, y, w: cx, h: cy };
         let fill = fills.iter().find(|(id, _)| *id == src.id).map(|&(_, f)| f);
         match kind {
             PathKind::Rect => {
+                // The true (possibly rotated/flipped) quad, not the AABB
+                // (RN-REQ-16): a shape with no rotation anywhere in its
+                // ancestor chain has quad_px == rect_px's four corners,
+                // so this renders identically to the old rect path in
+                // that (common) case and correctly slanted otherwise.
+                let Some(corners) = quad_f32(quad_px) else {
+                    continue; // degenerate/out-of-range coordinates
+                };
+                let quad = QuadPath { corners };
                 if let Some(fill) = fill {
-                    backend.fill_path(&rect, fill);
+                    backend.fill_quad(&quad, fill);
                 }
-                backend.stroke_path(&rect, Rgba8::BLACK, 1.0);
+                backend.stroke_quad(&quad, Rgba8::BLACK, 1.0);
             }
             PathKind::Ellipse => {
+                // Still the unrotated bounding-box ellipse (a documented,
+                // narrower gap than Rect's — see PathKind's doc comment).
+                let (x, y, cx, cy) = *rect_px;
+                let (Some(x), Some(y), Some(cx), Some(cy)) =
+                    (i64_to_f32(x), i64_to_f32(y), i64_to_f32(cx), i64_to_f32(cy))
+                else {
+                    continue;
+                };
+                if cx <= 0.0 || cy <= 0.0 {
+                    continue; // zero/negative extent: nothing to draw
+                }
+                let rect = RectPath { x, y, w: cx, h: cy };
                 if let Some(fill) = fill {
                     backend.fill_ellipse(&rect, fill);
                 }
@@ -112,6 +129,18 @@ fn i64_to_f32(v: i64) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// [`i64_to_f32`] applied to all four corners of a device-pixel quad;
+/// `None` (skip the shape) if any coordinate is out of the exact range —
+/// the same defensive posture as the rect path, never a silent precision
+/// loss for pathological input.
+fn quad_f32(quad_px: &[(i64, i64); 4]) -> Option<[(f32, f32); 4]> {
+    let mut out = [(0.0f32, 0.0f32); 4];
+    for (i, &(x, y)) in quad_px.iter().enumerate() {
+        out[i] = (i64_to_f32(x)?, i64_to_f32(y)?);
+    }
+    Some(out)
 }
 
 /// The pinned PNG encoder call site (App K B.10 / dep-intake-003): RGBA8,

@@ -57,14 +57,28 @@ pub enum SceneNode {
     /// A stroked (and optionally filled) shape in device pixels (RN-INV-2
     /// mapping, scale 1.0), `src` correlating back to the model (RN-REQ-3).
     Path {
-        /// Device-pixel-space rect: `(x, y, width, height)`, already
-        /// `round_emu`-mapped from EMU (no floats until the raster
-        /// backend call boundary).
+        /// Device-pixel-space bounding rect: `(x, y, width, height)`,
+        /// already `round_emu`-mapped from EMU. For a rotated shape this
+        /// is the *axis-aligned bounding box* of `quad_px`, not the true
+        /// (slanted) outline — [`PathKind::Rect`]'s renderer uses
+        /// `quad_px` instead so rotation renders correctly;
+        /// [`PathKind::Ellipse`] still uses this AABB (a documented,
+        /// narrower gap: a rotated ellipse renders as the ellipse
+        /// inscribed in its *unrotated* AABB, not a true rotated
+        /// ellipse — RN-REQ-16's remaining corner for that preset).
         rect_px: (i64, i64, i64, i64),
+        /// The shape's four device-pixel corners in perimeter order
+        /// (top-left, top-right, bottom-right, bottom-left — a valid,
+        /// non-self-intersecting polygon winding), from
+        /// [`xenon_layout::scene::ResolvedShape::device_corners`] mapped
+        /// through `emu_to_px` per coordinate. Equal to `rect_px`'s four
+        /// corners when the shape (and every ancestor group) carries no
+        /// rotation/flip; the true rotated quad otherwise.
+        quad_px: [(i64, i64); 4],
         /// The originating shape's identity (RN-REQ-3 diagnostics
         /// correlation).
         src: xenon_layout::scene::ResolvedShape,
-        /// Which geometry to paint within `rect_px` (see [`PathKind`]).
+        /// Which geometry to paint (see [`PathKind`]).
         kind: PathKind,
     },
 }
@@ -99,12 +113,24 @@ pub fn build_scene_with_kinds(
             let y = emu_to_px(min_y);
             let w = emu_to_px(max_x) - x;
             let h = emu_to_px(max_y) - y;
+            // device_corners() is [TL, TR, BL, BR] (the input-box corner
+            // order); reorder to perimeter order [TL, TR, BR, BL] so a
+            // path built by visiting these in order never self-
+            // intersects (a "bowtie" would result from the raw order).
+            let raw = shape.device_corners();
+            let quad_px = [
+                (emu_to_px(raw[0].0), emu_to_px(raw[0].1)),
+                (emu_to_px(raw[1].0), emu_to_px(raw[1].1)),
+                (emu_to_px(raw[3].0), emu_to_px(raw[3].1)),
+                (emu_to_px(raw[2].0), emu_to_px(raw[2].1)),
+            ];
             let kind = kinds
                 .iter()
                 .find(|(id, _)| *id == shape.id)
                 .map_or(PathKind::Rect, |(_, k)| *k);
             SceneNode::Path {
                 rect_px: (x, y, w, h),
+                quad_px,
                 src: *shape,
                 kind,
             }
@@ -140,7 +166,7 @@ fn collect<'a>(node: &'a SceneNode, out: &mut Vec<&'a SceneNode>) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use xenon_layout::affine::Affine2Fx;
+    use xenon_layout::affine::{shape_local_transform, Affine2Fx};
     use xenon_layout::scene::{ObjectId, ResolvedShape};
 
     fn shape(id_key: &str, off: (i64, i64), ext: (i64, i64)) -> ResolvedShape {
@@ -150,6 +176,28 @@ mod tests {
             local_off: off,
             local_ext: ext,
             rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        }
+    }
+
+    /// Like [`shape`], but with a genuinely rotated `transform` (App K
+    /// B.6, via [`shape_local_transform`]) instead of `Affine2Fx::IDENTITY`
+    /// — `rot_60kdeg` here actually drives `transform`, unlike `shape`'s
+    /// helper where the field is provenance-only dead weight.
+    fn rotated_shape(
+        id_key: &str,
+        off: (i64, i64),
+        ext: (i64, i64),
+        rot_60kdeg: i32,
+    ) -> ResolvedShape {
+        let transform = shape_local_transform(off.0, off.1, ext.0, ext.1, rot_60kdeg, false, false);
+        ResolvedShape {
+            id: ObjectId::from_key(id_key),
+            transform,
+            local_off: off,
+            local_ext: ext,
+            rot_60kdeg: i64::from(rot_60kdeg),
             flip_h: false,
             flip_v: false,
         }
@@ -235,5 +283,42 @@ mod tests {
             })
             .collect();
         assert_eq!(got, vec![PathKind::Ellipse, PathKind::Rect]);
+    }
+
+    /// RN-REQ-16: a rotated shape's `quad_px` must be the true (slanted)
+    /// device-space quadrilateral, not just `rect_px`'s four AABB corners
+    /// relisted. Proven the same way the rest of this project proves
+    /// geometry claims — a concrete divergence, not an exact hand-derived
+    /// trig oracle (this module has no business re-deriving
+    /// `xenon-layout`'s own sin/cos table).
+    #[test]
+    fn build_scene_with_kinds_computes_true_rotated_quad_diverging_from_aabb() {
+        let shape = rotated_shape(
+            "a#1",
+            (1_905_000, 1_905_000),
+            (1_905_000, 952_500),
+            1_800_000, // 30 degrees, in 1/60000ths
+        );
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![shape],
+            notes: vec![],
+        };
+        let scene = build_scene_with_kinds(&resolved, &[]);
+        let order = paint_order(&scene);
+        let (rect_px, quad_px) = match order[0] {
+            SceneNode::Path {
+                rect_px, quad_px, ..
+            } => (*rect_px, *quad_px),
+            SceneNode::Group { .. } => unreachable!(),
+        };
+        let (x, y, w, h) = rect_px;
+        let aabb_corners = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)];
+        assert!(
+            quad_px.iter().any(|c| !aabb_corners.contains(c)),
+            "a rotated shape's true quad must diverge from its bounding box's own \
+             corners: quad_px = {quad_px:?}, aabb corners = {aabb_corners:?}"
+        );
     }
 }
