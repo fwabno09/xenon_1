@@ -339,6 +339,41 @@ fn inflate_member(
     }
 }
 
+/// The IO-A7 raw-copy read side: still-compressed member bytes exactly as
+/// stored (method untouched — Stored stays Stored, Deflate stays whatever
+/// bytes the original encoder produced), for the writer's clean-part path
+/// (IO-REQ-6/7: clean parts stream back raw bytes, never decompress then
+/// recompress). Same local-header consultation and ceiling as
+/// `read_member_bytes`; the only difference is no inflate step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawMemberBytes {
+    pub bytes: Vec<u8>,
+    pub notes: Vec<ContainerNote>,
+}
+
+pub fn read_member_raw_bytes(
+    file: &[u8],
+    entry: &MemberEntry,
+    limits: &OpcLimits,
+) -> Result<RawMemberBytes, ContainerError> {
+    let (data_offset, notes) = consult_local_header(file, entry)?;
+    if entry.compressed_size > limits.max_part_bytes {
+        return Err(ContainerError::Resource {
+            limit: "max_part_bytes",
+        });
+    }
+    if entry.compressed_size > file.len() as u64 - data_offset as u64 {
+        return Err(ContainerError::MemberMalformed {
+            detail: "member data outside file",
+        });
+    }
+    let data = &file[data_offset..data_offset + entry.compressed_size as usize];
+    Ok(RawMemberBytes {
+        bytes: data.to_vec(),
+        notes,
+    })
+}
+
 /// The local-header consultation of IO-A5's extraction note: validate the
 /// signature, compute the data offset (LH name/extra lengths — the only
 /// facts the LH is trusted for), and collect LH/CD discrepancy notes.

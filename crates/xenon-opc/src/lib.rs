@@ -7,6 +7,12 @@
 //! per-member byte access with local-header consultation (stored members;
 //! deflate members inflate under IO-A6 ceilings once the sanctioned inflate
 //! dependency lands — see docs/dependency-intake.md).
+//!
+//! Round-trip skeleton: `writer` assembles a container from decided member
+//! bytes under SPEC-03's pinned writer table (IO-A7); today it only proves
+//! the "nothing is dirty" path (`reserialize_unedited`) — the model-level
+//! clean/dirty writer lands separately.
 #![forbid(unsafe_code)]
 
 pub mod container;
+pub mod writer;
