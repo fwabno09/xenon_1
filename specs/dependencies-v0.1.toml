@@ -9,6 +9,8 @@
 # Created by dep-intake-001 (2026-07-24). No entry may change without an
 # intake-scored change request under docs/decisions/.
 # Amended by dep-intake-002 (2026-07-27): sha2 tree for ObjectId (B.4).
+# Amended by dep-intake-003 (2026-07-27): tiny-skia + png tree for the raster
+# backend and pinned PNG encoder (B.1 "Raster" row, B.10).
 
 schema = 1
 
@@ -165,3 +167,157 @@ used_by = ["quick-xml"]
 features = []
 concern = "byte search primitive (quick-xml's only dependency); carries real unsafe (SIMD) — recorded in the intake note"
 intake = "docs/decisions/dep-intake-001-inflate-xml.md"
+
+[[dependency]]
+name = "tiny-skia"
+version = "0.12.0"
+checksum = "47ffee5eaaf5527f630fb0e356b90ebdec84d5d18d937c5e440350f88c5a91ea"
+license = "BSD-3-Clause"
+kind = "direct"
+used_by = ["xenon-raster"]
+features = ["std"] # default-features = false: png-format and simd both off
+concern = "CPU raster backend (App K B.1 'Raster' row; RN-REQ-13/18 RasterBackend impl)"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "tiny-skia-path"
+version = "0.12.0"
+checksum = "edca365c3faccca67d06593c5980fa6c57687de727a03131735bb85f01fdeeb9"
+license = "BSD-3-Clause"
+kind = "transitive"
+used_by = ["tiny-skia"]
+features = []
+concern = "path/geometry primitives underneath tiny-skia's Pixmap/PathBuilder"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "arrayref"
+version = "0.3.9"
+checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
+license = "BSD-2-Clause"
+kind = "transitive"
+used_by = ["tiny-skia"]
+features = []
+concern = "fixed-size slice-to-array casts (18 unsafe-token lines, recorded in the intake note)"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "arrayvec"
+version = "0.7.8"
+checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["tiny-skia"]
+features = [] # default-features = false at tiny-skia's own dependency line
+concern = "stack-allocated vec internals (58 unsafe-token lines, recorded in the intake note)"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "bytemuck"
+version = "1.25.2"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+license = "Zlib OR Apache-2.0 OR MIT"
+kind = "transitive"
+used_by = ["tiny-skia"]
+features = ["aarch64_simd"]
+concern = "pixel-buffer pod-casting; the tree's largest unsafe count (389 token lines), a widely-audited primitive — recorded in the intake note"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "strict-num"
+version = "0.1.1"
+checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
+license = "MIT"
+kind = "transitive"
+used_by = ["tiny-skia-path"]
+features = []
+concern = "non-NaN float wrapper for tiny-skia-path's geometry (not used by xenon-raster's own integer-EMU-until-final-call code)"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "log"
+version = "0.4.33"
+checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["tiny-skia"]
+features = []
+concern = "standard logging facade; no logger installed by xenon-raster, so a no-op dependency at runtime"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "png"
+version = "0.18.1"
+checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
+license = "MIT OR Apache-2.0"
+kind = "direct"
+used_by = ["xenon-raster"]
+features = ["default"] # benchmarks/unstable/zlib-rs all off already at default
+concern = "pinned PNG encoder (App K B.10: RGBA8, filter None, compression level 6, IHDR/IDAT/IEND only, no ancillary chunks)"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "bitflags"
+version = "2.13.1"
+checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["png"]
+features = []
+concern = "png's chunk-flags type (4 unsafe-token lines)"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "crc32fast"
+version = "1.5.0"
+checksum = "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["png", "flate2"]
+features = []
+concern = "PNG chunk CRC32; SIMD-accelerated with scalar fallback (determinism unaffected by dispatch, same reasoning as cpufeatures in intake 002)"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "fdeflate"
+version = "0.3.7"
+checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["png"]
+features = []
+concern = "png's fast default DEFLATE encoder path; not selected by xenon-raster's DeflateCompression::Level(6) call, but always compiled in"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "flate2"
+version = "1.1.9"
+checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["png"]
+features = [] # default (rust_backend = miniz_oxide); no C zlib pulled
+concern = "png's DeflateCompression::Level(n) path (App K B.10 'compression level 6'); FFI-free miniz_oxide backend selected, no cc/system-zlib dependency"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "simd-adler32"
+version = "0.3.10"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+license = "MIT"
+kind = "transitive"
+used_by = ["fdeflate", "miniz_oxide 0.8.9"]
+features = []
+concern = "Adler-32 for flate2/miniz_oxide's zlib wrapper and fdeflate"
+intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "miniz_oxide"
+version = "0.8.9"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+license = "MIT OR Zlib OR Apache-2.0"
+kind = "transitive"
+used_by = ["flate2 (via png)"]
+features = []
+concern = "second, older miniz_oxide line alongside the 0.9.1 direct pin (xenon-opc, intake 001): png -> flate2 floats its own semver-compatible range; recorded duplication, not a determinism or correctness problem (the two copies never share state)"
+intake = "docs/decisions/dep-intake-003-raster.md"

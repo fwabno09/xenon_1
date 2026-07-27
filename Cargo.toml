@@ -41,3 +41,9 @@ expect_used = "deny"
 miniz_oxide = "=0.9.1" # intake 001: IO-A6 inflate primitive (SPEC-03 pinned table)
 quick-xml = "=0.41.0"  # intake 001: raw-event XML reader (App K B.1 row)
 sha2 = "=0.10.9"       # intake 002: ObjectId derivation (App K B.1 hashing row, B.4)
+# intake 003 (docs/decisions/dep-intake-003-raster.md): raster backend +
+# pinned PNG encoder (App K B.1 "Raster" row, B.10). tiny-skia's own
+# png-format/simd features are declared off: encoding goes through the
+# `png` crate directly under the pinned settings (B.10).
+tiny-skia = { version = "=0.12.0", default-features = false, features = ["std"] } # RN-REQ-18
+png = "=0.18.1" # App K B.10 pinned PNG settings; default features
