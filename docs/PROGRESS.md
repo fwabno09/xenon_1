@@ -122,6 +122,13 @@
    types now live in `xenon_xml::emit` (`UnknownBag` stores materialized
    bytes; capture hands it `RawTree::bytes(span)` — revisit only if the
    SPEC-03 memory policy wants spans instead of copies).
+   PLACEMENT FINDING (2026-07-27, from §IO-A1 + layer_check): IO-A1's
+   inputs are *parsed* [Content_Types].xml / .rels — XML — and the
+   ARCH-REQ-1 provisional edge set gives xenon-opc NO edge to xenon-xml
+   ("opc has no XML knowledge"); only xenon-model may see both. So the
+   rel-graph/content-types slice lands in xenon-model (start of the W4
+   lift), or waits on the flag-(a) spec amendment if it is to live in
+   opc. Don't put XML-consuming code in xenon-opc as things stand.
 2. CI verification: push to a GitHub remote (human action); ci.yml still
    UNVERIFIED. Consider adding `cargo build --locked` intake-manifest
    cross-check job once cargo-deny is sanctioned.
