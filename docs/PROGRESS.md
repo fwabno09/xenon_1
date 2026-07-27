@@ -4,24 +4,199 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
-- Phase: 0/1 boundary — raster v0 landed (first pixels out of the
-  engine): round_emu, group-flatten geometry resolution, and
-  shape-bounding-box PNG output. Still ahead before this is a real
+- Phase: 0/1 boundary — raster v0's first vertical slice is now a real,
+  if narrow, end-to-end path: real `.pptx` bytes -> resolved geometry
+  (rotation/flip included, App K B.6 in full) -> a rasterized PNG on
+  disk, verified against both synthetic (00_smoke) and real-world
+  (Test_Examples/pptx) decks. Still ahead before this is a real
   renderer: theme/style resolution, text shaping/autofit, the
-  preset-geometry evaluator, fills/colors, a retained scene graph +
-  z-order, and the RN-REQ-18 RasterBackend trait (currently one
-  concrete backend, no trait).
+  preset-geometry evaluator (187 shapes, App K B.9 — every `Path` today
+  is literally a bounding rectangle), fills/colors, placeholder-chain
+  geometry inheritance (shapes with no `a:xfrm` still resolve to nothing
+  rather than inheriting from layout/master), and the render-scale `k`
+  knob (hardcoded to 1.0).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-27 (rustc
   1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (sixth run):
-  **145 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (seventh run):
+  **172 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
   member_read 11 + inflate_read 7 + roundtrip_write 3; xenon-xml
   hardening 13 + rawtree 11 + emit_children 12 + text_decode 4;
   xenon-model capture 8 + package_read 21 + rel_graph 14 + lift_p0 18;
-  xenon-layout math 8 + geometry 3; xenon-raster raster 3).
+  xenon-layout math 8 + geometry 3 + affine 8 + scene 3 = 18;
+  xenon-raster raster 3 + backend 3 + scene 2 + render 3 = 11;
+  xenon-core lib (presentation) 1 + layer_check 3 + render_e2e 8 = 12).
 - fmt: **GREEN** — `cargo fmt --check` exit 0.
 - clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
   warnings` exit 0 under the hardened workspace [lints] set.
+
+## Done (this iteration, 2026-07-27 seventh run — rendering pipeline
+## continued: rotation/flip, the RasterBackend trait, a retained scene
+## graph, and the first real end-to-end wiring + tests)
+- **Concurrency note, read first**: this run started from a tree that a
+  *second, independently-running* instance of this same loop had already
+  committed to (the sixth-run entry below, commits `aa6b516`/`92e8457`) —
+  its own raster v0 slice (round_emu, no-rotation geometry, boxes-only
+  PNG output), explicitly scoped narrower and its own PROGRESS listing
+  rotation, the `RasterBackend` trait, and a retained scene graph as
+  *future* work. This run picked up exactly those deferred items (they
+  were this run's actual brief) rather than redoing the sixth run's work;
+  both `xenon_layout::geometry`/`xenon_raster::raster` (sixth run, no
+  rotation) and the new `xenon_layout::affine`+`scene`/`xenon_raster::
+  backend`+`scene`+`render` (this run, full B.6 math) now coexist as two
+  independent implementations of LR-A6 at different fidelity — the older
+  one is not deleted (still tested, still green) but the newer one is
+  what the rest of this entry and the end-to-end wiring build on.
+- **`xenon_layout::affine`, red-then-green** (`crates/xenon-layout/src/
+  affine.rs`, 8 tests): the full App K B.6 transform math as one
+  `Affine2{a,b,c,d,e,f}` (Q16.16 linear part, i64 EMU translation) —
+  `shape_local_transform` (`M_shape = T(c) R(theta) S(fx,fy) T(-c)`,
+  matching B.55's worked corner walk exactly: flip-then-rotate a shape
+  90 degrees with flipH, top-left corner (1000000,500000) -> (1300000,
+  800000), pinned verbatim); `child_remap_transform` (the group child-
+  to-parent scale/translate, B.60's worked example as the no-rotation
+  regression oracle); `compose` (matrix composition, associativity
+  tested directly with three arbitrary rotated/flipped transforms); a
+  361-entry Q16.16 sine table at 0.25-degree steps over the first
+  quadrant (App K B.6's specified resolution) with quadrant symmetry for
+  `sincos_60kdeg`, generated out-of-band (PowerShell, no Python in this
+  environment) and committed as a literal array, cardinal angles (0/90/
+  180/270/360) pinned exact; `normalize_rot_60k` matches the `-5400000
+  -> 16200000` edge-case row verbatim. Reuses `xenon_layout::math::
+  round_emu` (the sixth run's B.46-bug-fixed version) as the single
+  rounding site throughout — no new rounding function introduced.
+  **Recorded precision note** (in-code, not hidden): the group
+  child-remap's exact `ext/chExt` ratio is folded into the Q16.16 linear
+  part via one `round_emu` call per axis per level (~1/65536 relative
+  error per level) rather than carried as an exact fraction through the
+  whole chain, so nested transforms compose via ordinary fixed-point
+  matrix multiplication (associative, platform-identical) — a deliberate
+  bounded-precision trade, not a claim of exact-rational math.
+- **`xenon_layout::scene::resolve_scene`, red-then-green**
+  (`crates/xenon-layout/src/scene.rs`, 3 tests): LR-A7's `flatten_z`
+  driver — walks the P0 shape tree of any nesting depth and produces a
+  flat, z-ordered `Vec<ResolvedShape>`, each carrying the *fully*
+  composed `Affine2Fx` (every ancestor group's remap **and** rotation/
+  flip, not just scale/translate) plus its own local `(off, ext)` box and
+  its own un-composed rotation/flip (provenance). `ResolvedShape::
+  device_aabb` applies the transform to the local box's four corners and
+  takes the axis-aligned bounding box — exact when no ancestor group is
+  rotated, an honest over-cover otherwise (recorded in the module docs,
+  not silently claimed precise). Shapes/groups with no `a:xfrm` are
+  skipped (a `LayoutNote::MissingTransform` records which, same
+  documented gap as the sixth run's `geometry.rs`); a group's own
+  `chExt <= 0` clamps that axis' scale to zero with a recorded
+  `LayoutNote::DegenerateChildExtent` (this run adds the diagnostic
+  plumbing the sixth run's version deferred).
+  **New spec flag (see below, flag (i))**: App K B.6's own text says
+  `chExt=0` guards to scale **1**; SPEC-04's LR-A6 body *and* its
+  edge-case table both independently say scale **0** with a diagnostic.
+  This run follows the two concordant SPEC-04 readings (same choice the
+  sixth run's `geometry.rs` made in code, though it didn't flag the B.6
+  contradiction explicitly) — now on record as flag (i).
+- **`xenon_raster::backend::RasterBackend` + `TinySkiaBackend`,
+  red-then-green** (`crates/xenon-raster/src/backend.rs`, 3 tests):
+  RN-REQ-18's normative trait shape (`begin`/`fill_path`/`stroke_path`/
+  `blit_glyphs`/`set_clip`/`end`), adapted to concrete Rust types, with a
+  `tiny-skia`-backed implementation. `blit_glyphs`/`set_clip` are
+  declared but unreachable no-ops (no `GlyphRun`/`Clip` scene nodes exist
+  yet) — the trait's full shape is real even though only one
+  implementation exists and only two of its six methods are exercised;
+  the sixth run's PROGRESS explicitly deferred this trait until "a
+  second backend is actually needed" — this run's brief asked for it
+  regardless, so it landed as the normative surface, not a premature
+  abstraction excuse.
+- **`xenon_raster::scene::{SceneNode, build_scene, paint_order}`,
+  red-then-green** (`crates/xenon-raster/src/scene.rs`, 2 tests): the
+  SPEC-05 §3 retained scene graph, narrowed to exactly `Group`/`Path` (no
+  `GlyphRun`/`ImagePoster`/`Fill`/`Clip` — none of those exist in this
+  slice's model input, so they're simply not built, not stubbed).
+  RN-INV-2's EMU-to-pixel mapping (`round_emu(emu, 9525)`, scale 1.0) is
+  applied exactly once, at scene-build time. `paint_order` flattens the
+  tree into strict z-order (RN-REQ-17) for the backend to consume.
+- **`xenon_raster::render::render_scene_png`, red-then-green**
+  (`crates/xenon-raster/src/render.rs`, 3 tests): the full RN-A1 driver —
+  `ResolvedScene` -> scene graph -> `TinySkiaBackend` -> the same pinned
+  `png` encoder settings the sixth run's `raster.rs` uses. **RN-INV-1
+  pinned as a test** (`rendering_twice_is_byte_identical`): render the
+  same `ResolvedScene` twice in one process, assert byte-identical PNG
+  bytes — the sixth run's `raster.rs` had no such test; this run's brief
+  named it a Hard invariant worth pinning now, so it is, here and again
+  (see the `xenon-core` end-to-end tests below) at the cross-crate level.
+- **First real end-to-end wiring, `xenon-core`** (item 4 of this run's
+  brief — "wire an end-to-end path from a real .pptx file... actually run
+  it"): `crates/xenon-core/src/presentation.rs` (1 test) reads
+  `p:presentation/p:sldSz` via a direct raw-XML walk of the officeDocument
+  part (found through the rel graph, never hardcoded) — a narrow,
+  explicitly-scoped stopgap since `xenon-model` does not yet model
+  `p:presentation` (flagged, not silently claimed as full support).
+  `crates/xenon-core/src/render.rs`: `slide_part_names` (A14 content-type
+  filter), `resolve_slide_scene` (opens the package, lifts the named
+  part, resolves geometry), and `render_slide_png` (adds rasterization) —
+  the one real call site `examples/render_slide.rs` and the test suite
+  share. `crates/xenon-core/examples/render_slide.rs`: a CLI example
+  (`cargo run -p xenon-core --example render_slide -- <deck.pptx>
+  [part-name] [out.png]`) — **actually run** against every 00_smoke
+  fixture, `ascii-text.pptx`'s and `python-pptx_test_slides.pptx`'s PNGs
+  **actually viewed** (this iteration, via the harness's image-viewing
+  path, not merely produced): `ascii-text.png` shows one rectangle at the
+  expected position; `python-pptx.png` shows seven rectangles at plausible
+  slide-layout positions (a large content placeholder, a picture+textbox
+  pair, a smaller picture+textbox pair from the flattened group, two
+  square "rounded rectangle" placeholders); `one-title.png` is correctly
+  blank (documented xfrm gap). PNG byte structure was also inspected
+  directly (not just decoded): signature + exactly IHDR(13)/IDAT(one
+  chunk)/IEND, no ancillary chunks, matching App K B.10 exactly.
+- **`crates/xenon-core/tests/render_e2e.rs`, red-then-green** (8 tests,
+  item 4/5 of this run's brief — real automated tests, not just a manual
+  run): every 00_smoke fixture renders every slide part at its declared
+  `sldSz` (1280x720 px for all four); `three-slides.pptx` exposes exactly
+  3 slide parts; `one-title.pptx` and all of `three-slides.pptx` render
+  fully blank canvases (decoded and pixel-checked, not just "no panic") —
+  the placeholder-inheritance gap's *behavior* is now a tested fact;
+  `ascii-text.pptx` resolves exactly one shape at the fixture source's
+  authored EMU position (`(914400,914400)` size `(6096000,1143000)`,
+  hand-verified against `tools/fixture-src/00_smoke/ascii-text/ppt/
+  slides/slide1.xml`) and its rendered PNG's non-blank-pixel bounding box
+  matches within a few pixels (AA/stroke-width tolerance, documented as
+  a wiring sanity check, not a golden pixel pin); a **real-world,
+  non-corpus fixture** (`Test_Examples/pptx/python-pptx_test_slides.pptx`,
+  4:3, 960x720 px) resolves **exactly 7** xfrm-bearing shapes at their
+  exact authored EMU positions (every `p:sp`/`p:pic`/`p:grpSp` in the
+  file enumerated and cross-checked by hand first, including the two
+  "Rounded Rectangle" shapes an earlier hand-count of 5 missed — a
+  connector and a table are correctly absent, outside the P0 subset,
+  DM-REQ-8) — this is the "non-blank-pixel bounding box / shape count
+  matching expectations, checked programmatically" acceptance the brief
+  asked for, against a file this project didn't author. RN-INV-1
+  determinism is pinned twice more at this layer: one real-world-fixture
+  render called twice, and every 00_smoke slide's render recomputed and
+  byte-compared.
+- REQ: LR-REQ-13/14/15, LR-A6, LR-INV-1/2/4, RN-INV-1/2, RN-REQ-1/16/17/
+  18, App K B.6/B.10/B.46/B.55/B.60.
+
+## Not done / deliberately deferred this run (so the next iteration
+## doesn't have to rediscover the boundary)
+- **B.9's 187-preset geometry evaluator** — every `Path` is still
+  literally a bounding rectangle; no `prstGeom`/`custGeom` evaluation.
+- **Placeholder-chain geometry inheritance** (SPEC-01 §18 / LR-A1) —
+  shapes with no `a:xfrm` still resolve to nothing; `one-title.pptx`'s
+  title and `python-pptx_test_slides.pptx`'s title both render blank
+  because of this, not a bug.
+- **Fills/colors** (`a:solidFill`/`schemeClr`/theme resolution, App K
+  B.7) — every shape strokes black outline-only.
+- **Text shaping/glyphs, autofit** — no `rustybuzz` intake yet, no text
+  renders at all (text-bearing shapes still get their box outline).
+- **The render-scale `k` knob** (App K B.10/B.52) — hardcoded to 1.0;
+  thumbnails, DPI options, etc. are all future work.
+- **Rotated-quad rendering** — `xenon-raster` draws AABBs even for
+  rotated shapes (layout resolves the true rotated corners; raster
+  simplifies to their bounding box for this slice, recorded in
+  `xenon_raster::scene`'s module docs).
+- **True `sldIdLst` presentation order** — `slide_part_names` sorts
+  lexicographically, which happens to match every fixture exercised so
+  far but is not the spec's actual ordering source.
+- **`p:presentation` modeling in `xenon-model`** — `xenon-core::
+  presentation` is a narrow raw-XML stopgap, not real model coverage.
 
 ## Done (this iteration, 2026-07-27 sixth run — raster v0 per the
 ## user's stated redirect toward the rendering pipeline)
@@ -387,19 +562,28 @@
 - (nothing — iteration closed with the tree clean and green)
 
 ## Next (in order)
-1. **Rendering pipeline, continued** (raster v0 landed this iteration —
-   round_emu, group-flatten geometry, shape-bounding-box PNG; see above).
-   Read SPEC-04 (layout resolution) and SPEC-05 (scene graph/raster) in
-   full before the next slice. Candidates, roughly plan-ordered
+1. **Rendering pipeline, continued** (landed across the sixth and seventh
+   runs: round_emu, two geometry-resolution implementations — no-rotation
+   and the full B.6 affine with rotation/flip — a retained scene graph,
+   the `RasterBackend` trait, and real end-to-end wiring + tests against
+   both synthetic and real-world `.pptx` files; see above for both runs'
+   detail). Read SPEC-04 (layout resolution) and SPEC-05 (scene graph/
+   raster) in full before the next slice. Candidates, roughly plan-ordered
    (plan/plan.tex wk7-12): style/theme resolution + placeholder chain
    (unblocks real xfrm inheritance instead of skipping unplaceable
-   shapes); text shaping (rustybuzz — needs its own dependency intake)
-   + line breaking; the preset-geometry evaluator (187 shapes, App K
-   B.9) to replace bounding-box-only rendering; fills/colors from
-   `p:spPr`; rotation/flip (RN-REQ-16's remaining transform-stack step);
-   a retained scene graph + z-order (RN-REQ-17) once more than boxes
-   needs painting; the RN-REQ-18 `RasterBackend` trait once a second
-   backend is actually needed (not before — no premature abstraction).
+   shapes — this is *the* highest-value next step: it's why `one-title.
+   pptx` and `python-pptx_test_slides.pptx`'s title placeholders both
+   render blank today); text shaping (rustybuzz — needs its own
+   dependency intake) + line breaking; the preset-geometry evaluator (187
+   shapes, App K B.9) to replace bounding-box-only rendering; fills/
+   colors from `p:spPr`; drawing true rotated quads instead of AABBs in
+   `xenon-raster` (layout already resolves the true corners via
+   `Affine2Fx`; raster's scene-graph `Path` kind needs a non-axis-aligned
+   variant, or `Group` needs a real per-shape rotation transform, to stop
+   over-covering); the render-scale `k` knob (App K B.10/B.52, currently
+   hardcoded to 1.0); a proper `p:sldIdLst`-order slide enumeration
+   (xenon-model doesn't model `p:presentation` yet — `xenon-core::
+   presentation`/`slide_part_names` are stopgaps, flagged in-code).
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
    graphicFrame typing, DM-A2 post-lift graph validation, and the arena/
@@ -418,8 +602,9 @@
    ARCH-REQ-1 edge-set placement of xenon-xml (flag a, now also covering
    the RelGraph-in-model placement), the SPEC-02 internal naming drift
    (flags b/c), the SPEC-03 part-name case-comparison contradiction
-   (flag f), the B.4 run-key parent rendering (flag g), **the App K B.46
-   round_emu negative-branch bug (flag h, new this iteration)** — spec-
+   (flag f), the B.4 run-key parent rendering (flag g), the App K B.46
+   round_emu negative-branch bug (flag h), **the App K B.6-vs-SPEC-04
+   `chExt<=0` scale contradiction (flag i, new this iteration)** — spec-
    side edits, same discipline as the B.1 amendment.
 
 ## Blockers / flags for humans
@@ -493,7 +678,23 @@
       doc comment. A registry-disciplined spec edit should correct App K
       B.46's text; until then, code follows the mathematically verified
       formula, not the appendix.
-  (a)–(c), (e)–(h) remain open.
+  (i) **App K B.6 and SPEC-04's LR-A6 disagree on the `chExt<=0` guard**
+      (2026-07-27, seventh run): B.6's own text says "the guard
+      `chExt.cx=0` => scale 1 (same for cy)". SPEC-04's LR-A6 algorithm
+      text says "zero/negative chExt => scale 0 with clamp-to-zero +
+      invalid-value warning", and SPEC-04's separate edge-cases table
+      independently repeats "scale-to-zero clamp; children zero-sized;
+      invalid-value warn" for the same input class. Two independent
+      normative-body statements agree with each other and disagree with
+      the appendix's one-line recipe. `crates/xenon-layout/src/affine.rs`
+      (`child_remap_transform`/`axis_scale_fx`) follows the two
+      concordant SPEC-04 readings (scale-to-zero, with a recorded
+      `DegenerateAxes`/`LayoutNote::DegenerateChildExtent`) — the same
+      choice `crates/xenon-layout/src/geometry.rs` (sixth run) made in
+      code without flagging the B.6 contradiction explicitly. A
+      registry-disciplined spec edit should reconcile B.6's text with
+      LR-A6's; until then, both implementations follow LR-A6.
+  (a)–(c), (e)–(i) remain open.
 - **CI has never run** — no runner locally; needs a GitHub remote + first
   push (human action).
 - **libFuzzer targets (fuzz_zip/fuzz_xml) pending sanction**: cargo-fuzz +
@@ -523,6 +724,23 @@
   across the four decks lift with byte-exact capture+emit identity at
   every typed level and deck-wide-unique ObjectIds; roundtrip_write.rs
   proves all four fixtures re-serialize byte-for-byte identical to the
-  originals with zero edits. None of these is PowerPoint validation.)
+  originals with zero edits; render_e2e.rs (seventh run) proves every
+  00_smoke slide renders at its declared pixel size, resolves the
+  documented-gap fixtures to blank canvases (not crashes or fabricated
+  rects), and resolves `ascii-text.pptx`'s one xfrm-bearing shape at its
+  exact authored EMU position with a matching non-blank-pixel bounding
+  box in the rendered PNG. None of these is PowerPoint validation.)
+- **Test_Examples/pptx real-world verification (new, seventh run)**:
+  `python-pptx_test_slides.pptx` (not a governed/rights-cleared corpus
+  fixture — used read-only for verification, nothing copied into
+  `corpus/`) was hand-enumerated shape-by-shape against its raw XML and
+  rendered; `render_e2e.rs`'s
+  `python_pptx_real_world_fixture_resolves_seven_shapes_at_expected_positions`
+  pins the resulting 7-shape count and every shape's exact EMU AABB
+  against that hand count, and the rendered PNG was visually inspected
+  (not just decoded) this iteration, showing seven correctly-positioned
+  outlined rectangles matching the slide's actual layout. This is the
+  strongest engine-side geometry verification so far, still not
+  PowerPoint validation.
 - Keynote (.key) request parked pending human decision — see
   `docs/decisions/keynote-request.md`.

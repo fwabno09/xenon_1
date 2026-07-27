@@ -2,11 +2,23 @@
 //! Read the owning spec + its Appendix K recipes before implementing.
 //!
 //! Landed so far (raster v0 slice): the single rounding site
-//! ([`math::round_emu`], App K B.46) and axis-aligned group-flatten
-//! geometry resolution ([`geometry::resolve_shape_rects`], LR-A6). Text
-//! shaping, style/theme resolution, autofit, and the preset-geometry
-//! evaluator are not yet implemented.
+//! ([`math::round_emu`], App K B.46); axis-aligned group-flatten geometry
+//! resolution with no rotation ([`geometry::resolve_shape_rects`], LR-A6
+//! scale/translate half only); and the full B.6 transform math —
+//! [`affine::Affine2Fx`] (shape-local rotate/flip about center, the
+//! group-child coordinate remap, and nested-group composition,
+//! outermost-last) plus [`scene::resolve_scene`], which flattens a part's
+//! shape tree into a z-ordered `Vec<ResolvedShape>` carrying the fully
+//! composed transform (ancestor groups' rotation *and* scale/translate,
+//! not just the latter). `geometry`/`affine`+`scene` are two independent
+//! implementations of the same LR-A6 algorithm at different fidelity
+//! (no-rotation vs. full); `affine`/`scene` is the one that discharges
+//! this iteration's brief in full — see `docs/PROGRESS.md` for why both
+//! landed side by side. Text shaping, style/theme resolution, autofit,
+//! and the preset-geometry evaluator are not yet implemented.
 #![forbid(unsafe_code)]
 
+pub mod affine;
 pub mod geometry;
 pub mod math;
+pub mod scene;

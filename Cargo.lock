@@ -244,6 +244,14 @@ version = "0.1.0"
 [[package]]
 name = "xenon-core"
 version = "0.1.0"
+dependencies = [
+ "png",
+ "xenon-layout",
+ "xenon-model",
+ "xenon-opc",
+ "xenon-raster",
+ "xenon-xml",
+]
 
 [[package]]
 name = "xenon-ffi"

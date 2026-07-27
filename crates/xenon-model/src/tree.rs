@@ -27,7 +27,13 @@
 //! preserved verbatim including whitespace (field table).
 
 use crate::object_id::ObjectId;
-use xenon_xml::emit::UnknownBag;
+// Re-exported (not just `use`d): xenon-layout consumes these typed-tree
+// structs by value/field (ARCH-REQ-1 edge set allows xenon-layout ->
+// xenon-model only, not xenon-xml directly) and needs to *name* the bag
+// type to construct test fixtures — `UnknownBag::default()` — without its
+// own xenon-xml dependency. Re-exporting here keeps that edge honest
+// instead of quietly depending on transitive visibility.
+pub use xenon_xml::emit::UnknownBag;
 use xenon_xml::rawtree::RawAttr;
 
 /// A point in EMU (integer EMU everywhere — B.2/B.46 posture; no floats).

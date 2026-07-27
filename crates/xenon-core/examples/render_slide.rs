@@ -1,0 +1,93 @@
+//! Manual end-to-end example for this iteration's rendering-pipeline
+//! vertical slice: open a real `.pptx` file, resolve one slide's geometry,
+//! rasterize it, and write a PNG to disk.
+//!
+//! Usage: `cargo run -p xenon-core --example render_slide -- <deck.pptx>
+//! [part-name] [out.png]` — `part-name` defaults to the first slide-typed
+//! part found (lexicographic order, see
+//! `xenon_core::render::slide_part_names`'s recorded ordering note);
+//! `out.png` defaults to `<deck-stem>.png` in the current directory.
+#![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use xenon_model::package::Package;
+use xenon_opc::container::OpcLimits;
+use xenon_xml::guard::XmlLimits;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    let Some(pptx_path) = args.get(1) else {
+        eprintln!(
+            "usage: render_slide <deck.pptx> [part-name] [out.png]\n\
+             (part-name defaults to the first slide part found; out.png defaults to <deck-stem>.png)"
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let bytes = match fs::read(pptx_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("failed to read {pptx_path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let part_name = match args.get(2) {
+        Some(explicit) => explicit.clone(),
+        None => match first_slide_part_name(&bytes) {
+            Ok(name) => name,
+            Err(e) => {
+                eprintln!("failed to find a slide part in {pptx_path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
+    let out_path: PathBuf = match args.get(3) {
+        Some(p) => PathBuf::from(p),
+        None => default_out_path(pptx_path),
+    };
+
+    match xenon_core::render::render_slide_png(&bytes, &part_name) {
+        Ok(png_bytes) => match fs::write(&out_path, &png_bytes) {
+            Ok(()) => {
+                println!(
+                    "rendered {pptx_path} [{part_name}] -> {} ({} bytes)",
+                    out_path.display(),
+                    png_bytes.len()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("failed to write {}: {e}", out_path.display());
+                ExitCode::FAILURE
+            }
+        },
+        Err(e) => {
+            eprintln!("render failed for {pptx_path} [{part_name}]: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn first_slide_part_name(bytes: &[u8]) -> Result<String, String> {
+    let package = Package::open(bytes, &OpcLimits::default(), &XmlLimits::default())
+        .map_err(|e| e.to_string())?;
+    xenon_core::render::slide_part_names(&package)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no slide-typed part found in package".to_string())
+}
+
+fn default_out_path(pptx_path: &str) -> PathBuf {
+    let stem = Path::new(pptx_path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "slide".to_string());
+    PathBuf::from(format!("{stem}.png"))
+}

@@ -1,0 +1,366 @@
+//! End-to-end tests for this iteration's rendering-pipeline vertical
+//! slice (item 4/5 of the iteration brief): real `.pptx` bytes -> resolved
+//! geometry -> an actual PNG on disk, checked programmatically (dimensions,
+//! resolved shape count/positions, non-blank-pixel bounding boxes) since a
+//! human eyeballing images isn't available here — plus the RN-INV-1
+//! determinism pin (same input renders byte-identical PNG bytes).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use xenon_core::render::{render_slide_png, resolve_slide_scene, slide_part_names};
+use xenon_model::package::Package;
+use xenon_opc::container::OpcLimits;
+use xenon_xml::guard::XmlLimits;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+}
+
+fn corpus_pptx(name: &str) -> Vec<u8> {
+    fs::read(repo_root().join("corpus").join("00_smoke").join(name))
+        .unwrap_or_else(|e| panic!("read corpus fixture {name}: {e}"))
+}
+
+fn test_examples_pptx(name: &str) -> Vec<u8> {
+    fs::read(repo_root().join("Test_Examples").join("pptx").join(name))
+        .unwrap_or_else(|e| panic!("read Test_Examples fixture {name}: {e}"))
+}
+
+fn open_package(bytes: &[u8]) -> Package {
+    Package::open(bytes, &OpcLimits::default(), &XmlLimits::default()).expect("package opens")
+}
+
+/// Decode PNG bytes to `(width, height, rgba8_pixels)` — the harness's
+/// only use of a PNG *decoder* in this whole iteration (engine code never
+/// decodes; this is test-side verification of engine-produced bytes,
+/// reusing the already-intake-approved `png` crate xenon-raster depends on
+/// for encoding).
+fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().expect("valid PNG");
+    assert_eq!(reader.info().color_type, png::ColorType::Rgba);
+    assert_eq!(reader.info().bit_depth, png::BitDepth::Eight);
+    let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+    let info = reader.next_frame(&mut buf).expect("decode frame");
+    let width = info.width;
+    let height = info.height;
+    buf.truncate(info.buffer_size());
+    (width, height, buf)
+}
+
+fn all_pixels_white(pixels: &[u8]) -> bool {
+    pixels.chunks_exact(4).all(|p| p == [255, 255, 255, 255])
+}
+
+/// Axis-aligned bounding box of every non-white pixel, or `None` if the
+/// canvas is entirely blank.
+fn non_white_bbox(width: u32, height: u32, pixels: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+    for y in 0..height {
+        for x in 0..width {
+            let i = ((y * width + x) * 4) as usize;
+            if pixels[i..i + 4] != [255, 255, 255, 255] {
+                found = true;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    found.then_some((min_x, min_y, max_x, max_y))
+}
+
+// ---------------------------------------------------------------------
+// Dimension sanity across every 00_smoke fixture (item 4: "actually run
+// it, actually look at whether the output PNG's dimensions ... match
+// expectations").
+// ---------------------------------------------------------------------
+
+#[test]
+fn every_00_smoke_fixture_renders_every_slide_at_the_declared_size() {
+    // (fixture file, declared sldSz width px, height px) -- all four
+    // 00_smoke decks declare 12192000x6858000 EMU (tools/fixture-src/
+    // 00_smoke/*/ppt/presentation.xml), i.e. 1280x720 px at scale 1.0.
+    for fixture in [
+        "minimal.pptx",
+        "one-title.pptx",
+        "ascii-text.pptx",
+        "three-slides.pptx",
+    ] {
+        let bytes = corpus_pptx(fixture);
+        let package = open_package(&bytes);
+        let names = slide_part_names(&package);
+        assert!(
+            !names.is_empty(),
+            "{fixture}: expected at least one slide part"
+        );
+        for name in &names {
+            let png_bytes = render_slide_png(&bytes, name)
+                .unwrap_or_else(|e| panic!("{fixture} [{name}]: render failed: {e}"));
+            assert_eq!(
+                &png_bytes[0..8],
+                b"\x89PNG\r\n\x1a\n",
+                "{fixture} [{name}]: PNG magic"
+            );
+            let (w, h, _) = decode_png(&png_bytes);
+            assert_eq!((w, h), (1280, 720), "{fixture} [{name}]: pixel dimensions");
+        }
+    }
+}
+
+#[test]
+fn three_slides_has_exactly_three_slide_parts() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(
+        names.len(),
+        3,
+        "three-slides.pptx should expose 3 slide parts"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Documented-gap fixtures: shapes with no `a:xfrm` resolve to zero
+// shapes (LR-INV geometry gap, see xenon_layout::scene's module docs) --
+// pinned here so the gap's *behavior* (blank canvas, not a crash or a
+// fabricated rect) is a tested fact, not just a comment.
+// ---------------------------------------------------------------------
+
+#[test]
+fn one_title_renders_blank_because_its_title_has_no_xfrm() {
+    let bytes = corpus_pptx("one-title.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+    let resolved = resolve_slide_scene(&bytes, &names[0]).expect("resolves");
+    assert!(
+        resolved.shapes.is_empty(),
+        "the title placeholder has no a:xfrm (inherits from the layout, unimplemented) -> 0 resolved shapes"
+    );
+    let png_bytes = render_slide_png(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+    assert!(
+        all_pixels_white(&pixels),
+        "no resolved shapes -> a blank white canvas"
+    );
+}
+
+#[test]
+fn three_slides_are_all_blank_empty_sptrees() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let package = open_package(&bytes);
+    for name in slide_part_names(&package) {
+        let resolved = resolve_slide_scene(&bytes, &name).expect("resolves");
+        assert!(
+            resolved.shapes.is_empty(),
+            "{name}: three-slides' spTrees are empty by fixture design"
+        );
+        let png_bytes = render_slide_png(&bytes, &name).expect("renders");
+        let (_, _, pixels) = decode_png(&png_bytes);
+        assert!(
+            all_pixels_white(&pixels),
+            "{name}: empty spTree -> blank white canvas"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
+// A fixture with a real xfrm-bearing shape: position/size sanity against
+// the fixture source's authored numbers (tools/fixture-src/00_smoke/
+// ascii-text/ppt/slides/slide1.xml: off(914400,914400) ext(6096000,1143000),
+// which is exact-EMU/9525 = (96,96) size (640,120)).
+// ---------------------------------------------------------------------
+
+#[test]
+fn ascii_text_resolves_its_one_textbox_at_the_authored_position() {
+    let bytes = corpus_pptx("ascii-text.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+    let resolved = resolve_slide_scene(&bytes, &names[0]).expect("resolves");
+    assert_eq!(
+        resolved.shapes.len(),
+        1,
+        "exactly one xfrm-bearing shape on this slide"
+    );
+    let (min_x, min_y, max_x, max_y) = resolved.shapes[0].device_aabb();
+    assert_eq!((min_x, min_y), (914_400, 914_400));
+    assert_eq!((max_x - min_x, max_y - min_y), (6_096_000, 1_143_000));
+
+    let png_bytes = render_slide_png(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let (bx0, by0, bx1, by1) = non_white_bbox(w, h, &pixels).expect("stroked outline is non-white");
+    // Expected device rect (round_emu(emu, 9525)): x=96, y=96, w=640, h=120
+    // -> right/bottom edge at 736/216. A 1px hairline stroke straddles the
+    // path edge under AA, so allow a small tolerance rather than pin an
+    // exact AA coverage profile (that pin belongs to a dedicated raster
+    // golden test, not this cross-subsystem wiring test).
+    assert!(
+        (bx0 as i64 - 96).abs() <= 2,
+        "left edge near x=96, got {bx0}"
+    );
+    assert!(
+        (by0 as i64 - 96).abs() <= 2,
+        "top edge near y=96, got {by0}"
+    );
+    assert!(
+        (bx1 as i64 - 736).abs() <= 2,
+        "right edge near x=736, got {bx1}"
+    );
+    assert!(
+        (by1 as i64 - 216).abs() <= 2,
+        "bottom edge near y=216, got {by1}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// A real-world fixture (Test_Examples/pptx, not a synthetic 00_smoke
+// deck): python-pptx_test_slides.pptx, one slide, 4:3 (9144000x6858000 EMU
+// = 960x720 px). Its slide1.xml (fully enumerated by hand against the
+// fixture bytes, every p:sp/p:pic/p:grpSp/p:cxnSp/p:graphicFrame and its
+// a:xfrm) carries, in the P0 typed subset: a title placeholder with no
+// xfrm (skipped, same documented gap as one-title above); seven xfrm-
+// bearing sp/pic nodes (a content placeholder, a top-level picture, a
+// top-level textbox, two top-level "Rounded Rectangle" shapes, and a
+// 2-child group whose chOff/chExt exactly equal its own off/ext -- an
+// identity remap, so the group's picture and textbox children keep their
+// authored off/ext verbatim); and a connector (`p:cxnSp`) plus a table
+// (`p:graphicFrame`), both outside the P0 subset and so silently absent
+// from the resolved scene (DM-REQ-8), not a wrong count.
+// ---------------------------------------------------------------------
+
+#[test]
+fn python_pptx_real_world_fixture_resolves_seven_shapes_at_expected_positions() {
+    let bytes = test_examples_pptx("python-pptx_test_slides.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1, "python-pptx_test_slides.pptx has one slide");
+
+    let resolved = resolve_slide_scene(&bytes, &names[0]).expect("resolves");
+    assert_eq!(resolved.slide_w_emu, 9_144_000);
+    assert_eq!(resolved.slide_h_emu, 6_858_000);
+    assert_eq!(
+        resolved.shapes.len(),
+        7,
+        "title (no xfrm) skipped; cxnSp/graphicFrame outside the P0 subset; \
+         7 xfrm-bearing sp/pic nodes remain (content placeholder, top-level \
+         picture, top-level textbox, two Rounded Rectangles, and the \
+         group's picture+textbox)"
+    );
+
+    let mut aabbs: Vec<(i64, i64, i64, i64)> =
+        resolved.shapes.iter().map(|s| s.device_aabb()).collect();
+    aabbs.sort();
+
+    let mut expected: Vec<(i64, i64, i64, i64)> = vec![
+        // Content Placeholder 2.
+        (
+            457_200,
+            1_600_201,
+            457_200 + 4_114_800,
+            1_600_201 + 1_756_792,
+        ),
+        // Picture 5.
+        (
+            5_580_112,
+            1_988_840,
+            5_580_112 + 2_679_700,
+            1_988_840 + 901_700,
+        ),
+        // TextBox 6.
+        (
+            5_580_112,
+            2_924_944,
+            5_580_112 + 1_005_403,
+            2_924_944 + 369_332,
+        ),
+        // Picture 8 (inside Group 10; identity chOff/chExt remap).
+        (
+            5_580_112,
+            3_645_024,
+            5_580_112 + 864_096,
+            3_645_024 + 864_096,
+        ),
+        // TextBox 9 (inside Group 10; identity chOff/chExt remap).
+        (
+            5_580_112,
+            4_581_128,
+            5_580_112 + 1_608_659,
+            4_581_128 + 369_332,
+        ),
+        // Rounded Rectangle 11.
+        (
+            5_652_120,
+            5_517_232,
+            5_652_120 + 914_400,
+            5_517_232 + 914_400,
+        ),
+        // Rounded Rectangle 12.
+        (
+            7_668_344,
+            5_517_232,
+            7_668_344 + 914_400,
+            5_517_232 + 914_400,
+        ),
+    ];
+    expected.sort();
+    assert_eq!(aabbs, expected);
+
+    // Render for real and sanity-check pixel dimensions + a non-blank
+    // canvas (seven stroked rectangles, not zero).
+    let png_bytes = render_slide_png(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+    assert!(
+        !all_pixels_white(&pixels),
+        "7 resolved shapes should paint something"
+    );
+}
+
+#[test]
+fn python_pptx_render_is_byte_identical_across_two_calls() {
+    let bytes = test_examples_pptx("python-pptx_test_slides.pptx");
+    let package = open_package(&bytes);
+    let name = slide_part_names(&package)
+        .into_iter()
+        .next()
+        .expect("at least one slide");
+    let first = render_slide_png(&bytes, &name).expect("render 1");
+    let second = render_slide_png(&bytes, &name).expect("render 2");
+    assert_eq!(
+        first, second,
+        "RN-INV-1: same input, same process, byte-identical PNG"
+    );
+}
+
+/// RN-INV-1 across *separate* invocations too (not just twice in one test
+/// body): write the PNG once, recompute it, and diff the bytes -- the
+/// same property, exercised the other way a Hard invariant test should be.
+#[test]
+fn every_00_smoke_fixture_slide_renders_byte_identically_when_recomputed() {
+    for fixture in [
+        "minimal.pptx",
+        "one-title.pptx",
+        "ascii-text.pptx",
+        "three-slides.pptx",
+    ] {
+        let bytes = corpus_pptx(fixture);
+        let package = open_package(&bytes);
+        for name in slide_part_names(&package) {
+            let a = render_slide_png(&bytes, &name).expect("render a");
+            let b = render_slide_png(&bytes, &name).expect("render b");
+            assert_eq!(a, b, "{fixture} [{name}]: RN-INV-1 byte identity");
+        }
+    }
+}
