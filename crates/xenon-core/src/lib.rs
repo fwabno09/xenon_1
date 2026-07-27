@@ -18,4 +18,5 @@
 
 pub mod presentation;
 pub mod render;
+pub mod shape_kind;
 pub mod theme;

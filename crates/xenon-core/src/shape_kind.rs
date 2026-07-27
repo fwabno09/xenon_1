@@ -1,0 +1,193 @@
+//! App K B.9's 187-preset table, this slice's tiny opening corner: which
+//! `p:spPr/a:prstGeom@prst` a shape declares, mapped to the
+//! [`xenon_raster::scene::PathKind`] the raster backend can actually
+//! paint distinctly (currently: `rect`/`ellipse` only — see that type's
+//! own doc comment for the full scope statement). Everything else
+//! (`custGeom`, any of the other 185 presets, or no `prstGeom` at all)
+//! resolves to `PathKind::Rect` — the bounding box, an honest under-
+//! approximation, never a fabricated outline.
+//!
+//! Same posture as [`crate::theme`]: `a:prstGeom` is not in
+//! `xenon-model`'s P0 typed subset (it stays in `p:spPr`'s
+//! `UnknownBag`), so this module scans the already-captured bag entry
+//! rather than re-parsing the part's XML.
+
+use xenon_model::object_id::ObjectId;
+use xenon_model::tree::{ShapeNode, ShapeTree};
+use xenon_raster::scene::PathKind;
+use xenon_xml::emit::UnknownBag;
+
+/// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:prstGeom` child and
+/// map its `@prst` to a [`PathKind`]. `None` if there is no `a:prstGeom`
+/// at all (a legal, if unusual, state — e.g. a shape relying entirely on
+/// a style-matrix effect reference); callers that need a kind regardless
+/// should default to [`PathKind::Rect`] on `None`, same as
+/// [`shape_path_kind`] does.
+#[must_use]
+pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
+    let prst_geom_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"prstGeom".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(prst_geom_bytes).ok()?;
+    let prst = extract_own_attr(text, 0, "prst")?;
+    Some(match prst.as_str() {
+        "ellipse" => PathKind::Ellipse,
+        _ => PathKind::Rect,
+    })
+}
+
+/// [`prst_geom_kind`], defaulted to [`PathKind::Rect`] when absent or
+/// unparseable — the convenience callers building a `(id, PathKind)`
+/// table actually want (no `prstGeom` is not a failure, just "rect").
+#[must_use]
+pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
+    prst_geom_kind(sp_pr_bag).unwrap_or(PathKind::Rect)
+}
+
+/// Every shape in `tree` whose `prstGeom` resolves to something other
+/// than the default [`PathKind::Rect`] (i.e. currently: every `ellipse`)
+/// — deliberately not a full `(id, kind)` table for every shape, since
+/// [`xenon_raster::scene::build_scene_with_kinds`] already treats
+/// "absent from the table" as `Rect`, so listing rect shapes explicitly
+/// would be redundant work for the same result. Descends into groups
+/// (a group's children may have their own `prstGeom` independent of the
+/// group's).
+#[must_use]
+pub fn slide_path_kinds(tree: &ShapeTree) -> Vec<(ObjectId, PathKind)> {
+    let mut out = Vec::new();
+    collect_kinds(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) => {
+                if let Some(sp_pr) = &s.sp_pr {
+                    if let Some(kind) = prst_geom_kind(&sp_pr.unknown) {
+                        if kind != PathKind::Rect {
+                            out.push((s.id, kind));
+                        }
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_kinds(&g.children, out),
+            ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
+/// The local (prefix-stripped) element name of one `<tag …>`-starting
+/// byte span, or `None` if `bytes` does not start with a `<` tag open.
+/// Same helper as `crate::theme`'s (kept separate rather than shared —
+/// both are tiny, single-purpose, and a future `xenon-model` typed read
+/// path retires both raw-XML halves together, per each module's own
+/// scope note).
+fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
+    let rest = bytes.strip_prefix(b"<")?;
+    let end = rest.iter().position(|&b| {
+        b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'/' || b == b'>'
+    })?;
+    let name = &rest[..end];
+    Some(match name.iter().rposition(|&b| b == b':') {
+        Some(colon) => &name[colon + 1..],
+        None => name,
+    })
+}
+
+/// The value of `attr` on the tag opening at `tag_start` (0 = the whole
+/// span starts with the tag, as `prst_geom_kind` calls it — `a:prstGeom`
+/// is always the root of its own captured span).
+fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> {
+    let attrs_end = text[tag_start..].find(['>', '/'])? + tag_start;
+    let tag_text = &text[tag_start..attrs_end];
+    let needle = format!("{attr}=\"");
+    let attr_start = tag_text.find(&needle)? + needle.len();
+    let rest = &tag_text[attr_start..];
+    let attr_end = rest.find('"')?;
+    Some(rest[..attr_end].to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use xenon_model::tree::{ChildRef, Shape, SpPr};
+    use xenon_xml::emit::Anchor;
+
+    fn at() -> ChildRef {
+        ChildRef {
+            ordinal: 0,
+            node: 0,
+        }
+    }
+
+    fn bag_with(xml: &[u8]) -> UnknownBag {
+        let mut bag = UnknownBag::new();
+        bag.push(Anchor::AtStart, xml.to_vec());
+        bag
+    }
+
+    #[test]
+    fn prst_geom_kind_reads_ellipse() {
+        let bag = bag_with(br#"<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&bag), Some(PathKind::Ellipse));
+    }
+
+    #[test]
+    fn prst_geom_kind_reads_rect_and_other_presets_as_rect() {
+        let rect_bag = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&rect_bag), Some(PathKind::Rect));
+        let star_bag = bag_with(br#"<a:prstGeom prst="star5"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&star_bag), Some(PathKind::Rect));
+    }
+
+    #[test]
+    fn prst_geom_kind_none_without_a_prst_geom_element() {
+        let bag = bag_with(br#"<a:custGeom><a:avLst/></a:custGeom>"#);
+        assert_eq!(prst_geom_kind(&bag), None);
+    }
+
+    #[test]
+    fn shape_path_kind_defaults_to_rect_when_absent() {
+        let bag = bag_with(br#"<a:custGeom><a:avLst/></a:custGeom>"#);
+        assert_eq!(shape_path_kind(&bag), PathKind::Rect);
+    }
+
+    fn shape_node(id_key: &str, prst_geom: Option<&[u8]>) -> ShapeNode {
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: prst_geom.map_or_else(UnknownBag::new, bag_with),
+                at: at(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    #[test]
+    fn slide_path_kinds_lists_only_non_rect_shapes() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("a#1", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                shape_node("a#2", Some(br#"<a:prstGeom prst="ellipse"/>"#)),
+                shape_node("a#3", None),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let kinds = slide_path_kinds(&tree);
+        assert_eq!(kinds, vec![(ObjectId::from_key("a#2"), PathKind::Ellipse)]);
+    }
+}

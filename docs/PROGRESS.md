@@ -6,48 +6,79 @@
 ## Status
 - Phase: 0/1 boundary — shapes now render in actual color via **either**
   a direct `p:spPr/a:solidFill` **or** the `p:style/a:fillRef` style-
-  matrix reference most real-world decks actually use, **and** (thirteenth
-  run) the base color now goes through the **full LR-A2 color-transform
-  pipeline** (`alpha`/`alphaMod`/`alphaOff`/`tint`/`shade`/`lumMod`/
-  `lumOff`/`satMod`/`hueMod`, App K B.7) instead of being painted
-  verbatim — `xenon-layout::color` (fixed-point linearization LUT + HSL
-  math, no floats) is a pure function, wired into `xenon-core::theme`'s
-  raw-XML op-chain reader. `ellipse`/`rect` `prstGeom` presets also paint
-  as their true shape (an inscribed ellipse) instead of always a
-  rectangle in `xenon-raster` — App K B.9's tiny first corner, not yet
-  wired into `xenon-core` (see Next). Still ahead: fill/style
-  *inheritance* through the placeholder chain; gradient/pattern fill
-  style-list entries (recorded as present-but-unresolved); `a:lnRef`
-  (stroke color, not attempted this run — see the thirteenth run's Done
-  entry for the one line of a:fillRef's own color that IS covered);
-  `clrMapOvr`; text shaping/autofit; the other 185 `prstGeom` presets +
-  `custGeom` (App K B.9); wiring `prstGeom` detection into `xenon-core`;
-  the layout-type-conditional placeholder type-equivalence refinement;
-  Picture placeholders; the render-scale `k` knob (hardcoded to 1.0).
+  matrix reference most real-world decks actually use, through the
+  **full LR-A2 color-transform pipeline** (`alpha`/`alphaMod`/
+  `alphaOff`/`tint`/`shade`/`lumMod`/`lumOff`/`satMod`/`hueMod`, App K
+  B.7), **and** (fourteenth run) `ellipse`/`rect` `prstGeom` presets now
+  paint as their true shape on a real rendered `.pptx` file — the
+  thirteenth run's ellipse capability is wired all the way through
+  `xenon-core::render_slide_png_with_theme`, proven against
+  `poi_shapes.pptx`'s actual "Oval 2" shape (a real found file, not a
+  hand-built fixture). Still ahead: fill/style *inheritance* through the
+  placeholder chain; gradient/pattern fill style-list entries (recorded
+  as present-but-unresolved); `a:lnRef` (stroke color); `clrMapOvr`;
+  text shaping/autofit; the other 185 `prstGeom` presets + `custGeom`
+  (App K B.9 — this run is 2 of 187); the layout-type-conditional
+  placeholder type-equivalence refinement; Picture placeholders; the
+  render-scale `k` knob (hardcoded to 1.0).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-27 (rustc
   1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (thirteenth
-  run): **237 passed / 0 failed** (xenon-opc container_read 9 +
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (fourteenth
+  run): **243 passed / 0 failed** (xenon-opc container_read 9 +
   member_read 11 + inflate_read 7 + roundtrip_write 3; xenon-xml
   hardening 13 + rawtree 11 + emit_children 12 + text_decode 4;
   xenon-model capture 8 + package_read 21 + rel_graph 14 + lift_p0 18;
   xenon-layout lib 47 (math 8 + geometry 3 + affine 8 + scene 8 +
-  placeholder 10 + **color 15**, new this run); xenon-raster lib 16
-  (raster 3 + backend 5 + scene 4 + render 4); xenon-core lib 26 (theme
-  **26**, up from 21 — 4 new transform-chain tests this run — +
-  presentation 1) + layer_check 3 + render_e2e **14** (up from 12 — 2
-  new real-world transform-chain tests this run)).
-- fmt: **GREEN** — `cargo fmt --check` exit 0 (full workspace, after
-  `cargo fmt`).
+  placeholder 10 + color 15); xenon-raster lib 16 (raster 3 + backend 5
+  + scene 4 + render 4); xenon-core lib **31** (theme 26 + presentation
+  1 + **shape_kind 5**, new this run) + layer_check 3 + render_e2e
+  **15** (up from 14 — 1 new real-world ellipse test this run)).
+- fmt: **GREEN** — `cargo fmt --check` exit 0.
 - clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
-  warnings` exit 0 under the hardened workspace [lints] set, re-verified
-  after `cargo clean -p xenon-core -p xenon-layout -p xenon-raster` (a
-  real recheck, not a cached no-op).
+  warnings` exit 0 under the hardened workspace [lints] set.
 ## In flight
-- (nothing — the concurrent color-transform work the twelfth run flagged
-  as "in flight" is this run, now committed; see the Done entry below.)
+- (nothing)
 
-## Done (this iteration, 2026-07-27 thirteenth run — the LR-A2 color-
+## Done (this iteration, 2026-07-27 fourteenth run — wiring the
+## thirteenth run's ellipse capability into the real render path, proven
+## against a real found file)
+- **Collision-recovery note, read first**: this run started with
+  `xenon-core::theme`/`render` still dirty from the thirteenth run's
+  concurrent color-transform work (per the twelfth run's "In flight"
+  note) — checked `git status` first, confirmed it had landed and
+  committed (`291a190`) partway through this run's own exploration, and
+  proceeded from there rather than working around a moving target.
+- **`xenon_core::shape_kind`** (`crates/xenon-core/src/shape_kind.rs`,
+  new module, 5 tests): `prst_geom_kind`/`shape_path_kind` scan a
+  shape's `p:spPr` `UnknownBag` for `a:prstGeom@prst` (same raw-XML-
+  scan posture as `crate::theme`'s fill readers — this module's own
+  small `element_local_name`/`extract_own_attr` helpers, not shared
+  with `theme`'s identical-looking ones, since both are tiny and a
+  future typed `xenon-model` read path retires both raw-XML halves
+  together regardless); `slide_path_kinds` walks a lifted `ShapeTree`
+  (descending into groups) collecting only the non-`Rect` entries
+  (`build_scene_with_kinds` already treats "absent from the table" as
+  `Rect`, so listing every rect shape explicitly would be redundant).
+- **`xenon_core::render::SlideSceneWithFills`** gains a `kinds: Vec<
+  (ObjectId, PathKind)>` field, populated by `slide_path_kinds` in
+  `resolve_slide_scene_with_theme`; `render_slide_png_with_theme` now
+  calls `render_scene_png_with_fills_and_kinds` (the thirteenth run's
+  richest entry point) instead of the fills-only variant.
+- **Proven against a real, found file** (not hand-built): `poi_shapes.
+  pptx` slide3's "Oval 2" shape (`prstGeom prst="ellipse"`, `p:style/
+  a:fillRef idx="1"` -> theme `accent1` `#4F81BD` via a plain `phClr`
+  fill-style-list entry, hand-verified against the fixture's raw XML
+  and theme) now renders as an actual circle: the bounding box's corner
+  pixel (408,200 device px, exact by construction — both EMU/9525
+  divisions land on exact integers) stays white, while the center
+  (456,248) is theme accent1 within a small AA tolerance. Committed as
+  `real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box` in
+  `render_e2e.rs` — genuine regression coverage, not a one-off scratch
+  check this time.
+- REQ: App K B.9 (tiny first corner, now reaching a real render), same
+  RN-REQ-18 posture as the thirteenth/fourteenth run's backend growth.
+
+## Done (previous iteration, 2026-07-27 thirteenth run — the LR-A2 color-
 ## transform pipeline: tint/shade/lumMod/lumOff/satMod/hueMod/alpha/
 ## alphaMod/alphaOff, wired end to end through a real found file)
 - **Fourth+ concurrency episode, read first (a positive data point this
@@ -1053,28 +1084,18 @@
 
 ## Next (in order)
 1. **Rendering pipeline, continued** (landed across the sixth through
-   thirteenth runs: round_emu, geometry resolution + full B.6 affine, a
+   fourteenth runs: round_emu, geometry resolution + full B.6 affine, a
    retained scene graph, the `RasterBackend` trait, real end-to-end
    wiring, placeholder xfrm inheritance through the layout/master chain,
    theme color scheme + clrMap + solid-fill resolution (both direct
    `a:solidFill` and `p:style/a:fillRef`), the **full LR-A2 color-
    transform pipeline** (tint/shade/lumMod/lumOff/satMod/hueMod/alpha/
-   alphaMod/alphaOff, thirteenth run) painted as real fills proven
-   against real found files, and ellipse preset-geometry rendering in
-   `xenon-raster` — see above for each run's detail). Read SPEC-04
-   (layout resolution) and SPEC-05 (scene graph/raster) in full before
-   the next slice. Candidates, roughly plan-ordered (plan/plan.tex
-   wk7-12):
-   - **Wire the twelfth run's ellipse capability into `xenon-core`**
-     (read `p:spPr/a:prstGeom@prst` off a shape's bag, same pattern as
-     `xenon-core::theme`'s fill readers, call
-     `render_scene_png_with_fills_and_kinds`) — a small, self-contained
-     ticket, deliberately deferred twice now (twelfth run to avoid a
-     collision with this run; this run left it alone too, staying
-     inside `xenon-core::theme`/`xenon-layout::color` and never
-     touching `xenon-raster`, for the same collision-avoidance reason).
-     Probably the highest-value next pick precisely because two runs in
-     a row have now stepped around it.
+   alphaMod/alphaOff, thirteenth run), and (fourteenth run) ellipse
+   preset-geometry rendering wired all the way to
+   `render_slide_png_with_theme`, proven on a real found file — see
+   above for each run's detail). Read SPEC-04 (layout resolution) and
+   SPEC-05 (scene graph/raster) in full before the next slice.
+   Candidates, roughly plan-ordered (plan/plan.tex wk7-12):
    - A **committed** `render_e2e.rs` fixture exercising the
      `p:style/a:fillRef` path specifically with a real found file (the
      eleventh run's real-file proof was a one-off scratch check, not

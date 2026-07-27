@@ -11,12 +11,14 @@ use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::Rgba8;
-use xenon_raster::render::{render_scene_png, render_scene_png_with_fills};
+use xenon_raster::render::{render_scene_png, render_scene_png_with_fills_and_kinds};
+use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
 
 use xenon_layout::color::ResolvedColor;
 
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
+use crate::shape_kind::slide_path_kinds;
 use crate::theme::{read_clr_map, read_color_scheme, resolve_slide_fills};
 
 /// Relationship-type URI suffixes IO-A1's edges use to find a slide's
@@ -238,7 +240,9 @@ pub fn render_slide_png_with_chain(
 /// Everything [`resolve_slide_scene_with_chain`] produces, plus each
 /// resolved shape's own solid-fill color (`crate::theme` — direct
 /// `p:spPr/a:solidFill` only, no fill inheritance; see that module's
-/// scope notes for what is and is not resolved).
+/// scope notes for what is and is not resolved) and its `prstGeom`-
+/// derived [`PathKind`] (`crate::shape_kind` — `rect`/`ellipse` only,
+/// App K B.9's tiny opening corner).
 pub struct SlideSceneWithFills {
     /// The resolved geometry (placeholder-chain-aware).
     pub scene: ResolvedScene,
@@ -250,6 +254,10 @@ pub struct SlideSceneWithFills {
     /// unresolvable `schemeClr`, `a:noFill`, a gradient/pattern/picture
     /// fill, …) are simply absent — never a fabricated default.
     pub fills: Vec<(ObjectId, ResolvedColor)>,
+    /// `(shape id, PathKind)` for every shape whose `prstGeom` is
+    /// `ellipse` (shapes not listed paint as [`PathKind::Rect`], the
+    /// default — see [`crate::shape_kind::slide_path_kinds`]).
+    pub kinds: Vec<(ObjectId, PathKind)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -319,7 +327,13 @@ pub fn resolve_slide_scene_with_theme(
     })()
     .unwrap_or_default();
 
-    Ok(SlideSceneWithFills { scene, fills })
+    let kinds = slide_path_kinds(&lifted.tree);
+
+    Ok(SlideSceneWithFills {
+        scene,
+        fills,
+        kinds,
+    })
 }
 
 fn read_clr_map_for(
@@ -333,13 +347,18 @@ fn read_clr_map_for(
 }
 
 /// Like [`render_slide_png_with_chain`], but with resolved fill colors
-/// painted under each shape's outline ([`resolve_slide_scene_with_theme`]).
+/// painted under each shape's outline and `ellipse`-`prstGeom` shapes
+/// painted as true ellipses rather than their bounding box
+/// ([`resolve_slide_scene_with_theme`]).
 pub fn render_slide_png_with_theme(
     pptx_bytes: &[u8],
     part_name: &str,
 ) -> Result<Vec<u8>, RenderSlideError> {
-    let SlideSceneWithFills { scene, fills } =
-        resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
+    let SlideSceneWithFills {
+        scene,
+        fills,
+        kinds,
+    } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     let fills: Vec<(ObjectId, Rgba8)> = fills
         .into_iter()
         .map(|(id, rgb)| {
@@ -354,5 +373,6 @@ pub fn render_slide_png_with_theme(
             )
         })
         .collect();
-    render_scene_png_with_fills(&scene, &fills).map_err(|e| RenderSlideError::Raster(e.to_string()))
+    render_scene_png_with_fills_and_kinds(&scene, &fills, &kinds)
+        .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }

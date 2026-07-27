@@ -858,3 +858,65 @@ fn real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_paints() 
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Ellipse preset geometry (crate::shape_kind), wired into
+// render_slide_png_with_theme: a real file's `prstGeom prst="ellipse"`
+// shape must paint as a true inscribed ellipse, not its bounding box.
+// ---------------------------------------------------------------------
+
+/// `poi_shapes.pptx` slide3's "Oval 2" shape (hand-verified against the
+/// fixture's raw XML): inside a 1:1-remap group (chOff/chExt equal the
+/// group's own off/ext, so no scaling), its own off(3886200,1905000)
+/// ext(914400,914400) is already device-space EMU. `px = emu/9525`
+/// (RN-INV-2) gives an exact device rect of (408,200,96,96) -- both
+/// divisions are exact (3886200 = 9525*408, 914400 = 9525*96), so no
+/// rounding ambiguity in the pinned coordinates below. Its `p:style`
+/// `a:fillRef idx="1"` resolves through the theme's `accent1`
+/// (`#4F81BD`, hand-verified against `ppt/theme/theme1.xml`) via a
+/// plain `phClr` fill-style-list entry (no shade/tint modifiers).
+#[test]
+fn real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box() {
+    let bytes = test_examples_pptx("poi_shapes.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide3 = names
+        .iter()
+        .find(|n| n.ends_with("slide3.xml"))
+        .expect("slide3 exists");
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide3).expect("resolves");
+    assert_eq!(
+        with_fills.kinds.len(),
+        1,
+        "exactly one ellipse-prstGeom shape on this slide"
+    );
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide3).expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    // ppt/presentation.xml declares sldSz cx="9144000" cy="6858000" (4:3)
+    // -> 960x720 device px exactly (both divisions exact by 9525).
+    assert_eq!((width, height), (960, 720));
+
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    // The oval's bounding box is (408,200)-(504,296) device px. Its
+    // corner sits outside the inscribed circle -- must stay white.
+    assert_eq!(
+        px(408, 200),
+        [255, 255, 255, 255],
+        "the bounding box corner is outside the inscribed ellipse"
+    );
+    // The center (456,248) must be filled with theme accent1 (#4F81BD).
+    let center = px(456, 248);
+    let expected: [u8; 4] = [0x4F, 0x81, 0xBD, 255];
+    for (ch, (&got, &want)) in center.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (i16::from(got) - i16::from(want)).abs() <= 4,
+            "channel {ch}: got {got}, expected ~{want} (+-4 AA tolerance)"
+        );
+    }
+}
