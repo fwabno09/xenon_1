@@ -368,6 +368,77 @@ fn python_pptx_real_world_fixture_resolves_seven_shapes_at_expected_positions() 
     );
 }
 
+/// The chain-aware fix against the same real-world (non-corpus) fixture:
+/// `python-pptx_test_slides.pptx`'s title placeholder (`p:ph type="title"`,
+/// no idx, no own `a:xfrm`) has no `a:xfrm` on its slideLayout2.xml
+/// placeholder either (both hand-verified against the fixture's raw
+/// bytes — layout2's title `p:sp` carries a bare `<p:spPr/>`), so the
+/// chain must skip the layout level and inherit from slideMaster1.xml's
+/// title placeholder instead: off `(457200,274638)` ext
+/// `(8229600,1143000)`. That makes 8 resolved shapes where the simple
+/// path above resolves 7 (title newly included).
+#[test]
+fn python_pptx_via_the_chain_aware_path_also_resolves_the_title_from_its_master() {
+    let bytes = test_examples_pptx("python-pptx_test_slides.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let resolved = resolve_slide_scene_with_chain(&bytes, &names[0]).expect("resolves");
+    assert_eq!(
+        resolved.shapes.len(),
+        8,
+        "the 7 xfrm-bearing shapes plus the title, now inherited from the master"
+    );
+    let title_aabb = (
+        457_200i64,
+        274_638i64,
+        457_200 + 8_229_600,
+        274_638 + 1_143_000,
+    );
+    assert!(
+        resolved
+            .shapes
+            .iter()
+            .any(|s| s.device_aabb() == title_aabb),
+        "expected the master-inherited title box {title_aabb:?} among the resolved shapes"
+    );
+
+    // Render for real and write to disk so the fix is inspectable as an
+    // actual PNG, not just asserted geometry (the brief's "render both to
+    // actual PNG files and inspect the byte-level pixel content" ask).
+    let png_bytes = render_slide_png_with_chain(&bytes, &names[0]).expect("renders");
+    let out_path = repo_root()
+        .join("target")
+        .join("python_pptx_with_chain.png");
+    fs::write(&out_path, &png_bytes)
+        .unwrap_or_else(|e| panic!("write {}: {e}", out_path.display()));
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+    assert!(
+        !all_pixels_white(&pixels),
+        "8 resolved shapes should paint something"
+    );
+    let (bx0, by0, bx1, by1) = non_white_bbox(w, h, &pixels).expect("non-blank canvas");
+    // The title's device rect (round_emu(emu, 9525), scale 1.0):
+    // x=round(457200/9525)=48, y=round(274638/9525)=29 (274638/9525=28.83),
+    // right=round(8686800/9525)=912, bottom=round(1417638/9525)=149. The
+    // title is the top-most/left-most shape on this slide, so it should
+    // set (or tie for) the overall non-blank bbox's top-left corner.
+    assert!(bx0 as i64 <= 48 + 2, "left edge at/near x=48, got {bx0}");
+    assert!(by0 as i64 <= 29 + 2, "top edge at/near y=29, got {by0}");
+    // Sanity: the bbox must extend well past the title alone (the other
+    // 7 shapes are still there too).
+    assert!(
+        bx1 > 500,
+        "bbox should extend past the title's own right edge, got {bx1}"
+    );
+    assert!(
+        by1 > 200,
+        "bbox should extend past the title's own bottom edge, got {by1}"
+    );
+}
+
 #[test]
 fn python_pptx_render_is_byte_identical_across_two_calls() {
     let bytes = test_examples_pptx("python-pptx_test_slides.pptx");

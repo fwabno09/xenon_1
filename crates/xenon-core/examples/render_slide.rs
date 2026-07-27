@@ -1,6 +1,11 @@
-//! Manual end-to-end example for this iteration's rendering-pipeline
-//! vertical slice: open a real `.pptx` file, resolve one slide's geometry,
-//! rasterize it, and write a PNG to disk.
+//! Manual end-to-end example for the rendering-pipeline vertical slice:
+//! open a real `.pptx` file, resolve one slide's geometry, rasterize it,
+//! and write a PNG to disk. Uses
+//! [`xenon_core::render::render_slide_png_with_chain`] (not the plain
+//! [`xenon_core::render::render_slide_png`]) so this example demonstrates
+//! the full pipeline, placeholder-chain geometry inheritance (LR-A1 step
+//! 3) included — a title/content placeholder with no own `a:xfrm` now
+//! shows its inherited layout/master position instead of rendering blank.
 //!
 //! Usage: `cargo run -p xenon-core --example render_slide -- <deck.pptx>
 //! [part-name] [out.png]` — `part-name` defaults to the first slide-typed
@@ -53,7 +58,7 @@ fn main() -> ExitCode {
         None => default_out_path(pptx_path),
     };
 
-    match xenon_core::render::render_slide_png(&bytes, &part_name) {
+    match xenon_core::render::render_slide_png_with_chain(&bytes, &part_name) {
         Ok(png_bytes) => match fs::write(&out_path, &png_bytes) {
             Ok(()) => {
                 println!(

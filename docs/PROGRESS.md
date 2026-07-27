@@ -6,27 +6,111 @@
 ## Status
 - Phase: 0/1 boundary — placeholders now inherit position/size through
   the slideLayout/slideMaster chain (LR-A1 step 3), fixing the
-  blank-title-placeholder gap the seventh run flagged. Still ahead
-  before this is a real renderer: theme/style/font resolution (LR-A1's
-  other property categories — color/fill/text still render as nothing),
-  text shaping/autofit, the preset-geometry evaluator (187 shapes, App K
-  B.9 — every `Path` today is literally a bounding rectangle), the
-  layout-type-conditional refinement on placeholder type-equivalence,
-  Picture placeholders (no `ph` field on the `Picture` model type yet),
-  and the render-scale `k` knob (hardcoded to 1.0).
+  blank-title-placeholder gap the seventh run flagged, and the fix is
+  now wired into the one path a human actually runs
+  (`examples/render_slide.rs` uses `render_slide_png_with_chain`, ninth
+  run). Still ahead before this is a real renderer: theme/style/font
+  resolution (LR-A1's other property categories — color/fill/text still
+  render as nothing), text shaping/autofit, the preset-geometry
+  evaluator (187 shapes, App K B.9 — every `Path` today is literally a
+  bounding rectangle), the layout-type-conditional refinement on
+  placeholder type-equivalence, Picture placeholders (no `ph` field on
+  the `Picture` model type yet), and the render-scale `k` knob
+  (hardcoded to 1.0).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-27 (rustc
   1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (eighth run):
-  **187 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (ninth run):
+  **188 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
   member_read 11 + inflate_read 7 + roundtrip_write 3; xenon-xml
   hardening 13 + rawtree 11 + emit_children 12 + text_decode 4;
   xenon-model capture 8 + package_read 21 + rel_graph 14 + lift_p0 18;
   xenon-layout math 8 + geometry 3 + affine 8 + scene 8 + placeholder
   10 = 37; xenon-raster raster 3 + backend 3 + scene 2 + render 3 = 11;
-  xenon-core lib (presentation) 1 + layer_check 3 + render_e2e 9 = 13).
-- fmt: **GREEN** — `cargo fmt --check` exit 0.
+  xenon-core lib (presentation) 1 + layer_check 3 + render_e2e 10 = 14).
+- fmt: **GREEN** — `cargo fmt --check` exit 0 (after `cargo fmt`; the
+  ninth run's new test needed one reflow).
 - clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
-  warnings` exit 0 under the hardened workspace [lints] set.
+  warnings` exit 0 under the hardened workspace [lints] set (re-verified
+  after a `cargo clean -p xenon-core -p xenon-layout` to force a real
+  recheck, not a cached no-op).
+
+## Done (this iteration, 2026-07-27 ninth run — closing out the
+## placeholder-chain ticket: wiring the fix into the actually-run path,
+## plus real-world-fixture with-chain verification)
+- **Third concurrency note, read first**: this run started mid-race with
+  the eighth run described below — same ticket, same tree. By the time
+  this run had read the spec and written its own
+  `crates/xenon-layout/src/placeholder.rs` (LR-REQ-23's matching rule,
+  9 tests including the idx-vs-type disambiguation the brief asked for),
+  the eighth run's instance had *already* discovered that file mid-flight,
+  compared it favorably against its own first draft, adopted it into
+  `scene::resolve_scene_with_chain`, and committed everything (`233545f`,
+  `1284939`) before this run could act — including a docs/PROGRESS entry
+  crediting the adoption. Diffed the committed `placeholder.rs` against
+  this run's own working copy: byte-identical (`diff` empty), so nothing
+  was lost or reconciled by hand; this run picked up from the committed
+  state rather than redoing or re-reviewing already-landed work. Two
+  concurrency notes in the previous entry, three now — worth a human's
+  attention if this keeps happening (see the standing blocker at the
+  bottom of this file).
+- **Gap found in the eighth run's otherwise-complete landing**: the new
+  chain-aware path (`resolve_slide_scene_with_chain`/
+  `render_slide_png_with_chain`) was added *beside* the original
+  `resolve_slide_scene`/`render_slide_png`, and every caller except the
+  test suite was left pointed at the *old*, non-inheriting functions —
+  including `crates/xenon-core/examples/render_slide.rs`, the one
+  command a human runs to actually look at a rendered slide. Running the
+  example against `one-title.pptx` still produced a blank PNG after the
+  eighth run's commit, even though the underlying fix was real and
+  tested. Fixed: `render_slide.rs` now calls `render_slide_png_with_chain`
+  (doc comment updated to say why) — the fix is now visible through the
+  actual demo, not just assertions in a test file.
+- **Real-world-fixture with-chain verification, the other half of this
+  iteration's brief** (`python-pptx_via_the_chain_aware_path_also_
+  resolves_the_title_from_its_master`, `crates/xenon-core/tests/
+  render_e2e.rs`): the eighth run's own new test only covered
+  `one-title.pptx`; `Test_Examples/pptx/python-pptx_test_slides.pptx`
+  (the non-corpus real-world file) was left checked only against the
+  *simple* path (7 shapes, unchanged, correct for that path). Hand-
+  traced its title's chain: slide's title `p:ph type="title"`, no idx,
+  no own `a:xfrm`; its slideLayout2.xml title placeholder also has no
+  `a:xfrm` (`<p:spPr/>` empty — read directly from the packaged bytes via
+  `System.IO.Compression.ZipFile`, no Python available in this
+  environment); slideMaster1.xml's title placeholder (also
+  `type="title"`, no idx) *does* carry one: off `(457200,274638)` ext
+  `(8229600,1143000)` — so the chain must skip the layout level and
+  resolve from the master, landing at exactly 8 resolved shapes (the
+  prior 7 plus the title). New test pins the count and that exact AABB,
+  writes the rendered PNG to `target/python_pptx_with_chain.png`, and
+  checks the decoded non-blank-pixel bbox is consistent with the title
+  now being the top-most/left-most painted shape.
+- **Pixel-level before/after evidence actually produced and viewed**
+  (not just asserted in a test — the brief's explicit ask): a throwaway
+  example (`render_both_scratch.rs`, written, run, and deleted — not
+  committed) called both `render_slide_png` and
+  `render_slide_png_with_chain` on `one-title.pptx` and decoded both
+  PNGs' non-blank-pixel bounding boxes: **before** (simple path) =
+  `None` (fully blank canvas, confirming the documented pre-fix gap);
+  **after** (chain-aware path) = `Some((95, 47, 1184, 168))`, matching
+  the manifest's hand-computed expected device box
+  `x=[96,1184], y=[48,168]` (`914400/9525=96` … `(457200+1143000)/
+  9525=168`) within 1px (AA/stroke tolerance, same posture as the
+  existing `ascii_text` wiring test). Both PNGs were also opened and
+  visually inspected: the before-image is blank white; the after-image
+  shows a real rectangle outline near the top of the slide, in the
+  position the manifest recorded as the expected geometry. The
+  `python-pptx` real-world fixture's chain-aware PNG
+  (`target/python_pptx_with_chain.png`) was likewise opened and visually
+  inspected: 8 outlined rectangles, the new title box a wide rectangle
+  spanning most of the slide's top edge, consistent with the master's
+  authored title geometry.
+- Verified green from a cold build: `cargo clean -p xenon-core -p
+  xenon-layout` then `cargo clippy --workspace --all-targets -- -D
+  warnings` (real recheck, not a cache hit) and `cargo test --workspace`
+  (188 passed) both exit clean; `cargo fmt` needed one reflow on the new
+  test (applied, `cargo fmt --check` now clean).
+- REQ: SPEC-04 LR-A1 step 3, LR-REQ-23 (unchanged from the eighth run —
+  this run is wiring/verification, not new matching logic).
 
 ## Done (this iteration, 2026-07-27 eighth run — placeholder xfrm
 ## inheritance through the slideLayout/slideMaster chain)
@@ -630,13 +714,15 @@
 - (nothing — iteration closed with the tree clean and green)
 
 ## Next (in order)
-1. **Rendering pipeline, continued** (landed across the sixth, seventh,
-   and eighth runs: round_emu, two geometry-resolution implementations,
-   a retained scene graph, the `RasterBackend` trait, real end-to-end
-   wiring, and now placeholder xfrm inheritance through the layout/
-   master chain — see above for each run's detail). Read SPEC-04 (layout
-   resolution) and SPEC-05 (scene graph/raster) in full before the next
-   slice. Candidates, roughly plan-ordered (plan/plan.tex wk7-12): theme/
+1. **Rendering pipeline, continued** (landed across the sixth through
+   ninth runs: round_emu, two geometry-resolution implementations, a
+   retained scene graph, the `RasterBackend` trait, real end-to-end
+   wiring, placeholder xfrm inheritance through the layout/master chain,
+   and (ninth run) wiring that fix into the example a human actually
+   runs plus with-chain verification against the real-world fixture —
+   see above for each run's detail). Read SPEC-04 (layout resolution)
+   and SPEC-05 (scene graph/raster) in full before the next slice.
+   Candidates, roughly plan-ordered (plan/plan.tex wk7-12): theme/
    style/font resolution (LR-A1's *other* property categories — color/
    fill/text render as nothing today even where geometry now resolves;
    this is probably the next highest-value step, since a rendered box
@@ -678,6 +764,20 @@
    side edits, same discipline as the B.1 amendment.
 
 ## Blockers / flags for humans
+- **Repeated loop concurrency, now three times** (2026-07-27, ninth run):
+  two independently-running instances of this same loop have now raced
+  on the identical next ticket three separate times (sixth/seventh runs
+  on raster v0; eighth/ninth runs on placeholder-chain geometry — see
+  each run's "concurrency note" above for the blow-by-blow). Every race
+  so far has converged cleanly (shared file names, one side adopting the
+  other's more-complete work, no lost commits) — but that has been luck
+  plus both instances following the same "check git log/status, don't
+  reset, reconcile like a real concurrent edit" discipline, not a
+  structural guarantee. If more than one loop instance running against
+  this same checkout is intentional, consider whether a lightweight
+  claim/lock file (or simply not running two instances against one
+  working tree) is worth adding — this is a process question, not a
+  spec-content one, so it is flagged here rather than acted on.
 - **Spec gaps found while encoding the layer check** (spec-side fixes via
   registry discipline needed, not code-side improvisation):
   (a) **ARCH-REQ-1's edge set predates the `xenon-xml` crate** — no
