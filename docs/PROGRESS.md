@@ -4,23 +4,101 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
-- Phase: 0 (P0 lift + round-trip skeleton + Part.variant/A14 landed; a
-  scope redirect toward the rendering pipeline — SPEC-04 layout
-  resolution + SPEC-05 scene graph/raster, real PNG-per-slide output —
-  is the user's stated direction for the NEXT dedicated iteration; this
-  iteration deliberately did not start any of that, see "Next" below).
+- Phase: 0/1 boundary — raster v0 landed (first pixels out of the
+  engine): round_emu, group-flatten geometry resolution, and
+  shape-bounding-box PNG output. Still ahead before this is a real
+  renderer: theme/style resolution, text shaping/autofit, the
+  preset-geometry evaluator, fills/colors, a retained scene graph +
+  z-order, and the RN-REQ-18 RasterBackend trait (currently one
+  concrete backend, no trait).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-27 (rustc
   1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (fifth run):
-  **134 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (sixth run):
+  **145 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
   member_read 11 + inflate_read 7 + roundtrip_write 3; xenon-xml
   hardening 13 + rawtree 11 + emit_children 12 + text_decode 4;
-  xenon-model capture 8 + package_read 21 + rel_graph 14 + lift_p0 18).
+  xenon-model capture 8 + package_read 21 + rel_graph 14 + lift_p0 18;
+  xenon-layout math 8 + geometry 3; xenon-raster raster 3).
 - fmt: **GREEN** — `cargo fmt --check` exit 0.
 - clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
   warnings` exit 0 under the hardened workspace [lints] set.
 
-## Done (this iteration, 2026-07-27 fifth run — Next items 1 and 2)
+## Done (this iteration, 2026-07-27 sixth run — raster v0 per the
+## user's stated redirect toward the rendering pipeline)
+- **Dependency intake round 3 EXECUTED**: `tiny-skia 0.12.0`
+  (default-features off, `std` only — `png`/`png-format`/`simd` all off)
+  + `png 0.18.1` (default features). Exact `=` pins, checksums/licenses/
+  measured-unsafe-token-counts recorded in
+  `docs/decisions/dep-intake-003-raster.md` +
+  `specs/dependencies-v0.1.toml`. Flagged honestly: `png`'s transitive
+  `flate2`→`miniz_oxide 0.8.9` is a *second*, older miniz_oxide version
+  alongside the `0.9.1` already pinned directly for `xenon-opc`'s IO-A6
+  path — recorded duplication, not a determinism/correctness problem
+  (the two copies never share state), a candidate for a future
+  dependency-hygiene pass. REQ: ARCH-REQ-18/9.
+- **`xenon_layout::math::round_emu`, red-then-green**
+  (`crates/xenon-layout/src/math.rs`, 8 tests): App K B.46's single
+  rounding site. **Found and fixed a real bug in the appendix's own
+  pseudocode**: the negative-`num` branch as literally written
+  (`-(((den - r) * 2 > den) as i128)`) gives wrong answers — e.g.
+  `round_emu(-1, 4)` (true value -0.25, nearest integer 0) comes out -1.
+  Hand-verified the correct formula against every case in the test
+  table (an exhaustive small-domain sign/parity table plus the B.52
+  worked pixel constants) before fixing: the correct negative-branch
+  bump is `(r * 2 > den) as i128`, added not subtracted, strict `>` not
+  `>=`. Documented as an open spec flag (see below) rather than silently
+  deviating. `emu_to_px` (RN-INV-2, scale 1.0 only) sits on top.
+- **`xenon_layout::geometry::resolve_shape_rects`, red-then-green**
+  (`crates/xenon-layout/src/geometry.rs`, 3 tests): flattens the P0
+  shape tree's group nesting (LR-A6) into device-space EMU rects via one
+  `round_emu` call per axis per composition step. Test oracle is App K
+  B.60's worked example, transcribed and checked against this code's
+  output, not just internal self-consistency. Degenerate chExt (0 or
+  negative) clamps that axis' scale to 0 rather than dividing by zero or
+  emitting a diagnostic (diagnostic plumbing deferred — noted in the
+  module doc). Deliberately out of scope, documented in-code: rotation/
+  flip (RN-REQ-16's rotate step), and shapes with no `a:xfrm` at all
+  (skipped rather than placed at a fabricated origin — SPEC-01 §18's
+  inherit/degenerate rule needs placeholder-chain resolution this slice
+  doesn't have).
+- **`xenon_raster::raster::render_shape_boxes_png`, red-then-green**
+  (`crates/xenon-raster/src/raster.rs`, 3 tests): strokes each resolved
+  rect as a black 1px hairline outline (the spec's own documented
+  default for absent `a:ln@w` — not fabricated) on an opaque white
+  background via tiny-skia, encodes through `png` under App K B.10's
+  exact pinned settings (RGBA8, bit depth 8, filter `NoFilter`,
+  `DeflateCompression::Level(6)`, chunk order IHDR→IDAT→IEND with no
+  ancillary chunks — verified by a test that walks the chunk sequence
+  byte-by-byte, plus a round-trip decode check on dimensions/color type/
+  bit depth). No fills/colors (`p:spPr`'s fill/line properties are not
+  in the P0 model — outline-only so nothing is invented), no text
+  glyphs (no shaping/font system exists), no `RasterBackend` trait
+  (RN-REQ-18 — one concrete backend so far; the trait is deferred until
+  a second backend exists, per the project's no-premature-abstraction
+  rule).
+- **Verified end-to-end against real (non-corpus) PowerPoint files, not
+  just synthetic fixtures**: ran the full open→lift→resolve→raster
+  pipeline against `Test_Examples/pptx/poi_ArtisticEffectSample.pptx`
+  (an Apache POI test file, not rights-cleared into the governed
+  corpus — used for a one-off, uncommitted demo driver only, then
+  deleted along with its temporary `xenon-core` dev-dependencies) and
+  produced a real 960×540 PNG showing slide 1's two shapes (Title +
+  TextBox) as correctly-positioned outlined boxes.
+- **A concurrency note for future loop iterations**: this iteration
+  raced a second, independently-running instance of this same loop that
+  picked the identical next ticket (`Part.variant`/A14, landed in the
+  prior iteration) and later the identical dependency intake (tiny-skia/
+  png, same versions, same feature choices) at the same time. One
+  `Cargo.toml` collision (duplicate `[workspace.dependencies]` keys) was
+  caught and fixed by hand; everything else converged cleanly on shared
+  file names (both instances referenced `dep-intake-003-raster.md`).
+  Worth knowing if a future iteration sees unexplained working-tree
+  diffs it didn't create: check `git log`/`git status` before assuming
+  corruption — it may be a concurrent iteration, not damage.
+- REQ: ARCH-REQ-18/9, LR-REQ-15, RN-INV-2, RN-REQ-16 (partial: scale/
+  translate only, no rotate), App K B.46/B.52/B.60/B.10.
+
+## Done (previous iteration, 2026-07-27 fifth run — Next items 1 and 2)
 - **xenon-opc IO-A7 ZipWriter round-trip skeleton, red-then-green**
   (`crates/xenon-opc/src/writer.rs`, `src/container.rs`'s new
   `read_member_raw_bytes`, `tests/roundtrip_write.rs`, 3 tests; red
@@ -309,41 +387,40 @@
 - (nothing — iteration closed with the tree clean and green)
 
 ## Next (in order)
-1. **SCOPE REDIRECT (human decision, communicated 2026-07-27 fifth run):**
-   the roadmap is being pointed at the rendering pipeline next — real
-   PNG-per-slide output following SPEC-04 layout resolution and SPEC-05
-   scene graph/raster exactly (a deliberate, spec-compliant escalation,
-   not a shortcut). This iteration was explicitly told NOT to start any
-   of that work and did not — item 2 below (the old Next list) landed
-   first since it was already mid-flight, then this iteration stopped.
-   A future iteration should read SPEC-04 (layout resolution) and
-   SPEC-05 (scene graph/raster) in full before starting, get a
-   dedicated, fully-scoped brief, and figure out the W-ticket breakdown
-   (plan/plan.tex's Phase-0/1 weeks past W4) — nothing about scope or
-   ticket order is pre-decided here.
-2. ~~The round-trip skeleton~~ / ~~`Part.variant` + A14~~ — **DONE this
-   iteration**, see above.
-3. Remaining W4 model work, now that the round-trip skeleton and
-   Part.variant/A14 are landed: the attribute-lift prop tables (rPr/pPr/
-   bodyPr per SPEC-01 §16), cxnSp/graphicFrame typing, DM-A2 post-lift
-   graph validation, and the arena/ModelIndex (DM-REQ-20; ObjectId
-   registration currently lives only on the nodes). Whether this or the
-   rendering redirect (item 1) goes first is the human's call, not
-   pre-decided here.
-4. CI verification: push to a GitHub remote (human action); ci.yml still
+1. **Rendering pipeline, continued** (raster v0 landed this iteration —
+   round_emu, group-flatten geometry, shape-bounding-box PNG; see above).
+   Read SPEC-04 (layout resolution) and SPEC-05 (scene graph/raster) in
+   full before the next slice. Candidates, roughly plan-ordered
+   (plan/plan.tex wk7-12): style/theme resolution + placeholder chain
+   (unblocks real xfrm inheritance instead of skipping unplaceable
+   shapes); text shaping (rustybuzz — needs its own dependency intake)
+   + line breaking; the preset-geometry evaluator (187 shapes, App K
+   B.9) to replace bounding-box-only rendering; fills/colors from
+   `p:spPr`; rotation/flip (RN-REQ-16's remaining transform-stack step);
+   a retained scene graph + z-order (RN-REQ-17) once more than boxes
+   needs painting; the RN-REQ-18 `RasterBackend` trait once a second
+   backend is actually needed (not before — no premature abstraction).
+2. Remaining W4 model work (independent of the rendering track): the
+   attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
+   graphicFrame typing, DM-A2 post-lift graph validation, and the arena/
+   ModelIndex (DM-REQ-20; ObjectId registration currently lives only on
+   the nodes).
+3. CI verification: push to a GitHub remote (human action); ci.yml still
    UNVERIFIED. Consider adding `cargo build --locked` intake-manifest
    cross-check job once cargo-deny is sanctioned.
-5. Vendor presetShapeDefinitions.xml + real hashes into specs/assets.lock
-   (needs its own network + licence sanction; pins still `pending`).
-6. W3 per plan: fixgen v0 in Rust replacing build_smoke_fixtures.ps1;
+4. Vendor presetShapeDefinitions.xml + real hashes into specs/assets.lock
+   (needs its own network + licence sanction; pins still `pending`) —
+   also now a prerequisite for the preset-geometry evaluator above.
+5. W3 per plan: fixgen v0 in Rust replacing build_smoke_fixtures.ps1;
    04_bombs corpus family (generated-at-test bombs per SPEC-03's ZIP64
    fixture note) to hold the container-scale bomb rows.
-7. Remaining registry-discipline spec gaps from the flags below:
+6. Remaining registry-discipline spec gaps from the flags below:
    ARCH-REQ-1 edge-set placement of xenon-xml (flag a, now also covering
    the RelGraph-in-model placement), the SPEC-02 internal naming drift
    (flags b/c), the SPEC-03 part-name case-comparison contradiction
-   (flag f), the B.4 run-key parent rendering (flag g) — spec-side
-   edits, same discipline as the B.1 amendment.
+   (flag f), the B.4 run-key parent rendering (flag g), **the App K B.46
+   round_emu negative-branch bug (flag h, new this iteration)** — spec-
+   side edits, same discipline as the B.1 amendment.
 
 ## Blockers / flags for humans
 - **Spec gaps found while encoding the layer check** (spec-side fixes via
@@ -403,7 +480,20 @@
       pins the other form, the `run_id`/`child_key` vectors in
       lift_p0.rs must be recomputed (they are externally computed .NET
       SHA-256 constants, so the tests would catch the change loudly).
-  (a)–(c), (e), (f), (g) remain open.
+  (h) **App K B.46's `round_emu` pseudocode has a bug in the negative-`num`
+      branch** (2026-07-27, sixth run): as literally written,
+      `bump = -(((den - r) * 2 > den) as i128)` for `num < 0`. Transcribed
+      verbatim this gives wrong answers — e.g. `round_emu(-1, 4)` (true
+      value -0.25, nearest integer 0 under half-away-from-zero) comes out
+      -1, and `round_emu(-3, 4)` and several other cells in the small-
+      domain table are likewise wrong. `crates/xenon-layout/src/math.rs`
+      implements the hand-verified correct formula instead —
+      `bump = (r * 2 > den) as i128` (added, not subtracted; strict `>`,
+      not `>=`) — and documents the deviation in the function's own
+      doc comment. A registry-disciplined spec edit should correct App K
+      B.46's text; until then, code follows the mathematically verified
+      formula, not the appendix.
+  (a)–(c), (e)–(h) remain open.
 - **CI has never run** — no runner locally; needs a GitHub remote + first
   push (human action).
 - **libFuzzer targets (fuzz_zip/fuzz_xml) pending sanction**: cargo-fuzz +
