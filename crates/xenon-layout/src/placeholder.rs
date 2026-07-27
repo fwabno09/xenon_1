@@ -1,7 +1,24 @@
-//! SPEC-04 Algorithm LR-A1 step 3 — the placeholder chain, **geometry
-//! property category only** (LR-A1 is defined "per shape, per property
-//! category"; style/fill/text-property resolution through this same
-//! algorithm is separately scoped, not implemented here).
+//! SPEC-04 Algorithm LR-A1 step 3 — the placeholder chain. LR-A1 is defined
+//! "per shape, per property category"; the matching rule itself (LR-REQ-23)
+//! and the slide→layout→master level-walk are identical across every
+//! category, so this module factors that shared machinery into one generic
+//! function, [`resolve_placeholder_property`], rather than one
+//! implementation per category:
+//!
+//! - [`resolve_placeholder_xfrm`] is the geometry instance (this module's
+//!   original, still-narrowest reader — extracts `a:xfrm`).
+//! - `xenon-core::theme`'s fill/style-matrix inheritance
+//!   (`resolve_slide_fills_with_chain`) is a second instance, added once
+//!   fill resolution existed to inherit *from* — it lives one crate up
+//!   because the color math (`p:spPr/a:solidFill`, `p:style/a:fillRef`,
+//!   theme/clrMap resolution) is `xenon-core`'s, not this crate's, to know
+//!   (see this module's "pure function" note below): it supplies its own
+//!   per-shape fill-resolution closure to `resolve_placeholder_property`
+//!   instead of this module re-implementing a parallel fill-aware lookup.
+//! - Any future property category (stroke color via `a:lnRef`, text
+//!   styling, …) should do the same: write the category's own per-shape
+//!   extraction logic wherever that logic already lives, and drive it
+//!   through this one matching/level-walk function.
 //!
 //! Quoting LR-A1 step 3 (`specs/spec04.tex`): "if the shape has a
 //! placeholder reference, resolve the matching layout placeholder
@@ -67,33 +84,56 @@ pub enum PlaceholderLevel {
     Master,
 }
 
+/// LR-A1 step 3, generalized past any one property category: resolve
+/// `ph`'s matching placeholder shape in `layout_tree` via LR-REQ-23
+/// ([`match_placeholder_shape`]), and — if `extract` finds a value on it —
+/// return that value at [`PlaceholderLevel::Layout`]; otherwise repeat
+/// against `master_tree` at [`PlaceholderLevel::Master`]; otherwise `None`.
+/// This is the exact "first explicit value along slide->layout->master
+/// wins" walk LR-A1 step 3 specifies, independent of *which* property
+/// `extract` reads off the matched shape — a matched placeholder that has
+/// no value of its own for that property (`extract` returns `None` on it)
+/// is correctly treated as absent at that level ("skip missing level", the
+/// same rule the edge-case table states for a dangling idx), letting the
+/// walk continue to the next level rather than stopping at a match with
+/// nothing to inherit.
+#[must_use]
+pub fn resolve_placeholder_property<'a, T>(
+    ph: &PhRef,
+    layout_tree: Option<&'a ShapeTree>,
+    master_tree: Option<&'a ShapeTree>,
+    mut extract: impl FnMut(&'a Shape) -> Option<T>,
+) -> Option<(T, PlaceholderLevel)> {
+    if let Some(shape) = layout_tree.and_then(|t| match_placeholder_shape(&t.shapes, ph)) {
+        if let Some(value) = extract(shape) {
+            return Some((value, PlaceholderLevel::Layout));
+        }
+    }
+    if let Some(shape) = master_tree.and_then(|t| match_placeholder_shape(&t.shapes, ph)) {
+        if let Some(value) = extract(shape) {
+            return Some((value, PlaceholderLevel::Master));
+        }
+    }
+    None
+}
+
 /// LR-A1 step 3 for the geometry category: resolve `ph`'s `a:xfrm`
 /// through the layout, then the master, taking the first level whose
 /// matched placeholder shape itself carries an explicit `a:xfrm` (a level
 /// that matches but has no xfrm of its own is treated as absent —
 /// "skip missing level", same rule the edge-case table states for a
-/// dangling idx).
+/// dangling idx). Now a thin instance of [`resolve_placeholder_property`]
+/// rather than its own walk — see the module docs for why the walk itself
+/// was factored out.
 #[must_use]
 pub fn resolve_placeholder_xfrm<'a>(
     ph: &PhRef,
     layout_tree: Option<&'a ShapeTree>,
     master_tree: Option<&'a ShapeTree>,
 ) -> Option<(&'a Xfrm, PlaceholderLevel)> {
-    if let Some(xfrm) = layout_tree.and_then(|t| placeholder_xfrm_in(t, ph)) {
-        return Some((xfrm, PlaceholderLevel::Layout));
-    }
-    if let Some(xfrm) = master_tree.and_then(|t| placeholder_xfrm_in(t, ph)) {
-        return Some((xfrm, PlaceholderLevel::Master));
-    }
-    None
-}
-
-fn placeholder_xfrm_in<'a>(tree: &'a ShapeTree, ph: &PhRef) -> Option<&'a Xfrm> {
-    match_placeholder_shape(&tree.shapes, ph)?
-        .sp_pr
-        .as_ref()?
-        .xfrm
-        .as_ref()
+    resolve_placeholder_property(ph, layout_tree, master_tree, |s| {
+        s.sp_pr.as_ref()?.xfrm.as_ref()
+    })
 }
 
 /// Every top-level shape that is itself a placeholder, paired with its
@@ -372,5 +412,60 @@ mod tests {
     fn absent_layout_and_master_trees_resolve_to_none() {
         let ph = query(Some("title"), None);
         assert!(resolve_placeholder_xfrm(&ph, None, None).is_none());
+    }
+
+    // ---- resolve_placeholder_property: genuinely generic, not just xfrm --
+
+    /// A placeholder shape with a caller-chosen `cnvpr_id`, standing in for
+    /// some other per-shape property `resolve_placeholder_xfrm` never
+    /// touches -- proving [`resolve_placeholder_property`] is not secretly
+    /// specialized to `Xfrm` despite `resolve_placeholder_xfrm` being its
+    /// only caller elsewhere in this crate today (`xenon-core::theme`'s
+    /// fill inheritance is the other real caller, one crate up, exercised
+    /// by that crate's own tests).
+    fn ph_shape_with_id(key: &str, ph_type: Option<&str>, idx: Option<u32>, id: u32) -> ShapeNode {
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(key),
+            cnvpr_id: id,
+            name: String::new(),
+            ph: Some(PhRef {
+                ph_type: ph_type.map(String::from),
+                idx,
+            }),
+            sp_pr: None,
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    #[test]
+    fn resolve_placeholder_property_extracts_an_arbitrary_field_not_just_xfrm() {
+        let layout = tree_of(vec![ph_shape_with_id("l#1", Some("title"), Some(3), 42)]);
+        let ph = query(Some("title"), Some(3));
+        let (value, level) =
+            resolve_placeholder_property(&ph, Some(&layout), None, |s| Some(s.cnvpr_id))
+                .expect("matches");
+        assert_eq!(value, 42);
+        assert_eq!(level, PlaceholderLevel::Layout);
+    }
+
+    #[test]
+    fn resolve_placeholder_property_skips_a_level_whose_extract_returns_none() {
+        // `cnvpr_id == 0` stands in for "this level's placeholder matched,
+        // but has no value of its own for the property being resolved" --
+        // exactly the "skip missing level" rule `resolve_placeholder_xfrm`
+        // encodes for a missing `a:xfrm`, but here for a property this
+        // crate has never heard of.
+        let layout = tree_of(vec![ph_shape_with_id("l#1", Some("title"), Some(3), 0)]);
+        let master = tree_of(vec![ph_shape_with_id("m#1", Some("title"), Some(3), 7)]);
+        let ph = query(Some("title"), Some(3));
+        let extract = |s: &Shape| (s.cnvpr_id != 0).then_some(s.cnvpr_id);
+        let (value, level) =
+            resolve_placeholder_property(&ph, Some(&layout), Some(&master), extract)
+                .expect("matches at master");
+        assert_eq!(value, 7);
+        assert_eq!(level, PlaceholderLevel::Master);
     }
 }

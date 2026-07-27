@@ -11,46 +11,212 @@
   `alphaOff`/`tint`/`shade`/`lumMod`/`lumOff`/`satMod`/`hueMod`, App K
   B.7), `ellipse`/`rect` `prstGeom` presets paint as their true shape on
   a real rendered `.pptx` file (fourteenth run, wired through
-  `render_slide_png_with_theme`), and (**sixteenth run**) `rect`-kind
-  shapes that are rotated/flipped now paint as their true device-space
-  quadrilateral (RN-REQ-16) instead of an axis-aligned bounding box —
-  proven on `poi_sample_pptx_grouping_issues.pptx`'s real `rot="
-  -5400000"` shapes, no `xenon-core` changes needed (the fix is entirely
-  internal to `xenon-raster`, so it applies automatically wherever
-  `render_slide_png_with_theme` is already called). Still ahead: the
-  same true-quad treatment for `PathKind::Ellipse` (a rotated ellipse
-  still renders inscribed in its unrotated AABB — a narrower, documented
-  remaining gap); fill/style *inheritance* through the placeholder
-  chain; gradient/pattern fill style-list entries (recorded as
+  `render_slide_png_with_theme`), (sixteenth run) `rect`-kind shapes that
+  are rotated/flipped paint as their true device-space quadrilateral
+  (RN-REQ-16) instead of an axis-aligned bounding box, and (**seventeenth
+  run**) a placeholder shape with **no fill of its own** (neither a
+  direct `a:solidFill` nor a resolvable `p:style/a:fillRef`) now
+  **inherits its layout, then master, placeholder's own fill** — LR-A1
+  step 3's fill/style property category, the same idx-then-type
+  matching/level-walk the geometry category already used, now factored
+  into one generic function (`xenon_layout::placeholder::
+  resolve_placeholder_property`) both categories share rather than two
+  parallel lookups. Still ahead: true-quad treatment for
+  `PathKind::Ellipse` (a rotated ellipse still renders inscribed in its
+  unrotated AABB); gradient/pattern fill style-list entries (recorded as
   present-but-unresolved); `a:lnRef` (stroke color); `clrMapOvr`; text
   shaping/autofit; the other 185 `prstGeom` presets + `custGeom` (App K
-  B.9 — this run is still 2 of 187); the layout-type-conditional
-  placeholder type-equivalence refinement; Picture placeholders; the
-  render-scale `k` knob (hardcoded to 1.0).
-- Build: **GREEN** — `cargo build --workspace` clean 2026-07-27 (rustc
-  1.97.1 via rust-toolchain.toml), including while `xenon-core`/
-  `xenon-layout::placeholder` were mid-edit by a concurrent loop
-  instance (not this run's files).
-- Tests: **GREEN for the files this run touched** — `cargo test -p
-  xenon-raster` 2026-07-27 (sixteenth run): **19 passed / 0 failed**
-  (raster 3 + backend 5 (+2 new: `fill_quad`/`stroke_quad` discriminating
-  tests) + scene 5 (+1 new: rotated-quad-diverges-from-aabb) + render 4
-  — up from 16). Full-workspace count last independently verified at the
-  fifteenth run (244 passed) and not re-run whole-workspace this run
-  since `xenon-core`/`xenon-layout::placeholder` were mid-edit by a
-  concurrent process for the entire duration (see concurrency note
-  below) — only `cargo build --workspace` (not `test`) was re-checked to
-  confirm the tree as a whole still compiles.
-- fmt: **GREEN for xenon-raster** — `cargo fmt -p xenon-raster` clean
-  (no diff beyond this run's own edits). Workspace-wide fmt/clippy not
-  re-run this run (see Tests note above).
-- clippy: **GREEN for xenon-raster** — `cargo clippy -p xenon-raster
-  --all-targets -- -D warnings` exit 0.
+  B.9 — still 2 of 187); the layout-type-conditional placeholder type-
+  equivalence refinement; Picture placeholders; the render-scale `k`
+  knob (hardcoded to 1.0).
+- Build: **GREEN** — `cargo build --workspace` and `--examples` clean
+  2026-07-27 (rustc 1.97.1 via rust-toolchain.toml). This run's own final
+  check briefly hit a real, transient **red**: a *second* concurrent
+  instance began renaming `xenon-raster`'s `fill_ellipse`/`stroke_ellipse`
+  to `fill_quad_ellipse`/`stroke_quad_ellipse` (extending RN-REQ-16's
+  rotated-quad treatment to the ellipse preset — exactly the item this
+  run's own Next-list update names below) mid-edit, leaving `render.rs`'s
+  call sites briefly out of sync with `backend.rs`'s renamed methods —
+  `cargo build -p xenon-core` failed with `E0599` (method not found) for
+  about a minute. Per standing protocol: did not touch `xenon-raster`
+  (not this run's files, and a file mid-rename by a live process);
+  polled (`until cargo build -p xenon-core ...; sleep 5`) rather than
+  editing around it or assuming it was stuck. It resolved on its own —
+  green again once the concurrent instance finished — confirming (again)
+  that a transient red from a live concurrent edit is not the same thing
+  as a broken tree, and that waiting/re-checking is the correct response,
+  not intervention. Also still uncommitted: `crates/xenon-model/examples/
+  validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1` (a separate,
+  non-colliding concurrent effort, not touched either).
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (seventeenth
+  run, final check after the transient red above cleared): **257
+  passed / 0 failed** (xenon-opc container_read 9 + member_read 11 +
+  inflate_read 7 + roundtrip_write 3; xenon-xml hardening 13 + rawtree
+  11 + emit_children 12 + text_decode 4; xenon-model capture 8 +
+  package_read 21 + rel_graph 14 + lift_p0 18; xenon-layout lib **49**
+  (up from 47 — 2 new: `resolve_placeholder_property_extracts_an_
+  arbitrary_field_not_just_xfrm`, `resolve_placeholder_property_skips_a_
+  level_whose_extract_returns_none`); xenon-raster lib **20** (up from
+  19 — the concurrent ellipse-rotated-quad work referenced above, not
+  this run's own change, verified compiling/green alongside it); xenon-
+  core lib **36** (up from 31 — 5 new `resolve_slide_fills_with_chain`
+  tests) + layer_check 3 + render_e2e **18** (up from 16 — 2 new:
+  `placeholder_with_no_own_fill_inherits_its_layout_placeholders_fill`,
+  `placeholder_fill_inheritance_is_ignored_by_the_simple_and_chain_
+  only_paths`)).
+- fmt: **GREEN** — `cargo fmt --check` exit 0 (workspace-wide).
+- clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
+  warnings` exit 0 (workspace-wide, including the concurrent instance's
+  in-flight `xenon-raster` changes).
 ## In flight
-- (nothing — iteration closed with xenon-raster/xenon-layout clean and
-  green; xenon-core/src/render.rs, xenon-core/src/theme.rs, and
-  xenon-layout/src/placeholder.rs are mid-edit by a concurrent loop
-  instance — not touched this run, see below)
+- (nothing of this run's own — `crates/xenon-raster/src/{backend,
+  render,scene}.rs` (extending RN-REQ-16's true-quad treatment to
+  `PathKind::Ellipse`, per this run's own Next-list note) and `crates/
+  xenon-model/examples/validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1`
+  are uncommitted work by concurrent loop instances, both verified
+  compiling/green as of this write-up but not touched by this run — see
+  concurrency note below)
+
+## Done (this iteration, 2026-07-27 seventeenth run — fill/style
+## *inheritance* through the placeholder chain, LR-A1 step 3's fill/style
+## property category, generalizing the geometry category's own matching
+## machinery instead of writing a second, parallel lookup)
+- **Sixth concurrency episode, read first**: this run started with
+  `crates/xenon-raster/src/{backend,scene}.rs` already dirty from the
+  sixteenth run above (file mtimes seconds old — genuinely live, not
+  stale); per the standing protocol this run stayed out of `xenon-raster`
+  entirely (a different crate, orthogonal ticket) and worked in
+  `xenon-layout::placeholder` and `xenon-core::{theme,render}` instead.
+  Before writing `docs/PROGRESS.md` this run's fresh `git log` showed the
+  sixteenth run's work had landed and committed cleanly as `9d88139`
+  ("raster: true rotated/flipped device-space quads...") partway through
+  this run — verified independently (`cargo test -p xenon-raster`:
+  19/19; `cargo fmt`/`clippy` clean) rather than trusting its own
+  PROGRESS.md claim at face value, same discipline as the fifteenth run.
+  A **second, new** concurrent instance then appeared (`crates/
+  xenon-model/examples/validate_pptx.rs`, `tools/gen_synthetic_pptx.ps1`,
+  untracked, mtimes minutes old at last check) — likely picking up the
+  "W3: fixgen v0 in Rust" or model-validation item from the Next list
+  below; left entirely untouched (different crate, no overlap with this
+  run's files). A **third-order note worth recording**: this run also
+  briefly raced its *own* mtime-restore mistake into looking like a false
+  test failure (see the next bullet) — a reminder that "verify, don't
+  assume" applies to one's own tooling missteps as much as to concurrent
+  instances.
+- **A genuine (self-inflicted, not concurrency-related) red-then-green
+  scare worth recording for future runs**: to *prove* the new tests
+  weren't vacuously true, this run temporarily disabled the inheritance
+  fallback in-place, ran the suite (3 of 5 new tests failed exactly as
+  expected — real red), then restored the original file via a raw
+  filesystem copy (`Copy-Item`) rather than the edit tool. `cargo test`
+  immediately after the restore *still showed the 3 failures* — alarming,
+  since the source was visibly back to the working version. Root cause:
+  `Copy-Item` preserved the backup's *original* (older) mtime, which was
+  earlier than the disabled version's own mtime that cargo's fingerprint
+  cache had recorded, so cargo silently reused the stale (disabled) test
+  binary instead of recompiling — 0.04s "Finished" with no "Compiling"
+  line was the tell. Bumping the file's mtime forward
+  (`(Get-Item ...).LastWriteTime = Get-Date`) forced a real recompile,
+  which then showed all 5 green as expected. Recorded because it is
+  exactly the kind of false "stalled/reverted" signal this file's
+  concurrency notes have repeatedly warned about — except self-inflicted
+  by a manual file-copy restore rather than a concurrent process, and
+  worth generalizing the existing lesson: **mtime-based staleness
+  signals (cargo's fingerprinting included, not just "has this file
+  changed recently") can be wrong; a `cargo test` that finishes
+  suspiciously fast after a file is touched is itself a signal to check,
+  not just trust.**
+- **`xenon_layout::placeholder::resolve_placeholder_property`**
+  (`crates/xenon-layout/src/placeholder.rs`): factored the existing
+  `resolve_placeholder_xfrm`'s LR-REQ-23 matching + slide→layout→master
+  level-walk into one generic function, `resolve_placeholder_property<T>
+  (ph, layout_tree, master_tree, extract: impl FnMut(&Shape) -> Option
+  <T>) -> Option<(T, PlaceholderLevel)>` — `resolve_placeholder_xfrm` is
+  now a one-line instance of it (`extract = |s| s.sp_pr.as_ref()?.xfrm.
+  as_ref()`), unchanged behavior (all 10 pre-existing tests still pass
+  verbatim). 2 new tests
+  (`resolve_placeholder_property_extracts_an_arbitrary_field_not_just_
+  xfrm`, `resolve_placeholder_property_skips_a_level_whose_extract_
+  returns_none`) exercise the generic function directly with a
+  non-`Xfrm` property (`Shape::cnvpr_id`, standing in for "some other
+  per-shape property this crate has never heard of") to prove it is not
+  secretly specialized to geometry — proof requested by this run's own
+  brief ("reuse that pattern, don't write a parallel lookup"), not just
+  asserted. Module docs rewritten to state the generalization and name
+  `xenon-core::theme`'s fill inheritance as the second real caller.
+- **`xenon_core::theme::resolve_slide_fills_with_chain`**
+  (`crates/xenon-core/src/theme.rs`, 5 new tests): the fill-inheritance
+  sibling of the existing `resolve_slide_fills` (kept unchanged and
+  coexisting, same posture as `xenon_layout::scene::resolve_scene`/
+  `resolve_scene_with_chain`) — for each shape, its own solid fill
+  (direct or style-ref, `resolve_shape_fill_full`) wins if present;
+  otherwise, if the shape has a `p:ph` link, `xenon_layout::placeholder::
+  resolve_placeholder_property` finds the matching layout, then master,
+  placeholder shape, and this module's own closure re-runs
+  `resolve_shape_fill_full` against *that* shape's bags (own crate's
+  color logic, reused unchanged — not duplicated into `xenon-layout`,
+  which has no theme/clrMap knowledge and shouldn't). Tests: inherits
+  from the layout when the slide shape has none; the shape's own fill
+  still wins when both exist; falls through to the master when the
+  layout's matching placeholder has no fill of its own ("skip missing
+  level", same rule the geometry category uses); a shape with no `p:ph`
+  link never fabricates a fill; descends into groups. Verified
+  red-then-green for real: temporarily disabled the new fallback and
+  confirmed exactly the 3 dependent tests failed (see the mtime-scare
+  bullet above for how that verification itself briefly went sideways).
+- **`xenon_core::render::resolve_slide_scene_with_theme`** (`crates/
+  xenon-core/src/render.rs`): its one internal fill-resolution call
+  switched from `resolve_slide_fills` to `resolve_slide_fills_with_
+  chain`, passing the `layout_tree`/`master_tree` it already computes
+  for the geometry chain — `render_slide_png_with_theme` (the CLI's one
+  real entry point) needed **no signature or call-site change at all**;
+  this is exactly the "extend the richest entry point in place"
+  convention the fifteenth run established, applied for real this run
+  rather than just cited.
+- **Real, found-file search performed and honestly reported empty**: to
+  find a real (non-hand-built) file exercising this exact gap, wrote a
+  throwaway scan (not committed) comparing `resolve_slide_fills` against
+  `resolve_slide_fills_with_chain` across all 235 files in
+  `Test_Examples/pptx` + `Test_Examples/google_slides` — **zero** slides
+  where the chain-aware variant resolved strictly more fills. Investigated
+  why by hand on `poi_themes.pptx` slide4 (a file whose master alone
+  resolves 32 fills of its own): its title placeholder, its layout's
+  (slideLayout28) matching title placeholder, and its master's
+  (slideMaster3) matching title placeholder all have empty/fill-less
+  `p:spPr` — the master's 32 resolvable fills belong to *decorative,
+  non-placeholder* shapes, never to a placeholder shape itself. This
+  pattern repeated across every file the scan flagged as having
+  placeholder-tree fills at all: real-world authoring tools essentially
+  never put a literal `a:solidFill`/`p:style/a:fillRef` directly on a
+  master/layout **placeholder** shape (position/text-style templates,
+  yes; fill, no) — the same kind of honest empty-result finding the
+  tenth run recorded for direct-shape `a:solidFill` before real
+  `p:style/a:fillRef`-using files were found. Given that, this run's
+  committed regression coverage
+  (`placeholder_with_no_own_fill_inherits_its_layout_placeholders_fill`,
+  `crates/xenon-core/tests/render_e2e.rs`) uses a minimal, fully-real
+  OPC package built the same way (and by the same `build_zip` helper) as
+  the tenth run's `build_solid_fill_package` — not a found file, and
+  says so in its own comment.
+- **Real pixel evidence, through the actual CLI, not just the library
+  function** (this run's explicit standing instruction): wrote the hand-
+  built fixture's bytes to `target/placeholder_fill_demo.pptx`, then ran
+  `cargo run -p xenon-core --example render_slide -- target/
+  placeholder_fill_demo.pptx` (no part-name arg — the package has exactly
+  one slide part, so the CLI's own default-to-first-slide-part path was
+  exercised too) — real command, real process, no test harness involved.
+  Output: `rendered target/placeholder_fill_demo.pptx [/ppt/slides/
+  slide1.xml] -> placeholder_fill_demo.png (351 bytes)`. Decoded the
+  resulting PNG: **192x96** px (1828800x914400 EMU / 9525, exact), center
+  pixel **`[255, 0, 0, 255]`** — pure red, the theme's `accent1`, proving
+  the layout placeholder's fill was actually inherited *and painted*
+  through the unmodified CLI entry point, not merely asserted by a test.
+  The scratch fixture/PNG files and the throwaway scan example were
+  deleted afterward, not committed (same "run it, look at it, delete it"
+  posture as the fifteenth/sixteenth runs' own scratch checks).
+- REQ: SPEC-04 LR-A1 step 3 (fill/style property category, the item this
+  run's brief named first), LR-REQ-23 (matching rule, reused not
+  reimplemented).
 
 ## Done (this iteration, 2026-07-27 sixteenth run — RN-REQ-16: true
 ## rotated/flipped device-space quads instead of axis-aligned bounding
@@ -1303,20 +1469,30 @@
    - Text shaping (rustybuzz — needs its own dependency intake) + line
      breaking; the other 185 `prstGeom` presets + `custGeom` (App K
      B.9's full evaluator — the twelfth run's ellipse is 2 of 187);
-     fill/style *inheritance* through the placeholder chain (geometry
-     inherits, fill does not yet); gradient/pattern fill-style-list
-     entries (currently recorded as present-but-unresolved); `p:
-     clrMapOvr`; true rotated *ellipse* rendering — the sixteenth run
-     gave `PathKind::Rect` its true device-space quad (RN-REQ-16), but
-     `PathKind::Ellipse` still uses the unrotated AABB, so a rotated
-     `prstGeom prst="ellipse"` still renders as the ellipse inscribed in
-     its *unrotated* bounding box; the layout-type-conditional
-     refinement on the placeholder body/subTitle type-equivalence class;
-     Picture placeholders (`Picture` has no `ph` field yet); the
-     render-scale `k` knob (App K B.10/B.52, currently hardcoded to
-     1.0); a proper `p:sldIdLst`-order slide enumeration (xenon-model
-     doesn't model `p:presentation` yet — `xenon-core::presentation`/
-     `slide_part_names` are stopgaps, flagged in-code).
+     gradient/pattern fill-style-list entries (currently recorded as
+     present-but-unresolved); `p:clrMapOvr`; true rotated *ellipse*
+     rendering — the sixteenth run gave `PathKind::Rect` its true
+     device-space quad (RN-REQ-16), but `PathKind::Ellipse` still uses
+     the unrotated AABB, so a rotated `prstGeom prst="ellipse"` still
+     renders as the ellipse inscribed in its *unrotated* bounding box;
+     the layout-type-conditional refinement on the placeholder body/
+     subTitle type-equivalence class; Picture placeholders (`Picture`
+     has no `ph` field yet); the render-scale `k` knob (App K B.10/B.52,
+     currently hardcoded to 1.0); a proper `p:sldIdLst`-order slide
+     enumeration (xenon-model doesn't model `p:presentation` yet —
+     `xenon-core::presentation`/`slide_part_names` are stopgaps, flagged
+     in-code). **Landed, seventeenth run**: fill/style *inheritance*
+     through the placeholder chain (geometry inherited since the eighth
+     run; fill now does too, `xenon_core::theme::
+     resolve_slide_fills_with_chain`) — no real found file was located
+     exercising this exact gap (see that run's Done entry for the
+     235-file search and why), so its committed coverage is a hand-built
+     fixture, same honest posture as the tenth run's direct-solidFill
+     fixture before real style-ref files were found. A **committed
+     `render_e2e.rs` fixture exercising the fill inheritance path against
+     a real found file** would still close that gap if one ever turns up
+     (e.g. a wider corpus, or a `legacy_ppt`/`keynote`-adjacent sample
+     with an actual placeholder-level fill) — flagged, not blocking.
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
    graphicFrame typing, DM-A2 post-lift graph validation, and the arena/
@@ -1401,7 +1577,36 @@
   the same files a relayed-from-outside check had called static. A
   briefing claiming staleness should be treated as a hypothesis to
   re-verify firsthand (right now, not from a relayed prior observation),
-  not a settled premise to act on.
+  not a settled premise to act on. **Update, sixteenth/seventeenth
+  runs — a sixth episode, three-way again, non-colliding**: the
+  sixteenth run stayed confined to `xenon-raster` (RN-REQ-16 rotated
+  quads) while the seventeenth run (this entry's own run) worked
+  `xenon-layout::placeholder` + `xenon-core::{theme,render}` at the same
+  time — the sixteenth run's own PROGRESS entry explicitly recorded
+  seeing this run's files dirty and routing around them, and this run
+  independently verified the sixteenth run's landed commit (`9d88139`)
+  rather than trusting its claims. A **third**, still-uncommitted
+  instance then appeared (`crates/xenon-model/examples/validate_pptx.rs`,
+  `tools/gen_synthetic_pptx.ps1`) before this run finished — left
+  untouched, different crate, no overlap. **A fourth instance then
+  started editing `xenon-raster` again** (renaming `fill_ellipse`/
+  `stroke_ellipse` to `fill_quad_ellipse`/`stroke_quad_ellipse`, extending
+  RN-REQ-16 to the ellipse preset) while this run was still finishing up
+  — its intermediate, mid-rename state briefly made `cargo build -p
+  xenon-core` fail with a real `E0599` (the renamed methods' old call
+  sites in `render.rs` hadn't caught up yet). This run polled
+  (`until cargo build ...; sleep 5`, capped attempts) rather than editing
+  `xenon-raster` itself or assuming the tree was broken — it went green
+  again on its own about a minute later. Four non-colliding overlaps
+  now in this one run alone (thirteenth, sixteenth/seventeenth, plus two
+  more mid-seventeenth) against three colliding ones earlier (sixth/
+  seventh, eighth/ninth) — the discipline keeps holding, but is still
+  not a structural guarantee, and this run's own experience (a build
+  transiently failing due to nothing this run did) is a concrete example
+  of why: a human running `cargo build` at exactly the wrong moment would
+  see the same real, if temporary, failure. The lightweight claim/
+  lock-file suggestion above remains unactioned and is looking
+  increasingly worth someone's time.
 - **Spec gaps found while encoding the layer check** (spec-side fixes via
   registry discipline needed, not code-side improvisation):
   (a) **ARCH-REQ-1's edge set predates the `xenon-xml` crate** — no

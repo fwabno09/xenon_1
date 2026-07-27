@@ -19,7 +19,7 @@ use xenon_layout::color::ResolvedColor;
 
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::slide_path_kinds;
-use crate::theme::{read_clr_map, read_color_scheme, resolve_slide_fills};
+use crate::theme::{read_clr_map, read_color_scheme, resolve_slide_fills_with_chain};
 
 /// Relationship-type URI suffixes IO-A1's edges use to find a slide's
 /// layout and a layout's master (both Transitional and Strict URI bases
@@ -238,21 +238,27 @@ pub fn render_slide_png_with_chain(
 }
 
 /// Everything [`resolve_slide_scene_with_chain`] produces, plus each
-/// resolved shape's own solid-fill color (`crate::theme` — direct
-/// `p:spPr/a:solidFill` only, no fill inheritance; see that module's
-/// scope notes for what is and is not resolved) and its `prstGeom`-
-/// derived [`PathKind`] (`crate::shape_kind` — `rect`/`ellipse` only,
-/// App K B.9's tiny opening corner).
+/// resolved shape's own-or-inherited solid-fill color (`crate::theme` —
+/// direct `p:spPr/a:solidFill`/`p:style/a:fillRef` first, now falling back
+/// to the matching layout/master placeholder's own fill
+/// ([`crate::theme::resolve_slide_fills_with_chain`], LR-A1 step 3's
+/// fill/style property category) when the shape has neither; see that
+/// module's scope notes for what is and is not resolved) and its
+/// `prstGeom`-derived [`PathKind`] (`crate::shape_kind` — `rect`/`ellipse`
+/// only, App K B.9's tiny opening corner).
 pub struct SlideSceneWithFills {
     /// The resolved geometry (placeholder-chain-aware).
     pub scene: ResolvedScene,
     /// `(shape id, resolved fill color)` for every shape whose own
-    /// `a:solidFill` (or style-ref) resolved to a concrete color — the
-    /// full LR-A2 transform chain already applied
+    /// `a:solidFill`/style-ref resolved to a concrete color, **or**, absent
+    /// that, whose matching layout/master placeholder's own fill did
+    /// ([`crate::theme::resolve_slide_fills_with_chain`]) — the full LR-A2
+    /// transform chain already applied
     /// ([`xenon_layout::color::apply_color_transforms`]), alpha included.
-    /// Shapes without a resolvable fill (no `a:solidFill`/style ref, an
-    /// unresolvable `schemeClr`, `a:noFill`, a gradient/pattern/picture
-    /// fill, …) are simply absent — never a fabricated default.
+    /// Shapes without any resolvable fill at any chain level (no
+    /// `a:solidFill`/style ref anywhere in the chain, an unresolvable
+    /// `schemeClr`, `a:noFill`, a gradient/pattern/picture fill, …) are
+    /// simply absent — never a fabricated default.
     pub fills: Vec<(ObjectId, ResolvedColor)>,
     /// `(shape id, PathKind)` for every shape whose `prstGeom` is
     /// `ellipse` (shapes not listed paint as [`PathKind::Rect`], the
@@ -262,8 +268,10 @@ pub struct SlideSceneWithFills {
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
 /// each shape's solid-fill color through the theme/clrMap chain
-/// (`crate::theme`): the slide's layout, the layout's master, and the
-/// master's theme are all located via the same best-effort IO-A1
+/// (`crate::theme::resolve_slide_fills_with_chain`, which also inherits a
+/// placeholder's fill from its layout/master placeholder when the shape
+/// has no fill of its own): the slide's layout, the layout's master, and
+/// the master's theme are all located via the same best-effort IO-A1
 /// navigation as the placeholder chain — a missing/unresolvable theme or
 /// clrMap degrades to no fills resolved (every shape renders outline-
 /// only, the [`resolve_slide_scene_with_chain`] behavior), not an error.
@@ -318,8 +326,10 @@ pub fn resolve_slide_scene_with_theme(
         let theme_part = package.part(theme_name.as_deref()?)?;
         let theme_tree = theme_part.xml(&xml_limits).ok()?;
         let scheme = read_color_scheme(theme_tree)?;
-        Some(resolve_slide_fills(
+        Some(resolve_slide_fills_with_chain(
             &lifted.tree,
+            layout_tree.as_ref(),
+            master_tree.as_ref(),
             theme_tree,
             &clr_map,
             &scheme,

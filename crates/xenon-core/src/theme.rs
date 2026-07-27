@@ -44,16 +44,24 @@
 //! since combining both is the single most intricate corner of
 //! DrawingML's style-matrix color system and out of this slice's brief.
 //!
+//! **Fill *inheritance* through the placeholder chain**
+//! ([`resolve_slide_fills_with_chain`]): a shape with a `p:ph` link and no
+//! own fill (direct or style-referenced) resolves the matching layout,
+//! then master, placeholder's own fill instead of "no fill" — LR-A1 step
+//! 3's fill/style property category, the same matching/level-walk rule
+//! the geometry category already uses
+//! ([`xenon_layout::placeholder::resolve_placeholder_property`], reused
+//! here rather than re-implemented). [`resolve_slide_fills`] (no chain) is
+//! kept unchanged alongside it, same coexistence as
+//! `xenon_layout::scene::resolve_scene`/`resolve_scene_with_chain`.
+//!
 //! **Deliberately out of scope**: `clrMapOvr` (a slide/layout override of
 //! the master's `p:clrMap` — this module always resolves through the
 //! master's map); gradient/pattern/picture fills (`a:gradFill`/
 //! `a:pattFill`/`a:blipFill` — only `a:solidFill` is read; `a:noFill` and
 //! anything else resolve to "no fill", same as absent); `a:lnRef`
-//! (line/stroke color — only `a:fillRef` is read); fill *inheritance*
-//! through the placeholder chain (a shape with no own fill — direct or
-//! style-referenced — resolves to no fill, even if its layout/master
-//! placeholder has one); of LR-A2/App K B.7's nine documented color-
-//! transform ops, all nine are read and applied
+//! (line/stroke color — only `a:fillRef` is read); of LR-A2/App K B.7's
+//! nine documented color-transform ops, all nine are read and applied
 //! ([`xenon_layout::color::ColorTransformOp`]) — but a transform-child
 //! element outside that documented nine (`a:satOff`, `a:hueOff`,
 //! `a:gamma`, `a:invGamma`, `a:comp`, `a:gray`, `a:red`/`a:redMod`/
@@ -547,6 +555,107 @@ fn collect_fills(
                 }
             }
             ShapeNode::Group(g) => collect_fills(&g.children, theme_tree, clr_map, scheme, out),
+            ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
+/// Like [`resolve_slide_fills`], but with fill **inheritance** through the
+/// placeholder chain — LR-A1 step 3's fill/style property category, the
+/// natural next step once geometry already inherited
+/// ([`xenon_layout::scene::resolve_scene_with_chain`]): a shape with a
+/// `p:ph` link and no fill of its own (neither a direct
+/// `p:spPr/a:solidFill` nor a resolvable `p:style/a:fillRef`,
+/// [`resolve_shape_fill_full`]) looks up the matching placeholder in
+/// `layout_tree`, then `master_tree`
+/// ([`xenon_layout::placeholder::resolve_placeholder_property`] — the
+/// *exact* LR-REQ-23 matching/level-walk the geometry category's own
+/// `resolve_placeholder_xfrm` uses, reused here rather than a second,
+/// parallel lookup; this module supplies its own per-shape fill-resolution
+/// closure since that logic — and the theme/clrMap it needs — is this
+/// crate's, not `xenon-layout`'s, to know), and resolves *that*
+/// placeholder shape's own fill instead. "First explicit value along
+/// slide→layout→master wins" (LR-A1 step 3), same rule the geometry
+/// category already follows.
+///
+/// **Scope note, same posture as the geometry category's own chain
+/// resolution**: placeholders are only ever direct `p:spTree` children
+/// (never nested inside a `p:grpSp`), so a shape's `p:ph` link is matched
+/// only against `layout_tree`/`master_tree`'s top-level shapes — regardless
+/// of how deeply the querying shape is itself nested inside slide-side
+/// groups (mirrors `xenon_layout::scene::resolve_scene_with_chain`'s
+/// identical posture for geometry).
+#[must_use]
+pub fn resolve_slide_fills_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_tree: Option<&ShapeTree>,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedColor)> {
+    let mut out = Vec::new();
+    collect_fills_with_chain(
+        &tree.shapes,
+        layout_tree,
+        master_tree,
+        theme_tree,
+        clr_map,
+        scheme,
+        &mut out,
+    );
+    out
+}
+
+fn collect_fills_with_chain(
+    nodes: &[ShapeNode],
+    layout_tree: Option<&ShapeTree>,
+    master_tree: Option<&ShapeTree>,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedColor)>,
+) {
+    let empty_bag = UnknownBag::new();
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) => {
+                let own = s.sp_pr.as_ref().and_then(|sp_pr| {
+                    resolve_shape_fill_full(&s.unknown, &sp_pr.unknown, theme_tree, clr_map, scheme)
+                });
+                let inherited = own.or_else(|| {
+                    let ph = s.ph.as_ref()?;
+                    xenon_layout::placeholder::resolve_placeholder_property(
+                        ph,
+                        layout_tree,
+                        master_tree,
+                        |candidate| {
+                            let sp_pr_bag =
+                                candidate.sp_pr.as_ref().map_or(&empty_bag, |p| &p.unknown);
+                            resolve_shape_fill_full(
+                                &candidate.unknown,
+                                sp_pr_bag,
+                                theme_tree,
+                                clr_map,
+                                scheme,
+                            )
+                        },
+                    )
+                    .map(|(rgb, _level)| rgb)
+                });
+                if let Some(rgb) = inherited {
+                    out.push((s.id, rgb));
+                }
+            }
+            ShapeNode::Group(g) => collect_fills_with_chain(
+                &g.children,
+                layout_tree,
+                master_tree,
+                theme_tree,
+                clr_map,
+                scheme,
+                out,
+            ),
             ShapeNode::Picture(_) => {}
         }
     }
@@ -1613,5 +1722,220 @@ mod tests {
             resolve_shape_fill_full(&no_fill_bag, &empty_sp_pr, &theme, &map, &scheme),
             None
         );
+    }
+
+    // ---- resolve_slide_fills_with_chain: placeholder fill inheritance --
+
+    use xenon_model::object_id::ObjectId;
+    use xenon_model::tree::{ChildRef, GroupShape, PhRef, Shape, SpPr};
+
+    fn cr() -> ChildRef {
+        ChildRef {
+            ordinal: 0,
+            node: 0,
+        }
+    }
+
+    fn shape_node_with_ph(
+        key: &str,
+        ph_type: Option<&str>,
+        idx: Option<u32>,
+        sp_pr_fill_xml: Option<&[u8]>,
+    ) -> ShapeNode {
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: Some(PhRef {
+                ph_type: ph_type.map(String::from),
+                idx,
+            }),
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: sp_pr_fill_xml.map_or_else(UnknownBag::new, bag_with),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        })
+    }
+
+    fn tree_of_shapes(shapes: Vec<ShapeNode>) -> ShapeTree {
+        ShapeTree {
+            shapes,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: cr(),
+        }
+    }
+
+    #[test]
+    fn resolve_slide_fills_with_chain_inherits_a_placeholder_fill_from_the_layout() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4, mapped identity
+        let theme = fmt_scheme_theme_tree();
+
+        // Slide: a title placeholder with no fill of its own.
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+        // Layout: the matching title placeholder, with a direct solidFill.
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
+        )]);
+
+        let fills =
+            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].0, ObjectId::from_key("slide#title"));
+        assert_eq!(
+            (fills[0].1.r, fills[0].1.g, fills[0].1.b, fills[0].1.a),
+            (0x44, 0x72, 0xC4, 255)
+        );
+    }
+
+    #[test]
+    fn resolve_slide_fills_with_chain_prefers_the_shapes_own_fill_over_inherited() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            Some(br#"<a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>"#),
+        )]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
+        )]);
+
+        let fills =
+            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(
+            (fills[0].1.r, fills[0].1.g, fills[0].1.b),
+            (0, 255, 0),
+            "the shape's own solidFill must win over the inherited placeholder fill"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_fills_with_chain_falls_through_to_master_when_the_layout_placeholder_has_no_fill(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+        // Layout has a matching placeholder, but it has no fill of its own
+        // -- "skip missing level", same rule the geometry category uses.
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+        let master = tree_of_shapes(vec![shape_node_with_ph(
+            "master#title",
+            Some("title"),
+            None,
+            Some(br#"<a:solidFill><a:srgbClr val="123456"/></a:solidFill>"#),
+        )]);
+
+        let fills = resolve_slide_fills_with_chain(
+            &slide,
+            Some(&layout),
+            Some(&master),
+            &theme,
+            &map,
+            &scheme,
+        );
+        assert_eq!(fills.len(), 1);
+        assert_eq!(
+            (fills[0].1.r, fills[0].1.g, fills[0].1.b),
+            (0x12, 0x34, 0x56)
+        );
+    }
+
+    #[test]
+    fn resolve_slide_fills_with_chain_does_not_fabricate_a_fill_for_non_placeholder_shapes() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let plain_shape = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("slide#plain"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::new(),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let slide = tree_of_shapes(vec![plain_shape]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
+        )]);
+
+        let fills =
+            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert!(
+            fills.is_empty(),
+            "a shape with no p:ph link must never inherit a placeholder's fill"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_fills_with_chain_descends_into_groups() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let inner = shape_node_with_ph("slide#g#title", Some("title"), None, None);
+        let group = ShapeNode::Group(GroupShape {
+            id: ObjectId::from_key("slide#g"),
+            cnvpr_id: 2,
+            name: String::new(),
+            grp_sp_pr: None,
+            children: vec![inner],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let slide = tree_of_shapes(vec![group]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
+        )]);
+
+        let fills =
+            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].0, ObjectId::from_key("slide#g#title"));
     }
 }

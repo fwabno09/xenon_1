@@ -922,6 +922,211 @@ fn real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box() {
 }
 
 // ---------------------------------------------------------------------
+// Placeholder fill *inheritance* (crate::theme::resolve_slide_fills_with_
+// chain, LR-A1 step 3's fill/style property category -- the natural next
+// step once geometry already inherited, eighth/ninth runs): a shape with
+// a `p:ph` link and no fill of its own resolves the matching layout
+// placeholder's own fill instead.
+//
+// **Honesty note**: no real-world file was found exercising this
+// specific pattern. A throwaway scan of every file in `Test_Examples/
+// pptx` and `Test_Examples/google_slides` (235 real, found decks) for a
+// slide shape with a `p:ph` link, no own fill, whose matching layout/
+// master placeholder *does* carry a fill turned up zero hits: real
+// decks' layout/master placeholder shapes almost always carry position/
+// text-style only (`p:spPr` empty or xfrm-only) -- when a real deck's
+// master/layout *does* carry a resolvable `p:style`/`a:solidFill` (many
+// do, e.g. `poi_themes.pptx`'s master has 32), it is always on a
+// decorative non-placeholder shape, never on the placeholder shape
+// itself (hand-verified: `poi_themes.pptx` slide4's title placeholder,
+// its layout's (slideLayout28) title placeholder, and its master's
+// (slideMaster3) title placeholder all have empty/fill-less `p:spPr`).
+// This mirrors the tenth run's identical finding for direct-shape
+// `a:solidFill` before real `p:style/a:fillRef`-using files were found --
+// here, unlike that case, no real file has turned up yet exercising
+// placeholder-*level* fill inheritance specifically, so this fixture is
+// hand-built (same minimal, fully-controlled OPC package shape as
+// `build_solid_fill_package`) rather than a found file, and says so.
+// ---------------------------------------------------------------------
+
+/// A minimal, complete package: the slide's title placeholder has its
+/// own `a:xfrm` (so geometry resolution is not what's under test) but no
+/// fill at all; the matching layout title placeholder has no `a:xfrm` but
+/// does carry a direct `a:solidFill` (`schemeClr accent1`), wired through
+/// the same real slideMaster/theme `clrMap` chain
+/// `build_solid_fill_package` uses (`accent1` maps to itself; theme
+/// `accent1` = pure red).
+fn build_placeholder_fill_inheritance_package() -> Vec<u8> {
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldSz cx="1828800" cy="914400"/>
+</p:presentation>"#;
+
+    // The title placeholder has its own position/size and prstGeom, but
+    // deliberately NO fill of any kind -- the exact gap this fixture
+    // targets.
+    const SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+
+    const SLIDE_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+    // The matching layout placeholder has no xfrm (irrelevant here -- the
+    // slide's own xfrm already resolves position), but does carry a
+    // direct solidFill: the value this fixture's shape should inherit.
+    const LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+      <p:spPr>
+        <a:solidFill><a:schemeClr val="accent1"/></a:solidFill>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sldLayout>"#;
+
+    const LAYOUT_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+
+    const MASTER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>"#;
+
+    const MASTER_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+
+    const THEME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="FF0000"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_XML),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_RELS),
+        ("ppt/slideLayouts/slideLayout1.xml", LAYOUT_XML),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", LAYOUT_RELS),
+        ("ppt/slideMasters/slideMaster1.xml", MASTER_XML),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", MASTER_RELS),
+        ("ppt/theme/theme1.xml", THEME_XML),
+    ])
+}
+
+#[test]
+fn placeholder_with_no_own_fill_inherits_its_layout_placeholders_fill() {
+    let bytes = build_placeholder_fill_inheritance_package();
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, &names[0]).expect("resolves");
+    assert_eq!(with_fills.scene.shapes.len(), 1);
+    assert_eq!(
+        with_fills.fills.len(),
+        1,
+        "the title placeholder has no fill of its own, but must inherit \
+         its layout placeholder's schemeClr=accent1 solidFill"
+    );
+    let (_, rgb) = with_fills.fills[0];
+    assert_eq!(
+        (rgb.r, rgb.g, rgb.b),
+        (0xFF, 0x00, 0x00),
+        "theme accent1 is pure red in this fixture"
+    );
+
+    // The real CLI entry point, not just the library resolution function.
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (192, 96)); // 1828800x914400 EMU / 9525
+    let center = ((h / 2 * w + w / 2) * 4) as usize;
+    assert_eq!(
+        &pixels[center..center + 4],
+        &[0xFF, 0x00, 0x00, 0xFF],
+        "the inherited fill must actually paint: the shape fills the \
+         whole slide, so its center pixel must be pure red"
+    );
+}
+
+/// The simple/chain-only paths must still be unaffected -- they resolve
+/// no fills at all (direct or inherited), same posture as
+/// `schemeclr_solid_fill_is_ignored_by_the_simple_and_chain_only_paths`.
+#[test]
+fn placeholder_fill_inheritance_is_ignored_by_the_simple_and_chain_only_paths() {
+    let bytes = build_placeholder_fill_inheritance_package();
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+
+    let png_bytes = render_slide_png(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let center = ((h / 2 * w + w / 2) * 4) as usize;
+    assert_eq!(
+        &pixels[center..center + 4],
+        &[255, 255, 255, 255],
+        "the simple path never paints fills -- center stays white"
+    );
+
+    let chain_png = render_slide_png_with_chain(&bytes, &names[0]).expect("renders");
+    let (_, _, chain_pixels) = decode_png(&chain_png);
+    assert_eq!(
+        &chain_pixels[center..center + 4],
+        &[255, 255, 255, 255],
+        "the chain-only path resolves geometry inheritance, not fills"
+    );
+}
+
+// ---------------------------------------------------------------------
 // CLI-example currency (the "render_slide.rs keeps calling a stale,
 // less-capable render_slide_png_with_* function" regression that has
 // already happened twice: `_with_chain` landed but the example kept
