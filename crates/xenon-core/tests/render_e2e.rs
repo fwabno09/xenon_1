@@ -481,11 +481,14 @@ fn every_00_smoke_fixture_slide_renders_byte_identically_when_recomputed() {
 // Theme/fill resolution (crate::theme): a hand-built minimal package
 // exercising the full chain -- slide -> layout -> master -> theme
 // navigation, p:clrMap indirection, a:schemeClr resolution, and the
-// raster fill paint -- since none of the 00_smoke fixtures or the
-// Test_Examples/pptx sample set happen to carry a direct
-// p:spPr/a:solidFill (the real-world files' fills route through
-// p:style's fillRef, a style-matrix reference this slice does not
-// resolve -- documented in xenon_core::theme's module docs).
+// raster fill paint. (A prior run's note here said no 00_smoke/
+// Test_Examples file had a direct p:spPr/a:solidFill; a later search
+// specifically for the LR-A2 *transform*-chain work below found two:
+// Test_Examples/pptx/poi_54542_cropped_bitmap.pptx (literal srgbClr, no
+// transforms) and poi_backgrounds.pptx (schemeClr + a real lumMod/
+// lumOff/alpha chain) -- see the real-world tests near the end of this
+// file. This hand-built package stays as the from-scratch, fully-
+// controlled proof of the theme/clrMap chain itself.)
 // ---------------------------------------------------------------------
 
 /// Deterministic stored-only single-disk ZIP (same shape as the other
@@ -698,4 +701,160 @@ fn schemeclr_solid_fill_is_ignored_by_the_simple_and_chain_only_paths() {
         &[255, 255, 255, 255],
         "the chain-only path resolves geometry inheritance, not fills"
     );
+}
+
+// ---------------------------------------------------------------------
+// LR-A2 color-transform pipeline (xenon_layout::color), against real-
+// world (non-corpus, not hand-built) files -- this iteration's brief's
+// explicit ask: "render a fixture ... that has an actual solid-color
+// fill ... inspect the output PNG's actual pixel color", plus a second
+// file with a genuine multi-op authored transform chain, not just a
+// literal-hex passthrough.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_54542_cropped_bitmap.pptx`, slide 1's first
+/// shape ("Rectangle 5", `cNvPr id="6"`): `p:spPr/a:solidFill/a:srgbClr
+/// val="3333CC"`, no transform ops, own `a:xfrm` off `(596900,406400)`
+/// ext `(3048000,1498600)` (hand-verified against the raw XML). The
+/// literal-hex base-color path, no theme/schemeClr lookup involved.
+#[test]
+fn real_world_literal_hex_solid_fill_paints_the_exact_authored_color() {
+    let bytes = test_examples_pptx("poi_54542_cropped_bitmap.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, &names[0]).expect("resolves");
+    assert!(
+        !with_fills.fills.is_empty(),
+        "Rectangle 5's srgbClr solidFill should resolve with no theme needed"
+    );
+    let (_, rgb) = with_fills.fills[0];
+    assert_eq!(
+        (rgb.r, rgb.g, rgb.b, rgb.a),
+        (0x33, 0x33, 0xCC, 255),
+        "the file's own srgbClr val=\"3333CC\", no transform ops present"
+    );
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    // sldSz 9144000x6858000 (4:3) / 9525 = 960x720 exactly.
+    assert_eq!((w, h), (960, 720));
+    // Rectangle 5's device box is approx x:[63,383] y:[43,200]
+    // (round_emu(EMU, 9525)); sample well inside it, clear of the 1px
+    // stroke outline at the edges.
+    let (px, py) = (150u32, 90u32);
+    let idx = ((py * w + px) * 4) as usize;
+    assert_eq!(
+        &pixels[idx..idx + 4],
+        &[0x33, 0x33, 0xCC, 0xFF],
+        "the rendered PNG's actual pixel color at the shape's location"
+    );
+}
+
+/// `Test_Examples/pptx/poi_backgrounds.pptx`, slide 2's title
+/// placeholder (`cNvPr id="2" name="Title 1"`): `p:spPr/a:solidFill/
+/// a:schemeClr val="accent3"` with a real three-op transform chain
+/// (`lumMod` 20000 + `lumOff` 80000 + `alpha` 57000) -- a file this
+/// project didn't author, found specifically because the brief asked for
+/// a fixture with an actual authored transform chain, not just a literal
+/// hex passthrough (`ppt/theme/theme1.xml`'s `accent3` is `9BBB59`,
+/// hand-verified). The title has no own `a:xfrm` (placeholder-chain
+/// geometry inheritance resolves its position, the same LR-A1 step 3
+/// machinery the ninth run's geometry work landed) -- this test samples
+/// the shape's own resolved AABB center rather than a hand-derived pixel
+/// position, so it stays correct regardless of which chain level
+/// supplies the geometry.
+#[test]
+fn real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_paints() {
+    use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
+
+    let bytes = test_examples_pptx("poi_backgrounds.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide2 = names
+        .iter()
+        .find(|n| n.ends_with("slide2.xml"))
+        .expect("slide2 present")
+        .clone();
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, &slide2).expect("resolves");
+    assert!(
+        !with_fills.fills.is_empty(),
+        "the title's accent3+lumMod+lumOff+alpha solidFill should resolve"
+    );
+
+    // The expected color is this crate's own pure transform function --
+    // proving the *wiring* (raw-XML op extraction -> theme/clrMap base-
+    // color lookup -> apply_color_transforms) end to end; the transform
+    // math itself is independently vetted by xenon_layout::color's own
+    // vector-table tests (including against spec04's inline table where
+    // it matches, and against hand-verified values where it doesn't --
+    // see that module's docs).
+    let expected = apply_color_transforms(
+        (0x9B, 0xBB, 0x59),
+        &[
+            ColorTransformOp::LumMod(20_000),
+            ColorTransformOp::LumOff(80_000),
+            ColorTransformOp::Alpha(57_000),
+        ],
+    );
+    let (title_id, resolved) = with_fills.fills[0];
+    assert_eq!(
+        (resolved.r, resolved.g, resolved.b, resolved.a),
+        (expected.r, expected.g, expected.b, expected.a)
+    );
+
+    // Find the same shape's resolved device AABB (placeholder-chain-
+    // inherited, since the title has no own a:xfrm) and confirm the
+    // raster actually painted something there, not just resolved a value
+    // that never reaches a pixel.
+    let shape = with_fills
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == title_id)
+        .expect("the filled shape is also geometry-resolved");
+    let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+    let cx = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
+    let cy = xenon_layout::math::emu_to_px((min_y + max_y) / 2) as u32;
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &slide2).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(cx < w && cy < h, "sampled point must be inside the canvas");
+    let idx = ((cy * w + cx) * 4) as usize;
+    assert_ne!(
+        &pixels[idx..idx + 4],
+        &[255, 255, 255, 255],
+        "the shape's own resolved-AABB center must not be blank white"
+    );
+    // Straight-alpha compositing over the opaque white background (RN-A1/
+    // App K B.10 source-over): the pixel a viewer sees is the resolved
+    // color blended with white by its own alpha, not the resolved color
+    // verbatim. +-4/255 per channel tolerance for tiny-skia's own
+    // analytic-AA/compositing rounding at the sampled point (a documented
+    // wiring-sanity tolerance, not a golden pixel pin -- same posture as
+    // this file's other real-world pixel checks).
+    let over_white = |c: u8, a: u8| -> u8 {
+        xenon_layout::math::round_emu(
+            i128::from(c) * i128::from(a) + 255 * i128::from(255 - a),
+            255,
+        ) as u8
+    };
+    let expected_pixel = [
+        over_white(expected.r, expected.a),
+        over_white(expected.g, expected.a),
+        over_white(expected.b, expected.a),
+        255,
+    ];
+    for (ch, (&got, &want)) in pixels[idx..idx + 4]
+        .iter()
+        .zip(expected_pixel.iter())
+        .enumerate()
+    {
+        assert!(
+            (i16::from(got) - i16::from(want)).abs() <= 4,
+            "channel {ch}: got {got}, expected ~{want} (+-4 AA/compositing tolerance)"
+        );
+    }
 }

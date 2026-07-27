@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 pub mod affine;
+pub mod color;
 pub mod geometry;
 pub mod math;
 pub mod placeholder;

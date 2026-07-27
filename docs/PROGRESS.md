@@ -6,63 +6,207 @@
 ## Status
 - Phase: 0/1 boundary — shapes now render in actual color via **either**
   a direct `p:spPr/a:solidFill` **or** the `p:style/a:fillRef` style-
-  matrix reference most real-world decks actually use (theme
-  `a:clrScheme` + master `p:clrMap` + `a:schemeClr`/`a:srgbClr`
-  resolution either way, painted as a real fill under each shape's
-  outline), and (twelfth run) `ellipse`/`rect` `prstGeom` presets paint
+  matrix reference most real-world decks actually use, **and** (thirteenth
+  run) the base color now goes through the **full LR-A2 color-transform
+  pipeline** (`alpha`/`alphaMod`/`alphaOff`/`tint`/`shade`/`lumMod`/
+  `lumOff`/`satMod`/`hueMod`, App K B.7) instead of being painted
+  verbatim — `xenon-layout::color` (fixed-point linearization LUT + HSL
+  math, no floats) is a pure function, wired into `xenon-core::theme`'s
+  raw-XML op-chain reader. `ellipse`/`rect` `prstGeom` presets also paint
   as their true shape (an inscribed ellipse) instead of always a
-  rectangle — App K B.9's tiny first corner, `xenon-raster` only so far
-  (see "In flight" below for the `xenon-core` wiring still needed to
-  reach a real file). Still ahead: fill/style *inheritance* through the
-  placeholder chain; gradient/pattern fill style-list entries (recorded
-  as present-but-unresolved); `a:lnRef` (stroke color); `clrMapOvr`;
-  text shaping/autofit; the other 185 `prstGeom` presets + `custGeom`
-  (App K B.9); the layout-type-conditional placeholder type-equivalence
-  refinement; Picture placeholders; the render-scale `k` knob (hardcoded
-  to 1.0).
+  rectangle in `xenon-raster` — App K B.9's tiny first corner, not yet
+  wired into `xenon-core` (see Next). Still ahead: fill/style
+  *inheritance* through the placeholder chain; gradient/pattern fill
+  style-list entries (recorded as present-but-unresolved); `a:lnRef`
+  (stroke color, not attempted this run — see the thirteenth run's Done
+  entry for the one line of a:fillRef's own color that IS covered);
+  `clrMapOvr`; text shaping/autofit; the other 185 `prstGeom` presets +
+  `custGeom` (App K B.9); wiring `prstGeom` detection into `xenon-core`;
+  the layout-type-conditional placeholder type-equivalence refinement;
+  Picture placeholders; the render-scale `k` knob (hardcoded to 1.0).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-27 (rustc
-  1.97.1 via rust-toolchain.toml), including while a second,
-  independently-running loop instance had uncommitted in-flight changes
-  to `xenon-core::theme`/`render` and a new `xenon-layout::color` module
-  (the LR-A2 color-transform pipeline — `tint`/`shade`/`lumMod`/etc. —
-  not yet wired to a raw-XML read path as of this run; see "In flight").
-- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (twelfth run,
-  this run's own committed code only — the concurrent in-flight work
-  noted above wasn't re-counted since it wasn't committed at run end):
-  **216 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
+  1.97.1 via rust-toolchain.toml).
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (thirteenth
+  run): **237 passed / 0 failed** (xenon-opc container_read 9 +
   member_read 11 + inflate_read 7 + roundtrip_write 3; xenon-xml
   hardening 13 + rawtree 11 + emit_children 12 + text_decode 4;
   xenon-model capture 8 + package_read 21 + rel_graph 14 + lift_p0 18;
-  xenon-layout math 8 + geometry 3 + affine 8 + scene 8 + placeholder
-  10 = 37; xenon-raster raster 3 + backend 5 + scene 4 + render 4 = 16;
-  xenon-core lib (theme 21 + presentation 1) + layer_check 3 +
-  render_e2e 12 = 28).
-- fmt: **GREEN** — `cargo fmt -p xenon-raster --check` exit 0 (this
-  run's own crate only, to avoid reformatting the concurrent in-flight
-  `xenon-core` files out from under that work).
-- clippy: **GREEN** — `cargo clippy -p xenon-raster --all-targets -- -D
-  warnings` exit 0 (same scoping reason).
+  xenon-layout lib 47 (math 8 + geometry 3 + affine 8 + scene 8 +
+  placeholder 10 + **color 15**, new this run); xenon-raster lib 16
+  (raster 3 + backend 5 + scene 4 + render 4); xenon-core lib 26 (theme
+  **26**, up from 21 — 4 new transform-chain tests this run — +
+  presentation 1) + layer_check 3 + render_e2e **14** (up from 12 — 2
+  new real-world transform-chain tests this run)).
+- fmt: **GREEN** — `cargo fmt --check` exit 0 (full workspace, after
+  `cargo fmt`).
+- clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
+  warnings` exit 0 under the hardened workspace [lints] set, re-verified
+  after `cargo clean -p xenon-core -p xenon-layout -p xenon-raster` (a
+  real recheck, not a cached no-op).
+## In flight
+- (nothing — the concurrent color-transform work the twelfth run flagged
+  as "in flight" is this run, now committed; see the Done entry below.)
 
-## In flight (not this run's — a second, concurrently-running loop
-## instance had these uncommitted as of this run's end; noted so the
-## next iteration doesn't duplicate or clobber them)
-- `xenon-layout::color`: the full LR-A2 color-transform pipeline (App K
-  B.7) as a pure function — `alpha`/`alphaMod`/`alphaOff`/`tint`/
-  `shade`/`lumMod`/`lumOff`/`satMod`/`hueMod` over a base sRGB color,
-  Q16.16 fixed point throughout, a 256-entry offline-generated
-  linearization LUT (same posture as `xenon-layout::affine`'s sine
-  table), 15 tests green as of this run's check. Not yet wired to a raw-
-  XML op-chain reader (`xenon-core::theme` was mid-edit toward exactly
-  that when this run's own work started, per `git status`).
-- `xenon-core::theme`/`render`: restructuring to read each color
-  element's full transform-op chain (not just its base color name) and
-  apply `xenon_layout::color::apply_color_transforms`, changing
-  `resolve_shape_fill`/`resolve_shape_fill_full`'s return type toward
-  `xenon_layout::color::ResolvedColor` (carries alpha — the raster
-  plumbing for real per-shape alpha already exists,
-  `xenon_raster::backend::Rgba8`, just unused until this lands).
+## Done (this iteration, 2026-07-27 thirteenth run — the LR-A2 color-
+## transform pipeline: tint/shade/lumMod/lumOff/satMod/hueMod/alpha/
+## alphaMod/alphaOff, wired end to end through a real found file)
+- **Fourth+ concurrency episode, read first (a positive data point this
+  time, not another collision)**: this run started mid-race with the
+  eleventh/twelfth runs (see their entries below) — by the time this
+  run had written `xenon-layout::color` and started on the `xenon-core`
+  wiring, `git status`/`git log` showed `theme.rs`/`render.rs` already
+  carrying the (then-uncommitted) `p:style/a:fillRef` work, which
+  committed mid-session (`0ce20a9`), and separately a *third* concurrent
+  effort landed `ellipse`/`rect` `prstGeom` rendering entirely inside
+  `xenon-raster` (`fc3fbd5`/`5bfbd2d`) — a file set this run never
+  touched. Unlike the sixth/seventh and eighth/ninth runs' races (two
+  instances independently building the *same* thing), all three efforts
+  this time were genuinely complementary (base-color resolution vs.
+  color-*transform* math vs. shape-*kind* rendering) and interleaved
+  without a single conflicting edit — the other instance's own
+  `5bfbd2d` PROGRESS entry explicitly recorded seeing this run's
+  in-flight `xenon-layout::color` and deliberately routed around it.
+  Worth recording as evidence the "check git log/status, don't blindly
+  overwrite" discipline scales to three-way concurrency, not just two.
+- **`xenon_layout::color`** (`crates/xenon-layout/src/color.rs`, new
+  module, 15 tests): the full LR-A2 pipeline as a pure function —
+  `apply_color_transforms(base: (u8,u8,u8), ops: &[ColorTransformOp]) ->
+  ResolvedColor` (RGB + alpha). **All nine LR-A2/App K B.7 ops
+  implemented**: `alpha`/`alphaMod`/`alphaOff` (plain percent-1000ths
+  arithmetic on coverage, no linearization); `tint`/`shade` (linear
+  sRGB, `\spike`); `lumMod`/`lumOff`/`satMod`/`hueMod` (HSL over gamma-
+  encoded RGB, `\spike`) — none deferred, matching the brief's ask for a
+  precise implemented-vs-deferred accounting. Every division goes
+  through the single `xenon_layout::math::round_emu` site (i128
+  unreduced fractions, half-away-from-zero); channels/HSL S/L are Q16.16
+  fixed point, hue is milli-degrees (`i64`, `[0,360_000)`) — no
+  `f32`/`f64` anywhere on the color path (ARCH-REQ-18/B.2, same
+  discipline as geometry).
+  - **The fractional-exponent engineering decision** (B.7's
+    linearization needs `c^2.4`/`c^(1/2.4)`, impossible in exact fixed
+    point at runtime): a 256-entry `LINEARIZE_LUT` (gamma8 -> exact
+    linear-light Q16.16), generated **offline** (PowerShell
+    `Math.Pow`, no floating point at runtime — the same posture
+    `xenon-layout::affine`'s 361-entry sine table already established)
+    and committed as a literal array. Both directions lean on this one
+    table instead of a second one or a runtime `^(1/2.4)`: forward
+    linearization of an *arbitrary* (not-necessarily-grid) Q16.16 value
+    interpolates linearly between the two bracketing grid points;
+    delinearization binary-searches the same monotonic table for the
+    bracket, then interpolates the gamma value within it. Documented in
+    the module's own doc comment as the genuine design decision it is,
+    not a mechanical translation.
+  - **A new spec-vector discrepancy found and documented, flag (j)**
+    (same honesty posture as the round_emu/B.46 and chExt/B.6 flags):
+    SPEC-04's own inline eight-vector color table was checked against
+    this module's literal implementation of B.7's stated formulas.
+    Five match exactly (`srgbClr FF0000` base + `+alpha 50000` -> a=128;
+    `sysClr` `lastClr` passthrough; `schemeClr accent1 + lumMod 40000 +
+    lumOff 60000` -> `B4C7E7`; `prstClr red + satMod 50000` -> `BF4040`).
+    Three do **not**, independently recomputed twice (this module, and
+    a from-scratch PowerShell/IEEE-754-double reimplementation of the
+    *same* literal formulas, cross-checked against each other): `srgbClr
+    808080 + tint 50000` (spec says `C0C0C0`, both independent
+    computations get `CDCDCD` — and `C0C0C0` *is* exactly reproducible
+    by a naive **gamma-space**, non-linearized midpoint blend, hinting
+    the table's own number may not have been computed via the linear-
+    space formula its own row cites); `srgbClr 808080 + shade 50000`
+    (spec `5A5A5A`, both computations get `5C5C5C`, no tested
+    alternative formula reproduces the spec's number); `schemeClr
+    accent1 + lumMod 60000` *alone* (spec `2A4574`, both computations
+    get `264478` — while the *combined* `lumMod`+`lumOff` vector on the
+    identical base color matches exactly, strong evidence this one
+    single-op row has a transcription slip rather than the general HSL
+    approach being wrong). Per the brief's own instruction ("implement
+    the documented formulas as given... don't invent extra precision the
+    spec doesn't claim") and the project's round_emu precedent, this
+    module implements B.7's literal formulas and pins the independently-
+    recomputed values, not spec04's table, for these three rows —
+    written up in full in `color.rs`'s own module docs, not just here.
+- **`xenon_core::theme`, extended** (`crates/xenon-core/src/theme.rs`):
+  built *on top of* the concurrently-landed base-color/style-ref
+  resolution (`f7ad29f`/`0ce20a9`), not a competing rewrite —
+  `color_transform_ops` (a new raw-text scanner, reusing the existing
+  `find_tag_start`/`find_tag_close`/`extract_own_attr` helpers) reads a
+  color element's ordered transform-child sequence; `color_ref_in`
+  (shared by `shape_solid_fill` and `shape_style_fill_ref`, since both
+  scan the identical `EG_ColorChoice` grammar) now also recognizes
+  `a:sysClr`/`a:prstClr` base colors (previously only `schemeClr`/
+  `srgbClr`); `resolve_shape_fill`/`resolve_shape_fill_full` now return
+  `xenon_layout::color::ResolvedColor` (alpha included) by calling
+  `apply_color_transforms` on the resolved base + extracted ops, instead
+  of the base color verbatim. `a:fillRef`'s **own** transform ops (e.g.
+  `<a:fillRef idx="2"><a:schemeClr val="accent1"><a:shade
+  val="50000"/></a:schemeClr></a:fillRef>`, a pattern real POI-authored
+  decks use routinely) are read and applied; the *fmtScheme list-entry's
+  own* transforms on its `phClr` placeholder are not composed in — a
+  documented, narrower gap (combining both is the single most intricate
+  corner of DrawingML's style-matrix color system, out of this run's
+  brief). A **documented, deliberately partial** `a:prstClr` table (~45
+  common CSS/X11-keyword names, not the full ~140-entry
+  `ST_PresetColorVal` enumeration — an honest place to cut scope given
+  `prstClr` is rare in real decks and the risk of a silent transcription
+  error across 140 hand-typed hex triples).
+  Unknown transform ops outside the documented nine (`a:satOff`,
+  `a:hueOff`, `a:gamma`, `a:invGamma`, `a:comp`, `a:gray`, the red/green/
+  blue channel ops — real ECMA-376 elements, just outside v0.1's
+  documented math) are silently skipped, not diagnosed — a recorded
+  scope gap (no diagnostic plumbing reaches this raw-XML reader yet),
+  same posture as several other "declared unsupported, not yet wired to
+  a diagnostic" spots already in this codebase.
+- **Real-world (non-corpus, not hand-built) proof, both ends of the
+  scope** (`crates/xenon-core/tests/render_e2e.rs`, 2 new tests — found
+  by grepping every `Test_Examples/pptx/*.pptx` slide XML for a *direct*
+  `p:spPr/a:solidFill` with a recognized transform child, since the
+  eleventh run's own search had only found style-ref fills):
+  - `real_world_literal_hex_solid_fill_paints_the_exact_authored_color`:
+    `Test_Examples/pptx/poi_54542_cropped_bitmap.pptx`, slide 1's
+    "Rectangle 5" (`a:solidFill><a:srgbClr val="3333CC"`, no transform
+    ops, own `a:xfrm`). Resolved fill = `(0x33,0x33,0xCC,255)` exactly;
+    rendered PNG actually decoded and pixel-sampled at device px
+    (150,90), safely inside the shape's box (approx x:[63,383]
+    y:[43,200]) and clear of the 1px stroke: **got exactly
+    `[0x33,0x33,0xCC,0xFF]`**, matching the source XML's authored hex
+    with zero tolerance needed.
+  - `real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_paints`:
+    `Test_Examples/pptx/poi_backgrounds.pptx`, slide 2's title
+    placeholder — `a:schemeClr val="accent3"` (theme `9BBB59`, hand-
+    verified against `ppt/theme/theme1.xml`) with a real three-op chain,
+    `lumMod 20000` + `lumOff 80000` + `alpha 57000`. Resolved to
+    **`#EBF1DE` at alpha 145/255** (a very pale sage-green, 57%-ish
+    coverage — printed and visually confirmed via a throwaway,
+    run-then-deleted example: the title bar renders as a soft
+    near-white mint tint, exactly what "accent3, pushed very light,
+    more than half transparent" should look like, not the opaque olive
+    `9BBB59` the theme itself declares). The title has no own `a:xfrm`
+    (placeholder-chain geometry inheritance supplies its position, LR-A1
+    step 3), so the test samples the shape's own resolved-AABB center
+    rather than a hand-derived pixel, and checks the rendered pixel
+    against the expected *straight-alpha-over-white* composite (not the
+    pre-composite color) within a documented ±4/255 tiny-skia AA
+    tolerance — both checks passed on the first run.
+- **Wiring note**: `SlideSceneWithFills::fills` and
+  `resolve_slide_fills`/`resolve_shape_fill`/`resolve_shape_fill_full`'s
+  return type changed from `theme::Rgb` (no alpha) to
+  `xenon_layout::color::ResolvedColor` (alpha included);
+  `render_slide_png_with_theme`'s `Rgba8` conversion now passes the real
+  resolved `a` through instead of hardcoding 255 — `xenon_raster`'s
+  `RasterBackend::fill_path`/premultiply-shortcut in `end()` needed no
+  change: the canvas background is always opaque white and nothing ever
+  un-fills it, so every composited pixel's final alpha stays 255
+  regardless of how transparent an individual fill is, which is exactly
+  the condition `end()`'s existing "premultiplied == straight at alpha
+  255" shortcut requires (checked, not assumed — see `backend.rs`'s own
+  comment, unchanged this run).
+- Removed one now-dead helper (`extract_attr_value`, superseded by
+  `color_ref_in`'s per-tag `find_tag_start`/`find_tag_close`/
+  `extract_own_attr` composition) rather than leaving unreachable code;
+  `cargo clippy` would have caught it either way (`dead_code`).
+- REQ: SPEC-04 LR-A1 step 3 (color, transform half), LR-A2 (full nine-op
+  pipeline), App K B.7 (linearization + HSL), App K B.2/ARCH-REQ-18 (no
+  floats), RN-REQ-18 (`fill_path` now carries real alpha).
 
-## Done (this iteration, 2026-07-27 twelfth run — ellipse preset-
+## Done (previous iteration, 2026-07-27 twelfth run — ellipse preset-
 ## geometry rendering in xenon-raster, deliberately scoped to avoid the
 ## concurrent xenon-core work noted above)
 - **Collision avoidance, read first**: `git status` showed
@@ -909,50 +1053,80 @@
 
 ## Next (in order)
 1. **Rendering pipeline, continued** (landed across the sixth through
-   twelfth runs: round_emu, geometry resolution + full B.6 affine, a
+   thirteenth runs: round_emu, geometry resolution + full B.6 affine, a
    retained scene graph, the `RasterBackend` trait, real end-to-end
    wiring, placeholder xfrm inheritance through the layout/master chain,
    theme color scheme + clrMap + solid-fill resolution (both direct
-   `a:solidFill` and `p:style/a:fillRef`) painted as real fills proven
-   against a real found file, and ellipse preset-geometry rendering in
+   `a:solidFill` and `p:style/a:fillRef`), the **full LR-A2 color-
+   transform pipeline** (tint/shade/lumMod/lumOff/satMod/hueMod/alpha/
+   alphaMod/alphaOff, thirteenth run) painted as real fills proven
+   against real found files, and ellipse preset-geometry rendering in
    `xenon-raster` — see above for each run's detail). Read SPEC-04
    (layout resolution) and SPEC-05 (scene graph/raster) in full before
-   the next slice. **First, check for the in-flight work noted above**
-   (LR-A2 color-transform pipeline, `xenon-layout::color` +
-   `xenon-core::theme`/`render` wiring) — if it landed, the very next
-   candidate is wiring this run's ellipse capability into
-   `xenon-core::render` (read `p:spPr/a:prstGeom@prst` off a shape's
-   bag, same pattern as `xenon-core::theme`'s fill readers, call
-   `render_scene_png_with_fills_and_kinds`) — a small, self-contained
-   ticket, not done in the twelfth run on purpose to avoid the collision.
-   Other candidates, roughly plan-ordered (plan/plan.tex wk7-12): a
-   **committed** `render_e2e.rs` fixture exercising the
-   `p:style/a:fillRef` path specifically (the eleventh run's real-file
-   proof was a one-off scratch check, not committed regression coverage
-   — the tenth run's hand-built fixture only exercises direct
-   `a:solidFill`); text shaping (rustybuzz — needs its own dependency
-   intake) + line breaking; the other 185 `prstGeom` presets + `custGeom`
-   (App K B.9's full evaluator — this run's ellipse is 2 of 187); fill/
-   style *inheritance* through the placeholder chain (geometry inherits,
-   fill does not yet); `a:lnRef` (stroke color — `a:fillRef`'s sibling,
-   same style-matrix mechanism, not yet read); gradient/pattern
-   fill-style-list entries (currently recorded as present-but-
-   unresolved); `p:clrMapOvr`; drawing true rotated quads instead of
-   AABBs in `xenon-raster` for *rotated* shapes (layout already resolves
-   the true corners via `Affine2Fx`; raster's scene-graph `Path` kind
-   needs a non-axis-aligned variant, or `Group` needs a real per-shape
-   rotation transform, to stop over-covering); the layout-type-
-   conditional refinement on the placeholder body/subTitle type-
-   equivalence class; Picture placeholders (`Picture` has no `ph` field
-   yet); the render-scale `k` knob (App K B.10/B.52, currently hardcoded to 1.0);
-   a proper `p:sldIdLst`-order slide enumeration (xenon-model doesn't
-   model `p:presentation` yet — `xenon-core::presentation`/
-   `slide_part_names` are stopgaps, flagged in-code).
+   the next slice. Candidates, roughly plan-ordered (plan/plan.tex
+   wk7-12):
+   - **Wire the twelfth run's ellipse capability into `xenon-core`**
+     (read `p:spPr/a:prstGeom@prst` off a shape's bag, same pattern as
+     `xenon-core::theme`'s fill readers, call
+     `render_scene_png_with_fills_and_kinds`) — a small, self-contained
+     ticket, deliberately deferred twice now (twelfth run to avoid a
+     collision with this run; this run left it alone too, staying
+     inside `xenon-core::theme`/`xenon-layout::color` and never
+     touching `xenon-raster`, for the same collision-avoidance reason).
+     Probably the highest-value next pick precisely because two runs in
+     a row have now stepped around it.
+   - A **committed** `render_e2e.rs` fixture exercising the
+     `p:style/a:fillRef` path specifically with a real found file (the
+     eleventh run's real-file proof was a one-off scratch check, not
+     committed regression coverage) — this run's two new real-world
+     tests cover direct `a:solidFill` (base + full transform chain) but
+     not the style-ref path against a *found* file (only the tenth/
+     eleventh runs' hand-built fixtures exercise style-ref).
+   - **Registry-disciplined spec edit for flag (j)** (new this run,
+     below): reconcile spec04's inline color-vector table's three
+     disagreeing rows against a from-scratch independent recomputation.
+   - Composing the fmtScheme fill-style-list entry's own transform ops
+     (on its `phClr` placeholder) with the `a:fillRef`'s substituted
+     color's own ops — the one documented gap this run's `a:fillRef`
+     extension left (see the Done entry above).
+   - `a:lnRef` (stroke color — `a:fillRef`'s sibling, same style-matrix
+     mechanism and now the same `color_ref_in`/`apply_color_transforms`
+     machinery would apply almost unchanged, not yet read); `p:bg`/
+     `p:bgPr`/`p:bgRef` (slide background resolution — SPEC-04 has its
+     own normative section for this, distinct from shape fills;
+     `poi_backgrounds.pptx`, this run's own test fixture, has gradient
+     *backgrounds* with the same lumMod/lumOff chain shape fills use,
+     currently unresolved since backgrounds aren't shapes).
+   - Text shaping (rustybuzz — needs its own dependency intake) + line
+     breaking; the other 185 `prstGeom` presets + `custGeom` (App K
+     B.9's full evaluator — the twelfth run's ellipse is 2 of 187);
+     fill/style *inheritance* through the placeholder chain (geometry
+     inherits, fill does not yet); gradient/pattern fill-style-list
+     entries (currently recorded as present-but-unresolved); `p:
+     clrMapOvr`; drawing true rotated quads instead of AABBs in
+     `xenon-raster` for *rotated* shapes (layout already resolves the
+     true corners via `Affine2Fx`; raster's scene-graph `Path` kind
+     needs a non-axis-aligned variant, or `Group` needs a real per-shape
+     rotation transform, to stop over-covering); the layout-type-
+     conditional refinement on the placeholder body/subTitle type-
+     equivalence class; Picture placeholders (`Picture` has no `ph`
+     field yet); the render-scale `k` knob (App K B.10/B.52, currently
+     hardcoded to 1.0); a proper `p:sldIdLst`-order slide enumeration
+     (xenon-model doesn't model `p:presentation` yet — `xenon-core::
+     presentation`/`slide_part_names` are stopgaps, flagged in-code).
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
    graphicFrame typing, DM-A2 post-lift graph validation, and the arena/
    ModelIndex (DM-REQ-20; ObjectId registration currently lives only on
-   the nodes).
+   the nodes). Also still open: `xenon-model`'s P0 typed tree still does
+   not type `p:spPr`'s fill (this run deliberately kept the raw-XML
+   read-side approach the tenth/eleventh runs established in
+   `xenon-core::theme` rather than introduce a competing typed-tree
+   `SpPr.fill` field mid-stream — see this run's own concurrency note;
+   a future ticket could still properly type `a:solidFill` the same
+   disciplined capture/bag way `Xfrm` was typed, retiring
+   `xenon-core::theme`'s raw-XML half in favor of typed fields, per that
+   module's own doc comment).
 3. CI verification: push to a GitHub remote (human action); ci.yml still
    UNVERIFIED. Consider adding `cargo build --locked` intake-manifest
    cross-check job once cargo-deny is sanctioned.
@@ -967,25 +1141,43 @@
    the RelGraph-in-model placement), the SPEC-02 internal naming drift
    (flags b/c), the SPEC-03 part-name case-comparison contradiction
    (flag f), the B.4 run-key parent rendering (flag g), the App K B.46
-   round_emu negative-branch bug (flag h), **the App K B.6-vs-SPEC-04
-   `chExt<=0` scale contradiction (flag i, new this iteration)** — spec-
-   side edits, same discipline as the B.1 amendment.
+   round_emu negative-branch bug (flag h), the App K B.6-vs-SPEC-04
+   `chExt<=0` scale contradiction (flag i), **spec04's inline color-
+   vector table disagreeing with a literal implementation of its own
+   B.7 formulas on three of eight rows (flag j, new this iteration)** —
+   spec-side edits, same discipline as the B.1 amendment.
 
 ## Blockers / flags for humans
-- **Repeated loop concurrency, now three times** (2026-07-27, ninth run):
-  two independently-running instances of this same loop have now raced
-  on the identical next ticket three separate times (sixth/seventh runs
-  on raster v0; eighth/ninth runs on placeholder-chain geometry — see
-  each run's "concurrency note" above for the blow-by-blow). Every race
-  so far has converged cleanly (shared file names, one side adopting the
-  other's more-complete work, no lost commits) — but that has been luck
-  plus both instances following the same "check git log/status, don't
-  reset, reconcile like a real concurrent edit" discipline, not a
-  structural guarantee. If more than one loop instance running against
-  this same checkout is intentional, consider whether a lightweight
-  claim/lock file (or simply not running two instances against one
-  working tree) is worth adding — this is a process question, not a
-  spec-content one, so it is flagged here rather than acted on.
+- **Repeated loop concurrency, now three (colliding) plus a fourth
+  (non-colliding, three-way) episode** (2026-07-27, ninth run; updated
+  thirteenth run): two independently-running instances of this same
+  loop raced on the identical next ticket three separate times
+  (sixth/seventh runs on raster v0; eighth/ninth runs on placeholder-
+  chain geometry — see each run's "concurrency note" above for the
+  blow-by-blow). Every race so far has converged cleanly (shared file
+  names, one side adopting the other's more-complete work, no lost
+  commits) — but that has been luck plus both instances following the
+  same "check git log/status, don't reset, reconcile like a real
+  concurrent edit" discipline, not a structural guarantee. **Update,
+  thirteenth run**: this run overlapped with *two other* concurrent
+  instances at once (eleventh run's `p:style/a:fillRef` work and a
+  third effort's ellipse `prstGeom` rendering, `fc3fbd5`/`5bfbd2d`) —
+  the first genuinely three-way overlap recorded here — and this time
+  all three efforts happened to be complementary rather than duplicate
+  (color base-color resolution, color-*transform* math, and shape-
+  *kind* rendering are three different property categories), so nothing
+  collided and no reconciliation-by-adoption was even needed; the other
+  instance's own commit explicitly recorded routing around this run's
+  in-flight files. Encouraging, but still not a structural guarantee —
+  three complementary slices landing in the same session without
+  collision is a better outcome than luck alone should reliably produce,
+  and a genuine ticket-overlap collision (like the earlier three) is
+  still entirely possible next time. If more than one loop instance
+  running against this same checkout is intentional, consider whether a
+  lightweight claim/lock file (or simply not running two instances
+  against one working tree) is worth adding — this is a process
+  question, not a spec-content one, so it is flagged here rather than
+  acted on.
 - **Spec gaps found while encoding the layer check** (spec-side fixes via
   registry discipline needed, not code-side improvisation):
   (a) **ARCH-REQ-1's edge set predates the `xenon-xml` crate** — no
@@ -1072,7 +1264,40 @@
       code without flagging the B.6 contradiction explicitly. A
       registry-disciplined spec edit should reconcile B.6's text with
       LR-A6's; until then, both implementations follow LR-A6.
-  (a)–(c), (e)–(i) remain open.
+  (j) **SPEC-04's own inline "Color pipeline vector excerpts" table
+      (§ "Color pipeline vector excerpts", the eight-vector LR-A2 table)
+      disagrees with a literal implementation of its own cited B.7
+      formulas on three of its eight rows** (2026-07-27, thirteenth run):
+      `crates/xenon-layout/src/color.rs` implements B.7's stated
+      linearization (`c_lin = c/12.92` or `((c+0.055)/1.055)^2.4`),
+      tint/shade in that linear space, and lumMod/lumOff/satMod/hueMod
+      via standard HSL over gamma RGB — exactly as both the spec table's
+      row labels and B.7's normative text describe. Independently
+      recomputed twice (this module's own fixed-point output, and a
+      from-scratch PowerShell/IEEE-754-double reimplementation of the
+      identical literal formulas, cross-checked against each other):
+      `srgbClr 808080 + tint 50000` gives `CDCDCD` (table says `C0C0C0`);
+      `srgbClr 808080 + shade 50000` gives `5C5C5C` (table says
+      `5A5A5A`); `schemeClr accent1 (4472C4) + lumMod 60000` *alone*
+      gives `264478` (table says `2A4574`). The other five rows
+      (`srgbClr FF0000` base and `+alpha 50000`; `sysClr` `lastClr`
+      passthrough; the *combined* `lumMod 40000 + lumOff 60000` vector on
+      the identical accent1 base; `prstClr red + satMod 50000`) all match
+      the table exactly, which is strong evidence the general
+      linearization/HSL implementation is correct and these three rows
+      specifically have transcription slips, not that a different
+      space/formula was intended. (One further data point, not proof:
+      `C0C0C0` — the table's stated tint answer — is exactly what a
+      naive **gamma-space**, non-linearized midpoint blend produces,
+      hinting that specific number may not have been computed via the
+      row's own cited linear-space formula at all.) `color.rs`'s test
+      suite pins the independently-recomputed values for these three
+      rows (documented in the module's own doc comment in full), not the
+      spec table's; a registry-disciplined spec edit should correct
+      spec04's table (or explain the discrepancy if there's a reading
+      this run missed) — until then, code follows the verified math, not
+      the table, same precedent as flag (h).
+  (a)–(c), (e)–(j) remain open.
 - **CI has never run** — no runner locally; needs a GitHub remote + first
   push (human action).
 - **libFuzzer targets (fuzz_zip/fuzz_xml) pending sanction**: cargo-fuzz +

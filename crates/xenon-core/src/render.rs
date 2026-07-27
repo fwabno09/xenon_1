@@ -14,8 +14,10 @@ use xenon_raster::backend::Rgba8;
 use xenon_raster::render::{render_scene_png, render_scene_png_with_fills};
 use xenon_xml::guard::XmlLimits;
 
+use xenon_layout::color::ResolvedColor;
+
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
-use crate::theme::{read_clr_map, read_color_scheme, resolve_slide_fills, Rgb};
+use crate::theme::{read_clr_map, read_color_scheme, resolve_slide_fills};
 
 /// Relationship-type URI suffixes IO-A1's edges use to find a slide's
 /// layout and a layout's master (both Transitional and Strict URI bases
@@ -241,11 +243,13 @@ pub struct SlideSceneWithFills {
     /// The resolved geometry (placeholder-chain-aware).
     pub scene: ResolvedScene,
     /// `(shape id, resolved fill color)` for every shape whose own
-    /// `a:solidFill` resolved to a concrete color. Shapes without a
-    /// resolvable fill (no `a:solidFill`, an unresolvable `schemeClr`,
-    /// `a:noFill`, a gradient/pattern/picture fill, …) are simply absent
-    /// — never a fabricated default.
-    pub fills: Vec<(ObjectId, Rgb)>,
+    /// `a:solidFill` (or style-ref) resolved to a concrete color — the
+    /// full LR-A2 transform chain already applied
+    /// ([`xenon_layout::color::apply_color_transforms`]), alpha included.
+    /// Shapes without a resolvable fill (no `a:solidFill`/style ref, an
+    /// unresolvable `schemeClr`, `a:noFill`, a gradient/pattern/picture
+    /// fill, …) are simply absent — never a fabricated default.
+    pub fills: Vec<(ObjectId, ResolvedColor)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -345,7 +349,7 @@ pub fn render_slide_png_with_theme(
                     r: rgb.r,
                     g: rgb.g,
                     b: rgb.b,
-                    a: 255,
+                    a: rgb.a,
                 },
             )
         })

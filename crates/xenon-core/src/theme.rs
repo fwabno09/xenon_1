@@ -1,6 +1,15 @@
 //! SPEC-04 LR-A1 step 3, **color property category**: theme color scheme
-//! (`a:clrScheme`), the master's `p:clrMap`, and per-shape solid-fill
-//! color resolution (`p:spPr/a:solidFill/{a:schemeClr,a:srgbClr}`).
+//! (`a:clrScheme`), the master's `p:clrMap`, per-shape solid-fill *base*
+//! color resolution (`p:spPr/a:solidFill/{a:schemeClr,a:srgbClr,
+//! a:sysClr,a:prstClr}`), and now the full LR-A2 color-*transform*
+//! pipeline (`a:alpha`/`a:alphaMod`/`a:alphaOff`/`a:tint`/`a:shade`/
+//! `a:lumMod`/`a:lumOff`/`a:satMod`/`a:hueMod`) via [`xenon_layout::color`]
+//! — this module's job is finding *which* base color and *which* ordered
+//! transform chain a shape's XML declares (raw-XML/string reading, this
+//! crate's established stopgap posture); the transform *math* itself is
+//! `xenon-layout::color::apply_color_transforms`, a pure function with no
+//! XML awareness (LR-INV-1), reused unchanged from here and from any
+//! future typed-model read path.
 //!
 //! **Recorded scope note (same posture as [`crate::presentation`]):**
 //! none of `a:clrScheme`, `p:clrMap`, or `a:solidFill` are in
@@ -15,7 +24,8 @@
 //! ticket that properly types these (theme lift, `a:ln`/fill attribute-
 //! lift tables) should retire this module's raw-XML half in favor of
 //! typed fields; the resolution *logic* (clrMap indirection, scheme
-//! lookup) stays useful regardless of where the raw values come from.
+//! lookup, transform-chain application) stays useful regardless of where
+//! the raw values come from.
 //!
 //! **Also reads `p:style/a:fillRef`** (the style-matrix reference most
 //! real-world shapes actually use, rather than a direct
@@ -24,7 +34,15 @@
 //! only the common "plain `phClr` solid fill" style-list-entry shape is
 //! resolved; a gradient/pattern entry, or a non-`phClr` color inside the
 //! entry, is deliberately left unresolved (recorded as present but
-//! unsupported, not silently treated as no-fill).
+//! unsupported, not silently treated as no-fill). The `a:fillRef`'s own
+//! transform-child ops (e.g. `<a:fillRef idx="2"><a:schemeClr
+//! val="accent1"><a:shade val="50000"/></a:schemeClr></a:fillRef>` — a
+//! pattern real POI/PowerPoint-authored decks use routinely) are read
+//! and applied; the *style-list entry's own* transform ops on its
+//! `phClr` placeholder (inside `a:fmtScheme/a:fillStyleLst`, if any) are
+//! not composed in — a documented, narrower gap than the fillRef case,
+//! since combining both is the single most intricate corner of
+//! DrawingML's style-matrix color system and out of this slice's brief.
 //!
 //! **Deliberately out of scope**: `clrMapOvr` (a slide/layout override of
 //! the master's `p:clrMap` — this module always resolves through the
@@ -34,17 +52,29 @@
 //! (line/stroke color — only `a:fillRef` is read); fill *inheritance*
 //! through the placeholder chain (a shape with no own fill — direct or
 //! style-referenced — resolves to no fill, even if its layout/master
-//! placeholder has one).
+//! placeholder has one); of LR-A2/App K B.7's nine documented color-
+//! transform ops, all nine are read and applied
+//! ([`xenon_layout::color::ColorTransformOp`]) — but a transform-child
+//! element outside that documented nine (`a:satOff`, `a:hueOff`,
+//! `a:gamma`, `a:invGamma`, `a:comp`, `a:gray`, `a:red`/`a:redMod`/
+//! `a:redOff` and the green/blue equivalents — real ECMA-376 elements,
+//! just outside v0.1's documented math) is silently skipped by
+//! [`color_transform_ops`], not diagnosed: a documented scope gap, not a
+//! parse failure.
 
+use xenon_layout::color::{apply_color_transforms, ColorTransformOp, ResolvedColor};
 use xenon_model::package::Package;
 use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
-/// One resolved sRGB color, 8 bits per channel (no alpha — `a:solidFill`
-/// itself carries no alpha in this slice; `a:alpha`/`a:alphaMod` child
-/// modifiers are not read).
+/// One resolved sRGB *base* color, 8 bits per channel, no alpha — this is
+/// the theme-scheme/clrMap swatch representation (`a:clrScheme` rows,
+/// `a:srgbClr`/`a:sysClr@lastClr` direct values); it is *not* the type a
+/// fully color-transform-resolved shape fill produces (that is
+/// [`xenon_layout::color::ResolvedColor`], which carries alpha too, via
+/// [`resolve_shape_fill`]/[`resolve_shape_fill_full`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb {
     /// Red channel.
@@ -185,60 +215,192 @@ pub fn read_clr_map(master_tree: &RawTree) -> Option<ClrMap> {
     Some(map)
 }
 
-/// What a shape's own `p:spPr/a:solidFill` declares, unresolved.
+/// What a shape's own `p:spPr/a:solidFill` (or a style-ref's own color
+/// child) declares as its *base* color, unresolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FillColorRef {
     /// `a:schemeClr@val` — resolve via [`resolve_scheme_color_name`].
     Scheme(String),
-    /// `a:srgbClr@val` — already a concrete color.
+    /// `a:srgbClr@val`, or an already-resolved `a:sysClr@lastClr`/
+    /// `a:prstClr@val` (LR-A2: sysClr resolves via its `lastClr`
+    /// fallback — no live system-color source; prstClr resolves via
+    /// [`preset_color_rgb`]'s table) — already a concrete color either
+    /// way.
     Srgb(Rgb),
 }
 
+/// A base color reference plus its ordered LR-A2 transform-op chain
+/// (`a:alpha`/`a:alphaMod`/`a:alphaOff`/`a:tint`/`a:shade`/`a:lumMod`/
+/// `a:lumOff`/`a:satMod`/`a:hueMod`, as authored, document order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillRef {
+    /// The base color.
+    pub base: FillColorRef,
+    /// Transform ops, document order (empty if the color element has no
+    /// recognized transform children).
+    pub transforms: Vec<ColorTransformOp>,
+}
+
 /// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:solidFill` child
-/// (if any) and extract the color reference it declares. Only the first
-/// `a:schemeClr`/`a:srgbClr` found inside that one child's raw bytes is
-/// read (ECMA allows exactly one color child per `a:solidFill`).
+/// (if any) and extract the base color reference plus transform chain it
+/// declares ([`color_ref_in`]). ECMA allows exactly one color child per
+/// `a:solidFill`.
 #[must_use]
-pub fn shape_solid_fill(sp_pr_bag: &UnknownBag) -> Option<FillColorRef> {
+pub fn shape_solid_fill(sp_pr_bag: &UnknownBag) -> Option<FillRef> {
     let solid_fill_bytes = sp_pr_bag
         .entries()
         .iter()
         .find(|e| element_local_name(&e.bytes) == Some(b"solidFill".as_slice()))
         .map(|e| e.bytes.as_slice())?;
     let text = std::str::from_utf8(solid_fill_bytes).ok()?;
-    if let Some(val) = extract_attr_value(text, "schemeClr", "val") {
-        return Some(FillColorRef::Scheme(val));
-    }
-    if let Some(val) = extract_attr_value(text, "srgbClr", "val") {
-        return parse_hex_rgb(&val).map(FillColorRef::Srgb);
+    color_ref_in(text)
+}
+
+/// Find the first recognized color-base element (`a:schemeClr`/
+/// `a:srgbClr`/`a:sysClr`/`a:prstClr`, checked in that order — only one
+/// is ever present per ECMA's `EG_ColorChoice` choice group) anywhere in
+/// `text`, and build its [`FillRef`]: the base color plus its ordered
+/// transform-child ops ([`color_transform_ops`]). Shared by
+/// [`shape_solid_fill`] (scans a `p:spPr/a:solidFill`'s bytes) and
+/// [`shape_style_fill_ref`] (scans an `a:fillRef`'s bytes) — the same
+/// color-choice grammar appears in both places.
+fn color_ref_in(text: &str) -> Option<FillRef> {
+    for tag in ["schemeClr", "srgbClr", "sysClr", "prstClr"] {
+        let Some(tag_start) = find_tag_start(text, tag) else {
+            continue;
+        };
+        let Some(tag_end) = find_tag_close(text, tag_start, tag) else {
+            continue;
+        };
+        let base = match tag {
+            "schemeClr" => extract_own_attr(text, tag_start, "val").map(FillColorRef::Scheme),
+            "srgbClr" => extract_own_attr(text, tag_start, "val")
+                .and_then(|v| parse_hex_rgb(&v))
+                .map(FillColorRef::Srgb),
+            "sysClr" => extract_own_attr(text, tag_start, "lastClr")
+                .and_then(|v| parse_hex_rgb(&v))
+                .map(FillColorRef::Srgb),
+            "prstClr" => extract_own_attr(text, tag_start, "val")
+                .and_then(|v| preset_color_rgb(&v))
+                .map(FillColorRef::Srgb),
+            _ => None,
+        };
+        let Some(base) = base else {
+            // Recognized color-element tag but an unparseable/absent
+            // `val` (or `lastClr`) — an anomaly, not a different color
+            // kind; keep scanning in case a later tag in the priority
+            // list also matches (shouldn't happen in conformant XML, but
+            // degrading to "unresolved" rather than panicking either way).
+            continue;
+        };
+        let transforms = color_transform_ops(text, tag_start, tag_end);
+        return Some(FillRef { base, transforms });
     }
     None
 }
 
+/// Scan the inner content of one color element's exact byte span
+/// (`text[tag_start..tag_end]`, e.g. `<a:schemeClr val="accent1">
+/// <a:lumMod val="60000"/></a:schemeClr>`) for its direct transform-
+/// element children, in document order, mapping the nine LR-A2 op names
+/// to [`ColorTransformOp`]. A child element outside that documented nine
+/// (`a:satOff`, `a:hueOff`, `a:gamma`, …) is skipped, not diagnosed — see
+/// the module docs' scope note. Self-closing color elements (no
+/// children at all, e.g. `<a:srgbClr val="FF0000"/>`) return empty.
+fn color_transform_ops(text: &str, tag_start: usize, tag_end: usize) -> Vec<ColorTransformOp> {
+    let mut ops = Vec::new();
+    let Some(gt_rel) = text[tag_start..tag_end].find('>') else {
+        return ops;
+    };
+    let gt = tag_start + gt_rel;
+    if text.as_bytes().get(gt.wrapping_sub(1)) == Some(&b'/') {
+        return ops; // self-closing: no children
+    }
+    let mut pos = gt + 1;
+    while pos < tag_end {
+        let Some(lt_rel) = text[pos..tag_end].find('<') else {
+            break;
+        };
+        let child_start = pos + lt_rel;
+        if text.as_bytes().get(child_start + 1) == Some(&b'/') {
+            break; // the outer element's own closing tag
+        }
+        let name_start = child_start + 1;
+        let Some(name_end_rel) = text[name_start..tag_end].find([' ', '\t', '\n', '\r', '/', '>'])
+        else {
+            break;
+        };
+        let name_end = name_start + name_end_rel;
+        let local = text[name_start..name_end]
+            .rsplit(':')
+            .next()
+            .unwrap_or(&text[name_start..name_end]);
+        let Some(child_end_rel) = text[child_start..tag_end].find('>') else {
+            break;
+        };
+        let child_end = child_start + child_end_rel;
+        if let Some(v) = extract_own_attr(text, child_start, "val").and_then(|s| s.parse().ok()) {
+            let op = match local {
+                "alpha" => Some(ColorTransformOp::Alpha(v)),
+                "alphaMod" => Some(ColorTransformOp::AlphaMod(v)),
+                "alphaOff" => Some(ColorTransformOp::AlphaOff(v)),
+                "tint" => Some(ColorTransformOp::Tint(v)),
+                "shade" => Some(ColorTransformOp::Shade(v)),
+                "lumMod" => Some(ColorTransformOp::LumMod(v)),
+                "lumOff" => Some(ColorTransformOp::LumOff(v)),
+                "satMod" => Some(ColorTransformOp::SatMod(v)),
+                "hueMod" => Some(ColorTransformOp::HueMod(v)),
+                _ => None,
+            };
+            if let Some(op) = op {
+                ops.push(op);
+            }
+        }
+        pos = child_end + 1;
+    }
+    ops
+}
+
+/// Resolve a [`FillColorRef`] base color to a concrete [`Rgb`] (scheme
+/// names go through [`resolve_scheme_color_name`]; `Srgb` is already
+/// concrete).
+fn resolve_fill_color_ref(
+    base: &FillColorRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<Rgb> {
+    match base {
+        FillColorRef::Srgb(rgb) => Some(*rgb),
+        FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme),
+    }
+}
+
 /// Fully resolve a shape's own solid-fill color, if it has one (see
-/// [`shape_solid_fill`] and the module docs for what "own" excludes).
+/// [`shape_solid_fill`] and the module docs for what "own" excludes):
+/// base color resolution ([`resolve_fill_color_ref`]) followed by the
+/// full LR-A2 transform chain ([`apply_color_transforms`]).
 #[must_use]
 pub fn resolve_shape_fill(
     sp_pr_bag: &UnknownBag,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-) -> Option<Rgb> {
-    match shape_solid_fill(sp_pr_bag)? {
-        FillColorRef::Srgb(rgb) => Some(rgb),
-        FillColorRef::Scheme(name) => resolve_scheme_color_name(&name, clr_map, scheme),
-    }
+) -> Option<ResolvedColor> {
+    let FillRef { base, transforms } = shape_solid_fill(sp_pr_bag)?;
+    let rgb = resolve_fill_color_ref(&base, clr_map, scheme)?;
+    Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms))
 }
 
 /// A shape's `p:style/a:fillRef`: the style-matrix index it points at
 /// (0 = "no fill", per the matrix convention — App K/SPEC-04's style-
-/// reference recipe) plus the color reference declared as its own child
-/// (the value that substitutes for `phClr` in the theme's list entry).
+/// reference recipe) plus the color reference (base + transform chain)
+/// declared as its own child (the value that substitutes for `phClr` in
+/// the theme's list entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyleFillRef {
     /// `a:fillRef@idx`.
     pub idx: u32,
-    /// The color `a:fillRef`'s own `a:schemeClr`/`a:srgbClr` child names.
-    pub color: FillColorRef,
+    /// The color `a:fillRef`'s own child declares.
+    pub fill: FillRef,
 }
 
 /// Scan a shape's *own* [`UnknownBag`] (`p:sp`'s children, not
@@ -256,13 +418,8 @@ pub fn shape_style_fill_ref(shape_bag: &UnknownBag) -> Option<StyleFillRef> {
     let idx: u32 = extract_own_attr(text, fill_ref_start, "idx").and_then(|s| s.parse().ok())?;
     let fill_ref_end = find_tag_close(text, fill_ref_start, "fillRef")?;
     let fill_ref_text = &text[fill_ref_start..fill_ref_end];
-    let color = if let Some(val) = extract_attr_value(fill_ref_text, "schemeClr", "val") {
-        FillColorRef::Scheme(val)
-    } else {
-        let val = extract_attr_value(fill_ref_text, "srgbClr", "val")?;
-        FillColorRef::Srgb(parse_hex_rgb(&val)?)
-    };
-    Some(StyleFillRef { idx, color })
+    let fill = color_ref_in(fill_ref_text)?;
+    Some(StyleFillRef { idx, fill })
 }
 
 /// Is `a:fmtScheme/a:fillStyleLst`'s `idx`-th entry (1-based, ECMA's
@@ -335,18 +492,19 @@ pub fn resolve_shape_fill_full(
     theme_tree: &RawTree,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-) -> Option<Rgb> {
-    if let Some(rgb) = resolve_shape_fill(sp_pr_bag, clr_map, scheme) {
-        return Some(rgb);
+) -> Option<ResolvedColor> {
+    if let Some(c) = resolve_shape_fill(sp_pr_bag, clr_map, scheme) {
+        return Some(c);
     }
     let style_ref = shape_style_fill_ref(shape_bag)?;
     if !fill_style_slot_is_phclr_solid(theme_tree, style_ref.idx) {
         return None;
     }
-    match style_ref.color {
-        FillColorRef::Srgb(rgb) => Some(rgb),
-        FillColorRef::Scheme(name) => resolve_scheme_color_name(&name, clr_map, scheme),
-    }
+    let rgb = resolve_fill_color_ref(&style_ref.fill.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &style_ref.fill.transforms,
+    ))
 }
 
 /// Every shape's (id, resolved fill) pair in `tree` that resolves to a
@@ -360,7 +518,7 @@ pub fn resolve_slide_fills(
     theme_tree: &RawTree,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-) -> Vec<(xenon_model::object_id::ObjectId, Rgb)> {
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedColor)> {
     let mut out = Vec::new();
     collect_fills(&tree.shapes, theme_tree, clr_map, scheme, &mut out);
     out
@@ -371,7 +529,7 @@ fn collect_fills(
     theme_tree: &RawTree,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-    out: &mut Vec<(xenon_model::object_id::ObjectId, Rgb)>,
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedColor)>,
 ) {
     for node in nodes {
         match node {
@@ -467,6 +625,423 @@ fn parse_hex_rgb(s: &str) -> Option<Rgb> {
     Some(Rgb { r, g, b })
 }
 
+/// `a:prstClr@val`'s table (ECMA-376 `ST_PresetColorVal`, ~140 names) --
+/// a **documented, deliberately partial subset**: the widely-used named
+/// colors this table is confident are correct (verified against the
+/// standard CSS/SVG/X11 extended-color-keyword hex values `ST_PresetColorVal`
+/// reuses), not a transcription of the full enumeration. `prstClr` is rare
+/// in real-world decks compared to `srgbClr`/`schemeClr` (unlike those, it
+/// names a color, not a reference to resolve), so this is an honest place
+/// to narrow scope rather than risk silent transcription errors across
+/// ~140 entries: an unrecognized name (in the table or out of it) resolves
+/// to `None` (unresolved, not fabricated), same posture as an unknown
+/// `SCHEME_SLOTS` name.
+const PRESET_COLORS: &[(&str, Rgb)] = &[
+    ("black", Rgb { r: 0, g: 0, b: 0 }),
+    (
+        "white",
+        Rgb {
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        },
+    ),
+    (
+        "red",
+        Rgb {
+            r: 0xFF,
+            g: 0,
+            b: 0,
+        },
+    ),
+    (
+        "green",
+        Rgb {
+            r: 0,
+            g: 0x80,
+            b: 0,
+        },
+    ),
+    (
+        "blue",
+        Rgb {
+            r: 0,
+            g: 0,
+            b: 0xFF,
+        },
+    ),
+    (
+        "yellow",
+        Rgb {
+            r: 0xFF,
+            g: 0xFF,
+            b: 0,
+        },
+    ),
+    (
+        "cyan",
+        Rgb {
+            r: 0,
+            g: 0xFF,
+            b: 0xFF,
+        },
+    ),
+    (
+        "aqua",
+        Rgb {
+            r: 0,
+            g: 0xFF,
+            b: 0xFF,
+        },
+    ),
+    (
+        "magenta",
+        Rgb {
+            r: 0xFF,
+            g: 0,
+            b: 0xFF,
+        },
+    ),
+    (
+        "fuchsia",
+        Rgb {
+            r: 0xFF,
+            g: 0,
+            b: 0xFF,
+        },
+    ),
+    (
+        "gray",
+        Rgb {
+            r: 0x80,
+            g: 0x80,
+            b: 0x80,
+        },
+    ),
+    (
+        "grey",
+        Rgb {
+            r: 0x80,
+            g: 0x80,
+            b: 0x80,
+        },
+    ),
+    (
+        "silver",
+        Rgb {
+            r: 0xC0,
+            g: 0xC0,
+            b: 0xC0,
+        },
+    ),
+    (
+        "maroon",
+        Rgb {
+            r: 0x80,
+            g: 0,
+            b: 0,
+        },
+    ),
+    (
+        "olive",
+        Rgb {
+            r: 0x80,
+            g: 0x80,
+            b: 0,
+        },
+    ),
+    (
+        "purple",
+        Rgb {
+            r: 0x80,
+            g: 0,
+            b: 0x80,
+        },
+    ),
+    (
+        "teal",
+        Rgb {
+            r: 0,
+            g: 0x80,
+            b: 0x80,
+        },
+    ),
+    (
+        "navy",
+        Rgb {
+            r: 0,
+            g: 0,
+            b: 0x80,
+        },
+    ),
+    (
+        "lime",
+        Rgb {
+            r: 0,
+            g: 0xFF,
+            b: 0,
+        },
+    ),
+    (
+        "orange",
+        Rgb {
+            r: 0xFF,
+            g: 0xA5,
+            b: 0,
+        },
+    ),
+    (
+        "pink",
+        Rgb {
+            r: 0xFF,
+            g: 0xC0,
+            b: 0xCB,
+        },
+    ),
+    (
+        "brown",
+        Rgb {
+            r: 0xA5,
+            g: 0x2A,
+            b: 0x2A,
+        },
+    ),
+    (
+        "gold",
+        Rgb {
+            r: 0xFF,
+            g: 0xD7,
+            b: 0,
+        },
+    ),
+    (
+        "indigo",
+        Rgb {
+            r: 0x4B,
+            g: 0,
+            b: 0x82,
+        },
+    ),
+    (
+        "violet",
+        Rgb {
+            r: 0xEE,
+            g: 0x82,
+            b: 0xEE,
+        },
+    ),
+    (
+        "coral",
+        Rgb {
+            r: 0xFF,
+            g: 0x7F,
+            b: 0x50,
+        },
+    ),
+    (
+        "salmon",
+        Rgb {
+            r: 0xFA,
+            g: 0x80,
+            b: 0x72,
+        },
+    ),
+    (
+        "khaki",
+        Rgb {
+            r: 0xF0,
+            g: 0xE6,
+            b: 0x8C,
+        },
+    ),
+    (
+        "plum",
+        Rgb {
+            r: 0xDD,
+            g: 0xA0,
+            b: 0xDD,
+        },
+    ),
+    (
+        "orchid",
+        Rgb {
+            r: 0xDA,
+            g: 0x70,
+            b: 0xD6,
+        },
+    ),
+    (
+        "tan",
+        Rgb {
+            r: 0xD2,
+            g: 0xB4,
+            b: 0x8C,
+        },
+    ),
+    (
+        "wheat",
+        Rgb {
+            r: 0xF5,
+            g: 0xDE,
+            b: 0xB3,
+        },
+    ),
+    (
+        "ivory",
+        Rgb {
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xF0,
+        },
+    ),
+    (
+        "beige",
+        Rgb {
+            r: 0xF5,
+            g: 0xF5,
+            b: 0xDC,
+        },
+    ),
+    (
+        "lavender",
+        Rgb {
+            r: 0xE6,
+            g: 0xE6,
+            b: 0xFA,
+        },
+    ),
+    (
+        "crimson",
+        Rgb {
+            r: 0xDC,
+            g: 0x14,
+            b: 0x3C,
+        },
+    ),
+    (
+        "chocolate",
+        Rgb {
+            r: 0xD2,
+            g: 0x69,
+            b: 0x1E,
+        },
+    ),
+    (
+        "sienna",
+        Rgb {
+            r: 0xA0,
+            g: 0x52,
+            b: 0x2D,
+        },
+    ),
+    (
+        "turquoise",
+        Rgb {
+            r: 0x40,
+            g: 0xE0,
+            b: 0xD0,
+        },
+    ),
+    (
+        "skyBlue",
+        Rgb {
+            r: 0x87,
+            g: 0xCE,
+            b: 0xEB,
+        },
+    ),
+    (
+        "steelBlue",
+        Rgb {
+            r: 0x46,
+            g: 0x82,
+            b: 0xB4,
+        },
+    ),
+    (
+        "slateGray",
+        Rgb {
+            r: 0x70,
+            g: 0x80,
+            b: 0x90,
+        },
+    ),
+    (
+        "darkRed",
+        Rgb {
+            r: 0x8B,
+            g: 0,
+            b: 0,
+        },
+    ),
+    (
+        "darkGreen",
+        Rgb {
+            r: 0,
+            g: 0x64,
+            b: 0,
+        },
+    ),
+    (
+        "darkBlue",
+        Rgb {
+            r: 0,
+            g: 0,
+            b: 0x8B,
+        },
+    ),
+    (
+        "darkGray",
+        Rgb {
+            r: 0xA9,
+            g: 0xA9,
+            b: 0xA9,
+        },
+    ),
+    (
+        "lightGray",
+        Rgb {
+            r: 0xD3,
+            g: 0xD3,
+            b: 0xD3,
+        },
+    ),
+    (
+        "lightBlue",
+        Rgb {
+            r: 0xAD,
+            g: 0xD8,
+            b: 0xE6,
+        },
+    ),
+    (
+        "lightGreen",
+        Rgb {
+            r: 0x90,
+            g: 0xEE,
+            b: 0x90,
+        },
+    ),
+    (
+        "lightYellow",
+        Rgb {
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xE0,
+        },
+    ),
+];
+
+/// [`PRESET_COLORS`] lookup, exact case-sensitive match on the authored
+/// `ST_PresetColorVal` token (ECMA's enumeration is itself case-
+/// sensitive camelCase, e.g. `skyBlue` not `SkyBlue`/`skyblue`).
+fn preset_color_rgb(name: &str) -> Option<Rgb> {
+    PRESET_COLORS
+        .iter()
+        .find(|&&(n, _)| n == name)
+        .map(|&(_, rgb)| rgb)
+}
+
 /// The local (prefix-stripped) element name of one `<tag …>`-starting
 /// byte span, or `None` if `bytes` does not start with a `<` tag open.
 fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
@@ -475,23 +1050,6 @@ fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
         b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'/' || b == b'>'
     })?;
     Some(local_tag(&rest[..end]))
-}
-
-/// Find `<…tag … attr="value" …/>` (or `<…tag …></…tag>`) and return
-/// `value` for the first occurrence of `tag` in `text`, if `attr` is
-/// present on it. A minimal, single-purpose scan (no general XML
-/// parsing) — sufficient for the fixed, already-guard-scanned raw spans
-/// this module reads (never re-run against untrusted bytes directly;
-/// the front door already vetted them at `RawTree::parse` time).
-fn extract_attr_value(text: &str, tag: &str, attr: &str) -> Option<String> {
-    let tag_start = find_tag_start(text, tag)?;
-    let tag_end = text[tag_start..].find(['>', '/']).map(|i| tag_start + i)?;
-    let tag_text = &text[tag_start..tag_end];
-    let needle = format!("{attr}=\"");
-    let attr_start = tag_text.find(&needle)? + needle.len();
-    let rest = &tag_text[attr_start..];
-    let attr_end = rest.find('"')?;
-    Some(rest[..attr_end].to_string())
 }
 
 /// Byte offset just past `<` for a tag whose local name is `tag`
@@ -515,8 +1073,7 @@ fn find_tag_start(text: &str, tag: &str) -> Option<usize> {
 
 /// The value of `attr` on the *opening* tag starting at `tag_start`
 /// (as returned by [`find_tag_start`]) — an attribute on the tag itself,
-/// never one belonging to a descendant (unlike [`extract_attr_value`],
-/// which searches the whole subtree text for a *descendant* tag+attr).
+/// never one belonging to a descendant.
 fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> {
     let attrs_end = text[tag_start..].find(['>', '/'])? + tag_start;
     let tag_text = &text[tag_start..attrs_end];
@@ -730,7 +1287,10 @@ mod tests {
         let bag = bag_with(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#);
         assert_eq!(
             shape_solid_fill(&bag),
-            Some(FillColorRef::Scheme("accent1".to_string()))
+            Some(FillRef {
+                base: FillColorRef::Scheme("accent1".to_string()),
+                transforms: vec![],
+            })
         );
     }
 
@@ -739,7 +1299,51 @@ mod tests {
         let bag = bag_with(br#"<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>"#);
         assert_eq!(
             shape_solid_fill(&bag),
-            Some(FillColorRef::Srgb(Rgb { r: 255, g: 0, b: 0 }))
+            Some(FillRef {
+                base: FillColorRef::Srgb(Rgb { r: 255, g: 0, b: 0 }),
+                transforms: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn shape_solid_fill_reads_sys_and_prst_and_transform_chain() {
+        let sys_bag = bag_with(
+            br#"<a:solidFill><a:sysClr val="windowText" lastClr="112233"/></a:solidFill>"#,
+        );
+        assert_eq!(
+            shape_solid_fill(&sys_bag),
+            Some(FillRef {
+                base: FillColorRef::Srgb(Rgb {
+                    r: 0x11,
+                    g: 0x22,
+                    b: 0x33
+                }),
+                transforms: vec![],
+            })
+        );
+
+        let prst_bag = bag_with(br#"<a:solidFill><a:prstClr val="red"/></a:solidFill>"#);
+        assert_eq!(
+            shape_solid_fill(&prst_bag),
+            Some(FillRef {
+                base: FillColorRef::Srgb(Rgb { r: 255, g: 0, b: 0 }),
+                transforms: vec![],
+            })
+        );
+
+        let chain_bag = bag_with(
+            br#"<a:solidFill><a:schemeClr val="accent1"><a:lumMod val="40000"/><a:lumOff val="60000"/></a:schemeClr></a:solidFill>"#,
+        );
+        assert_eq!(
+            shape_solid_fill(&chain_bag),
+            Some(FillRef {
+                base: FillColorRef::Scheme("accent1".to_string()),
+                transforms: vec![
+                    ColorTransformOp::LumMod(40_000),
+                    ColorTransformOp::LumOff(60_000)
+                ],
+            })
         );
     }
 
@@ -765,20 +1369,40 @@ mod tests {
         let scheme_bag = bag_with(br#"<a:solidFill><a:schemeClr val="bg1"/></a:solidFill>"#);
         assert_eq!(
             resolve_shape_fill(&scheme_bag, &map, &scheme),
-            Some(Rgb {
+            Some(ResolvedColor {
                 r: 255,
                 g: 255,
-                b: 255
+                b: 255,
+                a: 255,
             })
         );
         let srgb_bag = bag_with(br#"<a:solidFill><a:srgbClr val="123456"/></a:solidFill>"#);
         assert_eq!(
             resolve_shape_fill(&srgb_bag, &map, &scheme),
-            Some(Rgb {
+            Some(ResolvedColor {
                 r: 0x12,
                 g: 0x34,
-                b: 0x56
+                b: 0x56,
+                a: 255,
             })
+        );
+    }
+
+    #[test]
+    fn resolve_shape_fill_applies_the_transform_chain() {
+        // schemeClr accent1 (theme 4472C4) + lumMod 40000 + lumOff 60000
+        // -> B4C7E7, the spec04 vector this run's transform pipeline is
+        // pinned against directly (xenon_layout::color's own suite has
+        // the full vector table); here it's exercised end-to-end through
+        // the raw-XML read path, not just the pure math function.
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            br#"<a:solidFill><a:schemeClr val="accent1"><a:lumMod val="40000"/><a:lumOff val="60000"/></a:schemeClr></a:solidFill>"#,
+        );
+        let resolved = resolve_shape_fill(&bag, &map, &scheme).expect("resolves");
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b, resolved.a),
+            (0xB4, 0xC7, 0xE7, 255)
         );
     }
 
@@ -843,7 +1467,32 @@ mod tests {
         );
         let style_ref = shape_style_fill_ref(&bag).expect("fillRef found");
         assert_eq!(style_ref.idx, 1);
-        assert_eq!(style_ref.color, FillColorRef::Scheme("accent1".to_string()));
+        assert_eq!(
+            style_ref.fill,
+            FillRef {
+                base: FillColorRef::Scheme("accent1".to_string()),
+                transforms: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn shape_style_fill_ref_reads_its_own_transform_chain() {
+        // A `shade` on the *fillRef's* own color child (not the lnRef's)
+        // must be captured -- real POI/PowerPoint decks commonly shade/
+        // tint a style-matrix reference's substituted color this way.
+        let bag = bag_with(
+            br#"<p:style><a:lnRef idx="2"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="3"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:fillRef></p:style>"#,
+        );
+        let style_ref = shape_style_fill_ref(&bag).expect("fillRef found");
+        assert_eq!(style_ref.idx, 3);
+        assert_eq!(
+            style_ref.fill,
+            FillRef {
+                base: FillColorRef::Scheme("accent1".to_string()),
+                transforms: vec![ColorTransformOp::Shade(50_000)],
+            }
+        );
     }
 
     #[test]
@@ -871,7 +1520,12 @@ mod tests {
         let sp_pr_bag = bag_with(br#"<a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>"#);
         assert_eq!(
             resolve_shape_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme),
-            Some(Rgb { r: 0, g: 255, b: 0 }),
+            Some(ResolvedColor {
+                r: 0,
+                g: 255,
+                b: 0,
+                a: 255
+            }),
             "direct spPr solidFill must win over the style reference"
         );
     }
@@ -896,11 +1550,43 @@ mod tests {
         let empty_sp_pr = UnknownBag::new();
         assert_eq!(
             resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme),
-            Some(Rgb {
+            Some(ResolvedColor {
                 r: 0x44,
                 g: 0x72,
-                b: 0xC4
+                b: 0xC4,
+                a: 255
             })
+        );
+    }
+
+    #[test]
+    fn resolve_shape_fill_full_applies_the_style_refs_own_transform_chain() {
+        let scheme = {
+            let mut s = ColorScheme::default();
+            s.rgb[4] = Some(Rgb {
+                r: 0x44,
+                g: 0x72,
+                b: 0xC4,
+            }); // accent1
+            s
+        };
+        let mut map = ClrMap::default();
+        map.target_slot[4] = Some("accent1");
+        let theme = fmt_scheme_theme_tree();
+        // idx=1 is the plain phClr solid-fill slot; the fillRef's own
+        // shade transform on accent1 must still apply.
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="1"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:fillRef></p:style>"#,
+        );
+        let empty_sp_pr = UnknownBag::new();
+        let resolved = resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme)
+            .expect("resolves");
+        // shade 50% on 4472C4 in linear sRGB, per xenon_layout::color.
+        let expected =
+            apply_color_transforms((0x44, 0x72, 0xC4), &[ColorTransformOp::Shade(50_000)]);
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (expected.r, expected.g, expected.b)
         );
     }
 
