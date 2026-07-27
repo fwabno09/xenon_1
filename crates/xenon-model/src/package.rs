@@ -18,12 +18,13 @@ use std::collections::BTreeMap;
 
 use crate::content_types::ContentTypeMap;
 use crate::diag::Diagnostic;
+use crate::lift::{NS_DML, NS_PML, NS_REL};
 use crate::rels::{self, RelGraph};
 use xenon_opc::container::{
     read_inventory, read_member_bytes, ContainerError, ContainerNote, OpcLimits, QuarantineReason,
 };
 use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::{RawTree, XmlError};
+use xenon_xml::rawtree::{RawKind, RawTree, XmlError};
 
 /// Fatal package-open failures. Container errors pass through typed;
 /// `MalformedRequired` is SPEC-03's fatal class (missing content types /
@@ -60,13 +61,25 @@ impl From<ContainerError> for PackageError {
     }
 }
 
+/// SPEC-03 data-structure table's `Part.variant` (IO-REQ-14/19): which
+/// OOXML markup-namespace family a part's own content declares. `Default`
+/// is `Transitional` (the table's default column). `Na` covers OPC
+/// infrastructure parts whose schemas never differ across the split
+/// ([Content_Types].xml, `*.rels`, core/app properties) as well as any
+/// part with no parseable XML or no recognized content namespace at all —
+/// the fact genuinely doesn't apply there, so it is recorded rather than
+/// guessed at `Transitional`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OoxmlVariant {
+    #[default]
+    Transitional,
+    Strict,
+    Na,
+}
+
 /// One package part (SPEC-03 data-structure table): normalized name,
 /// original decompressed bytes (the serialization authority, IO-REQ-6),
 /// and the lazily parsed raw tree (IO-REQ-13).
-///
-/// The `OoxmlVariant` field of the spec table (IO-REQ-14/19) is not yet
-/// carried — variant detection lands with the per-part lift; recording a
-/// constant would be a false claim.
 #[derive(Debug)]
 pub struct Part {
     name: String,
@@ -110,6 +123,62 @@ impl Part {
     /// 3). The bytes are untouched.
     pub fn drop_xml(&mut self) {
         self.xml.take();
+    }
+
+    /// `Part.variant` (IO-REQ-14/19), computed lazily: the spec's data
+    /// table lists this as a plain per-part field, but computing it
+    /// requires the part's parsed tree, and `Package::open` must not
+    /// eagerly parse every part just to record this fact (IO-REQ-13 —
+    /// the same posture `xml()` already holds, pinned by
+    /// `part_xml_is_lazy_and_parses_once`). First call parses the part
+    /// through the normal `xml()` front door if not already parsed (and
+    /// reuses whatever tree is already cached); an unparseable part
+    /// reports `Na` without caching anything, mirroring `xml()`'s
+    /// failed-parses-cache-nothing rule.
+    pub fn variant(&self, limits: &XmlLimits) -> OoxmlVariant {
+        match self.xml(limits) {
+            Ok(tree) => detect_variant(tree),
+            Err(_) => OoxmlVariant::Na,
+        }
+    }
+}
+
+/// `Part::variant`'s detection rule: scan every `xmlns`/`xmlns:*`
+/// declaration on every element of the tree (flat iteration over
+/// `RawTree`'s node arena — no recursion, IO-REQ-15 posture) for one of
+/// the three OOXML content namespaces the P0 subset recognizes
+/// (`lift::NS_PML/NS_DML/NS_REL` — kept as the single source so this
+/// stays in lockstep with the read posture, IO-REQ-19). `Strict` wins if
+/// both halves somehow appear in one part (a genuine mix is already
+/// pathological; reporting "at least one Strict declaration exists" is
+/// more useful than silently preferring `Transitional`). Neither half
+/// appearing anywhere is `Na` (see `OoxmlVariant::Na`'s doc).
+fn detect_variant(tree: &RawTree) -> OoxmlVariant {
+    let families: [&[&[u8]]; 3] = [NS_PML, NS_DML, NS_REL];
+    let mut saw_transitional = false;
+    let mut saw_strict = false;
+    for i in 0..tree.len() {
+        let RawKind::Element { attrs, .. } = &tree.node(i).kind else {
+            continue;
+        };
+        for attr in attrs {
+            if attr.name != b"xmlns" && !attr.name.starts_with(b"xmlns:") {
+                continue;
+            }
+            let v = attr.value_raw.as_slice();
+            for fam in families {
+                if fam[0] == v {
+                    saw_transitional = true;
+                } else if fam[1] == v {
+                    saw_strict = true;
+                }
+            }
+        }
+    }
+    match (saw_transitional, saw_strict) {
+        (_, true) => OoxmlVariant::Strict,
+        (true, false) => OoxmlVariant::Transitional,
+        (false, false) => OoxmlVariant::Na,
     }
 }
 
@@ -288,6 +357,38 @@ impl Package {
         }
         rels.office_document = Some(first_od);
 
+        // A14 role/type mismatch (SPEC-03 §"Part-name normalization &
+        // classification reference", the normative classification-
+        // precedence rule): a part's role comes from the relationship(s)
+        // targeting it, its declared type from content types, both
+        // recorded, and a disagreement is an `invalid-value` diagnostic
+        // naming both. Scoped to the P0 role table (`ROLE_CONTENT_TYPES`)
+        // and only when a type is genuinely declared (Override or
+        // Default) — `Unknown` (no content-type mapping at all) is the
+        // separate "unknown content type" class, not this rule.
+        for (idx, part) in parts.iter().enumerate() {
+            if lookup.get(part.name.as_str()) != Some(&idx) {
+                continue; // superseded duplicate member; winner is checked
+            }
+            let Some(role) = role_of(&part.name, &rels) else {
+                continue;
+            };
+            let Some(expected) = expected_content_type(role) else {
+                continue; // role outside the P0-scoped table: not checked
+            };
+            if let Some(declared) = content_types.content_type_of(&part.name).content_type() {
+                if declared != expected {
+                    diagnostics.push(Diagnostic::InvalidValue {
+                        detail: format!(
+                            "{}: role (from rel type) is \"{role}\", which expects content \
+                             type \"{expected}\", but the declared content type is \"{declared}\"",
+                            part.name
+                        ),
+                    });
+                }
+            }
+        }
+
         Ok(Package {
             parts,
             lookup,
@@ -361,4 +462,67 @@ fn rels_owner(name: &str) -> Option<String> {
         return (parent == "/" && file == ".rels").then(|| String::from(rels::PACKAGE_SOURCE));
     }
     Some(format!("{parent}{base}"))
+}
+
+// ------------------------------------------------------- A14 role/type
+
+/// P0-scoped role -> canonical content-type table (ECMA-376/ISO-29500
+/// leaf content types; verified against the 00_smoke corpus's own
+/// `[Content_Types].xml` rows before landing this check). A role absent
+/// here is simply not checked yet, never asserted correct — deliberately
+/// narrow: `officeDocument`/`presentation` is excluded even though the
+/// officeDocument gate above already resolves that role, because several
+/// existing rel-graph fixtures (this crate's own test suites) legitimately
+/// use a generic `application/xml` content type for `presentation.xml`
+/// while testing unrelated graph properties; adding that role here would
+/// make this check fire on fixtures it was never meant to judge. Expand
+/// this table only alongside fixtures that pin the new row's expected
+/// value (same discipline as `lift::NS_PML/NS_DML/NS_REL`).
+const ROLE_CONTENT_TYPES: &[(&str, &str)] = &[
+    (
+        "slide",
+        "application/vnd.openxmlformats-officedocument.presentationml.slide+xml",
+    ),
+    (
+        "slideLayout",
+        "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml",
+    ),
+    (
+        "slideMaster",
+        "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml",
+    ),
+    (
+        "theme",
+        "application/vnd.openxmlformats-officedocument.theme+xml",
+    ),
+];
+
+/// The A14 role name a relationship's `Type` URI implies: its last path
+/// segment. Stable across the Transitional/Strict URI bases by
+/// ISO/IEC-29500's own construction — both families append the identical
+/// leaf name after their differing host+path prefix (already relied on by
+/// `rels::OFFICE_DOCUMENT_TYPE`/`_STRICT`, which differ only there).
+fn role_from_type_uri(type_uri: &str) -> &str {
+    type_uri.rsplit('/').next().unwrap_or(type_uri)
+}
+
+/// A part's role per A14: the type of the first edge (rels-graph order)
+/// that actually navigates to it (`navigable_target` already excludes
+/// dangling/self-loop/external — none of those establish a real role).
+/// Multiple differently-typed incoming edges are not a case the spec text
+/// discusses; first-wins is this reader's documented tie-break, consistent
+/// with IO-A1's other first-wins rules.
+fn role_of<'a>(part_name: &str, rels: &'a RelGraph) -> Option<&'a str> {
+    rels.edges()
+        .iter()
+        .find(|e| e.navigable_target() == Some(part_name))
+        .map(|e| role_from_type_uri(&e.type_uri))
+}
+
+/// The canonical content type `ROLE_CONTENT_TYPES` pins for `role`, if any.
+fn expected_content_type(role: &str) -> Option<&'static str> {
+    ROLE_CONTENT_TYPES
+        .iter()
+        .find(|(r, _)| *r == role)
+        .map(|(_, ct)| *ct)
 }

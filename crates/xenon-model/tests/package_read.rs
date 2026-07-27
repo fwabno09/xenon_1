@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use xenon_model::content_types::{ContentTypeMap, CtResolution};
 use xenon_model::diag::Diagnostic;
-use xenon_model::package::{Package, PackageError};
+use xenon_model::package::{OoxmlVariant, Package, PackageError};
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawTree, XmlError};
@@ -375,5 +375,137 @@ fn quarantined_member_never_becomes_a_part_bytes_preserved() {
     assert_eq!(
         pkg.quarantined()[0].bytes.as_deref(),
         Some(b"payload".as_slice())
+    );
+}
+
+// -------------------------------------------------- Part.variant (IO-REQ-14)
+
+#[test]
+fn transitional_part_reports_transitional_variant() {
+    let pkg = open(&corpus_deck("minimal.pptx")).expect("minimal opens");
+    let slide = pkg.part("/ppt/slides/slide1.xml").expect("slide part");
+    assert_eq!(
+        slide.variant(&XmlLimits::default()),
+        OoxmlVariant::Transitional
+    );
+}
+
+#[test]
+fn strict_namespace_part_reports_strict_variant() {
+    // Same Strict URIs lift.rs's own strict_namespace_slide_lifts test
+    // uses (lift_p0.rs) -- the read posture and the variant fact must
+    // agree on what counts as Strict.
+    let strict_slide: &[u8] = br#"<p:sld xmlns:a="http://purl.oclc.org/ooxml/drawingml/main" xmlns:p="http://purl.oclc.org/ooxml/presentationml/main"><p:cSld><p:spTree/></p:cSld></p:sld>"#;
+    let zip = tiny_pkg(&[("ppt/slides/slideS.xml", strict_slide)]);
+    let pkg = open(&zip).expect("package opens");
+    let slide = pkg
+        .part("/ppt/slides/slideS.xml")
+        .expect("strict slide part");
+    assert_eq!(slide.variant(&XmlLimits::default()), OoxmlVariant::Strict);
+}
+
+#[test]
+fn infrastructure_part_reports_na_variant() {
+    // [Content_Types].xml uses the OPC content-types namespace, which is
+    // invariant across Transitional/Strict -- never a PML/DML/rel URI, so
+    // this is the documented Na case, not a missed detection.
+    let pkg = open(&corpus_deck("minimal.pptx")).expect("minimal opens");
+    let ct = pkg
+        .part("/[Content_Types].xml")
+        .expect("content types part");
+    assert_eq!(ct.variant(&XmlLimits::default()), OoxmlVariant::Na);
+}
+
+#[test]
+fn unparseable_part_reports_na_variant_without_caching() {
+    // Mirrors part_xml_goes_through_the_guard_front_door: a Guard failure
+    // must not be silently promoted to a guessed Transitional, and must
+    // not poison the OnceCell (same "failed parses cache nothing" rule
+    // xml() already holds).
+    let zip = tiny_pkg(&[("ppt/hostile.xml", b"<!DOCTYPE x [<!ENTITY a \"b\">]><x/>")]);
+    let pkg = open(&zip).expect("package opens");
+    let part = pkg.part("/ppt/hostile.xml").expect("part present");
+    assert_eq!(part.variant(&XmlLimits::default()), OoxmlVariant::Na);
+    assert!(
+        !part.xml_parsed(),
+        "failed parses cache nothing, same as xml()"
+    );
+}
+
+// --------------------------------------------- A14 role/type mismatch
+
+const PRES_RELS_WITH_SLIDE: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+</Relationships>"#;
+
+#[test]
+fn role_type_mismatch_emits_invalid_value_naming_both() {
+    // A14 worked example (SPEC-03 content-types section): slide2.xml's
+    // role (from the presentation's rel) is "slide", but with no Override
+    // it resolves to the generic "application/xml" extension default --
+    // a mismatch, diagnosed naming both facts.
+    let zip = tiny_pkg(&[
+        ("ppt/_rels/presentation.xml.rels", PRES_RELS_WITH_SLIDE),
+        ("ppt/slides/slide2.xml", b"<p:sld/>"),
+    ]);
+    let pkg = open(&zip).expect("package opens");
+    let expected = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
+    assert!(
+        pkg.diagnostics().iter().any(|d| matches!(
+            d,
+            Diagnostic::InvalidValue { detail }
+                if detail.contains("/ppt/slides/slide2.xml")
+                    && detail.contains("\"slide\"")
+                    && detail.contains("application/xml")
+                    && detail.contains(expected)
+        )),
+        "expected a role/type mismatch diagnostic; got {:?}",
+        pkg.diagnostics()
+    );
+}
+
+#[test]
+fn role_type_match_emits_no_diagnostic() {
+    // Same shape, but with the correct Override -- no mismatch.
+    let ct_xml: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+</Types>"#;
+    let zip = build_zip(&[
+        ("[Content_Types].xml", ct_xml),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", b"<x/>"),
+        ("ppt/_rels/presentation.xml.rels", PRES_RELS_WITH_SLIDE),
+        ("ppt/slides/slide2.xml", b"<p:sld/>"),
+    ]);
+    let pkg = open(&zip).expect("package opens");
+    assert!(
+        pkg.diagnostics().is_empty(),
+        "correctly declared type must not trigger A14; got {:?}",
+        pkg.diagnostics()
+    );
+}
+
+#[test]
+fn role_outside_p0_table_is_not_checked() {
+    // A rel type whose role isn't in ROLE_CONTENT_TYPES (e.g. a
+    // hyperlink) must not be judged even though its declared type is
+    // generic -- "not yet checked", not "exempt by design".
+    let rels: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="other.xml"/>
+</Relationships>"#;
+    let zip = tiny_pkg(&[
+        ("ppt/_rels/presentation.xml.rels", rels),
+        ("ppt/other.xml", b"<x/>"),
+    ]);
+    let pkg = open(&zip).expect("package opens");
+    assert!(
+        pkg.diagnostics().is_empty(),
+        "role outside the P0 table must not be checked; got {:?}",
+        pkg.diagnostics()
     );
 }

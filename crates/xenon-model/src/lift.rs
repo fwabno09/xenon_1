@@ -89,15 +89,20 @@ impl std::error::Error for LiftError {}
 
 // ------------------------------------------------------------ namespaces
 
-const NS_PML: &[&[u8]] = &[
+// `pub(crate)`: `package::detect_variant` (IO-REQ-14 per-part variant
+// recording) reuses these exact three pairs so the read posture (which
+// URIs count as "this part's namespace") and the variant fact (which half
+// of the pair matched) can never drift apart — one array per family,
+// `[Transitional, Strict]` by construction.
+pub(crate) const NS_PML: &[&[u8]] = &[
     b"http://schemas.openxmlformats.org/presentationml/2006/main",
     b"http://purl.oclc.org/ooxml/presentationml/main",
 ];
-const NS_DML: &[&[u8]] = &[
+pub(crate) const NS_DML: &[&[u8]] = &[
     b"http://schemas.openxmlformats.org/drawingml/2006/main",
     b"http://purl.oclc.org/ooxml/drawingml/main",
 ];
-const NS_REL: &[&[u8]] = &[
+pub(crate) const NS_REL: &[&[u8]] = &[
     b"http://schemas.openxmlformats.org/officeDocument/2006/relationships",
     b"http://purl.oclc.org/ooxml/officeDocument/relationships",
 ];
