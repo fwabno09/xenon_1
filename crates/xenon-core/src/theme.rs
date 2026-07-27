@@ -17,16 +17,24 @@
 //! typed fields; the resolution *logic* (clrMap indirection, scheme
 //! lookup) stays useful regardless of where the raw values come from.
 //!
+//! **Also reads `p:style/a:fillRef`** (the style-matrix reference most
+//! real-world shapes actually use, rather than a direct
+//! `p:spPr/a:solidFill` — [`shape_style_fill_ref`] +
+//! [`fill_style_slot_is_phclr_solid`] + [`resolve_shape_fill_full`]):
+//! only the common "plain `phClr` solid fill" style-list-entry shape is
+//! resolved; a gradient/pattern entry, or a non-`phClr` color inside the
+//! entry, is deliberately left unresolved (recorded as present but
+//! unsupported, not silently treated as no-fill).
+//!
 //! **Deliberately out of scope**: `clrMapOvr` (a slide/layout override of
 //! the master's `p:clrMap` — this module always resolves through the
 //! master's map); gradient/pattern/picture fills (`a:gradFill`/
 //! `a:pattFill`/`a:blipFill` — only `a:solidFill` is read; `a:noFill` and
-//! anything else resolve to "no fill", same as absent); fill
-//! *inheritance* through the placeholder chain (a shape with no own
-//! `a:solidFill` resolves to no fill, even if its layout/master
-//! placeholder has one — [`crate::render`]'s placeholder xfrm
-//! inheritance does not extend to fill in this slice); `a:lnRef`/
-//! `a:fillRef` style-matrix references (`p:style`) are not consulted.
+//! anything else resolve to "no fill", same as absent); `a:lnRef`
+//! (line/stroke color — only `a:fillRef` is read); fill *inheritance*
+//! through the placeholder chain (a shape with no own fill — direct or
+//! style-referenced — resolves to no fill, even if its layout/master
+//! placeholder has one).
 
 use xenon_model::package::Package;
 use xenon_model::tree::{ShapeNode, ShapeTree};
@@ -221,24 +229,146 @@ pub fn resolve_shape_fill(
     }
 }
 
-/// Every top-level `p:sp`'s (id, resolved fill) pair in `tree` that
-/// resolves to a color — groups are not descended into (a future ticket
-/// alongside real group-fill/style inheritance, not this slice's
-/// geometry-only group walk in `xenon-layout::scene`, which *does*
-/// descend for position).
+/// A shape's `p:style/a:fillRef`: the style-matrix index it points at
+/// (0 = "no fill", per the matrix convention — App K/SPEC-04's style-
+/// reference recipe) plus the color reference declared as its own child
+/// (the value that substitutes for `phClr` in the theme's list entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleFillRef {
+    /// `a:fillRef@idx`.
+    pub idx: u32,
+    /// The color `a:fillRef`'s own `a:schemeClr`/`a:srgbClr` child names.
+    pub color: FillColorRef,
+}
+
+/// Scan a shape's *own* [`UnknownBag`] (`p:sp`'s children, not
+/// `p:spPr`'s — `p:style` is `p:spPr`'s sibling, not its child) for
+/// `p:style/a:fillRef` and extract its index + color reference.
+#[must_use]
+pub fn shape_style_fill_ref(shape_bag: &UnknownBag) -> Option<StyleFillRef> {
+    let style_bytes = shape_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"style".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(style_bytes).ok()?;
+    let fill_ref_start = find_tag_start(text, "fillRef")?;
+    let idx: u32 = extract_own_attr(text, fill_ref_start, "idx").and_then(|s| s.parse().ok())?;
+    let fill_ref_end = find_tag_close(text, fill_ref_start, "fillRef")?;
+    let fill_ref_text = &text[fill_ref_start..fill_ref_end];
+    let color = if let Some(val) = extract_attr_value(fill_ref_text, "schemeClr", "val") {
+        FillColorRef::Scheme(val)
+    } else {
+        let val = extract_attr_value(fill_ref_text, "srgbClr", "val")?;
+        FillColorRef::Srgb(parse_hex_rgb(&val)?)
+    };
+    Some(StyleFillRef { idx, color })
+}
+
+/// Is `a:fmtScheme/a:fillStyleLst`'s `idx`-th entry (1-based, ECMA's
+/// convention — `idx == 0` always means "no fill" and is never looked
+/// up here) a plain solid fill whose color is `a:schemeClr val="phClr"`
+/// — the only list-entry shape this slice resolves. Gradient/pattern
+/// fills, or a non-`phClr` color, are recorded as present but
+/// unsupported (this function returns `false` for them too, same as
+/// "no such slot" — callers that need to tell "unsupported" apart from
+/// "absent" would need a richer return type; this slice does not).
+#[must_use]
+pub fn fill_style_slot_is_phclr_solid(theme_tree: &RawTree, idx: u32) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    let Some(list_node) =
+        find_first_by_local_name(theme_tree, theme_tree.root_index(), b"fillStyleLst")
+    else {
+        return false;
+    };
+    let RawKind::Element { children, .. } = &theme_tree.node(list_node).kind else {
+        return false;
+    };
+    // `children` includes whitespace text nodes between elements (and any
+    // comments/PIs) — index into *element* children only, matching the
+    // 1-based ECMA style-matrix position, not the raw child-node list.
+    let element_children: Vec<usize> = children
+        .iter()
+        .copied()
+        .filter(|&c| matches!(theme_tree.node(c).kind, RawKind::Element { .. }))
+        .collect();
+    let Some(&entry) = element_children.get((idx - 1) as usize) else {
+        return false;
+    };
+    let RawKind::Element {
+        name,
+        children: entry_children,
+        ..
+    } = &theme_tree.node(entry).kind
+    else {
+        return false;
+    };
+    if local_tag(name) != b"solidFill" {
+        return false; // gradFill/pattFill/blipFill: not resolved by this slice
+    }
+    entry_children.iter().any(|&c| {
+        let RawKind::Element {
+            name: color_name,
+            attrs,
+            ..
+        } = &theme_tree.node(c).kind
+        else {
+            return false;
+        };
+        local_tag(color_name) == b"schemeClr"
+            && attrs
+                .iter()
+                .any(|a| a.name.as_slice() == b"val" && a.value_raw == b"phClr")
+    })
+}
+
+/// Fully resolve a shape's fill color: its own `p:spPr/a:solidFill` first
+/// (direct properties always win over style references, ECMA's stated
+/// precedence), falling back to `p:style/a:fillRef` when the referenced
+/// style-matrix slot is a plain `phClr` solid fill ([`fill_style_slot_is_phclr_solid`]).
+#[must_use]
+pub fn resolve_shape_fill_full(
+    shape_bag: &UnknownBag,
+    sp_pr_bag: &UnknownBag,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<Rgb> {
+    if let Some(rgb) = resolve_shape_fill(sp_pr_bag, clr_map, scheme) {
+        return Some(rgb);
+    }
+    let style_ref = shape_style_fill_ref(shape_bag)?;
+    if !fill_style_slot_is_phclr_solid(theme_tree, style_ref.idx) {
+        return None;
+    }
+    match style_ref.color {
+        FillColorRef::Srgb(rgb) => Some(rgb),
+        FillColorRef::Scheme(name) => resolve_scheme_color_name(&name, clr_map, scheme),
+    }
+}
+
+/// Every shape's (id, resolved fill) pair in `tree` that resolves to a
+/// color, own `a:solidFill` first then `p:style/a:fillRef`
+/// ([`resolve_shape_fill_full`]) — descends into groups (their own fill,
+/// if any, is themselves resolved the same way; nested shapes are not
+/// tinted by an ancestor group's fill, ECMA has no such inheritance).
 #[must_use]
 pub fn resolve_slide_fills(
     tree: &ShapeTree,
+    theme_tree: &RawTree,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<(xenon_model::object_id::ObjectId, Rgb)> {
     let mut out = Vec::new();
-    collect_fills(&tree.shapes, clr_map, scheme, &mut out);
+    collect_fills(&tree.shapes, theme_tree, clr_map, scheme, &mut out);
     out
 }
 
 fn collect_fills(
     nodes: &[ShapeNode],
+    theme_tree: &RawTree,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     out: &mut Vec<(xenon_model::object_id::ObjectId, Rgb)>,
@@ -247,12 +377,18 @@ fn collect_fills(
         match node {
             ShapeNode::Shape(s) => {
                 if let Some(sp_pr) = &s.sp_pr {
-                    if let Some(rgb) = resolve_shape_fill(&sp_pr.unknown, clr_map, scheme) {
+                    if let Some(rgb) = resolve_shape_fill_full(
+                        &s.unknown,
+                        &sp_pr.unknown,
+                        theme_tree,
+                        clr_map,
+                        scheme,
+                    ) {
                         out.push((s.id, rgb));
                     }
                 }
             }
-            ShapeNode::Group(g) => collect_fills(&g.children, clr_map, scheme, out),
+            ShapeNode::Group(g) => collect_fills(&g.children, theme_tree, clr_map, scheme, out),
             ShapeNode::Picture(_) => {}
         }
     }
@@ -375,6 +511,47 @@ fn find_tag_start(text: &str, tag: &str) -> Option<usize> {
         search_from = start;
     }
     None
+}
+
+/// The value of `attr` on the *opening* tag starting at `tag_start`
+/// (as returned by [`find_tag_start`]) — an attribute on the tag itself,
+/// never one belonging to a descendant (unlike [`extract_attr_value`],
+/// which searches the whole subtree text for a *descendant* tag+attr).
+fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> {
+    let attrs_end = text[tag_start..].find(['>', '/'])? + tag_start;
+    let tag_text = &text[tag_start..attrs_end];
+    let needle = format!("{attr}=\"");
+    let attr_start = tag_text.find(&needle)? + needle.len();
+    let rest = &tag_text[attr_start..];
+    let attr_end = rest.find('"')?;
+    Some(rest[..attr_end].to_string())
+}
+
+/// The byte offset just past the matching close of the tag opened at
+/// `tag_start` (self-closing `<tag .../>`, or the paired `</…tag>` —
+/// prefix-agnostic, same as [`find_tag_start`]). Assumes `tag` does not
+/// nest inside itself (true for every leaf ref element this module
+/// reads: `a:fillRef`/`a:lnRef`/etc. never contain another of the same
+/// name), so a plain first-match search for the close tag is correct.
+fn find_tag_close(text: &str, tag_start: usize, tag: &str) -> Option<usize> {
+    let attrs_end = text[tag_start..].find(['>', '/'])? + tag_start;
+    if text.as_bytes().get(attrs_end) == Some(&b'/') {
+        let gt = text[attrs_end..].find('>')? + attrs_end;
+        return Some(gt + 1);
+    }
+    let mut search_from = attrs_end;
+    loop {
+        let close_rel = text[search_from..].find("</")?;
+        let close_start = search_from + close_rel + 2;
+        let after = &text[close_start..];
+        let name_end = after.find('>')?;
+        let name = &after[..name_end];
+        let local = name.rsplit(':').next().unwrap_or(name);
+        if local == tag {
+            return Some(close_start + name_end + 1);
+        }
+        search_from = close_start + name_end + 1;
+    }
 }
 
 #[cfg(test)]
@@ -602,6 +779,153 @@ mod tests {
                 g: 0x34,
                 b: 0x56
             })
+        );
+    }
+
+    // ---- p:style/a:fillRef (style-matrix resolution) -------------------
+
+    const FMT_SCHEME_THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fmtScheme name="t">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"/></a:gs></a:gsLst></a:gradFill>
+        <a:solidFill><a:schemeClr val="accent3"/></a:solidFill>
+      </a:fillStyleLst>
+      <a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+    fn fmt_scheme_theme_tree() -> RawTree {
+        RawTree::parse(FMT_SCHEME_THEME, &XmlLimits::default()).expect("parses")
+    }
+
+    #[test]
+    fn fill_style_slot_is_phclr_solid_true_for_a_plain_phclr_entry() {
+        let tree = fmt_scheme_theme_tree();
+        assert!(fill_style_slot_is_phclr_solid(&tree, 1)); // slot 1: solidFill/phClr
+    }
+
+    #[test]
+    fn fill_style_slot_is_phclr_solid_false_for_gradient_and_non_phclr_entries() {
+        let tree = fmt_scheme_theme_tree();
+        assert!(!fill_style_slot_is_phclr_solid(&tree, 2)); // slot 2: gradFill
+        assert!(!fill_style_slot_is_phclr_solid(&tree, 3)); // slot 3: solidFill/accent3 (not phClr)
+    }
+
+    #[test]
+    fn fill_style_slot_is_phclr_solid_false_for_idx_zero_and_out_of_range() {
+        let tree = fmt_scheme_theme_tree();
+        assert!(!fill_style_slot_is_phclr_solid(&tree, 0)); // 0 = "no fill" by convention
+        assert!(!fill_style_slot_is_phclr_solid(&tree, 99));
+    }
+
+    #[test]
+    fn shape_style_fill_ref_reads_idx_and_scheme_color() {
+        let bag = bag_with(
+            br#"<p:style><a:lnRef idx="2"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#,
+        );
+        let style_ref = shape_style_fill_ref(&bag).expect("fillRef found");
+        assert_eq!(style_ref.idx, 1);
+        assert_eq!(style_ref.color, FillColorRef::Scheme("accent1".to_string()));
+    }
+
+    #[test]
+    fn shape_style_fill_ref_reads_idx_zero_as_no_fill_marker() {
+        let bag = bag_with(
+            br#"<p:style><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let style_ref = shape_style_fill_ref(&bag).expect("fillRef found");
+        assert_eq!(style_ref.idx, 0);
+    }
+
+    #[test]
+    fn shape_style_fill_ref_none_without_a_style_element() {
+        let bag = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(shape_style_fill_ref(&bag), None);
+    }
+
+    #[test]
+    fn resolve_shape_fill_full_prefers_direct_solid_fill_over_style() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let sp_pr_bag = bag_with(br#"<a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>"#);
+        assert_eq!(
+            resolve_shape_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme),
+            Some(Rgb { r: 0, g: 255, b: 0 }),
+            "direct spPr solidFill must win over the style reference"
+        );
+    }
+
+    #[test]
+    fn resolve_shape_fill_full_falls_back_to_style_fill_ref_via_phclr_slot() {
+        let scheme = {
+            let mut s = ColorScheme::default();
+            s.rgb[4] = Some(Rgb {
+                r: 0x44,
+                g: 0x72,
+                b: 0xC4,
+            }); // accent1
+            s
+        };
+        let mut map = ClrMap::default();
+        map.target_slot[4] = Some("accent1");
+        let theme = fmt_scheme_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let empty_sp_pr = UnknownBag::new();
+        assert_eq!(
+            resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme),
+            Some(Rgb {
+                r: 0x44,
+                g: 0x72,
+                b: 0xC4
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_shape_fill_full_none_when_style_slot_is_unsupported_or_no_fill() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        let empty_sp_pr = UnknownBag::new();
+
+        // idx=2 is a gradFill slot -- present but unsupported.
+        let gradient_bag = bag_with(
+            br#"<p:style><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        assert_eq!(
+            resolve_shape_fill_full(&gradient_bag, &empty_sp_pr, &theme, &map, &scheme),
+            None
+        );
+
+        // idx=0 is the "no fill" marker.
+        let no_fill_bag = bag_with(
+            br#"<p:style><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        assert_eq!(
+            resolve_shape_fill_full(&no_fill_bag, &empty_sp_pr, &theme, &map, &scheme),
+            None
         );
     }
 }

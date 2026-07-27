@@ -15,7 +15,7 @@ use xenon_raster::render::{render_scene_png, render_scene_png_with_fills};
 use xenon_xml::guard::XmlLimits;
 
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
-use crate::theme::{read_clr_map, read_theme_for_master, resolve_slide_fills, ColorScheme, Rgb};
+use crate::theme::{read_clr_map, read_color_scheme, resolve_slide_fills, Rgb};
 
 /// Relationship-type URI suffixes IO-A1's edges use to find a slide's
 /// layout and a layout's master (both Transitional and Strict URI bases
@@ -24,6 +24,7 @@ use crate::theme::{read_clr_map, read_theme_for_master, resolve_slide_fills, Col
 /// the leaf name).
 const SLIDE_LAYOUT_REL_SUFFIX: &str = "/slideLayout";
 const SLIDE_MASTER_REL_SUFFIX: &str = "/slideMaster";
+const THEME_REL_SUFFIX: &str = "/theme";
 
 /// The slide content type (App K A14 table row) — the filter
 /// [`slide_part_names`] uses to enumerate slide-bearing parts.
@@ -296,17 +297,23 @@ pub fn resolve_slide_scene_with_theme(
         slide_h,
     );
 
-    let fills = master_name
+    let theme_name = master_name
         .as_deref()
-        .and_then(|master| {
-            let clr_map = read_clr_map_for(&package, master, &xml_limits)?;
-            let scheme = read_theme_for_master(&package, master, &xml_limits)?;
-            Some((clr_map, scheme))
-        })
-        .map(|(clr_map, scheme): (_, ColorScheme)| {
-            resolve_slide_fills(&lifted.tree, &clr_map, &scheme)
-        })
-        .unwrap_or_default();
+        .and_then(|master| find_rel_target(&package, master, THEME_REL_SUFFIX));
+    let fills = (|| {
+        let master = master_name.as_deref()?;
+        let clr_map = read_clr_map_for(&package, master, &xml_limits)?;
+        let theme_part = package.part(theme_name.as_deref()?)?;
+        let theme_tree = theme_part.xml(&xml_limits).ok()?;
+        let scheme = read_color_scheme(theme_tree)?;
+        Some(resolve_slide_fills(
+            &lifted.tree,
+            theme_tree,
+            &clr_map,
+            &scheme,
+        ))
+    })()
+    .unwrap_or_default();
 
     Ok(SlideSceneWithFills { scene, fills })
 }
