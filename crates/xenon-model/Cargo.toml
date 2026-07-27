@@ -5,5 +5,14 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+# ARCH-REQ-1 provisional edge set (layer_check.rs): xenon-model -> {opc, xml}
+# are the only crates allowed to feed the model. The IO-A1 rel graph and
+# IO-A8 content-type map live here because their inputs are *parsed* XML and
+# xenon-opc has no XML knowledge (SPEC-02; PROGRESS placement finding
+# 2026-07-27).
+xenon-opc = { path = "../xenon-opc" }
+xenon-xml = { path = "../xenon-xml" }
+
 [lints]
 workspace = true

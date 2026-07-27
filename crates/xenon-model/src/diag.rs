@@ -1,0 +1,79 @@
+//! Package-open diagnostics (SPEC-03 vocabulary).
+//!
+//! SPEC-03's error classes make everything here *recoverable*: diagnostics
+//! are report content, never errors (API-REQ-16). The variants use the
+//! spec's own names — `duplicate-rel-id` and `invalid-structure` warnings
+//! (IO-A1), `broken-reference` (IO-REQ-3 / rel edge table), the
+//! self-referential-rel row, the IO-A8 duplicate-Default rule, the
+//! `duplicate-part` and `malformed-part` warns of the SPEC-03 edge table,
+//! and `invalid-value` (§"Part-name normalization & classification").
+//! Mapping into the SPEC-06 diagnostic catalog (ids, severities, JSON)
+//! lands with the verify layer; this enum is the crate-internal rich form,
+//! the same posture as `xenon_opc::container::ContainerError`.
+
+/// One recoverable anomaly observed while opening a package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Diagnostic {
+    /// IO-A1 step 2: duplicate `Id` within one rels part. Both edges are
+    /// kept; navigation uses the first (documented tie-break).
+    DuplicateRelId {
+        /// Source part of the rels part carrying the duplicate.
+        source: String,
+        /// The duplicated relationship id.
+        id: String,
+    },
+    /// IO-A1 step 4: more than one package-level officeDocument edge
+    /// (first in file order wins), or a structurally invalid required
+    /// construct that stays recoverable.
+    InvalidStructure {
+        /// Human-readable detail (diagnostic text, not an output path).
+        detail: String,
+    },
+    /// Rel edge table: internal target absent or unresolvable — the edge
+    /// is retained and round-trips; navigation is nil (IO-REQ-3).
+    BrokenReference {
+        /// Source part whose rels part carries the edge.
+        source: String,
+        /// Relationship id.
+        id: String,
+        /// The target string, verbatim as authored.
+        target: String,
+    },
+    /// Rel edge table: self-referential rel — navigational nil +
+    /// diagnostic; preserved (IO-A1).
+    SelfReference {
+        /// Source part (== resolved target).
+        source: String,
+        /// Relationship id.
+        id: String,
+    },
+    /// IO-A8 edge rule: two Defaults for one extension (the spec pins the
+    /// case-differing form) — first wins, both preserved.
+    DuplicateDefault {
+        /// The losing row's extension, as authored.
+        extension: String,
+    },
+    /// SPEC-03 edge table: duplicate member name — last wins content,
+    /// both recorded (`duplicate-part` warn).
+    DuplicatePartName {
+        /// The duplicated part name (lookup form).
+        name: String,
+    },
+    /// SPEC-03 edge table / error classes: a part whose bytes could not be
+    /// read or whose XML could not be parsed where the open path needed it
+    /// — bytes retained, lift skipped, continue (`malformed-part` warn,
+    /// IO-REQ-15).
+    MalformedPart {
+        /// Part name (lookup form) or raw member name when no part name
+        /// exists.
+        name: String,
+        /// Human-readable detail.
+        detail: String,
+    },
+    /// §"Part-name normalization & classification": a value that parses
+    /// but is not usable as declared (`invalid-value` info).
+    InvalidValue {
+        /// Human-readable detail.
+        detail: String,
+    },
+}
