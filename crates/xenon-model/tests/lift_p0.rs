@@ -1,0 +1,785 @@
+//! P0 typed-tree lift suite (SPEC-01 §4/§5/§17, App K B.3/B.4/B.5; plan
+//! W3–4 "model lift P0 subset (sp/pic/grpSp, txBody, xfrm); ObjectId;
+//! UnknownBag").
+//!
+//! ObjectId vectors below were computed OUTSIDE the implementation under
+//! test (PowerShell / .NET `System.Security.Cryptography.SHA256` over the
+//! UTF-8 key strings, first 16 bytes, lowercase hex) so the tests pin the
+//! B.4 formula, not whatever the crate happens to compute.
+//!
+//! Headline pin (the B.5 capture contract driven by the real lift): for
+//! every element the lift types, re-emitting its typed children (raw span
+//! bytes) merged with its recorded UnknownBag reproduces the element's
+//! content region byte-for-byte, across every part of every 00_smoke deck
+//! the lift accepts.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use xenon_model::diag::Diagnostic;
+use xenon_model::lift::{lift_part, MAX_GROUP_DEPTH};
+use xenon_model::object_id::ObjectId;
+use xenon_model::package::Package;
+use xenon_model::tree::{ChildRef, GroupShape, LiftedPart, RunKind, Shape, ShapeNode};
+use xenon_opc::container::OpcLimits;
+use xenon_xml::emit::{emit_children, RawTypedChild, UnknownBag};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::{RawKind, RawTree};
+
+// ---------------------------------------------------------------- helpers
+
+fn corpus_deck(name: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("corpus")
+        .join("00_smoke")
+        .join(name);
+    fs::read(&path).expect("corpus deck exists")
+}
+
+fn open(bytes: &[u8]) -> Package {
+    Package::open(bytes, &OpcLimits::default(), &XmlLimits::default()).expect("deck opens")
+}
+
+fn parse(bytes: &[u8]) -> RawTree {
+    RawTree::parse(bytes, &XmlLimits::default()).expect("test XML parses")
+}
+
+/// Wrap shape-tree children into a minimal transitional-namespace slide.
+fn slide_xml(sp_tree_children: &str) -> Vec<u8> {
+    format!(
+        concat!(
+            "<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" ",
+            "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" ",
+            "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">",
+            "<p:cSld><p:spTree>{}</p:spTree></p:cSld></p:sld>"
+        ),
+        sp_tree_children
+    )
+    .into_bytes()
+}
+
+fn lift_ok(tree: &RawTree, part: &str, diags: &mut Vec<Diagnostic>) -> LiftedPart {
+    lift_part(tree, part, diags)
+        .expect("no internal error")
+        .expect("part is shape-bearing")
+}
+
+/// The element's content region (between start and end tag; empty for the
+/// self-closing form) — what typed children + bag must reproduce.
+fn content_region(tree: &RawTree, idx: usize) -> &[u8] {
+    match &tree.node(idx).kind {
+        RawKind::Element {
+            start_tag,
+            end_tag: Some(end),
+            ..
+        } => &tree.src()[start_tag.end..end.start],
+        _ => &[],
+    }
+}
+
+/// One emit-identity checkpoint: an element, its typed children (as the
+/// model recorded them), and its bag.
+struct Checkpoint<'a> {
+    element: usize,
+    typed: Vec<ChildRef>,
+    bag: &'a UnknownBag,
+}
+
+fn shape_checkpoints<'a>(node: &'a ShapeNode, out: &mut Vec<Checkpoint<'a>>) {
+    match node {
+        ShapeNode::Shape(sp) => {
+            let mut typed: Vec<ChildRef> = Vec::new();
+            if let Some(sp_pr) = &sp.sp_pr {
+                typed.push(sp_pr.at);
+                sppr_checkpoints(sp_pr, out);
+            }
+            if let Some(body) = &sp.body {
+                typed.push(body.at);
+                let mut para_refs: Vec<ChildRef> = Vec::new();
+                for para in &body.paragraphs {
+                    para_refs.push(para.at);
+                    let mut run_refs: Vec<ChildRef> = Vec::new();
+                    for run in &para.runs {
+                        run_refs.push(run.at);
+                        out.push(Checkpoint {
+                            element: run.at.node,
+                            typed: run.t.into_iter().collect(),
+                            bag: &run.unknown,
+                        });
+                    }
+                    out.push(Checkpoint {
+                        element: para.at.node,
+                        typed: run_refs,
+                        bag: &para.unknown,
+                    });
+                }
+                out.push(Checkpoint {
+                    element: body.at.node,
+                    typed: para_refs,
+                    bag: &body.unknown,
+                });
+            }
+            typed.sort_by_key(|c| c.ordinal);
+            out.push(Checkpoint {
+                element: sp.at.node,
+                typed,
+                bag: &sp.unknown,
+            });
+        }
+        ShapeNode::Picture(pic) => {
+            let mut typed: Vec<ChildRef> = Vec::new();
+            if let Some(sp_pr) = &pic.sp_pr {
+                typed.push(sp_pr.at);
+                sppr_checkpoints(sp_pr, out);
+            }
+            out.push(Checkpoint {
+                element: pic.at.node,
+                typed,
+                bag: &pic.unknown,
+            });
+        }
+        ShapeNode::Group(grp) => {
+            let mut typed: Vec<ChildRef> = Vec::new();
+            if let Some(pr) = &grp.grp_sp_pr {
+                typed.push(pr.at);
+                sppr_checkpoints(pr, out);
+            }
+            for child in &grp.children {
+                typed.push(child.at());
+                shape_checkpoints(child, out);
+            }
+            typed.sort_by_key(|c| c.ordinal);
+            out.push(Checkpoint {
+                element: grp.at.node,
+                typed,
+                bag: &grp.unknown,
+            });
+        }
+    }
+}
+
+fn sppr_checkpoints<'a>(sp_pr: &'a xenon_model::tree::SpPr, out: &mut Vec<Checkpoint<'a>>) {
+    let mut typed: Vec<ChildRef> = Vec::new();
+    if let Some(xfrm) = &sp_pr.xfrm {
+        typed.push(xfrm.at);
+        let mut leaves: Vec<ChildRef> = Vec::new();
+        leaves.extend(xfrm.off.as_ref().map(|p| p.at));
+        leaves.extend(xfrm.ext.as_ref().map(|s| s.at));
+        leaves.extend(xfrm.ch_off.as_ref().map(|p| p.at));
+        leaves.extend(xfrm.ch_ext.as_ref().map(|s| s.at));
+        leaves.sort_by_key(|c| c.ordinal);
+        out.push(Checkpoint {
+            element: xfrm.at.node,
+            typed: leaves,
+            bag: &xfrm.unknown,
+        });
+    }
+    out.push(Checkpoint {
+        element: sp_pr.at.node,
+        typed,
+        bag: &sp_pr.unknown,
+    });
+}
+
+fn all_checkpoints(lp: &LiftedPart) -> Vec<Checkpoint<'_>> {
+    let mut out = Vec::new();
+    out.push(Checkpoint {
+        element: lp.root_node,
+        typed: vec![lp.csld],
+        bag: &lp.root_unknown,
+    });
+    out.push(Checkpoint {
+        element: lp.csld.node,
+        typed: vec![lp.tree.at],
+        bag: &lp.csld_unknown,
+    });
+    let mut shape_refs: Vec<ChildRef> = Vec::new();
+    for shape in &lp.tree.shapes {
+        shape_refs.push(shape.at());
+        shape_checkpoints(shape, &mut out);
+    }
+    out.push(Checkpoint {
+        element: lp.tree.at.node,
+        typed: shape_refs,
+        bag: &lp.tree.unknown,
+    });
+    out
+}
+
+/// Assert the B.5 identity at every checkpoint of a lifted part.
+fn assert_emit_identity(tree: &RawTree, lp: &LiftedPart, ctx: &str) {
+    for cp in all_checkpoints(lp) {
+        let mut typed = cp.typed.clone();
+        typed.sort_by_key(|c| c.ordinal);
+        let raw: Vec<RawTypedChild> = typed
+            .iter()
+            .map(|c| RawTypedChild {
+                ordinal: Some(c.ordinal),
+                bytes: tree.bytes(tree.node(c.node).span).to_vec(),
+            })
+            .collect();
+        let mut got = Vec::new();
+        emit_children(&mut got, &raw, cp.bag);
+        assert_eq!(
+            got.as_slice(),
+            content_region(tree, cp.element),
+            "content region mismatch at node {} ({ctx})",
+            cp.element
+        );
+    }
+}
+
+fn only_shape(lp: &LiftedPart) -> &Shape {
+    assert_eq!(lp.tree.shapes.len(), 1, "exactly one shape expected");
+    match &lp.tree.shapes[0] {
+        ShapeNode::Shape(sp) => sp,
+        other => panic!("expected generic shape, got {other:?}"),
+    }
+}
+
+fn bag_texts(bag: &UnknownBag) -> Vec<String> {
+    bag.entries()
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.bytes).into_owned())
+        .collect()
+}
+
+// ------------------------------------------------------- ObjectId (B.4)
+
+/// SPEC-01 §5.1 worked example 1, vector computed outside the crate.
+#[test]
+fn object_id_worked_example_1_vector() {
+    let id = ObjectId::derive_shape("/ppt/slides/slide3.xml", 5);
+    assert_eq!(id.to_hex(), "d27c7f79ae4a3ce24c02b5294545171a");
+    assert_eq!(id.to_hex().len(), 32);
+    assert_eq!(id.as_bytes()[0], 0xd2);
+}
+
+/// Worked example 3 (`:dup1` suffix) and worked example 2 (run keys),
+/// vectors computed outside the crate.
+#[test]
+fn object_id_dup_and_run_key_vectors() {
+    let first = ObjectId::derive_shape("/ppt/slides/slide3.xml", 7);
+    assert_eq!(first.to_hex(), "2809fee043d1d3aeab4b35aa703ab472");
+    let dup = ObjectId::derive_shape_dup("/ppt/slides/slide3.xml", 7, 1);
+    assert_eq!(dup.to_hex(), "84a593c1bd2ac96c337f31ab180b88ef");
+
+    // Run key: hex(parent) + ":p0:r2", hashed the same way (§5.1: elements
+    // without a cNvPr key off their parent; the parent renders in its
+    // canonical 32-lowercase-hex form).
+    let parent = ObjectId::derive_shape("/ppt/slides/slide3.xml", 5);
+    let run = parent.run_id(0, 2);
+    assert_eq!(run.to_hex(), "b35baa71bf2aae9dc8c5c63955b5ac74");
+}
+
+/// Field table: ObjectId ordering is byte order of the 128-bit value.
+#[test]
+fn object_id_ordering_is_byte_order() {
+    let a = ObjectId::derive_shape("/ppt/slides/slide3.xml", 5);
+    let b = ObjectId::derive_shape("/ppt/slides/slide3.xml", 7);
+    assert_eq!(a < b, a.as_bytes() < b.as_bytes());
+    assert_eq!(a.to_hex() < b.to_hex(), a < b, "hex order == byte order");
+}
+
+// ---------------------------------------------------- corpus lifts (B.3)
+
+/// one-title: every P0 field of the single title shape, and the unmodeled
+/// children in their recorded bags.
+#[test]
+fn one_title_slide_lifts_p0_fields() {
+    let pkg = open(&corpus_deck("one-title.pptx"));
+    let part = pkg.part("/ppt/slides/slide1.xml").expect("slide part");
+    let tree = part.xml(&XmlLimits::default()).expect("slide parses");
+    let mut diags = Vec::new();
+    let lp = lift_ok(tree, "/ppt/slides/slide1.xml", &mut diags);
+    assert!(diags.is_empty(), "clean fixture lifts clean: {diags:?}");
+    assert_eq!(lp.part_name, "/ppt/slides/slide1.xml");
+
+    let sp = only_shape(&lp);
+    assert_eq!(sp.cnvpr_id, 2);
+    assert_eq!(sp.name, "Title 1");
+    // Vector computed outside the crate: H("/ppt/slides/slide1.xml#cNvPr:2").
+    assert_eq!(sp.id.to_hex(), "5329802510274a490de252469825e827");
+    let ph = sp.ph.as_ref().expect("title placeholder");
+    assert_eq!(ph.ph_type.as_deref(), Some("title"));
+    assert_eq!(ph.idx, None);
+
+    // spPr present, empty: no xfrm (absent => inherit; SPEC-01 §4.3).
+    let sp_pr = sp.sp_pr.as_ref().expect("spPr typed");
+    assert!(sp_pr.xfrm.is_none());
+
+    // txBody: one paragraph, one text run.
+    let body = sp.body.as_ref().expect("txBody typed");
+    assert_eq!(body.paragraphs.len(), 1);
+    let para = &body.paragraphs[0];
+    assert_eq!(para.runs.len(), 1);
+    let run = &para.runs[0];
+    assert_eq!(run.kind, RunKind::Text);
+    assert_eq!(run.text, "Hello Xenon");
+
+    // Unmodeled content sits in the right bags, byte-verbatim.
+    let sp_bag = bag_texts(&sp.unknown);
+    assert!(
+        sp_bag.iter().any(|s| s.contains("<p:nvSpPr>")),
+        "nvSpPr preserved in the sp bag: {sp_bag:?}"
+    );
+    let body_bag = bag_texts(&body.unknown);
+    assert!(body_bag.iter().any(|s| s.contains("<a:bodyPr")));
+    assert!(body_bag.iter().any(|s| s.contains("<a:lstStyle")));
+    let para_bag = bag_texts(&para.unknown);
+    assert!(para_bag.iter().any(|s| s.contains("<a:endParaRPr")));
+    let run_bag = bag_texts(&run.unknown);
+    assert!(run_bag.iter().any(|s| s.contains("<a:rPr")));
+}
+
+/// ascii-text: the typed xfrm subset carries the authored EMU integers.
+#[test]
+fn ascii_text_xfrm_lifts_authored_emu() {
+    let pkg = open(&corpus_deck("ascii-text.pptx"));
+    let part = pkg.part("/ppt/slides/slide1.xml").expect("slide part");
+    let tree = part.xml(&XmlLimits::default()).expect("slide parses");
+    let mut diags = Vec::new();
+    let lp = lift_ok(tree, "/ppt/slides/slide1.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let xfrm = sp
+        .sp_pr
+        .as_ref()
+        .and_then(|p| p.xfrm.as_ref())
+        .expect("xfrm typed");
+    assert_eq!(xfrm.off_emu().x, 914_400);
+    assert_eq!(xfrm.off_emu().y, 914_400);
+    assert_eq!(xfrm.ext_emu().cx, 6_096_000);
+    assert_eq!(xfrm.ext_emu().cy, 1_143_000);
+    assert_eq!(xfrm.rot_60kdeg, 0);
+    assert!(!xfrm.flip_h && !xfrm.flip_v);
+    // prstGeom / noFill are not in the P0 subset: preserved in spPr's bag.
+    let sppr_bag = bag_texts(&sp.sp_pr.as_ref().expect("spPr").unknown);
+    assert!(sppr_bag.iter().any(|s| s.contains("<a:prstGeom")));
+    assert!(sppr_bag.iter().any(|s| s.contains("<a:noFill")));
+}
+
+/// The headline: across all four 00_smoke decks, every part the lift
+/// accepts satisfies the emit identity at every typed element, and every
+/// shape id is unique across the whole deck (DM-A1 postcondition).
+#[test]
+fn emit_identity_across_all_smoke_decks() {
+    let mut lifted_parts = 0usize;
+    for deck in [
+        "minimal.pptx",
+        "one-title.pptx",
+        "ascii-text.pptx",
+        "three-slides.pptx",
+    ] {
+        let pkg = open(&corpus_deck(deck));
+        let mut deck_ids: Vec<ObjectId> = Vec::new();
+        for part in pkg.parts() {
+            let Ok(tree) = part.xml(&XmlLimits::default()) else {
+                continue; // non-XML parts (none in 00_smoke, but total)
+            };
+            let mut diags = Vec::new();
+            let lifted = lift_part(tree, part.name(), &mut diags).expect("no internal error");
+            let Some(lp) = lifted else { continue };
+            lifted_parts += 1;
+            assert_emit_identity(tree, &lp, &format!("{deck} {}", part.name()));
+            collect_ids(&lp.tree.shapes, &mut deck_ids);
+        }
+        let total = deck_ids.len();
+        deck_ids.sort();
+        deck_ids.dedup();
+        assert_eq!(deck_ids.len(), total, "{deck}: shape ids unique deck-wide");
+    }
+    // Exactly the shape-bearing parts of the corpus: every slide,
+    // layout, and master (3+3+3+5), pinned so a silently skipped part
+    // can never pass as coverage.
+    assert_eq!(
+        lifted_parts, 14,
+        "expected all 14 shape-bearing smoke parts to lift"
+    );
+}
+
+fn collect_ids(shapes: &[ShapeNode], out: &mut Vec<ObjectId>) {
+    for s in shapes {
+        out.push(s.id());
+        if let ShapeNode::Group(g) = s {
+            collect_ids(&g.children, out);
+        }
+    }
+}
+
+/// Lift is a pure function of (bytes, part name): two parses, equal ids
+/// and equal diagnostics (DM-REQ-2 posture, ids stable across parses).
+#[test]
+fn lift_is_deterministic_across_parses() {
+    let pkg = open(&corpus_deck("one-title.pptx"));
+    let part = pkg.part("/ppt/slides/slide1.xml").expect("slide part");
+    let bytes = part.bytes().to_vec();
+    let run = |bytes: &[u8]| {
+        let tree = parse(bytes);
+        let mut diags = Vec::new();
+        let lp = lift_ok(&tree, "/ppt/slides/slide1.xml", &mut diags);
+        let mut ids = Vec::new();
+        collect_ids(&lp.tree.shapes, &mut ids);
+        (ids, diags.len())
+    };
+    assert_eq!(run(&bytes), run(&bytes));
+}
+
+// ------------------------------------------------- synthetic edge cases
+
+/// Attribute-lift table `a:xfrm`: rot/flips typed, unknown attr recorded
+/// in order, values verbatim-typed.
+#[test]
+fn xfrm_attrs_typed_and_unknown_attr_recorded() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"S\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr><a:xfrm rot=\"60000\" flipH=\"1\" weird=\"x\">",
+        "<a:off x=\"-100\" y=\"200\"/><a:ext cx=\"300\" cy=\"400\"/>",
+        "</a:xfrm></p:spPr></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let xfrm = sp
+        .sp_pr
+        .as_ref()
+        .and_then(|p| p.xfrm.as_ref())
+        .expect("xfrm");
+    assert_eq!(xfrm.rot_60kdeg, 60_000);
+    assert!(xfrm.flip_h);
+    assert!(!xfrm.flip_v, "absent flipV defaults false");
+    assert_eq!(xfrm.off_emu().x, -100, "negative EMU preserved in model");
+    assert_eq!(xfrm.ext_emu().cy, 400);
+    assert_eq!(xfrm.unknown_attrs.len(), 1, "weird attr recorded");
+    assert_eq!(xfrm.unknown_attrs[0].name, b"weird".to_vec());
+    assert_emit_identity(&tree, &lp, "xfrm attrs");
+}
+
+/// Group lift: child coordinate space (chOff/chExt) typed, nested shape
+/// lifted with its own part-scoped id.
+#[test]
+fn group_child_space_and_nested_ids() {
+    let xml = slide_xml(concat!(
+        "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"10\" name=\"G\"/><p:cNvGrpSpPr/><p:nvPr/>",
+        "</p:nvGrpSpPr><p:grpSpPr><a:xfrm>",
+        "<a:off x=\"1000000\" y=\"1000000\"/><a:ext cx=\"4000000\" cy=\"2000000\"/>",
+        "<a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"2000000\" cy=\"1000000\"/>",
+        "</a:xfrm></p:grpSpPr>",
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"11\" name=\"C\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/></p:sp></p:grpSp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert_eq!(lp.tree.shapes.len(), 1);
+    let grp = match &lp.tree.shapes[0] {
+        ShapeNode::Group(g) => g,
+        other => panic!("expected group, got {other:?}"),
+    };
+    assert_eq!(grp.cnvpr_id, 10);
+    assert_eq!(grp.id, ObjectId::derive_shape("/ppt/slides/slideX.xml", 10));
+    let xfrm = grp
+        .grp_sp_pr
+        .as_ref()
+        .and_then(|p| p.xfrm.as_ref())
+        .expect("group xfrm");
+    let ch_off = xfrm.ch_off.as_ref().expect("chOff typed");
+    let ch_ext = xfrm.ch_ext.as_ref().expect("chExt typed");
+    assert_eq!((ch_off.x, ch_off.y), (0, 0));
+    assert_eq!((ch_ext.cx, ch_ext.cy), (2_000_000, 1_000_000));
+    assert_eq!(grp.children.len(), 1);
+    match &grp.children[0] {
+        ShapeNode::Shape(c) => {
+            assert_eq!(c.cnvpr_id, 11);
+            assert_eq!(c.id, ObjectId::derive_shape("/ppt/slides/slideX.xml", 11));
+        }
+        other => panic!("expected nested sp, got {other:?}"),
+    }
+    assert_emit_identity(&tree, &lp, "group");
+}
+
+/// Worked example 3, end to end: duplicate cNvPr ids within one part —
+/// first keeps the id, second gets `:dup1`, `duplicate-id` diagnostic,
+/// both authored ids stay verbatim on the nodes.
+#[test]
+fn duplicate_cnvpr_ids_get_dup_suffix_and_diag() {
+    let sp = |name: &str| {
+        format!(
+            concat!(
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"7\" name=\"{}\"/><p:cNvSpPr/><p:nvPr/>",
+                "</p:nvSpPr><p:spPr/></p:sp>"
+            ),
+            name
+        )
+    };
+    let xml = slide_xml(&format!("{}{}", sp("A"), sp("B")));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slide3.xml", &mut diags);
+    assert_eq!(lp.tree.shapes.len(), 2);
+    let ids: Vec<String> = lp.tree.shapes.iter().map(|s| s.id().to_hex()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            String::from("2809fee043d1d3aeab4b35aa703ab472"),
+            String::from("84a593c1bd2ac96c337f31ab180b88ef"),
+        ],
+        "first keeps the key, second takes :dup1 (external vectors)"
+    );
+    for s in &lp.tree.shapes {
+        match s {
+            ShapeNode::Shape(sp) => assert_eq!(sp.cnvpr_id, 7, "authored id verbatim"),
+            other => panic!("expected sp, got {other:?}"),
+        }
+    }
+    assert!(
+        diags
+            .iter()
+            .any(|d| matches!(d, Diagnostic::DuplicateId { cnvpr_id: 7, .. })),
+        "duplicate-id diagnostic: {diags:?}"
+    );
+    assert_emit_identity(&tree, &lp, "dup ids");
+}
+
+/// Out-of-subset kinds (cxnSp, graphicFrame) and same-local-name elements
+/// from a foreign namespace stay in the spTree bag, byte-verbatim; the
+/// lift types only what it can own (DM-REQ-8: survival never depends on
+/// subset membership).
+#[test]
+fn unknown_kinds_and_foreign_namespace_stay_in_bag() {
+    let xml = slide_xml(concat!(
+        "<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=\"20\" name=\"\"/><p:cNvCxnSpPr/><p:nvPr/>",
+        "</p:nvCxnSpPr><p:spPr/></p:cxnSp>",
+        "<x:sp xmlns:x=\"http://example.com/not-pml\"><x:nvSpPr/></x:sp>",
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"21\" name=\"\"/>",
+        "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr></p:graphicFrame>",
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"22\" name=\"real\"/><p:cNvSpPr/><p:nvPr/>",
+        "</p:nvSpPr><p:spPr/></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert_eq!(lp.tree.shapes.len(), 1, "only the p:sp lifts in P0");
+    let bag = bag_texts(&lp.tree.unknown);
+    assert!(bag.iter().any(|s| s.starts_with("<p:cxnSp>")));
+    assert!(bag.iter().any(|s| s.starts_with("<p:graphicFrame>")));
+    assert!(
+        bag.iter().any(|s| s.starts_with("<x:sp ")),
+        "foreign-namespace sp is NOT typed: {bag:?}"
+    );
+    assert_emit_identity(&tree, &lp, "unknown kinds");
+}
+
+/// IO-REQ-19 read posture: ISO Strict namespace URIs lift identically.
+#[test]
+fn strict_namespace_slide_lifts() {
+    let xml: Vec<u8> = concat!(
+        "<p:sld xmlns:a=\"http://purl.oclc.org/ooxml/drawingml/main\" ",
+        "xmlns:p=\"http://purl.oclc.org/ooxml/presentationml/main\">",
+        "<p:cSld><p:spTree>",
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"T\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Strict</a:t></a:r></a:p></p:txBody>",
+        "</p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    .as_bytes()
+    .to_vec();
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideS.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let body = sp.body.as_ref().expect("strict txBody typed");
+    assert_eq!(body.paragraphs[0].runs[0].text, "Strict");
+    assert_emit_identity(&tree, &lp, "strict ns");
+}
+
+/// A run whose `a:t` carries structured children (here: a comment) cannot
+/// be typed without loss — the whole run stays in the paragraph's bag with
+/// a diagnostic, and the identity still holds (zero-silent-loss posture).
+/// A shape without a parseable cNvPr id does the same at shape level.
+#[test]
+fn unliftable_run_and_shape_fall_back_to_bags() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/>",
+        "<a:p><a:r><a:t>ok</a:t></a:r><a:r><a:t>bad<!--x--></a:t></a:r></a:p>",
+        "</p:txBody></p:sp>",
+        "<p:sp><p:nvSpPr><p:cNvPr name=\"no id\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert_eq!(lp.tree.shapes.len(), 1, "id-less sp is not typed");
+    let bag = bag_texts(&lp.tree.unknown);
+    assert!(bag.iter().any(|s| s.contains("no id")));
+
+    let sp = only_shape(&lp);
+    let para = &sp.body.as_ref().expect("body").paragraphs[0];
+    assert_eq!(para.runs.len(), 1, "the structured-t run is not typed");
+    assert_eq!(para.runs[0].text, "ok");
+    let para_bag = bag_texts(&para.unknown);
+    assert!(para_bag.iter().any(|s| s.contains("bad<!--x-->")));
+    assert!(
+        diags
+            .iter()
+            .any(|d| matches!(d, Diagnostic::InvalidValue { .. })),
+        "invalid-value diagnostics recorded: {diags:?}"
+    );
+    assert_emit_identity(&tree, &lp, "unliftable run");
+}
+
+/// B.3 rows `a:fld` / `a:br`: field runs keep the cached text + verbatim
+/// GUID + type; breaks are run-position nodes with no text.
+#[test]
+fn field_and_break_runs_lift() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"5\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p>",
+        "<a:fld id=\"{5AC53BD0-0000-0000-0000-000000000000}\" type=\"slidenum\">",
+        "<a:t>4</a:t></a:fld>",
+        "<a:br/><a:r><a:t>x</a:t></a:r>",
+        "</a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let runs = &sp.body.as_ref().expect("body").paragraphs[0].runs;
+    assert_eq!(runs.len(), 3);
+    match &runs[0].kind {
+        RunKind::Field { ftype, guid } => {
+            assert_eq!(ftype.as_deref(), Some("slidenum"));
+            assert_eq!(guid, "{5AC53BD0-0000-0000-0000-000000000000}");
+        }
+        other => panic!("expected field run, got {other:?}"),
+    }
+    assert_eq!(runs[0].text, "4", "field renders the cached text");
+    assert_eq!(runs[1].kind, RunKind::LineBreak);
+    assert_eq!(runs[1].text, "");
+    assert_eq!(runs[2].kind, RunKind::Text);
+    assert_eq!(runs[2].text, "x");
+    assert_emit_identity(&tree, &lp, "fld/br");
+}
+
+/// SPEC-01 TextBody invariants: `Run.text` is the decoded content —
+/// references resolved, never re-normalized.
+#[test]
+fn text_refs_decode_in_run_text() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"6\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p><a:r>",
+        "<a:t>A&amp;B &#x41;</a:t>",
+        "</a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    assert_eq!(
+        sp.body.as_ref().expect("body").paragraphs[0].runs[0].text,
+        "A&B A"
+    );
+    assert_emit_identity(&tree, &lp, "refs");
+}
+
+/// SPEC-01 edge row: groups nested past the DFS depth bound stay opaque
+/// (subtree preserved in the deepest lifted group's bag) with an
+/// invalid-structure diagnostic. The guard's own depth ceiling is raised
+/// for the test so the model's bound is what binds.
+#[test]
+fn group_depth_bound_makes_deep_subtree_opaque() {
+    let mut open_tags = String::new();
+    let mut close_tags = String::new();
+    for k in 0..300u32 {
+        open_tags.push_str(&format!(
+            concat!(
+                "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"{}\" name=\"\"/>",
+                "<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"
+            ),
+            k + 10
+        ));
+        close_tags.push_str("</p:grpSp>");
+    }
+    let xml = slide_xml(&format!("{open_tags}{close_tags}"));
+    let limits = XmlLimits {
+        max_depth: 2048,
+        ..XmlLimits::default()
+    };
+    let tree = RawTree::parse(&xml, &limits).expect("deep XML parses under raised guard");
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+
+    let mut depth = 0u32;
+    let mut cursor: &GroupShape = match &lp.tree.shapes[0] {
+        ShapeNode::Group(g) => {
+            depth += 1;
+            g
+        }
+        other => panic!("expected group, got {other:?}"),
+    };
+    while let Some(ShapeNode::Group(next)) = cursor.children.first() {
+        depth += 1;
+        cursor = next;
+    }
+    assert_eq!(depth, MAX_GROUP_DEPTH, "lifted chain stops at the bound");
+    assert!(
+        bag_texts(&cursor.unknown)
+            .iter()
+            .any(|s| s.starts_with("<p:grpSp>")),
+        "the too-deep subtree is opaque in the deepest lifted group's bag"
+    );
+    assert!(diags
+        .iter()
+        .any(|d| matches!(d, Diagnostic::InvalidStructure { .. })));
+    assert_emit_identity(&tree, &lp, "depth bound");
+}
+
+/// DM-REQ-19: an element with more unknown children than the per-object
+/// bag ceiling stops the part's lift entirely — bytes stay opaque, one
+/// resource-limit diagnostic, no partial model.
+#[test]
+fn bag_ceiling_aborts_part_lift() {
+    let mut children = String::with_capacity(70_000 * 4);
+    for _ in 0..70_000 {
+        children.push_str("<z/>");
+    }
+    let xml = slide_xml(&children);
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, "/ppt/slides/slideX.xml", &mut diags).expect("no internal error");
+    assert!(
+        lifted.is_none(),
+        "part lift aborted, bytes stay authoritative"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| matches!(d, Diagnostic::ResourceLimit { .. })),
+        "resource-limit diagnostic: {diags:?}"
+    );
+}
+
+/// Non-shape-bearing XML parts (theme, content types, rels) are simply not
+/// shape-lifted: `Ok(None)`, no diagnostics, no panic (totality).
+#[test]
+fn non_shape_parts_lift_to_none() {
+    let pkg = open(&corpus_deck("minimal.pptx"));
+    for name in [
+        "/ppt/theme/theme1.xml",
+        "/[Content_Types].xml",
+        "/ppt/presentation.xml",
+    ] {
+        let part = pkg.part(name).expect("part exists");
+        let tree = part.xml(&XmlLimits::default()).expect("parses");
+        let mut diags = Vec::new();
+        let lifted = lift_part(tree, name, &mut diags).expect("no internal error");
+        assert!(lifted.is_none(), "{name} is not shape-bearing");
+        assert!(
+            diags.is_empty(),
+            "{name}: no diagnostics for non-shape parts"
+        );
+    }
+}

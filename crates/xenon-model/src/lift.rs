@@ -1,0 +1,1038 @@
+//! The P0 per-part lift (SPEC-01 §5 DM-A1, App K B.3 read-subset rows,
+//! B.5 capture discipline; plan W3–4).
+//!
+//! `lift_part` walks one parsed part looking for the shape-bearing spine
+//! `root → p:cSld → p:spTree`; parts without it are simply not
+//! shape-bearing (`Ok(None)`, no diagnostics). Every element the lift
+//! types is captured through [`capture_children`], so all unmodeled
+//! content lands in per-element `UnknownBag`s with B.47 anchors and the
+//! capture+emit identity holds at every typed level (the suite headline).
+//!
+//! **Trial-lift rule (zero-silent-loss):** an element is typed only when
+//! the lift can own it without dropping bytes. Candidates that fail their
+//! trial — a shape without a parseable `cNvPr@id`, a run whose `a:t` has
+//! structured children, an `a:xfrm` whose typed attributes do not parse —
+//! stay in their parent's bag byte-verbatim, with an `invalid-value`
+//! diagnostic where the failure is an anomaly. Out-of-subset kinds
+//! (`p:cxnSp`, `p:graphicFrame`, foreign-namespace elements) capture
+//! silently: not anomalies, just not-yet-modeled (DM-REQ-8 — subset
+//! membership changes what can be said, never whether content survives).
+//!
+//! **Namespaces:** element and attribute names resolve through the
+//! in-scope `xmlns` bindings (prefixes are never trusted); both the ECMA
+//! Transitional and ISO Strict URI families are accepted (IO-REQ-19 read
+//! posture — per-part variant *recording* is still to land, same status
+//! as the rels layer). URIs compare over raw bytes (an `xmlns` value
+//! spelled with character references would not match — pathological, and
+//! such elements safely degrade to unknown).
+//!
+//! **Ceilings (DM-REQ-19):** the per-part lifted-element ceiling (2^22)
+//! is subsumed by the parse-side node ceiling (`XmlLimits::max_nodes`,
+//! bound twice in xenon-xml) since lifted elements ⊆ parsed nodes. The
+//! per-object UnknownBag ceiling (2^16) binds here: a breach stops the
+//! part's lift entirely — bytes stay authoritative and opaque, one
+//! `resource-limit` diagnostic, no partial model. The group-DFS depth
+//! bound (256; SPEC-01 §11 edge row) makes deeper subtrees opaque with an
+//! `invalid-structure` diagnostic; lift recursion is therefore bounded
+//! regardless of guard configuration.
+//!
+//! **Identity (DM-A1):** ids allocate in document order of the `cNvPr`
+//! elements; duplicates take `:dup<ordinal>` + `duplicate-id` diagnostic
+//! (B.4); post-derivation uniqueness is asserted — a residual collision
+//! is a detected fault and fails loud as [`LiftError::Internal`]
+//! (`E_INTERNAL` class at the API boundary), never a silent tiebreak
+//! (SPEC-01 §19).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::capture::{capture_children, CapturedChildren};
+use crate::diag::Diagnostic;
+use crate::object_id::ObjectId;
+use crate::tree::{
+    ChildRef, GroupShape, LiftedPart, Paragraph, PhRef, Picture, PointEl, Run, RunKind, Shape,
+    ShapeNode, ShapeTree, SizeEl, SpPr, TextBody, Xfrm,
+};
+use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
+use xenon_xml::text::{attr_value, element_text};
+
+/// Group-DFS depth bound (SPEC-01 §11 edge row): shape candidates nested
+/// deeper than this stay opaque in their group's bag.
+pub const MAX_GROUP_DEPTH: u32 = 256;
+
+/// DM-REQ-19: max UnknownBag entries per object (2^16). Breach stops the
+/// part's lift; the part's bytes remain authoritative and opaque.
+pub const MAX_BAG_ENTRIES_PER_OBJECT: usize = 1 << 16;
+
+/// Fatal lift faults. The only variant is the detected-impossible class
+/// (`E_INTERNAL` at the API boundary): a post-derivation ObjectId
+/// collision (SPEC-01 §19 — "fail loud, never disambiguate silently").
+/// Everything else the lift encounters is a diagnostic, never an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiftError {
+    /// Detected internal impossibility; the model for this part must not
+    /// be used.
+    Internal {
+        /// Human-readable detail.
+        detail: String,
+    },
+}
+
+impl core::fmt::Display for LiftError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            LiftError::Internal { detail } => write!(f, "E_INTERNAL: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for LiftError {}
+
+// ------------------------------------------------------------ namespaces
+
+const NS_PML: &[&[u8]] = &[
+    b"http://schemas.openxmlformats.org/presentationml/2006/main",
+    b"http://purl.oclc.org/ooxml/presentationml/main",
+];
+const NS_DML: &[&[u8]] = &[
+    b"http://schemas.openxmlformats.org/drawingml/2006/main",
+    b"http://purl.oclc.org/ooxml/drawingml/main",
+];
+const NS_REL: &[&[u8]] = &[
+    b"http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    b"http://purl.oclc.org/ooxml/officeDocument/relationships",
+];
+
+/// Namespace family of a resolved URI (only the families the P0 subset
+/// speaks; everything else is unknown by construction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    /// PresentationML (`p:` conventionally).
+    Pml,
+    /// DrawingML main (`a:` conventionally).
+    Dml,
+    /// officeDocument relationships (`r:` conventionally).
+    Rel,
+}
+
+fn family_of(uri: &[u8]) -> Option<Family> {
+    if NS_PML.contains(&uri) {
+        Some(Family::Pml)
+    } else if NS_DML.contains(&uri) {
+        Some(Family::Dml)
+    } else if NS_REL.contains(&uri) {
+        Some(Family::Rel)
+    } else {
+        None
+    }
+}
+
+/// One `xmlns` scope: bindings introduced by one element, chained to the
+/// enclosing scope. Prefix `""` is the default namespace (which applies
+/// to unprefixed *element* names only, per XML-NS).
+struct Scope {
+    parent: usize,
+    binds: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Sentinel for "no scope in the chain".
+const NO_SCOPE: usize = usize::MAX;
+
+/// Per-element namespace resolution, precomputed once per part with an
+/// explicit stack (no recursion on hostile depth — IO-REQ-15 posture).
+struct NsIndex {
+    /// Node index → innermost scope index (`NO_SCOPE` when none).
+    scope_of: Vec<usize>,
+    scopes: Vec<Scope>,
+}
+
+impl NsIndex {
+    fn build(tree: &RawTree) -> NsIndex {
+        let mut scope_of = vec![NO_SCOPE; tree.len()];
+        let mut scopes: Vec<Scope> = Vec::new();
+        let mut stack: Vec<(usize, usize)> = vec![(tree.root_index(), NO_SCOPE)];
+        while let Some((node, parent_scope)) = stack.pop() {
+            let RawKind::Element {
+                attrs, children, ..
+            } = &tree.node(node).kind
+            else {
+                continue;
+            };
+            let mut binds: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for attr in attrs {
+                if attr.name == b"xmlns" {
+                    binds.push((Vec::new(), attr.value_raw.clone()));
+                } else if let Some(prefix) = attr.name.strip_prefix(b"xmlns:") {
+                    binds.push((prefix.to_vec(), attr.value_raw.clone()));
+                }
+            }
+            let scope = if binds.is_empty() {
+                parent_scope
+            } else {
+                scopes.push(Scope {
+                    parent: parent_scope,
+                    binds,
+                });
+                scopes.len() - 1
+            };
+            scope_of[node] = scope;
+            for &child in children {
+                stack.push((child, scope));
+            }
+        }
+        NsIndex { scope_of, scopes }
+    }
+
+    /// Resolve a prefix (`b""` = default) in the element's scope chain.
+    fn resolve_prefix(&self, element: usize, prefix: &[u8]) -> Option<&[u8]> {
+        let mut cursor = self.scope_of.get(element).copied().unwrap_or(NO_SCOPE);
+        while cursor != NO_SCOPE {
+            let scope = &self.scopes[cursor];
+            if let Some((_, uri)) = scope.binds.iter().find(|(p, _)| p == prefix) {
+                return Some(uri);
+            }
+            cursor = scope.parent;
+        }
+        None
+    }
+
+    /// Resolved (family, local name) of an element; `None` when the node
+    /// is not an element, its prefix is unbound, or the URI is outside
+    /// the families the subset speaks.
+    fn elem_name<'t>(&self, tree: &'t RawTree, node: usize) -> Option<(Family, &'t [u8])> {
+        let RawKind::Element { name, .. } = &tree.node(node).kind else {
+            return None;
+        };
+        let (prefix, local) = split_qname(name);
+        let uri = self.resolve_prefix(node, prefix)?;
+        Some((family_of(uri)?, local))
+    }
+
+    /// True iff the node is an element in `family` with this local name.
+    fn is_elem(&self, tree: &RawTree, node: usize, family: Family, local: &[u8]) -> bool {
+        match self.elem_name(tree, node) {
+            Some((f, l)) => f == family && l == local,
+            None => false,
+        }
+    }
+
+    /// Resolved (family, local) of a *prefixed* attribute name
+    /// (unprefixed attributes have no namespace per XML-NS ⇒ `None`).
+    fn attr_family<'a>(&self, element: usize, attr_name: &'a [u8]) -> Option<(Family, &'a [u8])> {
+        let (prefix, local) = split_qname(attr_name);
+        if prefix.is_empty() {
+            return None;
+        }
+        let uri = self.resolve_prefix(element, prefix)?;
+        Some((family_of(uri)?, local))
+    }
+}
+
+fn split_qname(name: &[u8]) -> (&[u8], &[u8]) {
+    match name.iter().position(|&b| b == b':') {
+        Some(colon) => (&name[..colon], &name[colon + 1..]),
+        None => (&[], name),
+    }
+}
+
+// --------------------------------------------------------------- context
+
+/// Per-part lift state: identity allocation (DM-A1), ceilings, and the
+/// fail-loud channel.
+struct Ctx<'a> {
+    part: &'a str,
+    ns: NsIndex,
+    /// `cNvPr@id` → occurrences so far (duplicate detection, B.4).
+    dup: BTreeMap<u32, u32>,
+    /// Post-derivation uniqueness set (DM-A1 postcondition).
+    seen: BTreeSet<ObjectId>,
+    /// Set on a detected ObjectId collision (fail loud at the top).
+    internal: Option<String>,
+    /// Set on a DM-REQ-19 bag-ceiling breach (part goes opaque).
+    breach: bool,
+    diags: &'a mut Vec<Diagnostic>,
+}
+
+impl Ctx<'_> {
+    /// DM-A1 steps 2–4: allocate the id for one authored `cNvPr@id`, in
+    /// document order of the `cNvPr` elements.
+    fn alloc_id(&mut self, cnvpr_id: u32) -> ObjectId {
+        let count = self.dup.entry(cnvpr_id).or_insert(0);
+        let id = if *count == 0 {
+            ObjectId::derive_shape(self.part, cnvpr_id)
+        } else {
+            self.diags.push(Diagnostic::DuplicateId {
+                part: self.part.to_string(),
+                cnvpr_id,
+            });
+            ObjectId::derive_shape_dup(self.part, cnvpr_id, *count)
+        };
+        *count += 1;
+        if !self.seen.insert(id) && self.internal.is_none() {
+            // Astronomically unlikely and *detected*: fail loud, never
+            // disambiguate silently (SPEC-01 §19).
+            self.internal = Some(format!(
+                "ObjectId collision in {} on {}",
+                self.part,
+                id.to_hex()
+            ));
+        }
+        id
+    }
+
+    /// DM-REQ-19 per-object bag ceiling, checked after every capture.
+    fn note_bag(&mut self, cap: &CapturedChildren) {
+        if cap.bag.len() > MAX_BAG_ENTRIES_PER_OBJECT {
+            self.breach = true;
+        }
+    }
+
+    fn invalid_value(&mut self, detail: String) {
+        self.diags.push(Diagnostic::InvalidValue { detail });
+    }
+}
+
+// ---------------------------------------------------------- small helpers
+
+fn elem_parts(tree: &RawTree, node: usize) -> Option<(&[RawAttr], &[usize])> {
+    match &tree.node(node).kind {
+        RawKind::Element {
+            attrs, children, ..
+        } => Some((attrs, children)),
+        _ => None,
+    }
+}
+
+fn find_child(
+    tree: &RawTree,
+    ns: &NsIndex,
+    parent: usize,
+    family: Family,
+    local: &[u8],
+) -> Option<usize> {
+    let (_, children) = elem_parts(tree, parent)?;
+    children
+        .iter()
+        .copied()
+        .find(|&c| ns.is_elem(tree, c, family, local))
+}
+
+fn attr_raw<'t>(attrs: &'t [RawAttr], name: &[u8]) -> Option<&'t RawAttr> {
+    attrs.iter().find(|a| a.name == name)
+}
+
+/// Decode one attribute value; outer `None` = absent, inner `None` =
+/// present but undecodable (the caller decides whether that fails a
+/// trial or earns a diagnostic).
+fn attr_decoded(attrs: &[RawAttr], name: &[u8]) -> Option<Option<String>> {
+    attr_raw(attrs, name).map(|a| attr_value(&a.value_raw).ok())
+}
+
+fn parse_num<T: core::str::FromStr>(attrs: &[RawAttr], name: &[u8]) -> Option<Option<T>> {
+    attr_decoded(attrs, name).map(|v| v.and_then(|s| s.parse::<T>().ok()))
+}
+
+/// OOXML boolean lexical space: 1/0/true/false.
+fn parse_bool(attrs: &[RawAttr], name: &[u8]) -> Option<Option<bool>> {
+    attr_decoded(attrs, name).map(|v| {
+        v.and_then(|s| match s.as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        })
+    })
+}
+
+/// Attributes not consumed by a typed field, recorded order (B.5
+/// companion rule: the writer emits typed attrs first, then these,
+/// verbatim).
+fn residual_attrs(attrs: &[RawAttr], typed: &[&[u8]]) -> Vec<RawAttr> {
+    attrs
+        .iter()
+        .filter(|a| !typed.contains(&a.name.as_slice()))
+        .cloned()
+        .collect()
+}
+
+fn child_ref(ct: &crate::capture::CapturedTyped) -> ChildRef {
+    ChildRef {
+        ordinal: ct.ordinal,
+        node: ct.node,
+    }
+}
+
+// ---------------------------------------------------------------- mining
+
+/// Mine `cNvPr` out of the (bag-preserved) `p:nv*Pr` child: the authored
+/// id and name, plus the `nv*Pr` node for placeholder mining. `None`
+/// when the id is missing or unparseable — the candidate then stays in
+/// its parent's bag (`Shape.id` is required, SPEC-01 field table).
+fn mine_cnvpr(
+    tree: &RawTree,
+    ctx: &mut Ctx<'_>,
+    shape: usize,
+    nv_local: &[u8],
+) -> Option<(u32, String, usize)> {
+    let nv = find_child(tree, &ctx.ns, shape, Family::Pml, nv_local)?;
+    let cnvpr = find_child(tree, &ctx.ns, nv, Family::Pml, b"cNvPr")?;
+    let (attrs, _) = elem_parts(tree, cnvpr)?;
+    let id: u32 = match parse_num::<u32>(attrs, b"id") {
+        Some(Some(v)) => v,
+        _ => return None,
+    };
+    let name = match attr_decoded(attrs, b"name") {
+        None => String::new(),
+        Some(Some(s)) => s,
+        Some(None) => {
+            ctx.invalid_value(format!(
+                "{}: cNvPr@name does not decode; modeled as \"\" (bytes preserved)",
+                ctx.part
+            ));
+            String::new()
+        }
+    };
+    Some((id, name, nv))
+}
+
+/// The id-presence half of [`mine_cnvpr`], diagnostic-free (trial use).
+fn cnvpr_id_parses(tree: &RawTree, ctx: &Ctx<'_>, shape: usize, nv_local: &[u8]) -> bool {
+    let Some(nv) = find_child(tree, &ctx.ns, shape, Family::Pml, nv_local) else {
+        return false;
+    };
+    let Some(cnvpr) = find_child(tree, &ctx.ns, nv, Family::Pml, b"cNvPr") else {
+        return false;
+    };
+    let Some((attrs, _)) = elem_parts(tree, cnvpr) else {
+        return false;
+    };
+    matches!(parse_num::<u32>(attrs, b"id"), Some(Some(_)))
+}
+
+/// Mine the placeholder reference from `nv*Pr/p:nvPr/p:ph` (mined copy;
+/// the authored bytes stay in the shape's bag).
+fn mine_ph(tree: &RawTree, ctx: &mut Ctx<'_>, nv: usize) -> Option<PhRef> {
+    let nv_pr = find_child(tree, &ctx.ns, nv, Family::Pml, b"nvPr")?;
+    let ph = find_child(tree, &ctx.ns, nv_pr, Family::Pml, b"ph")?;
+    let (attrs, _) = elem_parts(tree, ph)?;
+    let ph_type = match attr_decoded(attrs, b"type") {
+        None => None,
+        Some(Some(s)) => Some(s),
+        Some(None) => {
+            ctx.invalid_value(format!("{}: p:ph@type does not decode", ctx.part));
+            None
+        }
+    };
+    let idx = match parse_num::<u32>(attrs, b"idx") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => {
+            ctx.invalid_value(format!("{}: p:ph@idx is not a u32", ctx.part));
+            None
+        }
+    };
+    Some(PhRef { ph_type, idx })
+}
+
+/// Mine `a:blip@r:embed` / `@r:link` from the (bag-preserved)
+/// `p:blipFill` (rel ids verbatim; target resolution is the rel graph's
+/// job, never this module's).
+fn mine_blip_rels(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> (Option<String>, Option<String>) {
+    let Some(blip_fill) = find_child(tree, &ctx.ns, pic, Family::Pml, b"blipFill") else {
+        return (None, None);
+    };
+    let Some(blip) = find_child(tree, &ctx.ns, blip_fill, Family::Dml, b"blip") else {
+        return (None, None);
+    };
+    let Some((attrs, _)) = elem_parts(tree, blip) else {
+        return (None, None);
+    };
+    let mut embed = None;
+    let mut link = None;
+    for attr in attrs {
+        match ctx.ns.attr_family(blip, &attr.name) {
+            Some((Family::Rel, b"embed")) => embed = attr_value(&attr.value_raw).ok(),
+            Some((Family::Rel, b"link")) => link = attr_value(&attr.value_raw).ok(),
+            _ => {}
+        }
+    }
+    (embed, link)
+}
+
+// ---------------------------------------------------------------- trials
+
+/// Cheap shape-candidate trial (no construction, no id allocation): is
+/// this node a P0 shape kind the lift can own at this depth? Pushes the
+/// anomaly diagnostics (depth bound, unusable `cNvPr`); out-of-subset
+/// kinds return `false` silently.
+fn shape_liftable(tree: &RawTree, ctx: &mut Ctx<'_>, node: usize, depth: u32) -> bool {
+    let Some((Family::Pml, local)) = ctx.ns.elem_name(tree, node) else {
+        return false;
+    };
+    let nv_local: &[u8] = match local {
+        b"sp" => b"nvSpPr",
+        b"pic" => b"nvPicPr",
+        b"grpSp" => b"nvGrpSpPr",
+        _ => return false,
+    };
+    if depth > MAX_GROUP_DEPTH {
+        ctx.diags.push(Diagnostic::InvalidStructure {
+            detail: format!(
+                "{}: shape nested beyond the DFS depth bound ({MAX_GROUP_DEPTH}); \
+                 subtree preserved opaque",
+                ctx.part
+            ),
+        });
+        return false;
+    }
+    let local_name = String::from_utf8_lossy(local).into_owned();
+    if cnvpr_id_parses(tree, ctx, node, nv_local) {
+        true
+    } else {
+        ctx.invalid_value(format!(
+            "{}: p:{local_name} without a parseable cNvPr@id; preserved unknown",
+            ctx.part
+        ));
+        false
+    }
+}
+
+/// Trial + fields of one run candidate (`a:r` / `a:br` / `a:fld`):
+/// `None` = not liftable (stays in the paragraph's bag). Deterministic —
+/// the builder calls it again after capture and gets the same answer.
+fn run_fields(
+    tree: &RawTree,
+    ns: &NsIndex,
+    node: usize,
+) -> Option<(RunKind, String, Option<usize>)> {
+    let (family, local) = ns.elem_name(tree, node)?;
+    if family != Family::Dml {
+        return None;
+    }
+    match local {
+        b"br" => Some((RunKind::LineBreak, String::new(), None)),
+        b"r" => {
+            let t = find_child(tree, ns, node, Family::Dml, b"t");
+            let text = match t {
+                Some(t_node) => element_text(tree, t_node).ok()?,
+                None => String::new(),
+            };
+            Some((RunKind::Text, text, t))
+        }
+        b"fld" => {
+            let t = find_child(tree, ns, node, Family::Dml, b"t");
+            let text = match t {
+                Some(t_node) => element_text(tree, t_node).ok()?,
+                None => String::new(),
+            };
+            let (attrs, _) = elem_parts(tree, node)?;
+            // @id is the field's round-trip-verbatim identity (B.3 row);
+            // without it the run has no typed form and stays opaque.
+            let guid = match attr_decoded(attrs, b"id") {
+                Some(Some(g)) => g,
+                _ => return None,
+            };
+            let ftype = match attr_decoded(attrs, b"type") {
+                Some(Some(s)) => Some(s),
+                Some(None) => return None,
+                None => None,
+            };
+            Some((RunKind::Field { ftype, guid }, text, t))
+        }
+        _ => None,
+    }
+}
+
+/// Trial + fields of an `a:off`/`a:chOff` leaf: liftable only when both
+/// coordinates parse and the element is childless (a leaf with children
+/// would lose bytes if typed).
+fn point_fields(tree: &RawTree, node: usize) -> Option<(i64, i64, Vec<RawAttr>)> {
+    let (attrs, children) = elem_parts(tree, node)?;
+    if !children.is_empty() {
+        return None;
+    }
+    let x = parse_num::<i64>(attrs, b"x")??;
+    let y = parse_num::<i64>(attrs, b"y")??;
+    Some((x, y, residual_attrs(attrs, &[b"x" as &[u8], b"y"])))
+}
+
+/// Trial + fields of an `a:ext`/`a:chExt` leaf.
+fn size_fields(tree: &RawTree, node: usize) -> Option<(i64, i64, Vec<RawAttr>)> {
+    let (attrs, children) = elem_parts(tree, node)?;
+    if !children.is_empty() {
+        return None;
+    }
+    let cx = parse_num::<i64>(attrs, b"cx")??;
+    let cy = parse_num::<i64>(attrs, b"cy")??;
+    Some((cx, cy, residual_attrs(attrs, &[b"cx" as &[u8], b"cy"])))
+}
+
+/// Trial + typed attrs of `a:xfrm`. An authored-but-unparseable typed
+/// attribute fails the whole xfrm into the spPr bag (the authored value
+/// is preserved there — "preserve authored value" beats a lossy guess).
+fn xfrm_attr_fields(tree: &RawTree, node: usize) -> Option<(i32, bool, bool, Vec<RawAttr>)> {
+    let (attrs, _) = elem_parts(tree, node)?;
+    let rot = match parse_num::<i32>(attrs, b"rot") {
+        None => 0,
+        Some(Some(v)) => v,
+        Some(None) => return None,
+    };
+    let flip_h = match parse_bool(attrs, b"flipH") {
+        None => false,
+        Some(Some(v)) => v,
+        Some(None) => return None,
+    };
+    let flip_v = match parse_bool(attrs, b"flipV") {
+        None => false,
+        Some(Some(v)) => v,
+        Some(None) => return None,
+    };
+    let residual = residual_attrs(attrs, &[b"rot" as &[u8], b"flipH", b"flipV"]);
+    Some((rot, flip_h, flip_v, residual))
+}
+
+// --------------------------------------------------------------- builders
+
+fn build_xfrm(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Xfrm> {
+    let (rot_60kdeg, flip_h, flip_v, unknown_attrs) = xfrm_attr_fields(tree, at.node)?;
+    let mut seen_off = false;
+    let mut seen_ext = false;
+    let mut seen_ch_off = false;
+    let mut seen_ch_ext = false;
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| {
+            let Some((Family::Dml, local)) = ns.elem_name(t, n) else {
+                return false;
+            };
+            let (seen, ok) = match local {
+                b"off" => (&mut seen_off, point_fields(t, n).is_some()),
+                b"chOff" => (&mut seen_ch_off, point_fields(t, n).is_some()),
+                b"ext" => (&mut seen_ext, size_fields(t, n).is_some()),
+                b"chExt" => (&mut seen_ch_ext, size_fields(t, n).is_some()),
+                _ => return false,
+            };
+            if *seen || !ok {
+                return false;
+            }
+            *seen = true;
+            true
+        })
+    };
+    ctx.note_bag(&cap);
+    let mut off = None;
+    let mut ext = None;
+    let mut ch_off = None;
+    let mut ch_ext = None;
+    for ct in &cap.typed {
+        let leaf_at = child_ref(ct);
+        match ctx.ns.elem_name(tree, ct.node) {
+            Some((Family::Dml, b"off")) => {
+                off = point_fields(tree, ct.node).map(|(x, y, ua)| PointEl {
+                    x,
+                    y,
+                    unknown_attrs: ua,
+                    at: leaf_at,
+                });
+            }
+            Some((Family::Dml, b"chOff")) => {
+                ch_off = point_fields(tree, ct.node).map(|(x, y, ua)| PointEl {
+                    x,
+                    y,
+                    unknown_attrs: ua,
+                    at: leaf_at,
+                });
+            }
+            Some((Family::Dml, b"ext")) => {
+                ext = size_fields(tree, ct.node).map(|(cx, cy, ua)| SizeEl {
+                    cx,
+                    cy,
+                    unknown_attrs: ua,
+                    at: leaf_at,
+                });
+            }
+            Some((Family::Dml, b"chExt")) => {
+                ch_ext = size_fields(tree, ct.node).map(|(cx, cy, ua)| SizeEl {
+                    cx,
+                    cy,
+                    unknown_attrs: ua,
+                    at: leaf_at,
+                });
+            }
+            _ => {}
+        }
+    }
+    Some(Xfrm {
+        rot_60kdeg,
+        flip_h,
+        flip_v,
+        off,
+        ext,
+        ch_off,
+        ch_ext,
+        unknown_attrs,
+        unknown: cap.bag,
+        at,
+    })
+}
+
+/// Build `p:spPr` / `p:grpSpPr`: the first liftable `a:xfrm` is typed,
+/// everything else (geometry, fills, line — not in the P0 subset) stays
+/// in the bag.
+fn build_sppr(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> SpPr {
+    let mut claimed = false;
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| {
+            if claimed || !ns.is_elem(t, n, Family::Dml, b"xfrm") {
+                return false;
+            }
+            if xfrm_attr_fields(t, n).is_some() {
+                claimed = true;
+                true
+            } else {
+                false
+            }
+        })
+    };
+    ctx.note_bag(&cap);
+    if !claimed && find_child(tree, &ctx.ns, at.node, Family::Dml, b"xfrm").is_some() {
+        ctx.invalid_value(format!(
+            "{}: a:xfrm with unparseable typed attributes; preserved unknown",
+            ctx.part
+        ));
+    }
+    let mut xfrm = None;
+    for ct in &cap.typed {
+        xfrm = build_xfrm(tree, ctx, child_ref(ct));
+    }
+    let (attrs, _) = elem_parts(tree, at.node).unwrap_or((&[], &[]));
+    SpPr {
+        xfrm,
+        unknown_attrs: attrs.to_vec(),
+        unknown: cap.bag,
+        at,
+    }
+}
+
+fn build_run(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Run> {
+    let (kind, text, t_node) = run_fields(tree, &ctx.ns, at.node)?;
+    let mut claimed = false;
+    let cap = capture_children(tree, at.node, &mut |_, n| {
+        if claimed || Some(n) != t_node {
+            return false;
+        }
+        claimed = true;
+        true
+    });
+    ctx.note_bag(&cap);
+    let t = cap.typed.first().map(child_ref);
+    let (attrs, _) = elem_parts(tree, at.node)?;
+    let typed_attrs: &[&[u8]] = if matches!(kind, RunKind::Field { .. }) {
+        &[b"id" as &[u8], b"type"]
+    } else {
+        &[]
+    };
+    Some(Run {
+        kind,
+        text,
+        t,
+        unknown_attrs: residual_attrs(attrs, typed_attrs),
+        unknown: cap.bag,
+        at,
+    })
+}
+
+fn build_paragraph(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Paragraph {
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| run_fields(t, ns, n).is_some())
+    };
+    ctx.note_bag(&cap);
+    // Run *candidates* that failed their trial are anomalies (a plain
+    // unknown paragraph child is not).
+    let (_, children) = elem_parts(tree, at.node).unwrap_or((&[], &[]));
+    let candidates = children
+        .iter()
+        .filter(|&&c| {
+            matches!(
+                ctx.ns.elem_name(tree, c),
+                Some((Family::Dml, b"r" | b"br" | b"fld"))
+            )
+        })
+        .count();
+    if candidates != cap.typed.len() {
+        ctx.invalid_value(format!(
+            "{}: run with no loss-free lift (structured a:t or unusable a:fld); \
+             preserved unknown",
+            ctx.part
+        ));
+    }
+    let mut runs = Vec::with_capacity(cap.typed.len());
+    for ct in &cap.typed {
+        if let Some(run) = build_run(tree, ctx, child_ref(ct)) {
+            runs.push(run);
+        }
+    }
+    let (attrs, _) = elem_parts(tree, at.node).unwrap_or((&[], &[]));
+    Paragraph {
+        runs,
+        unknown_attrs: attrs.to_vec(),
+        unknown: cap.bag,
+        at,
+    }
+}
+
+fn build_txbody(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> TextBody {
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| {
+            ns.is_elem(t, n, Family::Dml, b"p")
+        })
+    };
+    ctx.note_bag(&cap);
+    let mut paragraphs = Vec::with_capacity(cap.typed.len());
+    for ct in &cap.typed {
+        paragraphs.push(build_paragraph(tree, ctx, child_ref(ct)));
+    }
+    let (attrs, _) = elem_parts(tree, at.node).unwrap_or((&[], &[]));
+    TextBody {
+        paragraphs,
+        unknown_attrs: attrs.to_vec(),
+        unknown: cap.bag,
+        at,
+    }
+}
+
+fn build_sp(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Shape> {
+    let (cnvpr_id, name, nv) = mine_cnvpr(tree, ctx, at.node, b"nvSpPr")?;
+    let id = ctx.alloc_id(cnvpr_id);
+    let ph = mine_ph(tree, ctx, nv);
+    let mut saw_sppr = false;
+    let mut saw_body = false;
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| match ns.elem_name(t, n) {
+            Some((Family::Pml, b"spPr")) if !saw_sppr => {
+                saw_sppr = true;
+                true
+            }
+            Some((Family::Pml, b"txBody")) if !saw_body => {
+                saw_body = true;
+                true
+            }
+            _ => false,
+        })
+    };
+    ctx.note_bag(&cap);
+    let mut sp_pr = None;
+    let mut body = None;
+    for ct in &cap.typed {
+        match ctx.ns.elem_name(tree, ct.node) {
+            Some((Family::Pml, b"spPr")) => sp_pr = Some(build_sppr(tree, ctx, child_ref(ct))),
+            Some((Family::Pml, b"txBody")) => body = Some(build_txbody(tree, ctx, child_ref(ct))),
+            _ => {}
+        }
+    }
+    let (attrs, _) = elem_parts(tree, at.node)?;
+    Some(Shape {
+        id,
+        cnvpr_id,
+        name,
+        ph,
+        sp_pr,
+        body,
+        unknown_attrs: attrs.to_vec(),
+        unknown: cap.bag,
+        at,
+    })
+}
+
+fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture> {
+    let (cnvpr_id, name, _nv) = mine_cnvpr(tree, ctx, at.node, b"nvPicPr")?;
+    let id = ctx.alloc_id(cnvpr_id);
+    let (image_rel, image_link) = mine_blip_rels(tree, ctx, at.node);
+    if image_rel.is_none() {
+        // The lift table marks r:embed required; its absence is an
+        // anomaly worth a diagnostic (the picture still lifts, framed).
+        ctx.invalid_value(format!(
+            "{}: p:pic without a:blip@r:embed (required by the lift table)",
+            ctx.part
+        ));
+    }
+    let mut saw_sppr = false;
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| {
+            if saw_sppr || !ns.is_elem(t, n, Family::Pml, b"spPr") {
+                return false;
+            }
+            saw_sppr = true;
+            true
+        })
+    };
+    ctx.note_bag(&cap);
+    let mut sp_pr = None;
+    for ct in &cap.typed {
+        sp_pr = Some(build_sppr(tree, ctx, child_ref(ct)));
+    }
+    let (attrs, _) = elem_parts(tree, at.node)?;
+    Some(Picture {
+        id,
+        cnvpr_id,
+        name,
+        image_rel,
+        image_link,
+        sp_pr,
+        unknown_attrs: attrs.to_vec(),
+        unknown: cap.bag,
+        at,
+    })
+}
+
+fn build_grp(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef, depth: u32) -> Option<GroupShape> {
+    let (cnvpr_id, name, _nv) = mine_cnvpr(tree, ctx, at.node, b"nvGrpSpPr")?;
+    let id = ctx.alloc_id(cnvpr_id);
+    let mut saw_grppr = false;
+    let cap = capture_children(tree, at.node, &mut |t, n| {
+        if !saw_grppr && ctx.ns.is_elem(t, n, Family::Pml, b"grpSpPr") {
+            saw_grppr = true;
+            return true;
+        }
+        shape_liftable(t, ctx, n, depth + 1)
+    });
+    ctx.note_bag(&cap);
+    let mut grp_sp_pr = None;
+    let mut children = Vec::new();
+    for ct in &cap.typed {
+        let child_at = child_ref(ct);
+        if ctx.ns.is_elem(tree, ct.node, Family::Pml, b"grpSpPr") {
+            grp_sp_pr = Some(build_sppr(tree, ctx, child_at));
+        } else if let Some(node) = build_shape_node(tree, ctx, child_at, depth + 1) {
+            children.push(node);
+        }
+    }
+    let (attrs, _) = elem_parts(tree, at.node)?;
+    Some(GroupShape {
+        id,
+        cnvpr_id,
+        name,
+        grp_sp_pr,
+        children,
+        unknown_attrs: attrs.to_vec(),
+        unknown: cap.bag,
+        at,
+    })
+}
+
+/// Construct one accepted shape candidate (post-capture, ordinal known).
+/// Deterministic over the same bytes as the trial, so in practice total;
+/// a `None` (impossible drift) simply leaves the candidate unmodeled.
+fn build_shape_node(
+    tree: &RawTree,
+    ctx: &mut Ctx<'_>,
+    at: ChildRef,
+    depth: u32,
+) -> Option<ShapeNode> {
+    let (family, local) = ctx.ns.elem_name(tree, at.node)?;
+    if family != Family::Pml {
+        return None;
+    }
+    match local {
+        b"sp" => build_sp(tree, ctx, at).map(ShapeNode::Shape),
+        b"pic" => build_pic(tree, ctx, at).map(ShapeNode::Picture),
+        b"grpSp" => build_grp(tree, ctx, at, depth).map(ShapeNode::Group),
+        _ => None,
+    }
+}
+
+// -------------------------------------------------------------- top level
+
+/// Lift one part's P0 shape tree (see the module docs for the contract).
+///
+/// Returns `Ok(None)` for parts that are not shape-bearing (no
+/// `cSld/spTree` spine) and for parts whose lift hit the DM-REQ-19 bag
+/// ceiling (diagnosed `resource-limit`; the part's bytes stay
+/// authoritative). Diagnostics accumulate into `diags` in processing
+/// order. The only `Err` is the detected-impossible class
+/// ([`LiftError::Internal`]).
+pub fn lift_part(
+    tree: &RawTree,
+    part_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Result<Option<LiftedPart>, LiftError> {
+    let ns = NsIndex::build(tree);
+    let root = tree.root_index();
+    let Some(csld) = find_child(tree, &ns, root, Family::Pml, b"cSld") else {
+        return Ok(None);
+    };
+    let Some(sp_tree) = find_child(tree, &ns, csld, Family::Pml, b"spTree") else {
+        return Ok(None);
+    };
+
+    let mut ctx = Ctx {
+        part: part_name,
+        ns,
+        dup: BTreeMap::new(),
+        seen: BTreeSet::new(),
+        internal: None,
+        breach: false,
+        diags,
+    };
+
+    // Root level: p:cSld is the single typed child (first occurrence —
+    // node-index equality is inherently first-only).
+    let root_cap = capture_children(tree, root, &mut |_, n| n == csld);
+    ctx.note_bag(&root_cap);
+    // cSld level: p:spTree is the single typed child.
+    let csld_cap = capture_children(tree, csld, &mut |_, n| n == sp_tree);
+    ctx.note_bag(&csld_cap);
+
+    // spTree level: shape candidates at depth 1.
+    let st_cap = capture_children(tree, sp_tree, &mut |t, n| shape_liftable(t, &mut ctx, n, 1));
+    ctx.note_bag(&st_cap);
+    let mut shapes = Vec::with_capacity(st_cap.typed.len());
+    for ct in &st_cap.typed {
+        if let Some(node) = build_shape_node(tree, &mut ctx, child_ref(ct), 1) {
+            shapes.push(node);
+        }
+    }
+
+    if let Some(detail) = ctx.internal {
+        return Err(LiftError::Internal { detail });
+    }
+    if ctx.breach {
+        ctx.diags.push(Diagnostic::ResourceLimit {
+            part: part_name.to_string(),
+            detail: format!(
+                "UnknownBag entries per object exceed {MAX_BAG_ENTRIES_PER_OBJECT}; \
+                 part kept opaque"
+            ),
+        });
+        return Ok(None);
+    }
+
+    let csld_ref = root_cap.typed.first().map(child_ref).unwrap_or(ChildRef {
+        ordinal: 0,
+        node: csld,
+    });
+    let sp_tree_ref = csld_cap.typed.first().map(child_ref).unwrap_or(ChildRef {
+        ordinal: 0,
+        node: sp_tree,
+    });
+    let (csld_attrs, _) = elem_parts(tree, csld).unwrap_or((&[], &[]));
+    let (st_attrs, _) = elem_parts(tree, sp_tree).unwrap_or((&[], &[]));
+
+    Ok(Some(LiftedPart {
+        part_name: part_name.to_string(),
+        root_node: root,
+        root_unknown: root_cap.bag,
+        csld: csld_ref,
+        csld_unknown_attrs: csld_attrs.to_vec(),
+        csld_unknown: csld_cap.bag,
+        tree: ShapeTree {
+            shapes,
+            unknown_attrs: st_attrs.to_vec(),
+            unknown: st_cap.bag,
+            at: sp_tree_ref,
+        },
+    }))
+}

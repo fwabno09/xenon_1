@@ -76,4 +76,22 @@ pub enum Diagnostic {
         /// Human-readable detail.
         detail: String,
     },
+    /// SPEC-01 §5 / B.4: duplicate `cNvPr@id` within one part — the
+    /// first occurrence keeps the derived id, later ones take
+    /// `:dup<ordinal>` (`duplicate-id` warning; DM-A1 step 4).
+    DuplicateId {
+        /// Part carrying the duplicate.
+        part: String,
+        /// The duplicated authored id (re-emitted verbatim regardless).
+        cnvpr_id: u32,
+    },
+    /// SPEC-01 DM-REQ-19: a structural ceiling was breached — lifting of
+    /// the named part stopped, its bytes stay opaque and authoritative
+    /// (`resource-limit` warning).
+    ResourceLimit {
+        /// Part whose lift stopped.
+        part: String,
+        /// Which ceiling, and what happens next.
+        detail: String,
+    },
 }

@@ -4,19 +4,84 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
-- Phase: 0 (W2 done enough to start W4's package layer; W3 items open)
+- Phase: 0 (W3–4 model-lift P0 subset landed; round-trip skeleton next)
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-27 (rustc
   1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (third run):
-  **102 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (fourth run):
+  **124 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
   member_read 11 + inflate_read 7; xenon-xml hardening 13 + rawtree 11 +
-  emit_children 12; xenon-model capture 8 + package_read 14 +
-  rel_graph 14).
+  emit_children 12 + text_decode 4; xenon-model capture 8 +
+  package_read 14 + rel_graph 14 + lift_p0 18).
 - fmt: **GREEN** — `cargo fmt --check` exit 0.
 - clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
   warnings` exit 0 under the hardened workspace [lints] set.
 
-## Done (this iteration, 2026-07-27 third run — Next item 1: W4 start)
+## Done (this iteration, 2026-07-27 fourth run — Next item 1: P0 lift)
+- **Dependency intake round 2 EXECUTED** (crates.io via documented
+  intake, per the standing constraint): accepted **sha2 0.10.9** (MIT OR
+  Apache-2.0; xenon-model; default features; 0.11.0 head-of-line major
+  scored and NOT adopted — same "poor pin target" reasoning as zip in
+  round 1; first-party SHA-256 rejected: B.1 names sha2). Full
+  transitive tree recorded with checksums (digest/block-buffer/
+  crypto-common/generic-array/typenum/cfg-if/cpufeatures/version_check;
+  libc is lockfile-only — aarch64-target dep never compiled on
+  x86_64-pc-windows-gnu, verified by target-filtered cargo tree; the
+  unsafe mass sits in generic-array 0.14.7, recorded not hidden).
+  Records: `docs/decisions/dep-intake-002-sha2.md` (7-point checklist)
+  + `specs/dependencies-v0.1.toml` rows + exact `=` pin. sha2 parses no
+  untrusted input ⇒ no new fuzz obligation. REQ: ARCH-REQ-18/9.
+- **P0 typed-tree lift, red-then-green** (red = E0432/E0599 with
+  `tests/lift_p0.rs` (18) + `xenon-xml/tests/text_decode.rs` (4)
+  present, impl absent; green = all 22 + the 102 baseline):
+  - `crates/xenon-model/src/object_id.rs`: ObjectId per SPEC-01 §5.1 /
+    B.4 — `hex(sha256(part#cNvPr:id)[0..16])`, `:dupN` keys, run keys
+    `parent_hex + ":pN:rM"`; `[u8;16]`, Copy/Eq/Hash/Ord byte order.
+    Worked-example vectors in the suite were computed OUTSIDE the crate
+    (PowerShell .NET SHA-256) so tests pin the formula, not the impl.
+  - `crates/xenon-model/src/tree.rs`: the SPEC-01 §17 P0 subset —
+    ShapeTree/ShapeNode{Shape,Picture,Group}, SpPr, Xfrm (+PointEl/
+    SizeEl leaves, chOff/chExt), TextBody→Paragraph→Run(Text/LineBreak/
+    Field), PhRef, LiftedPart; every typed element carries its own
+    UnknownBag + residual attrs + ChildRef{ordinal, node} provenance
+    (the B.47 anchor identity the writer will report). Typing rule
+    documented once: typed ⇔ on the v0.1 mutation write path
+    (xfrm/txBody spine) or owning typed descendants; nvSpPr/blipFill/
+    rPr/pPr/bodyPr etc. stay bag-preserved with `cnvpr_id`/`name`/`ph`/
+    `r:embed` as documented **mined copies** (no v0.1 op rewrites them).
+  - `crates/xenon-model/src/lift.rs`: capture-driven per-part reader —
+    root→cSld→spTree spine, `capture_children` at every typed level;
+    trial-lift rule (zero-silent-loss): unliftable candidates (no
+    parseable cNvPr@id, structured a:t, unparseable xfrm attrs) stay in
+    the parent's bag + invalid-value diag; out-of-subset kinds (cxnSp,
+    graphicFrame, foreign-namespace sp) capture silently (DM-REQ-8).
+    Real xmlns scope resolution (prefixes never trusted; iterative
+    build, no recursion on hostile depth); Transitional + Strict URI
+    families accepted (IO-REQ-19 read posture). DM-A1 dup ids →
+    `:dup1` + duplicate-id diag; post-derivation uniqueness assert →
+    `LiftError::Internal` (fail loud, E_INTERNAL class). DM-REQ-19:
+    per-object bag ceiling 2^16 (breach ⇒ part opaque + resource-limit
+    diag; pinned by test with 70k unknown children), group-DFS depth
+    bound 256 (deeper subtree opaque + invalid-structure; pinned at
+    exactly 256 under a raised guard ceiling), lifted-elements ceiling
+    documented as subsumed by the parse-side max_nodes.
+  - `crates/xenon-xml/src/text.rs`: `element_text` (SPEC-01 TextBody
+    decode: refs resolved, CDATA literal, no trimming; structured
+    children = typed error so callers preserve bytes) + `attr_value`.
+  - Headline pin (lift_p0::emit_identity_across_all_smoke_decks): for
+    every part of all four 00_smoke decks the lift accepts (14 parts:
+    every slide/layout/master, count pinned exactly),
+    emitting each typed element's typed children (raw spans) merged
+    with its recorded bag reproduces the content region byte-for-byte,
+    at every level root→cSld→spTree→sp/pic/grpSp→spPr→xfrm→leaves and
+    txBody→p→r; deck-wide ObjectId uniqueness holds; lift is
+    deterministic across two parses.
+  - REQ: SPEC-01 §5 (DM-A1), DM-REQ-8/19, App K B.3/B.4/B.5, IO-REQ-19
+    (partial read posture), IO-REQ-15, ARCH-REQ-18/9 (intake 002).
+- NOT started (deliberately, coherence cut): the xenon-opc ZipWriter /
+  round-trip skeleton (was goal 2) — it needs its own red-then-green
+  suite against SPEC-03's pinned writer table; nothing half-landed.
+
+## Done (previous iteration, 2026-07-27 third run — Next item 1: W4 start)
 - **xenon-model package layer, red-then-green** (red = E0432 with the three
   test files present, impl absent; green = 36 new tests). Placement per the
   recorded finding: IO-A1/IO-A8 consume *parsed* XML, so they live in
@@ -170,27 +235,33 @@
 - (nothing — iteration closed with the tree clean and green)
 
 ## Next (in order)
-1. W4 continuation: the P0 typed-tree lift (SPEC-01 — sp/pic/grpSp,
-   txBody, xfrm subset per plan W3–4) + ObjectId derivation (SPEC-01 §5 /
-   B.4; constructor privacy in xenon-model), per-part readers driving
-   `capture_children` element-by-element so every lifted part carries its
-   UnknownBags; then the round-trip skeleton (serialize clean parts raw;
-   needs the xenon-opc ZipWriter per the SPEC-03 pinned table). Also fold
-   in: `Part.variant` recording (IO-REQ-14/19) and the A14 role/type
-   mismatch diagnostic (needs role vocabulary from rel type URIs).
-2. CI verification: push to a GitHub remote (human action); ci.yml still
+1. The round-trip skeleton: xenon-opc ZipWriter per SPEC-03's pinned
+   writer table (1980 timestamps, Deflate 6 fixed strategy via
+   miniz_oxide, no data descriptors, original member slots, IO-A7) —
+   red-then-green with byte-compare round-trips of untouched 00_smoke
+   packages against the original fixture files (clean parts stream raw
+   bytes, IO-REQ-6/B.5 step 2).
+2. W4 continuation on the model: `Part.variant` recording (IO-REQ-14/19
+   — the lift already accepts both URI families, recording still
+   missing) + the A14 role/type mismatch diagnostic; then the
+   attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16),
+   cxnSp/graphicFrame typing, DM-A2 post-lift graph validation, and the
+   arena/ModelIndex (DM-REQ-20; ObjectId registration currently lives
+   only on the nodes).
+3. CI verification: push to a GitHub remote (human action); ci.yml still
    UNVERIFIED. Consider adding `cargo build --locked` intake-manifest
    cross-check job once cargo-deny is sanctioned.
-3. Vendor presetShapeDefinitions.xml + real hashes into specs/assets.lock
+4. Vendor presetShapeDefinitions.xml + real hashes into specs/assets.lock
    (needs its own network + licence sanction; pins still `pending`).
-4. W3 per plan: fixgen v0 in Rust replacing build_smoke_fixtures.ps1;
+5. W3 per plan: fixgen v0 in Rust replacing build_smoke_fixtures.ps1;
    04_bombs corpus family (generated-at-test bombs per SPEC-03's ZIP64
    fixture note) to hold the container-scale bomb rows.
-5. Remaining registry-discipline spec gaps from the flags below:
+6. Remaining registry-discipline spec gaps from the flags below:
    ARCH-REQ-1 edge-set placement of xenon-xml (flag a, now also covering
    the RelGraph-in-model placement), the SPEC-02 internal naming drift
    (flags b/c), the SPEC-03 part-name case-comparison contradiction
-   (flag f) — spec-side edits, same discipline as the B.1 amendment.
+   (flag f), the B.4 run-key parent rendering (flag g) — spec-side
+   edits, same discipline as the B.1 amendment.
 
 ## Blockers / flags for humans
 - **Spec gaps found while encoding the layer check** (spec-side fixes via
@@ -239,7 +310,18 @@
       registry-disciplined spec edit should collapse the contradiction;
       if the table's reading wins, `Package::part`, `resolve_target`, and
       the duplicate-part detection all need the case-fold added.
-  (a)–(c), (e), (f) remain open.
+  (g) **B.4 run-key parent rendering interpretation** (2026-07-27,
+      fourth run; recorded so it is reviewable): §5.1/B.4 define run
+      keys as `parent_object_id + ":pN:rM"` but do not spell out the
+      parent's byte form in the hash input. `object_id.rs` uses the
+      parent's canonical 32-lowercase-hex rendering (the §4.2 "rendered
+      as 32 lowercase hex chars in every JSON surface" form), keeping
+      hash inputs printable-ASCII like the shape keys. The raw-16-bytes
+      reading is also defensible; if a registry-disciplined edit ever
+      pins the other form, the `run_id`/`child_key` vectors in
+      lift_p0.rs must be recomputed (they are externally computed .NET
+      SHA-256 constants, so the tests would catch the change loudly).
+  (a)–(c), (e), (f), (g) remain open.
 - **CI has never run** — no runner locally; needs a GitHub remote + first
   push (human action).
 - **libFuzzer targets (fuzz_zip/fuzz_xml) pending sanction**: cargo-fuzz +
@@ -247,9 +329,12 @@
   window. Deterministic seeded soaks stand in (inflate_read.rs); the
   REL-REQ-5 fuzz obligation is only PARTIALLY discharged until real fuzz
   targets run.
-- **Network sanction consumed**: intake 001 used the crates.io-only
-  window. assets.lock pins still `pending`; sha2/thiserror/serde and the
-  layout/font/raster stack each need their own intake round.
+- **Network use to date**: intake 001 (2026-07-24) and intake 002
+  (2026-07-27, sha2 — `docs/decisions/dep-intake-002-sha2.md`) were both
+  crates.io-only documented intakes per the standing constraint.
+  assets.lock pins still `pending` (needs its own non-crates.io
+  sanction); thiserror/serde/slotmap/indexmap and the layout/font/raster
+  stack each need their own intake round.
 - **rustup default-host changed** on this machine (msvc -> gnu, 2026-07-24)
   so the version-only channel pin resolves to the linkable toolchain; if
   MSVC Build Tools ever get installed, revisit (the pin file documents it).
@@ -262,6 +347,9 @@
   capture.rs proves the same with capture as the anchor producer;
   package_read/rel_graph prove minimal.pptx opens with zero diagnostics,
   11 parts, a resolving officeDocument chain, and the master<->layout
-  cycle classified as data. None of these is PowerPoint validation.)
+  cycle classified as data; lift_p0.rs proves all 14 shape-bearing parts
+  across the four decks lift with byte-exact capture+emit identity at
+  every typed level and deck-wide-unique ObjectIds. None of these is
+  PowerPoint validation.)
 - Keynote (.key) request parked pending human decision — see
   `docs/decisions/keynote-request.md`.
