@@ -920,3 +920,45 @@ fn real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// CLI-example currency (the "render_slide.rs keeps calling a stale,
+// less-capable render_slide_png_with_* function" regression that has
+// already happened twice: `_with_chain` landed but the example kept
+// calling plain `render_slide_png`, fixed in the ninth run; `_with_theme`
+// landed but the example kept calling `_with_chain`, fixed alongside this
+// test). A crude source-text check, not a type-level guarantee, but it
+// directly encodes the convention documented on
+// `render::render_slide_png_with_theme` itself: that name is the one
+// stable "current richest entry point" every iteration extends in place,
+// and the CLI example must always call it by that exact name.
+// ---------------------------------------------------------------------
+
+/// The canonical "current richest render entry point" name. Update this
+/// constant (and `render_slide.rs`'s call site, in the same commit) only
+/// when a *new*, more-capable name is deliberately introduced to replace
+/// it -- never let this drift out of sync with what the example actually
+/// calls.
+const CANONICAL_RENDER_ENTRY_POINT: &str = "render_slide_png_with_theme";
+
+#[test]
+fn cli_example_calls_the_current_richest_render_entry_point() {
+    let example_src = fs::read_to_string(
+        repo_root()
+            .join("crates")
+            .join("xenon-core")
+            .join("examples")
+            .join("render_slide.rs"),
+    )
+    .expect("read render_slide.rs example source");
+
+    let call_site = format!("xenon_core::render::{CANONICAL_RENDER_ENTRY_POINT}(");
+    assert!(
+        example_src.contains(&call_site),
+        "render_slide.rs (the one command an actual person runs) must call \
+         {CANONICAL_RENDER_ENTRY_POINT} -- if a new, richer render_slide_png_with_* \
+         function was just introduced instead of extending this one in place, update \
+         both render_slide.rs's call site and CANONICAL_RENDER_ENTRY_POINT above \
+         together"
+    );
+}

@@ -350,6 +350,18 @@ fn read_clr_map_for(
 /// painted under each shape's outline and `ellipse`-`prstGeom` shapes
 /// painted as true ellipses rather than their bounding box
 /// ([`resolve_slide_scene_with_theme`]).
+///
+/// **Naming convention**: this is the stable "current richest render
+/// entry point" name — `crates/xenon-core/examples/render_slide.rs` (the
+/// one command an actual person runs) always calls this exact function,
+/// and `render_e2e.rs`'s
+/// `cli_example_calls_the_current_richest_render_entry_point` test pins
+/// that. When a future slice adds real new rendering capability, extend
+/// *this* function's body in place (as the `kinds`/shape-preset work
+/// above did) rather than introducing a new `render_slide_png_with_*`
+/// sibling — a new sibling is invisible to the CLI example until someone
+/// remembers to update it by hand, which is exactly the gap that has
+/// already regressed this project's one real demo twice.
 pub fn render_slide_png_with_theme(
     pptx_bytes: &[u8],
     part_name: &str,

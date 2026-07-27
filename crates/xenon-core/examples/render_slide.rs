@@ -1,11 +1,31 @@
 //! Manual end-to-end example for the rendering-pipeline vertical slice:
 //! open a real `.pptx` file, resolve one slide's geometry, rasterize it,
 //! and write a PNG to disk. Uses
-//! [`xenon_core::render::render_slide_png_with_chain`] (not the plain
-//! [`xenon_core::render::render_slide_png`]) so this example demonstrates
-//! the full pipeline, placeholder-chain geometry inheritance (LR-A1 step
-//! 3) included — a title/content placeholder with no own `a:xfrm` now
-//! shows its inherited layout/master position instead of rendering blank.
+//! [`xenon_core::render::render_slide_png_with_theme`] — **the current
+//! "richest entry point" convention, see that name below**: not the
+//! plain [`xenon_core::render::render_slide_png`] nor the intermediate
+//! [`xenon_core::render::render_slide_png_with_chain`], so this example
+//! demonstrates the full pipeline as of whatever has actually landed —
+//! placeholder-chain geometry inheritance (LR-A1 step 3), resolved theme/
+//! style-matrix fill colors (LR-A2), and `prstGeom` shape-kind rendering
+//! (`rect`/`ellipse`, App K B.9) all included, not just whichever slice
+//! landed first.
+//!
+//! **Convention (read this before adding a new `render_slide_png_with_*`
+//! function)**: `render_slide_png_with_theme` is the one stable "current
+//! best" name every iteration extends *in place* as new rendering
+//! capability lands (fills, then shape-kinds, …), rather than each new
+//! capability spawning its own `_with_something_else` sibling that this
+//! CLI example — the one command an actual person runs — has to be
+//! separately remembered and updated to call. This has already
+//! regressed twice (`_with_chain` landed but the example kept calling
+//! plain `render_slide_png`; `_with_theme` landed but the example kept
+//! calling `_with_chain`) before this comment was added. `render_e2e.rs`
+//! has a cheap regression test
+//! (`cli_example_calls_the_current_richest_render_entry_point`) that
+//! greps this file's own source for the canonical function name, so a
+//! future slice that adds a *new* name instead of extending this one
+//! fails a test here rather than silently shipping a stale CLI.
 //!
 //! Usage: `cargo run -p xenon-core --example render_slide -- <deck.pptx>
 //! [part-name] [out.png]` — `part-name` defaults to the first slide-typed
@@ -58,7 +78,7 @@ fn main() -> ExitCode {
         None => default_out_path(pptx_path),
     };
 
-    match xenon_core::render::render_slide_png_with_chain(&bytes, &part_name) {
+    match xenon_core::render::render_slide_png_with_theme(&bytes, &part_name) {
         Ok(png_bytes) => match fs::write(&out_path, &png_bytes) {
             Ok(()) => {
                 println!(

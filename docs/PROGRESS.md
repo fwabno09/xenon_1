@@ -14,32 +14,130 @@
   thirteenth run's ellipse capability is wired all the way through
   `xenon-core::render_slide_png_with_theme`, proven against
   `poi_shapes.pptx`'s actual "Oval 2" shape (a real found file, not a
-  hand-built fixture). Still ahead: fill/style *inheritance* through the
-  placeholder chain; gradient/pattern fill style-list entries (recorded
-  as present-but-unresolved); `a:lnRef` (stroke color); `clrMapOvr`;
-  text shaping/autofit; the other 185 `prstGeom` presets + `custGeom`
-  (App K B.9 — this run is 2 of 187); the layout-type-conditional
-  placeholder type-equivalence refinement; Picture placeholders; the
-  render-scale `k` knob (hardcoded to 1.0).
-- Build: **GREEN** — `cargo build --workspace` clean 2026-07-27 (rustc
-  1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (fourteenth
-  run): **243 passed / 0 failed** (xenon-opc container_read 9 +
-  member_read 11 + inflate_read 7 + roundtrip_write 3; xenon-xml
-  hardening 13 + rawtree 11 + emit_children 12 + text_decode 4;
-  xenon-model capture 8 + package_read 21 + rel_graph 14 + lift_p0 18;
-  xenon-layout lib 47 (math 8 + geometry 3 + affine 8 + scene 8 +
-  placeholder 10 + color 15); xenon-raster lib 16 (raster 3 + backend 5
-  + scene 4 + render 4); xenon-core lib **31** (theme 26 + presentation
-  1 + **shape_kind 5**, new this run) + layer_check 3 + render_e2e
-  **15** (up from 14 — 1 new real-world ellipse test this run)).
+  hand-built fixture). **Fifteenth run**: the CLI example
+  (`crates/xenon-core/examples/render_slide.rs`, the one command a human
+  actually runs) now calls `render_slide_png_with_theme` too, so it
+  actually shows this color+shape-kind capability instead of trailing two
+  generations behind the library — see that run's entry below for the
+  real pixel evidence and the new regression test guarding against this
+  recurring a third time. Still ahead: fill/style *inheritance* through
+  the placeholder chain; gradient/pattern fill style-list entries
+  (recorded as present-but-unresolved); `a:lnRef` (stroke color);
+  `clrMapOvr`; text shaping/autofit; the other 185 `prstGeom` presets +
+  `custGeom` (App K B.9 — this run is 2 of 187); the layout-type-
+  conditional placeholder type-equivalence refinement; Picture
+  placeholders; the render-scale `k` knob (hardcoded to 1.0).
+- Build: **GREEN** — `cargo build --workspace` (and `--examples`) clean
+  2026-07-27 (rustc 1.97.1 via rust-toolchain.toml).
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (fifteenth run):
+  **244 passed / 0 failed** (xenon-opc container_read 9 + member_read 11
+  + inflate_read 7 + roundtrip_write 3; xenon-xml hardening 13 + rawtree
+  11 + emit_children 12 + text_decode 4; xenon-model capture 8 +
+  package_read 21 + rel_graph 14 + lift_p0 18; xenon-layout lib 47 (math
+  8 + geometry 3 + affine 8 + scene 8 + placeholder 10 + color 15);
+  xenon-raster lib 16 (raster 3 + backend 5 + scene 4 + render 4);
+  xenon-core lib 31 (theme 26 + presentation 1 + shape_kind 5) +
+  layer_check 3 + render_e2e **16** (up from 15 — 1 new CLI-currency
+  guard test this run, `cli_example_calls_the_current_richest_render_
+  entry_point`)).
 - fmt: **GREEN** — `cargo fmt --check` exit 0.
 - clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
   warnings` exit 0 under the hardened workspace [lints] set.
 ## In flight
 - (nothing)
 
-## Done (this iteration, 2026-07-27 fourteenth run — wiring the
+## Done (this iteration, 2026-07-27 fifteenth run — resolved a live, not
+## stalled, concurrency episode by verifying rather than touching it, then
+## closed the render_slide.rs CLI-currency gap for good)
+- **Fifth concurrency episode, read first — and a genuinely new variant**:
+  this run's brief started from a premise (relayed from an external
+  check) that `xenon-core/src/{lib.rs,render.rs}` and a new
+  `shape_kind.rs` had sat uncommitted and *unchanged* across two checks a
+  few minutes apart, leaning toward "stalled/abandoned instance, safe to
+  finish or discard." Direct investigation this run found the opposite:
+  `git status`/`git diff` and a `Read` of `render_e2e.rs` at the very
+  start of this run showed a real compile error (an untyped integer-
+  literal array in a brand-new ellipse test, `i16::from` applied to an
+  `i32`); re-diffing moments later showed that *exact* bug already fixed,
+  with the surrounding test logic also rewritten (hardcoded `1280u32`
+  width replaced with a `decode_png`-derived width/height assertion).
+  File mtimes (`lib.rs` 14:32, `render.rs` 14:33, `render_e2e.rs` 14:35:31,
+  `shape_kind.rs` 14:35:51, checked against a `date` of 14:36:49 — all
+  within the preceding ~1-5 minutes) corroborated an actively-running
+  process, not a stalled one. Rather than edit, stash, or remove files a
+  live process was still writing to (any of which risks a lost-update
+  race or committing a mid-write inconsistent state), this run left those
+  four files alone and re-checked instead of acting — and the concurrent
+  instance finished and committed its own coherent, fully-tested work as
+  `f351f57` ("core: wire ellipse preset-geometry into the real render
+  path...") partway through this run's own investigation, before this run
+  had written a single line. Verified the landed state independently
+  rather than trusting its own PROGRESS.md entry: `cargo test --workspace`
+  gave **243 passed / 0 failed** at that commit (matches its own claimed
+  count), and `cargo fmt --check` / `cargo clippy --workspace
+  --all-targets -- -D warnings` both exit 0. **New lesson for future runs, worth the emphasis**:
+  "unchanged across two checks a few minutes apart" is not reliable
+  evidence of staleness on its own — this run observed real content churn
+  between two of its *own* tool calls seconds apart. Re-verify with fresh
+  eyes (a `git diff`/`Read` right now, not a relayed prior observation)
+  before deciding a concurrent instance is dead; if it's still moving,
+  the safest action is often to wait and re-check, not to intervene.
+- **The render_slide.rs CLI-currency gap, closed structurally (not just
+  patched again)**: confirmed the described pattern first-hand —
+  `crates/xenon-core/examples/render_slide.rs` (the one command anyone
+  actually runs) was still calling `render_slide_png_with_chain`, two
+  capability generations behind the already-committed
+  `render_slide_png_with_theme` (chain geometry + resolved theme/style-
+  matrix fill colors +, as of `f351f57`, `prstGeom` shape-kind
+  rendering). Fixed the call site, and picked **option (b)** from the two
+  offered conventions (a single always-current entry point vs. a cheap
+  currency test) rather than a hard rename: the concurrent instance's own
+  `f351f57` had *already* extended `render_slide_png_with_theme` in place
+  for its new shape-kind capability instead of adding a
+  `_with_kinds`/`_with_shapes` sibling, so the codebase's actual organic
+  behavior already treats that name as the stable "current richest entry
+  point" — codifying that as an enforced rule fit better than
+  restructuring names this run didn't need to touch. Concretely:
+  - `crates/xenon-core/src/render.rs`: added a "naming convention" note to
+    `render_slide_png_with_theme`'s own doc comment naming it the stable
+    entry point every future capability slice should extend in place.
+  - `crates/xenon-core/examples/render_slide.rs`: call site changed from
+    `render_slide_png_with_chain` to `render_slide_png_with_theme`; header
+    doc comment rewritten to describe the full current pipeline (chain +
+    color + shape-kind) and to point at the new guard test.
+  - `crates/xenon-core/tests/render_e2e.rs` (1 new test): added a
+    `CANONICAL_RENDER_ENTRY_POINT` constant (`"render_slide_png_with_
+    theme"`) and `cli_example_calls_the_current_richest_render_entry_
+    point`, which reads `render_slide.rs`'s own source text (via
+    `repo_root()`, the existing test helper) and asserts it contains a
+    call to that exact name — a crude source-text check, not a type-level
+    guarantee, but it directly encodes the convention above and will fail
+    loudly the next time a new `_with_*` sibling is introduced without
+    updating the one command a person runs.
+- **Real pixel evidence, actually run through the CLI (not just the
+  library function directly, per this run's explicit brief)**:
+  `cargo run -p xenon-core --example render_slide -- Test_Examples/pptx/
+  poi_shapes.pptx /ppt/slides/slide3.xml <out>.png` — the exact real-world
+  fixture and slide `f351f57`'s own new regression test targets. The
+  resulting PNG was decoded and visually inspected: two rectangles filled
+  theme `accent1` blue (`#4F81BD`) with black outlines, plus a genuine
+  filled **circle** (the "Oval 2" `prstGeom prst="ellipse"` shape) — not
+  a rectangle standing in for it, and not blank/outline-only the way the
+  stale `_with_chain` call site would have rendered it (no fill color,
+  and the oval would have painted as its bounding-box rectangle). This is
+  the actual command a human runs, run for real, confirming the fix is
+  visible through the real entry point rather than only in test
+  assertions.
+- Not touched this run: the `shape_kind`/ellipse work itself (already
+  landed and verified above, not this run's to redo) and anything in the
+  "Next" list below beyond the CLI-currency item.
+- REQ: process/tooling fix (the "actual command matches actual library
+  capability" discipline this loop has now had to re-establish twice —
+  see the ninth run's original instance of the same gap, and the
+  Blockers note below); demonstrates App K B.9 / SPEC-04 LR-A1 step 3 /
+  LR-A2 through the real CLI entry point, no new spec-content work.
+
+## Done (previous iteration, 2026-07-27 fourteenth run — wiring the
 ## thirteenth run's ellipse capability into the real render path, proven
 ## against a real found file)
 - **Collision-recovery note, read first**: this run started with
@@ -1093,8 +1191,16 @@
    alphaMod/alphaOff, thirteenth run), and (fourteenth run) ellipse
    preset-geometry rendering wired all the way to
    `render_slide_png_with_theme`, proven on a real found file — see
-   above for each run's detail). Read SPEC-04 (layout resolution) and
-   SPEC-05 (scene graph/raster) in full before the next slice.
+   above for each run's detail; and, fifteenth run, `render_slide.rs`
+   itself now actually calls `render_slide_png_with_theme`, with a
+   regression test enforcing that it keeps doing so as new capability
+   lands). Read SPEC-04 (layout resolution) and SPEC-05 (scene
+   graph/raster) in full before the next slice. **Convention for the
+   next slice that adds real rendering capability**: extend
+   `render_slide_png_with_theme` in place (per the fifteenth run's note
+   on that function) rather than adding a new `render_slide_png_with_*`
+   sibling, so `render_slide.rs` and its guard test in `render_e2e.rs`
+   need no further changes.
    Candidates, roughly plan-ordered (plan/plan.tex wk7-12):
    - A **committed** `render_e2e.rs` fixture exercising the
      `p:style/a:fillRef` path specifically with a real found file (the
@@ -1198,7 +1304,28 @@
   lightweight claim/lock file (or simply not running two instances
   against one working tree) is worth adding — this is a process
   question, not a spec-content one, so it is flagged here rather than
-  acted on.
+  acted on. **Update, fifteenth run — a fifth episode, and a genuinely
+  new variant**: this run's own brief was handed a claim (from an
+  external/prior check) that `xenon-core`'s working tree looked
+  stalled/abandoned — uncommitted, and reportedly unchanged across two
+  checks a few minutes apart. This run's own fresh `git diff`/`Read` at
+  the very start found real, live churn (a compile bug present in one
+  read, already fixed with surrounding logic rewritten moments later;
+  file mtimes all within the preceding few minutes of the check) —
+  i.e. the concurrent instance was actively running, not stalled, and it
+  finished and committed (`f351f57`) partway through this run's own
+  investigation, before this run touched anything. Nothing was lost,
+  reconciled, or redone; this run simply waited/re-checked instead of
+  editing files a live process still held open, then verified the landed
+  commit independently (tests/fmt/clippy) rather than trusting its
+  PROGRESS.md claims at face value. **Worth flagging plainly for whoever
+  hands off the next briefing**: "hasn't changed across two checks a few
+  minutes apart" is weak evidence of staleness — this run observed real
+  content changes between two of its *own* tool calls seconds apart, on
+  the same files a relayed-from-outside check had called static. A
+  briefing claiming staleness should be treated as a hypothesis to
+  re-verify firsthand (right now, not from a relayed prior observation),
+  not a settled premise to act on.
 - **Spec gaps found while encoding the layer check** (spec-side fixes via
   registry discipline needed, not code-side improvisation):
   (a) **ARCH-REQ-1's edge set predates the `xenon-xml` crate** — no
