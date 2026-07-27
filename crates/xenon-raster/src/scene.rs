@@ -8,15 +8,16 @@
 //! the scene graph).
 //!
 //! **Honesty note (this slice's biggest simplification):** every `Path`
-//! here is the shape's resolved bounding rectangle
-//! (`ResolvedShape::device_aabb`, from `xenon-layout::scene`), painted
-//! as either a rectangle outline or (new: [`build_scene_with_kinds`])
-//! the ellipse inscribed in that same rectangle — the two `prstGeom`
-//! presets App K B.9's 187-preset evaluator would produce exactly (a
-//! `rect`/`ellipse` `prstGeom` *is* its bounding box / inscribed
-//! ellipse, no further path math needed), picked out as a deliberately
-//! tiny, honest first slice of that future ticket rather than claiming
-//! any of the other 185 presets. `build_scene` (no kinds) still renders
+//! here is the shape's true resolved quadrilateral
+//! (`ResolvedShape::device_corners`, from `xenon-layout::scene` —
+//! RN-REQ-16), painted as either that quad's outline or (new:
+//! [`build_scene_with_kinds`]) the ellipse inscribed in that same quad
+//! — the two `prstGeom` presets App K B.9's 187-preset evaluator would
+//! produce exactly (a `rect`/`ellipse` `prstGeom` *is* its bounding box
+//! / inscribed ellipse, no further path math needed, other than
+//! honoring rotation/flip for both), picked out as a deliberately tiny,
+//! honest first slice of that future ticket rather than claiming any of
+//! the other 185 presets. `build_scene` (no kinds) still renders
 //! everything as a rectangle, unchanged, for callers with no shape-kind
 //! data to supply.
 
@@ -33,12 +34,14 @@ use xenon_layout::scene::{ObjectId, ResolvedScene};
 /// invented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PathKind {
-    /// The bounding rectangle itself (also every unrecognized/
-    /// unimplemented preset's fallback).
+    /// The shape's true (possibly rotated/flipped) quadrilateral itself
+    /// (also every unrecognized/unimplemented preset's fallback).
     #[default]
     Rect,
-    /// The ellipse inscribed in the bounding rectangle (`prstGeom
-    /// prst="ellipse"`).
+    /// The ellipse inscribed in the shape's true quadrilateral (`prstGeom
+    /// prst="ellipse"`) — a true rotated ellipse when the shape (or an
+    /// ancestor group) is rotated/flipped, not the ellipse inscribed in
+    /// its unrotated bounding box.
     Ellipse,
 }
 
@@ -60,12 +63,11 @@ pub enum SceneNode {
         /// Device-pixel-space bounding rect: `(x, y, width, height)`,
         /// already `round_emu`-mapped from EMU. For a rotated shape this
         /// is the *axis-aligned bounding box* of `quad_px`, not the true
-        /// (slanted) outline — [`PathKind::Rect`]'s renderer uses
-        /// `quad_px` instead so rotation renders correctly;
-        /// [`PathKind::Ellipse`] still uses this AABB (a documented,
-        /// narrower gap: a rotated ellipse renders as the ellipse
-        /// inscribed in its *unrotated* AABB, not a true rotated
-        /// ellipse — RN-REQ-16's remaining corner for that preset).
+        /// (slanted) outline — both `PathKind::Rect` and
+        /// `PathKind::Ellipse`'s renderers use `quad_px` instead so
+        /// rotation renders correctly (RN-REQ-16); this field is kept
+        /// for diagnostics/tests and any future consumer that genuinely
+        /// wants the AABB rather than the true quad.
         rect_px: (i64, i64, i64, i64),
         /// The shape's four device-pixel corners in perimeter order
         /// (top-left, top-right, bottom-right, bottom-left — a valid,

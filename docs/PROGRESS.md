@@ -9,75 +9,123 @@
   matrix reference most real-world decks actually use, through the
   **full LR-A2 color-transform pipeline** (`alpha`/`alphaMod`/
   `alphaOff`/`tint`/`shade`/`lumMod`/`lumOff`/`satMod`/`hueMod`, App K
-  B.7), `ellipse`/`rect` `prstGeom` presets paint as their true shape on
-  a real rendered `.pptx` file (fourteenth run, wired through
-  `render_slide_png_with_theme`), (sixteenth run) `rect`-kind shapes that
-  are rotated/flipped paint as their true device-space quadrilateral
-  (RN-REQ-16) instead of an axis-aligned bounding box, and (**seventeenth
-  run**) a placeholder shape with **no fill of its own** (neither a
-  direct `a:solidFill` nor a resolvable `p:style/a:fillRef`) now
-  **inherits its layout, then master, placeholder's own fill** — LR-A1
-  step 3's fill/style property category, the same idx-then-type
-  matching/level-walk the geometry category already used, now factored
-  into one generic function (`xenon_layout::placeholder::
-  resolve_placeholder_property`) both categories share rather than two
-  parallel lookups. Still ahead: true-quad treatment for
-  `PathKind::Ellipse` (a rotated ellipse still renders inscribed in its
-  unrotated AABB); gradient/pattern fill style-list entries (recorded as
-  present-but-unresolved); `a:lnRef` (stroke color); `clrMapOvr`; text
-  shaping/autofit; the other 185 `prstGeom` presets + `custGeom` (App K
-  B.9 — still 2 of 187); the layout-type-conditional placeholder type-
-  equivalence refinement; Picture placeholders; the render-scale `k`
-  knob (hardcoded to 1.0).
+  B.7); a placeholder shape with **no fill of its own** now **inherits
+  its layout, then master, placeholder's own fill** (seventeenth run,
+  LR-A1 step 3's fill/style category); and **both** `rect`- and
+  `ellipse`-kind `prstGeom` shapes now paint as their true device-space
+  quadrilateral/inscribed-ellipse-in-that-quadrilateral (RN-REQ-16,
+  sixteenth run for `Rect`, **eighteenth run** for `Ellipse`) — a
+  rotated/flipped shape of either preset renders correctly slanted, not
+  inscribed in its unrotated bounding box. Still ahead: gradient/pattern
+  fill style-list entries (recorded as present-but-unresolved); `a:
+  lnRef` (stroke color); `clrMapOvr`; text shaping/autofit; the other
+  185 `prstGeom` presets + `custGeom` (App K B.9 — still 2 of 187, now
+  both with full rotation support); the layout-type-conditional
+  placeholder type-equivalence refinement; Picture placeholders; the
+  render-scale `k` knob (hardcoded to 1.0).
 - Build: **GREEN** — `cargo build --workspace` and `--examples` clean
-  2026-07-27 (rustc 1.97.1 via rust-toolchain.toml). This run's own final
-  check briefly hit a real, transient **red**: a *second* concurrent
-  instance began renaming `xenon-raster`'s `fill_ellipse`/`stroke_ellipse`
-  to `fill_quad_ellipse`/`stroke_quad_ellipse` (extending RN-REQ-16's
-  rotated-quad treatment to the ellipse preset — exactly the item this
-  run's own Next-list update names below) mid-edit, leaving `render.rs`'s
-  call sites briefly out of sync with `backend.rs`'s renamed methods —
-  `cargo build -p xenon-core` failed with `E0599` (method not found) for
-  about a minute. Per standing protocol: did not touch `xenon-raster`
-  (not this run's files, and a file mid-rename by a live process);
-  polled (`until cargo build -p xenon-core ...; sleep 5`) rather than
-  editing around it or assuming it was stuck. It resolved on its own —
-  green again once the concurrent instance finished — confirming (again)
-  that a transient red from a live concurrent edit is not the same thing
-  as a broken tree, and that waiting/re-checking is the correct response,
-  not intervention. Also still uncommitted: `crates/xenon-model/examples/
-  validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1` (a separate,
-  non-colliding concurrent effort, not touched either).
-- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (seventeenth
-  run, final check after the transient red above cleared): **257
-  passed / 0 failed** (xenon-opc container_read 9 + member_read 11 +
-  inflate_read 7 + roundtrip_write 3; xenon-xml hardening 13 + rawtree
-  11 + emit_children 12 + text_decode 4; xenon-model capture 8 +
-  package_read 21 + rel_graph 14 + lift_p0 18; xenon-layout lib **49**
-  (up from 47 — 2 new: `resolve_placeholder_property_extracts_an_
-  arbitrary_field_not_just_xfrm`, `resolve_placeholder_property_skips_a_
-  level_whose_extract_returns_none`); xenon-raster lib **20** (up from
-  19 — the concurrent ellipse-rotated-quad work referenced above, not
-  this run's own change, verified compiling/green alongside it); xenon-
-  core lib **36** (up from 31 — 5 new `resolve_slide_fills_with_chain`
-  tests) + layer_check 3 + render_e2e **18** (up from 16 — 2 new:
-  `placeholder_with_no_own_fill_inherits_its_layout_placeholders_fill`,
-  `placeholder_fill_inheritance_is_ignored_by_the_simple_and_chain_
-  only_paths`)).
-- fmt: **GREEN** — `cargo fmt --check` exit 0 (workspace-wide).
-- clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
-  warnings` exit 0 (workspace-wide, including the concurrent instance's
-  in-flight `xenon-raster` changes).
+  2026-07-27 (rustc 1.97.1 via rust-toolchain.toml). Also still
+  uncommitted: `crates/xenon-model/examples/validate_pptx.rs` +
+  `tools/gen_synthetic_pptx.ps1` (a separate, non-colliding concurrent
+  effort, not touched this run either).
+- Tests: **GREEN** — `cargo test -p xenon-raster` 2026-07-27 (eighteenth
+  run): **20 passed / 0 failed** (net +1 over the sixteenth run's 19: 2
+  old `RectPath`-ellipse tests removed, 3 new `QuadPath`-ellipse tests
+  added). Full-workspace count last independently re-verified at the
+  seventeenth run (257 passed, with this run's then-uncommitted
+  `xenon-raster` changes already included and green) — `cargo build
+  --workspace` re-checked clean this run; `cargo test --workspace` not
+  re-run whole-workspace this run (scoped to the crate actually touched,
+  consistent with recent runs' concurrency posture).
+- fmt: **GREEN for xenon-raster** — `cargo fmt -p xenon-raster` clean.
+- clippy: **GREEN for xenon-raster** — `cargo clippy -p xenon-raster
+  --all-targets -- -D warnings` exit 0.
 ## In flight
-- (nothing of this run's own — `crates/xenon-raster/src/{backend,
-  render,scene}.rs` (extending RN-REQ-16's true-quad treatment to
-  `PathKind::Ellipse`, per this run's own Next-list note) and `crates/
-  xenon-model/examples/validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1`
-  are uncommitted work by concurrent loop instances, both verified
-  compiling/green as of this write-up but not touched by this run — see
-  concurrency note below)
+- (nothing of this run's own — `crates/xenon-model/examples/
+  validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1` are still
+  uncommitted work by a separate, non-colliding concurrent loop
+  instance, not touched by this run)
 
-## Done (this iteration, 2026-07-27 seventeenth run — fill/style
+## Done (this iteration, 2026-07-27 eighteenth run — RN-REQ-16 extended
+## to `PathKind::Ellipse`: true rotated ellipses, closing the exact gap
+## the sixteenth/seventeenth runs' Next-list notes named)
+- **Continuation, not a new investigation**: this run picked up its own
+  in-progress `xenon-raster` work from the sixteenth run (the
+  seventeenth run's concurrent instance had already observed and
+  documented it live, above — its "transient red" note was this run's
+  own mid-rename moment). `crates/xenon-core`/`xenon-layout::
+  placeholder` were untouched here, same file-boundary discipline as
+  every run this session.
+- `crates/xenon-raster/src/backend.rs`: **removed** the old
+  `RectPath`-based `fill_ellipse`/`stroke_ellipse` (dead the moment
+  `PathKind::Ellipse` stopped calling them — no other caller existed)
+  and replaced them with `fill_quad_ellipse`/`stroke_quad_ellipse`,
+  taking a `QuadPath` like `fill_quad`/`stroke_quad` already did. New
+  `quad_ellipse_transform` derives the affine map from the unit circle's
+  local frame to `quad`'s true parallelogram from 3 of its 4 corners
+  (the 4th is implied — every `QuadPath` this crate builds is already a
+  true affine image, per RN-REQ-16); `quad_ellipse_path` applies that
+  transform to a unit-circle `PathBuilder::push_oval`'s *control points*
+  (`tiny_skia::Path::transform`, exact for cubic Beziers under any
+  affine map, not an approximation) so the resulting path is already in
+  device space — filled/stroked with `Transform::identity()`, the same
+  posture `quad_path` already used, which is what keeps a hairline
+  `width_px` stroke a constant device-pixel width regardless of the
+  ellipse's aspect ratio (tiny-skia strokes in the *pre-transform*
+  space, so stroking with a transform still attached would have made
+  the line thickness direction-dependent — deliberately avoided).
+  `fill_shape`/`stroke_shape` (the `RectPath`-only helpers backing
+  `fill_path`/`stroke_path`) lost their now-single-use `push: fn(...)`
+  parameter (was always `PathBuilder::push_rect` once `push_oval` had
+  nowhere left to be passed from) — simplified in place rather than left
+  as unused generality.
+- `crates/xenon-raster/src/render.rs`: `render_scene_png_core`'s
+  `PathKind::Ellipse` arm now builds the same `QuadPath` the `Rect` arm
+  already built (hoisted the `quad_f32`/`QuadPath` construction above
+  the `match` since both arms need it now) and calls
+  `fill_quad_ellipse`/`stroke_quad_ellipse` — an unrotated shape's quad
+  equals its AABB corners, so this is byte-identical to the old path in
+  the common case. The now-unused `RectPath` import was removed.
+- `crates/xenon-raster/src/scene.rs`: doc comments updated (module-level
+  "honesty note", `PathKind`'s variants, `SceneNode::Path::rect_px`'s
+  field doc) to stop claiming `PathKind::Ellipse` still uses the AABB —
+  it doesn't anymore.
+- **Tests**: removed the 2 old `RectPath`-ellipse discriminating tests,
+  added 3 new ones — `fill_quad_ellipse_paints_the_inscribed_ellipse_
+  not_the_bounding_rect`/`stroke_quad_ellipse_darkens_the_outline_but_
+  not_the_corner` (axis-aligned-quad regression cases, same assertions
+  as the removed tests) and
+  `fill_quad_ellipse_uses_the_quads_own_basis_not_its_aabb` (a diamond-
+  shaped — 45-degree-rotated square — quad's true inscribed ellipse is a
+  *smaller* circle than the one inscribed in its own AABB; asserted as a
+  concrete whole-buffer pixel divergence between the two renders, not a
+  hand-derived trig oracle — same posture as the sixteenth run's
+  `scene.rs` rotation test). `cargo test -p xenon-raster`: **20/20
+  green** (net +1 over the sixteenth run's 19: -2 removed, +3 added).
+  `cargo fmt -p xenon-raster` clean; `cargo clippy -p xenon-raster
+  --all-targets -- -D warnings` clean; `cargo build --workspace` clean.
+- **Visual verification**: a scratch-only (never committed) example
+  (`crates/xenon-raster/examples/scratch_rotated_ellipse.rs`, deleted
+  after use) rendered two ellipses side by side through the unmodified
+  public `render_scene_png_with_fills_and_kinds` entry point — one
+  unrotated, one the same shape rotated 30 degrees — and the PNG showed
+  the second as a genuinely tilted ellipse, not the old horizontal
+  inscribed-in-unrotated-AABB shape. (No real found `.pptx` file in
+  `Test_Examples/pptx` combines `prstGeom prst="ellipse"` with its own
+  `rot` attribute on the same shape — checked via a `perl` scan of every
+  `<p:sp>` block across the corpus before falling back to the synthetic
+  scratch proof; this is the same honest fallback posture the eleventh
+  run's real-file style-ref proof (later backfilled by the seventeenth
+  run's hand-built fixture) already established for a comparable gap.)
+- **Concurrency note**: `git status`/`git log --oneline -5` checked
+  before starting (the seventeenth run's commit, `303eef1`, had already
+  landed and merged `docs/PROGRESS.md` cleanly with no conflict against
+  this run's still-uncommitted `xenon-raster` edits) and again before
+  this write-up (still clean apart from the pre-existing, non-colliding
+  `xenon-model/examples/validate_pptx.rs` + `gen_synthetic_pptx.ps1`,
+  left untouched).
+
+## Done (previous iteration, 2026-07-27 seventeenth run — fill/style
 ## *inheritance* through the placeholder chain, LR-A1 step 3's fill/style
 ## property category, generalizing the geometry category's own matching
 ## machinery instead of writing a second, parallel lookup)
@@ -218,7 +266,7 @@
   run's brief named first), LR-REQ-23 (matching rule, reused not
   reimplemented).
 
-## Done (this iteration, 2026-07-27 sixteenth run — RN-REQ-16: true
+## Done (previous iteration, 2026-07-27 sixteenth run — RN-REQ-16: true
 ## rotated/flipped device-space quads instead of axis-aligned bounding
 ## boxes, closing the exact gap the fifteenth run's Next list named)
 - **Root cause**: `xenon_layout::scene::ResolvedShape::device_corners()`
@@ -1468,14 +1516,11 @@
      currently unresolved since backgrounds aren't shapes).
    - Text shaping (rustybuzz — needs its own dependency intake) + line
      breaking; the other 185 `prstGeom` presets + `custGeom` (App K
-     B.9's full evaluator — the twelfth run's ellipse is 2 of 187);
+     B.9's full evaluator — the twelfth run's ellipse is 2 of 187, both
+     now with full RN-REQ-16 rotation support as of the eighteenth run);
      gradient/pattern fill-style-list entries (currently recorded as
-     present-but-unresolved); `p:clrMapOvr`; true rotated *ellipse*
-     rendering — the sixteenth run gave `PathKind::Rect` its true
-     device-space quad (RN-REQ-16), but `PathKind::Ellipse` still uses
-     the unrotated AABB, so a rotated `prstGeom prst="ellipse"` still
-     renders as the ellipse inscribed in its *unrotated* bounding box;
-     the layout-type-conditional refinement on the placeholder body/
+     present-but-unresolved); `p:clrMapOvr`; the layout-type-conditional
+     refinement on the placeholder body/
      subTitle type-equivalence class; Picture placeholders (`Picture`
      has no `ph` field yet); the render-scale `k` knob (App K B.10/B.52,
      currently hardcoded to 1.0); a proper `p:sldIdLst`-order slide

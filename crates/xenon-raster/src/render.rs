@@ -7,7 +7,7 @@
 use xenon_layout::math::emu_to_px;
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
-use crate::backend::{QuadPath, RasterBackend, RectPath, Rgba8, TinySkiaBackend};
+use crate::backend::{QuadPath, RasterBackend, Rgba8, TinySkiaBackend};
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds, paint_order, PathKind, SceneNode};
 
@@ -64,14 +64,15 @@ fn render_scene_png_core(
     backend.begin(w, h, Rgba8::WHITE)?;
     for node in paint_order(&scene) {
         let SceneNode::Path {
-            rect_px,
-            quad_px,
-            src,
-            kind,
+            quad_px, src, kind, ..
         } = node
         else {
             continue; // no other node kind is ever built in this slice
         };
+        let Some(corners) = quad_f32(quad_px) else {
+            continue; // degenerate/out-of-range coordinates
+        };
+        let quad = QuadPath { corners };
         let fill = fills.iter().find(|(id, _)| *id == src.id).map(|&(_, f)| f);
         match kind {
             PathKind::Rect => {
@@ -80,32 +81,21 @@ fn render_scene_png_core(
                 // ancestor chain has quad_px == rect_px's four corners,
                 // so this renders identically to the old rect path in
                 // that (common) case and correctly slanted otherwise.
-                let Some(corners) = quad_f32(quad_px) else {
-                    continue; // degenerate/out-of-range coordinates
-                };
-                let quad = QuadPath { corners };
                 if let Some(fill) = fill {
                     backend.fill_quad(&quad, fill);
                 }
                 backend.stroke_quad(&quad, Rgba8::BLACK, 1.0);
             }
             PathKind::Ellipse => {
-                // Still the unrotated bounding-box ellipse (a documented,
-                // narrower gap than Rect's — see PathKind's doc comment).
-                let (x, y, cx, cy) = *rect_px;
-                let (Some(x), Some(y), Some(cx), Some(cy)) =
-                    (i64_to_f32(x), i64_to_f32(y), i64_to_f32(cx), i64_to_f32(cy))
-                else {
-                    continue;
-                };
-                if cx <= 0.0 || cy <= 0.0 {
-                    continue; // zero/negative extent: nothing to draw
-                }
-                let rect = RectPath { x, y, w: cx, h: cy };
+                // The ellipse inscribed in quad's true parallelogram
+                // (RN-REQ-16 extended to this preset) — an unrotated
+                // shape's quad equals its AABB corners, so this renders
+                // identically to the old bounding-box-only ellipse path
+                // in that (common) case and correctly slanted otherwise.
                 if let Some(fill) = fill {
-                    backend.fill_ellipse(&rect, fill);
+                    backend.fill_quad_ellipse(&quad, fill);
                 }
-                backend.stroke_ellipse(&rect, Rgba8::BLACK, 1.0);
+                backend.stroke_quad_ellipse(&quad, Rgba8::BLACK, 1.0);
             }
         }
     }

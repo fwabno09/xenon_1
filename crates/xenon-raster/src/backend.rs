@@ -114,18 +114,22 @@ pub trait RasterBackend {
     /// default width (`a:ln@w` absent/not-yet-modeled ⇒ 9525 EMU = 1px
     /// at scale 1.0, App K B.10's stroke-width table).
     fn stroke_path(&mut self, path: &RectPath, paint: Rgba8, width_px: f32);
-    /// Fill the ellipse inscribed in `path`'s bounding rectangle
-    /// (`prstGeom prst="ellipse"` — `crate::scene::PathKind::Ellipse`).
-    fn fill_ellipse(&mut self, path: &RectPath, paint: Rgba8);
-    /// Stroke the ellipse inscribed in `path`'s bounding rectangle, same
-    /// hairline-default posture as [`Self::stroke_path`].
-    fn stroke_ellipse(&mut self, path: &RectPath, paint: Rgba8, width_px: f32);
     /// Fill an arbitrary (typically rotated/flipped) quadrilateral —
     /// RN-REQ-16's true device-space corners rather than a bounding box.
     fn fill_quad(&mut self, quad: &QuadPath, paint: Rgba8);
     /// Stroke a quadrilateral's outline, same hairline-default posture
     /// as [`Self::stroke_path`].
     fn stroke_quad(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32);
+    /// Fill the ellipse inscribed in `quad`'s true (typically rotated/
+    /// flipped) parallelogram — `prstGeom prst="ellipse"`
+    /// (`crate::scene::PathKind::Ellipse`), RN-REQ-16 extended to this
+    /// preset: an axis-aligned `quad` gives exactly the old bounding-box
+    /// inscribed ellipse; a rotated one gives the true rotated ellipse,
+    /// not the ellipse inscribed in the rotated shape's *unrotated* AABB.
+    fn fill_quad_ellipse(&mut self, quad: &QuadPath, paint: Rgba8);
+    /// Stroke the ellipse inscribed in `quad`'s true parallelogram, same
+    /// hairline-default posture as [`Self::stroke_path`].
+    fn stroke_quad_ellipse(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32);
     /// RN-REQ-19 glyph compositing — no-op (no `GlyphRun` nodes exist).
     fn blit_glyphs(&mut self);
     /// RN-REQ-20 clip-stack push (`true`) / pop (`false`) — no-op (no
@@ -155,16 +159,15 @@ fn sk_rect(path: &RectPath) -> Option<Rect> {
 }
 
 impl TinySkiaBackend {
-    /// Shared fill body for [`RasterBackend::fill_path`]/`fill_ellipse`:
-    /// `push` builds the shape (`PathBuilder::push_rect` or
-    /// `push_oval`) from `path`'s bounding rectangle.
-    fn fill_shape(&mut self, path: &RectPath, paint: Rgba8, push: fn(&mut PathBuilder, Rect)) {
+    /// Shared fill body for [`RasterBackend::fill_path`]: an axis-aligned
+    /// rectangle from `path`'s bounds.
+    fn fill_shape(&mut self, path: &RectPath, paint: Rgba8) {
         let (Some(pixmap), Some(rect)) = (self.pixmap.as_mut(), sk_rect(path)) else {
             return;
         };
         let sk_paint = sk_paint(paint);
         let mut pb = PathBuilder::new();
-        push(&mut pb, rect);
+        pb.push_rect(rect);
         if let Some(sk_path) = pb.finish() {
             pixmap.fill_path(
                 &sk_path,
@@ -176,15 +179,9 @@ impl TinySkiaBackend {
         }
     }
 
-    /// Shared stroke body for [`RasterBackend::stroke_path`]/
-    /// `stroke_ellipse`; see [`Self::fill_shape`] for `push`.
-    fn stroke_shape(
-        &mut self,
-        path: &RectPath,
-        paint: Rgba8,
-        width_px: f32,
-        push: fn(&mut PathBuilder, Rect),
-    ) {
+    /// Shared stroke body for [`RasterBackend::stroke_path`]; see
+    /// [`Self::fill_shape`].
+    fn stroke_shape(&mut self, path: &RectPath, paint: Rgba8, width_px: f32) {
         let (Some(pixmap), Some(rect)) = (self.pixmap.as_mut(), sk_rect(path)) else {
             return;
         };
@@ -194,7 +191,7 @@ impl TinySkiaBackend {
             ..Stroke::default()
         };
         let mut pb = PathBuilder::new();
-        push(&mut pb, rect);
+        pb.push_rect(rect);
         if let Some(sk_path) = pb.finish() {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
@@ -211,6 +208,42 @@ fn quad_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
     pb.line_to(x3, y3);
     pb.close();
     pb.finish()
+}
+
+/// The affine map from the unit circle's local frame (`[-1,1]^2`, origin
+/// centered) to `quad`'s true device-space parallelogram: local `(-1,-1)
+/// -> corners[0]` (top-left), `(1,-1) -> corners[1]` (top-right), `(-1,1)
+/// -> corners[3]` (bottom-left) — the fourth corner (`corners[2]`,
+/// bottom-right) is implied by affine-ness, same as every other
+/// quadrilateral this crate builds (RN-REQ-16's corners always come from
+/// a true affine transform, never an independently-authored fourth
+/// point). Matches this project's own `Affine2Fx` convention exactly:
+/// `Transform::from_row(sx, ky, kx, sy, tx, ty)` maps `x' = sx*x + kx*y +
+/// tx`, `y' = ky*x + sy*y + ty` — the same `(a, b, c, d, e, f)` shape.
+fn quad_ellipse_transform(quad: &QuadPath) -> Transform {
+    let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
+    let (ax, ay) = ((trx - tlx) / 2.0, (try_ - tly) / 2.0);
+    let (cx, cy) = ((blx - tlx) / 2.0, (bly - tly) / 2.0);
+    let (ex, ey) = (tlx + ax + cx, tly + ay + cy);
+    Transform::from_row(ax, ay, cx, cy, ex, ey)
+}
+
+/// The ellipse inscribed in `quad`'s true parallelogram: a unit circle
+/// (Bezier-approximated by [`PathBuilder::push_oval`]) with
+/// [`quad_ellipse_transform`] applied to its control points — exact,
+/// not an approximation, since cubic Beziers are affine-invariant (the
+/// image of a Bezier curve under an affine map is exactly the Bezier
+/// curve of the mapped control points). The control points are
+/// transformed into device space *before* filling/stroking (rather than
+/// passing the transform to `fill_path`/`stroke_path` directly), so a
+/// hairline `width_px` stroke stays a constant device-pixel width
+/// regardless of the quad's aspect ratio — the same posture
+/// [`quad_path`]'s already-device-space corners give `fill_quad`/
+/// `stroke_quad`.
+fn quad_ellipse_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    pb.push_oval(Rect::from_xywh(-1.0, -1.0, 2.0, 2.0)?);
+    pb.finish()?.transform(quad_ellipse_transform(quad))
 }
 
 impl RasterBackend for TinySkiaBackend {
@@ -232,19 +265,11 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn fill_path(&mut self, path: &RectPath, paint: Rgba8) {
-        self.fill_shape(path, paint, PathBuilder::push_rect);
+        self.fill_shape(path, paint);
     }
 
     fn stroke_path(&mut self, path: &RectPath, paint: Rgba8, width_px: f32) {
-        self.stroke_shape(path, paint, width_px, PathBuilder::push_rect);
-    }
-
-    fn fill_ellipse(&mut self, path: &RectPath, paint: Rgba8) {
-        self.fill_shape(path, paint, PathBuilder::push_oval);
-    }
-
-    fn stroke_ellipse(&mut self, path: &RectPath, paint: Rgba8, width_px: f32) {
-        self.stroke_shape(path, paint, width_px, PathBuilder::push_oval);
+        self.stroke_shape(path, paint, width_px);
     }
 
     fn fill_quad(&mut self, quad: &QuadPath, paint: Rgba8) {
@@ -273,6 +298,36 @@ impl RasterBackend for TinySkiaBackend {
             ..Stroke::default()
         };
         if let Some(sk_path) = quad_path(quad) {
+            pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    fn fill_quad_ellipse(&mut self, quad: &QuadPath, paint: Rgba8) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        if let Some(sk_path) = quad_ellipse_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &sk_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn stroke_quad_ellipse(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        let stroke = Stroke {
+            width: width_px,
+            ..Stroke::default()
+        };
+        if let Some(sk_path) = quad_ellipse_path(quad) {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
     }
@@ -349,23 +404,20 @@ mod tests {
         assert!(has_non_white, "stroking should darken at least one pixel");
     }
 
-    /// The discriminating property that proves `fill_ellipse` paints an
-    /// actual ellipse, not just `fill_path` under a different name: the
-    /// bounding box's corner pixel must stay untouched (outside the
-    /// inscribed ellipse), while the center must be painted.
+    /// The discriminating property that proves `fill_quad_ellipse` paints
+    /// an actual ellipse, not just `fill_quad` under a different name:
+    /// the bounding box's corner pixel must stay untouched (outside the
+    /// inscribed ellipse), while the center must be painted. An
+    /// axis-aligned quad (corners == its own bounding rect) is this
+    /// method's regression case for the old bounding-box-only ellipse.
     #[test]
-    fn fill_ellipse_paints_the_inscribed_ellipse_not_the_bounding_rect() {
+    fn fill_quad_ellipse_paints_the_inscribed_ellipse_not_the_bounding_rect() {
         let mut backend = TinySkiaBackend::default();
         backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
-        backend.fill_ellipse(
-            &RectPath {
-                x: 0.0,
-                y: 0.0,
-                w: 20.0,
-                h: 20.0,
-            },
-            Rgba8::BLACK,
-        );
+        let axis_aligned = QuadPath {
+            corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)],
+        };
+        backend.fill_quad_ellipse(&axis_aligned, Rgba8::BLACK);
         let buf = backend.end().expect("end ok");
         let px = |x: u32, y: u32| -> [u8; 4] {
             let i = ((y * buf.width + x) * 4) as usize;
@@ -389,19 +441,13 @@ mod tests {
     }
 
     #[test]
-    fn stroke_ellipse_darkens_the_outline_but_not_the_corner() {
+    fn stroke_quad_ellipse_darkens_the_outline_but_not_the_corner() {
         let mut backend = TinySkiaBackend::default();
         backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
-        backend.stroke_ellipse(
-            &RectPath {
-                x: 1.0,
-                y: 1.0,
-                w: 18.0,
-                h: 18.0,
-            },
-            Rgba8::BLACK,
-            1.0,
-        );
+        let axis_aligned = QuadPath {
+            corners: [(1.0, 1.0), (19.0, 1.0), (19.0, 19.0), (1.0, 19.0)],
+        };
+        backend.stroke_quad_ellipse(&axis_aligned, Rgba8::BLACK, 1.0);
         let buf = backend.end().expect("end ok");
         let corner_i = 0usize;
         assert_eq!(
@@ -414,6 +460,46 @@ mod tests {
             .chunks_exact(4)
             .any(|p| p != [255, 255, 255, 255]);
         assert!(has_non_white, "stroking should darken at least one pixel");
+    }
+
+    /// The discriminating property that a *rotated* quad's inscribed
+    /// ellipse is genuinely driven by the quad's own (possibly slanted)
+    /// basis vectors, not by its axis-aligned bounding box (the gap
+    /// RN-REQ-16 closed for `Rect`, this test closes for `Ellipse`): a
+    /// diamond-shaped quad (a square rotated 45 degrees — both basis
+    /// vectors have nonzero x *and* y components, exercising the
+    /// transform's off-diagonal terms) has a true inscribed ellipse that
+    /// is a *smaller* circle than the one inscribed in its own AABB (the
+    /// diamond's corners touch the AABB's edge midpoints, but the
+    /// diamond's own sides cut well inside the AABB). Concrete pixel-
+    /// buffer divergence, not a hand-derived trig oracle — same posture
+    /// as `scene.rs`'s rotated-quad test.
+    #[test]
+    fn fill_quad_ellipse_uses_the_quads_own_basis_not_its_aabb() {
+        let diamond = QuadPath {
+            corners: [(4.0, 10.0), (10.0, 4.0), (16.0, 10.0), (10.0, 16.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_ellipse(&diamond, Rgba8::BLACK);
+        let buf_diamond = backend.end().expect("end ok");
+
+        // The diamond's own axis-aligned bounding box, as its own quad —
+        // what an AABB-only (pre-RN-REQ-16-for-ellipse) implementation
+        // would have painted for this shape.
+        let aabb = QuadPath {
+            corners: [(4.0, 4.0), (16.0, 4.0), (16.0, 16.0), (4.0, 16.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_ellipse(&aabb, Rgba8::BLACK);
+        let buf_aabb = backend.end().expect("end ok");
+
+        assert_ne!(
+            buf_diamond.pixels, buf_aabb.pixels,
+            "a rotated quad's inscribed ellipse must differ from the ellipse \
+             inscribed in its own unrotated bounding box"
+        );
     }
 
     /// The discriminating property for `fill_quad`: a diamond (a square
