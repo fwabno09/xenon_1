@@ -7,17 +7,45 @@
 - Phase: 0 (W2 in progress)
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-27 (rustc
   1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN** — `cargo test --workspace` 2026-07-27: **54 passed / 0
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-27: **66 passed / 0
   failed** (layer_check 3; xenon-opc container_read 9 + member_read 11 +
-  inflate_read 7; xenon-xml hardening 13 + rawtree 11).
+  inflate_read 7; xenon-xml hardening 13 + rawtree 11 + emit_children 12).
 - fmt: **GREEN** — `cargo fmt --check` exit 0.
 - clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
   warnings` exit 0, now WITH the hardened lint set (workspace [lints]
   table: forbid unsafe_code, deny clippy::unwrap_used/expect_used; tests
   opt out via explicit per-file allow headers).
 
-## Done (this iteration, 2026-07-27 — resumed after pause; both Abandoned
-## items redone from scratch as planned, then one Next item)
+## Done (this iteration, 2026-07-27 second run — Next item 1)
+- **`emit_children`, red-then-green** (`crates/xenon-xml/src/emit.rs`,
+  `tests/emit_children.rs`, 12 tests; red = E0432 with tests present,
+  impl absent): the App K B.5 normative two-stream merge with B.47's
+  anchor vocabulary (`Anchor::{AtStart, AfterTyped(u32), AtEnd}`), public
+  surface `UnknownChild`/`UnknownBag` (recorded order), `TypedChild`
+  trait (`ordinal: Option<u32>` — the "writer knows their serialized
+  identities" hook; `None` = mutation-created, never attracts anchors) +
+  `RawTypedChild`, and `emit_children` itself. Pinned by tests: the three
+  flush points; anchor degradation as an emit-time projection (nearest
+  surviving predecessor; no-predecessor case joins the start point;
+  anchors past every surviving ordinal land in B.47's tail bucket AFTER
+  the AtEnd entries — the spec's pinned tail order); the headline B.47
+  property (re-adding a deleted sibling restores baseline bytes exactly,
+  both middle and trailing deletion variants); B.5's "recurses, same
+  rule" via a nested TypedChild; totality on orphan/duplicate ordinals
+  (no panic/no error path — holds under the deny unwrap/expect lint
+  set); and the emit-side identity property: every element of every
+  checked-in 00_smoke part source re-emits its content region
+  byte-for-byte under all-typed / all-unknown / alternating projections
+  (the splice-identity suite's twin, other direction). Unknown-attribute
+  companion rule (typed attrs then unknown attrs, recorded order) is
+  documented in the module docs as the element writer's plain
+  concatenation — lands with the model-side writer (W4). The xml crate
+  now carries the full surface SPEC-02's crate reference names. REQ:
+  IO-REQ-7 (amended v1.7), SPEC-03 write path, App K B.5/B.47, IO-REQ-25
+  posture.
+
+## Done (previous iteration, 2026-07-27 — resumed after pause; both
+## Abandoned items redone from scratch as planned, then one Next item)
 - **xenon-xml RawTree, red-then-green** (`crates/xenon-xml/src/rawtree.rs`,
   `tests/rawtree.rs`, 11 tests; red = E0432 with tests present, impl
   absent): span-preserving parse over quick-xml (raw-event mode,
@@ -48,7 +76,7 @@
   gen_registry.py rerun — registry.csv content identical (no REQ IDs
   touched). REQ: ARCH-REQ-18/9.
 
-## Done (previous iteration, 2026-07-24 PM — loop paused by user mid-plan)
+## Done (earlier iteration, 2026-07-24 PM — loop paused by user mid-plan)
 - **W2 member access, red-then-green** (`crates/xenon-opc/src/container.rs`,
   `tests/member_read.rs`, 11 tests; red = E0432/E0599/E0560 with tests
   present, impl absent): local-header consultation (LH trusted for data
@@ -87,27 +115,25 @@
 - (nothing — iteration closed with the tree clean and green)
 
 ## Next (in order)
-1. `emit_children` (App K B.47, normative) in xenon-xml: the two-stream
-   anchor merge over RawTree spans (AtStart/AfterTyped/AtEnd, anchor
-   degradation to nearest surviving predecessor), red-then-green with the
-   B.47 property ("re-adding the sibling restores original positions").
-   This is the last xml-crate piece SPEC-02's crate reference names.
-2. UnknownBag capture + `Part.xml: OnceCell<RawTree>` lazy wiring
+1. UnknownBag capture + `Part.xml: OnceCell<RawTree>` lazy wiring
    (IO-REQ-13/16) — needs the xenon-opc Part/rels layer (IO-A1 rel graph,
    content-types map) or the start of xenon-model lift (W4); pick
-   whichever slice is smaller after reading SPEC-03 §IO-A1.
-3. CI verification: push to a GitHub remote (human action); ci.yml still
+   whichever slice is smaller after reading SPEC-03 §IO-A1. Note: the bag
+   types now live in `xenon_xml::emit` (`UnknownBag` stores materialized
+   bytes; capture hands it `RawTree::bytes(span)` — revisit only if the
+   SPEC-03 memory policy wants spans instead of copies).
+2. CI verification: push to a GitHub remote (human action); ci.yml still
    UNVERIFIED. Consider adding `cargo build --locked` intake-manifest
    cross-check job once cargo-deny is sanctioned.
-4. Vendor presetShapeDefinitions.xml + real hashes into specs/assets.lock
+3. Vendor presetShapeDefinitions.xml + real hashes into specs/assets.lock
    (needs its own network + licence sanction; pins still `pending`).
-5. W3 per plan: fixgen v0 in Rust replacing build_smoke_fixtures.ps1;
+4. W3 per plan: fixgen v0 in Rust replacing build_smoke_fixtures.ps1;
    04_bombs corpus family (generated-at-test bombs per SPEC-03's ZIP64
    fixture note) to hold the container-scale bomb rows.
-6. Remaining registry-discipline spec gaps from the flags below:
+5. Remaining registry-discipline spec gaps from the flags below:
    ARCH-REQ-1 edge-set placement of xenon-xml (flag a) and the SPEC-02
    internal naming drift (flags b/c) — spec-side edits, same discipline
-   as the B.1 amendment this iteration.
+   as the 2026-07-27 B.1 amendment.
 
 ## Blockers / flags for humans
 - **Spec gaps found while encoding the layer check** (spec-side fixes via
@@ -141,6 +167,8 @@
   manifests carry per-fixture validation status honestly. (Engine-side
   verification so far: inflate_read.rs proves container bytes == part
   sources; rawtree.rs proves every part source parses and splices
-  byte-identically. Neither is PowerPoint validation.)
+  byte-identically; emit_children.rs proves every element re-emits its
+  content region byte-for-byte under typed/unknown projections. None of
+  these is PowerPoint validation.)
 - Keynote (.key) request parked pending human decision — see
   `docs/decisions/keynote-request.md`.
