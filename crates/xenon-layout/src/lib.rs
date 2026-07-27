@@ -14,11 +14,16 @@
 //! implementations of the same LR-A6 algorithm at different fidelity
 //! (no-rotation vs. full); `affine`/`scene` is the one that discharges
 //! this iteration's brief in full — see `docs/PROGRESS.md` for why both
-//! landed side by side. Text shaping, style/theme resolution, autofit,
-//! and the preset-geometry evaluator are not yet implemented.
+//! landed side by side. [`scene::resolve_scene_with_chain`] adds
+//! placeholder position/size **inheritance** through a caller-supplied
+//! slideLayout/slideMaster chain (`xenon-core::render` drives the IO-A1
+//! rels navigation to find those parts). Text shaping, theme *color*/font
+//! resolution, autofit, and the preset-geometry evaluator are not yet
+//! implemented.
 #![forbid(unsafe_code)]
 
 pub mod affine;
 pub mod geometry;
 pub mod math;
+pub mod placeholder;
 pub mod scene;

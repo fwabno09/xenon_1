@@ -9,14 +9,18 @@
 //! not just the scale/translate half).
 //!
 //! Pure function of its input (LR-INV-1/4): no model mutation, no ambient
-//! state, no floats. A shape (or group) with `xfrm: None` has no resolved
-//! geometry — SPEC-01 §18's inherit/degenerate rule (placeholder
-//! inheritance through the master/layout chain is a future ticket, not
-//! this one): it is *skipped*, not placed at a fabricated origin, and a
-//! [`LayoutNote::MissingTransform`] records the fact for callers that want
-//! it (the "diagnosed or skipped, your call" instruction — this module
-//! does both). A group with no transform drops its entire subtree (there
-//! is no frame to place its children in).
+//! state, no floats. [`resolve_scene`] treats a shape (or group) with
+//! `xfrm: None` as having no resolved geometry (SPEC-01 §18's inherit/
+//! degenerate rule): it is *skipped*, not placed at a fabricated origin,
+//! and a [`LayoutNote::MissingTransform`] records the fact for callers
+//! that want it (the "diagnosed or skipped, your call" instruction — this
+//! module does both). A group with no transform drops its entire subtree
+//! (there is no frame to place its children in).
+//! [`resolve_scene_with_chain`] is the placeholder-aware sibling: a `p:sp`
+//! with a `p:ph` link and no own `a:xfrm` inherits one from a matching
+//! placeholder in the caller-supplied layout/master `ShapeTree`s instead
+//! of being skipped (position/size only — see its own doc comment for
+//! what is still out of scope).
 //!
 //! **Recorded limitation:** [`ResolvedShape::device_aabb`] returns the
 //! axis-aligned bounding box of the shape's four transformed corners. When
@@ -35,7 +39,7 @@ use crate::affine::{child_remap_transform, normalize_rot_60k, shape_local_transf
 // xenon-model, which the ARCH-REQ-1 edge set (layer_check.rs) does not
 // permit for xenon-raster (xenon-raster -> xenon-layout only).
 pub use xenon_model::object_id::ObjectId;
-use xenon_model::tree::{ShapeNode, ShapeTree, SpPr};
+use xenon_model::tree::{ShapeNode, ShapeTree, SpPr, Xfrm};
 
 /// One shape's fully resolved geometry: identity, the composed transform
 /// from its own local frame to slide-absolute EMU space, its own local
@@ -169,6 +173,138 @@ pub fn resolve_scene(tree: &ShapeTree, slide_w_emu: i64, slide_h_emu: i64) -> Re
     }
 }
 
+/// Resolve one slide part's scene the same way as [`resolve_scene`], but
+/// with placeholder xfrm **inheritance**: a `p:sp` with a `p:ph` link and
+/// no own `a:xfrm` looks up a matching placeholder in `layout`, then
+/// `master`, and — if found — inherits that placeholder's whole `a:xfrm`
+/// (off/ext/rot/flip together, per ECMA's whole-transform inheritance
+/// rule) instead of being skipped. Groups and pictures are unaffected
+/// (SPEC-01's P0 tree does not carry a `p:ph` link on `Picture` yet — a
+/// recorded gap, not silently covered here).
+///
+/// **Deliberately narrow, not SPEC-04's full resolution chain**: this
+/// inherits *position/size only*. Color, font, and style inheritance
+/// (theme/`clrMap`/`txStyles`) are unimplemented — a shape whose
+/// placeholder chain resolves a position still renders with no fill/text
+/// styling, same as every other shape in this raster slice.
+#[must_use]
+pub fn resolve_scene_with_chain(
+    slide: &ShapeTree,
+    layout: Option<&ShapeTree>,
+    master: Option<&ShapeTree>,
+    slide_w_emu: i64,
+    slide_h_emu: i64,
+) -> ResolvedScene {
+    let mut shapes = Vec::new();
+    let mut notes = Vec::new();
+    walk_with_chain(
+        &slide.shapes,
+        &Affine2Fx::IDENTITY,
+        layout,
+        master,
+        &mut shapes,
+        &mut notes,
+    );
+    ResolvedScene {
+        slide_w_emu,
+        slide_h_emu,
+        shapes,
+        notes,
+    }
+}
+
+fn walk_with_chain(
+    nodes: &[ShapeNode],
+    incoming: &Affine2Fx,
+    layout: Option<&ShapeTree>,
+    master: Option<&ShapeTree>,
+    out: &mut Vec<ResolvedShape>,
+    notes: &mut Vec<LayoutNote>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) => match sp_pr_xfrm(&s.sp_pr) {
+                Some(xfrm) => resolve_leaf_xfrm(s.id, xfrm, incoming, out),
+                None => match s
+                    .ph
+                    .as_ref()
+                    .and_then(|ph| crate::placeholder::resolve_placeholder_xfrm(ph, layout, master))
+                {
+                    Some((inherited, _level)) => resolve_leaf_xfrm(s.id, inherited, incoming, out),
+                    None => notes.push(LayoutNote::MissingTransform { object_id: s.id }),
+                },
+            },
+            ShapeNode::Picture(p) => resolve_leaf(p.id, &p.sp_pr, incoming, out, notes),
+            ShapeNode::Group(g) => {
+                let Some(xfrm) = sp_pr_xfrm(&g.grp_sp_pr) else {
+                    notes.push(LayoutNote::MissingTransform { object_id: g.id });
+                    continue;
+                };
+                let off = xfrm.off_emu();
+                let ext = xfrm.ext_emu();
+                let own_m = shape_local_transform(
+                    off.x,
+                    off.y,
+                    ext.cx,
+                    ext.cy,
+                    xfrm.rot_60kdeg,
+                    xfrm.flip_h,
+                    xfrm.flip_v,
+                );
+                let group_transform = incoming.compose(&own_m);
+                let ch_off = xfrm.ch_off.as_ref().map_or((0, 0), |p| (p.x, p.y));
+                let ch_ext = xfrm
+                    .ch_ext
+                    .as_ref()
+                    .map_or((ext.cx, ext.cy), |s| (s.cx, s.cy));
+                let (remap, deg) =
+                    child_remap_transform((off.x, off.y), (ext.cx, ext.cy), ch_off, ch_ext);
+                if deg.any() {
+                    notes.push(LayoutNote::DegenerateChildExtent {
+                        group_id: g.id,
+                        x: deg.x,
+                        y: deg.y,
+                    });
+                }
+                let children_incoming = group_transform.compose(&remap);
+                walk_with_chain(&g.children, &children_incoming, layout, master, out, notes);
+            }
+        }
+    }
+}
+
+/// Shared tail of [`resolve_leaf`]/the chain-aware path: build the local
+/// transform for one already-resolved `xfrm` (own or inherited) and push
+/// the resolved shape.
+fn resolve_leaf_xfrm(
+    id: ObjectId,
+    xfrm: &Xfrm,
+    incoming: &Affine2Fx,
+    out: &mut Vec<ResolvedShape>,
+) {
+    let off = xfrm.off_emu();
+    let ext = xfrm.ext_emu();
+    let own_m = shape_local_transform(
+        off.x,
+        off.y,
+        ext.cx,
+        ext.cy,
+        xfrm.rot_60kdeg,
+        xfrm.flip_h,
+        xfrm.flip_v,
+    );
+    let transform = incoming.compose(&own_m);
+    out.push(ResolvedShape {
+        id,
+        transform,
+        local_off: (off.x, off.y),
+        local_ext: (ext.cx, ext.cy),
+        rot_60kdeg: normalize_rot_60k(xfrm.rot_60kdeg),
+        flip_h: xfrm.flip_h,
+        flip_v: xfrm.flip_v,
+    });
+}
+
 fn walk(
     nodes: &[ShapeNode],
     incoming: &Affine2Fx,
@@ -225,31 +361,10 @@ fn resolve_leaf(
     out: &mut Vec<ResolvedShape>,
     notes: &mut Vec<LayoutNote>,
 ) {
-    let Some(xfrm) = sp_pr_xfrm(sp_pr) else {
-        notes.push(LayoutNote::MissingTransform { object_id: id });
-        return;
-    };
-    let off = xfrm.off_emu();
-    let ext = xfrm.ext_emu();
-    let own_m = shape_local_transform(
-        off.x,
-        off.y,
-        ext.cx,
-        ext.cy,
-        xfrm.rot_60kdeg,
-        xfrm.flip_h,
-        xfrm.flip_v,
-    );
-    let transform = incoming.compose(&own_m);
-    out.push(ResolvedShape {
-        id,
-        transform,
-        local_off: (off.x, off.y),
-        local_ext: (ext.cx, ext.cy),
-        rot_60kdeg: normalize_rot_60k(xfrm.rot_60kdeg),
-        flip_h: xfrm.flip_h,
-        flip_v: xfrm.flip_v,
-    });
+    match sp_pr_xfrm(sp_pr) {
+        Some(xfrm) => resolve_leaf_xfrm(id, xfrm, incoming, out),
+        None => notes.push(LayoutNote::MissingTransform { object_id: id }),
+    }
 }
 
 fn sp_pr_xfrm(sp_pr: &Option<SpPr>) -> Option<&xenon_model::tree::Xfrm> {
@@ -261,7 +376,7 @@ fn sp_pr_xfrm(sp_pr: &Option<SpPr>) -> Option<&xenon_model::tree::Xfrm> {
 mod tests {
     use super::*;
     use xenon_model::object_id::ObjectId;
-    use xenon_model::tree::{ChildRef, PointEl, Shape, SizeEl, UnknownBag, Xfrm};
+    use xenon_model::tree::{ChildRef, PhRef, PointEl, Shape, SizeEl, UnknownBag, Xfrm};
 
     fn at() -> ChildRef {
         ChildRef {
@@ -330,6 +445,42 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         })
+    }
+
+    fn shape_with_ph(
+        id_key: &str,
+        sp_xfrm: Option<Xfrm>,
+        ph_type: Option<&str>,
+        idx: Option<u32>,
+    ) -> ShapeNode {
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: Some(PhRef {
+                ph_type: ph_type.map(String::from),
+                idx,
+            }),
+            sp_pr: sp_xfrm.map(|xfrm| SpPr {
+                xfrm: Some(xfrm),
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    fn tree_of(shapes: Vec<ShapeNode>) -> ShapeTree {
+        ShapeTree {
+            shapes,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
     }
 
     #[test]
@@ -406,5 +557,164 @@ mod tests {
         let (min_x, min_y, max_x, max_y) = scene.shapes[0].device_aabb();
         assert_eq!(max_x - min_x, 200_000);
         assert_eq!(max_y - min_y, 400_000);
+    }
+
+    #[test]
+    fn placeholder_with_own_xfrm_ignores_the_chain() {
+        let slide = tree_of(vec![shape_with_ph(
+            "slide#1",
+            Some(xfrm(
+                Some((100, 200)),
+                Some((300, 400)),
+                None,
+                None,
+                0,
+                false,
+                false,
+            )),
+            Some("title"),
+            None,
+        )]);
+        let layout = tree_of(vec![shape_with_ph(
+            "layout#1",
+            Some(xfrm(
+                Some((999, 999)),
+                Some((999, 999)),
+                None,
+                None,
+                0,
+                false,
+                false,
+            )),
+            Some("title"),
+            None,
+        )]);
+        let scene = resolve_scene_with_chain(&slide, Some(&layout), None, 12_192_000, 6_858_000);
+        assert_eq!(scene.shapes[0].device_aabb(), (100, 200, 400, 600));
+    }
+
+    #[test]
+    fn placeholder_without_xfrm_inherits_from_matching_layout_placeholder_by_type_and_idx() {
+        let slide = tree_of(vec![shape_with_ph(
+            "slide#title",
+            None,
+            Some("title"),
+            Some(0),
+        )]);
+        let layout = tree_of(vec![
+            shape_with_ph(
+                "layout#body",
+                Some(xfrm(
+                    Some((0, 0)),
+                    Some((1, 1)),
+                    None,
+                    None,
+                    0,
+                    false,
+                    false,
+                )),
+                Some("body"),
+                Some(1),
+            ),
+            shape_with_ph(
+                "layout#title",
+                Some(xfrm(
+                    Some((457_200, 274_638)),
+                    Some((8_229_600, 1_143_000)),
+                    None,
+                    None,
+                    0,
+                    false,
+                    false,
+                )),
+                Some("title"),
+                Some(0),
+            ),
+        ]);
+        let scene = resolve_scene_with_chain(&slide, Some(&layout), None, 12_192_000, 6_858_000);
+        assert_eq!(scene.shapes.len(), 1);
+        assert!(scene.notes.is_empty());
+        assert_eq!(
+            scene.shapes[0].device_aabb(),
+            (457_200, 274_638, 457_200 + 8_229_600, 274_638 + 1_143_000)
+        );
+    }
+
+    #[test]
+    fn placeholder_falls_through_to_master_when_layout_has_no_match() {
+        let slide = tree_of(vec![shape_with_ph(
+            "slide#title",
+            None,
+            Some("title"),
+            None,
+        )]);
+        let layout = tree_of(vec![]); // no matching placeholder here
+        let master = tree_of(vec![shape_with_ph(
+            "master#title",
+            Some(xfrm(
+                Some((685_800, 457_200)),
+                Some((7_772_400, 1_143_000)),
+                None,
+                None,
+                0,
+                false,
+                false,
+            )),
+            Some("title"),
+            None,
+        )]);
+        let scene =
+            resolve_scene_with_chain(&slide, Some(&layout), Some(&master), 12_192_000, 6_858_000);
+        assert_eq!(scene.shapes.len(), 1);
+        assert_eq!(
+            scene.shapes[0].device_aabb(),
+            (685_800, 457_200, 685_800 + 7_772_400, 457_200 + 1_143_000)
+        );
+    }
+
+    #[test]
+    fn placeholder_with_no_chain_match_anywhere_is_skipped_and_noted() {
+        let slide = tree_of(vec![shape_with_ph(
+            "slide#orphan",
+            None,
+            Some("title"),
+            None,
+        )]);
+        let layout = tree_of(vec![]);
+        let scene = resolve_scene_with_chain(&slide, Some(&layout), None, 12_192_000, 6_858_000);
+        assert!(scene.shapes.is_empty());
+        assert_eq!(
+            scene.notes,
+            vec![LayoutNote::MissingTransform {
+                object_id: ObjectId::from_key("slide#orphan")
+            }]
+        );
+    }
+
+    #[test]
+    fn non_placeholder_shape_without_xfrm_is_unaffected_by_chain_presence() {
+        let slide = tree_of(vec![shape("slide#plain", None)]);
+        let layout = tree_of(vec![shape_with_ph(
+            "layout#title",
+            Some(xfrm(
+                Some((1, 1)),
+                Some((1, 1)),
+                None,
+                None,
+                0,
+                false,
+                false,
+            )),
+            Some("title"),
+            None,
+        )]);
+        let scene = resolve_scene_with_chain(&slide, Some(&layout), None, 12_192_000, 6_858_000);
+        assert!(scene.shapes.is_empty());
+        assert_eq!(
+            scene.notes,
+            vec![LayoutNote::MissingTransform {
+                object_id: ObjectId::from_key("slide#plain")
+            }]
+        );
     }
 }

@@ -9,7 +9,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use xenon_core::render::{render_slide_png, resolve_slide_scene, slide_part_names};
+use xenon_core::render::{
+    render_slide_png, render_slide_png_with_chain, resolve_slide_scene,
+    resolve_slide_scene_with_chain, slide_part_names,
+};
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
@@ -137,7 +140,12 @@ fn three_slides_has_exactly_three_slide_parts() {
 // ---------------------------------------------------------------------
 
 #[test]
-fn one_title_renders_blank_because_its_title_has_no_xfrm() {
+fn one_title_via_the_simple_path_still_renders_blank_by_design() {
+    // resolve_slide_scene/render_slide_png never look at the layout/master
+    // chain (LR-INV-1: pure function of the slide's own shape tree only) --
+    // this is the documented, unchanged behavior of the *simple* path, not
+    // an unfixed gap: resolve_slide_scene_with_chain (below) is where the
+    // fix lives.
     let bytes = corpus_pptx("one-title.pptx");
     let package = open_package(&bytes);
     let names = slide_part_names(&package);
@@ -145,7 +153,7 @@ fn one_title_renders_blank_because_its_title_has_no_xfrm() {
     let resolved = resolve_slide_scene(&bytes, &names[0]).expect("resolves");
     assert!(
         resolved.shapes.is_empty(),
-        "the title placeholder has no a:xfrm (inherits from the layout, unimplemented) -> 0 resolved shapes"
+        "the title placeholder has no own a:xfrm and the simple path does not inherit"
     );
     let png_bytes = render_slide_png(&bytes, &names[0]).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
@@ -153,6 +161,38 @@ fn one_title_renders_blank_because_its_title_has_no_xfrm() {
     assert!(
         all_pixels_white(&pixels),
         "no resolved shapes -> a blank white canvas"
+    );
+}
+
+/// The chain-aware fix: one-title.pptx's title placeholder has no own
+/// `a:xfrm`, but its slideLayout1.xml declares one for the matching
+/// `p:ph type="title"` shape (off 914400,457200 ext 10363200,1143000,
+/// hand-verified against `tools/fixture-src/00_smoke/one-title/ppt/
+/// slideLayouts/slideLayout1.xml`) -- `resolve_slide_scene_with_chain`
+/// must inherit exactly that box, and the rendered PNG must be non-blank.
+#[test]
+fn one_title_via_the_chain_aware_path_inherits_its_layout_placeholder_position() {
+    let bytes = corpus_pptx("one-title.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let resolved = resolve_slide_scene_with_chain(&bytes, &names[0]).expect("resolves");
+    assert_eq!(
+        resolved.shapes.len(),
+        1,
+        "the title placeholder should now inherit a position from its slideLayout"
+    );
+    let (min_x, min_y, max_x, max_y) = resolved.shapes[0].device_aabb();
+    assert_eq!((min_x, min_y), (914_400, 457_200));
+    assert_eq!((max_x - min_x, max_y - min_y), (10_363_200, 1_143_000));
+
+    let png_bytes = render_slide_png_with_chain(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+    assert!(
+        !all_pixels_white(&pixels),
+        "the inherited placeholder box should paint a visible outline"
     );
 }
 
