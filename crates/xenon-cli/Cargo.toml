@@ -8,3 +8,6 @@ publish.workspace = true
 [[bin]]
 name = "xenon"
 path = "src/main.rs"
+
+[lints]
+workspace = true

@@ -20,6 +20,7 @@
 //!   model -> xml (RawTree/UnknownBag + part writers live above opc, which
 //!   itself "has no XML knowledge" per SPEC-02). Widening this needs a spec
 //!   amendment through the registry discipline, not an edit here.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
 use std::path::PathBuf;

@@ -11,3 +11,6 @@ publish.workspace = true
 # (quick-xml's default feature set is empty; encoding/serialize/async stay
 # off — UTF-8 only per IO-REQ-25).
 quick-xml = { workspace = true }
+
+[lints]
+workspace = true

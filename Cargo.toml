@@ -20,6 +20,19 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 
+# SPEC-02/21 lint policy (ARCH-REQ-17c): every workspace crate opts in via
+# `[lints] workspace = true`. unwrap/expect are denied in crate code; test
+# files are the sanctioned allow zone and carry explicit
+# `#![allow(clippy::unwrap_used, clippy::expect_used)]` headers (visible,
+# greppable opt-outs). Determinism bans (HashMap/HashSet/SystemTime::now)
+# stay in clippy.toml as disallowed_types/disallowed_methods.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
 # ARCH-REQ-18 locked crate manifest: exact pins only, mirrored with
 # checksums and licence records in specs/dependencies-v0.1.toml. Additions
 # require an intake-scored change request under docs/decisions/ (see

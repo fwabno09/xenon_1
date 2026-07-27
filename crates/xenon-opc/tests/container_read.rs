@@ -8,6 +8,7 @@
 //! builder's pinned entry order: [Content_Types].xml, _rels/.rels, then
 //! ordinal path sort (tools/build_smoke_fixtures.ps1, mirroring the SPEC-03
 //! writer-pin table where a zip tool can).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

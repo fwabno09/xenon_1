@@ -4,6 +4,7 @@
 //! into corpus/00_smoke by tools/build_smoke_fixtures.ps1) passes the guard.
 //! Red side: DTD machinery, non-built-in entities, and each SEC-REQ-2
 //! ceiling, at its boundary where cheap.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
 use std::path::PathBuf;
