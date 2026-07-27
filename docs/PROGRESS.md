@@ -4,32 +4,100 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
-- Phase: 0/1 boundary — raster v0's first vertical slice is now a real,
-  if narrow, end-to-end path: real `.pptx` bytes -> resolved geometry
-  (rotation/flip included, App K B.6 in full) -> a rasterized PNG on
-  disk, verified against both synthetic (00_smoke) and real-world
-  (Test_Examples/pptx) decks. Still ahead before this is a real
-  renderer: theme/style resolution, text shaping/autofit, the
-  preset-geometry evaluator (187 shapes, App K B.9 — every `Path` today
-  is literally a bounding rectangle), fills/colors, placeholder-chain
-  geometry inheritance (shapes with no `a:xfrm` still resolve to nothing
-  rather than inheriting from layout/master), and the render-scale `k`
-  knob (hardcoded to 1.0).
+- Phase: 0/1 boundary — placeholders now inherit position/size through
+  the slideLayout/slideMaster chain (LR-A1 step 3), fixing the
+  blank-title-placeholder gap the seventh run flagged. Still ahead
+  before this is a real renderer: theme/style/font resolution (LR-A1's
+  other property categories — color/fill/text still render as nothing),
+  text shaping/autofit, the preset-geometry evaluator (187 shapes, App K
+  B.9 — every `Path` today is literally a bounding rectangle), the
+  layout-type-conditional refinement on placeholder type-equivalence,
+  Picture placeholders (no `ph` field on the `Picture` model type yet),
+  and the render-scale `k` knob (hardcoded to 1.0).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-27 (rustc
   1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (seventh run):
-  **172 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (eighth run):
+  **187 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
   member_read 11 + inflate_read 7 + roundtrip_write 3; xenon-xml
   hardening 13 + rawtree 11 + emit_children 12 + text_decode 4;
   xenon-model capture 8 + package_read 21 + rel_graph 14 + lift_p0 18;
-  xenon-layout math 8 + geometry 3 + affine 8 + scene 3 = 18;
-  xenon-raster raster 3 + backend 3 + scene 2 + render 3 = 11;
-  xenon-core lib (presentation) 1 + layer_check 3 + render_e2e 8 = 12).
+  xenon-layout math 8 + geometry 3 + affine 8 + scene 8 + placeholder
+  10 = 37; xenon-raster raster 3 + backend 3 + scene 2 + render 3 = 11;
+  xenon-core lib (presentation) 1 + layer_check 3 + render_e2e 9 = 13).
 - fmt: **GREEN** — `cargo fmt --check` exit 0.
 - clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
   warnings` exit 0 under the hardened workspace [lints] set.
 
-## Done (this iteration, 2026-07-27 seventh run — rendering pipeline
+## Done (this iteration, 2026-07-27 eighth run — placeholder xfrm
+## inheritance through the slideLayout/slideMaster chain)
+- **Another concurrency note, read first**: partway through this run, a
+  second concurrently-running instance of this same loop had already
+  independently created `crates/xenon-layout/src/placeholder.rs` — a
+  more spec-faithful implementation of the LR-REQ-23 matching rule than
+  the inline matching this run had just written into `scene.rs`
+  (idx-first with type *ignored* once idx matches; idx present but
+  unmatched is an orphan, never a fallback to type matching — this run's
+  first draft got that asymmetry wrong, would have incorrectly fallen
+  back to type matching). Rather than keep two competing
+  implementations side by side (the seventh run's approach, for two
+  independently-scoped features), this run's own matching logic was
+  deleted and `scene.rs` now calls the other instance's
+  `placeholder::resolve_placeholder_xfrm` directly — verified by re-
+  running the full test suite after the swap (still 187 green, no
+  regressions). Worth repeating from the seventh run's note: check
+  `git status`/`git log` before assuming an unexplained file is damage.
+- **`xenon_layout::placeholder::resolve_placeholder_xfrm`** (landed by
+  the concurrent instance noted above; adopted, not rewritten):
+  implements SPEC-04's normative placeholder-matching table precisely —
+  rule 1 (same `idx` on both sides is the primary key, type ignored);
+  rules 2/3 (no `idx` on the querying `p:ph`: type-equivalence classes
+  `{title,ctrTitle}`/`{body,subTitle}` only, `{dt}`/`{ftr}`/`{sldNum}`
+  exact); rule 4 (no match: orphan, chain skips to the next level). A
+  matched placeholder with no `a:xfrm` of its own also skips to the next
+  level ("skip missing level", the edge-case table's own wording). Ten
+  tests including the exact idx-vs-type disambiguation the asymmetry
+  requires (`idx_match_wins_even_when_type_disagrees`,
+  `idx_present_but_unmatched_is_an_orphan_not_a_type_fallback`).
+  **Documented narrowing**: the table's "subTitle (as body when under a
+  title layout)" qualifier is layout-type-conditional; this function has
+  no access to the layout's own type and treats body/subTitle as
+  unconditionally equivalent. REQ: SPEC-04 LR-A1 step 3, LR-REQ-23.
+- **`xenon_layout::scene::resolve_scene_with_chain`** (`crates/
+  xenon-layout/src/scene.rs`, 5 new tests): the placeholder-aware
+  sibling of `resolve_scene` — a `p:sp` with a `p:ph` link and no own
+  `a:xfrm` now calls `placeholder::resolve_placeholder_xfrm` against the
+  caller-supplied layout/master `ShapeTree`s instead of being skipped.
+  Groups/pictures unaffected (no `p:ph` on the `Picture` model type
+  yet — recorded gap). `resolve_scene` itself is unchanged and still
+  skips unconditionally (LR-INV-1 pure-function callers that don't have
+  a layout/master chain available keep the old, correct-for-them
+  behavior).
+- **`xenon_core::render::{resolve_slide_scene_with_chain,
+  render_slide_png_with_chain}`** (`crates/xenon-core/src/render.rs`):
+  IO-A1 rels navigation (`find_rel_target`, matching the `/slideLayout`
+  and `/slideMaster` relationship-type suffix — Transitional/Strict-
+  agnostic, same posture as `xenon-model::package`'s A14 role table)
+  finds and best-effort-lifts (`try_lift_named_part`: `None` on any
+  failure, never propagated — a broken layout/master must degrade the
+  chain, not fail the render) the slide's layout and the layout's
+  master, then drives `resolve_scene_with_chain`. `render_slide_png`/
+  `resolve_slide_scene` (the simple path) are untouched.
+- **Proven end-to-end on the exact fixture that used to render blank**:
+  `corpus/00_smoke/one-title.pptx`'s title placeholder has no own
+  `a:xfrm`; `resolve_slide_scene_with_chain` now inherits
+  `slideLayout1.xml`'s title box (off 914400,457200 ext 10363200,
+  1143000 — hand-verified against `tools/fixture-src/00_smoke/
+  one-title/ppt/slideLayouts/slideLayout1.xml`) and the rendered PNG is
+  now non-blank (a real outlined box where there used to be nothing).
+  The old test pinning the blank-canvas behavior was kept, not deleted —
+  renamed to `one_title_via_the_simple_path_still_renders_blank_by_design`
+  to document that the *simple*, non-chain-aware path correctly still
+  skips (LR-INV-1), with a new
+  `one_title_via_the_chain_aware_path_inherits_its_layout_placeholder_position`
+  test proving the fix on the chain-aware path.
+- REQ: SPEC-04 LR-A1 step 3, LR-REQ-23, LR-INV-1, IO-A1.
+
+## Done (previous iteration, 2026-07-27 seventh run — rendering pipeline
 ## continued: rotation/flip, the RasterBackend trait, a retained scene
 ## graph, and the first real end-to-end wiring + tests)
 - **Concurrency note, read first**: this run started from a tree that a
@@ -562,25 +630,27 @@
 - (nothing — iteration closed with the tree clean and green)
 
 ## Next (in order)
-1. **Rendering pipeline, continued** (landed across the sixth and seventh
-   runs: round_emu, two geometry-resolution implementations — no-rotation
-   and the full B.6 affine with rotation/flip — a retained scene graph,
-   the `RasterBackend` trait, and real end-to-end wiring + tests against
-   both synthetic and real-world `.pptx` files; see above for both runs'
-   detail). Read SPEC-04 (layout resolution) and SPEC-05 (scene graph/
-   raster) in full before the next slice. Candidates, roughly plan-ordered
-   (plan/plan.tex wk7-12): style/theme resolution + placeholder chain
-   (unblocks real xfrm inheritance instead of skipping unplaceable
-   shapes — this is *the* highest-value next step: it's why `one-title.
-   pptx` and `python-pptx_test_slides.pptx`'s title placeholders both
-   render blank today); text shaping (rustybuzz — needs its own
-   dependency intake) + line breaking; the preset-geometry evaluator (187
-   shapes, App K B.9) to replace bounding-box-only rendering; fills/
-   colors from `p:spPr`; drawing true rotated quads instead of AABBs in
-   `xenon-raster` (layout already resolves the true corners via
-   `Affine2Fx`; raster's scene-graph `Path` kind needs a non-axis-aligned
-   variant, or `Group` needs a real per-shape rotation transform, to stop
-   over-covering); the render-scale `k` knob (App K B.10/B.52, currently
+1. **Rendering pipeline, continued** (landed across the sixth, seventh,
+   and eighth runs: round_emu, two geometry-resolution implementations,
+   a retained scene graph, the `RasterBackend` trait, real end-to-end
+   wiring, and now placeholder xfrm inheritance through the layout/
+   master chain — see above for each run's detail). Read SPEC-04 (layout
+   resolution) and SPEC-05 (scene graph/raster) in full before the next
+   slice. Candidates, roughly plan-ordered (plan/plan.tex wk7-12): theme/
+   style/font resolution (LR-A1's *other* property categories — color/
+   fill/text render as nothing today even where geometry now resolves;
+   this is probably the next highest-value step, since a rendered box
+   with no text/fill still looks broken to a human); text shaping
+   (rustybuzz — needs its own dependency intake) + line breaking; the
+   preset-geometry evaluator (187 shapes, App K B.9) to replace
+   bounding-box-only rendering; fills/colors from `p:spPr`; drawing true
+   rotated quads instead of AABBs in `xenon-raster` (layout already
+   resolves the true corners via `Affine2Fx`; raster's scene-graph
+   `Path` kind needs a non-axis-aligned variant, or `Group` needs a real
+   per-shape rotation transform, to stop over-covering); the
+   layout-type-conditional refinement on the placeholder body/subTitle
+   type-equivalence class; Picture placeholders (`Picture` has no `ph`
+   field yet); the render-scale `k` knob (App K B.10/B.52, currently
    hardcoded to 1.0); a proper `p:sldIdLst`-order slide enumeration
    (xenon-model doesn't model `p:presentation` yet — `xenon-core::
    presentation`/`slide_part_names` are stopgaps, flagged in-code).
