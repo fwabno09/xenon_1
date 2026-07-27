@@ -4,37 +4,103 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
-- Phase: 0/1 boundary — placeholders now inherit position/size through
-  the slideLayout/slideMaster chain (LR-A1 step 3), fixing the
-  blank-title-placeholder gap the seventh run flagged, and the fix is
-  now wired into the one path a human actually runs
-  (`examples/render_slide.rs` uses `render_slide_png_with_chain`, ninth
-  run). Still ahead before this is a real renderer: theme/style/font
-  resolution (LR-A1's other property categories — color/fill/text still
-  render as nothing), text shaping/autofit, the preset-geometry
-  evaluator (187 shapes, App K B.9 — every `Path` today is literally a
-  bounding rectangle), the layout-type-conditional refinement on
-  placeholder type-equivalence, Picture placeholders (no `ph` field on
-  the `Picture` model type yet), and the render-scale `k` knob
-  (hardcoded to 1.0).
+- Phase: 0/1 boundary — shapes with a direct `p:spPr/a:solidFill` now
+  render in actual color: theme `a:clrScheme` + master `p:clrMap` +
+  `a:schemeClr`/`a:srgbClr` resolution, painted as a real fill under
+  each shape's outline. First non-monochrome pixels out of the engine.
+  Still ahead before this is a real renderer: fill/style *inheritance*
+  through the placeholder chain (a placeholder's own fill, if it has
+  none, does not yet pull from its layout/master — only geometry does);
+  `p:style`'s `a:fillRef`/`a:lnRef` style-matrix references (most real-
+  world decks' shapes fill this way, not via a direct `a:solidFill` —
+  none of the Test_Examples/pptx sample set happened to have a direct
+  one, so this run's proof fixture is hand-built, not a found-in-the-
+  wild file); `clrMapOvr`; gradient/pattern/picture fills; text shaping/
+  autofit; the preset-geometry evaluator (187 shapes, App K B.9 — every
+  `Path` is still literally a bounding rectangle); the
+  layout-type-conditional placeholder type-equivalence refinement;
+  Picture placeholders; the render-scale `k` knob (hardcoded to 1.0).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-27 (rustc
   1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (ninth run):
-  **188 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
+- Tests: **GREEN** — `cargo test --workspace` 2026-07-27 (tenth run):
+  **202 passed / 0 failed** (layer_check 3; xenon-opc container_read 9 +
   member_read 11 + inflate_read 7 + roundtrip_write 3; xenon-xml
   hardening 13 + rawtree 11 + emit_children 12 + text_decode 4;
   xenon-model capture 8 + package_read 21 + rel_graph 14 + lift_p0 18;
   xenon-layout math 8 + geometry 3 + affine 8 + scene 8 + placeholder
-  10 = 37; xenon-raster raster 3 + backend 3 + scene 2 + render 3 = 11;
-  xenon-core lib (presentation) 1 + layer_check 3 + render_e2e 10 = 14).
-- fmt: **GREEN** — `cargo fmt --check` exit 0 (after `cargo fmt`; the
-  ninth run's new test needed one reflow).
+  10 = 37; xenon-raster raster 3 + backend 3 + scene 2 + render 5 = 13;
+  xenon-core lib (theme 12 + presentation 1) + layer_check 3 +
+  render_e2e 12 = 28).
+- fmt: **GREEN** — `cargo fmt --check` exit 0.
 - clippy: **GREEN** — `cargo clippy --workspace --all-targets -- -D
-  warnings` exit 0 under the hardened workspace [lints] set (re-verified
-  after a `cargo clean -p xenon-core -p xenon-layout` to force a real
-  recheck, not a cached no-op).
+  warnings` exit 0 under the hardened workspace [lints] set.
 
-## Done (this iteration, 2026-07-27 ninth run — closing out the
+## Done (this iteration, 2026-07-27 tenth run — theme color scheme +
+## clrMap + solid-fill resolution, wired into a real raster fill paint)
+- **`xenon_core::theme`** (`crates/xenon-core/src/theme.rs`, new
+  module, 12 tests): `read_color_scheme` walks a parsed theme part's
+  `a:clrScheme` for its twelve named rows (`a:srgbClr@val` direct,
+  `a:sysClr@lastClr` fallback — no live system-color source, same
+  posture as every other headless reader of `sysClr`); `read_clr_map`
+  reads a master's `p:clrMap` element (not attributes on the root — a
+  real element, `<p:clrMap .../>`, a detail worth getting right);
+  `resolve_scheme_color_name` implements the two-tier `a:schemeClr@val`
+  resolution ECMA actually specifies: `bg1`/`tx1`/`bg2`/`tx2` **and**
+  `accent1-6`/`hlink`/`folHlink` all route through `clrMap` first (they
+  share the clrMap attribute list), while only `dk1`/`lt1`/`dk2`/`lt2`
+  resolve directly from the scheme with no map involved — a distinction
+  the test suite pins explicitly
+  (`resolve_scheme_color_name_routes_accent_through_the_map_not_directly`
+  vs. `..._resolves_direct_only_slot_names_without_the_map`) after an
+  initial test-writing mistake (not a logic bug — see the commit) nearly
+  went unnoticed. `shape_solid_fill` scans a shape's already-captured
+  `p:spPr` `UnknownBag` for the one entry whose local element name is
+  `solidFill` (never a substring scan across unrelated bag entries — a
+  dedicated test, `shape_solid_fill_ignores_unrelated_bag_entries`, pins
+  that an `a:ln`'s own nested `a:solidFill` is not mistaken for the
+  shape's). `resolve_slide_fills` walks a lifted `ShapeTree` (descending
+  into groups, unlike the raster consumer) producing `(ObjectId, Rgb)`
+  pairs. REQ: SPEC-04 LR-A1 step 3 (color category).
+- **`xenon_raster::render::render_scene_png_with_fills`**
+  (`crates/xenon-raster/src/render.rs`, 2 new tests via the existing
+  suite's growth): the fill-aware sibling of `render_scene_png` —
+  `RasterBackend::fill_path` (RN-REQ-18, declared since the seventh run
+  but never called until now) paints under each shape's stroke when the
+  caller supplies a `(ObjectId, Rgba8)` table; a linear scan against it
+  (no `HashMap`, App K B.2) per shape. `render_scene_png` itself is now
+  a one-line wrapper calling this with an empty fill table — behavior-
+  identical, no regression.
+- **`xenon_core::render::{resolve_slide_scene_with_theme,
+  render_slide_png_with_theme}`**: the theme-aware tier above
+  `_with_chain` — finds the slide's layout, the layout's master, and
+  (new) the master's theme, all via the same best-effort IO-A1
+  navigation as the placeholder chain; reads the master's `clrMap` and
+  the theme's color scheme; resolves every top-level/group-nested
+  shape's own solid fill; renders with `render_scene_png_with_fills`.
+  Degrades gracefully to zero fills (outline-only, identical to
+  `_with_chain`) when the theme or clrMap can't be found or parsed —
+  never an error, same posture as every other best-effort link in this
+  chain.
+- **Proven end-to-end, hand-built fixture** (`crates/xenon-core/tests/
+  render_e2e.rs`, 2 new tests): a minimal but complete package (real
+  Content_Types, rels chain, `p:clrMap`, full 12-slot `a:clrScheme`)
+  with one shape filled `a:schemeClr val="accent1"` — the rendered PNG's
+  center pixel is exactly the theme's accent1 RGB, proving the full
+  chain from raw XML through raster paint. A second test pins that
+  `render_slide_png`/`render_slide_png_with_chain` are genuinely
+  unaffected (center pixel stays white) — the fill-aware tier is
+  additive, not a silent behavior change to the existing paths.
+  **Honesty note**: this fixture is hand-built, not a found real-world
+  file — a scan of every 00_smoke and Test_Examples/pptx sample turned
+  up zero shapes with a *direct* `p:spPr/a:solidFill`; real decks
+  (confirmed: `poi_shapes.pptx`, `poi_themes.pptx`) fill via `p:style`'s
+  `a:fillRef` style-matrix reference instead, which this run does not
+  resolve — flagged above as the natural next step, not silently
+  covered.
+- REQ: SPEC-04 LR-A1 step 3 (color), RN-REQ-18 (`fill_path` now
+  reachable), App K B.2 (no `HashMap`).
+
+## Done (previous iteration, 2026-07-27 ninth run — closing out the
 ## placeholder-chain ticket: wiring the fix into the actually-run path,
 ## plus real-world-fixture with-chain verification)
 - **Third concurrency note, read first**: this run started mid-race with
@@ -715,31 +781,34 @@
 
 ## Next (in order)
 1. **Rendering pipeline, continued** (landed across the sixth through
-   ninth runs: round_emu, two geometry-resolution implementations, a
+   tenth runs: round_emu, geometry resolution + full B.6 affine, a
    retained scene graph, the `RasterBackend` trait, real end-to-end
    wiring, placeholder xfrm inheritance through the layout/master chain,
-   and (ninth run) wiring that fix into the example a human actually
-   runs plus with-chain verification against the real-world fixture —
-   see above for each run's detail). Read SPEC-04 (layout resolution)
-   and SPEC-05 (scene graph/raster) in full before the next slice.
-   Candidates, roughly plan-ordered (plan/plan.tex wk7-12): theme/
-   style/font resolution (LR-A1's *other* property categories — color/
-   fill/text render as nothing today even where geometry now resolves;
-   this is probably the next highest-value step, since a rendered box
-   with no text/fill still looks broken to a human); text shaping
-   (rustybuzz — needs its own dependency intake) + line breaking; the
-   preset-geometry evaluator (187 shapes, App K B.9) to replace
-   bounding-box-only rendering; fills/colors from `p:spPr`; drawing true
-   rotated quads instead of AABBs in `xenon-raster` (layout already
-   resolves the true corners via `Affine2Fx`; raster's scene-graph
-   `Path` kind needs a non-axis-aligned variant, or `Group` needs a real
-   per-shape rotation transform, to stop over-covering); the
-   layout-type-conditional refinement on the placeholder body/subTitle
-   type-equivalence class; Picture placeholders (`Picture` has no `ph`
-   field yet); the render-scale `k` knob (App K B.10/B.52, currently
-   hardcoded to 1.0); a proper `p:sldIdLst`-order slide enumeration
-   (xenon-model doesn't model `p:presentation` yet — `xenon-core::
-   presentation`/`slide_part_names` are stopgaps, flagged in-code).
+   and (tenth run) theme color scheme + clrMap + direct solid-fill
+   resolution painted as real fills — see above for each run's detail).
+   Read SPEC-04 (layout resolution) and SPEC-05 (scene graph/raster) in
+   full before the next slice. Candidates, roughly plan-ordered
+   (plan/plan.tex wk7-12): **`p:style`'s `a:fillRef`/`a:lnRef` style-
+   matrix resolution** — the tenth run found that real-world decks
+   overwhelmingly fill shapes this way, not via a direct `p:spPr/
+   a:solidFill`, so the fill resolution just landed does not yet paint
+   any *found* real file, only a hand-built proof fixture; likely the
+   actual highest-value next step now, ahead of the others below. Also:
+   text shaping (rustybuzz — needs its own dependency intake) + line
+   breaking; the preset-geometry evaluator (187 shapes, App K B.9) to
+   replace bounding-box-only rendering; fill/style *inheritance* through
+   the placeholder chain (geometry inherits, fill does not yet); `p:
+   clrMapOvr`; gradient/pattern/picture fills; drawing true rotated
+   quads instead of AABBs in `xenon-raster` (layout already resolves the
+   true corners via `Affine2Fx`; raster's scene-graph `Path` kind needs
+   a non-axis-aligned variant, or `Group` needs a real per-shape
+   rotation transform, to stop over-covering); the layout-type-
+   conditional refinement on the placeholder body/subTitle type-
+   equivalence class; Picture placeholders (`Picture` has no `ph` field
+   yet); the render-scale `k` knob (App K B.10/B.52, currently hardcoded
+   to 1.0); a proper `p:sldIdLst`-order slide enumeration (xenon-model
+   doesn't model `p:presentation` yet — `xenon-core::presentation`/
+   `slide_part_names` are stopgaps, flagged in-code).
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
    graphicFrame typing, DM-A2 post-lift graph validation, and the arena/

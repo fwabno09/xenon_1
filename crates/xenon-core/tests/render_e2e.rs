@@ -10,8 +10,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use xenon_core::render::{
-    render_slide_png, render_slide_png_with_chain, resolve_slide_scene,
-    resolve_slide_scene_with_chain, slide_part_names,
+    render_slide_png, render_slide_png_with_chain, render_slide_png_with_theme,
+    resolve_slide_scene, resolve_slide_scene_with_chain, resolve_slide_scene_with_theme,
+    slide_part_names,
 };
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
@@ -474,4 +475,227 @@ fn every_00_smoke_fixture_slide_renders_byte_identically_when_recomputed() {
             assert_eq!(a, b, "{fixture} [{name}]: RN-INV-1 byte identity");
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// Theme/fill resolution (crate::theme): a hand-built minimal package
+// exercising the full chain -- slide -> layout -> master -> theme
+// navigation, p:clrMap indirection, a:schemeClr resolution, and the
+// raster fill paint -- since none of the 00_smoke fixtures or the
+// Test_Examples/pptx sample set happen to carry a direct
+// p:spPr/a:solidFill (the real-world files' fills route through
+// p:style's fillRef, a style-matrix reference this slice does not
+// resolve -- documented in xenon_core::theme's module docs).
+// ---------------------------------------------------------------------
+
+/// Deterministic stored-only single-disk ZIP (same shape as the other
+/// crates' test builders, e.g. xenon-model's package_read.rs).
+fn build_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for (name, data) in members {
+        let lho = u32::try_from(out.len()).expect("small archive");
+        let size = u32::try_from(data.len()).expect("small member");
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = Stored
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x0021u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0x0021u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&lho.to_le_bytes());
+        cd.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = u32::try_from(out.len()).expect("small archive");
+    let cd_size = u32::try_from(cd.len()).expect("small archive");
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// A minimal, complete package with one slide holding one rect shape
+/// filled `a:schemeClr val="accent1"`, wired through a real
+/// slideLayout/slideMaster/theme chain (`p:clrMap` maps `accent1` to
+/// itself, the identity mapping real decks use).
+fn build_solid_fill_package() -> Vec<u8> {
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldSz cx="1828800" cy="914400"/>
+</p:presentation>"#;
+
+    const SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Rect"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:schemeClr val="accent1"/></a:solidFill>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+
+    const SLIDE_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+    const LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sldLayout>"#;
+
+    const LAYOUT_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+
+    const MASTER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>"#;
+
+    const MASTER_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+
+    const THEME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="FF0000"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_XML),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_RELS),
+        ("ppt/slideLayouts/slideLayout1.xml", LAYOUT_XML),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", LAYOUT_RELS),
+        ("ppt/slideMasters/slideMaster1.xml", MASTER_XML),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", MASTER_RELS),
+        ("ppt/theme/theme1.xml", THEME_XML),
+    ])
+}
+
+#[test]
+fn schemeclr_solid_fill_resolves_through_the_full_layout_master_theme_chain() {
+    let bytes = build_solid_fill_package();
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, &names[0]).expect("resolves");
+    assert_eq!(with_fills.scene.shapes.len(), 1);
+    assert_eq!(
+        with_fills.fills.len(),
+        1,
+        "the shape's schemeClr=accent1 solidFill should resolve via clrMap+theme"
+    );
+    let (_, rgb) = with_fills.fills[0];
+    assert_eq!(
+        (rgb.r, rgb.g, rgb.b),
+        (0xFF, 0x00, 0x00),
+        "theme accent1 is pure red in this fixture"
+    );
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (192, 96)); // 1828800x914400 EMU / 9525
+    let center = ((h / 2 * w + w / 2) * 4) as usize;
+    assert_eq!(
+        &pixels[center..center + 4],
+        &[0xFF, 0x00, 0x00, 0xFF],
+        "the shape fills the whole slide, so its center pixel must be pure red"
+    );
+}
+
+/// The simple (non-theme-aware) paths must be unaffected: the same
+/// package renders outline-only through `render_slide_png`.
+#[test]
+fn schemeclr_solid_fill_is_ignored_by_the_simple_and_chain_only_paths() {
+    let bytes = build_solid_fill_package();
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+
+    let png_bytes = render_slide_png(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let center = ((h / 2 * w + w / 2) * 4) as usize;
+    assert_eq!(
+        &pixels[center..center + 4],
+        &[255, 255, 255, 255],
+        "the simple path never paints fills -- center stays white"
+    );
+
+    let chain_png = render_slide_png_with_chain(&bytes, &names[0]).expect("renders");
+    let (_, _, chain_pixels) = decode_png(&chain_png);
+    assert_eq!(
+        &chain_pixels[center..center + 4],
+        &[255, 255, 255, 255],
+        "the chain-only path resolves geometry inheritance, not fills"
+    );
 }

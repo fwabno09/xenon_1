@@ -6,14 +6,16 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
-use xenon_layout::scene::{resolve_scene_with_chain, ResolvedScene};
+use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene};
 use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
 use xenon_opc::container::OpcLimits;
-use xenon_raster::render::render_scene_png;
+use xenon_raster::backend::Rgba8;
+use xenon_raster::render::{render_scene_png, render_scene_png_with_fills};
 use xenon_xml::guard::XmlLimits;
 
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
+use crate::theme::{read_clr_map, read_theme_for_master, resolve_slide_fills, ColorScheme, Rgb};
 
 /// Relationship-type URI suffixes IO-A1's edges use to find a slide's
 /// layout and a layout's master (both Transitional and Strict URI bases
@@ -228,4 +230,118 @@ pub fn render_slide_png_with_chain(
 ) -> Result<Vec<u8>, RenderSlideError> {
     let resolved = resolve_slide_scene_with_chain(pptx_bytes, part_name)?;
     render_scene_png(&resolved).map_err(|e| RenderSlideError::Raster(e.to_string()))
+}
+
+/// Everything [`resolve_slide_scene_with_chain`] produces, plus each
+/// resolved shape's own solid-fill color (`crate::theme` — direct
+/// `p:spPr/a:solidFill` only, no fill inheritance; see that module's
+/// scope notes for what is and is not resolved).
+pub struct SlideSceneWithFills {
+    /// The resolved geometry (placeholder-chain-aware).
+    pub scene: ResolvedScene,
+    /// `(shape id, resolved fill color)` for every shape whose own
+    /// `a:solidFill` resolved to a concrete color. Shapes without a
+    /// resolvable fill (no `a:solidFill`, an unresolvable `schemeClr`,
+    /// `a:noFill`, a gradient/pattern/picture fill, …) are simply absent
+    /// — never a fabricated default.
+    pub fills: Vec<(ObjectId, Rgb)>,
+}
+
+/// Like [`resolve_slide_scene_with_chain`], but additionally resolves
+/// each shape's solid-fill color through the theme/clrMap chain
+/// (`crate::theme`): the slide's layout, the layout's master, and the
+/// master's theme are all located via the same best-effort IO-A1
+/// navigation as the placeholder chain — a missing/unresolvable theme or
+/// clrMap degrades to no fills resolved (every shape renders outline-
+/// only, the [`resolve_slide_scene_with_chain`] behavior), not an error.
+pub fn resolve_slide_scene_with_theme(
+    pptx_bytes: &[u8],
+    part_name: &str,
+) -> Result<SlideSceneWithFills, RenderSlideError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).map_err(RenderSlideError::Package)?;
+
+    let (slide_w, slide_h) =
+        slide_size_emu(&package, &xml_limits).unwrap_or((DEFAULT_SLIDE_W_EMU, DEFAULT_SLIDE_H_EMU));
+
+    let part = package
+        .part(part_name)
+        .ok_or(RenderSlideError::PartNotFound)?;
+    let tree = part
+        .xml(&xml_limits)
+        .map_err(|e| RenderSlideError::XmlParse(e.to_string()))?;
+    let mut diags = Vec::new();
+    let lifted = lift_part(tree, part_name, &mut diags)
+        .map_err(|e| RenderSlideError::Lift(format!("{e:?}")))?
+        .ok_or(RenderSlideError::NotShapeBearing)?;
+
+    let layout_name = find_rel_target(&package, part_name, SLIDE_LAYOUT_REL_SUFFIX);
+    let layout_tree = layout_name
+        .as_deref()
+        .and_then(|n| try_lift_named_part(&package, n, &xml_limits));
+    let master_name = layout_name
+        .as_deref()
+        .and_then(|ln| find_rel_target(&package, ln, SLIDE_MASTER_REL_SUFFIX));
+    let master_tree = master_name
+        .as_deref()
+        .and_then(|n| try_lift_named_part(&package, n, &xml_limits));
+
+    let scene = resolve_scene_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        slide_w,
+        slide_h,
+    );
+
+    let fills = master_name
+        .as_deref()
+        .and_then(|master| {
+            let clr_map = read_clr_map_for(&package, master, &xml_limits)?;
+            let scheme = read_theme_for_master(&package, master, &xml_limits)?;
+            Some((clr_map, scheme))
+        })
+        .map(|(clr_map, scheme): (_, ColorScheme)| {
+            resolve_slide_fills(&lifted.tree, &clr_map, &scheme)
+        })
+        .unwrap_or_default();
+
+    Ok(SlideSceneWithFills { scene, fills })
+}
+
+fn read_clr_map_for(
+    package: &Package,
+    master_part_name: &str,
+    xml_limits: &XmlLimits,
+) -> Option<crate::theme::ClrMap> {
+    let part = package.part(master_part_name)?;
+    let tree = part.xml(xml_limits).ok()?;
+    read_clr_map(tree)
+}
+
+/// Like [`render_slide_png_with_chain`], but with resolved fill colors
+/// painted under each shape's outline ([`resolve_slide_scene_with_theme`]).
+pub fn render_slide_png_with_theme(
+    pptx_bytes: &[u8],
+    part_name: &str,
+) -> Result<Vec<u8>, RenderSlideError> {
+    let SlideSceneWithFills { scene, fills } =
+        resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
+    let fills: Vec<(ObjectId, Rgba8)> = fills
+        .into_iter()
+        .map(|(id, rgb)| {
+            (
+                id,
+                Rgba8 {
+                    r: rgb.r,
+                    g: rgb.g,
+                    b: rgb.b,
+                    a: 255,
+                },
+            )
+        })
+        .collect();
+    render_scene_png_with_fills(&scene, &fills).map_err(|e| RenderSlideError::Raster(e.to_string()))
 }

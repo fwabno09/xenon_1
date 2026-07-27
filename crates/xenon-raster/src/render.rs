@@ -5,7 +5,7 @@
 //! graph, so `RN-A1`'s `match node` only ever takes the `Path` arm).
 
 use xenon_layout::math::emu_to_px;
-use xenon_layout::scene::ResolvedScene;
+use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{RasterBackend, RectPath, Rgba8, TinySkiaBackend};
 use crate::raster::RasterError;
@@ -15,8 +15,24 @@ use crate::scene::{build_scene, paint_order, SceneNode};
 /// settings (App K B.10): RGBA8, bit depth 8, filter `None`, compression
 /// level 6, chunk order IHDR->IDAT->IEND, no ancillary chunks. Render
 /// scale is hardcoded to 1.0 (RN-INV-2's decimal-string `k` knob is a
-/// later ticket) — `px = round_emu(emu, 9525)` at 96 DPI.
+/// later ticket) — `px = round_emu(emu, 9525)` at 96 DPI. Every shape is
+/// stroked outline-only, never filled — see
+/// [`render_scene_png_with_fills`] for the fill-aware sibling.
 pub fn render_scene_png(resolved: &ResolvedScene) -> Result<Vec<u8>, RasterError> {
+    render_scene_png_with_fills(resolved, &[])
+}
+
+/// Like [`render_scene_png`], but paints a solid fill under each shape's
+/// outline when `fills` has an entry for its `ObjectId` (linear scan —
+/// expected shape counts are small; a `HashMap` would violate the
+/// determinism guardrails, App K B.2). Unresolved-color shapes (no entry
+/// in `fills`) render exactly as [`render_scene_png`] would: outline
+/// only, no fill. Fill-then-stroke paint order (RN-REQ-17: within one
+/// shape, not across shapes — z-order across shapes is unaffected).
+pub fn render_scene_png_with_fills(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+) -> Result<Vec<u8>, RasterError> {
     let w = px_dimension(resolved.slide_w_emu).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu).ok_or(RasterError::InvalidDimensions)?;
 
@@ -24,7 +40,7 @@ pub fn render_scene_png(resolved: &ResolvedScene) -> Result<Vec<u8>, RasterError
     let mut backend = TinySkiaBackend::default();
     backend.begin(w, h, Rgba8::WHITE)?;
     for node in paint_order(&scene) {
-        let SceneNode::Path { rect_px, .. } = node else {
+        let SceneNode::Path { rect_px, src } = node else {
             continue; // no other node kind is ever built in this slice
         };
         let (x, y, cx, cy) = *rect_px;
@@ -36,7 +52,11 @@ pub fn render_scene_png(resolved: &ResolvedScene) -> Result<Vec<u8>, RasterError
         if cx <= 0.0 || cy <= 0.0 {
             continue; // zero/negative extent after conversion: nothing to draw
         }
-        backend.stroke_path(&RectPath { x, y, w: cx, h: cy }, Rgba8::BLACK, 1.0);
+        let rect = RectPath { x, y, w: cx, h: cy };
+        if let Some(&(_, fill)) = fills.iter().find(|(id, _)| *id == src.id) {
+            backend.fill_path(&rect, fill);
+        }
+        backend.stroke_path(&rect, Rgba8::BLACK, 1.0);
     }
     let buf = backend.end()?;
     encode_png(buf.width, buf.height, &buf.pixels)
