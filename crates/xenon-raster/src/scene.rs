@@ -8,17 +8,39 @@
 //! the scene graph).
 //!
 //! **Honesty note (this slice's biggest simplification):** every `Path`
-//! here is *literally* the shape's resolved bounding rectangle
-//! (`ResolvedShape::device_aabb`, from `xenon-layout::scene`) — a stroked
-//! axis-aligned rect outline, never the shape's real `prstGeom`/`custGeom`
-//! outline (App K B.9's 187-preset evaluator is its own future ticket,
-//! explicitly out of scope here). A slide full of `roundRect`/`ellipse`/
-//! `star5` shapes will render as identical plain rectangles. This is
-//! useful for verifying geometry placement (position/size/rotation-AABB)
-//! end-to-end, not for verifying visual shape fidelity.
+//! here is the shape's resolved bounding rectangle
+//! (`ResolvedShape::device_aabb`, from `xenon-layout::scene`), painted
+//! as either a rectangle outline or (new: [`build_scene_with_kinds`])
+//! the ellipse inscribed in that same rectangle — the two `prstGeom`
+//! presets App K B.9's 187-preset evaluator would produce exactly (a
+//! `rect`/`ellipse` `prstGeom` *is* its bounding box / inscribed
+//! ellipse, no further path math needed), picked out as a deliberately
+//! tiny, honest first slice of that future ticket rather than claiming
+//! any of the other 185 presets. `build_scene` (no kinds) still renders
+//! everything as a rectangle, unchanged, for callers with no shape-kind
+//! data to supply.
 
 use xenon_layout::math::emu_to_px;
-use xenon_layout::scene::ResolvedScene;
+use xenon_layout::scene::{ObjectId, ResolvedScene};
+
+/// Which `prstGeom` this slice can tell apart and paint distinctly (App
+/// K B.9's 187-preset table, this slice's tiny opening corner: `rect`
+/// and `ellipse` are exactly their bounding box / inscribed ellipse,
+/// with no path math beyond what geometry resolution already produces).
+/// Every other preset (and `custGeom`) renders as [`PathKind::Rect`] —
+/// its bounding box, same as before this ticket — not a wrong shape, an
+/// honest under-approximation recorded here rather than silently
+/// invented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PathKind {
+    /// The bounding rectangle itself (also every unrecognized/
+    /// unimplemented preset's fallback).
+    #[default]
+    Rect,
+    /// The ellipse inscribed in the bounding rectangle (`prstGeom
+    /// prst="ellipse"`).
+    Ellipse,
+}
 
 /// One retained-scene node (SPEC-05 §3's table, `Group`/`Path` only).
 #[derive(Debug, Clone, PartialEq)]
@@ -32,7 +54,7 @@ pub enum SceneNode {
         /// Child nodes, in paint order.
         children: Vec<SceneNode>,
     },
-    /// A stroked axis-aligned rectangle outline in device pixels (RN-INV-2
+    /// A stroked (and optionally filled) shape in device pixels (RN-INV-2
     /// mapping, scale 1.0), `src` correlating back to the model (RN-REQ-3).
     Path {
         /// Device-pixel-space rect: `(x, y, width, height)`, already
@@ -42,15 +64,32 @@ pub enum SceneNode {
         /// The originating shape's identity (RN-REQ-3 diagnostics
         /// correlation).
         src: xenon_layout::scene::ResolvedShape,
+        /// Which geometry to paint within `rect_px` (see [`PathKind`]).
+        kind: PathKind,
     },
 }
 
 /// Build the retained scene graph from a resolved slide (RN-INV-2: the
 /// EMU-to-pixel mapping is applied exactly once, here, at drawable
 /// construction — `px = round_emu(emu, 9525)` at the default 96 DPI,
-/// render-scale `k` hardcoded to 1.0 for this slice, App K B.10).
+/// render-scale `k` hardcoded to 1.0 for this slice, App K B.10). Every
+/// shape paints as [`PathKind::Rect`] — see [`build_scene_with_kinds`]
+/// for a caller that can distinguish `ellipse`.
 #[must_use]
 pub fn build_scene(resolved: &ResolvedScene) -> SceneNode {
+    build_scene_with_kinds(resolved, &[])
+}
+
+/// Like [`build_scene`], but shapes whose `ObjectId` appears in `kinds`
+/// paint as that [`PathKind`] instead of the default [`PathKind::Rect`]
+/// (a linear scan against `kinds` per shape — no `HashMap`, App K B.2,
+/// same posture as [`crate::render::render_scene_png_with_fills`]'s fill
+/// table).
+#[must_use]
+pub fn build_scene_with_kinds(
+    resolved: &ResolvedScene,
+    kinds: &[(ObjectId, PathKind)],
+) -> SceneNode {
     let children = resolved
         .shapes
         .iter()
@@ -60,9 +99,14 @@ pub fn build_scene(resolved: &ResolvedScene) -> SceneNode {
             let y = emu_to_px(min_y);
             let w = emu_to_px(max_x) - x;
             let h = emu_to_px(max_y) - y;
+            let kind = kinds
+                .iter()
+                .find(|(id, _)| *id == shape.id)
+                .map_or(PathKind::Rect, |(_, k)| *k);
             SceneNode::Path {
                 rect_px: (x, y, w, h),
                 src: *shape,
+                kind,
             }
         })
         .collect();
@@ -152,5 +196,44 @@ mod tests {
             ids,
             vec![ObjectId::from_key("a#1"), ObjectId::from_key("a#2")]
         );
+    }
+
+    #[test]
+    fn build_scene_defaults_every_shape_to_rect_kind() {
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![shape("a#1", (0, 0), (100, 100))],
+            notes: vec![],
+        };
+        let scene = build_scene(&resolved);
+        match &paint_order(&scene)[0] {
+            SceneNode::Path { kind, .. } => assert_eq!(*kind, PathKind::Rect),
+            SceneNode::Group { .. } => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn build_scene_with_kinds_assigns_matching_shapes_and_defaults_the_rest() {
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![
+                shape("a#1", (0, 0), (100, 100)),
+                shape("a#2", (200, 200), (100, 100)),
+            ],
+            notes: vec![],
+        };
+        let kinds = [(ObjectId::from_key("a#1"), PathKind::Ellipse)];
+        let scene = build_scene_with_kinds(&resolved, &kinds);
+        let order = paint_order(&scene);
+        let got: Vec<PathKind> = order
+            .iter()
+            .map(|n| match n {
+                SceneNode::Path { kind, .. } => *kind,
+                SceneNode::Group { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(got, vec![PathKind::Ellipse, PathKind::Rect]);
     }
 }

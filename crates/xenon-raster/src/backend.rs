@@ -93,16 +93,22 @@ pub trait RasterBackend {
         height_px: u32,
         background: Rgba8,
     ) -> Result<(), RasterError>;
-    /// Fill a path with a solid color (nonzero winding, RN-REQ-6/B.10).
-    /// Unreachable in this slice's scene graph (every `Path` is stroked
-    /// outline-only — `p:spPr` fill/line properties are not in the P0
-    /// model yet); present so the trait's shape is complete.
+    /// Fill a rectangular path with a solid color (nonzero winding,
+    /// RN-REQ-6/B.10) — reachable via `crate::render`'s fill-aware
+    /// entry points once a shape's `p:spPr`/`p:style` fill resolves to a
+    /// color (`xenon-core::theme`).
     fn fill_path(&mut self, path: &RectPath, paint: Rgba8);
-    /// Stroke a path's outline. This slice always strokes with a flat
-    /// cap, miter join, solid pattern, at the hairline default width
-    /// (`a:ln@w` absent/not-yet-modeled ⇒ 9525 EMU = 1px at scale 1.0,
-    /// App K B.10's stroke-width table).
+    /// Stroke a rectangular path's outline. This slice always strokes
+    /// with a flat cap, miter join, solid pattern, at the hairline
+    /// default width (`a:ln@w` absent/not-yet-modeled ⇒ 9525 EMU = 1px
+    /// at scale 1.0, App K B.10's stroke-width table).
     fn stroke_path(&mut self, path: &RectPath, paint: Rgba8, width_px: f32);
+    /// Fill the ellipse inscribed in `path`'s bounding rectangle
+    /// (`prstGeom prst="ellipse"` — `crate::scene::PathKind::Ellipse`).
+    fn fill_ellipse(&mut self, path: &RectPath, paint: Rgba8);
+    /// Stroke the ellipse inscribed in `path`'s bounding rectangle, same
+    /// hairline-default posture as [`Self::stroke_path`].
+    fn stroke_ellipse(&mut self, path: &RectPath, paint: Rgba8, width_px: f32);
     /// RN-REQ-19 glyph compositing — no-op (no `GlyphRun` nodes exist).
     fn blit_glyphs(&mut self);
     /// RN-REQ-20 clip-stack push (`true`) / pop (`false`) — no-op (no
@@ -131,6 +137,53 @@ fn sk_rect(path: &RectPath) -> Option<Rect> {
     Rect::from_xywh(path.x, path.y, path.w, path.h)
 }
 
+impl TinySkiaBackend {
+    /// Shared fill body for [`RasterBackend::fill_path`]/`fill_ellipse`:
+    /// `push` builds the shape (`PathBuilder::push_rect` or
+    /// `push_oval`) from `path`'s bounding rectangle.
+    fn fill_shape(&mut self, path: &RectPath, paint: Rgba8, push: fn(&mut PathBuilder, Rect)) {
+        let (Some(pixmap), Some(rect)) = (self.pixmap.as_mut(), sk_rect(path)) else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        let mut pb = PathBuilder::new();
+        push(&mut pb, rect);
+        if let Some(sk_path) = pb.finish() {
+            pixmap.fill_path(
+                &sk_path,
+                &sk_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    /// Shared stroke body for [`RasterBackend::stroke_path`]/
+    /// `stroke_ellipse`; see [`Self::fill_shape`] for `push`.
+    fn stroke_shape(
+        &mut self,
+        path: &RectPath,
+        paint: Rgba8,
+        width_px: f32,
+        push: fn(&mut PathBuilder, Rect),
+    ) {
+        let (Some(pixmap), Some(rect)) = (self.pixmap.as_mut(), sk_rect(path)) else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        let stroke = Stroke {
+            width: width_px,
+            ..Stroke::default()
+        };
+        let mut pb = PathBuilder::new();
+        push(&mut pb, rect);
+        if let Some(sk_path) = pb.finish() {
+            pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
 impl RasterBackend for TinySkiaBackend {
     fn begin(
         &mut self,
@@ -150,37 +203,19 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn fill_path(&mut self, path: &RectPath, paint: Rgba8) {
-        let (Some(pixmap), Some(rect)) = (self.pixmap.as_mut(), sk_rect(path)) else {
-            return;
-        };
-        let sk_paint = sk_paint(paint);
-        let mut pb = PathBuilder::new();
-        pb.push_rect(rect);
-        if let Some(sk_path) = pb.finish() {
-            pixmap.fill_path(
-                &sk_path,
-                &sk_paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
+        self.fill_shape(path, paint, PathBuilder::push_rect);
     }
 
     fn stroke_path(&mut self, path: &RectPath, paint: Rgba8, width_px: f32) {
-        let (Some(pixmap), Some(rect)) = (self.pixmap.as_mut(), sk_rect(path)) else {
-            return;
-        };
-        let sk_paint = sk_paint(paint);
-        let stroke = Stroke {
-            width: width_px,
-            ..Stroke::default()
-        };
-        let mut pb = PathBuilder::new();
-        pb.push_rect(rect);
-        if let Some(sk_path) = pb.finish() {
-            pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
-        }
+        self.stroke_shape(path, paint, width_px, PathBuilder::push_rect);
+    }
+
+    fn fill_ellipse(&mut self, path: &RectPath, paint: Rgba8) {
+        self.fill_shape(path, paint, PathBuilder::push_oval);
+    }
+
+    fn stroke_ellipse(&mut self, path: &RectPath, paint: Rgba8, width_px: f32) {
+        self.stroke_shape(path, paint, width_px, PathBuilder::push_oval);
     }
 
     fn blit_glyphs(&mut self) {}
@@ -248,6 +283,73 @@ mod tests {
             1.0,
         );
         let buf = backend.end().expect("end ok");
+        let has_non_white = buf
+            .pixels
+            .chunks_exact(4)
+            .any(|p| p != [255, 255, 255, 255]);
+        assert!(has_non_white, "stroking should darken at least one pixel");
+    }
+
+    /// The discriminating property that proves `fill_ellipse` paints an
+    /// actual ellipse, not just `fill_path` under a different name: the
+    /// bounding box's corner pixel must stay untouched (outside the
+    /// inscribed ellipse), while the center must be painted.
+    #[test]
+    fn fill_ellipse_paints_the_inscribed_ellipse_not_the_bounding_rect() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_ellipse(
+            &RectPath {
+                x: 0.0,
+                y: 0.0,
+                w: 20.0,
+                h: 20.0,
+            },
+            Rgba8::BLACK,
+        );
+        let buf = backend.end().expect("end ok");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+        assert_eq!(
+            px(0, 0),
+            [255, 255, 255, 255],
+            "the bounding box's corner is outside the inscribed ellipse"
+        );
+        assert_eq!(
+            px(10, 10),
+            [0, 0, 0, 255],
+            "the ellipse's center must be filled"
+        );
+    }
+
+    #[test]
+    fn stroke_ellipse_darkens_the_outline_but_not_the_corner() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.stroke_ellipse(
+            &RectPath {
+                x: 1.0,
+                y: 1.0,
+                w: 18.0,
+                h: 18.0,
+            },
+            Rgba8::BLACK,
+            1.0,
+        );
+        let buf = backend.end().expect("end ok");
+        let corner_i = 0usize;
+        assert_eq!(
+            &buf.pixels[corner_i..corner_i + 4],
+            &[255, 255, 255, 255],
+            "the corner sits outside even the stroked ellipse's outline"
+        );
         let has_non_white = buf
             .pixels
             .chunks_exact(4)
