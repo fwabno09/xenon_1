@@ -13,7 +13,7 @@ The v1.4 suite specifies \emph{what} must be true; this appendix specifies \emph
 \toprule
 Concern & Crate (pinned in Cargo.lock) & Configuration notes \\
 \midrule
-ZIP read/write & \texttt{zip} & deflate level fixed at 6; timestamps forced to 1980-01-01; no extra fields; per-part method copied from input for preserved parts (B.5) \\
+ZIP read/write & \texttt{miniz\_oxide} (compression primitive; the container walk/write itself is first-party per IO-A5/A6/A7) \textbf{[amended v1.9 --- intake 001]} & deflate level fixed at 6; timestamps forced to 1980-01-01; no extra fields; per-part method copied from input for preserved parts (B.5) \\
 XML events & \texttt{quick-xml} & raw-event mode only (B.5); DTD disabled; \texttt{expand\_empty\_elements=false} so \texttt{<a/>} vs \texttt{<a></a>} is preserved as read \\
 Shaping & \texttt{rustybuzz} & pure Rust; HarfBuzz C is CI oracle only, never linked into the engine \\
 BiDi & \texttt{unicode-bidi} & UAX \#9 \\
@@ -31,6 +31,8 @@ Error/serde & \texttt{thiserror}, \texttt{serde}+\texttt{serde\_json} & report s
 \end{center}
 
 \textbf{[amended v1.8 --- review finding F2]} The draft manifest carried an \texttt{image}-crate row (``decode caps: max 100 MP, max 512 MB decoded; poster frames only''). It contradicted the no-decode posture (MEDIA-REQ-1, SEC-REQ-9, RN-INV-3: v0.1 renders poster \emph{bounds}, never pixels) and is \emph{deleted from the v0.1 manifest}: no pixel-decode crate is linkable in tier-1 profiles, and the DX-REQ-11 opacity tri-state uses bespoke bounded \emph{header} reads (App.\,K B.11), which need no decoder. The entry moves, caps included, to the Phase-2 decode-promotion candidate list: \texttt{image} (png/jpeg/gif features; max 100 MP / 512 MB decoded) admitted only through the MEDIA-REQ-4 promotion checklist (licensing review, sanitizer/fuzz coverage, determinism pinning). CI asserts (ARCH-REQ-17 lint family) that no \texttt{image}-crate decode symbol is linkable in engine v0.1 profiles.
+
+\textbf{[amended v1.9 --- dependency intake 001]} The draft manifest's ``ZIP read/write'' row named the \texttt{zip} crate. Intake 001 (\texttt{docs/decisions/dep-intake-001-inflate-xml.md}) scored it and did not adopt it for v0.1: its reader owns EOCD/central-directory handling and does not expose SPEC-03's normative semantics (the last-valid-candidate EOCD scan, quarantine-preserving inventory, the IO-A6 per-chunk ceiling loop), and its head-of-line version was a pre-release at intake --- a poor pin target. The concern is discharged instead by first-party container code in \texttt{xenon-opc} implementing SPEC-03's own IO-A5/A6 (and, when the writer lands, IO-A7) pseudocode, with \texttt{miniz\_oxide} --- the crate SPEC-03's pinned writer table already names for deflate --- as the compression primitive. The row above is updated to record this; its configuration notes are unchanged because they bind the writer's behavior, not a particular crate. \texttt{zip} re-scores at the IO-A7 writer ticket if hand-assembling ZIP output proves worse in practice than the reader case did.
 
 \section*{B.2 Determinism guardrails (discharges SPEC-02 \S5; D21)}\addcontentsline{toc}{section}{B.2 Determinism guardrails (discharges SPEC-02 \S5; D21)}
 \normative{} Enforced by CI, not convention:
