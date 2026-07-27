@@ -13,6 +13,9 @@ publish.workspace = true
 # 2026-07-27).
 xenon-opc = { path = "../xenon-opc" }
 xenon-xml = { path = "../xenon-xml" }
+# intake 002 (docs/decisions/dep-intake-002-sha2.md): ObjectId = truncated
+# SHA-256 per SPEC-01 §5 / App K B.4; B.1 hashing row names this crate.
+sha2 = { workspace = true }
 
 [lints]
 workspace = true

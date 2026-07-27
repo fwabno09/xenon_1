@@ -8,6 +8,12 @@
 > The "Current baseline" section below is kept as the historical record of
 > the pre-intake state; the consequences it lists are retired or amended
 > per the intake note.
+>
+> Status note (2026-07-27, round 2 executed): intake 002 accepted
+> sha2 0.10.9 (xenon-model) for ObjectId derivation (SPEC-01 §5.1 / App K
+> B.4); see `docs/decisions/dep-intake-002-sha2.md`. The round-1 "No
+> `sha2`" consequence below is retired for engine code; fixture-manifest
+> hashing stays in the PowerShell builder until its own ticket.
 
 ## The rule
 

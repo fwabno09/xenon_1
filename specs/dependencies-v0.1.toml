@@ -8,6 +8,7 @@
 #
 # Created by dep-intake-001 (2026-07-24). No entry may change without an
 # intake-scored change request under docs/decisions/.
+# Amended by dep-intake-002 (2026-07-27): sha2 tree for ObjectId (B.4).
 
 schema = 1
 
@@ -32,6 +33,116 @@ used_by = ["xenon-xml"]
 features = [] # quick-xml default feature set is empty; encoding stays off (UTF-8 only)
 concern = "XML raw events (App K B.1: raw-event mode only, DTD disabled, expand_empty_elements=false)"
 intake = "docs/decisions/dep-intake-001-inflate-xml.md"
+
+[[dependency]]
+name = "sha2"
+version = "0.10.9"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+license = "MIT OR Apache-2.0"
+kind = "direct"
+used_by = ["xenon-model"]
+features = ["default"] # default = std; asm/oid/force-soft all off
+concern = "SHA-256 for ObjectId derivation (SPEC-01 §5.1, App K B.1 hashing row / B.4)"
+intake = "docs/decisions/dep-intake-002-sha2.md"
+
+[[dependency]]
+name = "digest"
+version = "0.10.7"
+checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["sha2"]
+features = ["std"] # via sha2/std
+concern = "hash trait surface (forbid(unsafe_code))"
+intake = "docs/decisions/dep-intake-002-sha2.md"
+
+[[dependency]]
+name = "block-buffer"
+version = "0.10.4"
+checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["digest"]
+features = []
+concern = "block buffering for digest; 4 unsafe-token lines (recorded in the intake note)"
+intake = "docs/decisions/dep-intake-002-sha2.md"
+
+[[dependency]]
+name = "crypto-common"
+version = "0.1.7"
+checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["digest"]
+features = []
+concern = "common crypto traits (forbid(unsafe_code))"
+intake = "docs/decisions/dep-intake-002-sha2.md"
+
+[[dependency]]
+name = "generic-array"
+version = "0.14.7"
+checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
+license = "MIT"
+kind = "transitive"
+used_by = ["block-buffer", "crypto-common"]
+features = []
+concern = "type-level fixed arrays; the tree's real unsafe mass (78 token lines) — recorded in the intake note"
+intake = "docs/decisions/dep-intake-002-sha2.md"
+
+[[dependency]]
+name = "typenum"
+version = "1.20.1"
+checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["generic-array", "crypto-common"]
+features = []
+concern = "type-level numbers (forbid(unsafe_code))"
+intake = "docs/decisions/dep-intake-002-sha2.md"
+
+[[dependency]]
+name = "cfg-if"
+version = "1.0.4"
+checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["sha2", "cpufeatures"]
+features = []
+concern = "cfg dispatch macro (no unsafe)"
+intake = "docs/decisions/dep-intake-002-sha2.md"
+
+[[dependency]]
+name = "cpufeatures"
+version = "0.2.17"
+checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["sha2"]
+features = []
+concern = "runtime CPU feature detection (9 unsafe-token lines, CPUID); selects between bit-identical SHA-256 paths — determinism unaffected"
+intake = "docs/decisions/dep-intake-002-sha2.md"
+
+[[dependency]]
+name = "version_check"
+version = "0.9.5"
+checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+license = "MIT/Apache-2.0"
+kind = "transitive"
+used_by = ["generic-array (build-dependency)"]
+features = []
+concern = "build.rs rustc probe; never linked into any artifact"
+intake = "docs/decisions/dep-intake-002-sha2.md"
+
+[[dependency]]
+name = "libc"
+version = "0.2.189"
+checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["cpufeatures (aarch64 linux/apple targets only)"]
+features = []
+concern = "lockfile-only on x86_64-pc-windows-gnu: target-specific dep never compiled here (verified by target-filtered cargo tree; intake note)"
+intake = "docs/decisions/dep-intake-002-sha2.md"
 
 [[dependency]]
 name = "adler2"

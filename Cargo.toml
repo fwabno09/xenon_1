@@ -40,3 +40,4 @@ expect_used = "deny"
 [workspace.dependencies]
 miniz_oxide = "=0.9.1" # intake 001: IO-A6 inflate primitive (SPEC-03 pinned table)
 quick-xml = "=0.41.0"  # intake 001: raw-event XML reader (App K B.1 row)
+sha2 = "=0.10.9"       # intake 002: ObjectId derivation (App K B.1 hashing row, B.4)
