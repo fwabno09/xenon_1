@@ -16,52 +16,177 @@
   quadrilateral/inscribed-ellipse-in-that-quadrilateral (RN-REQ-16,
   sixteenth run for `Rect`, eighteenth run for `Ellipse`) — a
   rotated/flipped shape of either preset renders correctly slanted, not
-  inscribed in its unrotated bounding box; and (**nineteenth run**) a
+  inscribed in its unrotated bounding box; (**nineteenth run**) a
   `p:pic` with a `p:ph` link and no own `a:xfrm` — a **picture
   placeholder** — now inherits its layout/master placeholder's position/
   size the same way a `p:sp` placeholder already did (`Picture::ph`,
   wired into `xenon_layout::scene::walk_with_chain`), proven on a real
   found file (`poi_layouts.pptx` slide9) where this shape was previously
   silently skipped (`LayoutNote::MissingTransform`, invisible in the
-  render) and now renders at its correct inherited position. Still
+  render) and now renders at its correct inherited position; and
+  (**twentieth run**) a shape's own `p:spPr/a:ln/a:solidFill`, or
+  (absent that) `p:style/a:lnRef` resolved through the theme's
+  `a:lnStyleLst`, now resolves a real **stroke/line color**
+  (`crate::theme::resolve_slide_strokes`, `a:fillRef`'s exact line-
+  category sibling per LR-REQ-20) and paints it in place of the
+  previous hardcoded-black outline, proven on two real found files
+  (`lo_sd_shape-soft-edges.pptx`'s direct `a:ln` winning over an also-
+  present `a:lnRef`; `lo_sd_accent-color.pptx`'s style-ref-only
+  `a:lnRef` through a `phClr` slot + its own `shade` transform). Still
   ahead: gradient/pattern fill style-list entries (recorded as
   present-but-unresolved); `clrMapOvr`; text shaping/autofit; the other
   185 `prstGeom` presets + `custGeom` (App K B.9 — still 2 of 187, both
   with full rotation support); the layout-type-conditional placeholder
   type-equivalence refinement; the render-scale `k` knob (hardcoded to
-  1.0). **In flight (concurrent, not this run's own)**: `a:lnRef`
-  stroke color — see below.
+  1.0); stroke-color placeholder-chain **inheritance** (the fill
+  category's own sibling, `resolve_slide_fills_with_chain`, has no
+  stroke-color counterpart yet — a documented gap, `crate::theme`'s own
+  module docs); stroke *width*/dash/cap (only the line *color* resolves;
+  the raster stroke stays a hardcoded 1px hairline regardless).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
-  1.97.1 via rust-toolchain.toml), including while a concurrent loop
-  instance's `xenon-core::{theme,render}`/`xenon-raster::render` `a:lnRef`
-  work was mid-edit throughout this run (not this run's files).
-- Tests: **GREEN for the files this run touched** — `cargo test -p
-  xenon-model -p xenon-layout` 2026-07-28 (nineteenth run): xenon-layout
-  lib **52** (up from 49 — 3 new: `picture_placeholder_without_xfrm_
-  inherits_from_matching_layout_placeholder`, `picture_placeholder_
-  with_own_xfrm_ignores_the_chain`, `picture_placeholder_with_no_chain_
-  match_anywhere_is_skipped_and_noted`); xenon-model `lift_p0` **20** (up
-  from 18 — 2 new: `picture_ph_lifts_the_same_way_a_shapes_own_ph_does`,
-  `picture_without_ph_lifts_to_none`); every other xenon-model test
-  (capture 8, package_read 21, rel_graph 14) unaffected, still green.
-  `cargo build --workspace` re-checked clean; `cargo test --workspace`
-  not re-run whole-workspace this run (the concurrent `a:lnRef` work was
-  mid-edit in `xenon-core`/`xenon-raster` for this run's entire
-  duration, same scoped-testing posture as the eighteenth run).
-- fmt: **GREEN for xenon-model/xenon-layout** — `cargo fmt -p xenon-model
-  -p xenon-layout` clean.
-- clippy: **GREEN for xenon-model/xenon-layout** — `cargo clippy -p
-  xenon-model -p xenon-layout --all-targets -- -D warnings` exit 0.
+  1.97.1 via rust-toolchain.toml).
+- Tests: **GREEN, whole workspace** — `cargo test --workspace`
+  2026-07-28 (twentieth run, re-run fresh after both this run's and the
+  nineteenth run's work were committed): **278 passed / 0 failed**
+  across every crate (xenon-core lib **49**, xenon-raster lib **21**,
+  `render_e2e` **20** — up from 18, the two new real-world stroke-color
+  tests below; xenon-layout lib 52 and xenon-model `lift_p0` 20 are the
+  now-committed nineteenth run's counts, independently re-verified
+  green by this run's own whole-workspace pass rather than trusted at
+  face value; every other crate's suite unaffected).
+- fmt: **GREEN workspace-wide** — `cargo fmt --check` clean.
+- clippy: **GREEN workspace-wide** — `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0.
 ## In flight
-- (nothing of this run's own — `crates/xenon-core/src/{theme,render}.rs`
-  and `crates/xenon-raster/src/render.rs` (`a:lnRef` stroke-color
-  resolution, `resolve_slide_strokes`/`render_scene_png_with_fills_
-  kinds_and_strokes`) are substantial, in-progress uncommitted work by a
-  concurrent loop instance for this run's entire duration — see this
-  run's own concurrency note below. `crates/xenon-model/examples/
+- (nothing of this run's own — this run's `a:lnRef` stroke-color work
+  (below) is committed, not in-flight. `crates/xenon-model/examples/
   validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1` are still
   uncommitted work by a separate, non-colliding concurrent loop
-  instance. Neither touched by this run.)
+  instance, not touched by this run either.)
+
+## Done (this iteration, 2026-07-28 twentieth run — a:lnRef/direct a:ln
+## stroke color, completing a stash left mid-flight by a paused Implement-
+## phase agent, then wiring it all the way to render_slide_png_with_theme)
+- **Resumed after a user-requested pause, not a fresh ticket pick**: this
+  run started from `git stash list` showing `stash@{0}` ("PAUSED
+  mid-iteration 2026-07-27: in-progress render.rs/theme.rs work... a:
+  lnRef/gradient/prstGeom slice, incomplete/unverified"). Inspected via
+  `git stash show -p` before deciding: the `theme.rs` half
+  (`shape_line_solid_fill`/`shape_style_line_ref`/
+  `line_style_slot_is_phclr_solid`/`resolve_shape_line_color_full`/
+  `resolve_slide_strokes`, ~15 tests) was complete, well-tested, and
+  mirrored the existing `a:fillRef` machinery exactly; the `render.rs`
+  half was a genuine dangling reference (`use ... render_scene_png_
+  with_fills_kinds_and_strokes` from `xenon-raster`, a function that did
+  not exist — the wiring was cut off mid-sentence, not broken logic).
+  Judged this a coherent, worth-finishing start (not a "leave it stashed"
+  case): popped it and completed the missing half.
+- **A live, real-time collision with a second concurrent instance,
+  confirmed after the fact**: partway through this run, `git status`
+  showed `crates/xenon-layout/src/scene.rs` and three `xenon-model`
+  files dirty with unrelated work (mtimes within the preceding ~10
+  minutes — genuinely live, not stale). That instance's own commit
+  (`399a174`, landed mid-this-run) and its PROGRESS.md write-up (the
+  "nineteenth run" entry directly below) record that it had *also*
+  started implementing `a:lnRef` from the same Next-list handoff,
+  discovered this run's in-progress `theme.rs`/`render.rs` edits via a
+  Write/Edit tool staleness warning, spliced its own duplicate insertion
+  back out, and deliberately picked Picture placeholders instead —
+  exactly the "check, don't clobber, reroute" discipline this file's
+  concurrency notes have documented many times before, this time
+  confirmed from *both* sides of the same episode. No file overlap ever
+  occurred between the two runs' actual commits (`xenon-core`/
+  `xenon-raster` here vs. `xenon-model`/`xenon-layout::scene` there);
+  `docs/PROGRESS.md` itself was the only shared file, reconciled by
+  re-reading it fresh (confirming `399a174` had already landed its own
+  write-up cleanly) immediately before this run's own edit rather than
+  assuming the copy read at the start of the run was still current.
+- `crates/xenon-raster/src/render.rs`: added
+  `render_scene_png_with_fills_kinds_and_strokes` (the stash's missing
+  half) — `render_scene_png_core` gained a fourth `strokes: &[(ObjectId,
+  Rgba8)]` parameter, looked up per shape and passed to `stroke_quad`/
+  `stroke_quad_ellipse` in place of the previous hardcoded
+  `Rgba8::BLACK` (`.map_or(Rgba8::BLACK, ...)` — a shape absent from
+  `strokes` keeps exactly the old behavior). `render_scene_png`/
+  `render_scene_png_with_fills`/`render_scene_png_with_fills_and_kinds`
+  keep their exact existing signatures, now thin wrappers passing an
+  empty stroke slice — behavior-identical for every existing caller.
+  1 new discriminating test
+  (`resolved_stroke_color_paints_the_outline_instead_of_the_hardcoded_
+  black_default`) — deliberately asserts the *qualitative* property
+  (default render is achromatic; a resolved red stroke tints the pixel
+  red; the two differ) rather than a pinned exact RGB triple, after
+  discovering by hand that a hairline stroke centered exactly on an
+  integer pixel-grid line antialiases to a ~50/50 blend regardless of
+  canvas-edge clipping (documented in the test's own comment so a future
+  reader doesn't reintroduce the same fragile-exact-value mistake this
+  run made and caught via a genuine first-try red). Verified real
+  red-then-green by temporarily reverting the two `stroke_quad*` call
+  sites back to hardcoded `Rgba8::BLACK`: the new test failed for the
+  exact expected reason (`got [127,127,127,255]`, no red channel
+  dominance), then passed again once reverted back.
+- `crates/xenon-core/src/render.rs`: `resolve_slide_scene_with_theme`
+  now also calls `theme::resolve_slide_strokes` (same best-effort
+  master/theme/clrMap navigation the fill category already uses,
+  degrading to no strokes resolved — the pre-existing all-black-outline
+  behavior — on any missing link) and populates `SlideSceneWithFills::
+  strokes` (the stash's already-added field, previously always empty
+  since nothing wrote it); `render_slide_png_with_theme`'s single call
+  site switched from `render_scene_png_with_fills_and_kinds` to the new
+  `..._with_fills_kinds_and_strokes`, converting both `fills` and
+  `strokes` through the same `ResolvedColor -> Rgba8` closure (factored
+  out, was duplicated inline for `fills` alone before this run).
+- **Real pixel evidence, through the actual CLI, on two real found
+  files** (`Test_Examples/pptx`, both new — a `PowerShell`+`.NET
+  ZipFile` scan across all ~230 files there for `<a:ln[^/>]*>\s*<a:
+  solidFill>` and `<a:lnRef idx="(\d+)">` found the candidates; neither
+  file was authored by this project):
+  - `lo_sd_shape-soft-edges.pptx` slide1's "Diamond 3" carries **both** a
+    direct `a:ln/a:solidFill` (`325490`) **and** a `p:style/a:lnRef
+    idx="2"` (`accent1`+`shade 50000`) on the same shape — a real
+    author's file exercising the "direct wins over style-ref"
+    precedence rule, not a hand-built unit test. `cargo run -p
+    xenon-core --example render_slide -- Test_Examples/pptx/
+    lo_sd_shape-soft-edges.pptx /ppt/slides/slide1.xml <out>.png`,
+    decoded: the shape's top-edge pixel is `[59,99,170,255]`, exactly
+    the arithmetic 50/50 blend of the resolved fill `4472c4`=
+    `(68,114,196)` and the resolved **direct** stroke `325490`=
+    `(50,84,144)` (`(50+68)/2=59`, `(84+114)/2=99`, `(144+196)/2=170`) —
+    not the `(34,57,98)` a black-blended-with-fill default would have
+    produced.
+  - `lo_sd_accent-color.pptx` slide1's "Prostokąt 3" has **no** direct
+    `a:ln` at all — its only line-color source is `p:style/a:lnRef
+    idx="2"` (`accent6`+`shade 50000`). Theme `a:lnStyleLst`'s 2nd entry
+    is hand-verified as a plain `<a:solidFill><a:schemeClr
+    val="phClr"/></a:solidFill>`, `accent6`=`70AD47`, `clrMap` identity.
+    Rendered and decoded the same way: edge pixel `[96,149,61,255]`,
+    solving back (`2*edge - fill`) gives `(80,125,51)` — a darkened
+    green consistent with `accent6` shaded 50%, not black.
+  - Both fixtures' exact pixel math is now also committed regression
+    coverage in `crates/xenon-core/tests/render_e2e.rs`
+    (`real_world_direct_ln_solid_fill_wins_over_a_present_style_lnref`,
+    `real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_
+    and_transform_chain`) — both derive their sampled pixel position
+    programmatically from the shape's own resolved `device_aabb()`
+    (same `emu_to_px` call the renderer itself uses) rather than a
+    hand-picked coordinate, and compare against the fill/stroke 50/50
+    blend with the same `+-4` AA tolerance this file's other real-world
+    pixel tests already use.
+- **Verification**: `cargo test -p xenon-raster -p xenon-core` green
+  immediately after the change (21/21, 49 lib + 20 `render_e2e`, up from
+  18); `cargo test --workspace` re-run fresh after the concurrent
+  nineteenth run's own commit landed — **278 passed / 0 failed**,
+  reported in `## Status` above. `cargo fmt --check` and `cargo clippy
+  --workspace --all-targets -- -D warnings` both clean workspace-wide
+  (not scoped to this run's own crates, since no other crate was dirty
+  by the time this run finished). Also re-ran the real CLI once more,
+  fresh, after `cargo fmt` reformatted the new code, to confirm the
+  fmt pass changed no behavior.
+- REQ: SPEC-04 LR-A1 step 3 (line-color half of the combined fill/line/
+  effect property category), LR-REQ-20 (style refs into Fill/Line/
+  EffectStyleLists — `a:lnRef` is `a:fillRef`'s named sibling there),
+  App K B.7 (the same transform-chain machinery, reused not
+  reimplemented).
 
 ## Done (this iteration, 2026-07-28 nineteenth run — picture placeholders:
 ## `Picture::ph`, wired into the same LR-REQ-23 placeholder-chain
@@ -1619,9 +1744,7 @@
      (on its `phClr` placeholder) with the `a:fillRef`'s substituted
      color's own ops — the one documented gap this run's `a:fillRef`
      extension left (see the Done entry above).
-   - `a:lnRef` (stroke color — `a:fillRef`'s sibling, same style-matrix
-     mechanism and now the same `color_ref_in`/`apply_color_transforms`
-     machinery would apply almost unchanged, not yet read); `p:bg`/
+   - `p:bg`/
      `p:bgPr`/`p:bgRef` (slide background resolution — SPEC-04 has its
      own normative section for this, distinct from shape fills;
      `poi_backgrounds.pptx`, this run's own test fixture, has gradient
@@ -1652,7 +1775,18 @@
      with an actual placeholder-level fill) — flagged, not blocking.
      **Landed, nineteenth run**: Picture placeholders (`Picture::ph` +
      `xenon_layout::scene::walk_with_chain`'s `Picture` arm), proven on
-     `poi_layouts.pptx` slide9, a real found file.
+     `poi_layouts.pptx` slide9, a real found file. **Landed, twentieth
+     run**: `a:lnRef`/direct `a:ln` stroke color
+     (`xenon_core::theme::resolve_slide_strokes`, wired into
+     `render_slide_png_with_theme` via `xenon_raster::render::
+     render_scene_png_with_fills_kinds_and_strokes`), proven on two real
+     found files (`lo_sd_shape-soft-edges.pptx`,
+     `lo_sd_accent-color.pptx`) — stroke-color placeholder-chain
+     **inheritance** (the fill category's own `resolve_slide_fills_
+     with_chain` sibling) and stroke width/dash/cap remain open, plus
+     composing the fmtScheme fill-style-list entry's own transform ops
+     with the `a:fillRef`/`a:lnRef` substituted color's own ops (still
+     the eleventh run's original documented gap, unaffected by this run).
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
    graphicFrame typing, DM-A2 post-lift graph validation, and the arena/
@@ -1766,7 +1900,26 @@
   of why: a human running `cargo build` at exactly the wrong moment would
   see the same real, if temporary, failure. The lightweight claim/
   lock-file suggestion above remains unactioned and is looking
-  increasingly worth someone's time.
+  increasingly worth someone's time. **Update, twentieth run — a
+  seventh episode, this time a genuine same-ticket collision resolved
+  from both sides**: this run resumed from a paused session's stash and
+  independently completed `a:lnRef` stroke color in `xenon-core`/
+  `xenon-raster`; a second, separately-running instance picked up the
+  *same* Next-list item from the same handoff at essentially the same
+  time, started the identical `theme.rs` functions, hit a Write/Edit
+  tool staleness warning against this run's in-progress edits, backed
+  its own duplicate out cleanly, and diverted to Picture placeholders
+  instead (see the "nineteenth run" and "twentieth run" Done entries
+  above for each side's own account) — the two commits (`399a174`,
+  `49cfa84`) landed back-to-back with zero file overlap and no lost
+  work. This is the first episode where a genuine identical-ticket
+  collision (as opposed to a complementary/non-overlapping overlap) was
+  avoided entirely rather than resolved after the fact by one side
+  adopting the other's finished work — encouraging, but it still
+  depended on both sides independently running the same "check before
+  clobbering" discipline this file keeps documenting; the claim/lock-
+  file suggestion above remains the structural fix neither side
+  substitutes for.
 - **Spec gaps found while encoding the layer check** (spec-side fixes via
   registry discipline needed, not code-side improvisation):
   (a) **ARCH-REQ-1's edge set predates the `xenon-xml` crate** — no
