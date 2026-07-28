@@ -32,37 +32,153 @@
   previous hardcoded-black outline, proven on two real found files
   (`lo_sd_shape-soft-edges.pptx`'s direct `a:ln` winning over an also-
   present `a:lnRef`; `lo_sd_accent-color.pptx`'s style-ref-only
-  `a:lnRef` through a `phClr` slot + its own `shade` transform). Still
-  ahead: gradient/pattern fill style-list entries (recorded as
+  `a:lnRef` through a `phClr` slot + its own `shade` transform); and
+  (**twenty-first run**) that stroke/line color now **inherits** through
+  the placeholder chain too, the exact `resolve_slide_fills_with_chain`
+  sibling for the line category
+  (`crate::theme::resolve_slide_strokes_with_chain`) — a placeholder
+  shape with no line color of its own (direct or style-referenced) now
+  resolves its matching layout, then master, placeholder's own line
+  color instead of staying strokeless. Still ahead: gradient/pattern
+  fill style-list entries (recorded as
   present-but-unresolved); `clrMapOvr`; text shaping/autofit; the other
   185 `prstGeom` presets + `custGeom` (App K B.9 — still 2 of 187, both
   with full rotation support); the layout-type-conditional placeholder
   type-equivalence refinement; the render-scale `k` knob (hardcoded to
-  1.0); stroke-color placeholder-chain **inheritance** (the fill
-  category's own sibling, `resolve_slide_fills_with_chain`, has no
-  stroke-color counterpart yet — a documented gap, `crate::theme`'s own
-  module docs); stroke *width*/dash/cap (only the line *color* resolves;
-  the raster stroke stays a hardcoded 1px hairline regardless).
+  1.0); stroke *width*/dash/cap (only the line *color* resolves — direct
+  or inherited; the raster stroke stays a hardcoded 1px hairline
+  regardless).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
   1.97.1 via rust-toolchain.toml).
 - Tests: **GREEN, whole workspace** — `cargo test --workspace`
-  2026-07-28 (twentieth run, re-run fresh after both this run's and the
-  nineteenth run's work were committed): **278 passed / 0 failed**
-  across every crate (xenon-core lib **49**, xenon-raster lib **21**,
-  `render_e2e` **20** — up from 18, the two new real-world stroke-color
-  tests below; xenon-layout lib 52 and xenon-model `lift_p0` 20 are the
-  now-committed nineteenth run's counts, independently re-verified
-  green by this run's own whole-workspace pass rather than trusted at
-  face value; every other crate's suite unaffected).
+  2026-07-28 (twenty-first run): **285 passed / 0 failed** across every
+  crate (xenon-core lib **54** — up from 49, the 5 new
+  `resolve_slide_strokes_with_chain` unit tests below; `render_e2e`
+  **22** — up from 20, the 2 new hand-built placeholder-stroke-
+  inheritance integration tests below; every other crate's suite
+  unaffected, re-verified fresh in this same run).
 - fmt: **GREEN workspace-wide** — `cargo fmt --check` clean.
 - clippy: **GREEN workspace-wide** — `cargo clippy --workspace
   --all-targets -- -D warnings` exit 0.
 ## In flight
-- (nothing of this run's own — this run's `a:lnRef` stroke-color work
-  (below) is committed, not in-flight. `crates/xenon-model/examples/
+- (nothing of this run's own — this run's stroke-color placeholder-
+  chain inheritance work (below) is committed, not in-flight.
+  `crates/xenon-model/examples/
   validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1` are still
   uncommitted work by a separate, non-colliding concurrent loop
   instance, not touched by this run either.)
+
+## Done (this iteration, 2026-07-28 twenty-first run — stroke-color
+## placeholder-chain **inheritance**: `resolve_slide_strokes_with_chain`,
+## the exact `resolve_slide_fills_with_chain` sibling for the line/stroke
+## category, closing the gap the twentieth run's own Status explicitly
+## documented)
+- **Started clean, no concurrency episode this run**: `git log --oneline
+  -5`/`git status` at the very start matched the last known-good commit
+  (`b8aaec7`) exactly, same untracked-file set as recorded there
+  (`Test_Examples/`, `crates/xenon-model/examples/`,
+  `tools/gen_synthetic_pptx.ps1`, plus a few unrelated loose files) — no
+  other instance's edits in flight. Re-checked again immediately before
+  this write-up: still clean, no new commits landed.
+- **The gap, precisely**: `crate::theme::resolve_slide_fills_with_chain`
+  (seventeenth run) gave the fill/style property category placeholder-
+  chain inheritance; `crate::theme::resolve_slide_strokes` (twentieth
+  run) gave the line/stroke category real color resolution but — as its
+  own doc comment and the module-level docs both said in so many words —
+  "no placeholder-chain inheritance yet". This run closes exactly that
+  documented gap, nothing more.
+- `crates/xenon-core/src/theme.rs`: added
+  `resolve_slide_strokes_with_chain` + `collect_strokes_with_chain`,
+  mirroring `resolve_slide_fills_with_chain`/`collect_fills_with_chain`
+  structurally line-for-line (own `p:spPr/a:ln/a:solidFill` or `p:style/
+  a:lnRef` first via `resolve_shape_line_color_full`; failing that, a
+  `p:ph` link is looked up via `xenon_layout::placeholder::
+  resolve_placeholder_property` — the identical LR-REQ-23 matching/
+  level-walk both the geometry and fill categories already reuse — against
+  the matching layout, then master, placeholder shape's own line color).
+  `resolve_slide_strokes` (no chain) is kept unchanged and coexisting,
+  same three-way posture as the geometry/fill categories'
+  `resolve_scene`/`resolve_scene_with_chain` and `resolve_slide_fills`/
+  `resolve_slide_fills_with_chain`. Module-level and function-level doc
+  comments updated to state the gap is closed rather than open. 5 new
+  tests (`resolve_slide_strokes_with_chain_inherits_a_placeholder_line_
+  color_from_the_layout`, `_prefers_the_shapes_own_line_color_over_
+  inherited`, `_falls_through_to_master_when_the_layout_placeholder_has_
+  no_line_color`, `_does_not_fabricate_a_line_color_for_non_placeholder_
+  shapes`, `_descends_into_groups`) — line-for-line the same five cases
+  `resolve_slide_fills_with_chain`'s own test suite already covers, using
+  `<a:ln><a:solidFill>...</a:solidFill></a:ln>` fixture bytes instead of
+  a bare `<a:solidFill>` (the existing `shape_node_with_ph` test helper
+  needed no changes, since it just splices arbitrary bytes into the
+  shape's `sp_pr` `UnknownBag`). Verified genuine red-then-green:
+  temporarily replaced the new function's inheritance fallback with a
+  hardcoded `None`, confirmed exactly the 3 dependent tests failed for
+  the expected reason (`left: 0, right: 1` on the count assertions), then
+  restored the real code and confirmed all 5 passed again.
+- `crates/xenon-core/src/render.rs`: `resolve_slide_scene_with_theme`'s
+  stroke-resolution closure switched from `resolve_slide_strokes` to
+  `resolve_slide_strokes_with_chain`, passing the same `layout_tree`/
+  `master_tree` the fill closure and the geometry chain already compute —
+  `render_slide_png_with_theme` (the CLI's one real entry point) needed
+  **no signature or call-site change at all**, same "extend the richest
+  entry point in place" convention every prior rendering-capability slice
+  has followed. `SlideSceneWithFills::strokes`'s doc comment updated to
+  describe the new inheritance behavior instead of the old documented
+  gap. Verified genuine red-then-green at the integration level too:
+  temporarily reverted the call site back to plain `resolve_slide_strokes`
+  and confirmed the new `render_e2e.rs` test below failed for the exact
+  expected reason (`left: 0, right: 1` on `with_fills.strokes.len()`),
+  then restored the real wiring and confirmed it passed again.
+- **Real, found-file search performed and honestly reported empty, same
+  posture as the seventeenth run's identical fill-category finding**: a
+  throwaway scratch example (`scratch_stroke_chain_scan.rs`, written,
+  run, and deleted — not committed) compared `resolve_slide_strokes`
+  against `resolve_slide_strokes_with_chain` across every real slide part
+  in `Test_Examples/pptx` + `Test_Examples/google_slides` (234 files,
+  3441 slide parts) — **zero** slides where the chain-aware variant
+  resolved strictly more strokes. Same conclusion as the fill category's
+  own 235-file search: real-world authoring tools essentially never put
+  an explicit `a:ln`/`a:lnRef` line color directly on a master/layout
+  **placeholder** shape (position/text-style templates, yes; line color,
+  no). Given that, this run's committed regression coverage
+  (`placeholder_with_no_own_line_color_inherits_its_layout_placeholders_
+  line_color`, `placeholder_stroke_inheritance_is_ignored_by_the_simple_
+  and_chain_only_paths`, `crates/xenon-core/tests/render_e2e.rs`) uses a
+  minimal, fully-real hand-built OPC package (same `build_zip`-based
+  shape as `build_placeholder_fill_inheritance_package`), not a found
+  file, and says so in its own comment.
+- **Real pixel evidence, through the actual CLI, not just the library
+  function or the test harness** (this loop's standing instruction):
+  wrote the hand-built fixture's bytes to `target/stroke_chain_demo.pptx`
+  via a scratch example (written, run, deleted — not committed), then ran
+  `cargo run -p xenon-core --example render_slide -- target/
+  stroke_chain_demo.pptx` — the real command, real process. Output:
+  `rendered target/stroke_chain_demo.pptx [/ppt/slides/slide1.xml] ->
+  stroke_chain_demo.png (366 bytes)`. Decoded the resulting PNG (a second
+  scratch example, also deleted after use): **192x96** px (exact, same
+  EMU/9525 arithmetic as every other fixture in this file), center pixel
+  **pure red `[255,0,0,255]`** (the shape's own direct `accent1` fill,
+  unaffected by this change), top-edge-center pixel **`[246,63,25,255]`**
+  — matching the hand-computed 50/50 blend of the fill (`FF0000`) and the
+  *inherited* stroke color (`accent2`=`ED7D31`, from the layout
+  placeholder's `a:ln`, not present anywhere on the slide-side shape
+  itself) to within 1 unit per channel (`(255+237)/2=246, (0+125)/2=62.5,
+  (0+49)/2=24.5` vs. the rendered `246,63,25`) — proving the inherited
+  stroke color was actually painted through the real CLI, not merely
+  resolved by a library call. The bottom-edge pixel matched identically
+  by the fixture's top/bottom symmetry. Both scratch example files and
+  the scratch fixture/PNG were deleted afterward, not committed (same
+  "run it, look at it, delete it" posture every prior run's scratch
+  checks used).
+- **Verification**: `cargo test -p xenon-core` — 54/54 lib + 22/22
+  `render_e2e` (up from 49/20); `cargo test --workspace` — **285 passed /
+  0 failed** (up from 278: +5 unit tests, +2 integration tests), reported
+  in `## Status` above. `cargo fmt --check` and `cargo clippy --workspace
+  --all-targets -- -D warnings` both clean workspace-wide.
+- REQ: SPEC-04 LR-A1 step 3 (line/stroke half of the combined fill/line/
+  effect property category), LR-REQ-23 (placeholder matching/level-walk
+  rule, reused not reimplemented — third category to reuse it now,
+  after geometry and fill).
 
 ## Done (this iteration, 2026-07-28 twentieth run — a:lnRef/direct a:ln
 ## stroke color, completing a stash left mid-flight by a paused Implement-
@@ -1781,12 +1897,18 @@
      `render_slide_png_with_theme` via `xenon_raster::render::
      render_scene_png_with_fills_kinds_and_strokes`), proven on two real
      found files (`lo_sd_shape-soft-edges.pptx`,
-     `lo_sd_accent-color.pptx`) — stroke-color placeholder-chain
-     **inheritance** (the fill category's own `resolve_slide_fills_
-     with_chain` sibling) and stroke width/dash/cap remain open, plus
-     composing the fmtScheme fill-style-list entry's own transform ops
-     with the `a:fillRef`/`a:lnRef` substituted color's own ops (still
-     the eleventh run's original documented gap, unaffected by this run).
+     `lo_sd_accent-color.pptx`). **Landed, twenty-first run**:
+     stroke-color placeholder-chain **inheritance**
+     (`xenon_core::theme::resolve_slide_strokes_with_chain`, the fill
+     category's own `resolve_slide_fills_with_chain` sibling), wired into
+     `render_slide_png_with_theme` — no real found file exercises this
+     exact gap (same 234/3441-file empty-search finding as the
+     seventeenth run's identical fill-category search), so its committed
+     coverage is a hand-built fixture. Still open: stroke width/dash/cap
+     (only line *color* resolves, direct or inherited), plus composing
+     the fmtScheme fill-style-list entry's own transform ops with the
+     `a:fillRef`/`a:lnRef` substituted color's own ops (still the
+     eleventh run's original documented gap, unaffected by this run).
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
    graphicFrame typing, DM-A2 post-lift graph validation, and the arena/
@@ -1919,7 +2041,12 @@
   depended on both sides independently running the same "check before
   clobbering" discipline this file keeps documenting; the claim/lock-
   file suggestion above remains the structural fix neither side
-  substitutes for.
+  substitutes for. **Update, twenty-first run**: no concurrency episode
+  this time — `git log`/`git status` at both the start and end of the run
+  matched the last known-good commit exactly, with no other instance's
+  files dirty in between. Recorded for completeness, not because
+  anything eventful happened; the claim/lock-file suggestion remains
+  unactioned.
 - **Spec gaps found while encoding the layer check** (spec-side fixes via
   registry discipline needed, not code-side improvisation):
   (a) **ARCH-REQ-1's edge set predates the `xenon-xml` crate** — no

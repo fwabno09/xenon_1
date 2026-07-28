@@ -1301,6 +1301,243 @@ fn real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_transform
 }
 
 // ---------------------------------------------------------------------
+// Placeholder line/stroke color *inheritance* (crate::theme::
+// resolve_slide_strokes_with_chain, LR-A1 step 3's fill/line/effect
+// property category's line half -- the exact `resolve_slide_fills_with_
+// chain` sibling, twenty-first run): a shape with a `p:ph` link and no
+// line color of its own (direct or style-referenced) resolves the
+// matching layout, then master, placeholder's own line color instead.
+//
+// **Honesty note, same posture as the fill category's own identical
+// finding**: a throwaway scan (`crates/xenon-core/examples/
+// scratch_stroke_chain_scan.rs`, not committed) of every real, found file
+// in `Test_Examples/pptx` and `Test_Examples/google_slides` (234 files,
+// 3441 slide parts) for a slide shape with a `p:ph` link, no own line
+// color, whose matching layout/master placeholder *does* resolve one
+// turned up **zero** hits -- the same pattern the seventeenth run
+// documented for fill inheritance: real authoring tools essentially never
+// put an explicit `a:ln`/`a:lnRef` line color directly on a master/layout
+// **placeholder** shape (position/text-style templates, yes; line color,
+// no). Given that, this run's committed regression coverage is a
+// minimal, fully-real hand-built OPC package (same `build_zip`-based
+// shape as `build_placeholder_fill_inheritance_package`), not a found
+// file, and says so here rather than silently claiming otherwise.
+// ---------------------------------------------------------------------
+
+/// A minimal, complete package: the slide's title placeholder has its own
+/// `a:xfrm`/`prstGeom`/direct `a:solidFill` (red, `accent1`) but no line
+/// color of any kind; the matching layout title placeholder has no
+/// `a:xfrm` but does carry a direct `a:ln/a:solidFill` (`accent2`,
+/// `ED7D31`), wired through the same real slideMaster/theme `clrMap`
+/// chain `build_solid_fill_package`/`build_placeholder_fill_inheritance_
+/// package` use (`accent1`/`accent2` map to themselves).
+fn build_placeholder_stroke_inheritance_package() -> Vec<u8> {
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldSz cx="1828800" cy="914400"/>
+</p:presentation>"#;
+
+    // The title placeholder has its own position/size, prstGeom, and a
+    // direct fill -- but deliberately NO line color of any kind (no
+    // a:ln, no p:style/a:lnRef): the exact gap this fixture targets.
+    const SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:schemeClr val="accent1"/></a:solidFill>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+
+    const SLIDE_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+    // The matching layout placeholder has no xfrm/fill, but does carry a
+    // direct a:ln/a:solidFill: the value this fixture's shape should
+    // inherit.
+    const LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+      <p:spPr>
+        <a:ln><a:solidFill><a:schemeClr val="accent2"/></a:solidFill></a:ln>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sldLayout>"#;
+
+    const LAYOUT_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+
+    const MASTER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>"#;
+
+    const MASTER_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+
+    const THEME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="FF0000"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_XML),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_RELS),
+        ("ppt/slideLayouts/slideLayout1.xml", LAYOUT_XML),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", LAYOUT_RELS),
+        ("ppt/slideMasters/slideMaster1.xml", MASTER_XML),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", MASTER_RELS),
+        ("ppt/theme/theme1.xml", THEME_XML),
+    ])
+}
+
+#[test]
+fn placeholder_with_no_own_line_color_inherits_its_layout_placeholders_line_color() {
+    let bytes = build_placeholder_stroke_inheritance_package();
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, &names[0]).expect("resolves");
+    assert_eq!(with_fills.scene.shapes.len(), 1);
+    assert_eq!(
+        with_fills.fills.len(),
+        1,
+        "the title placeholder's own direct accent1 solidFill resolves normally"
+    );
+    assert_eq!(
+        with_fills.strokes.len(),
+        1,
+        "the title placeholder has no line color of its own, but must \
+         inherit its layout placeholder's a:ln/accent2 solidFill"
+    );
+    let (_, fill) = with_fills.fills[0];
+    let (_, stroke) = with_fills.strokes[0];
+    assert_eq!(
+        (fill.r, fill.g, fill.b),
+        (0xFF, 0x00, 0x00),
+        "theme accent1"
+    );
+    assert_eq!(
+        (stroke.r, stroke.g, stroke.b),
+        (0xED, 0x7D, 0x31),
+        "theme accent2, inherited from the layout placeholder"
+    );
+
+    // The real CLI entry point, not just the library resolution function.
+    let shape = &with_fills.scene.shapes[0];
+    let (min_x, min_y, max_x, _) = shape.device_aabb();
+    let top_row = xenon_layout::math::emu_to_px(min_y) as u32;
+    let mid_col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (192, 96)); // 1828800x914400 EMU / 9525
+    assert!(
+        top_row < h && mid_col < w,
+        "sampled point inside the canvas"
+    );
+    let idx = ((top_row * w + mid_col) * 4) as usize;
+    let got = &pixels[idx..idx + 4];
+
+    // Same 50/50 top-edge hairline-stroke-over-fill reasoning as the
+    // twentieth run's real-world direct/style-ref stroke tests: the
+    // shape's top edge sits exactly on an integer device-pixel boundary,
+    // so the 1px hairline stroke centered on it blends ~50/50 with the
+    // fill immediately below it.
+    let expected: [u8; 3] = [
+        ((u16::from(fill.r) + u16::from(stroke.r)) / 2) as u8,
+        ((u16::from(fill.g) + u16::from(stroke.g)) / 2) as u8,
+        ((u16::from(fill.b) + u16::from(stroke.b)) / 2) as u8,
+    ];
+    for (ch, (&g, &e)) in got[..3].iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (i16::from(g) - i16::from(e)).abs() <= 4,
+            "channel {ch}: got {g}, expected ~{e} (fill/inherited-stroke \
+             50/50 AA blend, +-4 tolerance) -- pixels: {got:?}"
+        );
+    }
+}
+
+/// The simple/chain-only paths must still be unaffected -- they resolve
+/// no strokes at all (direct or inherited), same posture as
+/// `placeholder_fill_inheritance_is_ignored_by_the_simple_and_chain_only_paths`.
+#[test]
+fn placeholder_stroke_inheritance_is_ignored_by_the_simple_and_chain_only_paths() {
+    let bytes = build_placeholder_stroke_inheritance_package();
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+
+    // The simple path resolves neither fills nor strokes -- the title's
+    // own accent1 fill never paints, so the center stays white.
+    let png_bytes = render_slide_png(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let center = ((h / 2 * w + w / 2) * 4) as usize;
+    assert_eq!(
+        &pixels[center..center + 4],
+        &[255, 255, 255, 255],
+        "the simple path never paints fills or strokes -- center stays white"
+    );
+
+    let chain_png = render_slide_png_with_chain(&bytes, &names[0]).expect("renders");
+    let (_, _, chain_pixels) = decode_png(&chain_png);
+    assert_eq!(
+        &chain_pixels[center..center + 4],
+        &[255, 255, 255, 255],
+        "the chain-only path resolves geometry inheritance, not fills or strokes"
+    );
+}
+
+// ---------------------------------------------------------------------
 // CLI-example currency (the "render_slide.rs keeps calling a stale,
 // less-capable render_slide_png_with_* function" regression that has
 // already happened twice: `_with_chain` landed but the example kept

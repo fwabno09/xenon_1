@@ -20,7 +20,8 @@ use xenon_layout::color::ResolvedColor;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::slide_path_kinds;
 use crate::theme::{
-    read_clr_map, read_color_scheme, resolve_slide_fills_with_chain, resolve_slide_strokes,
+    read_clr_map, read_color_scheme, resolve_slide_fills_with_chain,
+    resolve_slide_strokes_with_chain,
 };
 
 /// Relationship-type URI suffixes IO-A1's edges use to find a slide's
@@ -268,13 +269,15 @@ pub struct SlideSceneWithFills {
     pub kinds: Vec<(ObjectId, PathKind)>,
     /// `(shape id, resolved line/stroke color)` for every shape whose own
     /// `p:spPr/a:ln/a:solidFill` or `p:style/a:lnRef` resolved to a
-    /// concrete color ([`crate::theme::resolve_slide_strokes`] — the
+    /// concrete color, **or**, absent that, whose matching layout/master
+    /// placeholder's own line color did
+    /// ([`crate::theme::resolve_slide_strokes_with_chain`] — the
     /// `a:fillRef`/`a:lnRef` sibling mechanism, SPEC-04 LR-A1's combined
-    /// fill/line/effect property category). **No placeholder-chain
-    /// inheritance yet** (documented gap, `crate::theme`'s own module
-    /// docs) — shapes without a resolvable line color of their own are
-    /// simply absent, and the renderer keeps its existing hardcoded-black
-    /// stroke default for them, same as before this field existed.
+    /// fill/line/effect property category, now with the same placeholder-
+    /// chain inheritance the fill category already has). Shapes without a
+    /// resolvable line color at any chain level are simply absent, and the
+    /// renderer keeps its existing hardcoded-black stroke default for
+    /// them, same as before this field existed.
     pub strokes: Vec<(ObjectId, ResolvedColor)>,
 }
 
@@ -357,8 +360,10 @@ pub fn resolve_slide_scene_with_theme(
         let theme_part = package.part(theme_name.as_deref()?)?;
         let theme_tree = theme_part.xml(&xml_limits).ok()?;
         let scheme = read_color_scheme(theme_tree)?;
-        Some(resolve_slide_strokes(
+        Some(resolve_slide_strokes_with_chain(
             &lifted.tree,
+            layout_tree.as_ref(),
+            master_tree.as_ref(),
             theme_tree,
             &clr_map,
             &scheme,

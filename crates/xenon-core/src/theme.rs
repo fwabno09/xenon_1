@@ -66,14 +66,15 @@
 //! `p:style/a:lnRef` resolves through the theme's `a:lnStyleLst` when
 //! that slot is a plain `phClr` solid fill (same restriction as the fill
 //! case â€” a gradient/pattern line fill, or a non-`phClr` color, is
-//! recorded as present but unsupported). **Narrower than the fill case,
-//! documented gap**: [`resolve_slide_strokes`] has no placeholder-chain
-//! **inheritance** sibling yet (the fill category's own
-//! `resolve_slide_fills_with_chain`, seventeenth run) â€” a placeholder
-//! shape with no line color of its own does not yet inherit its layout/
-//! master placeholder's line color; a future ticket could add that the
-//! same way, reusing `xenon_layout::placeholder::
-//! resolve_placeholder_property` again.
+//! recorded as present but unsupported). **Line color *inheritance*
+//! through the placeholder chain** ([`resolve_slide_strokes_with_chain`],
+//! twenty-first run): the fill category's own `resolve_slide_fills_with_
+//! chain` (seventeenth run) sibling for the line/stroke category â€” a
+//! placeholder shape with no line color of its own (direct or style-
+//! referenced) now inherits its matching layout, then master, placeholder
+//! shape's own line color, reusing `xenon_layout::placeholder::
+//! resolve_placeholder_property` exactly as the fill category does.
+//! [`resolve_slide_strokes`] (no chain) is kept unchanged alongside it.
 //!
 //! **Deliberately out of scope**: `clrMapOvr` (a slide/layout override of
 //! the master's `p:clrMap` â€” this module always resolves through the
@@ -693,9 +694,10 @@ pub fn resolve_shape_line_color_full(
 /// resolves to a color, own `a:ln/a:solidFill` first then `p:style/
 /// a:lnRef` ([`resolve_shape_line_color_full`]) â€” descends into groups,
 /// same posture as [`resolve_slide_fills`]. **No placeholder-chain
-/// inheritance yet** (see the module docs' documented gap) â€” a
-/// placeholder shape with no line color of its own is simply absent here,
-/// never falling back to its layout/master placeholder's line color.
+/// inheritance** â€” a placeholder shape with no line color of its own is
+/// simply absent here, never falling back to its layout/master
+/// placeholder's line color; see [`resolve_slide_strokes_with_chain`] for
+/// that.
 #[must_use]
 pub fn resolve_slide_strokes(
     tree: &ShapeTree,
@@ -731,6 +733,108 @@ fn collect_strokes(
                 }
             }
             ShapeNode::Group(g) => collect_strokes(&g.children, theme_tree, clr_map, scheme, out),
+            ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
+/// Like [`resolve_slide_strokes`], but with line/stroke color
+/// **inheritance** through the placeholder chain â€” the exact `resolve_
+/// slide_fills_with_chain` sibling for the line/stroke category
+/// (SPEC-04 LR-A1 step 3, LR-REQ-20's fill/line/effect property category):
+/// a shape with a `p:ph` link and no line color of its own (neither a
+/// direct `p:spPr/a:ln/a:solidFill` nor a resolvable `p:style/a:lnRef`,
+/// [`resolve_shape_line_color_full`]) looks up the matching layout, then
+/// master, placeholder shape
+/// ([`xenon_layout::placeholder::resolve_placeholder_property`], the
+/// identical LR-REQ-23 matching/level-walk both the geometry and fill
+/// categories already use) and resolves *that* placeholder's own line
+/// color instead. [`resolve_slide_strokes`] (no chain) is kept unchanged
+/// alongside it, same coexistence as `resolve_slide_fills`/`resolve_slide_
+/// fills_with_chain`.
+///
+/// **Scope note, identical to the fill category's own**: a shape's `p:ph`
+/// link is matched only against `layout_tree`/`master_tree`'s top-level
+/// shapes (placeholders are never nested inside a `p:grpSp`), regardless
+/// of how deeply the querying shape is itself nested inside slide-side
+/// groups.
+#[must_use]
+pub fn resolve_slide_strokes_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_tree: Option<&ShapeTree>,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedColor)> {
+    let mut out = Vec::new();
+    collect_strokes_with_chain(
+        &tree.shapes,
+        layout_tree,
+        master_tree,
+        theme_tree,
+        clr_map,
+        scheme,
+        &mut out,
+    );
+    out
+}
+
+fn collect_strokes_with_chain(
+    nodes: &[ShapeNode],
+    layout_tree: Option<&ShapeTree>,
+    master_tree: Option<&ShapeTree>,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedColor)>,
+) {
+    let empty_bag = UnknownBag::new();
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) => {
+                let own = s.sp_pr.as_ref().and_then(|sp_pr| {
+                    resolve_shape_line_color_full(
+                        &s.unknown,
+                        &sp_pr.unknown,
+                        theme_tree,
+                        clr_map,
+                        scheme,
+                    )
+                });
+                let inherited = own.or_else(|| {
+                    let ph = s.ph.as_ref()?;
+                    xenon_layout::placeholder::resolve_placeholder_property(
+                        ph,
+                        layout_tree,
+                        master_tree,
+                        |candidate| {
+                            let sp_pr_bag =
+                                candidate.sp_pr.as_ref().map_or(&empty_bag, |p| &p.unknown);
+                            resolve_shape_line_color_full(
+                                &candidate.unknown,
+                                sp_pr_bag,
+                                theme_tree,
+                                clr_map,
+                                scheme,
+                            )
+                        },
+                    )
+                    .map(|(rgb, _level)| rgb)
+                });
+                if let Some(rgb) = inherited {
+                    out.push((s.id, rgb));
+                }
+            }
+            ShapeNode::Group(g) => collect_strokes_with_chain(
+                &g.children,
+                layout_tree,
+                master_tree,
+                theme_tree,
+                clr_map,
+                scheme,
+                out,
+            ),
             ShapeNode::Picture(_) => {}
         }
     }
@@ -2413,5 +2517,179 @@ mod tests {
             resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].0, ObjectId::from_key("slide#g#title"));
+    }
+
+    #[test]
+    fn resolve_slide_strokes_with_chain_inherits_a_placeholder_line_color_from_the_layout() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4, mapped identity
+        let theme = fmt_scheme_theme_tree();
+
+        // Slide: a title placeholder with no line color of its own.
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+        // Layout: the matching title placeholder, with a direct a:ln solidFill.
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
+        )]);
+
+        let strokes =
+            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(strokes[0].0, ObjectId::from_key("slide#title"));
+        assert_eq!(
+            (
+                strokes[0].1.r,
+                strokes[0].1.g,
+                strokes[0].1.b,
+                strokes[0].1.a
+            ),
+            (0x44, 0x72, 0xC4, 255)
+        );
+    }
+
+    #[test]
+    fn resolve_slide_strokes_with_chain_prefers_the_shapes_own_line_color_over_inherited() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            Some(br#"<a:ln><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:ln>"#),
+        )]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
+        )]);
+
+        let strokes =
+            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(
+            (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b),
+            (0, 255, 0),
+            "the shape's own a:ln solidFill must win over the inherited placeholder line color"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_strokes_with_chain_falls_through_to_master_when_the_layout_placeholder_has_no_line_color(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+        // Layout has a matching placeholder, but it has no line color of its
+        // own -- "skip missing level", same rule the geometry/fill
+        // categories use.
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+        let master = tree_of_shapes(vec![shape_node_with_ph(
+            "master#title",
+            Some("title"),
+            None,
+            Some(br#"<a:ln><a:solidFill><a:srgbClr val="123456"/></a:solidFill></a:ln>"#),
+        )]);
+
+        let strokes = resolve_slide_strokes_with_chain(
+            &slide,
+            Some(&layout),
+            Some(&master),
+            &theme,
+            &map,
+            &scheme,
+        );
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(
+            (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b),
+            (0x12, 0x34, 0x56)
+        );
+    }
+
+    #[test]
+    fn resolve_slide_strokes_with_chain_does_not_fabricate_a_line_color_for_non_placeholder_shapes()
+    {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let plain_shape = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("slide#plain"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::new(),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let slide = tree_of_shapes(vec![plain_shape]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
+        )]);
+
+        let strokes =
+            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert!(
+            strokes.is_empty(),
+            "a shape with no p:ph link must never inherit a placeholder's line color"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_strokes_with_chain_descends_into_groups() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let inner = shape_node_with_ph("slide#g#title", Some("title"), None, None);
+        let group = ShapeNode::Group(GroupShape {
+            id: ObjectId::from_key("slide#g"),
+            cnvpr_id: 2,
+            name: String::new(),
+            grp_sp_pr: None,
+            children: vec![inner],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let slide = tree_of_shapes(vec![group]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
+        )]);
+
+        let strokes =
+            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(strokes[0].0, ObjectId::from_key("slide#g#title"));
     }
 }
