@@ -116,6 +116,7 @@ use xenon_layout::color::{apply_color_transforms, ColorTransformOp, ResolvedColo
 use xenon_layout::math::EMU_PER_PX_AT_SCALE_1;
 use xenon_model::package::Package;
 use xenon_model::tree::{ShapeNode, ShapeTree};
+use xenon_raster::backend::{LineCap, LineJoin, StrokeStyle};
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
@@ -686,6 +687,44 @@ pub fn shape_ln_width(sp_pr_bag: &UnknownBag) -> Option<i64> {
     extract_own_attr(text, 0, "w").and_then(|s| s.parse().ok())
 }
 
+/// Scan a shape's own `p:spPr` [`UnknownBag`] for its `a:ln` child and
+/// extract its `@cap` attribute plus its join-choice child element
+/// (`a:round`/`a:bevel`/`a:miter`) -- `spec05.tex`'s own data table:
+/// `"@cap: flat,round,sq -> butt/round/square caps"`,
+/// `"a:round/bevel/miter -> join, miter limit 8.0 fixed"` (the fixed-8
+/// policy is why there is no `lim` read here -- see
+/// [`xenon_raster::backend::LineJoin`]'s own doc comment). Direct
+/// properties only (no `p:style/a:lnRef` style-ref for this category
+/// yet, same incremental order width/color themselves followed). `None`
+/// only when there is no `a:ln` entry at all; an `a:ln` with neither
+/// `@cap` nor a recognized join child still resolves to
+/// `Some(StrokeStyle::default())` (butt cap, miter join) -- distinct
+/// from "no `a:ln` at all", even though both currently produce the same
+/// value, since a future dash-resolution ticket reading the same `a:ln`
+/// span benefits from knowing whether one was present.
+#[must_use]
+pub fn shape_ln_style(sp_pr_bag: &UnknownBag) -> Option<StrokeStyle> {
+    let ln_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(ln_bytes).ok()?;
+    let cap = match extract_own_attr(text, 0, "cap").as_deref() {
+        Some("rnd") => LineCap::Round,
+        Some("sq") => LineCap::Square,
+        _ => LineCap::Butt,
+    };
+    let join = if find_tag_start(text, "round").is_some() {
+        LineJoin::Round
+    } else if find_tag_start(text, "bevel").is_some() {
+        LineJoin::Bevel
+    } else {
+        LineJoin::Miter
+    };
+    Some(StrokeStyle { cap, join })
+}
+
 /// Scan a shape's *own* [`UnknownBag`] (`p:style`'s bytes, same source as
 /// [`shape_style_fill_ref`]) for `p:style/a:lnRef` and extract its index
 /// + color reference.
@@ -956,6 +995,46 @@ fn collect_stroke_widths(
                 out.push((s.id, width));
             }
             ShapeNode::Group(g) => collect_stroke_widths(&g.children, theme_tree, out),
+            ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
+/// Every shape's (id, resolved [`StrokeStyle`]) pair in `tree` whose own
+/// `a:ln` element resolves one ([`shape_ln_style`], direct properties
+/// only -- no `p:style/a:lnRef` style-ref for this category yet, same
+/// incremental order the color/width categories themselves followed).
+/// Unlike [`resolve_slide_stroke_widths`], this is genuinely partial: a
+/// shape with no `a:ln` at all is simply absent, and the raster layer's
+/// own default (`StrokeStyle::default()`, butt cap + miter join) applies
+/// -- there is no non-obvious "hairline"-style default to force through
+/// here the way width had, so the plain `Option`-based, "absent means
+/// use the caller's own default" posture (matching
+/// [`resolve_slide_strokes`]'s color table) fits better than width's
+/// total-function one.
+#[must_use]
+pub fn resolve_slide_stroke_styles(
+    tree: &ShapeTree,
+) -> Vec<(xenon_model::object_id::ObjectId, StrokeStyle)> {
+    let mut out = Vec::new();
+    collect_stroke_styles(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_stroke_styles(
+    nodes: &[ShapeNode],
+    out: &mut Vec<(xenon_model::object_id::ObjectId, StrokeStyle)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) => {
+                if let Some(sp_pr) = &s.sp_pr {
+                    if let Some(style) = shape_ln_style(&sp_pr.unknown) {
+                        out.push((s.id, style));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_stroke_styles(&g.children, out),
             ShapeNode::Picture(_) => {}
         }
     }
@@ -2499,6 +2578,57 @@ mod tests {
         assert_eq!(shape_ln_width(&no_w_bag), None);
     }
 
+    #[test]
+    fn shape_ln_style_reads_cap_and_join() {
+        let round_cap_round_join = bag_with(
+            br#"<a:ln w="12700" cap="rnd"><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill><a:round/></a:ln>"#,
+        );
+        assert_eq!(
+            shape_ln_style(&round_cap_round_join),
+            Some(StrokeStyle {
+                cap: LineCap::Round,
+                join: LineJoin::Round,
+            })
+        );
+
+        let square_cap_bevel_join = bag_with(br#"<a:ln cap="sq"><a:bevel/></a:ln>"#);
+        assert_eq!(
+            shape_ln_style(&square_cap_bevel_join),
+            Some(StrokeStyle {
+                cap: LineCap::Square,
+                join: LineJoin::Bevel,
+            })
+        );
+
+        let explicit_miter = bag_with(br#"<a:ln><a:miter lim="800000"/></a:ln>"#);
+        assert_eq!(
+            shape_ln_style(&explicit_miter),
+            Some(StrokeStyle {
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+            }),
+            "the miter limit itself is a fixed engine policy, not read from @lim"
+        );
+    }
+
+    #[test]
+    fn shape_ln_style_defaults_to_butt_and_miter_when_ln_has_neither() {
+        let bare_ln =
+            bag_with(br#"<a:ln><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:ln>"#);
+        assert_eq!(
+            shape_ln_style(&bare_ln),
+            Some(StrokeStyle {
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+            })
+        );
+    }
+
+    #[test]
+    fn shape_ln_style_none_for_absent_ln() {
+        assert_eq!(shape_ln_style(&UnknownBag::new()), None);
+    }
+
     // ---- p:style/a:lnRef (style-matrix line-color resolution) ----------
 
     #[test]
@@ -2927,6 +3057,56 @@ mod tests {
                 .find(|(id, _)| *id == ObjectId::from_key("s#defaulted"))
                 .map(|&(_, w)| w),
             Some(EMU_PER_PX_AT_SCALE_1)
+        );
+    }
+
+    #[test]
+    fn resolve_slide_stroke_styles_resolves_only_shapes_with_their_own_ln() {
+        let styled = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("s#styled"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(br#"<a:ln cap="rnd"><a:round/></a:ln>"#),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let unstyled = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("s#none"),
+            cnvpr_id: 2,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::new(),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let tree = tree_of_shapes(vec![styled, unstyled]);
+
+        let styles = resolve_slide_stroke_styles(&tree);
+        assert_eq!(
+            styles,
+            vec![(
+                ObjectId::from_key("s#styled"),
+                StrokeStyle {
+                    cap: LineCap::Round,
+                    join: LineJoin::Round,
+                }
+            )],
+            "only the shape with its own a:ln gets an entry: {styles:?}"
         );
     }
 

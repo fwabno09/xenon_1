@@ -92,6 +92,48 @@ pub struct QuadPath {
     pub corners: [(f32, f32); 4],
 }
 
+/// `a:ln@cap` (App K B.10/`spec05.tex`'s own data table row: `"flat,
+/// round, sq" -> "butt / round / square caps"`). Backend-agnostic (same
+/// posture as [`Rgba8`] not leaking a raw `tiny_skia::Color`) — this
+/// crate's one implementation maps it to `tiny_skia::LineCap` internally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineCap {
+    /// `cap="flat"`, or absent (ECMA's own default).
+    #[default]
+    Butt,
+    /// `cap="rnd"`.
+    Round,
+    /// `cap="sq"`.
+    Square,
+}
+
+/// `a:ln`'s join choice child (`a:round`/`a:bevel`/`a:miter`; App K
+/// B.10's own data table row: `"a:round/bevel/miter" -> join`). The
+/// miter *limit* is not part of this type: `spec05.tex` states it as
+/// "miter limit 8.0 fixed" — a fixed engine policy, not a per-shape
+/// `a:miter@lim` read, so there is nothing here to carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineJoin {
+    /// `<a:miter/>`, or absent (ECMA's own default).
+    #[default]
+    Miter,
+    /// `<a:round/>`.
+    Round,
+    /// `<a:bevel/>`.
+    Bevel,
+}
+
+/// `a:ln`'s cap + join, always read together from the same element in
+/// practice — bundled into one type rather than two independent
+/// parameters on every stroke call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StrokeStyle {
+    /// The line cap (butt/round/square).
+    pub cap: LineCap,
+    /// The line join (miter/round/bevel), miter limit fixed at 8.0.
+    pub join: LineJoin,
+}
+
 /// RN-REQ-18's backend trait (see module docs for the adaptation note).
 pub trait RasterBackend {
     /// Allocate the target at `width_px x height_px` and paint the
@@ -118,8 +160,11 @@ pub trait RasterBackend {
     /// RN-REQ-16's true device-space corners rather than a bounding box.
     fn fill_quad(&mut self, quad: &QuadPath, paint: Rgba8);
     /// Stroke a quadrilateral's outline, same hairline-default posture
-    /// as [`Self::stroke_path`].
-    fn stroke_quad(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32);
+    /// as [`Self::stroke_path`]. `style` maps `a:ln@cap`/`a:ln`'s join
+    /// choice child (`Default::default()` — butt cap, miter join — for
+    /// callers with no resolved style, byte-identical to this method's
+    /// pre-`StrokeStyle` behavior).
+    fn stroke_quad(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32, style: StrokeStyle);
     /// Fill the ellipse inscribed in `quad`'s true (typically rotated/
     /// flipped) parallelogram — `prstGeom prst="ellipse"`
     /// (`crate::scene::PathKind::Ellipse`), RN-REQ-16 extended to this
@@ -128,8 +173,15 @@ pub trait RasterBackend {
     /// not the ellipse inscribed in the rotated shape's *unrotated* AABB.
     fn fill_quad_ellipse(&mut self, quad: &QuadPath, paint: Rgba8);
     /// Stroke the ellipse inscribed in `quad`'s true parallelogram, same
-    /// hairline-default posture as [`Self::stroke_path`].
-    fn stroke_quad_ellipse(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32);
+    /// hairline-default posture as [`Self::stroke_path`], same `style`
+    /// contract as [`Self::stroke_quad`].
+    fn stroke_quad_ellipse(
+        &mut self,
+        quad: &QuadPath,
+        paint: Rgba8,
+        width_px: f32,
+        style: StrokeStyle,
+    );
     /// RN-REQ-19 glyph compositing — no-op (no `GlyphRun` nodes exist).
     fn blit_glyphs(&mut self);
     /// RN-REQ-20 clip-stack push (`true`) / pop (`false`) — no-op (no
@@ -156,6 +208,28 @@ fn sk_paint(color: Rgba8) -> Paint<'static> {
 
 fn sk_rect(path: &RectPath) -> Option<Rect> {
     Rect::from_xywh(path.x, path.y, path.w, path.h)
+}
+
+/// `StrokeStyle` -> `tiny_skia::Stroke`, miter limit fixed at 8.0
+/// (`spec05.tex`'s own "miter limit 8.0 fixed" policy — not a per-shape
+/// `a:miter@lim` read, so there is no limit parameter to thread through
+/// here).
+fn sk_stroke(width_px: f32, style: StrokeStyle) -> Stroke {
+    Stroke {
+        width: width_px,
+        miter_limit: 8.0,
+        line_cap: match style.cap {
+            LineCap::Butt => tiny_skia::LineCap::Butt,
+            LineCap::Round => tiny_skia::LineCap::Round,
+            LineCap::Square => tiny_skia::LineCap::Square,
+        },
+        line_join: match style.join {
+            LineJoin::Miter => tiny_skia::LineJoin::Miter,
+            LineJoin::Round => tiny_skia::LineJoin::Round,
+            LineJoin::Bevel => tiny_skia::LineJoin::Bevel,
+        },
+        ..Stroke::default()
+    }
 }
 
 impl TinySkiaBackend {
@@ -288,15 +362,12 @@ impl RasterBackend for TinySkiaBackend {
         }
     }
 
-    fn stroke_quad(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32) {
+    fn stroke_quad(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32, style: StrokeStyle) {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
         let sk_paint = sk_paint(paint);
-        let stroke = Stroke {
-            width: width_px,
-            ..Stroke::default()
-        };
+        let stroke = sk_stroke(width_px, style);
         if let Some(sk_path) = quad_path(quad) {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
@@ -318,15 +389,18 @@ impl RasterBackend for TinySkiaBackend {
         }
     }
 
-    fn stroke_quad_ellipse(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32) {
+    fn stroke_quad_ellipse(
+        &mut self,
+        quad: &QuadPath,
+        paint: Rgba8,
+        width_px: f32,
+        style: StrokeStyle,
+    ) {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
         let sk_paint = sk_paint(paint);
-        let stroke = Stroke {
-            width: width_px,
-            ..Stroke::default()
-        };
+        let stroke = sk_stroke(width_px, style);
         if let Some(sk_path) = quad_ellipse_path(quad) {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
@@ -371,6 +445,43 @@ mod tests {
             .pixels
             .chunks_exact(4)
             .all(|p| p == [255, 255, 255, 255]));
+    }
+
+    /// `StrokeStyle` -> `tiny_skia::Stroke` mapping, checked directly
+    /// (this crate's own module, so the private `sk_stroke` helper is
+    /// reachable) -- a pixel-level test can't easily discriminate join
+    /// kinds on a closed rectangle/quad outline (miter/round/bevel look
+    /// nearly identical at a plain 90-degree corner; the visible
+    /// difference needs an acute angle or an open path, neither of which
+    /// this crate's shapes are), so this checks the mapping logic
+    /// directly instead of inferring it from painted pixels.
+    #[test]
+    fn sk_stroke_maps_cap_and_join_with_a_fixed_miter_limit() {
+        let s = sk_stroke(2.0, StrokeStyle::default());
+        assert_eq!(s.line_cap, tiny_skia::LineCap::Butt);
+        assert_eq!(s.line_join, tiny_skia::LineJoin::Miter);
+        assert_eq!(s.miter_limit, 8.0, "spec05.tex's own fixed miter-8 policy");
+
+        let s = sk_stroke(
+            2.0,
+            StrokeStyle {
+                cap: LineCap::Round,
+                join: LineJoin::Round,
+            },
+        );
+        assert_eq!(s.line_cap, tiny_skia::LineCap::Round);
+        assert_eq!(s.line_join, tiny_skia::LineJoin::Round);
+        assert_eq!(s.miter_limit, 8.0, "fixed regardless of join kind");
+
+        let s = sk_stroke(
+            2.0,
+            StrokeStyle {
+                cap: LineCap::Square,
+                join: LineJoin::Bevel,
+            },
+        );
+        assert_eq!(s.line_cap, tiny_skia::LineCap::Square);
+        assert_eq!(s.line_join, tiny_skia::LineJoin::Bevel);
     }
 
     #[test]
@@ -447,7 +558,7 @@ mod tests {
         let axis_aligned = QuadPath {
             corners: [(1.0, 1.0), (19.0, 1.0), (19.0, 19.0), (1.0, 19.0)],
         };
-        backend.stroke_quad_ellipse(&axis_aligned, Rgba8::BLACK, 1.0);
+        backend.stroke_quad_ellipse(&axis_aligned, Rgba8::BLACK, 1.0, StrokeStyle::default());
         let buf = backend.end().expect("end ok");
         let corner_i = 0usize;
         assert_eq!(
@@ -540,7 +651,7 @@ mod tests {
         let diamond = QuadPath {
             corners: [(10.0, 1.0), (19.0, 10.0), (10.0, 19.0), (1.0, 10.0)],
         };
-        backend.stroke_quad(&diamond, Rgba8::BLACK, 1.0);
+        backend.stroke_quad(&diamond, Rgba8::BLACK, 1.0, StrokeStyle::default());
         let buf = backend.end().expect("end ok");
         let corner_i = 0usize;
         assert_eq!(

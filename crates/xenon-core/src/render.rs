@@ -10,9 +10,9 @@ use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene};
 use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
 use xenon_opc::container::OpcLimits;
-use xenon_raster::backend::Rgba8;
+use xenon_raster::backend::{Rgba8, StrokeStyle};
 use xenon_raster::render::{
-    render_scene_png, render_scene_png_with_fills_kinds_strokes_widths_scale_and_background,
+    render_scene_png, render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_background,
 };
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
@@ -23,7 +23,7 @@ use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_E
 use crate::shape_kind::slide_path_kinds;
 use crate::theme::{
     read_clr_map, read_color_scheme, resolve_slide_background, resolve_slide_fills_with_chain,
-    resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
+    resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
 };
 
 /// Relationship-type URI suffixes IO-A1's edges use to find a slide's
@@ -291,6 +291,13 @@ pub struct SlideSceneWithFills {
     /// raster layer's own scaled hairline default, identical to the
     /// pre-width-resolution behavior).
     pub widths: Vec<(ObjectId, i64)>,
+    /// `(shape id, resolved [`StrokeStyle`]) for every shape whose own
+    /// `a:ln` resolved one ([`crate::theme::resolve_slide_stroke_styles`],
+    /// `a:ln@cap` + its join-choice child, direct properties only — no
+    /// `p:style/a:lnRef` style-ref for this category yet). Genuinely
+    /// partial, same posture as `strokes` (not `widths`): a shape absent
+    /// here keeps the raster layer's own default (butt cap, miter join).
+    pub styles: Vec<(ObjectId, StrokeStyle)>,
     /// The resolved slide background color
     /// ([`crate::theme::resolve_slide_background`], SPEC-04's own chain:
     /// slide `p:bg` -> layout `p:bg` -> master `p:bg` -> default white).
@@ -399,6 +406,10 @@ pub fn resolve_slide_scene_with_theme(
     })()
     .unwrap_or_default();
 
+    // Direct properties only (no theme/style-ref involved), so this
+    // needs no `.unwrap_or_default()` gate the way `widths` does.
+    let styles = resolve_slide_stroke_styles(&lifted.tree);
+
     // Background resolution is total (always resolves to *something*,
     // defaulting to white) so it does not need the fills/strokes/widths
     // `.unwrap_or_default()` gating pattern -- an empty ClrMap/ColorScheme
@@ -429,6 +440,7 @@ pub fn resolve_slide_scene_with_theme(
         kinds,
         strokes,
         widths,
+        styles,
         background,
     })
 }
@@ -483,6 +495,7 @@ pub fn render_slide_png_with_theme(
         kinds,
         strokes,
         widths,
+        styles,
         background,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     let to_rgba8 = |rgb: ResolvedColor| -> Rgba8 {
@@ -499,12 +512,13 @@ pub fn render_slide_png_with_theme(
         .into_iter()
         .map(|(id, c)| (id, to_rgba8(c)))
         .collect();
-    render_scene_png_with_fills_kinds_strokes_widths_scale_and_background(
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_background(
         &scene,
         &fills,
         &kinds,
         &strokes,
         &widths,
+        &styles,
         scale_fx,
         to_rgba8(background),
     )

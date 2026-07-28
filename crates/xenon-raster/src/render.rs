@@ -7,7 +7,7 @@
 use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
-use crate::backend::{QuadPath, RasterBackend, Rgba8, TinySkiaBackend};
+use crate::backend::{QuadPath, RasterBackend, Rgba8, StrokeStyle, TinySkiaBackend};
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
 
@@ -21,7 +21,16 @@ use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, Scen
 /// [`render_scene_png_with_fills`] and
 /// [`render_scene_png_with_fills_and_kinds`] for the richer siblings.
 pub fn render_scene_png(resolved: &ResolvedScene) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE)
+    render_scene_png_core(
+        resolved,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        SCALE_FX_ONE,
+        Rgba8::WHITE,
+    )
 }
 
 /// Like [`render_scene_png`], but paints a solid fill under each shape's
@@ -35,7 +44,16 @@ pub fn render_scene_png_with_fills(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE)
+    render_scene_png_core(
+        resolved,
+        fills,
+        &[],
+        &[],
+        &[],
+        &[],
+        SCALE_FX_ONE,
+        Rgba8::WHITE,
+    )
 }
 
 /// Like [`render_scene_png_with_fills`], but shapes whose `ObjectId`
@@ -49,7 +67,16 @@ pub fn render_scene_png_with_fills_and_kinds(
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds, &[], &[], SCALE_FX_ONE, Rgba8::WHITE)
+    render_scene_png_core(
+        resolved,
+        fills,
+        kinds,
+        &[],
+        &[],
+        &[],
+        SCALE_FX_ONE,
+        Rgba8::WHITE,
+    )
 }
 
 /// Like [`render_scene_png_with_fills_and_kinds`], but shapes whose
@@ -73,6 +100,7 @@ pub fn render_scene_png_with_fills_kinds_and_strokes(
         fills,
         kinds,
         strokes,
+        &[],
         &[],
         SCALE_FX_ONE,
         Rgba8::WHITE,
@@ -103,7 +131,16 @@ pub fn render_scene_png_with_fills_kinds_strokes_and_scale(
     strokes: &[(ObjectId, Rgba8)],
     scale_fx: i64,
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds, strokes, &[], scale_fx, Rgba8::WHITE)
+    render_scene_png_core(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        &[],
+        &[],
+        scale_fx,
+        Rgba8::WHITE,
+    )
 }
 
 /// Like [`render_scene_png_with_fills_kinds_strokes_and_scale`], but
@@ -139,6 +176,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_and_scale(
         kinds,
         strokes,
         widths,
+        &[],
         scale_fx,
         Rgba8::WHITE,
     )
@@ -163,16 +201,54 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_scale_and_background(
     background: Rgba8,
 ) -> Result<Vec<u8>, RasterError> {
     render_scene_png_core(
-        resolved, fills, kinds, strokes, widths, scale_fx, background,
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        &[],
+        scale_fx,
+        background,
     )
 }
 
+/// Like
+/// [`render_scene_png_with_fills_kinds_strokes_widths_scale_and_background`],
+/// but shapes whose `ObjectId` appears in `styles` stroke with that
+/// resolved [`StrokeStyle`] (`a:ln@cap` + `a:ln`'s join choice child —
+/// `spec05.tex`'s own data table: `"@cap: flat,round,sq -> butt/round/
+/// square caps"`, `"a:round/bevel/miter -> join, miter limit 8.0 fixed"`)
+/// instead of the default butt-cap/miter-join every other function in
+/// this module still uses for every shape. A shape absent from `styles`
+/// keeps that default, so this is behavior-identical to
+/// [`render_scene_png_with_fills_kinds_strokes_widths_scale_and_background`]
+/// whenever `styles` is empty. Dash (`a:prstDash`) is **not
+/// implemented** — every stroke is solid regardless of the shape's own
+/// dash pattern, a documented, narrower gap than cap/join.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_background(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+) -> Result<Vec<u8>, RasterError> {
+    render_scene_png_core(
+        resolved, fills, kinds, strokes, widths, styles, scale_fx, background,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_scene_png_core(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
     strokes: &[(ObjectId, Rgba8)],
     widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
     scale_fx: i64,
     background: Rgba8,
 ) -> Result<Vec<u8>, RasterError> {
@@ -204,6 +280,10 @@ fn render_scene_png_core(
             .map_or(EMU_PER_PX_AT_SCALE_1, |&(_, w)| w);
         #[allow(clippy::cast_precision_loss)]
         let width_px = emu_to_px_scaled(width_emu, scale_fx) as f32;
+        let style = styles
+            .iter()
+            .find(|(id, _)| *id == src.id)
+            .map_or(StrokeStyle::default(), |&(_, s)| s);
         match kind {
             PathKind::Rect => {
                 // The true (possibly rotated/flipped) quad, not the AABB
@@ -214,7 +294,7 @@ fn render_scene_png_core(
                 if let Some(fill) = fill {
                     backend.fill_quad(&quad, fill);
                 }
-                backend.stroke_quad(&quad, stroke, width_px);
+                backend.stroke_quad(&quad, stroke, width_px, style);
             }
             PathKind::Ellipse => {
                 // The ellipse inscribed in quad's true parallelogram
@@ -225,7 +305,7 @@ fn render_scene_png_core(
                 if let Some(fill) = fill {
                     backend.fill_quad_ellipse(&quad, fill);
                 }
-                backend.stroke_quad_ellipse(&quad, stroke, width_px);
+                backend.stroke_quad_ellipse(&quad, stroke, width_px, style);
             }
         }
     }
@@ -288,6 +368,7 @@ fn encode_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>, RasterEr
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::backend::{LineCap, LineJoin};
     use xenon_layout::affine::Affine2Fx;
     use xenon_layout::scene::{ObjectId, ResolvedShape};
 
@@ -413,6 +494,53 @@ mod tests {
             &buf[0..4],
             &[0, 0, 128, 255],
             "an empty scene's corner pixel must be the resolved background, not white"
+        );
+    }
+
+    /// A resolved [`StrokeStyle`] reaches the backend without crashing
+    /// and produces a valid, non-blank render -- the precise cap/join
+    /// mapping itself is checked directly against `tiny_skia::Stroke` in
+    /// `backend.rs`'s own `sk_stroke_maps_cap_and_join_with_a_fixed_
+    /// miter_limit` test (a pixel-level check can't easily discriminate
+    /// join kinds on this crate's shapes, which are always parallelogram
+    /// quads with 90-degree corners — no acute angle or open path to
+    /// show the visible difference on).
+    #[test]
+    fn resolved_stroke_style_reaches_the_backend_and_still_renders() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 190_500, // 20px
+            slide_h_emu: 190_500, // 20px
+            shapes: vec![shape("a#1", (0, 0), (190_500, 190_500))],
+            notes: vec![],
+        };
+        let round_join = [(
+            id,
+            StrokeStyle {
+                cap: LineCap::Round,
+                join: LineJoin::Round,
+            },
+        )];
+        let png_bytes =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_background(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[(id, 76_200)], // 8px width, wide enough for a join to matter
+                &round_join,
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+            )
+            .expect("renders with a resolved stroke style");
+        assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        assert!(
+            buf.chunks_exact(4).any(|p| p != [255, 255, 255, 255]),
+            "the styled stroke must still paint something"
         );
     }
 

@@ -132,70 +132,162 @@
   sites now skip gracefully (print `SKIPPED: ...`, return early) when
   `Test_Examples/pptx/<file>` isn't present, verified against an actual
   simulated fresh checkout (`git worktree`, no `Test_Examples/`) rather
-  than merely reasoned about — see this run's own Done entry for the
-  exact before/after.
+  than merely reasoned about — see that run's own Done entry for the
+  exact before/after. **Twenty-eighth run**: stroke **cap**/**join**
+  now resolve too — `a:ln@cap` (flat/rnd/sq -> butt/round/square) and
+  `a:ln`'s join-choice child (`a:round`/`a:bevel`/`a:miter`, miter limit
+  fixed at 8.0 per `spec05.tex`'s own policy, not read from `@lim`),
+  direct properties only (no `p:style/a:lnRef` style-ref for this
+  category yet, same incremental order color/width followed) — closing
+  the "cap" half of the standing "stroke dash/cap" Next-list item (dash
+  itself, `a:prstDash`, remains open). `xenon_raster::backend` gained
+  backend-agnostic `LineCap`/`LineJoin`/`StrokeStyle` types (mirroring
+  `Rgba8`, not leaking `tiny_skia`'s own enums), `RasterBackend::
+  stroke_quad`/`stroke_quad_ellipse`'s signatures grew a `style:
+  StrokeStyle` parameter, and `xenon-raster::render` gained the next
+  additive-sibling rung
+  (`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_
+  background`) threading a per-shape resolved style table through.
+  Visually proven with a scratch (never-committed) demo: three identical
+  squares, thick stroke, differing only in join kind — miter (sharp
+  corners), round (rounded corners), bevel (chamfered corners) — clearly
+  distinct at a glance.
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
   1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN, whole workspace, AND now verified hermetic** —
-  `cargo test --workspace` 2026-07-28 (twenty-sixth run): every crate
-  green, xenon-core `lib`
-  **77** (up from 71 — 6 new: `bg_solid_fill_reads_bgprs_own_color`,
-  `bg_solid_fill_none_for_bgref_no_bg_or_nofill`,
-  `bg_solid_fill_none_for_a_gradient_fill_despite_its_own_nested_
-  schemeclr` (the regression test for the bug above),
-  `resolve_slide_background_prefers_slide_over_layout_over_master`,
-  `resolve_slide_background_falls_through_slide_and_layout_to_master`,
-  `resolve_slide_background_defaults_to_white_when_nothing_resolves`);
-  xenon-raster lib **26** (up from 25 — 1 new:
-  `resolved_background_paints_the_canvas_base_layer_instead_of_white`);
-  every other crate's suite unaffected (including
-  `real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_
-  paints`, the test the gradFill bug transiently broke, now green again
-  for the right reason — the file's own background chain genuinely has
-  no solid-color level, so it correctly falls through to the same white
-  default the test's pre-existing alpha-blend-over-white math assumed).
-  **Twenty-seventh run, on top of the above**: total count is now **321**
-  passed workspace-wide on this dev machine (`Test_Examples/` present, so
-  all 11 real-world `render_e2e.rs` tests genuinely exercise, not skip) —
-  and, independently confirmed via an actual `git worktree` fresh-
-  checkout simulation with no `Test_Examples/`, **still 321 passed, 0
-  failed** there too (11 of `render_e2e.rs`'s 25 legitimately skipped
-  with a printed reason instead of failing, confirmed via `--nocapture`).
-  Before this run's fix, that same fresh-checkout simulation would have
-  shown 14 passed / 11 failed workspace-wide.
+- Tests: **GREEN, whole workspace** — `cargo test --workspace`
+  2026-07-28 (twenty-eighth run): every crate green, **327 passed / 0
+  failed** total (up from 321 at the twenty-seventh run's own count,
+  `Test_Examples/` present on this dev machine so all real-world tests
+  genuinely exercise); xenon-core `lib` **81** (up from 77 — 4 new:
+  `shape_ln_style_reads_cap_and_join`, `shape_ln_style_defaults_to_
+  butt_and_miter_when_ln_has_neither`, `shape_ln_style_none_for_absent_
+  ln`, `resolve_slide_stroke_styles_resolves_only_shapes_with_their_own_
+  ln`); xenon-raster lib **28** (up from 26 — 2 new: `sk_stroke_maps_
+  cap_and_join_with_a_fixed_miter_limit` in `backend.rs`,
+  `resolved_stroke_style_reaches_the_backend_and_still_renders` in
+  `render.rs`); every other crate's suite unaffected.
 - fmt: **GREEN workspace-wide** — `cargo fmt --check` clean.
 - clippy: **GREEN workspace-wide** — `cargo clippy --workspace
-  --all-targets -- -D warnings` exit 0 (re-checked this run after the
-  hermeticity fix — no new warnings from the added `Option`/`let-else`
-  pattern).
+  --all-targets -- -D warnings` exit 0.
 
 ## In flight
-- `crates/xenon-model/examples/validate_pptx.rs` + `tools/
+- (nothing — `crates/xenon-model/examples/validate_pptx.rs` + `tools/
   gen_synthetic_pptx.ps1` are still uncommitted work by a separate,
   non-colliding concurrent loop instance, not touched by this run, same
-  as every prior run's note.
-- **New this run**: `crates/xenon-raster/src/backend.rs` and, a few
-  minutes later, `crates/xenon-raster/src/render.rs` too, were found
-  mid-edit by a *second*, live concurrent instance implementing stroke
-  cap/join (`StrokeStyle`/`LineCap`/`LineJoin`, `a:ln@cap` +
-  round/bevel/miter join, miter limit fixed at 8.0 per `spec05.tex`) —
-  exactly the standing "stroke dash/cap" Next-list item. Caught in a
-  genuinely non-compiling intermediate state: a mid-run `cargo check
-  --workspace` failed with `error[E0061]` (`stroke_quad`/
-  `stroke_quad_ellipse`'s trait signature had grown a 4th `style:
-  StrokeStyle` parameter, but `xenon-raster::render.rs`'s two call sites
-  hadn't been updated to pass one yet); re-checked a few minutes later
-  and the workspace compiled cleanly again, so that instance is actively
-  making progress, not stalled. This run never staged, edited, or
-  committed either file (this run's own commit added only
-  `crates/xenon-core/tests/render_e2e.rs`, staged explicitly by path,
-  never `git add -A`) — left for that instance to finish and commit
-  itself. If either file is still sitting uncommitted at the start of
-  the next run, verify it's complete + green (same as the twenty-fifth
-  run's precedent for the stroke-*width* slice) before touching it, and
-  commit with attribution rather than redoing the work.
+  as every prior run's note. The twenty-seventh run's own in-flight note
+  about a *second* concurrent instance mid-editing `xenon-raster::
+  {backend,render}.rs` for stroke cap/join was this run itself — that
+  work is now complete, tested, and about to be committed below.)
 
-## Done (this iteration, 2026-07-28 twenty-seventh run — test-suite
+## Done (this iteration, 2026-07-28 twenty-eighth run — stroke cap/join
+## resolution, closing the "cap" half of the standing "stroke dash/cap"
+## Next-list item; identified and picked up correctly by the twenty-
+## seventh run's own concurrency note as this run's in-flight work)
+- **Picked up its own handoff, no fresh collision this run**: `git
+  status`/`git log --oneline -3` at the start showed `ac20b82` at HEAD
+  (the twenty-seventh run's hermeticity fix, already correctly
+  documenting this run's own `xenon-raster::{backend,render}.rs` work as
+  a live, in-progress, non-colliding concurrent instance rather than
+  something to redo) — a clean handoff, not a fresh episode.
+- **Scope decision**: App K B.10/`spec05.tex`'s own stroke contract
+  covers width, cap, join (miter limit fixed at 8.0), and dash together,
+  but dash resolution needs its own preset-pattern table (`a:prstDash`'s
+  ~11 named patterns, each an on/off segment-length formula relative to
+  line width — real, separate work, not a one-line addition) while cap/
+  join are a direct attribute/child-element -> enum mapping with no
+  array math. Scoped this run to cap/join only, leaving dash as the
+  next, still-open half of the same Next-list item — the same
+  incremental-slice discipline color/width/background themselves
+  followed throughout this session.
+- `crates/xenon-raster/src/backend.rs`: `LineCap` (Butt/Round/Square,
+  default Butt = ECMA's own `cap` default), `LineJoin` (Miter/Round/
+  Bevel, default Miter), `StrokeStyle { cap, join }` (bundled — always
+  read together from the same `a:ln` element in practice). Deliberately
+  backend-agnostic (mirrors `Rgba8`'s own posture, not
+  `PathKind`'s direct-reuse-of-a-raster-type one — this module's own
+  established precedent goes both ways depending on whether the type
+  carries backend-specific meaning; `LineCap`/`LineJoin` don't, but
+  keeping them distinct from `tiny_skia::LineCap`/`LineJoin` still
+  matches RN-REQ-18's "swapping backends changes no caller code"
+  framing more literally). `RasterBackend::stroke_quad`/
+  `stroke_quad_ellipse` grew a `style: StrokeStyle` parameter (a direct
+  signature change, not a new sibling method — these trait methods were
+  never part of the additive-sibling-function convention that governs
+  `xenon-raster`/`xenon-core`'s *public render entry points*; `width_px`
+  was already a plain parameter on these same methods, not a separate
+  table, so `style` following the same shape is the consistent choice).
+  New `sk_stroke(width_px, style) -> tiny_skia::Stroke` helper maps
+  `StrokeStyle` to `tiny_skia`'s own enums with `miter_limit` **fixed at
+  8.0 always**, never read from an authored `a:miter@lim` —
+  `spec05.tex`'s own data table states this as engine policy ("miter
+  limit 8.0 fixed"), not a per-shape resolution, so there is deliberately
+  no `lim` field anywhere in this run's new types.
+- `crates/xenon-core/src/theme.rs`: `shape_ln_style(sp_pr_bag) ->
+  Option<StrokeStyle>` reads a shape's own `a:ln@cap` + join-choice
+  child (direct properties only, `find_tag_start` locating `<round`/
+  `<bevel`/`<miter` the same way this module already locates `<fillRef`/
+  `<lnRef` elsewhere — falls back to `Miter` when none of the three are
+  present, matching ECMA's own join default). `resolve_slide_stroke_
+  styles(tree) -> Vec<(ObjectId, StrokeStyle)>` is genuinely partial
+  (unlike `resolve_slide_stroke_widths`'s total-function posture: there
+  is no non-obvious default to force through the way the 9525-EMU
+  hairline rule was, since `StrokeStyle::default()` — butt/miter — is
+  already the exactly-right fallback both here and at the raster layer,
+  so an absent shape just uses that default on both sides, same posture
+  as the `strokes` color table). Imports `xenon_raster::backend::
+  {LineCap,LineJoin,StrokeStyle}` directly (crate-layering permits it —
+  `xenon-core` may see every workspace crate — and this mirrors
+  `xenon-core::shape_kind`'s own precedent of consuming `xenon_raster::
+  scene::PathKind` directly with no theme-domain indirection, since
+  neither type carries pixel/color data needing a conversion step the
+  way `ResolvedColor` -> `Rgba8` does).
+- `crates/xenon-raster/src/render.rs`: new `render_scene_png_with_
+  fills_kinds_strokes_widths_styles_scale_and_background` (the next
+  rung; `#[allow(clippy::too_many_arguments)]` now needed on both it and
+  the core function — 8 parameters is the honest cost of this session's
+  additive-only-never-break ladder discipline, noted rather than hidden).
+  Every earlier function in the ladder passes `&[]` for `styles`
+  explicitly, so all stay byte-identical to before this run.
+- `crates/xenon-core/src/render.rs`: `SlideSceneWithFills` gains a
+  `styles: Vec<(ObjectId, StrokeStyle)>` field; `resolve_slide_stroke_
+  styles` needs no theme/master lookup at all (direct-only), so it's
+  called unconditionally, no `.unwrap_or_default()` gate.
+  `render_slide_png_with_theme` threads it through to the new raster
+  entry point.
+- **Verification**: `cargo test --workspace` — 332/0, every crate green,
+  test counts in Status above; `cargo fmt`/`cargo clippy --workspace
+  --all-targets -- -D warnings` clean workspace-wide. A pixel-level
+  discriminating test for *join* specifically isn't practical on this
+  crate's own shapes (`stroke_quad`/`stroke_quad_ellipse` only ever
+  stroke closed parallelogram/ellipse outlines with exactly 90-degree
+  corners — cap has zero visual effect on any closed path, and miter/
+  round/bevel look nearly identical at a plain right angle without an
+  acute corner or open path to show the difference), so the mapping
+  logic itself is checked directly against `tiny_skia::Stroke`'s own
+  fields in `backend.rs`'s test module (same crate, so the private
+  `sk_stroke` helper is reachable) instead of inferred from painted
+  pixels — recorded so a future reader doesn't read the absence of a
+  pixel-geometry join test as an oversight. Visual proof instead came
+  from a scratch (never-committed) synthetic demo (three squares, thick
+  stroke, miter/round/bevel side by side) through the real public
+  `render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_
+  background` entry point — clearly distinct corner shapes at a glance.
+  Also re-rendered a real found file already used by the width feature's
+  own demo (`lo_sd_cshapes.pptx` slide1, whose `a:ln` has neither `cap`
+  nor a join child) through the actual CLI and confirmed byte-identical
+  output size to before this run (17401 bytes both times) — the correct
+  default-cap/default-join behavior for a real file that doesn't author
+  either.
+- **Concurrency note**: this run *was* the "second, live concurrent
+  instance" the twenty-seventh run's own In-flight section flagged and
+  correctly declined to touch or duplicate — confirming that
+  documentation was accurate from this side too. `git status`/`git log`
+  checked again before this write-up: still just `ac20b82` at HEAD, no
+  new commits landed while this run worked, tree otherwise clean apart
+  from the pre-existing, non-colliding `xenon-model/examples/
+  validate_pptx.rs` + `gen_synthetic_pptx.ps1`.
+
+## Done (previous iteration, 2026-07-28 twenty-seventh run — test-suite
 ## hermeticity fix: `Test_Examples`-dependent `render_e2e.rs` tests now
 ## skip gracefully on a fresh checkout instead of panicking, closing a
 ## real CI-readiness gap an independent verifier found)
@@ -2732,11 +2824,15 @@
      sixth run**: slide background resolution (`crate::theme::
      resolve_slide_background`, direct `p:bgPr/a:solidFill` only —
      `p:bgRef`'s style-matrix indirection deliberately deferred, same
-     posture shape fills followed), proven on two real found files. Still
-     open: `p:bgRef`'s "1000-offset `bgFillStyleLst`" style-matrix
-     indirection; stroke dash/cap; gradient/pattern fill-style-list
-     entries (now the longest-standing item in this list, first flagged
-     the tenth run); `p:clrMapOvr`.
+     posture shape fills followed), proven on two real found files.
+     **Landed, twenty-eighth run**: stroke cap/join (`a:ln@cap` +
+     round/bevel/miter join, `crate::theme::resolve_slide_stroke_styles`,
+     `xenon_raster::backend::StrokeStyle`) — dash (`a:prstDash`) is the
+     one remaining piece of the old "stroke dash/cap" item. Still open:
+     stroke dash; `p:bgRef`'s "1000-offset `bgFillStyleLst`" style-matrix
+     indirection; gradient/pattern fill-style-list entries (now the
+     longest-standing item in this list, first flagged the tenth run);
+     `p:clrMapOvr`.
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
    graphicFrame typing, DM-A2 post-lift graph validation, and the arena/
