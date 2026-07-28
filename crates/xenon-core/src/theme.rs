@@ -961,6 +961,95 @@ fn collect_stroke_widths(
     }
 }
 
+/// Scan a shape-bearing part's raw XML (its whole parsed `RawTree`, not
+/// an `UnknownBag` -- `p:bg` lives at `p:cSld`'s level, one step above
+/// the shape tree this module's other readers scan) for `p:cSld/p:bg/
+/// p:bgPr`'s direct color reference (`a:solidFill/{a:schemeClr,
+/// a:srgbClr,a:sysClr,a:prstClr}`), reusing [`color_ref_in`]'s exact
+/// grammar by handing it the found `p:bgPr` element's own raw byte span
+/// -- the same "read a captured/raw span as text" posture every other
+/// reader in this module already uses, just sourced from a `RawTree`
+/// node's span instead of an `UnknownBag` entry.
+///
+/// **Deliberately out of scope, same incremental order the shape-fill
+/// category itself followed** (base color first, style-ref later):
+/// `p:bgRef`'s style-matrix indirection (spec04.tex's own "1000-offset
+/// `bgFillStyleLst` convention" -- `idx` 1..=1000 addresses the shared
+/// `a:fillStyleLst` a shape's own `a:fillRef` also uses, `idx` >1000
+/// addresses a dedicated `a:bgFillStyleLst`, App G/App K). `None` when
+/// there is no `p:bg`/`p:bgPr` at all, `p:bg` uses `p:bgRef` instead, or
+/// `p:bgPr` has no recognized color child (a gradient/pattern/picture
+/// fill, or `a:noFill`).
+#[must_use]
+pub fn bg_solid_fill(tree: &RawTree) -> Option<FillRef> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
+    // p:bgPr's EG_FillProperties choice is exactly one *direct* child
+    // (solidFill | gradFill | blipFill | pattFill | grpFill | noFill) --
+    // a *direct*-child-only lookup, not `find_first_by_local_name`'s
+    // recursive search, is required here: a gradFill's own gradient
+    // stops (`a:gsLst/a:gs/a:schemeClr`) are real `a:schemeClr` elements
+    // nested arbitrarily deep inside bgPr, and a recursive/whole-span
+    // scan would find one of those first and misreport a gradient
+    // background as a solid one (caught by a real found file,
+    // `poi_backgrounds.pptx` slide2's own gradFill background).
+    let solid_fill = direct_child_by_local_name(tree, bg_pr, b"solidFill")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(solid_fill).span)).ok()?;
+    color_ref_in(text)
+}
+
+/// `node`'s first *direct* child (not a recursive descendant, unlike
+/// [`find_first_by_local_name`]) whose local element name is `local`.
+fn direct_child_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
+    let RawKind::Element { children, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    children.iter().copied().find(|&c| {
+        matches!(&tree.node(c).kind, RawKind::Element { name, .. } if local_tag(name) == local)
+    })
+}
+
+/// SPEC-04's own normative background chain: "slide `p:bg` -> layout
+/// `p:bg` -> master `p:bg` -> default (white)" -- the first level whose
+/// [`bg_solid_fill`] resolves (through [`resolve_fill_color_ref`] +
+/// [`apply_color_transforms`], the exact two-step recipe every other
+/// color resolver in this module uses) wins; `showMasterSp="0"` gates
+/// *shape* inheritance only, not background inheritance, per that same
+/// spec line -- this function has no `showMasterSp` awareness at all,
+/// which is the correct behavior, not an oversight. Unlike every shape-
+/// level color resolver, this one is total: it always returns a color
+/// (opaque white, `Rgba8::WHITE`'s own RGB, when no level in the chain
+/// resolves), matching the spec's own explicit default rather than
+/// leaving the background unpainted.
+#[must_use]
+pub fn resolve_slide_background(
+    slide_tree: &RawTree,
+    layout_tree: Option<&RawTree>,
+    master_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> ResolvedColor {
+    for tree in [Some(slide_tree), layout_tree, master_tree]
+        .into_iter()
+        .flatten()
+    {
+        let Some(FillRef { base, transforms }) = bg_solid_fill(tree) else {
+            continue;
+        };
+        let Some(rgb) = resolve_fill_color_ref(&base, clr_map, scheme) else {
+            continue;
+        };
+        return apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms);
+    }
+    ResolvedColor {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    }
+}
+
 /// Like [`resolve_slide_strokes`], but with line/stroke color
 /// **inheritance** through the placeholder chain â€” the exact `resolve_
 /// slide_fills_with_chain` sibling for the line/stroke category
@@ -2838,6 +2927,116 @@ mod tests {
                 .find(|(id, _)| *id == ObjectId::from_key("s#defaulted"))
                 .map(|&(_, w)| w),
             Some(EMU_PER_PX_AT_SCALE_1)
+        );
+    }
+
+    // ---- slide background (p:cSld/p:bg/p:bgPr, slide->layout->master->white) --
+
+    fn sld_with_bg(bg_xml: &str) -> Vec<u8> {
+        format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+                "<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" ",
+                "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">",
+                "<p:cSld>{}<p:spTree/></p:cSld></p:sld>"
+            ),
+            bg_xml
+        )
+        .into_bytes()
+    }
+
+    fn parse_bytes(xml: &[u8]) -> RawTree {
+        RawTree::parse(xml, &XmlLimits::default()).expect("parses")
+    }
+
+    #[test]
+    fn bg_solid_fill_reads_bgprs_own_color() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></p:bgPr></p:bg>"#,
+        );
+        let tree = parse_bytes(&xml);
+        assert_eq!(
+            bg_solid_fill(&tree),
+            Some(FillRef {
+                base: FillColorRef::Srgb(Rgb {
+                    r: 0x33,
+                    g: 0x66,
+                    b: 0x99
+                }),
+                transforms: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn bg_solid_fill_none_for_bgref_no_bg_or_nofill() {
+        assert_eq!(bg_solid_fill(&parse_bytes(&sld_with_bg(""))), None);
+        let bgref_xml = sld_with_bg(
+            r#"<p:bg><p:bgRef idx="1001"><a:schemeClr val="accent1"/></p:bgRef></p:bg>"#,
+        );
+        assert_eq!(
+            bg_solid_fill(&parse_bytes(&bgref_xml)),
+            None,
+            "p:bgRef's style-matrix indirection is a deliberately deferred gap"
+        );
+        let nofill_xml = sld_with_bg(r#"<p:bg><p:bgPr><a:noFill/></p:bgPr></p:bg>"#);
+        assert_eq!(bg_solid_fill(&parse_bytes(&nofill_xml)), None);
+    }
+
+    /// Real-file-caught regression: a gradient background's own gradient
+    /// stops are real `a:schemeClr` elements nested inside `a:gradFill`
+    /// (`poi_backgrounds.pptx` slide2's actual shape: `<a:gradFill><a:
+    /// gsLst><a:gs pos="73000"><a:schemeClr val="accent3">...`) -- a
+    /// direct-child-only lookup must not mistake the gradient's own first
+    /// stop color for a solid background.
+    #[test]
+    fn bg_solid_fill_none_for_a_gradient_fill_despite_its_own_nested_schemeclr() {
+        let grad_xml = sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="73000"><a:schemeClr val="accent3"><a:lumMod val="75000"/></a:schemeClr></a:gs>"#,
+            r#"</a:gsLst></a:gradFill><a:effectLst/></p:bgPr></p:bg>"#,
+        ));
+        assert_eq!(
+            bg_solid_fill(&parse_bytes(&grad_xml)),
+            None,
+            "a gradFill background must not resolve as if it were a solidFill"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_background_prefers_slide_over_layout_over_master() {
+        let (scheme, map) = scheme_and_map();
+        let slide = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:bgPr></p:bg>"#,
+        ));
+        let layout = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:bgPr></p:bg>"#,
+        ));
+        let resolved = resolve_slide_background(&slide, Some(&layout), None, &map, &scheme);
+        assert_eq!((resolved.r, resolved.g, resolved.b), (0xFF, 0, 0));
+    }
+
+    #[test]
+    fn resolve_slide_background_falls_through_slide_and_layout_to_master() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4
+        let slide = parse_bytes(&sld_with_bg(""));
+        let layout = parse_bytes(&sld_with_bg(""));
+        let master = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:bgPr></p:bg>"#,
+        ));
+        let resolved =
+            resolve_slide_background(&slide, Some(&layout), Some(&master), &map, &scheme);
+        assert_eq!((resolved.r, resolved.g, resolved.b), (0x44, 0x72, 0xC4));
+    }
+
+    #[test]
+    fn resolve_slide_background_defaults_to_white_when_nothing_resolves() {
+        let (scheme, map) = scheme_and_map();
+        let slide = parse_bytes(&sld_with_bg(""));
+        let resolved = resolve_slide_background(&slide, None, None, &map, &scheme);
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b, resolved.a),
+            (255, 255, 255, 255)
         );
     }
 

@@ -12,7 +12,7 @@ use xenon_model::package::{Package, PackageError};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::Rgba8;
 use xenon_raster::render::{
-    render_scene_png, render_scene_png_with_fills_kinds_strokes_widths_and_scale,
+    render_scene_png, render_scene_png_with_fills_kinds_strokes_widths_scale_and_background,
 };
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
@@ -22,8 +22,8 @@ use xenon_layout::color::ResolvedColor;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::slide_path_kinds;
 use crate::theme::{
-    read_clr_map, read_color_scheme, resolve_slide_fills_with_chain, resolve_slide_stroke_widths,
-    resolve_slide_strokes_with_chain,
+    read_clr_map, read_color_scheme, resolve_slide_background, resolve_slide_fills_with_chain,
+    resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
 };
 
 /// Relationship-type URI suffixes IO-A1's edges use to find a slide's
@@ -291,6 +291,15 @@ pub struct SlideSceneWithFills {
     /// raster layer's own scaled hairline default, identical to the
     /// pre-width-resolution behavior).
     pub widths: Vec<(ObjectId, i64)>,
+    /// The resolved slide background color
+    /// ([`crate::theme::resolve_slide_background`], SPEC-04's own chain:
+    /// slide `p:bg` -> layout `p:bg` -> master `p:bg` -> default white).
+    /// Unlike every other field on this struct, this one is total —
+    /// always a concrete color, opaque white when nothing in the chain
+    /// resolves (including when the theme/master can't be located at
+    /// all — direct `srgbClr`/`prstClr` backgrounds still resolve even
+    /// without a theme; only `schemeClr` ones need one).
+    pub background: ResolvedColor,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -390,12 +399,37 @@ pub fn resolve_slide_scene_with_theme(
     })()
     .unwrap_or_default();
 
+    // Background resolution is total (always resolves to *something*,
+    // defaulting to white) so it does not need the fills/strokes/widths
+    // `.unwrap_or_default()` gating pattern -- an empty ClrMap/ColorScheme
+    // still lets direct (non-schemeClr) background colors resolve.
+    let clr_map = master_name
+        .as_deref()
+        .and_then(|m| read_clr_map_for(&package, m, &xml_limits))
+        .unwrap_or_default();
+    let scheme = theme_name
+        .as_deref()
+        .and_then(|t| package.part(t))
+        .and_then(|p| p.xml(&xml_limits).ok())
+        .and_then(read_color_scheme)
+        .unwrap_or_default();
+    let layout_raw = layout_name
+        .as_deref()
+        .and_then(|n| package.part(n))
+        .and_then(|p| p.xml(&xml_limits).ok());
+    let master_raw = master_name
+        .as_deref()
+        .and_then(|n| package.part(n))
+        .and_then(|p| p.xml(&xml_limits).ok());
+    let background = resolve_slide_background(tree, layout_raw, master_raw, &clr_map, &scheme);
+
     Ok(SlideSceneWithFills {
         scene,
         fills,
         kinds,
         strokes,
         widths,
+        background,
     })
 }
 
@@ -449,27 +483,30 @@ pub fn render_slide_png_with_theme(
         kinds,
         strokes,
         widths,
+        background,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
-    let to_rgba8 = |colors: Vec<(ObjectId, ResolvedColor)>| -> Vec<(ObjectId, Rgba8)> {
-        colors
-            .into_iter()
-            .map(|(id, rgb)| {
-                (
-                    id,
-                    Rgba8 {
-                        r: rgb.r,
-                        g: rgb.g,
-                        b: rgb.b,
-                        a: rgb.a,
-                    },
-                )
-            })
-            .collect()
+    let to_rgba8 = |rgb: ResolvedColor| -> Rgba8 {
+        Rgba8 {
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+            a: rgb.a,
+        }
     };
-    let fills = to_rgba8(fills);
-    let strokes = to_rgba8(strokes);
-    render_scene_png_with_fills_kinds_strokes_widths_and_scale(
-        &scene, &fills, &kinds, &strokes, &widths, scale_fx,
+    let fills: Vec<(ObjectId, Rgba8)> =
+        fills.into_iter().map(|(id, c)| (id, to_rgba8(c))).collect();
+    let strokes: Vec<(ObjectId, Rgba8)> = strokes
+        .into_iter()
+        .map(|(id, c)| (id, to_rgba8(c)))
+        .collect();
+    render_scene_png_with_fills_kinds_strokes_widths_scale_and_background(
+        &scene,
+        &fills,
+        &kinds,
+        &strokes,
+        &widths,
+        scale_fx,
+        to_rgba8(background),
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }

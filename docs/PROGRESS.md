@@ -101,36 +101,173 @@
   already uses — closing the "hairline stroke has no EMU-sourced width to
   scale" gap the twenty-first/twenty-fourth runs' Status entries
   documented. Cap/dash (`a:prstDash`, line caps) remain unresolved (not
-  touched by either slice).
+  touched by either slice). **Twenty-sixth run**: the slide **background**
+  now resolves too — SPEC-04's own chain (slide `p:bg` -> layout `p:bg`
+  -> master `p:bg` -> default white), direct `p:bgPr/a:solidFill` only
+  for this slice (`p:bgRef`'s "1000-offset `bgFillStyleLst`" style-matrix
+  indirection is a deliberate, deferred gap, same incremental order the
+  shape-fill category itself followed) — `crate::theme::
+  resolve_slide_background`, wired through `xenon-raster`'s new
+  `render_scene_png_with_fills_kinds_strokes_widths_scale_and_background`
+  into `render_slide_png_with_theme`. A real-file-caught bug fixed before
+  landing: a gradient background's own gradient-stop `a:schemeClr`
+  elements are real, nested arbitrarily deep inside `a:gradFill` —
+  `bg_solid_fill`'s first draft scanned `p:bgPr`'s *whole* span and
+  mistook a gradient's first stop color for a solid background
+  (`poi_backgrounds.pptx` slide2's real `a:gradFill` background caught
+  this via a pre-existing `render_e2e.rs` alpha-blend test suddenly
+  failing); fixed by requiring `p:bgPr`'s *direct* child to be
+  `a:solidFill` specifically (ECMA's `EG_FillProperties` choice group),
+  not a recursive scan. Proven on two real found files: `lo_sd_
+  tdf148478_transitionMusic.pptx` slide1 (`a:srgbClr val="000000"`, no
+  theme needed) and `poi_missing-blip-fill.pptx` slide1 (`a:schemeClr
+  val="bg1"` + `lumMod 95000`, theme+clrMap resolution) — both rendered
+  through the actual CLI and visually confirmed.
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
   1.97.1 via rust-toolchain.toml).
 - Tests: **GREEN, whole workspace** — `cargo test --workspace`
-  2026-07-28 (twenty-fifth run): every crate green, **314 passed / 0
-  failed** total (up from 294 at this run's own fresh start-of-run
-  recount, matching the twenty-fourth run's claimed number exactly) — 9
-  new tests from this run's own phClr-composition slice (3
-  `fill_style_slot_phclr_ops_*` + 1 `resolve_shape_fill_full_composes_*`
-  + 3 `line_style_slot_phclr_ops_*` + 1
-  `resolve_shape_line_color_full_composes_*` in `xenon-core` `lib`, + 1
-  `real_world_lnstylelst_entrys_own_ops_compose_with_the_lnrefs_
-  substituted_color` in `render_e2e`) and 11 from the concurrent width-
-  resolution slice (9 `xenon-core` `lib` + 2 `xenon-raster`); xenon-core
-  `lib` **71** (up from 54), `render_e2e` **25** (up from 24); xenon-
-  raster **25** (up from 23); every other crate's suite unaffected.
+  2026-07-28 (twenty-sixth run): every crate green, xenon-core `lib`
+  **77** (up from 71 — 6 new: `bg_solid_fill_reads_bgprs_own_color`,
+  `bg_solid_fill_none_for_bgref_no_bg_or_nofill`,
+  `bg_solid_fill_none_for_a_gradient_fill_despite_its_own_nested_
+  schemeclr` (the regression test for the bug above),
+  `resolve_slide_background_prefers_slide_over_layout_over_master`,
+  `resolve_slide_background_falls_through_slide_and_layout_to_master`,
+  `resolve_slide_background_defaults_to_white_when_nothing_resolves`);
+  xenon-raster lib **26** (up from 25 — 1 new:
+  `resolved_background_paints_the_canvas_base_layer_instead_of_white`);
+  every other crate's suite unaffected (including
+  `real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_
+  paints`, the test the gradFill bug transiently broke, now green again
+  for the right reason — the file's own background chain genuinely has
+  no solid-color level, so it correctly falls through to the same white
+  default the test's pre-existing alpha-blend-over-white math assumed).
 - fmt: **GREEN workspace-wide** — `cargo fmt --check` clean.
 - clippy: **GREEN workspace-wide** — `cargo clippy --workspace
   --all-targets -- -D warnings` exit 0.
-- **Render-scale `k` knob**: unchanged this run, not re-verified fresh
-  (the twenty-fourth run's independent re-check stands; this run's own
-  brief was the phClr-composition gap, not the scale knob).
 
 ## In flight
-- (nothing tracked as a separate item — `crates/xenon-model/examples/
-  validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1` are still
-  uncommitted work by a separate, non-colliding concurrent loop instance,
-  not touched by this run, same as every prior run's note.)
+- (nothing — `crates/xenon-model/examples/validate_pptx.rs` +
+  `tools/gen_synthetic_pptx.ps1` are still uncommitted work by a
+  separate, non-colliding concurrent loop instance, not touched by this
+  run, same as every prior run's note.)
 
-## Done (this iteration, 2026-07-28 twenty-fifth run — composing the
+## Done (this iteration, 2026-07-28 twenty-sixth run — slide background
+## resolution: SPEC-04's own slide->layout->master->white chain, direct
+## `p:bgPr/a:solidFill` only, closing "now the longest-standing item in
+## this list" per the twenty-fifth run's own Next-list update)
+- **Long concurrency episode this run, resolved by waiting rather than
+  forcing**: started with `xenon-core::theme.rs`/`render_e2e.rs` dirty
+  from a live concurrent instance (composing fmtScheme's own phClr ops
+  with fillRef/lnRef's, the twenty-fifth run) whose diff had stayed
+  interleaved with a *third* instance's stroke-width slice for several
+  minutes with no commit landing. Polled repeatedly (`git log`/`git
+  status` in a proper retry loop, not a busy-spin) rather than
+  attempting manual git surgery to separate two live, uncommitted,
+  overlapping edits in the same file — the risk of silently discarding
+  someone else's in-flight work outweighed the wait. The concurrent
+  instance itself resolved it: it found the stroke-width slice complete
+  and non-overlapping, verified it, and committed both together as
+  `28ff543` with full, transparent per-slice attribution in its own
+  PROGRESS.md entry (now the previous iteration's, above) — this run
+  picked up cleanly from that commit once it landed, tree fully clean.
+- **The target, precisely** (the twenty-fifth run's own Next-list
+  update, "now the longest-standing item in this list"): SPEC-04's own
+  line: "The slide background resolves: slide `p:bg` -> layout `p:bg`
+  -> master `p:bg` -> default (white) — `showMasterSp="0"` ... gates
+  *shape* inheritance ... not background inheritance." `p:bg` lives at
+  `p:cSld`'s level, one step above the shape tree `xenon-model`'s P0
+  subset lifts — `LiftedPart.csld_unknown` preserves it for the *slide*
+  part, but `xenon-core::render`'s existing `try_lift_named_part` helper
+  discards layout/master down to bare `ShapeTree`, losing that level
+  entirely for those two — so this run reads `p:bg` from each part's own
+  raw `RawTree` directly (re-fetched via `package.part(name)?.xml(...)`,
+  same already-cached-per-part posture `read_clr_map_for`/the theme
+  reader already use elsewhere in this file) rather than threading a new
+  return type through the lift helper.
+- `crates/xenon-core/src/theme.rs`: `bg_solid_fill(tree: &RawTree) ->
+  Option<FillRef>` finds `p:cSld/p:bg/p:bgPr`'s direct color child,
+  reusing [`color_ref_in`]'s exact grammar (schemeClr/srgbClr/sysClr/
+  prstClr + transform ops) by handing it the found element's own raw
+  byte span — the same "read a captured/raw span as text" posture every
+  other reader in this module already uses, just sourced from a
+  `RawTree` node's span instead of an `UnknownBag` entry.
+  `resolve_slide_background(slide_tree, layout_tree, master_tree,
+  clr_map, scheme) -> ResolvedColor` walks the three-level chain and is
+  **total** (always returns a color, opaque white when nothing
+  resolves) — unlike every shape-level color resolver in this file,
+  matching the spec's own explicit default rather than leaving the
+  background unpainted. `p:bgRef`'s style-matrix indirection (the
+  "1000-offset `bgFillStyleLst`" convention, App G/App K: `idx` 1..=1000
+  addresses the shared `a:fillStyleLst`, `idx` >1000 a dedicated
+  `a:bgFillStyleLst`) is a deliberate, deferred gap, same incremental
+  order the shape-fill category itself followed.
+- **Real-file-caught bug, fixed before landing, not after**: this run's
+  own first draft of `bg_solid_fill` scanned `p:bgPr`'s *whole* raw span
+  for the first recognized color tag anywhere in it (mirroring
+  `shape_ln_solid_fill`'s pattern too literally) — but unlike a shape's
+  `p:spPr` bag (where `UnknownBag` entries are keyed per top-level child,
+  so "solidFill" vs "gradFill" are already disambiguated before
+  `color_ref_in` ever runs), `p:bgPr`'s span as a whole *contains* a
+  gradient's own gradient-stop `a:schemeClr` elements nested arbitrarily
+  deep inside `a:gradFill/a:gsLst/a:gs`. Running the full test suite
+  (not just this run's own new tests) surfaced it immediately: a
+  pre-existing test, `real_world_scheme_color_with_lummod_lumoff_alpha_
+  chain_resolves_and_paints` (`poi_backgrounds.pptx` slide2, a real
+  found file whose own background genuinely *is* a gradient), started
+  failing because the greedy scan misread the gradient's first stop
+  (`accent3` + `lumMod 75000`) as a solid background color, changing
+  what the shape's own semi-transparent fill composited over. Root-
+  caused (not worked around): `p:bgPr`'s `EG_FillProperties` choice is
+  exactly one *direct* child (`solidFill | gradFill | blipFill | pattFill
+  | grpFill | noFill`) per ECMA-376, so the fix adds a `direct_child_by_
+  local_name` helper (non-recursive, unlike the existing `find_first_by_
+  local_name`) and requires `p:bgPr`'s direct child to be `solidFill`
+  specifically before ever calling `color_ref_in`. A new regression test,
+  `bg_solid_fill_none_for_a_gradient_fill_despite_its_own_nested_
+  schemeclr`, pins the exact fixture that caught it (a
+  `poi_backgrounds.pptx`-shaped `a:gradFill` snippet, not the real file
+  itself — `Test_Examples/` isn't rights-cleared into the governed
+  corpus).
+- `crates/xenon-raster/src/render.rs`: new
+  `render_scene_png_with_fills_kinds_strokes_widths_scale_and_background`
+  — the next (and, this run's own judgment, probably last comfortable)
+  rung on this module's additive-sibling ladder; `background: Rgba8`
+  replaces the previously-hardcoded `Rgba8::WHITE` passed to `backend.
+  begin`. Every earlier function in the ladder now passes `Rgba8::WHITE`
+  through explicitly, so all of them stay byte-identical to before this
+  run. New discriminating test:
+  `resolved_background_paints_the_canvas_base_layer_instead_of_white`
+  (an empty scene's corner pixel must be the resolved color, not white).
+- `crates/xenon-core/src/render.rs`: `SlideSceneWithFills` gains a
+  `background: ResolvedColor` field (documented as total, unlike its
+  siblings). `resolve_slide_scene_with_theme` resolves it with a
+  best-effort `ClrMap`/`ColorScheme` (`unwrap_or_default()` on either,
+  not gated behind full theme availability the way `fills`/`strokes`/
+  `widths` are) — a direct `srgbClr`/`prstClr` background still resolves
+  correctly even with no master/theme found at all; only `schemeClr`
+  backgrounds need a real one. `render_slide_png_with_theme` threads it
+  through to the new raster entry point.
+- **Verification**: `cargo test --workspace` — every crate green after
+  the gradFill fix (77/26 in the two touched crates, exact counts in
+  Status above); `cargo fmt`/`cargo clippy --workspace --all-targets --
+  -D warnings` clean workspace-wide. Rendered two real found files
+  through the actual CLI: `lo_sd_tdf148478_transitionMusic.pptx` slide1
+  (`a:srgbClr val="000000"`, solid black, no theme needed — visually
+  confirmed a fully black canvas where it was previously pure white) and
+  `poi_missing-blip-fill.pptx` slide1 (`a:schemeClr val="bg1"` +
+  `lumMod 95000`, theme+clrMap resolution — visually confirmed a subtle
+  light-gray canvas with the slide's own picture-placeholder outline
+  still visible on top).
+- **Concurrency note**: `git status`/`git log --oneline -3` checked
+  before starting (clean, `28ff543` at HEAD) and again before this
+  write-up (still clean apart from the pre-existing, non-colliding
+  `xenon-model/examples/validate_pptx.rs` + `gen_synthetic_pptx.ps1`) —
+  no concurrent instance touched this run's files
+  (`xenon-core::{theme,render}.rs`, `xenon-raster::render.rs`) after the
+  twenty-fifth run's commit landed.
+
+## Done (previous iteration, 2026-07-28 twenty-fifth run — composing the
 ## fmtScheme style-list entry's own transform ops with the a:fillRef/
 ## a:lnRef substituted color's own ops, the longest-standing open item
 ## this file tracked; plus, bundled into the same commit, a concurrent
@@ -2443,10 +2580,15 @@
      resolution (`crate::theme::resolve_slide_stroke_widths`, wired into
      `render_slide_png_with_theme` and `xenon-raster`'s stroke-painting
      path, including the previously-flat hairline default itself now
-     scaling with `k`) — dash/cap remain unresolved. Still open: `p:bg`/
-     `p:bgPr`/`p:bgRef` slide-background resolution (now the longest-
-     standing item in this list); stroke dash/cap; gradient/pattern fill-
-     style-list entries; `p:clrMapOvr`.
+     scaling with `k`) — dash/cap remain unresolved. **Landed, twenty-
+     sixth run**: slide background resolution (`crate::theme::
+     resolve_slide_background`, direct `p:bgPr/a:solidFill` only —
+     `p:bgRef`'s style-matrix indirection deliberately deferred, same
+     posture shape fills followed), proven on two real found files. Still
+     open: `p:bgRef`'s "1000-offset `bgFillStyleLst`" style-matrix
+     indirection; stroke dash/cap; gradient/pattern fill-style-list
+     entries (now the longest-standing item in this list, first flagged
+     the tenth run); `p:clrMapOvr`.
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
    graphicFrame typing, DM-A2 post-lift graph validation, and the arena/

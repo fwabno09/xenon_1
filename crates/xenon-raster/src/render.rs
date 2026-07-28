@@ -21,7 +21,7 @@ use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, Scen
 /// [`render_scene_png_with_fills`] and
 /// [`render_scene_png_with_fills_and_kinds`] for the richer siblings.
 pub fn render_scene_png(resolved: &ResolvedScene) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, &[], &[], &[], &[], SCALE_FX_ONE)
+    render_scene_png_core(resolved, &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE)
 }
 
 /// Like [`render_scene_png`], but paints a solid fill under each shape's
@@ -35,7 +35,7 @@ pub fn render_scene_png_with_fills(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, &[], &[], &[], SCALE_FX_ONE)
+    render_scene_png_core(resolved, fills, &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE)
 }
 
 /// Like [`render_scene_png_with_fills`], but shapes whose `ObjectId`
@@ -49,7 +49,7 @@ pub fn render_scene_png_with_fills_and_kinds(
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds, &[], &[], SCALE_FX_ONE)
+    render_scene_png_core(resolved, fills, kinds, &[], &[], SCALE_FX_ONE, Rgba8::WHITE)
 }
 
 /// Like [`render_scene_png_with_fills_and_kinds`], but shapes whose
@@ -68,7 +68,15 @@ pub fn render_scene_png_with_fills_kinds_and_strokes(
     kinds: &[(ObjectId, PathKind)],
     strokes: &[(ObjectId, Rgba8)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds, strokes, &[], SCALE_FX_ONE)
+    render_scene_png_core(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        &[],
+        SCALE_FX_ONE,
+        Rgba8::WHITE,
+    )
 }
 
 /// Like [`render_scene_png_with_fills_kinds_and_strokes`], but the
@@ -95,7 +103,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_and_scale(
     strokes: &[(ObjectId, Rgba8)],
     scale_fx: i64,
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds, strokes, &[], scale_fx)
+    render_scene_png_core(resolved, fills, kinds, strokes, &[], scale_fx, Rgba8::WHITE)
 }
 
 /// Like [`render_scene_png_with_fills_kinds_strokes_and_scale`], but
@@ -125,7 +133,38 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_and_scale(
     widths: &[(ObjectId, i64)],
     scale_fx: i64,
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds, strokes, widths, scale_fx)
+    render_scene_png_core(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        scale_fx,
+        Rgba8::WHITE,
+    )
+}
+
+/// Like [`render_scene_png_with_fills_kinds_strokes_widths_and_scale`],
+/// but the canvas's own base layer -- what every previous function in
+/// this module painted opaque white, unconditionally -- is `background`
+/// instead (SPEC-04's own chain: slide `p:bg` -> layout `p:bg` -> master
+/// `p:bg` -> default white, resolved by
+/// `xenon_core::theme::resolve_slide_background` before reaching this
+/// crate; this crate has no XML awareness and just paints whatever color
+/// it is handed). `background = `[`Rgba8::WHITE`]` is byte-identical to
+/// [`render_scene_png_with_fills_kinds_strokes_widths_and_scale`].
+pub fn render_scene_png_with_fills_kinds_strokes_widths_scale_and_background(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    scale_fx: i64,
+    background: Rgba8,
+) -> Result<Vec<u8>, RasterError> {
+    render_scene_png_core(
+        resolved, fills, kinds, strokes, widths, scale_fx, background,
+    )
 }
 
 fn render_scene_png_core(
@@ -135,13 +174,14 @@ fn render_scene_png_core(
     strokes: &[(ObjectId, Rgba8)],
     widths: &[(ObjectId, i64)],
     scale_fx: i64,
+    background: Rgba8,
 ) -> Result<Vec<u8>, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
 
     let scene = build_scene_with_kinds_and_scale(resolved, kinds, scale_fx);
     let mut backend = TinySkiaBackend::default();
-    backend.begin(w, h, Rgba8::WHITE)?;
+    backend.begin(w, h, background)?;
     for node in paint_order(&scene) {
         let SceneNode::Path {
             quad_px, src, kind, ..
@@ -338,6 +378,41 @@ mod tests {
         assert_eq!(
             render_scene_png(&resolved),
             Err(RasterError::InvalidDimensions)
+        );
+    }
+
+    #[test]
+    fn resolved_background_paints_the_canvas_base_layer_instead_of_white() {
+        let resolved = ResolvedScene {
+            slide_w_emu: 190_500, // 20px
+            slide_h_emu: 190_500, // 20px
+            shapes: vec![],
+            notes: vec![],
+        };
+        let navy = Rgba8 {
+            r: 0,
+            g: 0,
+            b: 128,
+            a: 255,
+        };
+        let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_scale_and_background(
+            &resolved,
+            &[],
+            &[],
+            &[],
+            &[],
+            SCALE_FX_ONE,
+            navy,
+        )
+        .expect("renders");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        assert_eq!(
+            &buf[0..4],
+            &[0, 0, 128, 255],
+            "an empty scene's corner pixel must be the resolved background, not white"
         );
     }
 
