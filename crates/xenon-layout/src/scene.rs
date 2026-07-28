@@ -234,7 +234,17 @@ fn walk_with_chain(
                     None => notes.push(LayoutNote::MissingTransform { object_id: s.id }),
                 },
             },
-            ShapeNode::Picture(p) => resolve_leaf(p.id, &p.sp_pr, incoming, out, notes),
+            ShapeNode::Picture(p) => match sp_pr_xfrm(&p.sp_pr) {
+                Some(xfrm) => resolve_leaf_xfrm(p.id, xfrm, incoming, out),
+                None => match p
+                    .ph
+                    .as_ref()
+                    .and_then(|ph| crate::placeholder::resolve_placeholder_xfrm(ph, layout, master))
+                {
+                    Some((inherited, _level)) => resolve_leaf_xfrm(p.id, inherited, incoming, out),
+                    None => notes.push(LayoutNote::MissingTransform { object_id: p.id }),
+                },
+            },
             ShapeNode::Group(g) => {
                 let Some(xfrm) = sp_pr_xfrm(&g.grp_sp_pr) else {
                     notes.push(LayoutNote::MissingTransform { object_id: g.id });
@@ -376,7 +386,7 @@ fn sp_pr_xfrm(sp_pr: &Option<SpPr>) -> Option<&xenon_model::tree::Xfrm> {
 mod tests {
     use super::*;
     use xenon_model::object_id::ObjectId;
-    use xenon_model::tree::{ChildRef, PhRef, PointEl, Shape, SizeEl, UnknownBag, Xfrm};
+    use xenon_model::tree::{ChildRef, PhRef, Picture, PointEl, Shape, SizeEl, UnknownBag, Xfrm};
 
     fn at() -> ChildRef {
         ChildRef {
@@ -468,6 +478,34 @@ mod tests {
                 at: at(),
             }),
             body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    fn picture_with_ph(
+        id_key: &str,
+        sp_xfrm: Option<Xfrm>,
+        ph_type: Option<&str>,
+        idx: Option<u32>,
+    ) -> ShapeNode {
+        ShapeNode::Picture(Picture {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: Some(PhRef {
+                ph_type: ph_type.map(String::from),
+                idx,
+            }),
+            image_rel: None,
+            image_link: None,
+            sp_pr: sp_xfrm.map(|xfrm| SpPr {
+                xfrm: Some(xfrm),
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }),
             unknown_attrs: vec![],
             unknown: UnknownBag::default(),
             at: at(),
@@ -637,6 +675,91 @@ mod tests {
         assert_eq!(
             scene.shapes[0].device_aabb(),
             (457_200, 274_638, 457_200 + 8_229_600, 274_638 + 1_143_000)
+        );
+    }
+
+    /// The real-world shape of a picture placeholder: the slide-side
+    /// `p:pic` (inserted content) has no `a:xfrm` of its own and must
+    /// inherit from its matching `p:sp` placeholder *prompt* in the
+    /// layout (layouts/masters never contain a `p:pic` for a placeholder
+    /// slot — only the slide-side instance is ever a `p:pic`) — the same
+    /// idx-then-type matching/level-walk `Shape::ph` already exercises
+    /// above, now proven for `Picture::ph`.
+    #[test]
+    fn picture_placeholder_without_xfrm_inherits_from_matching_layout_placeholder() {
+        let slide = tree_of(vec![picture_with_ph(
+            "slide#pic",
+            None,
+            Some("pic"),
+            Some(1),
+        )]);
+        let layout = tree_of(vec![shape_with_ph(
+            "layout#pic",
+            Some(xfrm(
+                Some((914_400, 914_400)),
+                Some((3_048_000, 2_286_000)),
+                None,
+                None,
+                0,
+                false,
+                false,
+            )),
+            Some("pic"),
+            Some(1),
+        )]);
+        let scene = resolve_scene_with_chain(&slide, Some(&layout), None, 12_192_000, 6_858_000);
+        assert_eq!(scene.shapes.len(), 1);
+        assert!(scene.notes.is_empty());
+        assert_eq!(
+            scene.shapes[0].device_aabb(),
+            (914_400, 914_400, 914_400 + 3_048_000, 914_400 + 2_286_000)
+        );
+    }
+
+    #[test]
+    fn picture_placeholder_with_own_xfrm_ignores_the_chain() {
+        let slide = tree_of(vec![picture_with_ph(
+            "slide#pic",
+            Some(xfrm(
+                Some((100, 200)),
+                Some((300, 400)),
+                None,
+                None,
+                0,
+                false,
+                false,
+            )),
+            Some("pic"),
+            None,
+        )]);
+        let layout = tree_of(vec![shape_with_ph(
+            "layout#pic",
+            Some(xfrm(
+                Some((999, 999)),
+                Some((999, 999)),
+                None,
+                None,
+                0,
+                false,
+                false,
+            )),
+            Some("pic"),
+            None,
+        )]);
+        let scene = resolve_scene_with_chain(&slide, Some(&layout), None, 12_192_000, 6_858_000);
+        assert_eq!(scene.shapes[0].device_aabb(), (100, 200, 400, 600));
+    }
+
+    #[test]
+    fn picture_placeholder_with_no_chain_match_anywhere_is_skipped_and_noted() {
+        let slide = tree_of(vec![picture_with_ph("slide#pic", None, Some("pic"), None)]);
+        let scene = resolve_scene_with_chain(&slide, None, None, 12_192_000, 6_858_000);
+        assert!(scene.shapes.is_empty());
+        assert_eq!(
+            scene.notes,
+            vec![LayoutNote::MissingTransform {
+                object_id: ObjectId::from_key("slide#pic")
+            }]
         );
     }
 

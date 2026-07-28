@@ -852,8 +852,9 @@ fn build_sp(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Shape> {
 }
 
 fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture> {
-    let (cnvpr_id, name, _nv) = mine_cnvpr(tree, ctx, at.node, b"nvPicPr")?;
+    let (cnvpr_id, name, nv) = mine_cnvpr(tree, ctx, at.node, b"nvPicPr")?;
     let id = ctx.alloc_id(cnvpr_id);
+    let ph = mine_ph(tree, ctx, nv);
     let (image_rel, image_link) = mine_blip_rels(tree, ctx, at.node);
     if image_rel.is_none() {
         // The lift table marks r:embed required; its absence is an
@@ -884,6 +885,7 @@ fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture>
         id,
         cnvpr_id,
         name,
+        ph,
         image_rel,
         image_link,
         sp_pr,

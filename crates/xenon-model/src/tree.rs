@@ -275,6 +275,18 @@ pub struct Picture {
     pub cnvpr_id: u32,
     /// Authored `cNvPr@name`. Mined copy.
     pub name: String,
+    /// Placeholder link (`p:nvPicPr/p:nvPr/p:ph`); `None` = not a
+    /// placeholder (§18) — a "picture placeholder" prompt in the layout/
+    /// master is itself a `p:sp`, never a `p:pic` (real ECMA-376 layouts
+    /// only ever place picture-placeholder *prompts* as generic shapes;
+    /// the actual `p:pic` only appears once content is inserted on a
+    /// slide), so this field exists purely so a slide-side `p:pic` can
+    /// look itself up in that `p:sp` placeholder chain the same way
+    /// [`Shape::ph`] does — never so a `p:pic` is itself searched as a
+    /// placeholder *candidate* (`xenon_layout::placeholder`'s own
+    /// candidate scan is `p:sp`-only, unchanged by this field). Mined
+    /// copy.
+    pub ph: Option<PhRef>,
     /// `a:blip@r:embed` relationship id, verbatim; `None` + diagnostic
     /// when absent (the lift table marks it required). Mined copy.
     pub image_rel: Option<String>,

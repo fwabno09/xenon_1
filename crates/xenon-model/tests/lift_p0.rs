@@ -21,7 +21,7 @@ use xenon_model::diag::Diagnostic;
 use xenon_model::lift::{lift_part, MAX_GROUP_DEPTH};
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
-use xenon_model::tree::{ChildRef, GroupShape, LiftedPart, RunKind, Shape, ShapeNode};
+use xenon_model::tree::{ChildRef, GroupShape, LiftedPart, Picture, RunKind, Shape, ShapeNode};
 use xenon_opc::container::OpcLimits;
 use xenon_xml::emit::{emit_children, RawTypedChild, UnknownBag};
 use xenon_xml::guard::XmlLimits;
@@ -237,6 +237,14 @@ fn only_shape(lp: &LiftedPart) -> &Shape {
     match &lp.tree.shapes[0] {
         ShapeNode::Shape(sp) => sp,
         other => panic!("expected generic shape, got {other:?}"),
+    }
+}
+
+fn only_picture(lp: &LiftedPart) -> &Picture {
+    assert_eq!(lp.tree.shapes.len(), 1, "exactly one shape expected");
+    match &lp.tree.shapes[0] {
+        ShapeNode::Picture(pic) => pic,
+        other => panic!("expected picture, got {other:?}"),
     }
 }
 
@@ -782,4 +790,53 @@ fn non_shape_parts_lift_to_none() {
             "{name}: no diagnostics for non-shape parts"
         );
     }
+}
+
+/// A `p:pic`'s `p:nvPicPr/p:nvPr/p:ph` mines the same way `p:sp`'s own
+/// `p:nvSpPr/p:nvPr/p:ph` does (`mine_ph`, shared code) — proves
+/// `build_pic` actually threads its `nvPicPr` node index through, not
+/// just that `mine_ph` itself works (already proven by the shape-side
+/// tests above). This is what lets a picture placeholder inherit its
+/// layout/master placeholder's position (`xenon_layout::scene`'s own
+/// `picture_placeholder_without_xfrm_inherits_from_matching_layout_
+/// placeholder` test proves the inheritance half; this proves the XML
+/// mining half feeding it).
+#[test]
+fn picture_ph_lifts_the_same_way_a_shapes_own_ph_does() {
+    let xml = slide_xml(concat!(
+        "<p:pic><p:nvPicPr>",
+        "<p:cNvPr id=\"5\" name=\"Picture 1\"/><p:cNvPicPr/>",
+        "<p:nvPr><p:ph type=\"pic\" idx=\"1\"/></p:nvPr>",
+        "</p:nvPicPr>",
+        "<p:blipFill><a:blip r:embed=\"rId2\"/></p:blipFill>",
+        "<p:spPr/></p:pic>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let pic = only_picture(&lp);
+    assert_eq!(pic.image_rel.as_deref(), Some("rId2"));
+    let ph = pic.ph.as_ref().expect("picture placeholder link");
+    assert_eq!(ph.ph_type.as_deref(), Some("pic"));
+    assert_eq!(ph.idx, Some(1));
+    assert_emit_identity(&tree, &lp, "picture ph");
+}
+
+/// A `p:pic` with no `p:ph` at all lifts with `ph: None` — the common
+/// case (most pictures are not placeholders), unaffected by this
+/// field's addition.
+#[test]
+fn picture_without_ph_lifts_to_none() {
+    let xml = slide_xml(concat!(
+        "<p:pic><p:nvPicPr>",
+        "<p:cNvPr id=\"5\" name=\"Picture 1\"/><p:cNvPicPr/><p:nvPr/>",
+        "</p:nvPicPr>",
+        "<p:blipFill><a:blip r:embed=\"rId2\"/></p:blipFill>",
+        "<p:spPr/></p:pic>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let pic = only_picture(&lp);
+    assert!(pic.ph.is_none());
 }
