@@ -235,6 +235,48 @@
   vertical-top-to-bottom worked-example angle), rendered through the
   actual CLI and visually confirmed as a clean, smooth dark-blue-to-white
   transition (three gradient shapes visible on that one slide).
+  **Thirty-third run** (`xenon-model` only, no rendering-track change):
+  SPEC-01 §16's `a:pPr` and `a:bodyPr` attribute-lift tables land their
+  own scalar-attribute subsets, the natural continuation of the thirty-
+  first run's `a:rPr` slice — `a:pPr`'s `@algn`/`@lvl`/`@marL`/`@marR`/
+  `@indent`/`@rtl`/`@defTabSz` (new `AlignKind`, `ParaProps`,
+  `Paragraph::props`) and `a:bodyPr`'s `@lIns`/`@tIns`/`@rIns`/`@bIns`/
+  `@anchor`/`@anchorCtr`/`@wrap`/`@vert`/`@numCol`/`@spcCol` (new
+  `AnchorKind`/`WrapKind`/`VertKind`, `BodyPr`, `TextBody::body_pr`) —
+  neither table needed a `ColorSpec`/`RelId` (unlike `a:rPr`'s own
+  remaining rows), so both landed in full this run, not just a further
+  partial slice. Same "preserve authored value beats a lossy guess" trial
+  rule every other typed element here follows; the spacing/bullet/tabLst
+  children of `a:pPr` and the autofit/`prstTxWarp` children of `a:bodyPr`
+  stay unmodeled, documented explicitly as the next slice of this same
+  item. Proven on real-world content: a scratch (never-committed,
+  deleted after use) scan lifted every `slides`/`slideLayouts`/
+  `slideMasters`/`notesSlides`/`notesMasters` XML part across all 135
+  `Test_Examples/pptx` files — **2734 shape-bearing parts**, **13412**
+  `a:bodyPr` elements reached, **100%** (13412/13412) lifted typed, zero
+  left in any bag; **20418** paragraphs reached, **11575** with a
+  parseable `a:pPr` lifted typed, the remaining 8843 legitimately
+  authoring no `a:pPr` at all — **zero** reached-paragraph or reached-
+  bodyPr trial failures across the whole corpus. Cross-checked via a
+  second, structurally different method (a raw central-directory member
+  byte scan through `xenon_opc::container::read_inventory`/
+  `read_member_bytes`, bypassing the lift entirely, independently
+  re-verified against a from-scratch PowerShell/.NET `ZipArchive` +
+  regex scan that agreed exactly): **14047** raw `<a:pPr` and **14328**
+  raw `<a:bodyPr` tag occurrences total. The raw-vs-reached gap (2472
+  `a:pPr`, 916 `a:bodyPr`) is fully reconciled, not just estimated: 714/
+  787 sit inside `<p:graphicFrame>` (table) spans — `p:graphicFrame`
+  isn't modeled by `ShapeNode` yet, the same pre-existing, already-
+  documented gap the thirty-first run's own `a:rPr` scan hit — and the
+  rest sits inside exactly **25** individual XML parts (concentrated in
+  3 real files: `oxpt_CU018-Chart-Cached-Data-41.pptx`,
+  `oxpt_CU019-Chart-Embedded-Xlsx-41.pptx`, `poi_bug60499.pptx`) that
+  fail `xenon-xml`'s own pre-existing hardening-guard parse ("non-
+  whitespace text outside root element") — unrelated to this slice,
+  confirmed by adding a temporary diagnostic print to the scratch scan
+  and seeing the exact count (25) close the gap to zero. A tighter,
+  more fully-accounted real-world reconciliation than the thirty-first
+  run's own (which left a small remainder as "likely, not confirmed").
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
   1.97.1 via rust-toolchain.toml).
 - Tests: **GREEN, whole workspace** — `cargo test --workspace`
@@ -333,7 +375,24 @@
   (the thirty-first run's own count, unaffected by this run, reconfirmed
   unchanged); every other crate's suite unaffected. `cargo fmt --check`
   and `cargo clippy --workspace --all-targets -- -D warnings` both clean
-  on the fully combined tree.
+  on the fully combined tree. **Thirty-third run**: `cargo test
+  --workspace` — **381 passed / 0 failed** (up from 373, +8, all in
+  `xenon-model`'s `tests/lift_p0.rs`: 36, up from 28 — 4 new `a:pPr`
+  tests `para_props_lifts_every_scalar_field_when_all_present`,
+  `para_props_reads_every_named_align_value`, `para_props_unparseable_
+  attr_falls_back_to_the_paragraph_bag`, `para_props_none_when_
+  paragraph_has_no_ppr_at_all`; 4 new `a:bodyPr` tests `body_pr_lifts_
+  every_scalar_field_when_all_present`, `body_pr_reads_every_named_
+  vert_value`, `body_pr_unparseable_attr_falls_back_to_the_body_bag`,
+  `body_pr_none_when_txbody_has_no_bodypr_at_all`), confirmed via two
+  independent counting methods (a `grep "test result:" | grep -oE`
+  sum-pipeline and a manual per-binary listing, both **381**;
+  `xenon-model` alone independently recounted the same two ways at
+  **79**, up from 71); every other crate's own per-binary count
+  unchanged from the thirty-second run's own snapshot above. `cargo fmt
+  --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+  both clean on the fully combined tree; `layer_check.rs` reconfirmed
+  green (3/3).
 
 ## In flight
 - **Resolved since the thirty-first run's own snapshot above**: the
@@ -347,6 +406,168 @@
   gen_synthetic_pptx.ps1` are still uncommitted work by a separate,
   non-colliding concurrent loop instance, not touched by this run, same
   as every prior run's note.)
+- **Thirty-third run**: no concurrency episode — `git log`/`git status`
+  matched the thirty-second run's own committed state (`cff6aa6` at
+  HEAD) at both the start and end of this run, with no other instance's
+  files dirty at any point. `crates/xenon-model/examples/
+  validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1` are still present,
+  untracked, and untouched (same non-colliding concurrent instance the
+  note above has tracked for several runs now).
+
+## Done (this iteration, 2026-07-28 thirty-third run — SPEC-01 §16's
+## `a:pPr`/`a:bodyPr` attribute-lift tables, scalar-attribute subsets,
+## the direct continuation of the thirty-first run's `a:rPr` slice;
+## xenon-model only, zero rendering-track overlap, no concurrency
+## episode this run)
+- **Collision-zone check, done first per this run's briefing**: `git
+  status`/`git log --oneline -5` at the start showed `cff6aa6` at HEAD
+  (the thirty-second run's own gradient-fill commit) with a clean tree
+  apart from the usual pre-existing, non-colliding untracked files
+  (`Test_Examples/`, `crates/xenon-model/examples/`,
+  `tools/gen_synthetic_pptx.ps1`, the two spec/design-decision archive
+  files). No other instance's files were dirty at any point this run
+  re-checked (start, mid-run before the real-world scan, and again
+  before committing).
+- **Picking the target**: this run's own briefing named this exact item
+  ("a:pPr and a:bodyPr attribute-lift tables... natural continuation...
+  low collision risk with the rendering-focused files other instances
+  tend to touch") and `## Next` item 2 confirmed it: the thirty-first
+  run had already landed `a:rPr`'s scalar-attribute subset and explicitly
+  left `a:pPr`/`a:bodyPr` as "the natural next slice of this same item."
+  Confirmed disjoint from the rendering track the same way the thirty-
+  first run did: `xenon-core`/`xenon-layout`/`xenon-raster` reference
+  none of `xenon_model::tree::{ParaProps,BodyPr,AlignKind,AnchorKind,
+  WrapKind,VertKind}` (new this run) or `Paragraph::props`/
+  `TextBody::body_pr` (grep, zero hits), so no other crate needed a
+  compile-breaking edit — unlike the twenty-ninth run's own finding for
+  `p:graphicFrame`/`p:clrMapOvr` candidates, which *do* collide with
+  `xenon-core::theme.rs`'s exhaustive `ShapeNode` matches regardless of
+  crate boundaries. `cargo build -p xenon-model` stayed green in
+  isolation throughout; a full `cargo build --workspace` after finishing
+  confirmed no other crate needed touching at all.
+- **Scope, matching the thirty-first run's own precedent exactly**: SPEC-
+  01 §16 gives two more attribute-lift tables under the same heading —
+  `a:pPr` and `a:bodyPr` — and both landed **in full** this run (unlike
+  `a:rPr`, which only got a partial slice): every attribute row in both
+  tables is a plain scalar (enum, integer, or bool), and — checked before
+  writing any code — **neither table needs a `ColorSpec`/`RelId`** this
+  crate doesn't have yet (`a:pPr`'s `@buClr`/`a:buFont` and `a:bodyPr`'s
+  own rows are all *children*, not attributes, and stay out of scope the
+  same way `a:rPr`'s `a:solidFill`/`a:hlinkClick` children did — see
+  below). That is the one deliberate scope line drawn: **attributes of
+  the element itself**, not its children — `a:pPr`'s `@algn`/`@lvl`/
+  `@marL`/`@marR`/`@indent`/`@rtl`/`@defTabSz` (7 rows, all attributes)
+  and `a:bodyPr`'s `@lIns`/`@tIns`/`@rIns`/`@bIns`/`@anchor`/
+  `@anchorCtr`/`@wrap`/`@vert`/`@numCol`/`@spcCol` (10 rows, all
+  attributes) are typed; `a:pPr`'s spacing (`a:lnSpc`/`a:spcBef`/
+  `a:spcAft`), bullet family (`a:buNone`/`a:buChar`/`a:buAutoNum`/
+  `a:buSzPct`/`a:buSzPts`/`a:buFont`/`a:buClr`), and `a:tabLst`, plus
+  `a:bodyPr`'s autofit family (`a:normAutofit`/`a:spAutoFit`/
+  `a:noAutofit`) and `a:prstTxWarp` — all *children* of their respective
+  elements — stay in each struct's own `unknown` bag, documented
+  explicitly in both new structs' own doc comments as the next slice of
+  this same item, not an oversight.
+- **Two spec-reading flags, both following the thirty-first run's own
+  precedent exactly rather than re-litigating it**: (1) SPEC-01's `a:pPr`
+  table gives `@algn`'s "Default" column as "l (chain)" but every other
+  row (`@lvl`, `@marL`/`@marR`/`@indent`, `@rtl`, `@defTabSz`) a bare
+  terminal value with no "chain" word — modeled **all seven** as
+  `Option<T>` anyway, same reasoning `RunProps`'s own doc comment already
+  gives in full (every one of these attributes resolves through the
+  identical paragraph/`lstStyle`/placeholder/layout/master chain in real
+  ECMA-376 semantics, so only the wording differs, not the underlying
+  chain-sensitivity). (2) SPEC-01's `@algn` table entry lists
+  "l,ctr,r,just,dist,..." (an explicit ellipsis, unlike `@u`'s flat
+  "enum(17)") — the real ECMA `ST_TextAlignType` vocabulary has **7**
+  named values (adding `justLow` to the table's own 6 listed), modeled
+  all 7 in `AlignKind`. Both flagged in the relevant type's own doc
+  comment; neither acted on directly (spec edits are the separate,
+  registry-disciplined process `## Next` item 6 already tracks).
+- `crates/xenon-model/src/tree.rs`: new `AlignKind` (7 variants),
+  `AnchorKind` (5), `WrapKind` (2), `VertKind` (7); `ParaProps` (the 7
+  `a:pPr` scalar fields plus `unknown_attrs`/`unknown`/`at`) and `BodyPr`
+  (the 10 `a:bodyPr` scalar fields, same shape) following `RunProps`'s
+  own struct shape exactly. `Paragraph` gains `props: Option<ParaProps>`;
+  `TextBody` gains `body_pr: Option<BodyPr>` — both `None` on absence
+  (not a synthesized empty value), same posture `Run::r_pr` already set.
+- `crates/xenon-model/src/lift.rs`: `align_kind`/`anchor_kind`/
+  `wrap_kind`/`vert_kind` (the four ECMA lexical-space mappings),
+  `ParaPropsAttrs`/`para_props_attr_fields` and `BodyPrAttrs`/
+  `body_pr_attr_fields` (the two trials — same "preserve authored value
+  beats a lossy guess" rule as every other typed element: one
+  unparseable typed attribute fails the *whole* element back to its
+  parent's bag), `build_para_props`/`build_body_pr` (mirror
+  `build_run_props`'s own re-trial-then-`?` pattern), and
+  `para_ppr_node`/`txbody_bodypr_node` (the trial-only child-lookup
+  splits, mirroring `run_rpr_node`). `build_paragraph` now finds and
+  (when its trial passes) captures the paragraph's own `a:pPr` alongside
+  its existing run capture — the "run candidates that failed their own
+  trial are anomalies" diagnostic check was adjusted to count only
+  run-shaped typed children (not `a:pPr`), since a paragraph's own `a:pPr`
+  is not a run candidate and must not trip that check. `build_txbody`
+  now finds and (when its trial passes) captures the body's own
+  `a:bodyPr` alongside its existing paragraph capture.
+- **Tests** (`crates/xenon-model/tests/lift_p0.rs`, +8, 28 → 36):
+  `para_props_lifts_every_scalar_field_when_all_present` (every field
+  populated on one `a:pPr`, plus an unmodeled real ECMA attribute
+  (`fontAlgn`) proven to land in `unknown_attrs`, plus a full
+  `assert_emit_identity` pass); `para_props_reads_every_named_align_value`
+  (all 7 named `@algn` values, the exact "7 vs the table's own shorter
+  listing" discrepancy flagged above, pinned as a real test vector);
+  `para_props_unparseable_attr_falls_back_to_the_paragraph_bag`;
+  `para_props_none_when_paragraph_has_no_ppr_at_all`; the same four-test
+  shape mirrored for `a:bodyPr` (`body_pr_lifts_every_scalar_field_when_
+  all_present`, `body_pr_reads_every_named_vert_value`, `body_pr_
+  unparseable_attr_falls_back_to_the_body_bag`, `body_pr_none_when_
+  txbody_has_no_bodypr_at_all`). **Two pre-existing test-file helpers
+  updated to match the new, correct behavior** (the same kind of update
+  the thirty-first run's own `a:rPr` slice needed, not a regression):
+  `shape_checkpoints` (the emit-identity oracle) now includes `body.
+  body_pr`'s and `para.props`'s own `ChildRef`s (and their own separate
+  checkpoint entries) in the txBody's/paragraph's typed-children lists —
+  confirmed this mattered by actually seeing 10 tests fail first with the
+  old helper (real red — every test whose fixture has a bare `<a:bodyPr/>`
+  broke, since it now lifts typed and the old helper's reconstruction was
+  missing its bytes) before fixing the helper, not assumed;
+  `one_title_slide_lifts_p0_fields`'s corpus fixture has a bare
+  `<a:bodyPr/>` that now lifts typed (no attributes, no children) — the
+  assertion that it stayed in the body's bag was flipped to assert the
+  opposite, plus new assertions on the typed `body_pr` fields themselves
+  and on `para.props` staying `None` (this fixture's one paragraph has no
+  `a:pPr` at all). The paragraph-vs-run "loss-free lift" anomaly-counting
+  check in `build_paragraph` (not a test, the lift code itself) needed a
+  matching fix in the same commit for the identical reason — see above.
+- **Real-world evidence, precisely, double-checked via a second,
+  independent method** (full detail in `## Status` above, not repeated
+  here): a scratch (never-committed, deleted after use)
+  `crates/xenon-model/examples/scratch_pbpr_scan.rs` lifted every
+  shape-bearing part across all 135 `Test_Examples/pptx` files — 100% of
+  reached `a:bodyPr` and 100% of reached `a:pPr` (that are authored at
+  all) lift typed with zero trial failures — independently cross-checked
+  against a raw central-directory byte scan (both a Rust-native one via
+  `xenon_opc::container` and an independent from-scratch PowerShell/.NET
+  `ZipArchive` one) that agreed exactly on the raw tag counts, and the
+  entire raw-vs-reached gap was traced to two already-understood, pre-
+  existing causes (`p:graphicFrame` not being modeled by `ShapeNode`, and
+  25 specific XML parts in 3 real files failing `xenon-xml`'s own
+  hardening-guard parse) rather than left as an unexplained residual.
+- **Verification**: red-then-green confirmed directly — the pre-existing
+  `shape_checkpoints`/`one_title_slide_lifts_p0_fields` tests genuinely
+  failed first (10 failures, real compiler-verified red) before the
+  test-file fix, not just reasoned about. `cargo test --workspace` —
+  **381 passed / 0 failed** (up from 373, +8), independently recounted
+  via two different methods (manual per-binary sum and a
+  `grep "test result:" | grep -oE` pipeline, both **381**; `xenon-model`
+  alone at **79**, up from 71, both methods agreeing) — see `## Status`
+  above for the full per-binary breakdown. `cargo fmt --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` both clean on
+  the fully combined tree; `layer_check.rs` reconfirmed green (3/3). No
+  rendering-affecting change in this slice (model/lift-only), so no CLI
+  render/pixel evidence is claimed or needed, same posture the thirty-
+  first run's own `a:rPr` slice took.
+- REQ: SPEC-01 (§16's `a:pPr`/`a:bodyPr` attribute-lift tables; DM-REQ-15
+  "no serde" and B.5 capture-discipline conventions this slice follows
+  throughout, same as every other typed element here).
 
 ## Done (this iteration, 2026-07-28 thirty-second run — shape linear
 ## gradient fills (`a:gradFill`/`a:lin`), the Next list's own
@@ -3772,13 +3993,28 @@
    **`a:rPr`'s scalar-attribute subset landed, thirty-first run**
    (`xenon_model::tree::{RunProps,UnderlineKind,StrikeKind,CapsKind}`,
    `Run::r_pr`; proven on 16575 real `a:rPr` elements across
-   `Test_Examples/pptx`) — `a:rPr`'s remaining four rows
-   (`a:latin`/`a:ea`/`a:cs@typeface`, `a:solidFill`, `a:highlight`,
-   `a:hlinkClick@r:id`, all needing a typed `ColorSpec`/`RelId` this
-   crate doesn't have yet) plus **all of `a:pPr` and `a:bodyPr`** remain
-   open — the natural next slice of this same item; cxnSp/
-   graphicFrame typing, and the arena/ModelIndex (DM-REQ-20; ObjectId
-   registration currently lives only on the nodes). **DM-A2 post-lift
+   `Test_Examples/pptx`); **`a:pPr`'s and `a:bodyPr`'s scalar-attribute
+   subsets landed in full, thirty-third run**
+   (`xenon_model::tree::{ParaProps,BodyPr,AlignKind,AnchorKind,WrapKind,
+   VertKind}`, `Paragraph::props`, `TextBody::body_pr`; proven on 100% of
+   the 13412 reached `a:bodyPr` and 11575 reached-and-authored `a:pPr`
+   elements across `Test_Examples/pptx`, zero trial failures, the raw-
+   vs-reached gap fully reconciled to `p:graphicFrame` + 25 hardening-
+   guard-rejected parts, not left as an estimate). Still open: `a:rPr`'s
+   remaining four rows (`a:latin`/`a:ea`/`a:cs@typeface`, `a:solidFill`,
+   `a:highlight`, `a:hlinkClick@r:id`, all needing a typed `ColorSpec`/
+   `RelId` this crate doesn't have yet); `a:pPr`'s own remaining rows
+   (spacing `a:lnSpc`/`a:spcBef`/`a:spcAft`, the bullet family
+   `a:buNone`/`a:buChar`/`a:buAutoNum`/`a:buSzPct`/`a:buSzPts`/
+   `a:buFont`/`a:buClr`, and `a:tabLst` — `a:buClr` needs the same
+   `ColorSpec` `a:rPr`'s own color rows are waiting on); `a:bodyPr`'s own
+   remaining rows (`a:normAutofit`/`a:spAutoFit`/`a:noAutofit`,
+   `a:prstTxWarp`) — all children of their respective elements, a
+   materially larger slice than "the element's own scalar attributes,"
+   the natural next slice of this same item once a `ColorSpec` exists (or
+   sooner for the non-color rows: spacing/tabLst/autofit don't need one);
+   cxnSp/graphicFrame typing, and the arena/ModelIndex (DM-REQ-20;
+   ObjectId registration currently lives only on the nodes). **DM-A2 post-lift
    graph validation, partially landed, twenty-ninth run**: step 5
    (`p:ph@idx` duplicate diagnosis across a part's top-level shapes,
    `xenon_model::lift::check_duplicate_placeholder_idx`,

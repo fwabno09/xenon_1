@@ -49,8 +49,9 @@ use crate::capture::{capture_children, CapturedChildren};
 use crate::diag::Diagnostic;
 use crate::object_id::ObjectId;
 use crate::tree::{
-    CapsKind, ChildRef, GroupShape, LiftedPart, Paragraph, PhRef, Picture, PointEl, Run, RunKind,
-    RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SpPr, StrikeKind, TextBody, UnderlineKind, Xfrm,
+    AlignKind, AnchorKind, BodyPr, CapsKind, ChildRef, GroupShape, LiftedPart, ParaProps,
+    Paragraph, PhRef, Picture, PointEl, Run, RunKind, RunProps, Shape, ShapeNode, ShapeTree,
+    SizeEl, SpPr, StrikeKind, TextBody, UnderlineKind, VertKind, WrapKind, Xfrm,
 };
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 use xenon_xml::text::{attr_value, element_text};
@@ -390,6 +391,57 @@ fn caps_kind(s: &str) -> Option<CapsKind> {
         "none" => CapsKind::None,
         "small" => CapsKind::Small,
         "all" => CapsKind::All,
+        _ => return None,
+    })
+}
+
+/// `@algn`'s ECMA `ST_TextAlignType` lexical space (7 named values — see
+/// [`crate::tree::AlignKind`]'s own doc comment for the "7 vs the table's
+/// own shorter listing" note).
+fn align_kind(s: &str) -> Option<AlignKind> {
+    Some(match s {
+        "l" => AlignKind::Left,
+        "ctr" => AlignKind::Center,
+        "r" => AlignKind::Right,
+        "just" => AlignKind::Justify,
+        "justLow" => AlignKind::JustifyLow,
+        "dist" => AlignKind::Distribute,
+        "thaiDist" => AlignKind::ThaiDistribute,
+        _ => return None,
+    })
+}
+
+/// `@anchor`'s ECMA `ST_TextAnchoringType` lexical space (5 values).
+fn anchor_kind(s: &str) -> Option<AnchorKind> {
+    Some(match s {
+        "t" => AnchorKind::Top,
+        "ctr" => AnchorKind::Center,
+        "b" => AnchorKind::Bottom,
+        "just" => AnchorKind::Justify,
+        "dist" => AnchorKind::Distribute,
+        _ => return None,
+    })
+}
+
+/// `@wrap`'s ECMA `ST_TextWrappingType` lexical space (2 values).
+fn wrap_kind(s: &str) -> Option<WrapKind> {
+    Some(match s {
+        "square" => WrapKind::Square,
+        "none" => WrapKind::None,
+        _ => return None,
+    })
+}
+
+/// `@vert`'s ECMA `ST_TextVerticalType` lexical space (7 values).
+fn vert_kind(s: &str) -> Option<VertKind> {
+    Some(match s {
+        "horz" => VertKind::Horz,
+        "vert" => VertKind::Vert,
+        "vert270" => VertKind::Vert270,
+        "wordArtVert" => VertKind::WordArtVert,
+        "eaVert" => VertKind::EaVert,
+        "mongolianVert" => VertKind::MongolianVert,
+        "wordArtVertRtl" => VertKind::WordArtVertRtl,
         _ => return None,
     })
 }
@@ -785,6 +837,190 @@ fn run_props_attr_fields(tree: &RawTree, node: usize) -> Option<RunPropsAttrs> {
     })
 }
 
+/// Trial output of one `a:pPr` candidate's typed *attributes* (SPEC-01
+/// §16 table; no children this slice — see [`ParaProps`]'s own doc
+/// comment).
+struct ParaPropsAttrs {
+    align: Option<AlignKind>,
+    level: Option<u8>,
+    margin_l: Option<i64>,
+    margin_r: Option<i64>,
+    indent: Option<i64>,
+    rtl: Option<bool>,
+    def_tab_sz: Option<i64>,
+    residual: Vec<RawAttr>,
+}
+
+/// Trial + typed attributes of `a:pPr`. Same "preserve authored value
+/// beats a lossy guess" rule [`run_props_attr_fields`] follows: an
+/// authored-but-unparseable typed attribute (an unrecognized `@algn`
+/// value, a non-numeric `@lvl`/`@marL`/`@marR`/`@indent`/`@defTabSz`, a
+/// non-boolean `@rtl`) fails the *whole* `a:pPr` back to its parent's bag
+/// rather than silently dropping just that one attribute.
+fn para_props_attr_fields(tree: &RawTree, node: usize) -> Option<ParaPropsAttrs> {
+    let (attrs, _) = elem_parts(tree, node)?;
+    let align = match attr_decoded(attrs, b"algn") {
+        None => None,
+        Some(Some(s)) => Some(align_kind(&s)?),
+        Some(None) => return None,
+    };
+    let level = match parse_num::<u8>(attrs, b"lvl") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let margin_l = match parse_num::<i64>(attrs, b"marL") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let margin_r = match parse_num::<i64>(attrs, b"marR") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let indent = match parse_num::<i64>(attrs, b"indent") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let rtl = match parse_bool(attrs, b"rtl") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let def_tab_sz = match parse_num::<i64>(attrs, b"defTabSz") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let residual = residual_attrs(
+        attrs,
+        &[
+            b"algn" as &[u8],
+            b"lvl",
+            b"marL",
+            b"marR",
+            b"indent",
+            b"rtl",
+            b"defTabSz",
+        ],
+    );
+    Some(ParaPropsAttrs {
+        align,
+        level,
+        margin_l,
+        margin_r,
+        indent,
+        rtl,
+        def_tab_sz,
+        residual,
+    })
+}
+
+/// Trial output of one `a:bodyPr` candidate's typed *attributes* (SPEC-01
+/// §16 table; no children this slice — see [`BodyPr`]'s own doc comment).
+struct BodyPrAttrs {
+    inset_l: Option<i64>,
+    inset_t: Option<i64>,
+    inset_r: Option<i64>,
+    inset_b: Option<i64>,
+    anchor: Option<AnchorKind>,
+    anchor_ctr: Option<bool>,
+    wrap: Option<WrapKind>,
+    vert: Option<VertKind>,
+    num_col: Option<u8>,
+    spc_col: Option<i64>,
+    residual: Vec<RawAttr>,
+}
+
+/// Trial + typed attributes of `a:bodyPr`. Same "preserve authored value
+/// beats a lossy guess" rule as every other typed element here: an
+/// authored-but-unparseable typed attribute fails the *whole* `a:bodyPr`
+/// back to its parent's bag rather than silently dropping just that one
+/// attribute.
+fn body_pr_attr_fields(tree: &RawTree, node: usize) -> Option<BodyPrAttrs> {
+    let (attrs, _) = elem_parts(tree, node)?;
+    let inset_l = match parse_num::<i64>(attrs, b"lIns") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let inset_t = match parse_num::<i64>(attrs, b"tIns") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let inset_r = match parse_num::<i64>(attrs, b"rIns") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let inset_b = match parse_num::<i64>(attrs, b"bIns") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let anchor = match attr_decoded(attrs, b"anchor") {
+        None => None,
+        Some(Some(s)) => Some(anchor_kind(&s)?),
+        Some(None) => return None,
+    };
+    let anchor_ctr = match parse_bool(attrs, b"anchorCtr") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let wrap = match attr_decoded(attrs, b"wrap") {
+        None => None,
+        Some(Some(s)) => Some(wrap_kind(&s)?),
+        Some(None) => return None,
+    };
+    let vert = match attr_decoded(attrs, b"vert") {
+        None => None,
+        Some(Some(s)) => Some(vert_kind(&s)?),
+        Some(None) => return None,
+    };
+    let num_col = match parse_num::<u8>(attrs, b"numCol") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let spc_col = match parse_num::<i64>(attrs, b"spcCol") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let residual = residual_attrs(
+        attrs,
+        &[
+            b"lIns" as &[u8],
+            b"tIns",
+            b"rIns",
+            b"bIns",
+            b"anchor",
+            b"anchorCtr",
+            b"wrap",
+            b"vert",
+            b"numCol",
+            b"spcCol",
+        ],
+    );
+    Some(BodyPrAttrs {
+        inset_l,
+        inset_t,
+        inset_r,
+        inset_b,
+        anchor,
+        anchor_ctr,
+        wrap,
+        vert,
+        num_col,
+        spc_col,
+        residual,
+    })
+}
+
 // --------------------------------------------------------------- builders
 
 fn build_xfrm(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Xfrm> {
@@ -935,6 +1171,67 @@ fn build_run_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Ru
     })
 }
 
+/// Build `a:pPr` (SPEC-01 §16): the typed attribute subset, everything
+/// else (spacing/bullet/tab children, out-of-subset attributes) in the
+/// bag. `None` only if the trial itself now fails (deterministic over the
+/// same bytes, same posture [`build_run_props`] takes on its own
+/// re-trial).
+fn build_para_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<ParaProps> {
+    let fields = para_props_attr_fields(tree, at.node)?;
+    let cap = capture_children(tree, at.node, &mut |_, _| false);
+    ctx.note_bag(&cap);
+    Some(ParaProps {
+        align: fields.align,
+        level: fields.level,
+        margin_l: fields.margin_l,
+        margin_r: fields.margin_r,
+        indent: fields.indent,
+        rtl: fields.rtl,
+        def_tab_sz: fields.def_tab_sz,
+        unknown_attrs: fields.residual,
+        unknown: cap.bag,
+        at,
+    })
+}
+
+/// The paragraph's own `a:pPr` child, if any (always the first child per
+/// the ECMA content model when present) — trial-only, no construction
+/// (mirrors [`run_rpr_node`]'s own split).
+fn para_ppr_node(tree: &RawTree, ns: &NsIndex, para: usize) -> Option<usize> {
+    find_child(tree, ns, para, Family::Dml, b"pPr")
+}
+
+/// Build `a:bodyPr` (SPEC-01 §16): the typed attribute subset, everything
+/// else (autofit family, `a:prstTxWarp`, out-of-subset attributes) in the
+/// bag.
+fn build_body_pr(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<BodyPr> {
+    let fields = body_pr_attr_fields(tree, at.node)?;
+    let cap = capture_children(tree, at.node, &mut |_, _| false);
+    ctx.note_bag(&cap);
+    Some(BodyPr {
+        inset_l: fields.inset_l,
+        inset_t: fields.inset_t,
+        inset_r: fields.inset_r,
+        inset_b: fields.inset_b,
+        anchor: fields.anchor,
+        anchor_ctr: fields.anchor_ctr,
+        wrap: fields.wrap,
+        vert: fields.vert,
+        num_col: fields.num_col,
+        spc_col: fields.spc_col,
+        unknown_attrs: fields.residual,
+        unknown: cap.bag,
+        at,
+    })
+}
+
+/// The text body's own `a:bodyPr` child, if any (always the first child
+/// per the ECMA content model when present) — trial-only, no
+/// construction.
+fn txbody_bodypr_node(tree: &RawTree, ns: &NsIndex, body: usize) -> Option<usize> {
+    find_child(tree, ns, body, Family::Dml, b"bodyPr")
+}
+
 /// The run's own `a:rPr` child, if any (`a:r`/`a:br`/`a:fld` all allow
 /// one, always the first child per the ECMA content model) — trial-only,
 /// no construction (mirrors [`cnvpr_id_parses`]'s split from
@@ -996,13 +1293,29 @@ fn build_run(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Run> {
 }
 
 fn build_paragraph(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Paragraph {
+    let ppr_node = para_ppr_node(tree, &ctx.ns, at.node);
+    let ppr_ok = ppr_node.is_some_and(|n| para_props_attr_fields(tree, n).is_some());
+    if ppr_node.is_some() && !ppr_ok {
+        ctx.invalid_value(format!(
+            "{}: a:pPr with unparseable typed attributes; preserved unknown",
+            ctx.part
+        ));
+    }
+    let mut claimed_ppr = false;
     let cap = {
         let ns = &ctx.ns;
-        capture_children(tree, at.node, &mut |t, n| run_fields(t, ns, n).is_some())
+        capture_children(tree, at.node, &mut |t, n| {
+            if ppr_ok && !claimed_ppr && Some(n) == ppr_node {
+                claimed_ppr = true;
+                return true;
+            }
+            run_fields(t, ns, n).is_some()
+        })
     };
     ctx.note_bag(&cap);
     // Run *candidates* that failed their trial are anomalies (a plain
-    // unknown paragraph child is not).
+    // unknown paragraph child is not); `a:pPr` is counted separately since
+    // it is not a run candidate at all.
     let (_, children) = elem_parts(tree, at.node).unwrap_or((&[], &[]));
     let candidates = children
         .iter()
@@ -1013,21 +1326,40 @@ fn build_paragraph(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Paragraph
             )
         })
         .count();
-    if candidates != cap.typed.len() {
+    let typed_runs = cap
+        .typed
+        .iter()
+        .filter(|ct| {
+            matches!(
+                ctx.ns.elem_name(tree, ct.node),
+                Some((Family::Dml, b"r" | b"br" | b"fld"))
+            )
+        })
+        .count();
+    if candidates != typed_runs {
         ctx.invalid_value(format!(
             "{}: run with no loss-free lift (structured a:t or unusable a:fld); \
              preserved unknown",
             ctx.part
         ));
     }
-    let mut runs = Vec::with_capacity(cap.typed.len());
+    let props = cap
+        .typed
+        .iter()
+        .find(|ct| Some(ct.node) == ppr_node)
+        .and_then(|ct| build_para_props(tree, ctx, child_ref(ct)));
+    let mut runs = Vec::with_capacity(typed_runs);
     for ct in &cap.typed {
+        if Some(ct.node) == ppr_node {
+            continue;
+        }
         if let Some(run) = build_run(tree, ctx, child_ref(ct)) {
             runs.push(run);
         }
     }
     let (attrs, _) = elem_parts(tree, at.node).unwrap_or((&[], &[]));
     Paragraph {
+        props,
         runs,
         unknown_attrs: attrs.to_vec(),
         unknown: cap.bag,
@@ -1036,19 +1368,41 @@ fn build_paragraph(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Paragraph
 }
 
 fn build_txbody(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> TextBody {
+    let bodypr_node = txbody_bodypr_node(tree, &ctx.ns, at.node);
+    let bodypr_ok = bodypr_node.is_some_and(|n| body_pr_attr_fields(tree, n).is_some());
+    if bodypr_node.is_some() && !bodypr_ok {
+        ctx.invalid_value(format!(
+            "{}: a:bodyPr with unparseable typed attributes; preserved unknown",
+            ctx.part
+        ));
+    }
+    let mut claimed_bodypr = false;
     let cap = {
         let ns = &ctx.ns;
         capture_children(tree, at.node, &mut |t, n| {
+            if bodypr_ok && !claimed_bodypr && Some(n) == bodypr_node {
+                claimed_bodypr = true;
+                return true;
+            }
             ns.is_elem(t, n, Family::Dml, b"p")
         })
     };
     ctx.note_bag(&cap);
-    let mut paragraphs = Vec::with_capacity(cap.typed.len());
+    let body_pr = cap
+        .typed
+        .iter()
+        .find(|ct| Some(ct.node) == bodypr_node)
+        .and_then(|ct| build_body_pr(tree, ctx, child_ref(ct)));
+    let mut paragraphs = Vec::new();
     for ct in &cap.typed {
+        if Some(ct.node) == bodypr_node {
+            continue;
+        }
         paragraphs.push(build_paragraph(tree, ctx, child_ref(ct)));
     }
     let (attrs, _) = elem_parts(tree, at.node).unwrap_or((&[], &[]));
     TextBody {
+        body_pr,
         paragraphs,
         unknown_attrs: attrs.to_vec(),
         unknown: cap.bag,

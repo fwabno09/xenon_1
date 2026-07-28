@@ -9,15 +9,18 @@
 //! **or when SPEC-01's own attribute-lift tables (§16) name it** — `a:rPr`
 //! joined this second category as of [`RunProps`] (its scalar-attribute
 //! subset only; no mutation op touches it yet, same as `a:xfrm`'s
-//! rot/flipH/flipV before any writer existed). Every typed element carries
-//! its own [`UnknownBag`] (unmodeled children, recorded anchors,
-//! byte-verbatim) and its unmodeled attributes in recorded order (B.5
-//! companion rule). Everything else — `p:nvSpPr`, `p:blipFill`,
-//! `a:bodyPr`, `a:pPr`, `p:cxnSp`, foreign-namespace elements, … — stays
-//! in its parent's bag, byte-verbatim; fields the model still wants from
-//! those regions (`cnvpr_id`, `name`, `p:ph`, `r:embed`) are **mined
-//! copies**: read out for the model, never a serialization source (the
-//! bag bytes are; no v0.1 op rewrites them).
+//! rot/flipH/flipV before any writer existed); [`ParaProps`] (`a:pPr`) and
+//! [`BodyPr`] (`a:bodyPr`) followed the identical pattern next — their own
+//! scalar-attribute subsets only, same incremental slice size. Every typed
+//! element carries its own [`UnknownBag`] (unmodeled children, recorded
+//! anchors, byte-verbatim) and its unmodeled attributes in recorded order
+//! (B.5 companion rule). Everything else — `p:nvSpPr`, `p:blipFill`,
+//! `a:pPr`'s spacing/bullet/tab children, `a:bodyPr`'s autofit children,
+//! `p:cxnSp`, foreign-namespace elements, … — stays in its parent's bag,
+//! byte-verbatim; fields the model still wants from those regions
+//! (`cnvpr_id`, `name`, `p:ph`, `r:embed`) are **mined copies**: read out
+//! for the model, never a serialization source (the bag bytes are; no
+//! v0.1 op rewrites them).
 //!
 //! Absent-vs-empty decisions of record (SPEC-01 §18): `xfrm: None` =
 //! inherit/degenerate rule, never a zero transform; `ph: None` = not a
@@ -263,6 +266,75 @@ pub enum CapsKind {
     All,
 }
 
+/// `@algn` (SPEC-01 §16 `a:pPr` table, ECMA `ST_TextAlignType`, 7 named
+/// values — the table's own "enum(l,ctr,r,just,dist,...)" undercounts the
+/// actual ECMA vocabulary by omitting `justLow`, the same "count the real
+/// lexical space, don't round to the table's own listing" posture
+/// [`UnderlineKind`]'s doc comment already flags for `@u`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignKind {
+    /// `l`.
+    Left,
+    /// `ctr`.
+    Center,
+    /// `r`.
+    Right,
+    /// `just`.
+    Justify,
+    /// `justLow`.
+    JustifyLow,
+    /// `dist`.
+    Distribute,
+    /// `thaiDist`.
+    ThaiDistribute,
+}
+
+/// `@anchor` (SPEC-01 §16 `a:bodyPr` table, ECMA `ST_TextAnchoringType`, 5
+/// values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorKind {
+    /// `t`.
+    Top,
+    /// `ctr`.
+    Center,
+    /// `b`.
+    Bottom,
+    /// `just`.
+    Justify,
+    /// `dist`.
+    Distribute,
+}
+
+/// `@wrap` (SPEC-01 §16 `a:bodyPr` table, ECMA `ST_TextWrappingType`, 2
+/// values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrapKind {
+    /// `square`.
+    Square,
+    /// `none`.
+    None,
+}
+
+/// `@vert` (SPEC-01 §16 `a:bodyPr` table, ECMA `ST_TextVerticalType`, 7
+/// values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VertKind {
+    /// `horz`.
+    Horz,
+    /// `vert`.
+    Vert,
+    /// `vert270`.
+    Vert270,
+    /// `wordArtVert`.
+    WordArtVert,
+    /// `eaVert`.
+    EaVert,
+    /// `mongolianVert`.
+    MongolianVert,
+    /// `wordArtVertRtl`.
+    WordArtVertRtl,
+}
+
 /// `a:rPr` (SPEC-01 §16 attribute-lift table), the subset of attributes
 /// this run's own scope covers: scalar attributes only. Every field is
 /// `Option` even where the table's own "Default" column names a fixed
@@ -352,10 +424,67 @@ pub struct Run {
     pub at: ChildRef,
 }
 
-/// One paragraph (`a:p`). Paragraph properties (`a:pPr`) and
-/// `a:endParaRPr` are not in the P0 subset: they stay in this bag.
+/// `a:pPr` (SPEC-01 §16 attribute-lift table), the subset of attributes
+/// this paragraph's own scope covers: scalar attributes only — the same
+/// incremental slice [`RunProps`] took of `a:rPr` (see that struct's own
+/// doc comment for the "every field `Option`, even where the table names a
+/// fixed terminal default" judgement call, which applies identically
+/// here: `@algn`'s "l (chain)" and `@lvl`'s "0" are both really chain-
+/// resolved through the same paragraph/`lstStyle`/placeholder/layout/
+/// master text-style chain `a:rPr`'s own fields resolve through, so
+/// eagerly substituting the terminal default at lift time would destroy
+/// the same "authored here vs. inherited" distinction).
+///
+/// `a:lnSpc`/`a:spcBef`/`a:spcAft` (spacing), the bullet family
+/// (`a:buNone`/`a:buChar`/`a:buAutoNum`/`a:buSzPct`/`a:buSzPts`/
+/// `a:buFont`/`a:buClr`), and `a:tabLst` (the table's remaining rows, all
+/// *children*, not attributes of `a:pPr` itself) are deliberately **not**
+/// typed this slice — `a:buClr` needs the same typed `ColorSpec`
+/// [`RunProps`]'s own `a:solidFill`/`a:highlight` rows are waiting on, and
+/// the rest would be a materially larger slice than "the element's own
+/// scalar attributes"; they stay in [`ParaProps::unknown`] wholesale, same
+/// honest incremental-slice posture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParaProps {
+    /// `@algn`.
+    pub align: Option<AlignKind>,
+    /// `@lvl`, 0–8 (ECMA caps outline depth at 9 levels; parsed as `u8`
+    /// per the lift table's own type column — an authored value outside
+    /// 0–8 still parses and is preserved, same "type the lexical space,
+    /// don't range-validate at lift" posture every other numeric field
+    /// here follows, e.g. `RunProps::sz_centipt`).
+    pub level: Option<u8>,
+    /// `@marL` in EMU.
+    pub margin_l: Option<i64>,
+    /// `@marR` in EMU.
+    pub margin_r: Option<i64>,
+    /// `@indent` in EMU (negative = hanging indent, preserved as
+    /// authored).
+    pub indent: Option<i64>,
+    /// `@rtl`.
+    pub rtl: Option<bool>,
+    /// `@defTabSz` in EMU.
+    pub def_tab_sz: Option<i64>,
+    /// Unmodeled attributes, recorded order.
+    pub unknown_attrs: Vec<RawAttr>,
+    /// Unmodeled children (spacing, bullet family, `a:tabLst`, …),
+    /// anchored — see this struct's own doc comment for why these stay
+    /// opaque this slice.
+    pub unknown: UnknownBag,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
+/// One paragraph (`a:p`). Paragraph properties (`a:pPr`) are typed for
+/// their scalar-attribute subset ([`ParaProps`], SPEC-01 §16);
+/// `a:endParaRPr` is not in the P0 subset and stays in this bag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paragraph {
+    /// `a:pPr`, typed (its scalar-attribute subset); `None` when the
+    /// source has no `a:pPr`, or its typed attributes fail their trial
+    /// (same "preserve authored value beats a lossy guess" rule
+    /// [`Run::r_pr`] already follows).
+    pub props: Option<ParaProps>,
     /// Runs in document order. Run indices in run identity keys
     /// (`:pN:rM`) are indices into this vector.
     pub runs: Vec<Run>,
@@ -367,11 +496,63 @@ pub struct Paragraph {
     pub at: ChildRef,
 }
 
-/// `p:txBody` (the `set_run_text` write path). `a:bodyPr` and
-/// `a:lstStyle` are not in the P0 subset: they stay in this bag until the
-/// bodyPr attribute-lift table lands.
+/// `a:bodyPr` (SPEC-01 §16 attribute-lift table), the subset of attributes
+/// this text body's own scope covers: scalar attributes only — the same
+/// incremental slice [`RunProps`]/[`ParaProps`] took of `a:rPr`/`a:pPr`.
+///
+/// `a:normAutofit@fontScale,@lnSpcReduction`, `a:spAutoFit`/`a:noAutofit`
+/// (the autofit-mode choice), and `a:prstTxWarp` (the table's remaining
+/// rows, all *children*, not attributes of `a:bodyPr` itself) are
+/// deliberately **not** typed this slice — a materially different shape
+/// (a choice-group child with its own attributes, not a scalar attribute
+/// of `a:bodyPr` itself) than this slice's scope; they stay in
+/// [`BodyPr::unknown`] wholesale, same honest incremental-slice posture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyPr {
+    /// `@lIns` in EMU.
+    pub inset_l: Option<i64>,
+    /// `@tIns` in EMU.
+    pub inset_t: Option<i64>,
+    /// `@rIns` in EMU.
+    pub inset_r: Option<i64>,
+    /// `@bIns` in EMU.
+    pub inset_b: Option<i64>,
+    /// `@anchor`.
+    pub anchor: Option<AnchorKind>,
+    /// `@anchorCtr`.
+    pub anchor_ctr: Option<bool>,
+    /// `@wrap`.
+    pub wrap: Option<WrapKind>,
+    /// `@vert`.
+    pub vert: Option<VertKind>,
+    /// `@numCol`.
+    pub num_col: Option<u8>,
+    /// `@spcCol`. The lift table's own type column reads plain "i64" for
+    /// this row (unlike the insets row's explicit "i64 EMU") — ECMA's
+    /// underlying `ST_Coordinate32` is EMU, consistent with every other
+    /// spacing-shaped field in this table, but flagged here since the
+    /// table itself doesn't spell the unit out for this specific row.
+    pub spc_col: Option<i64>,
+    /// Unmodeled attributes, recorded order.
+    pub unknown_attrs: Vec<RawAttr>,
+    /// Unmodeled children (autofit family, `a:prstTxWarp`, …), anchored —
+    /// see this struct's own doc comment for why these stay opaque this
+    /// slice.
+    pub unknown: UnknownBag,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
+/// `p:txBody` (the `set_run_text` write path). `a:bodyPr` is typed for its
+/// scalar-attribute subset ([`BodyPr`], SPEC-01 §16); `a:lstStyle` is not
+/// in the P0 subset and stays in this bag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextBody {
+    /// `a:bodyPr`, typed (its scalar-attribute subset); `None` when the
+    /// source has no `a:bodyPr` at all (SPEC-01 §18: absent ⇒ the
+    /// defaults table applies at resolution, not synthesized here) or its
+    /// typed attributes fail their trial.
+    pub body_pr: Option<BodyPr>,
     /// Paragraphs in document order (identity keys `:pN` index this).
     pub paragraphs: Vec<Paragraph>,
     /// Unmodeled attributes.
