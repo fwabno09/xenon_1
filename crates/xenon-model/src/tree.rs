@@ -11,11 +11,15 @@
 //! subset only; no mutation op touches it yet, same as `a:xfrm`'s
 //! rot/flipH/flipV before any writer existed); [`ParaProps`] (`a:pPr`) and
 //! [`BodyPr`] (`a:bodyPr`) followed the identical pattern next — their own
-//! scalar-attribute subsets only, same incremental slice size. Every typed
-//! element carries its own [`UnknownBag`] (unmodeled children, recorded
-//! anchors, byte-verbatim) and its unmodeled attributes in recorded order
-//! (B.5 companion rule). Everything else — `p:nvSpPr`, `p:blipFill`,
-//! `a:pPr`'s spacing/bullet/tab children, `a:bodyPr`'s autofit children,
+//! scalar-attribute subsets, **plus** (as of this slice) `a:pPr`'s
+//! spacing/bullet/tab-stop children and `a:bodyPr`'s autofit child, the
+//! table's remaining rows that don't need a typed `ColorSpec`/`RelId` this
+//! crate still doesn't have. Every typed element carries its own
+//! [`UnknownBag`] (unmodeled children, recorded anchors, byte-verbatim)
+//! and its unmodeled attributes in recorded order (B.5 companion rule).
+//! Everything else — `p:nvSpPr`, `p:blipFill`, `a:pPr`'s own `a:buClr`
+//! (needs `ColorSpec`), `a:bodyPr`'s own `a:prstTxWarp` (SPEC-01's own
+//! table declares this row unmodeled — an "A" grid state, not a gap),
 //! `p:cxnSp`, foreign-namespace elements, … — stays in its parent's bag,
 //! byte-verbatim; fields the model still wants from those regions
 //! (`cnvpr_id`, `name`, `p:ph`, `r:embed`) are **mined copies**: read out
@@ -424,26 +428,180 @@ pub struct Run {
     pub at: ChildRef,
 }
 
-/// `a:pPr` (SPEC-01 §16 attribute-lift table), the subset of attributes
-/// this paragraph's own scope covers: scalar attributes only — the same
-/// incremental slice [`RunProps`] took of `a:rPr` (see that struct's own
-/// doc comment for the "every field `Option`, even where the table names a
-/// fixed terminal default" judgement call, which applies identically
-/// here: `@algn`'s "l (chain)" and `@lvl`'s "0" are both really chain-
-/// resolved through the same paragraph/`lstStyle`/placeholder/layout/
-/// master text-style chain `a:rPr`'s own fields resolve through, so
-/// eagerly substituting the terminal default at lift time would destroy
-/// the same "authored here vs. inherited" distinction).
+/// A percentage-or-point value: SPEC-01 §16 gives this exact two-way
+/// ECMA choice — a `*Pct@val` child (Pct1000, thousandths of a percent;
+/// `100000` = 100%) or a `*Pts@val` child (centipoints) — to **both**
+/// `a:pPr`'s spacing row (`a:lnSpc`/`a:spcBef`/`a:spcAft`, each
+/// independently wrapping one of `a:spcPct`/`a:spcPts`) and its
+/// bullet-size row (`a:buSzPct`/`a:buSzPts`, un-wrapped direct siblings of
+/// `a:pPr` instead), so one type serves both shapes: only the *value*
+/// differs, never the choice's own structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PctOrPts {
+    /// `*Pct@val`, Pct1000.
+    Pct(i32),
+    /// `*Pts@val`, centipoints.
+    Pts(i32),
+}
+
+/// One `a:pPr` spacing child (`a:lnSpc`/`a:spcBef`/`a:spcAft`): its
+/// resolved [`PctOrPts`] value plus provenance among `a:pPr`'s typed
+/// children. The wrapper element itself carries no ECMA-defined
+/// attributes (`CT_TextSpacing` is a pure one-child container) and is not
+/// independently decomposed into typed/bag here — its whole span,
+/// whatever it contains, is preserved verbatim via this `ChildRef` at the
+/// `a:pPr` capture (the emit side reconstructs typed children from their
+/// raw source span, never from re-serialized model fields — B.5), so
+/// nothing is lost by keeping only a read-only value projection at this
+/// depth rather than a further nested `UnknownBag`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpacingSpec {
+    /// The resolved value.
+    pub value: PctOrPts,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
+/// `a:buSzPct`/`a:buSzPts` (SPEC-01 §16 `a:pPr` table's "bullet size"
+/// row): same [`PctOrPts`]-plus-provenance shape as [`SpacingSpec`], named
+/// separately since these two are direct, un-wrapped `a:pPr` children
+/// (the leaf with `@val` *is* the matched element, not a further child of
+/// a wrapper) — see [`SpacingSpec`]'s own doc comment for why no nested
+/// `UnknownBag` is kept at this depth either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulletSize {
+    /// The resolved value.
+    pub value: PctOrPts,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
+/// `a:buNone` / `a:buChar` / `a:buAutoNum` (SPEC-01 §16 `a:pPr` table's
+/// "bullet" row, an ECMA choice of exactly one). `a:buAutoNum@type` is
+/// typed as a plain `String` (RT class V — verbatim, no canonicalization,
+/// same posture [`RunProps::lang`] already takes) rather than an invented
+/// closed enum: SPEC-01's own table gives this whole row "enum+payload"
+/// for the *outer* choice only, unlike `@u`'s explicit "enum(17)" or
+/// `@algn`'s "enum(l,ctr,r,...)" — there is no table-given lexical space
+/// for `@type`'s own real ECMA `ST_TextAutonumberScheme` vocabulary (~20
+/// named schemes) to transcribe, so inventing one here would be
+/// extrapolating past what SPEC-01 actually specifies. Flagged as a
+/// spec-reading judgement call, not a transcription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BulletKind {
+    /// `a:buNone` (explicit: this paragraph has no bullet).
+    None,
+    /// `a:buChar@char` (a literal bullet glyph; `String` rather than
+    /// `char` since an authored glyph may be more than one Unicode
+    /// scalar, e.g. a combining sequence).
+    Char(String),
+    /// `a:buAutoNum@type[,@startAt]` (an auto-numbered bullet).
+    AutoNum {
+        /// `@type`, verbatim.
+        scheme: String,
+        /// `@startAt`; `None` = absent (ECMA default 1, not synthesized
+        /// here — no table-given default to transcribe, same posture
+        /// `startAt`'s sibling fields in this struct already take).
+        start_at: Option<i32>,
+    },
+}
+
+/// `a:pPr`'s own bullet-kind child, resolved plus provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bullet {
+    /// The resolved kind.
+    pub kind: BulletKind,
+    /// Unmodeled attributes on the matched element, recorded order.
+    pub unknown_attrs: Vec<RawAttr>,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
+/// `a:buFont@typeface` (SPEC-01 §16 `a:pPr` table's "bullet face" half of
+/// the combined "bullet face/color" row — `a:buClr`, the color half,
+/// stays unmodeled pending a typed `ColorSpec`, see [`ParaProps::bullet_
+/// font`]'s own doc comment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulletFont {
+    /// `@typeface`, verbatim.
+    pub typeface: String,
+    /// Unmodeled attributes, recorded order.
+    pub unknown_attrs: Vec<RawAttr>,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
+/// `a:tab@algn` (`ST_TextTabAlignType`, 4 named values). Not itself named
+/// as its own SPEC-01 row (`a:tabLst` is given only as an opaque "Vec"),
+/// so no default is asserted here — absent stays `None` rather than
+/// synthesizing ECMA's own schema default (`l`), the same "don't
+/// synthesize past what SPEC-01's own table states" posture every field
+/// here without a table-given default follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabAlignKind {
+    /// `l`.
+    Left,
+    /// `ctr`.
+    Center,
+    /// `r`.
+    Right,
+    /// `dec`.
+    Decimal,
+}
+
+/// One `a:tabLst` entry (`a:tab`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabStop {
+    /// `@pos` in EMU.
+    pub pos: i64,
+    /// `@algn`; `None` = absent.
+    pub algn: Option<TabAlignKind>,
+    /// Unmodeled attributes, recorded order.
+    pub unknown_attrs: Vec<RawAttr>,
+    /// Provenance (an internal ordinal among `a:tab` entries — `a:tabLst`
+    /// itself is not decomposed into typed/bag at this depth, see
+    /// [`SpacingSpec`]'s own doc comment for why that's still
+    /// loss-free — so this `ChildRef` is read-only provenance, not a
+    /// capture-time anchor).
+    pub at: ChildRef,
+}
+
+/// `a:tabLst` (SPEC-01 §16 `a:pPr` table): its tab stops in document
+/// order, plus provenance among `a:pPr`'s typed children. A single
+/// unparseable `a:tab`, or any non-`a:tab` element child, fails the whole
+/// list back to `a:pPr`'s bag (same "preserve authored value beats a
+/// lossy guess" posture every other typed element here follows);
+/// interleaved whitespace between `<a:tab/>` entries is harmless and not
+/// separately tracked, since `a:tabLst`'s own span round-trips verbatim
+/// one level up regardless of what this read-only projection records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabList {
+    /// Tab stops in document order.
+    pub stops: Vec<TabStop>,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
+/// `a:pPr` (SPEC-01 §16 attribute-lift table): the scalar-attribute
+/// subset [`RunProps`] took of `a:rPr` (see that struct's own doc comment
+/// for the "every field `Option`, even where the table names a fixed
+/// terminal default" judgement call, which applies identically here:
+/// `@algn`'s "l (chain)" and `@lvl`'s "0" are both really chain-resolved
+/// through the same paragraph/`lstStyle`/placeholder/layout/master
+/// text-style chain `a:rPr`'s own fields resolve through, so eagerly
+/// substituting the terminal default at lift time would destroy the same
+/// "authored here vs. inherited" distinction) — **plus**, as of this
+/// slice, its spacing/bullet/tab-stop *children*: `a:lnSpc`/`a:spcBef`/
+/// `a:spcAft` ([`ParaProps::line_spacing`]/`space_before`/`space_after`),
+/// `a:buNone`/`a:buChar`/`a:buAutoNum` ([`ParaProps::bullet`]),
+/// `a:buSzPct`/`a:buSzPts` ([`ParaProps::bullet_size`]), `a:buFont`
+/// ([`ParaProps::bullet_font`]), and `a:tabLst` ([`ParaProps::tab_lst`]).
 ///
-/// `a:lnSpc`/`a:spcBef`/`a:spcAft` (spacing), the bullet family
-/// (`a:buNone`/`a:buChar`/`a:buAutoNum`/`a:buSzPct`/`a:buSzPts`/
-/// `a:buFont`/`a:buClr`), and `a:tabLst` (the table's remaining rows, all
-/// *children*, not attributes of `a:pPr` itself) are deliberately **not**
-/// typed this slice — `a:buClr` needs the same typed `ColorSpec`
-/// [`RunProps`]'s own `a:solidFill`/`a:highlight` rows are waiting on, and
-/// the rest would be a materially larger slice than "the element's own
-/// scalar attributes"; they stay in [`ParaProps::unknown`] wholesale, same
-/// honest incremental-slice posture.
+/// `a:buClr` (the table's one remaining row) stays deliberately **not**
+/// typed — it needs the same typed `ColorSpec` [`RunProps`]'s own
+/// `a:solidFill`/`a:highlight` rows are waiting on; it stays in
+/// [`ParaProps::unknown`] wholesale, same honest incremental-slice
+/// posture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParaProps {
     /// `@algn`.
@@ -465,11 +623,28 @@ pub struct ParaProps {
     pub rtl: Option<bool>,
     /// `@defTabSz` in EMU.
     pub def_tab_sz: Option<i64>,
+    /// `a:lnSpc`.
+    pub line_spacing: Option<SpacingSpec>,
+    /// `a:spcBef`.
+    pub space_before: Option<SpacingSpec>,
+    /// `a:spcAft`.
+    pub space_after: Option<SpacingSpec>,
+    /// `a:buNone`/`a:buChar`/`a:buAutoNum`; `None` = inherit (absent),
+    /// same "absent means inherit, not a synthesized value" posture the
+    /// table's own "inherit" default names.
+    pub bullet: Option<Bullet>,
+    /// `a:buSzPct`/`a:buSzPts`.
+    pub bullet_size: Option<BulletSize>,
+    /// `a:buFont`. `a:buClr` (the color half of this table row) is not
+    /// typed this slice — see this struct's own doc comment.
+    pub bullet_font: Option<BulletFont>,
+    /// `a:tabLst`.
+    pub tab_lst: Option<TabList>,
     /// Unmodeled attributes, recorded order.
     pub unknown_attrs: Vec<RawAttr>,
-    /// Unmodeled children (spacing, bullet family, `a:tabLst`, …),
-    /// anchored — see this struct's own doc comment for why these stay
-    /// opaque this slice.
+    /// Unmodeled children (`a:buClr`, out-of-subset elements, …),
+    /// anchored — see this struct's own doc comment for why `a:buClr`
+    /// stays opaque this slice.
     pub unknown: UnknownBag,
     /// Provenance.
     pub at: ChildRef,
@@ -496,17 +671,54 @@ pub struct Paragraph {
     pub at: ChildRef,
 }
 
-/// `a:bodyPr` (SPEC-01 §16 attribute-lift table), the subset of attributes
-/// this text body's own scope covers: scalar attributes only — the same
-/// incremental slice [`RunProps`]/[`ParaProps`] took of `a:rPr`/`a:pPr`.
+/// `a:normAutofit` / `a:spAutoFit` / `a:noAutofit` (SPEC-01 §16
+/// `a:bodyPr` table's two autofit rows — one underlying ECMA choice
+/// group, split across two table rows since `a:normAutofit` carries its
+/// own sub-attributes). [`AutofitKind::Normal`]'s own
+/// `font_scale_pct1000`/`ln_spc_reduction_pct1000` synthesize the table's
+/// own stated `100000`/`0` default when the attribute itself is absent on
+/// an authored `<a:normAutofit/>` — a literal, non-chain, table-given
+/// default local to *this* occurrence (not resolved through any
+/// inheritance chain), the same posture [`Xfrm::rot_60kdeg`] already
+/// takes for `@rot` — unlike the chain-sensitive fields elsewhere in this
+/// crate that stay `Option` with no synthesized fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutofitKind {
+    /// `a:noAutofit`.
+    None,
+    /// `a:spAutoFit`.
+    Shape,
+    /// `a:normAutofit`.
+    Normal {
+        /// `@fontScale` in Pct1000; absent defaults to `100000` (100%).
+        font_scale_pct1000: i32,
+        /// `@lnSpcReduction` in Pct1000; absent defaults to `0`.
+        ln_spc_reduction_pct1000: i32,
+    },
+}
+
+/// `a:bodyPr`'s own autofit child, resolved plus provenance among
+/// `a:bodyPr`'s typed children (the wrapper/leaf itself is not
+/// independently decomposed into typed/bag at this depth — see
+/// [`SpacingSpec`]'s own doc comment for why that's still loss-free).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Autofit {
+    /// The resolved kind.
+    pub kind: AutofitKind,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
+/// `a:bodyPr` (SPEC-01 §16 attribute-lift table): the scalar-attribute
+/// subset [`RunProps`]/[`ParaProps`] took of `a:rPr`/`a:pPr` — **plus**,
+/// as of this slice, its autofit child ([`BodyPr::autofit`],
+/// `a:normAutofit`/`a:spAutoFit`/`a:noAutofit`).
 ///
-/// `a:normAutofit@fontScale,@lnSpcReduction`, `a:spAutoFit`/`a:noAutofit`
-/// (the autofit-mode choice), and `a:prstTxWarp` (the table's remaining
-/// rows, all *children*, not attributes of `a:bodyPr` itself) are
-/// deliberately **not** typed this slice — a materially different shape
-/// (a choice-group child with its own attributes, not a scalar attribute
-/// of `a:bodyPr` itself) than this slice's scope; they stay in
-/// [`BodyPr::unknown`] wholesale, same honest incremental-slice posture.
+/// `a:prstTxWarp` (the table's one remaining row) stays deliberately
+/// **not** typed — SPEC-01's own table marks this row `U (declared
+/// A-row)`, i.e. explicitly declared unmodeled by the spec itself (an
+/// Appendix-G "A" grid state), not a gap this slice left behind. It stays
+/// in [`BodyPr::unknown`] wholesale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BodyPr {
     /// `@lIns` in EMU.
@@ -533,11 +745,12 @@ pub struct BodyPr {
     /// spacing-shaped field in this table, but flagged here since the
     /// table itself doesn't spell the unit out for this specific row.
     pub spc_col: Option<i64>,
+    /// `a:normAutofit`/`a:spAutoFit`/`a:noAutofit`.
+    pub autofit: Option<Autofit>,
     /// Unmodeled attributes, recorded order.
     pub unknown_attrs: Vec<RawAttr>,
-    /// Unmodeled children (autofit family, `a:prstTxWarp`, …), anchored —
-    /// see this struct's own doc comment for why these stay opaque this
-    /// slice.
+    /// Unmodeled children (`a:prstTxWarp`, …), anchored — see this
+    /// struct's own doc comment for why `a:prstTxWarp` stays opaque.
     pub unknown: UnknownBag,
     /// Provenance.
     pub at: ChildRef,
@@ -551,8 +764,15 @@ pub struct TextBody {
     /// `a:bodyPr`, typed (its scalar-attribute subset); `None` when the
     /// source has no `a:bodyPr` at all (SPEC-01 §18: absent ⇒ the
     /// defaults table applies at resolution, not synthesized here) or its
-    /// typed attributes fail their trial.
-    pub body_pr: Option<BodyPr>,
+    /// typed attributes fail their trial. Boxed: `BodyPr` grew past
+    /// `clippy::large_enum_variant`'s threshold against `ShapeNode`'s
+    /// other variants once this slice's autofit child joined its scalar
+    /// fields — boxing here (rather than `ShapeNode::Shape` itself, which
+    /// would ripple through every exhaustive match on it across
+    /// `xenon-core`/`xenon-layout`) keeps the fix local to the one field
+    /// that actually grew, with zero call sites outside this crate to
+    /// update (`body_pr` is not read anywhere else yet).
+    pub body_pr: Option<Box<BodyPr>>,
     /// Paragraphs in document order (identity keys `:pN` index this).
     pub paragraphs: Vec<Paragraph>,
     /// Unmodeled attributes.

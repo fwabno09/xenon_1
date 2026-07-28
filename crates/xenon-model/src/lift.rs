@@ -49,9 +49,11 @@ use crate::capture::{capture_children, CapturedChildren};
 use crate::diag::Diagnostic;
 use crate::object_id::ObjectId;
 use crate::tree::{
-    AlignKind, AnchorKind, BodyPr, CapsKind, ChildRef, GroupShape, LiftedPart, ParaProps,
-    Paragraph, PhRef, Picture, PointEl, Run, RunKind, RunProps, Shape, ShapeNode, ShapeTree,
-    SizeEl, SpPr, StrikeKind, TextBody, UnderlineKind, VertKind, WrapKind, Xfrm,
+    AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, Bullet, BulletFont, BulletKind,
+    BulletSize, CapsKind, ChildRef, GroupShape, LiftedPart, ParaProps, Paragraph, PctOrPts, PhRef,
+    Picture, PointEl, Run, RunKind, RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SpPr,
+    SpacingSpec, StrikeKind, TabAlignKind, TabList, TabStop, TextBody, UnderlineKind, VertKind,
+    WrapKind, Xfrm,
 };
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 use xenon_xml::text::{attr_value, element_text};
@@ -446,6 +448,17 @@ fn vert_kind(s: &str) -> Option<VertKind> {
     })
 }
 
+/// `a:tab@algn`'s ECMA `ST_TextTabAlignType` lexical space (4 values).
+fn tab_algn_kind(s: &str) -> Option<TabAlignKind> {
+    Some(match s {
+        "l" => TabAlignKind::Left,
+        "ctr" => TabAlignKind::Center,
+        "r" => TabAlignKind::Right,
+        "dec" => TabAlignKind::Decimal,
+        _ => return None,
+    })
+}
+
 /// Attributes not consumed by a typed field, recorded order (B.5
 /// companion rule: the writer emits typed attrs first, then these,
 /// verbatim).
@@ -703,6 +716,184 @@ fn size_fields(tree: &RawTree, node: usize) -> Option<(i64, i64, Vec<RawAttr>)> 
     let cx = parse_num::<i64>(attrs, b"cx")??;
     let cy = parse_num::<i64>(attrs, b"cy")??;
     Some((cx, cy, residual_attrs(attrs, &[b"cx" as &[u8], b"cy"])))
+}
+
+/// `a:lnSpc`/`a:spcBef`/`a:spcAft`'s own resolved value: the wrapper's
+/// first recognized child (`a:spcPct` or `a:spcPts`, document order),
+/// itself required to be a childless leaf with a parseable `@val` —
+/// `None` when neither child is present, the matched child is not a
+/// leaf, or its `@val` fails to parse (the whole wrapper then stays raw
+/// in `a:pPr`'s own bag, same "preserve authored value beats a lossy
+/// guess" posture every other typed leaf here follows). Does not itself
+/// re-verify the caller-guaranteed wrapper name (mirrors [`point_fields`]
+/// in that respect).
+fn spacing_wrapper_value(tree: &RawTree, ns: &NsIndex, node: usize) -> Option<PctOrPts> {
+    let (_, children) = elem_parts(tree, node)?;
+    for &c in children {
+        match ns.elem_name(tree, c) {
+            Some((Family::Dml, b"spcPct")) => {
+                let (attrs, grand) = elem_parts(tree, c)?;
+                return if grand.is_empty() {
+                    Some(PctOrPts::Pct(parse_num::<i32>(attrs, b"val")??))
+                } else {
+                    None
+                };
+            }
+            Some((Family::Dml, b"spcPts")) => {
+                let (attrs, grand) = elem_parts(tree, c)?;
+                return if grand.is_empty() {
+                    Some(PctOrPts::Pts(parse_num::<i32>(attrs, b"val")??))
+                } else {
+                    None
+                };
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A childless leaf's `@val` as `i32` (`a:buSzPct`/`a:buSzPts`, direct
+/// `a:pPr` children unlike the wrapped spacing shape — see
+/// [`spacing_wrapper_value`]'s own doc comment): `None` when the leaf has
+/// element children or `@val` fails to parse.
+fn leaf_val_i32(tree: &RawTree, node: usize) -> Option<i32> {
+    let (attrs, children) = elem_parts(tree, node)?;
+    if !children.is_empty() {
+        return None;
+    }
+    parse_num::<i32>(attrs, b"val")?
+}
+
+/// `a:buNone`/`a:buChar`/`a:buAutoNum` (SPEC-01 §16 `a:pPr` table's
+/// "bullet" row): `None` when the node is not one of the three recognized
+/// bullet-kind elements, has element children of its own (none of the
+/// three define any), or (for `a:buChar`/`a:buAutoNum`) its own required
+/// attribute is absent/unparseable. See [`crate::tree::BulletKind`]'s own
+/// doc comment for why `@type` is typed as a plain string.
+fn bullet_fields(tree: &RawTree, ns: &NsIndex, node: usize) -> Option<(BulletKind, Vec<RawAttr>)> {
+    let (attrs, children) = elem_parts(tree, node)?;
+    if !children.is_empty() {
+        return None;
+    }
+    match ns.elem_name(tree, node) {
+        Some((Family::Dml, b"buNone")) => Some((BulletKind::None, residual_attrs(attrs, &[]))),
+        Some((Family::Dml, b"buChar")) => {
+            let ch = match attr_decoded(attrs, b"char") {
+                Some(Some(s)) => s,
+                _ => return None,
+            };
+            Some((
+                BulletKind::Char(ch),
+                residual_attrs(attrs, &[b"char" as &[u8]]),
+            ))
+        }
+        Some((Family::Dml, b"buAutoNum")) => {
+            let scheme = match attr_decoded(attrs, b"type") {
+                Some(Some(s)) => s,
+                _ => return None,
+            };
+            let start_at = match parse_num::<i32>(attrs, b"startAt") {
+                None => None,
+                Some(Some(v)) => Some(v),
+                Some(None) => return None,
+            };
+            Some((
+                BulletKind::AutoNum { scheme, start_at },
+                residual_attrs(attrs, &[b"type" as &[u8], b"startAt"]),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// `a:buFont@typeface`: `None` when the leaf has element children or
+/// `@typeface` is absent/unparseable.
+fn bullet_font_fields(tree: &RawTree, node: usize) -> Option<(String, Vec<RawAttr>)> {
+    let (attrs, children) = elem_parts(tree, node)?;
+    if !children.is_empty() {
+        return None;
+    }
+    let typeface = match attr_decoded(attrs, b"typeface") {
+        Some(Some(s)) => s,
+        _ => return None,
+    };
+    Some((typeface, residual_attrs(attrs, &[b"typeface" as &[u8]])))
+}
+
+/// `a:tabLst` (SPEC-01 §16 `a:pPr` table): every `a:tab` child must itself
+/// be a childless leaf with a parseable `@pos` (and optional `@algn`) for
+/// the whole list to lift; a single bad entry, or any non-`a:tab` element
+/// child, fails the *whole* `a:tabLst` back to `a:pPr`'s bag. Interleaved
+/// non-element children (whitespace between pretty-printed `<a:tab/>`
+/// entries) are skipped, not a failure — see
+/// [`crate::tree::TabList`]'s own doc comment for why that's still
+/// loss-free.
+fn tab_lst_fields(tree: &RawTree, ns: &NsIndex, node: usize) -> Option<Vec<TabStop>> {
+    let (_, children) = elem_parts(tree, node)?;
+    let mut stops = Vec::with_capacity(children.len());
+    for &c in children {
+        if !matches!(tree.node(c).kind, RawKind::Element { .. }) {
+            continue;
+        }
+        if !ns.is_elem(tree, c, Family::Dml, b"tab") {
+            return None;
+        }
+        let (attrs, grand) = elem_parts(tree, c)?;
+        if !grand.is_empty() {
+            return None;
+        }
+        let pos = parse_num::<i64>(attrs, b"pos")??;
+        let algn = match attr_decoded(attrs, b"algn") {
+            None => None,
+            Some(Some(s)) => Some(tab_algn_kind(&s)?),
+            Some(None) => return None,
+        };
+        stops.push(TabStop {
+            pos,
+            algn,
+            unknown_attrs: residual_attrs(attrs, &[b"pos" as &[u8], b"algn"]),
+            at: ChildRef {
+                ordinal: stops.len() as u32,
+                node: c,
+            },
+        });
+    }
+    Some(stops)
+}
+
+/// `a:normAutofit`/`a:spAutoFit`/`a:noAutofit`: `None` when the node is
+/// not one of the three, has element children of its own (none of the
+/// three define any), or (for `a:normAutofit`) an authored
+/// `@fontScale`/`@lnSpcReduction` fails to parse (absent defaults to the
+/// table's own `100000`/`0`, same posture [`xfrm_attr_fields`] already
+/// follows for `@rot`).
+fn autofit_fields(tree: &RawTree, ns: &NsIndex, node: usize) -> Option<AutofitKind> {
+    let (attrs, children) = elem_parts(tree, node)?;
+    if !children.is_empty() {
+        return None;
+    }
+    match ns.elem_name(tree, node) {
+        Some((Family::Dml, b"noAutofit")) => Some(AutofitKind::None),
+        Some((Family::Dml, b"spAutoFit")) => Some(AutofitKind::Shape),
+        Some((Family::Dml, b"normAutofit")) => {
+            let font_scale_pct1000 = match parse_num::<i32>(attrs, b"fontScale") {
+                None => 100_000,
+                Some(Some(v)) => v,
+                Some(None) => return None,
+            };
+            let ln_spc_reduction_pct1000 = match parse_num::<i32>(attrs, b"lnSpcReduction") {
+                None => 0,
+                Some(Some(v)) => v,
+                Some(None) => return None,
+            };
+            Some(AutofitKind::Normal {
+                font_scale_pct1000,
+                ln_spc_reduction_pct1000,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Trial + typed attrs of `a:xfrm`. An authored-but-unparseable typed
@@ -1171,15 +1362,101 @@ fn build_run_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Ru
     })
 }
 
-/// Build `a:pPr` (SPEC-01 §16): the typed attribute subset, everything
-/// else (spacing/bullet/tab children, out-of-subset attributes) in the
-/// bag. `None` only if the trial itself now fails (deterministic over the
-/// same bytes, same posture [`build_run_props`] takes on its own
-/// re-trial).
+/// Build `a:pPr` (SPEC-01 §16): the typed attribute subset plus the
+/// spacing/bullet/tab-stop children (`a:buClr`, out-of-subset attributes,
+/// stay in the bag — see [`ParaProps`]'s own doc comment). `None` only if
+/// the attribute trial itself now fails (deterministic over the same
+/// bytes, same posture [`build_run_props`] takes on its own re-trial).
 fn build_para_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<ParaProps> {
     let fields = para_props_attr_fields(tree, at.node)?;
-    let cap = capture_children(tree, at.node, &mut |_, _| false);
+    let mut seen_lnspc = false;
+    let mut seen_spcbef = false;
+    let mut seen_spcaft = false;
+    let mut seen_bullet = false;
+    let mut seen_busz = false;
+    let mut seen_bufont = false;
+    let mut seen_tablst = false;
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| {
+            let Some((Family::Dml, local)) = ns.elem_name(t, n) else {
+                return false;
+            };
+            let (seen, ok): (&mut bool, bool) = match local {
+                b"lnSpc" => (&mut seen_lnspc, spacing_wrapper_value(t, ns, n).is_some()),
+                b"spcBef" => (&mut seen_spcbef, spacing_wrapper_value(t, ns, n).is_some()),
+                b"spcAft" => (&mut seen_spcaft, spacing_wrapper_value(t, ns, n).is_some()),
+                b"buNone" | b"buChar" | b"buAutoNum" => {
+                    (&mut seen_bullet, bullet_fields(t, ns, n).is_some())
+                }
+                b"buSzPct" | b"buSzPts" => (&mut seen_busz, leaf_val_i32(t, n).is_some()),
+                b"buFont" => (&mut seen_bufont, bullet_font_fields(t, n).is_some()),
+                b"tabLst" => (&mut seen_tablst, tab_lst_fields(t, ns, n).is_some()),
+                _ => return false,
+            };
+            if *seen || !ok {
+                return false;
+            }
+            *seen = true;
+            true
+        })
+    };
     ctx.note_bag(&cap);
+    let mut line_spacing = None;
+    let mut space_before = None;
+    let mut space_after = None;
+    let mut bullet = None;
+    let mut bullet_size = None;
+    let mut bullet_font = None;
+    let mut tab_lst = None;
+    for ct in &cap.typed {
+        let leaf_at = child_ref(ct);
+        match ctx.ns.elem_name(tree, ct.node) {
+            Some((Family::Dml, b"lnSpc")) => {
+                line_spacing = spacing_wrapper_value(tree, &ctx.ns, ct.node)
+                    .map(|value| SpacingSpec { value, at: leaf_at });
+            }
+            Some((Family::Dml, b"spcBef")) => {
+                space_before = spacing_wrapper_value(tree, &ctx.ns, ct.node)
+                    .map(|value| SpacingSpec { value, at: leaf_at });
+            }
+            Some((Family::Dml, b"spcAft")) => {
+                space_after = spacing_wrapper_value(tree, &ctx.ns, ct.node)
+                    .map(|value| SpacingSpec { value, at: leaf_at });
+            }
+            Some((Family::Dml, b"buNone" | b"buChar" | b"buAutoNum")) => {
+                bullet = bullet_fields(tree, &ctx.ns, ct.node).map(|(kind, ua)| Bullet {
+                    kind,
+                    unknown_attrs: ua,
+                    at: leaf_at,
+                });
+            }
+            Some((Family::Dml, b"buSzPct")) => {
+                bullet_size = leaf_val_i32(tree, ct.node).map(|v| BulletSize {
+                    value: PctOrPts::Pct(v),
+                    at: leaf_at,
+                });
+            }
+            Some((Family::Dml, b"buSzPts")) => {
+                bullet_size = leaf_val_i32(tree, ct.node).map(|v| BulletSize {
+                    value: PctOrPts::Pts(v),
+                    at: leaf_at,
+                });
+            }
+            Some((Family::Dml, b"buFont")) => {
+                bullet_font = bullet_font_fields(tree, ct.node).map(|(typeface, ua)| BulletFont {
+                    typeface,
+                    unknown_attrs: ua,
+                    at: leaf_at,
+                });
+            }
+            Some((Family::Dml, b"tabLst")) => {
+                tab_lst = tab_lst_fields(tree, &ctx.ns, ct.node)
+                    .map(|stops| TabList { stops, at: leaf_at });
+            }
+            _ => {}
+        }
+    }
     Some(ParaProps {
         align: fields.align,
         level: fields.level,
@@ -1188,6 +1465,13 @@ fn build_para_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<P
         indent: fields.indent,
         rtl: fields.rtl,
         def_tab_sz: fields.def_tab_sz,
+        line_spacing,
+        space_before,
+        space_after,
+        bullet,
+        bullet_size,
+        bullet_font,
+        tab_lst,
         unknown_attrs: fields.residual,
         unknown: cap.bag,
         at,
@@ -1201,13 +1485,39 @@ fn para_ppr_node(tree: &RawTree, ns: &NsIndex, para: usize) -> Option<usize> {
     find_child(tree, ns, para, Family::Dml, b"pPr")
 }
 
-/// Build `a:bodyPr` (SPEC-01 §16): the typed attribute subset, everything
-/// else (autofit family, `a:prstTxWarp`, out-of-subset attributes) in the
-/// bag.
+/// Build `a:bodyPr` (SPEC-01 §16): the typed attribute subset plus the
+/// autofit child (`a:prstTxWarp`, out-of-subset attributes, stay in the
+/// bag — see [`BodyPr`]'s own doc comment).
 fn build_body_pr(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<BodyPr> {
     let fields = body_pr_attr_fields(tree, at.node)?;
-    let cap = capture_children(tree, at.node, &mut |_, _| false);
+    let mut seen_autofit = false;
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| {
+            let Some((Family::Dml, local)) = ns.elem_name(t, n) else {
+                return false;
+            };
+            if !matches!(local, b"noAutofit" | b"spAutoFit" | b"normAutofit") {
+                return false;
+            }
+            let ok = autofit_fields(t, ns, n).is_some();
+            if seen_autofit || !ok {
+                return false;
+            }
+            seen_autofit = true;
+            true
+        })
+    };
     ctx.note_bag(&cap);
+    let mut autofit = None;
+    for ct in &cap.typed {
+        if let Some(kind) = autofit_fields(tree, &ctx.ns, ct.node) {
+            autofit = Some(Autofit {
+                kind,
+                at: child_ref(ct),
+            });
+        }
+    }
     Some(BodyPr {
         inset_l: fields.inset_l,
         inset_t: fields.inset_t,
@@ -1219,6 +1529,7 @@ fn build_body_pr(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Body
         vert: fields.vert,
         num_col: fields.num_col,
         spc_col: fields.spc_col,
+        autofit,
         unknown_attrs: fields.residual,
         unknown: cap.bag,
         at,
@@ -1392,7 +1703,8 @@ fn build_txbody(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> TextBody {
         .typed
         .iter()
         .find(|ct| Some(ct.node) == bodypr_node)
-        .and_then(|ct| build_body_pr(tree, ctx, child_ref(ct)));
+        .and_then(|ct| build_body_pr(tree, ctx, child_ref(ct)))
+        .map(Box::new);
     let mut paragraphs = Vec::new();
     for ct in &cap.typed {
         if Some(ct.node) == bodypr_node {

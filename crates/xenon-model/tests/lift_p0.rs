@@ -22,8 +22,9 @@ use xenon_model::lift::{lift_part, MAX_GROUP_DEPTH};
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{
-    AlignKind, AnchorKind, CapsKind, ChildRef, GroupShape, LiftedPart, Picture, RunKind, Shape,
-    ShapeNode, StrikeKind, UnderlineKind, VertKind, WrapKind,
+    AlignKind, AnchorKind, AutofitKind, BulletKind, CapsKind, ChildRef, GroupShape, LiftedPart,
+    PctOrPts, Picture, RunKind, Shape, ShapeNode, StrikeKind, TabAlignKind, UnderlineKind,
+    VertKind, WrapKind,
 };
 use xenon_opc::container::OpcLimits;
 use xenon_xml::emit::{emit_children, RawTypedChild, UnknownBag};
@@ -104,11 +105,14 @@ fn shape_checkpoints<'a>(node: &'a ShapeNode, out: &mut Vec<Checkpoint<'a>>) {
                 let mut body_typed: Vec<ChildRef> = Vec::new();
                 if let Some(body_pr) = &body.body_pr {
                     body_typed.push(body_pr.at);
-                    // body_pr's own children are all unmodeled this slice
-                    // (BodyPr types attributes only).
+                    // body_pr's own typed children: the autofit choice
+                    // (`a:prstTxWarp` stays in body_pr's own bag).
+                    let mut body_pr_leaves: Vec<ChildRef> = Vec::new();
+                    body_pr_leaves.extend(body_pr.autofit.as_ref().map(|a| a.at));
+                    body_pr_leaves.sort_by_key(|c| c.ordinal);
                     out.push(Checkpoint {
                         element: body_pr.at.node,
-                        typed: Vec::new(),
+                        typed: body_pr_leaves,
                         bag: &body_pr.unknown,
                     });
                 }
@@ -117,11 +121,20 @@ fn shape_checkpoints<'a>(node: &'a ShapeNode, out: &mut Vec<Checkpoint<'a>>) {
                     let mut para_typed: Vec<ChildRef> = Vec::new();
                     if let Some(props) = &para.props {
                         para_typed.push(props.at);
-                        // props's own children are all unmodeled this
-                        // slice (ParaProps types attributes only).
+                        // props's own typed children: spacing/bullet/
+                        // tab-stop (`a:buClr` stays in props's own bag).
+                        let mut props_leaves: Vec<ChildRef> = Vec::new();
+                        props_leaves.extend(props.line_spacing.as_ref().map(|s| s.at));
+                        props_leaves.extend(props.space_before.as_ref().map(|s| s.at));
+                        props_leaves.extend(props.space_after.as_ref().map(|s| s.at));
+                        props_leaves.extend(props.bullet.as_ref().map(|b| b.at));
+                        props_leaves.extend(props.bullet_size.as_ref().map(|s| s.at));
+                        props_leaves.extend(props.bullet_font.as_ref().map(|f| f.at));
+                        props_leaves.extend(props.tab_lst.as_ref().map(|t| t.at));
+                        props_leaves.sort_by_key(|c| c.ordinal);
                         out.push(Checkpoint {
                             element: props.at.node,
-                            typed: Vec::new(),
+                            typed: props_leaves,
                             bag: &props.unknown,
                         });
                     }
@@ -1070,6 +1083,201 @@ fn para_props_none_when_paragraph_has_no_ppr_at_all() {
     assert_emit_identity(&tree, &lp, "no pPr at all");
 }
 
+/// SPEC-01 §16 `a:pPr` table's remaining rows: spacing
+/// (`a:lnSpc`/`a:spcBef`/`a:spcAft`), bullet size (`a:buSzPct`), bullet
+/// face (`a:buFont`), the bullet-kind choice (`a:buChar` here), and
+/// `a:tabLst` all lift typed in the same element; `a:buClr` (needs a
+/// typed `ColorSpec` this crate doesn't have yet — see [`BulletFont`]'s
+/// own doc comment) stays in `a:pPr`'s own bag, verbatim, proving the two
+/// categories coexist correctly. The emit-identity checkpoint still
+/// reproduces the paragraph's content region byte-for-byte with every one
+/// of these now a typed sibling of `a:r` rather than bag content.
+#[test]
+fn para_props_lifts_spacing_bullet_size_font_and_tablst() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"30\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p>",
+        "<a:pPr>",
+        "<a:lnSpc><a:spcPct val=\"110000\"/></a:lnSpc>",
+        "<a:spcBef><a:spcPts val=\"600\"/></a:spcBef>",
+        "<a:spcAft><a:spcPct val=\"50000\"/></a:spcAft>",
+        "<a:buClr><a:srgbClr val=\"FF0000\"/></a:buClr>",
+        "<a:buSzPct val=\"90000\"/>",
+        "<a:buFont typeface=\"Wingdings\"/>",
+        "<a:buChar char=\"\u{2022}\"/>",
+        "<a:tabLst><a:tab pos=\"914400\" algn=\"l\"/><a:tab pos=\"1828800\" algn=\"r\"/></a:tabLst>",
+        "</a:pPr>",
+        "<a:r><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert!(
+        diags.is_empty(),
+        "fully-parseable pPr children lift clean: {diags:?}"
+    );
+    let sp = only_shape(&lp);
+    let para = &sp.body.as_ref().expect("body").paragraphs[0];
+    let props = para.props.as_ref().expect("pPr typed");
+    assert_eq!(
+        props.line_spacing.map(|s| s.value),
+        Some(PctOrPts::Pct(110_000))
+    );
+    assert_eq!(
+        props.space_before.map(|s| s.value),
+        Some(PctOrPts::Pts(600))
+    );
+    assert_eq!(
+        props.space_after.map(|s| s.value),
+        Some(PctOrPts::Pct(50_000))
+    );
+    assert_eq!(
+        props.bullet_size.map(|s| s.value),
+        Some(PctOrPts::Pct(90_000))
+    );
+    assert_eq!(
+        props.bullet_font.as_ref().map(|f| f.typeface.as_str()),
+        Some("Wingdings")
+    );
+    assert_eq!(
+        props.bullet.as_ref().map(|b| b.kind.clone()),
+        Some(BulletKind::Char("\u{2022}".to_string()))
+    );
+    let tabs = &props.tab_lst.as_ref().expect("tabLst typed").stops;
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0].pos, 914_400);
+    assert_eq!(tabs[0].algn, Some(TabAlignKind::Left));
+    assert_eq!(tabs[1].pos, 1_828_800);
+    assert_eq!(tabs[1].algn, Some(TabAlignKind::Right));
+    let bag = bag_texts(&props.unknown);
+    assert!(
+        bag.iter().any(|s| s.contains("buClr")),
+        "a:buClr stays unmodeled in props's own bag: {bag:?}"
+    );
+    assert_emit_identity(&tree, &lp, "pPr spacing/bullet/tablst children");
+}
+
+/// `a:buNone` and `a:buAutoNum@type,@startAt` (the other two members of
+/// the bullet-kind choice — `a:buChar` is covered by the combined test
+/// above) each lift to their own [`BulletKind`] variant.
+#[test]
+fn para_props_reads_bullet_none_and_auto_num() {
+    let xml_none = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"31\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr><a:buNone/></a:pPr>",
+        "<a:r><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml_none);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let props = sp.body.as_ref().expect("body").paragraphs[0]
+        .props
+        .as_ref()
+        .expect("pPr typed");
+    assert_eq!(
+        props.bullet.as_ref().map(|b| b.kind.clone()),
+        Some(BulletKind::None)
+    );
+    assert_emit_identity(&tree, &lp, "buNone");
+
+    let xml_auto = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"32\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p>",
+        "<a:pPr><a:buAutoNum type=\"arabicPeriod\" startAt=\"3\"/></a:pPr>",
+        "<a:r><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml_auto);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let props = sp.body.as_ref().expect("body").paragraphs[0]
+        .props
+        .as_ref()
+        .expect("pPr typed");
+    assert_eq!(
+        props.bullet.as_ref().map(|b| b.kind.clone()),
+        Some(BulletKind::AutoNum {
+            scheme: "arabicPeriod".to_string(),
+            start_at: Some(3),
+        })
+    );
+    assert_emit_identity(&tree, &lp, "buAutoNum");
+}
+
+/// Same "preserve authored value beats a lossy guess" rule every other
+/// typed leaf here follows, applied to a *child* rather than an
+/// attribute: an `a:lnSpc` whose own inner `a:spcPct@val` fails to parse
+/// stays raw in `a:pPr`'s own bag (not a whole-`a:pPr` trial failure —
+/// `a:pPr`'s scalar attributes and its other, well-formed children still
+/// lift typed alongside it).
+#[test]
+fn para_props_spacing_wrapper_with_bad_val_stays_in_bag_others_still_typed() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"33\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p>",
+        "<a:pPr><a:lnSpc><a:spcPct val=\"not-a-number\"/></a:lnSpc>",
+        "<a:spcBef><a:spcPts val=\"600\"/></a:spcBef></a:pPr>",
+        "<a:r><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let props = sp.body.as_ref().expect("body").paragraphs[0]
+        .props
+        .as_ref()
+        .expect("pPr itself still typed (only lnSpc's own trial failed)");
+    assert!(
+        props.line_spacing.is_none(),
+        "the malformed lnSpc stays unpromoted"
+    );
+    assert_eq!(
+        props.space_before.map(|s| s.value),
+        Some(PctOrPts::Pts(600)),
+        "the sibling spcBef is unaffected"
+    );
+    let bag = bag_texts(&props.unknown);
+    assert!(
+        bag.iter().any(|s| s.contains("not-a-number")),
+        "the malformed lnSpc's bytes are preserved verbatim in props's bag: {bag:?}"
+    );
+    assert_emit_identity(&tree, &lp, "malformed lnSpc falls back to props's bag");
+}
+
+/// A single unrecognized element child inside `a:tabLst` fails the whole
+/// list back to `a:pPr`'s bag (same posture [`para_props_spacing_wrapper_
+/// with_bad_val_stays_in_bag_others_still_typed`] pins for spacing) —
+/// interleaved whitespace, not asserted here directly, is tolerated (see
+/// `tab_lst_fields`'s own doc comment).
+#[test]
+fn para_props_tablst_with_unrecognized_child_stays_in_bag() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"34\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p>",
+        "<a:pPr><a:tabLst><a:tab pos=\"914400\"/><a:notATab/></a:tabLst></a:pPr>",
+        "<a:r><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let props = sp.body.as_ref().expect("body").paragraphs[0]
+        .props
+        .as_ref()
+        .expect("pPr itself still typed");
+    assert!(
+        props.tab_lst.is_none(),
+        "the malformed tabLst stays unpromoted"
+    );
+    let bag = bag_texts(&props.unknown);
+    assert!(
+        bag.iter().any(|s| s.contains("notATab")),
+        "the whole tabLst's bytes are preserved verbatim: {bag:?}"
+    );
+    assert_emit_identity(&tree, &lp, "tabLst with an unrecognized child");
+}
+
 /// SPEC-01 §16 `a:bodyPr` table: every modeled scalar attribute lifts
 /// typed when present and parseable, an unmodeled attribute (`rot`, real
 /// ECMA-376 vocabulary this slice doesn't type) stays in `unknown_attrs`,
@@ -1215,6 +1423,141 @@ fn body_pr_none_when_txbody_has_no_bodypr_at_all() {
     let body = sp.body.as_ref().expect("body");
     assert!(body.body_pr.is_none());
     assert_emit_identity(&tree, &lp, "no bodyPr at all");
+}
+
+/// `a:normAutofit@fontScale,@lnSpcReduction`: both attributes lift typed
+/// when authored, and default to the table's own `100000`/`0` when the
+/// element is present but bare (`<a:normAutofit/>`, same "literal,
+/// non-chain, table-given default" posture [`Xfrm::rot_60kdeg`] already
+/// takes for `@rot`).
+#[test]
+fn body_pr_lifts_autofit_normal_explicit_and_default_values() {
+    let xml_explicit = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"40\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr>",
+        "<a:normAutofit fontScale=\"90000\" lnSpcReduction=\"10000\"/></a:bodyPr>",
+        "<a:p><a:r><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml_explicit);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let body_pr = sp
+        .body
+        .as_ref()
+        .expect("body")
+        .body_pr
+        .as_ref()
+        .expect("bodyPr typed");
+    assert_eq!(
+        body_pr.autofit.map(|a| a.kind),
+        Some(AutofitKind::Normal {
+            font_scale_pct1000: 90_000,
+            ln_spc_reduction_pct1000: 10_000,
+        })
+    );
+    assert_emit_identity(&tree, &lp, "normAutofit explicit values");
+
+    let xml_bare = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"41\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr>",
+        "<a:p><a:r><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml_bare);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let body_pr = sp
+        .body
+        .as_ref()
+        .expect("body")
+        .body_pr
+        .as_ref()
+        .expect("bodyPr typed");
+    assert_eq!(
+        body_pr.autofit.map(|a| a.kind),
+        Some(AutofitKind::Normal {
+            font_scale_pct1000: 100_000,
+            ln_spc_reduction_pct1000: 0,
+        }),
+        "a bare normAutofit synthesizes the table's own 100000/0 default"
+    );
+    assert_emit_identity(&tree, &lp, "bare normAutofit defaults");
+}
+
+/// `a:spAutoFit` and `a:noAutofit` (the other two members of the autofit
+/// choice — `a:normAutofit` is covered by the test above) each lift to
+/// their own [`AutofitKind`] variant.
+#[test]
+fn body_pr_reads_spautofit_and_noautofit() {
+    let xml_shape = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"42\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr><a:spAutoFit/></a:bodyPr>",
+        "<a:p><a:r><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml_shape);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let body_pr = sp
+        .body
+        .as_ref()
+        .expect("body")
+        .body_pr
+        .as_ref()
+        .expect("bodyPr typed");
+    assert_eq!(body_pr.autofit.map(|a| a.kind), Some(AutofitKind::Shape));
+    assert_emit_identity(&tree, &lp, "spAutoFit");
+
+    let xml_none = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"43\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr><a:noAutofit/></a:bodyPr>",
+        "<a:p><a:r><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml_none);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let body_pr = sp
+        .body
+        .as_ref()
+        .expect("body")
+        .body_pr
+        .as_ref()
+        .expect("bodyPr typed");
+    assert_eq!(body_pr.autofit.map(|a| a.kind), Some(AutofitKind::None));
+    assert_emit_identity(&tree, &lp, "noAutofit");
+}
+
+/// SPEC-01's own table declares `a:prstTxWarp` `U (declared A-row)` — a
+/// spec-declared gap, not one this slice left behind (see [`BodyPr`]'s
+/// own doc comment). It stays in `a:bodyPr`'s own bag, verbatim, while a
+/// sibling autofit child lifts typed fine alongside it.
+#[test]
+fn body_pr_prst_tx_warp_stays_unmodeled_while_autofit_lifts() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"44\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr><a:prstTxWarp prst=\"textArchUp\"/><a:spAutoFit/></a:bodyPr>",
+        "<a:p><a:r><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let body_pr = sp
+        .body
+        .as_ref()
+        .expect("body")
+        .body_pr
+        .as_ref()
+        .expect("bodyPr typed");
+    assert_eq!(body_pr.autofit.map(|a| a.kind), Some(AutofitKind::Shape));
+    let bag = bag_texts(&body_pr.unknown);
+    assert!(
+        bag.iter().any(|s| s.contains("prstTxWarp")),
+        "a:prstTxWarp stays unmodeled, verbatim: {bag:?}"
+    );
+    assert_emit_identity(&tree, &lp, "prstTxWarp beside a typed autofit");
 }
 
 /// SPEC-01 edge row: groups nested past the DFS depth bound stay opaque

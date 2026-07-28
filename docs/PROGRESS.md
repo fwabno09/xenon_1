@@ -277,6 +277,88 @@
   and seeing the exact count (25) close the gap to zero. A tighter,
   more fully-accounted real-world reconciliation than the thirty-first
   run's own (which left a small remainder as "likely, not confirmed").
+  **Thirty-fourth run** (`xenon-model` only, no rendering-track change):
+  `a:pPr`'s and `a:bodyPr`'s remaining *child-element* rows land — the
+  natural next slice the thirty-third run's own Next-list update named —
+  scoped to every row that doesn't need a typed `ColorSpec`/`RelId` this
+  crate still doesn't have (checked first: no `ColorSpec`/`RelId` type
+  exists anywhere in `xenon-model`; `xenon-core::theme::{ColorScheme,
+  FillColorRef}`/`xenon-layout::color::ResolvedColor` are the raw-XML
+  theme-resolution machinery, not a typed model-tree color, so that
+  groundwork still doesn't exist — same finding the thirty-first run's own
+  `a:rPr` slice already recorded). `a:pPr` gains `a:lnSpc`/`a:spcBef`/
+  `a:spcAft` (new `PctOrPts`/`SpacingSpec`, fields `line_spacing`/
+  `space_before`/`space_after`), the bullet-kind choice `a:buNone`/
+  `a:buChar`/`a:buAutoNum` (new `BulletKind`/`Bullet`, field `bullet`),
+  `a:buSzPct`/`a:buSzPts` (new `BulletSize`, field `bullet_size`, reusing
+  `PctOrPts`), `a:buFont` (new `BulletFont`, field `bullet_font`), and
+  `a:tabLst` (new `TabAlignKind`/`TabStop`/`TabList`, field `tab_lst`);
+  `a:bodyPr` gains the autofit choice `a:normAutofit`/`a:spAutoFit`/
+  `a:noAutofit` (new `AutofitKind`/`Autofit`, field `autofit`, with
+  `Normal`'s own `font_scale_pct1000`/`ln_spc_reduction_pct1000`
+  synthesizing the table's literal `100000`/`0` default when absent on an
+  authored `<a:normAutofit/>`, the same non-chain-default posture
+  `Xfrm::rot_60kdeg` already takes for `@rot`). `a:buClr` (needs the same
+  `ColorSpec` `a:rPr`'s own color rows are waiting on) and `a:prstTxWarp`
+  (SPEC-01's own table marks this row `U (declared A-row)` — a
+  spec-declared gap, not one this slice left open) are the only two
+  rows of these two tables still unmodeled; every other pPr/bodyPr row
+  named anywhere in SPEC-01 §16 is now typed. A deliberate, documented
+  design choice: neither the spacing/bullet-size/bullet/tab wrapper
+  elements nor the autofit choice element are independently decomposed
+  into their own typed/bag split at this depth — their whole span is
+  preserved verbatim via the `ChildRef` `emit_children` already
+  reconstructs parents from (raw source span, never re-serialized model
+  fields, B.5), so a read-only value projection is loss-free without a
+  further nested `UnknownBag` (documented on `SpacingSpec`'s own doc
+  comment, referenced by every sibling type that takes the same
+  shortcut). One real structural fix needed along the way: `BodyPr`
+  grew past `clippy::large_enum_variant`'s threshold against
+  `ShapeNode`'s other variants once `autofit` joined its scalar fields
+  (`Shape` 776 B vs `Picture` 552 B, 224 B over the ~200 B default) —
+  fixed by boxing `TextBody::body_pr` (`Option<Box<BodyPr>>`) rather than
+  boxing `ShapeNode::Shape` itself (clippy's own suggested fix), since
+  `body_pr` has zero read sites outside this crate's own tests today,
+  while `ShapeNode::Shape` sits behind the exhaustive matches in
+  `xenon-core::theme.rs`/`render.rs` this loop has repeatedly flagged as
+  a rendering-track collision zone — the smaller, non-rippling fix.
+  Real-world evidence, independently cross-checked two ways: a scratch
+  (never-committed, deleted after use)
+  `crates/xenon-model/examples/scratch_pbpr_children_scan.rs` walked
+  every reached `a:pPr`/`a:bodyPr` across all 135 `Test_Examples/pptx`
+  files (the same 2734-shape-bearing-part, 13412-`a:bodyPr`,
+  11575-`a:pPr` universe the thirty-third run's own scan established) and
+  found **zero** trial failures among reached content for every new
+  field (an "unpromoted" diagnostic — a reached element whose bag still
+  contains one of these tags despite the field reading `None` — never
+  fired for real reasons; its only 256 hits were a diagnostic
+  false-positive, `buFontTx`/`buSzTx`/`buClrTx` — the deliberately
+  out-of-scope "follow text" `Tx` variants, not in SPEC-01's table at all
+  — matching on the `buFont` substring, not a real `buFont` miss).
+  Raw-vs-reached reconciliation for the *child* tags themselves is a
+  materially bigger gap than the thirty-third run's own *element*-level
+  one (e.g. raw `<a:buNone>` alone is 8337 across the corpus against 606
+  reached as a paragraph's own bullet) — traced to a real, structural,
+  pre-existing cause independently spot-checked and closed to a **zero**
+  residual for the largest single category: `p:lstStyle`'s and
+  `p:txStyles`'s own `a:lvl1pPr`..`a:lvl9pPr`/`a:defPPr` level-style
+  elements share the identical bullet/spacing child vocabulary
+  (`CT_TextParagraphProperties` in real ECMA-376) but are never visited
+  by this lift at all — `p:lstStyle` stays in `TextBody`'s own bag by
+  design (`TextBody`'s own doc comment), and `p:txStyles` lives outside
+  `p:cSld` entirely, structurally unreachable from a per-paragraph walk.
+  A from-scratch PowerShell/.NET span-matching script confirmed this
+  precisely for `a:buNone`: of 8337 raw occurrences, 7656 sit inside an
+  `a:lvlNpPr`/`a:defPPr` span, 681 inside a real `a:pPr` span (the
+  remainder subject to the already-known, already-reconciled pPr-element
+  reach gap), **zero** unaccounted. Not re-traced exhaustively for the
+  other nine child-tag categories individually (time-bounded, honestly
+  disclosed rather than silently assumed) — but the same structural cause
+  applies to all of them identically, since every one of these tags is
+  valid inside `a:lvlNpPr`/`defPPr` too. No rendering-affecting change in
+  this slice (model/lift-only), so no CLI render/pixel evidence is
+  claimed or needed, same posture the thirty-first/thirty-third runs'
+  own slices took.
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
   1.97.1 via rust-toolchain.toml).
 - Tests: **GREEN, whole workspace** — `cargo test --workspace`
@@ -392,7 +474,35 @@
   unchanged from the thirty-second run's own snapshot above. `cargo fmt
   --check` and `cargo clippy --workspace --all-targets -- -D warnings`
   both clean on the fully combined tree; `layer_check.rs` reconfirmed
-  green (3/3).
+  green (3/3). **Thirty-fourth run**: `cargo test --workspace` —
+  **388 passed / 0 failed** (up from 381, +7, all in `xenon-model`'s
+  `tests/lift_p0.rs`: 43, up from 36 — 7 new tests:
+  `para_props_lifts_spacing_bullet_size_font_and_tablst`,
+  `para_props_reads_bullet_none_and_auto_num`,
+  `para_props_spacing_wrapper_with_bad_val_stays_in_bag_others_still_
+  typed`, `para_props_tablst_with_unrecognized_child_stays_in_bag`,
+  `body_pr_lifts_autofit_normal_explicit_and_default_values`,
+  `body_pr_reads_spautofit_and_noautofit`,
+  `body_pr_prst_tx_warp_stays_unmodeled_while_autofit_lifts`), confirmed
+  via two independent counting methods (a `grep "test result:" |
+  grep -oE` sum-pipeline and a `grep -c` count of individual `... ok`/
+  `... FAILED` lines, both **388**); `xenon-model` alone **86**, up from
+  79 (43 + 8 `capture.rs` + 21 `package_read.rs` + 14 `rel_graph.rs`),
+  both methods agreeing; every other crate's own per-binary count
+  unchanged from the thirty-third run's own snapshot above. A genuine
+  red-then-green cycle for the test-helper fix itself, not just the new
+  tests: the pre-existing `shape_checkpoints` emit-identity helper in
+  `lift_p0.rs` hard-coded `typed: Vec::new()` for both `a:pPr`'s and
+  `a:bodyPr`'s own reconstruction checkpoints (correct when neither typed
+  any children of its own); temporarily reverting just that helper back
+  to the old hard-coded form after adding this run's own new fields
+  produced 6 real, distinct emit-identity assertion failures (content
+  region byte mismatches at the `a:pPr`/`a:bodyPr` node, not a compile
+  error) across the new tests, confirming they actually exercise the new
+  capture logic; the helper fix (now including each new field's own
+  `ChildRef` in the reconstruction) was then restored and reverified
+  green. `cargo fmt --check` and `cargo clippy --workspace --all-targets
+  -- -D warnings` both clean on the fully combined tree.
 
 ## In flight
 - **Resolved since the thirty-first run's own snapshot above**: the
@@ -413,6 +523,147 @@
   validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1` are still present,
   untracked, and untouched (same non-colliding concurrent instance the
   note above has tracked for several runs now).
+- **Thirty-fourth run**: no concurrency episode either — `git log
+  --oneline -5`/`git status` matched the thirty-third run's own
+  committed state (`42ef054` at HEAD) at the start, again mid-run before
+  the real-world scan, and again immediately before committing; no other
+  instance's files were ever dirty. The same non-colliding concurrent
+  instance's `crates/xenon-model/examples/validate_pptx.rs` + `tools/
+  gen_synthetic_pptx.ps1` are still present, untracked, and untouched —
+  this run's own scratch scan example
+  (`scratch_pbpr_children_scan.rs`) and three scratch PowerShell scripts
+  (repo root, never tracked) were written, run, and deleted before
+  finishing, same disposal discipline the thirty-first/thirty-third
+  runs' own scratch scans followed.
+
+## Done (this iteration, 2026-07-28 thirty-fourth run — SPEC-01 §16's
+## `a:pPr`/`a:bodyPr` remaining child-element rows (spacing, bullet
+## family/size/font, `a:tabLst`, autofit), the direct continuation of the
+## thirty-third run's own scalar-attribute slice named as this run's own
+## natural next target; `xenon-model` only, zero rendering-track overlap,
+## no concurrency episode this run)
+- **Collision-zone check, done first per this run's briefing**: see the
+  concurrency note above — `42ef054` at HEAD, clean tree apart from the
+  usual pre-existing, non-colliding untracked files, unchanged across
+  three separate checks this run.
+- **Picking the target and checking the groundwork first**: this run's
+  own briefing named `a:pPr`/`a:bodyPr`'s remaining child-element rows as
+  a candidate, flagging that `a:rPr`'s remaining color/typeface/hyperlink
+  rows needed checking for a typed `ColorSpec`/`RelId` elsewhere in the
+  codebase first. Checked: `grep`-ing the whole workspace for
+  `ColorSpec`/`RelId` type definitions found none in `xenon-model`;
+  `xenon-core::theme::{ColorScheme, FillColorRef}` and
+  `xenon-layout::color::ResolvedColor`/`ColorTransformOp` are the
+  existing raw-XML theme-resolution machinery (read side, not a typed
+  model-tree field), confirming the thirty-first run's own finding still
+  holds — no groundwork has landed since. That ruled out `a:rPr`'s
+  remaining rows and (for the same reason) `a:pPr`'s `a:buClr` this run;
+  the pPr/bodyPr child-element rows that do *not* need a `ColorSpec` —
+  spacing, bullet kind/size/font (minus `a:buClr`), `a:tabLst`, autofit —
+  were confirmed the disjoint, low-collision-risk target instead, per the
+  thirty-third run's own Next-list note that these are "sooner for the
+  non-color rows: spacing/tabLst/autofit don't need one."
+- **Scope, read from SPEC-01 §16's own table text directly**
+  (`specs/spec01.tex` lines 331–367): `a:pPr`'s spacing row
+  (`a:lnSpc`/`a:spcBef`/`a:spcAft`, each a `Pct1000`|`CentiPt` choice
+  wrapper), bullet row (`a:buNone`/`a:buChar`/`a:buAutoNum`, "enum
+  +payload"), bullet-size row (`a:buSzPct`/`a:buSzPts`, the same
+  `Pct1000`|`CentiPt` choice, un-wrapped this time), and `a:tabLst`
+  (`Vec`) all land in full; `a:bodyPr`'s two autofit rows
+  (`a:normAutofit@fontScale,@lnSpcReduction` and `a:spAutoFit`/
+  `a:noAutofit`, one underlying ECMA choice split across two table rows)
+  land in full too. `a:buFont` (the face half of the combined "bullet
+  face/color" row) lands; `a:buClr` (the color half) does not — SPEC-01's
+  own table lists them on one row together, but only the color half
+  needs the still-missing `ColorSpec`, so splitting them is a deliberate,
+  documented reading, not a transcription. `a:prstTxWarp` is the table's
+  one bodyPr row genuinely out of scope by the *spec's own* declaration
+  (`U (declared A-row)`, an Appendix-G "A" grid state) — left unmodeled
+  on the spec's own authority, not a slice boundary this run drew.
+- `crates/xenon-model/src/tree.rs`: new `PctOrPts` (the shared
+  `Pct1000`|`CentiPt` value, used by both the spacing row and the
+  bullet-size row), `SpacingSpec`/`BulletSize` (value + `ChildRef`
+  provenance), `BulletKind`/`Bullet` (the three-way bullet choice —
+  `@type`'s own `ST_TextAutonumberScheme` lexical space typed as a plain
+  `String` since SPEC-01's table gives no sub-enum for it, unlike `@u`/
+  `@algn`'s explicit enumerations — flagged as a judgement call in
+  `BulletKind`'s own doc comment), `BulletFont`, `TabAlignKind`/
+  `TabStop`/`TabList`, `AutofitKind`/`Autofit`. `ParaProps` gains
+  `line_spacing`/`space_before`/`space_after`/`bullet`/`bullet_size`/
+  `bullet_font`/`tab_lst`; `BodyPr` gains `autofit`. None of these new
+  wrapper/leaf types carry their own nested `UnknownBag` — deliberately,
+  documented on `SpacingSpec`'s own doc comment (the wrapper/leaf's whole
+  span is preserved verbatim one level up via its `ChildRef`, since
+  `emit_children` reconstructs typed children from their raw source span,
+  never from re-serialized model fields, so a read-only value projection
+  is loss-free without further decomposition).
+- `crates/xenon-model/src/lift.rs`: `tab_algn_kind` (the 4-value
+  `ST_TextTabAlignType` lexical space); `spacing_wrapper_value` (the
+  wrapped-choice trial `a:lnSpc`/`a:spcBef`/`a:spcAft` share);
+  `leaf_val_i32` (the un-wrapped-choice trial `a:buSzPct`/`a:buSzPts`
+  share); `bullet_fields`, `bullet_font_fields`, `tab_lst_fields`
+  (all-or-nothing over every `a:tab` child — one bad entry or an
+  unrecognized element child fails the whole list, interleaved
+  whitespace between `<a:tab/>` entries tolerated, not a failure),
+  `autofit_fields` (the three-way `a:normAutofit`/`a:spAutoFit`/
+  `a:noAutofit` choice, `@fontScale`/`@lnSpcReduction` defaulting to the
+  table's own `100000`/`0` when absent on an authored bare
+  `<a:normAutofit/>`, same posture `xfrm_attr_fields` already takes for
+  `@rot`). `build_para_props`/`build_body_pr` grew a real multi-category
+  `capture_children` predicate (the same `(seen, ok)`-tuple-per-category
+  shape `build_xfrm` already established for `a:off`/`a:ext`/`a:chOff`/
+  `a:chExt`, extended to 7 categories for `a:pPr` and 1 for `a:bodyPr`) —
+  a duplicate or malformed candidate of one category never blocks a
+  later, well-formed occurrence of the *same* category (mirrors
+  `build_xfrm`'s own "don't mark `seen` on a failed trial" rule exactly).
+- **A real structural fix along the way**: `cargo clippy` failed after
+  `BodyPr` gained `autofit` — `clippy::large_enum_variant` fired on
+  `ShapeNode` (`Shape` 776 B vs `Picture` 552 B, 224 B over the ~200 B
+  default threshold; measured directly via a scratch `std::mem::size_of`
+  probe, not guessed). Fixed by boxing `TextBody::body_pr`
+  (`Option<Box<BodyPr>>`) rather than `ShapeNode::Shape` itself (clippy's
+  own suggested fix) — `body_pr` has zero read sites outside this
+  crate's own tests today (`grep`-confirmed), so boxing it needed no
+  changes outside `xenon-model`'s own `lift.rs`/`tree.rs`, whereas boxing
+  `ShapeNode::Shape` would ripple through every exhaustive match on it in
+  `xenon-core::theme.rs`/`render.rs` — files this loop has repeatedly
+  flagged as the rendering-track collision zone. The smaller, non-
+  rippling fix, not the one clippy suggested first.
+- **Tests** (`crates/xenon-model/tests/lift_p0.rs`, +7, 36 → 43): see the
+  `## Status` Tests bullet above for the full list and the genuine
+  red-then-green cycle the `shape_checkpoints` helper fix itself went
+  through (temporarily reverted, 6 real emit-identity failures observed,
+  restored, reverified green) — not repeated here.
+- **Real-world evidence, precisely, cross-checked two independent ways**
+  (full detail in `## Status` above, not repeated here): a scratch,
+  never-committed `crates/xenon-model/examples/
+  scratch_pbpr_children_scan.rs` walked every reached `a:pPr`/`a:bodyPr`
+  across all 135 `Test_Examples/pptx` files — zero trial failures among
+  reached content for any new field, confirmed by an "unpromoted"
+  diagnostic that never fired for a real reason (only false positives
+  from the deliberately-unmodeled `Tx`-suffixed sibling elements). The
+  much larger raw-vs-reached gap at the *child-tag* level (vs. the
+  thirty-third run's own *element*-level gap) was traced to a real,
+  structural, pre-existing cause — `p:lstStyle`/`p:txStyles`'s own
+  list-level style elements share the same child vocabulary but are
+  never visited by this lift — and spot-checked to a **zero** residual
+  for the largest single category (`a:buNone`: 8337 raw, 7656 inside
+  `a:lvlNpPr`/`a:defPPr` spans, 681 inside a real `a:pPr` span, 0
+  unaccounted), via an independent PowerShell/.NET span-matching script.
+- **Verification**: red-then-green confirmed directly (see the Tests
+  bullet above). `cargo test --workspace` — **388 passed / 0 failed** (up
+  from 381, +7), independently recounted via two different methods (both
+  **388**; `xenon-model` alone at **86**, up from 79, both methods
+  agreeing) — see `## Status` above for the full per-binary breakdown.
+  `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D
+  warnings` both clean on the fully combined tree. No rendering-affecting
+  change in this slice (model/lift-only), so no CLI render/pixel evidence
+  is claimed or needed, same posture the thirty-first/thirty-third runs'
+  own slices took.
+- REQ: SPEC-01 (§16's `a:pPr`/`a:bodyPr` attribute-lift tables' remaining
+  child-element rows; DM-REQ-15 "no serde" and B.5 capture-discipline
+  conventions this slice follows throughout, same as every other typed
+  element here).
 
 ## Done (this iteration, 2026-07-28 thirty-third run — SPEC-01 §16's
 ## `a:pPr`/`a:bodyPr` attribute-lift tables, scalar-attribute subsets,
@@ -4000,20 +4251,25 @@
    the 13412 reached `a:bodyPr` and 11575 reached-and-authored `a:pPr`
    elements across `Test_Examples/pptx`, zero trial failures, the raw-
    vs-reached gap fully reconciled to `p:graphicFrame` + 25 hardening-
-   guard-rejected parts, not left as an estimate). Still open: `a:rPr`'s
-   remaining four rows (`a:latin`/`a:ea`/`a:cs@typeface`, `a:solidFill`,
-   `a:highlight`, `a:hlinkClick@r:id`, all needing a typed `ColorSpec`/
-   `RelId` this crate doesn't have yet); `a:pPr`'s own remaining rows
-   (spacing `a:lnSpc`/`a:spcBef`/`a:spcAft`, the bullet family
-   `a:buNone`/`a:buChar`/`a:buAutoNum`/`a:buSzPct`/`a:buSzPts`/
-   `a:buFont`/`a:buClr`, and `a:tabLst` — `a:buClr` needs the same
-   `ColorSpec` `a:rPr`'s own color rows are waiting on); `a:bodyPr`'s own
-   remaining rows (`a:normAutofit`/`a:spAutoFit`/`a:noAutofit`,
-   `a:prstTxWarp`) — all children of their respective elements, a
-   materially larger slice than "the element's own scalar attributes,"
-   the natural next slice of this same item once a `ColorSpec` exists (or
-   sooner for the non-color rows: spacing/tabLst/autofit don't need one);
-   cxnSp/graphicFrame typing, and the arena/ModelIndex (DM-REQ-20;
+   guard-rejected parts, not left as an estimate). **`a:pPr`'s and
+   `a:bodyPr`'s remaining *child-element* rows landed, thirty-fourth
+   run** (`xenon_model::tree::{PctOrPts,SpacingSpec,BulletSize,BulletKind,
+   Bullet,BulletFont,TabAlignKind,TabStop,TabList,AutofitKind,Autofit}`,
+   `ParaProps::{line_spacing,space_before,space_after,bullet,bullet_size,
+   bullet_font,tab_lst}`, `BodyPr::autofit`; proven zero-trial-failure on
+   every reached `a:pPr`/`a:bodyPr` in the same 135-file corpus, the
+   much-larger raw-vs-reached gap at the child-tag level traced to
+   `p:lstStyle`/`p:txStyles` sharing the same child vocabulary but never
+   being visited by this lift, spot-checked to a zero residual for
+   `a:buNone`). Still open: `a:rPr`'s remaining four rows
+   (`a:latin`/`a:ea`/`a:cs@typeface`, `a:solidFill`, `a:highlight`,
+   `a:hlinkClick@r:id`, all needing a typed `ColorSpec`/`RelId` this
+   crate doesn't have yet — reconfirmed still missing as of the
+   thirty-fourth run's own check); `a:pPr`'s `a:buClr` (needs the same
+   `ColorSpec`); `a:bodyPr`'s `a:prstTxWarp` (SPEC-01's own table
+   declares this row `U (declared A-row)` — a spec-declared gap, not an
+   open slice boundary); cxnSp/graphicFrame typing, and the arena/
+   ModelIndex (DM-REQ-20;
    ObjectId registration currently lives only on the nodes). **DM-A2 post-lift
    graph validation, partially landed, twenty-ninth run**: step 5
    (`p:ph@idx` duplicate diagnosis across a part's top-level shapes,
