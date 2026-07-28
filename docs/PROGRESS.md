@@ -245,17 +245,252 @@
 - fmt: **GREEN workspace-wide** — `cargo fmt --check` clean.
 - clippy: **GREEN workspace-wide** — `cargo clippy --workspace
   --all-targets -- -D warnings` exit 0.
+- **Thirty-first run, `xenon-model` only** (see that run's own Done entry
+  for why the rest of the workspace isn't re-verified as a whole this
+  time): `cargo test -p xenon-model` — **71 passed / 0 failed** (up from
+  66 at this crate's own last fresh count; `tests/lift_p0.rs` alone
+  **28**, up from 23, +5 all this run's own; `capture.rs` **8**,
+  `package_read.rs` **21**, `rel_graph.rs` **14**, all unchanged),
+  confirmed via two independent counting methods (manual per-binary sum
+  and a `grep "test result:" | grep -oE` pipeline summed separately —
+  both **71**) per this loop's own standing self-reporting-accuracy fix.
+  `cargo fmt -p xenon-model` / `cargo clippy -p xenon-model --all-targets
+  -- -D warnings` both clean. Workspace-wide `cargo build --workspace`
+  was green at this run's own final check; workspace-wide `cargo test
+  --workspace` was **not** green at that same moment — one failing test
+  in a live concurrent instance's own in-flight, uncommitted feature (see
+  `## In flight` below), not touched by this run and not this run's to
+  fix.
 
 ## In flight
-- (nothing — `crates/xenon-model/examples/validate_pptx.rs` + `tools/
+- **Live, uncommitted, not touched by this run (thirty-first run's own
+  finding)**: a separate concurrent instance is implementing
+  gradient/pattern fill-style-list entries — the Next list's own
+  longest-standing open item, first flagged the tenth run —
+  `crates/xenon-core/src/{theme,render}.rs`,
+  `crates/xenon-layout/src/color.rs`, `crates/xenon-raster/src/
+  {backend,render}.rs`, `crates/xenon-core/tests/render_e2e.rs`, plus an
+  untracked scratch scan `crates/xenon-core/examples/
+  scratch_gradfill_scan.rs`. Confirmed genuinely live (not stale) at this
+  run's own start — `backend.rs`'s mtime was **seconds** old against the
+  check clock — so per this run's own briefing, all of these files were
+  avoided entirely rather than risked for a same-file collision; a
+  genuinely disjoint Next-list item was picked instead (SPEC-01's
+  `a:rPr` attribute-lift table, entirely inside `xenon-model` — see this
+  run's own Done entry). Polled `git status`/mtimes a handful of times
+  over about two minutes mid-run: the touched-file set only grew: more
+  raster/render files plus the new scratch-scan example appeared. At
+  this run's own final check, `cargo build --workspace` succeeded but
+  `cargo test --workspace` still had one real failure inside that
+  feature (`real_world_shape_gradient_fill_paints_a_genuine_vertical_
+  transition` in `xenon-core::tests::render_e2e.rs`) — genuinely
+  mid-flight, not finished, not committed. Left entirely alone; whoever
+  picks this up next should re-check `git log`/`git status` fresh rather
+  than trust this snapshot, per this file's own standing rule about
+  relayed staleness claims going stale themselves.
+- (`crates/xenon-model/examples/validate_pptx.rs` + `tools/
   gen_synthetic_pptx.ps1` are still uncommitted work by a separate,
   non-colliding concurrent loop instance, not touched by this run, same
-  as every prior run's note. The `p:bgRef` style-matrix-indirection work
-  tracked as "found already in-flight" below is committed as part of
-  this run's own commit, alongside this run's own dash work — see the
-  concurrency note in this run's own Done entry below.)
+  as every prior run's note.)
 
-## Done (this iteration, 2026-07-28 thirtieth run — stroke dash
+## Done (this iteration, 2026-07-28 thirty-first run — SPEC-01 §16's
+## `a:rPr` attribute-lift table (scalar attributes: sz/b/i/u/strike/spc/
+## baseline/cap/lang/altLang), the first slice of the standing "attribute-
+## lift prop tables (rPr/pPr/bodyPr)" Next-list item; avoided a live
+## concurrent gradient-fill instance found in-flight in xenon-core/
+## xenon-layout/xenon-raster by picking a genuinely disjoint target)
+- **Collision-zone check, done first per this run's own briefing**: `git
+  status`/`git log --oneline -3` at the very start showed `d6beba0` at
+  HEAD (the thirtieth run's own dash + `p:bgRef` commit) with
+  `crates/xenon-core/src/theme.rs`, `crates/xenon-layout/src/color.rs`,
+  and `crates/xenon-raster/src/backend.rs` all dirty — exactly the
+  briefing's own named collision zone. `backend.rs`'s mtime was
+  **seconds** old against the check clock (confirmed via a direct
+  `Get-Item`/`Get-Date` comparison, not assumed) — genuinely live, not
+  stalled. `git diff` on `theme.rs` showed a new `GradientFill`/
+  `ResolvedGradient`/`resolve_slide_gradient_fills` family under
+  construction: gradient/pattern fill-style-list entries, the Next
+  list's own longest-standing open item (first flagged the tenth run).
+  Per the briefing's own instruction, avoided all three files (and,
+  once noticed mid-run, the two more the same instance grew into —
+  `xenon-raster/src/render.rs` and `xenon-core/tests/render_e2e.rs` —
+  plus its own untracked `crates/xenon-core/examples/
+  scratch_gradfill_scan.rs`) entirely rather than risk a same-file
+  collision.
+- **Picking a genuinely disjoint target**: the briefing's other named
+  candidates (`p:clrMapOvr`, `p:graphicFrame`/table support, `p:cxnSp`
+  connector modeling) were already confirmed by the twenty-ninth run's
+  own investigation to collide with `xenon-core::theme.rs`'s exhaustive
+  `ShapeNode` matches regardless of which crate they live in on paper —
+  re-confirmed true again this run (still exhaustive, still no wildcard
+  arm) rather than re-trusted from the old note alone. Went to `##
+  Next`'s item 2 instead ("remaining W4 model work... the attribute-lift
+  prop tables (rPr/pPr/bodyPr per SPEC-01 §16)") — entirely inside
+  `xenon-model` (`tree.rs`/`lift.rs`/its own test file), zero overlap
+  with the rendering track on any side: confirmed by grep (no
+  `xenon-core`/`xenon-layout`/`xenon-raster` file references `xenon-
+  model::tree::{RunProps,UnderlineKind,StrikeKind,CapsKind}` or
+  `Run::r_pr` at all yet) and by a clean, isolated `cargo build -p
+  xenon-model` throughout. Also confirmed, before writing any code, that
+  no `TypedChild`/writer implementation exists anywhere in the workspace
+  for *any* `xenon-model::tree` type yet (`grep -r "impl TypedChild"`
+  across `crates/` — zero hits outside `xenon-xml`'s own test/doc code) —
+  meaning a new typed struct here needs no matching serializer written
+  in the same commit, the same posture `Xfrm`'s own attributes had
+  before any writer existed.
+- **Scope, deliberately narrower than the full three-table Next-list
+  item**: SPEC-01 §16 gives three attribute-lift tables under one
+  heading — `a:rPr`, `a:pPr`, `a:bodyPr` — a full-table-per-run slice
+  size consistent with how color/width/cap/join/dash each got their own
+  run on the rendering track. This run did **`a:rPr`'s scalar-attribute
+  subset only** (`sz`, `b`, `i`, `u`, `strike`, `spc`, `baseline`, `cap`,
+  `lang`, `altLang`) — the table's remaining three rows
+  (`a:latin`/`a:ea`/`a:cs@typeface`, `a:solidFill`, `a:highlight`,
+  `a:hlinkClick@r:id`) are deliberately **not** typed this slice: the
+  first three need a typed `ColorSpec`/font-family representation this
+  crate doesn't have yet (color resolution today lives entirely in
+  `xenon-core::theme`'s raw-XML scan, a different crate's different
+  design, per that module's own doc comment), and `hlinkClick` needs a
+  typed `RelId`. All four stay in [`RunProps::unknown`] wholesale,
+  documented explicitly in the new struct's own doc comment so a future
+  reader doesn't mistake the gap for an oversight. `a:pPr` and
+  `a:bodyPr` are untouched — explicitly still open, see `## Next` below.
+- **A spec-reading judgement call, flagged honestly rather than silently
+  picked**: SPEC-01's own table marks `sz`/`b`/`i`'s "Default" column
+  "chain (... terminal)" but gives `u`/`strike`/`spc`/`baseline`/`cap`
+  only a bare terminal value with no "chain" word. Modeled **all** of
+  them as `Option<T>` anyway (never eagerly substituting the terminal
+  default at lift time) — real ECMA-376 resolves every one of these
+  attributes through the identical `a:rPr` inheritance chain (paragraph
+  `a:defRPr`, then `p:lstStyle` levels, then the placeholder/layout/
+  master text-style chain), so treating only three of ten fields as
+  chain-sensitive and eagerly defaulting the rest would silently destroy
+  the "authored here vs. inherited from above" distinction resolution
+  needs for every field alike — the same reasoning `Xfrm`'s own `off`/
+  `ext` already follow (module doc: "no defaults synthesized here").
+  Recorded as a judgement call, not asserted as the only possible
+  reading, per this run's own honesty obligations.
+- **A second flag, on `@u` specifically**: SPEC-01's table calls `a:u`
+  `enum(17)`; the actual ECMA-376 `ST_TextUnderlineType` vocabulary has
+  **18** named values (`none`, `words`, `sng`, `dbl`, `heavy`, `dotted`,
+  `dottedHeavy`, `dash`, `dashHeavy`, `dashLong`, `dashLongHeavy`,
+  `dotDash`, `dotDashHeavy`, `dotDotDash`, `dotDotDashHeavy`, `wavy`,
+  `wavyHeavy`, `wavyDbl`) — modeled all 18 in
+  [`xenon_model::tree::UnderlineKind`] rather than dropping one to match
+  the table's count (App G's own rendering-approximation note, "17 ECMA
+  styles collapse to \{none, single, double\}... full set preserved," is
+  itself evidence the fuller vocabulary is the intended one — App G's
+  own count also disagrees with the table by the same one). Flagged in
+  both the type's own doc comment and here, per the "flag spec
+  ambiguity honestly" iron rule — a genuine candidate for the flags-(a)-
+  through-(j) registry-discipline spec-edit list this file already
+  tracks, not acted on directly here (spec edits are a separate,
+  registry-disciplined process per this file's own `## Next` item 6).
+- `crates/xenon-model/src/tree.rs`: new `UnderlineKind` (18 variants),
+  `StrikeKind` (3: `NoStrike`/`SingleStrike`/`DoubleStrike`), `CapsKind`
+  (3: `None`/`Small`/`All`), and `RunProps` (the ten scalar fields above,
+  plus `unknown_attrs`/`unknown`/`at` following every other typed
+  struct's own shape). `Run` gains `r_pr: Option<RunProps>`, `None` when
+  the source has no `a:rPr` at all — the same absent-vs-empty posture
+  `Shape.sp_pr`'s `xfrm: None` already uses, not a synthesized empty
+  value.
+- `crates/xenon-model/src/lift.rs`: `underline_kind`/`strike_kind`/
+  `caps_kind` (the three ECMA lexical-space mappings), `RunPropsAttrs`
+  (private trial-output bundle) + `run_props_attr_fields` (the trial:
+  same "preserve authored value beats a lossy guess" rule
+  `xfrm_attr_fields` already follows — any one unparseable typed
+  attribute, e.g. an unrecognized `@u`, fails the *whole* `a:rPr` back to
+  the run's bag rather than silently dropping just that attribute),
+  `build_run_props` (mirrors `build_xfrm`'s own re-trial-then-`?`
+  pattern, no `.expect()`/panic path), and `run_rpr_node` (the trial-only
+  child-lookup split, mirroring `cnvpr_id_parses`/`mine_cnvpr`'s own
+  split). `build_run` now finds and (when its trial passes) captures the
+  run's own `a:rPr` alongside its existing `a:t` capture — wired
+  identically across all three `Run` kinds (`a:r`/`a:br`/`a:fld` all
+  allow an optional `a:rPr` first child per the ECMA content model, and
+  all three go through the same `build_run`), not just the plain
+  text-run case.
+- **Tests** (`crates/xenon-model/tests/lift_p0.rs`, +5, 23 → 28):
+  `run_props_lifts_every_scalar_field_when_all_present` (every field
+  populated on one `a:rPr`, plus an unmodeled real ECMA attribute
+  (`dirty`) proven to land in `unknown_attrs` rather than being dropped,
+  plus a full `assert_emit_identity` pass proving the byte-for-byte
+  round-trip checkpoint still holds now that `a:rPr` is a typed sibling
+  of `a:t` instead of bag content); `run_props_reads_every_named_
+  underline_value` (all 18 named `@u` values, pinned as a real test
+  vector — the exact "18 vs the table's enum(17)" discrepancy flagged
+  above, verified in code rather than only asserted in prose);
+  `run_props_unparseable_attr_falls_back_to_the_run_bag` (an
+  unrecognized `@u` value fails the whole `a:rPr` trial: `r_pr` is
+  `None`, the authored bytes verbatim in the run's bag, an
+  `invalid-value` diagnostic recorded, emit-identity still holds);
+  `run_props_none_when_run_has_no_rpr_at_all` (the absent-vs-empty guard:
+  no `a:rPr` in source ⇒ `None`, not a synthesized empty `RunProps`, no
+  diagnostic); `run_props_lifts_on_break_and_field_runs_too` (the same
+  typing wired identically on `a:fld` and `a:br`, not just `a:r`).
+  **Two pre-existing tests updated to match the new, correct behavior**
+  (a real, expected consequence of moving `a:rPr` from bag to typed, not
+  a regression): `one_title_slide_lifts_p0_fields`'s corpus fixture has a
+  bare `<a:rPr lang="en-US"/>` that now lifts typed (one parseable
+  attribute, no children) — the assertion that it stayed in the run's
+  bag was flipped to assert the opposite, plus new assertions on the
+  typed `r_pr.lang` value itself; `emit_identity_across_all_smoke_decks`
+  needed the test file's own `shape_checkpoints` helper to include
+  `run.r_pr`'s `ChildRef` (and its own now-separate checkpoint entry) in
+  the run's typed-children list — without that update the round-trip
+  oracle itself would have been wrong, not the lift, confirmed by
+  actually seeing this exact test fail first with the old helper (real
+  red, not assumed) before fixing the helper.
+- **Real-world evidence, precisely, double-checked via a second,
+  independent method per this loop's own standing accuracy fix**: a
+  scratch (never-committed) `crates/xenon-model/examples/
+  scratch_rpr_scan.rs`, run then deleted, lifted every `slides`/
+  `slideLayouts`/`slideMasters`/`notesSlides` XML part across all 135
+  `Test_Examples/pptx` files: **2685 shape-bearing parts**, **16575**
+  `a:rPr` elements lifted typed (`Run::r_pr.is_some()`), **0** left in
+  any run's bag (every real-world `a:rPr` this scan reached parsed
+  clean, no trial failures), **0** internal-error lifts. Independently
+  recounted via a second, structurally different method — a raw regex
+  scan (`<a:rPr(\s|/|>)`) over the same XML files' raw bytes, no
+  lift/model code involved at all — which found **17669** total
+  `<a:rPr` tag occurrences, **not** the same number, a real ~1094 gap
+  investigated rather than waved away: at least **915** of those 17669
+  sit inside `<p:graphicFrame>...</p:graphicFrame>` (table) spans,
+  confirmed by a third, narrower regex scoped to just those spans —
+  `p:graphicFrame` isn't modeled by `ShapeNode` yet (a pre-existing,
+  already-documented gap this run didn't introduce and didn't touch;
+  its embedded runs are structurally unreachable by any `ShapeNode`-based
+  walk, lift or otherwise). The small remainder (~179) most likely
+  reflects shapes or runs that separately fail their *own*, unrelated
+  lift trial (an unparseable `cNvPr@id`, a structured `a:t`, …) and so
+  never become a `ShapeNode`/`Run` at all — plausible and consistent
+  with this crate's own documented trial-lift design, not confirmed
+  line-by-line given time, and stated here as the likely explanation,
+  not a proven one. One confirmed zip in the 135-file corpus fails to
+  open via .NET's own `ZipFile` reader entirely (`End of Central
+  Directory record could not be found`) — excluded identically from
+  both counts, so it does not contribute to the gap either way.
+- **Verification**: `cargo build -p xenon-model` clean throughout;
+  `cargo test -p xenon-model` — **71 passed / 0 failed** (up from 66),
+  independently recounted via two different methods (a manual per-binary
+  sum and a `grep "test result:" | grep -oE '[0-9]+ passed' | awk`
+  pipeline) before writing the number anywhere, both agreeing at 71 —
+  see `## Status` above for the per-binary breakdown; `cargo fmt -p
+  xenon-model` (one real reformat needed on the new test file, applied
+  and reverified clean) and `cargo clippy -p xenon-model --all-targets
+  -- -D warnings` both clean. Workspace-wide `cargo build --workspace`
+  was green at this run's own final check (the concurrent gradient-fill
+  instance's mid-feature code still compiles); workspace-wide `cargo
+  test --workspace` was **not** green at that moment (one failure inside
+  that other, uncommitted feature, not touched by this run — see `## In
+  flight`) — this run's own commit is scoped to exactly the three files
+  named above, all green in total isolation, and does not claim a
+  workspace-wide test count this run did not itself verify clean.
+- REQ: SPEC-01 (§16's `a:rPr` attribute-lift table; DM-REQ-15's "no
+  serde" and B.5's capture-discipline conventions this slice follows
+  throughout).
+
+## Done (previous iteration, 2026-07-28 thirtieth run — stroke dash
 ## (`a:prstDash`), the final piece of the old "stroke dash/cap" Next-list
 ## item; bundles a concurrent instance's already-complete, non-overlapping
 ## `p:bgRef` style-matrix-indirection slice found in-flight in the same
@@ -3301,7 +3536,15 @@
      enum" collision shape as `p:graphicFrame` above, so re-check the
      collision zone the same way before picking it up).
 2. Remaining W4 model work (independent of the rendering track): the
-   attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
+   attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16) —
+   **`a:rPr`'s scalar-attribute subset landed, thirty-first run**
+   (`xenon_model::tree::{RunProps,UnderlineKind,StrikeKind,CapsKind}`,
+   `Run::r_pr`; proven on 16575 real `a:rPr` elements across
+   `Test_Examples/pptx`) — `a:rPr`'s remaining four rows
+   (`a:latin`/`a:ea`/`a:cs@typeface`, `a:solidFill`, `a:highlight`,
+   `a:hlinkClick@r:id`, all needing a typed `ColorSpec`/`RelId` this
+   crate doesn't have yet) plus **all of `a:pPr` and `a:bodyPr`** remain
+   open — the natural next slice of this same item; cxnSp/
    graphicFrame typing, and the arena/ModelIndex (DM-REQ-20; ObjectId
    registration currently lives only on the nodes). **DM-A2 post-lift
    graph validation, partially landed, twenty-ninth run**: step 5

@@ -21,7 +21,10 @@ use xenon_model::diag::Diagnostic;
 use xenon_model::lift::{lift_part, MAX_GROUP_DEPTH};
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
-use xenon_model::tree::{ChildRef, GroupShape, LiftedPart, Picture, RunKind, Shape, ShapeNode};
+use xenon_model::tree::{
+    CapsKind, ChildRef, GroupShape, LiftedPart, Picture, RunKind, Shape, ShapeNode, StrikeKind,
+    UnderlineKind,
+};
 use xenon_opc::container::OpcLimits;
 use xenon_xml::emit::{emit_children, RawTypedChild, UnknownBag};
 use xenon_xml::guard::XmlLimits;
@@ -104,9 +107,21 @@ fn shape_checkpoints<'a>(node: &'a ShapeNode, out: &mut Vec<Checkpoint<'a>>) {
                     let mut run_refs: Vec<ChildRef> = Vec::new();
                     for run in &para.runs {
                         run_refs.push(run.at);
+                        let mut run_typed: Vec<ChildRef> = run.t.into_iter().collect();
+                        if let Some(r_pr) = &run.r_pr {
+                            run_typed.push(r_pr.at);
+                            // r_pr's own children are all unmodeled this
+                            // slice (RunProps types attributes only).
+                            out.push(Checkpoint {
+                                element: r_pr.at.node,
+                                typed: Vec::new(),
+                                bag: &r_pr.unknown,
+                            });
+                        }
+                        run_typed.sort_by_key(|c| c.ordinal);
                         out.push(Checkpoint {
                             element: run.at.node,
-                            typed: run.t.into_iter().collect(),
+                            typed: run_typed,
                             bag: &run.unknown,
                         });
                     }
@@ -339,8 +354,23 @@ fn one_title_slide_lifts_p0_fields() {
     assert!(body_bag.iter().any(|s| s.contains("<a:lstStyle")));
     let para_bag = bag_texts(&para.unknown);
     assert!(para_bag.iter().any(|s| s.contains("<a:endParaRPr")));
+    // `<a:rPr lang="en-US"/>` now lifts typed (SPEC-01 §16's a:rPr table):
+    // it has no children and its one attribute (`@lang`) parses fine, so
+    // the trial succeeds and it leaves the run's bag entirely.
     let run_bag = bag_texts(&run.unknown);
-    assert!(run_bag.iter().any(|s| s.contains("<a:rPr")));
+    assert!(
+        !run_bag.iter().any(|s| s.contains("<a:rPr")),
+        "a:rPr now lifts typed, not left in the run bag: {run_bag:?}"
+    );
+    let r_pr = run.r_pr.as_ref().expect("rPr typed (lang parses)");
+    assert_eq!(r_pr.lang.as_deref(), Some("en-US"));
+    assert_eq!(r_pr.sz_centipt, None);
+    assert_eq!(r_pr.bold, None);
+    assert_eq!(r_pr.italic, None);
+    assert_eq!(r_pr.underline, None);
+    assert_eq!(r_pr.strike, None);
+    assert_eq!(r_pr.caps, None);
+    assert!(r_pr.unknown.is_empty(), "no children on this fixture's rPr");
 }
 
 /// ascii-text: the typed xfrm subset carries the authored EMU integers.
@@ -691,6 +721,181 @@ fn text_refs_decode_in_run_text() {
         "A&B A"
     );
     assert_emit_identity(&tree, &lp, "refs");
+}
+
+/// SPEC-01 §16 `a:rPr` table: every modeled scalar attribute lifts typed
+/// when present and parseable, an unmodeled attribute (`dirty`, real
+/// ECMA-376 vocabulary this slice doesn't type) stays in `unknown_attrs`,
+/// and the emit-identity checkpoint still reproduces the run's content
+/// region byte-for-byte with `a:rPr` now a typed sibling of `a:t` rather
+/// than bag content.
+#[test]
+fn run_props_lifts_every_scalar_field_when_all_present() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"7\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p><a:r>",
+        "<a:rPr sz=\"1234\" b=\"1\" i=\"0\" u=\"dbl\" strike=\"sngStrike\" spc=\"-50\" \
+         baseline=\"30000\" cap=\"all\" lang=\"en-US\" altLang=\"fr-FR\" dirty=\"0\"/>",
+        "<a:t>styled</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert!(
+        diags.is_empty(),
+        "a fully-parseable rPr lifts clean: {diags:?}"
+    );
+    let sp = only_shape(&lp);
+    let run = &sp.body.as_ref().expect("body").paragraphs[0].runs[0];
+    let r_pr = run.r_pr.as_ref().expect("rPr typed");
+    assert_eq!(r_pr.sz_centipt, Some(1234));
+    assert_eq!(r_pr.bold, Some(true));
+    assert_eq!(r_pr.italic, Some(false));
+    assert_eq!(r_pr.underline, Some(UnderlineKind::Double));
+    assert_eq!(r_pr.strike, Some(StrikeKind::SingleStrike));
+    assert_eq!(r_pr.tracking_centipt, Some(-50));
+    assert_eq!(r_pr.baseline_pct1000, Some(30000));
+    assert_eq!(r_pr.caps, Some(CapsKind::All));
+    assert_eq!(r_pr.lang.as_deref(), Some("en-US"));
+    assert_eq!(r_pr.alt_lang.as_deref(), Some("fr-FR"));
+    assert!(
+        r_pr.unknown_attrs.iter().any(|a| a.name == b"dirty"),
+        "the unmodeled dirty attr is recorded, not dropped: {:?}",
+        r_pr.unknown_attrs
+    );
+    assert_emit_identity(&tree, &lp, "rPr all scalar fields");
+}
+
+/// Every one of the 18 named `@u` values (SPEC-01 §16 / ECMA
+/// `ST_TextUnderlineType`) parses to its own distinct
+/// [`xenon_model::tree::UnderlineKind`] — the exact 18-vs-the-table's-own
+/// "enum(17)" discrepancy this run's own `UnderlineKind` doc comment
+/// flags, pinned as a real test vector rather than just asserted in prose.
+#[test]
+fn run_props_reads_every_named_underline_value() {
+    let cases: &[(&str, UnderlineKind)] = &[
+        ("none", UnderlineKind::None),
+        ("words", UnderlineKind::Words),
+        ("sng", UnderlineKind::Single),
+        ("dbl", UnderlineKind::Double),
+        ("heavy", UnderlineKind::Heavy),
+        ("dotted", UnderlineKind::Dotted),
+        ("dottedHeavy", UnderlineKind::DottedHeavy),
+        ("dash", UnderlineKind::Dash),
+        ("dashHeavy", UnderlineKind::DashHeavy),
+        ("dashLong", UnderlineKind::DashLong),
+        ("dashLongHeavy", UnderlineKind::DashLongHeavy),
+        ("dotDash", UnderlineKind::DotDash),
+        ("dotDashHeavy", UnderlineKind::DotDashHeavy),
+        ("dotDotDash", UnderlineKind::DotDotDash),
+        ("dotDotDashHeavy", UnderlineKind::DotDotDashHeavy),
+        ("wavy", UnderlineKind::Wavy),
+        ("wavyHeavy", UnderlineKind::WavyHeavy),
+        ("wavyDbl", UnderlineKind::WavyDouble),
+    ];
+    assert_eq!(cases.len(), 18, "the full named vocabulary, pinned");
+    for (val, want) in cases {
+        let xml = slide_xml(&format!(
+            concat!(
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"8\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+                "<p:spPr/><p:txBody><a:bodyPr/><a:p><a:r>",
+                "<a:rPr u=\"{}\"/><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+            ),
+            val
+        ));
+        let tree = parse(&xml);
+        let mut diags = Vec::new();
+        let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+        let sp = only_shape(&lp);
+        let run = &sp.body.as_ref().expect("body").paragraphs[0].runs[0];
+        let r_pr = run
+            .r_pr
+            .as_ref()
+            .unwrap_or_else(|| panic!("rPr typed for u={val}"));
+        assert_eq!(r_pr.underline, Some(*want), "u={val}");
+    }
+}
+
+/// SPEC-01 §16's own "preserve authored value beats a lossy guess" rule
+/// (the same one `a:xfrm`'s typed attributes already follow): an `a:rPr`
+/// with an unrecognized `@u` value fails its *whole* trial and stays in
+/// the run's bag, verbatim, with an `invalid-value` diagnostic — not a
+/// partially-typed struct with the bad field silently dropped.
+#[test]
+fn run_props_unparseable_attr_falls_back_to_the_run_bag() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"9\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p><a:r>",
+        "<a:rPr u=\"not-a-real-value\" sz=\"1200\"/><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let run = &sp.body.as_ref().expect("body").paragraphs[0].runs[0];
+    assert!(run.r_pr.is_none(), "unparseable rPr does not lift typed");
+    let run_bag = bag_texts(&run.unknown);
+    assert!(
+        run_bag.iter().any(|s| s.contains("not-a-real-value")),
+        "the authored rPr bytes are preserved verbatim: {run_bag:?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| matches!(d, Diagnostic::InvalidValue { .. })),
+        "invalid-value diagnostic recorded: {diags:?}"
+    );
+    assert_emit_identity(&tree, &lp, "unparseable rPr falls back to bag");
+}
+
+/// `Run.r_pr` is `None` (not a synthesized empty value) when the source
+/// simply has no `a:rPr` at all — the same absent-vs-empty discipline
+/// `Shape.sp_pr`'s `xfrm: None` already follows.
+#[test]
+fn run_props_none_when_run_has_no_rpr_at_all() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"10\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>bare</a:t></a:r></a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert!(diags.is_empty());
+    let sp = only_shape(&lp);
+    let run = &sp.body.as_ref().expect("body").paragraphs[0].runs[0];
+    assert!(run.r_pr.is_none());
+    assert_emit_identity(&tree, &lp, "no rPr at all");
+}
+
+/// `a:rPr` lifts the same way on `a:br` and `a:fld` runs as it does on
+/// plain `a:r` runs (all three share one `Run` struct and one content
+/// model row per SPEC-01 §17) — not just wired for the text-run case.
+#[test]
+fn run_props_lifts_on_break_and_field_runs_too() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"11\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p>",
+        "<a:fld id=\"{00000000-0000-0000-0000-000000000000}\" type=\"slidenum\">",
+        "<a:rPr b=\"1\"/><a:t>4</a:t></a:fld>",
+        "<a:br><a:rPr i=\"1\"/></a:br>",
+        "</a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert!(diags.is_empty(), "{diags:?}");
+    let sp = only_shape(&lp);
+    let runs = &sp.body.as_ref().expect("body").paragraphs[0].runs;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs[0].r_pr.as_ref().expect("fld rPr typed").bold,
+        Some(true)
+    );
+    assert_eq!(
+        runs[1].r_pr.as_ref().expect("br rPr typed").italic,
+        Some(true)
+    );
+    assert_emit_identity(&tree, &lp, "rPr on fld/br");
 }
 
 /// SPEC-01 edge row: groups nested past the DFS depth bound stay opaque

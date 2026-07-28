@@ -49,8 +49,8 @@ use crate::capture::{capture_children, CapturedChildren};
 use crate::diag::Diagnostic;
 use crate::object_id::ObjectId;
 use crate::tree::{
-    ChildRef, GroupShape, LiftedPart, Paragraph, PhRef, Picture, PointEl, Run, RunKind, Shape,
-    ShapeNode, ShapeTree, SizeEl, SpPr, TextBody, Xfrm,
+    CapsKind, ChildRef, GroupShape, LiftedPart, Paragraph, PhRef, Picture, PointEl, Run, RunKind,
+    RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SpPr, StrikeKind, TextBody, UnderlineKind, Xfrm,
 };
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 use xenon_xml::text::{attr_value, element_text};
@@ -347,6 +347,53 @@ fn parse_bool(attrs: &[RawAttr], name: &[u8]) -> Option<Option<bool>> {
     })
 }
 
+/// `@u`'s ECMA `ST_TextUnderlineType` lexical space — see
+/// [`crate::tree::UnderlineKind`]'s own doc comment for the "18 vs the
+/// spec table's enum(17)" note.
+fn underline_kind(s: &str) -> Option<UnderlineKind> {
+    Some(match s {
+        "none" => UnderlineKind::None,
+        "words" => UnderlineKind::Words,
+        "sng" => UnderlineKind::Single,
+        "dbl" => UnderlineKind::Double,
+        "heavy" => UnderlineKind::Heavy,
+        "dotted" => UnderlineKind::Dotted,
+        "dottedHeavy" => UnderlineKind::DottedHeavy,
+        "dash" => UnderlineKind::Dash,
+        "dashHeavy" => UnderlineKind::DashHeavy,
+        "dashLong" => UnderlineKind::DashLong,
+        "dashLongHeavy" => UnderlineKind::DashLongHeavy,
+        "dotDash" => UnderlineKind::DotDash,
+        "dotDashHeavy" => UnderlineKind::DotDashHeavy,
+        "dotDotDash" => UnderlineKind::DotDotDash,
+        "dotDotDashHeavy" => UnderlineKind::DotDotDashHeavy,
+        "wavy" => UnderlineKind::Wavy,
+        "wavyHeavy" => UnderlineKind::WavyHeavy,
+        "wavyDbl" => UnderlineKind::WavyDouble,
+        _ => return None,
+    })
+}
+
+/// `@strike`'s ECMA `ST_TextStrikeType` lexical space (3 values).
+fn strike_kind(s: &str) -> Option<StrikeKind> {
+    Some(match s {
+        "noStrike" => StrikeKind::NoStrike,
+        "sngStrike" => StrikeKind::SingleStrike,
+        "dblStrike" => StrikeKind::DoubleStrike,
+        _ => return None,
+    })
+}
+
+/// `@cap`'s ECMA `ST_TextCapsType` lexical space (3 values).
+fn caps_kind(s: &str) -> Option<CapsKind> {
+    Some(match s {
+        "none" => CapsKind::None,
+        "small" => CapsKind::Small,
+        "all" => CapsKind::All,
+        _ => return None,
+    })
+}
+
 /// Attributes not consumed by a typed field, recorded order (B.5
 /// companion rule: the writer emits typed attrs first, then these,
 /// verbatim).
@@ -630,6 +677,114 @@ fn xfrm_attr_fields(tree: &RawTree, node: usize) -> Option<(i32, bool, bool, Vec
     Some((rot, flip_h, flip_v, residual))
 }
 
+/// Trial output of one `a:rPr` candidate's typed *attributes* (SPEC-01
+/// §16 table; no children this slice — see [`RunProps`]'s own doc
+/// comment for what stays in the bag). Bundled in a struct rather than a
+/// 10-tuple purely for readability at the call site.
+struct RunPropsAttrs {
+    sz_centipt: Option<i32>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<UnderlineKind>,
+    strike: Option<StrikeKind>,
+    tracking_centipt: Option<i32>,
+    baseline_pct1000: Option<i32>,
+    caps: Option<CapsKind>,
+    lang: Option<String>,
+    alt_lang: Option<String>,
+    residual: Vec<RawAttr>,
+}
+
+/// Trial + typed attributes of `a:rPr`. Same "preserve authored value
+/// beats a lossy guess" rule [`xfrm_attr_fields`] follows: an
+/// authored-but-unparseable typed attribute (an unrecognized `@u`/
+/// `@strike`/`@cap` value, or a non-numeric `@sz`/`@spc`/`@baseline`/
+/// non-boolean `@b`/`@i`) fails the *whole* `a:rPr` back to its parent's
+/// bag rather than silently dropping just that one attribute. An `a:rPr`
+/// with none of these attributes authored (e.g. a bare `<a:rPr
+/// lang="en-US"/>`) still lifts fine — every field simply reads `None`.
+fn run_props_attr_fields(tree: &RawTree, node: usize) -> Option<RunPropsAttrs> {
+    let (attrs, _) = elem_parts(tree, node)?;
+    let sz_centipt = match parse_num::<i32>(attrs, b"sz") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let bold = match parse_bool(attrs, b"b") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let italic = match parse_bool(attrs, b"i") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let underline = match attr_decoded(attrs, b"u") {
+        None => None,
+        Some(Some(s)) => Some(underline_kind(&s)?),
+        Some(None) => return None,
+    };
+    let strike = match attr_decoded(attrs, b"strike") {
+        None => None,
+        Some(Some(s)) => Some(strike_kind(&s)?),
+        Some(None) => return None,
+    };
+    let tracking_centipt = match parse_num::<i32>(attrs, b"spc") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let baseline_pct1000 = match parse_num::<i32>(attrs, b"baseline") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    let caps = match attr_decoded(attrs, b"cap") {
+        None => None,
+        Some(Some(s)) => Some(caps_kind(&s)?),
+        Some(None) => return None,
+    };
+    let lang = match attr_decoded(attrs, b"lang") {
+        None => None,
+        Some(Some(s)) => Some(s),
+        Some(None) => return None,
+    };
+    let alt_lang = match attr_decoded(attrs, b"altLang") {
+        None => None,
+        Some(Some(s)) => Some(s),
+        Some(None) => return None,
+    };
+    let residual = residual_attrs(
+        attrs,
+        &[
+            b"sz" as &[u8],
+            b"b",
+            b"i",
+            b"u",
+            b"strike",
+            b"spc",
+            b"baseline",
+            b"cap",
+            b"lang",
+            b"altLang",
+        ],
+    );
+    Some(RunPropsAttrs {
+        sz_centipt,
+        bold,
+        italic,
+        underline,
+        strike,
+        tracking_centipt,
+        baseline_pct1000,
+        caps,
+        lang,
+        alt_lang,
+        residual,
+    })
+}
+
 // --------------------------------------------------------------- builders
 
 fn build_xfrm(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Xfrm> {
@@ -754,18 +909,75 @@ fn build_sppr(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> SpPr {
     }
 }
 
+/// Build `a:rPr` (SPEC-01 §16): the typed attribute subset, everything
+/// else (font-family/color/hyperlink children, out-of-subset attributes)
+/// in the bag. `None` only if the trial itself now fails (deterministic
+/// over the same bytes — a genuine drift would be a lift-time bug, same
+/// posture [`build_xfrm`] takes on its own re-trial).
+fn build_run_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<RunProps> {
+    let fields = run_props_attr_fields(tree, at.node)?;
+    let cap = capture_children(tree, at.node, &mut |_, _| false);
+    ctx.note_bag(&cap);
+    Some(RunProps {
+        sz_centipt: fields.sz_centipt,
+        bold: fields.bold,
+        italic: fields.italic,
+        underline: fields.underline,
+        strike: fields.strike,
+        tracking_centipt: fields.tracking_centipt,
+        baseline_pct1000: fields.baseline_pct1000,
+        caps: fields.caps,
+        lang: fields.lang,
+        alt_lang: fields.alt_lang,
+        unknown_attrs: fields.residual,
+        unknown: cap.bag,
+        at,
+    })
+}
+
+/// The run's own `a:rPr` child, if any (`a:r`/`a:br`/`a:fld` all allow
+/// one, always the first child per the ECMA content model) — trial-only,
+/// no construction (mirrors [`cnvpr_id_parses`]'s split from
+/// [`mine_cnvpr`]: the predicate needs a yes/no answer before capture
+/// commits to anything).
+fn run_rpr_node(tree: &RawTree, ns: &NsIndex, run: usize) -> Option<usize> {
+    find_child(tree, ns, run, Family::Dml, b"rPr")
+}
+
 fn build_run(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Run> {
     let (kind, text, t_node) = run_fields(tree, &ctx.ns, at.node)?;
-    let mut claimed = false;
+    let rpr_node = run_rpr_node(tree, &ctx.ns, at.node);
+    let rpr_ok = rpr_node.is_some_and(|n| run_props_attr_fields(tree, n).is_some());
+    if rpr_node.is_some() && !rpr_ok {
+        ctx.invalid_value(format!(
+            "{}: a:rPr with unparseable typed attributes; preserved unknown",
+            ctx.part
+        ));
+    }
+    let mut claimed_t = false;
+    let mut claimed_rpr = false;
     let cap = capture_children(tree, at.node, &mut |_, n| {
-        if claimed || Some(n) != t_node {
-            return false;
+        if !claimed_t && Some(n) == t_node {
+            claimed_t = true;
+            return true;
         }
-        claimed = true;
-        true
+        if rpr_ok && !claimed_rpr && Some(n) == rpr_node {
+            claimed_rpr = true;
+            return true;
+        }
+        false
     });
     ctx.note_bag(&cap);
-    let t = cap.typed.first().map(child_ref);
+    let t = cap
+        .typed
+        .iter()
+        .find(|ct| Some(ct.node) == t_node)
+        .map(child_ref);
+    let r_pr = cap
+        .typed
+        .iter()
+        .find(|ct| Some(ct.node) == rpr_node)
+        .and_then(|ct| build_run_props(tree, ctx, child_ref(ct)));
     let (attrs, _) = elem_parts(tree, at.node)?;
     let typed_attrs: &[&[u8]] = if matches!(kind, RunKind::Field { .. }) {
         &[b"id" as &[u8], b"type"]
@@ -776,6 +988,7 @@ fn build_run(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Run> {
         kind,
         text,
         t,
+        r_pr,
         unknown_attrs: residual_attrs(attrs, typed_attrs),
         unknown: cap.bag,
         at,
