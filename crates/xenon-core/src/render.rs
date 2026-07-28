@@ -11,7 +11,7 @@ use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::Rgba8;
-use xenon_raster::render::{render_scene_png, render_scene_png_with_fills_and_kinds};
+use xenon_raster::render::{render_scene_png, render_scene_png_with_fills_kinds_and_strokes};
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
 
@@ -19,7 +19,9 @@ use xenon_layout::color::ResolvedColor;
 
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::slide_path_kinds;
-use crate::theme::{read_clr_map, read_color_scheme, resolve_slide_fills_with_chain};
+use crate::theme::{
+    read_clr_map, read_color_scheme, resolve_slide_fills_with_chain, resolve_slide_strokes,
+};
 
 /// Relationship-type URI suffixes IO-A1's edges use to find a slide's
 /// layout and a layout's master (both Transitional and Strict URI bases
@@ -264,6 +266,16 @@ pub struct SlideSceneWithFills {
     /// `ellipse` (shapes not listed paint as [`PathKind::Rect`], the
     /// default — see [`crate::shape_kind::slide_path_kinds`]).
     pub kinds: Vec<(ObjectId, PathKind)>,
+    /// `(shape id, resolved line/stroke color)` for every shape whose own
+    /// `p:spPr/a:ln/a:solidFill` or `p:style/a:lnRef` resolved to a
+    /// concrete color ([`crate::theme::resolve_slide_strokes`] — the
+    /// `a:fillRef`/`a:lnRef` sibling mechanism, SPEC-04 LR-A1's combined
+    /// fill/line/effect property category). **No placeholder-chain
+    /// inheritance yet** (documented gap, `crate::theme`'s own module
+    /// docs) — shapes without a resolvable line color of their own are
+    /// simply absent, and the renderer keeps its existing hardcoded-black
+    /// stroke default for them, same as before this field existed.
+    pub strokes: Vec<(ObjectId, ResolvedColor)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -339,10 +351,26 @@ pub fn resolve_slide_scene_with_theme(
 
     let kinds = slide_path_kinds(&lifted.tree);
 
+    let strokes = (|| {
+        let master = master_name.as_deref()?;
+        let clr_map = read_clr_map_for(&package, master, &xml_limits)?;
+        let theme_part = package.part(theme_name.as_deref()?)?;
+        let theme_tree = theme_part.xml(&xml_limits).ok()?;
+        let scheme = read_color_scheme(theme_tree)?;
+        Some(resolve_slide_strokes(
+            &lifted.tree,
+            theme_tree,
+            &clr_map,
+            &scheme,
+        ))
+    })()
+    .unwrap_or_default();
+
     Ok(SlideSceneWithFills {
         scene,
         fills,
         kinds,
+        strokes,
     })
 }
 
@@ -380,21 +408,26 @@ pub fn render_slide_png_with_theme(
         scene,
         fills,
         kinds,
+        strokes,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
-    let fills: Vec<(ObjectId, Rgba8)> = fills
-        .into_iter()
-        .map(|(id, rgb)| {
-            (
-                id,
-                Rgba8 {
-                    r: rgb.r,
-                    g: rgb.g,
-                    b: rgb.b,
-                    a: rgb.a,
-                },
-            )
-        })
-        .collect();
-    render_scene_png_with_fills_and_kinds(&scene, &fills, &kinds)
+    let to_rgba8 = |colors: Vec<(ObjectId, ResolvedColor)>| -> Vec<(ObjectId, Rgba8)> {
+        colors
+            .into_iter()
+            .map(|(id, rgb)| {
+                (
+                    id,
+                    Rgba8 {
+                        r: rgb.r,
+                        g: rgb.g,
+                        b: rgb.b,
+                        a: rgb.a,
+                    },
+                )
+            })
+            .collect()
+    };
+    let fills = to_rgba8(fills);
+    let strokes = to_rgba8(strokes);
+    render_scene_png_with_fills_kinds_and_strokes(&scene, &fills, &kinds, &strokes)
         .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }

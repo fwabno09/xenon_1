@@ -20,7 +20,7 @@ use crate::scene::{build_scene_with_kinds, paint_order, PathKind, SceneNode};
 /// [`render_scene_png_with_fills`] and
 /// [`render_scene_png_with_fills_and_kinds`] for the richer siblings.
 pub fn render_scene_png(resolved: &ResolvedScene) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, &[], &[])
+    render_scene_png_core(resolved, &[], &[], &[])
 }
 
 /// Like [`render_scene_png`], but paints a solid fill under each shape's
@@ -34,7 +34,7 @@ pub fn render_scene_png_with_fills(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, &[])
+    render_scene_png_core(resolved, fills, &[], &[])
 }
 
 /// Like [`render_scene_png_with_fills`], but shapes whose `ObjectId`
@@ -48,13 +48,33 @@ pub fn render_scene_png_with_fills_and_kinds(
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds)
+    render_scene_png_core(resolved, fills, kinds, &[])
+}
+
+/// Like [`render_scene_png_with_fills_and_kinds`], but shapes whose
+/// `ObjectId` appears in `strokes` are outlined in that resolved
+/// `Rgba8` (`a:ln/a:solidFill`/`p:style/a:lnRef`, SPEC-04 LR-A1's
+/// combined fill/line/effect property category) instead of the
+/// hardcoded `Rgba8::BLACK` every shape used before this slice — a
+/// shape absent from `strokes` (no resolvable line color of its own)
+/// keeps the existing black-hairline default exactly as before, so
+/// this is behavior-identical to [`render_scene_png_with_fills_and_kinds`]
+/// whenever `strokes` is empty. Stroke *width* is unaffected (still the
+/// hardcoded 1px hairline; only the color category is resolved here).
+pub fn render_scene_png_with_fills_kinds_and_strokes(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+) -> Result<Vec<u8>, RasterError> {
+    render_scene_png_core(resolved, fills, kinds, strokes)
 }
 
 fn render_scene_png_core(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
 ) -> Result<Vec<u8>, RasterError> {
     let w = px_dimension(resolved.slide_w_emu).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu).ok_or(RasterError::InvalidDimensions)?;
@@ -74,6 +94,10 @@ fn render_scene_png_core(
         };
         let quad = QuadPath { corners };
         let fill = fills.iter().find(|(id, _)| *id == src.id).map(|&(_, f)| f);
+        let stroke = strokes
+            .iter()
+            .find(|(id, _)| *id == src.id)
+            .map_or(Rgba8::BLACK, |&(_, s)| s);
         match kind {
             PathKind::Rect => {
                 // The true (possibly rotated/flipped) quad, not the AABB
@@ -84,7 +108,7 @@ fn render_scene_png_core(
                 if let Some(fill) = fill {
                     backend.fill_quad(&quad, fill);
                 }
-                backend.stroke_quad(&quad, Rgba8::BLACK, 1.0);
+                backend.stroke_quad(&quad, stroke, 1.0);
             }
             PathKind::Ellipse => {
                 // The ellipse inscribed in quad's true parallelogram
@@ -95,7 +119,7 @@ fn render_scene_png_core(
                 if let Some(fill) = fill {
                     backend.fill_quad_ellipse(&quad, fill);
                 }
-                backend.stroke_quad_ellipse(&quad, Rgba8::BLACK, 1.0);
+                backend.stroke_quad_ellipse(&quad, stroke, 1.0);
             }
         }
     }
@@ -266,6 +290,76 @@ mod tests {
             corner_pixel(&ellipse_png),
             [255, 255, 255, 255],
             "the ellipse path leaves the corner outside the inscribed ellipse"
+        );
+    }
+
+    /// A shape's own resolved stroke color (`strokes`) must actually
+    /// paint the outline instead of the hardcoded `Rgba8::BLACK` default
+    /// — sampled on the top edge (never on a fill, since this shape has
+    /// none), so the only way the pixel can be non-white is the stroke.
+    #[test]
+    fn resolved_stroke_color_paints_the_outline_instead_of_the_hardcoded_black_default() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 190_500, // 20px
+            slide_h_emu: 190_500, // 20px
+            shapes: vec![shape("a#1", (0, 0), (190_500, 190_500))],
+            notes: vec![],
+        };
+
+        let default_png = render_scene_png_with_fills_and_kinds(&resolved, &[], &[])
+            .expect("renders with the default black stroke");
+        let red = Rgba8 {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let red_stroke = [(id, red)];
+        let red_png =
+            render_scene_png_with_fills_kinds_and_strokes(&resolved, &[], &[], &red_stroke)
+                .expect("renders with a resolved red stroke");
+
+        // Row 0 (the top edge), column 10 -- a hairline stroke centered
+        // exactly on the canvas boundary is only ~50% covered
+        // (antialiased), so this deliberately does NOT pin an exact
+        // [0,0,0,255]/[255,0,0,255] value (fragile to tiny-skia's AA
+        // internals); it instead asserts the qualitative, backend-
+        // agnostic property that actually discriminates "stroke color
+        // parameter is honored" from "still hardcoded black": the
+        // default render is achromatic (R==G==B, black blended with
+        // white can only ever be gray) while the red-stroke render is
+        // not (its red channel is strictly the largest).
+        let top_edge_pixel = |png_bytes: &[u8]| -> [u8; 4] {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            // Row 0 (the top edge), column 10 -- safely inside the
+            // shape's horizontal span, away from corner AA.
+            let idx = 10 * 4;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+
+        let default_px = top_edge_pixel(&default_png);
+        let red_px = top_edge_pixel(&red_png);
+        assert_ne!(
+            default_px,
+            [255, 255, 255, 255],
+            "the hairline stroke must actually darken the top edge"
+        );
+        assert_eq!(
+            (default_px[0], default_px[1], default_px[2]),
+            (default_px[0], default_px[0], default_px[0]),
+            "black over white is achromatic: R==G==B, {default_px:?}"
+        );
+        assert!(
+            red_px[0] > red_px[1] && red_px[0] > red_px[2],
+            "a resolved red stroke entry must tint the outline red, got {red_px:?}"
+        );
+        assert_ne!(
+            default_px, red_px,
+            "the resolved stroke color must actually change the painted pixel"
         );
     }
 }

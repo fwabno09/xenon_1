@@ -4,7 +4,7 @@
 //! a:sysClr,a:prstClr}`), and now the full LR-A2 color-*transform*
 //! pipeline (`a:alpha`/`a:alphaMod`/`a:alphaOff`/`a:tint`/`a:shade`/
 //! `a:lumMod`/`a:lumOff`/`a:satMod`/`a:hueMod`) via [`xenon_layout::color`]
-//! — this module's job is finding *which* base color and *which* ordered
+//! â€” this module's job is finding *which* base color and *which* ordered
 //! transform chain a shape's XML declares (raw-XML/string reading, this
 //! crate's established stopgap posture); the transform *math* itself is
 //! `xenon-layout::color::apply_color_transforms`, a pure function with no
@@ -13,13 +13,13 @@
 //!
 //! **Recorded scope note (same posture as [`crate::presentation`]):**
 //! none of `a:clrScheme`, `p:clrMap`, or `a:solidFill` are in
-//! `xenon-model`'s P0 typed subset — theme parts aren't lifted at all,
+//! `xenon-model`'s P0 typed subset â€” theme parts aren't lifted at all,
 //! and a shape's `p:spPr` fill/line properties stay in its `UnknownBag`.
 //! This module reads them directly: the theme/clrMap readers walk raw
 //! XML (same pattern as [`crate::presentation::slide_size_emu`]); the
 //! fill reader scans a shape's already-captured `p:spPr` `UnknownBag`
 //! entries for the one whose local element name is `solidFill`, rather
-//! than re-parsing the part's XML a second time — the bag already holds
+//! than re-parsing the part's XML a second time â€” the bag already holds
 //! that exact byte span verbatim (IO-REQ-25). A future `xenon-model`
 //! ticket that properly types these (theme lift, `a:ln`/fill attribute-
 //! lift tables) should retire this module's raw-XML half in favor of
@@ -29,25 +29,25 @@
 //!
 //! **Also reads `p:style/a:fillRef`** (the style-matrix reference most
 //! real-world shapes actually use, rather than a direct
-//! `p:spPr/a:solidFill` — [`shape_style_fill_ref`] +
+//! `p:spPr/a:solidFill` â€” [`shape_style_fill_ref`] +
 //! [`fill_style_slot_is_phclr_solid`] + [`resolve_shape_fill_full`]):
 //! only the common "plain `phClr` solid fill" style-list-entry shape is
 //! resolved; a gradient/pattern entry, or a non-`phClr` color inside the
 //! entry, is deliberately left unresolved (recorded as present but
 //! unsupported, not silently treated as no-fill). The `a:fillRef`'s own
 //! transform-child ops (e.g. `<a:fillRef idx="2"><a:schemeClr
-//! val="accent1"><a:shade val="50000"/></a:schemeClr></a:fillRef>` — a
+//! val="accent1"><a:shade val="50000"/></a:schemeClr></a:fillRef>` â€” a
 //! pattern real POI/PowerPoint-authored decks use routinely) are read
 //! and applied; the *style-list entry's own* transform ops on its
 //! `phClr` placeholder (inside `a:fmtScheme/a:fillStyleLst`, if any) are
-//! not composed in — a documented, narrower gap than the fillRef case,
+//! not composed in â€” a documented, narrower gap than the fillRef case,
 //! since combining both is the single most intricate corner of
 //! DrawingML's style-matrix color system and out of this slice's brief.
 //!
 //! **Fill *inheritance* through the placeholder chain**
 //! ([`resolve_slide_fills_with_chain`]): a shape with a `p:ph` link and no
 //! own fill (direct or style-referenced) resolves the matching layout,
-//! then master, placeholder's own fill instead of "no fill" — LR-A1 step
+//! then master, placeholder's own fill instead of "no fill" â€” LR-A1 step
 //! 3's fill/style property category, the same matching/level-walk rule
 //! the geometry category already uses
 //! ([`xenon_layout::placeholder::resolve_placeholder_property`], reused
@@ -55,17 +55,40 @@
 //! kept unchanged alongside it, same coexistence as
 //! `xenon_layout::scene::resolve_scene`/`resolve_scene_with_chain`.
 //!
+//! **Also reads line/stroke color** ([`shape_line_solid_fill`] +
+//! [`shape_style_line_ref`] + [`line_style_slot_is_phclr_solid`] +
+//! [`resolve_shape_line_color_full`]): `a:lnRef`'s the exact sibling
+//! mechanism to `a:fillRef` (SPEC-04 LR-A1's combined "fill/line/effect"
+//! property category, LR-REQ-20's "style refs into
+//! Fill/Line/EffectStyleLists"), so this reuses the identical
+//! `color_ref_in`/`apply_color_transforms` machinery: a shape's own
+//! direct `p:spPr/a:ln/a:solidFill` wins if present; otherwise
+//! `p:style/a:lnRef` resolves through the theme's `a:lnStyleLst` when
+//! that slot is a plain `phClr` solid fill (same restriction as the fill
+//! case â€” a gradient/pattern line fill, or a non-`phClr` color, is
+//! recorded as present but unsupported). **Narrower than the fill case,
+//! documented gap**: [`resolve_slide_strokes`] has no placeholder-chain
+//! **inheritance** sibling yet (the fill category's own
+//! `resolve_slide_fills_with_chain`, seventeenth run) â€” a placeholder
+//! shape with no line color of its own does not yet inherit its layout/
+//! master placeholder's line color; a future ticket could add that the
+//! same way, reusing `xenon_layout::placeholder::
+//! resolve_placeholder_property` again.
+//!
 //! **Deliberately out of scope**: `clrMapOvr` (a slide/layout override of
-//! the master's `p:clrMap` — this module always resolves through the
+//! the master's `p:clrMap` â€” this module always resolves through the
 //! master's map); gradient/pattern/picture fills (`a:gradFill`/
-//! `a:pattFill`/`a:blipFill` — only `a:solidFill` is read; `a:noFill` and
-//! anything else resolve to "no fill", same as absent); `a:lnRef`
-//! (line/stroke color — only `a:fillRef` is read); of LR-A2/App K B.7's
+//! `a:pattFill`/`a:blipFill` â€” only `a:solidFill` is read; `a:noFill` and
+//! anything else resolve to "no fill", same as absent); `a:ln`'s own
+//! non-color properties (`@w` width, `cap`, `cmpd`, dash pattern, arrow
+//! heads â€” only the stroke *color* is resolved; the raster stroke width
+//! stays the existing hardcoded 1px hairline default regardless); of
+//! LR-A2/App K B.7's
 //! nine documented color-transform ops, all nine are read and applied
-//! ([`xenon_layout::color::ColorTransformOp`]) — but a transform-child
+//! ([`xenon_layout::color::ColorTransformOp`]) â€” but a transform-child
 //! element outside that documented nine (`a:satOff`, `a:hueOff`,
 //! `a:gamma`, `a:invGamma`, `a:comp`, `a:gray`, `a:red`/`a:redMod`/
-//! `a:redOff` and the green/blue equivalents — real ECMA-376 elements,
+//! `a:redOff` and the green/blue equivalents â€” real ECMA-376 elements,
 //! just outside v0.1's documented math) is silently skipped by
 //! [`color_transform_ops`], not diagnosed: a documented scope gap, not a
 //! parse failure.
@@ -77,7 +100,7 @@ use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
-/// One resolved sRGB *base* color, 8 bits per channel, no alpha — this is
+/// One resolved sRGB *base* color, 8 bits per channel, no alpha â€” this is
 /// the theme-scheme/clrMap swatch representation (`a:clrScheme` rows,
 /// `a:srgbClr`/`a:sysClr@lastClr` direct values); it is *not* the type a
 /// fully color-transform-resolved shape fill produces (that is
@@ -95,7 +118,7 @@ pub struct Rgb {
 
 /// `a:clrScheme`'s twelve named slots, in ECMA-376 order (`a:dk1`
 /// through `a:folHlink`). A slot is `None` when the theme's row for it
-/// is missing or unparseable — a malformed theme degrades that slot to
+/// is missing or unparseable â€” a malformed theme degrades that slot to
 /// unresolvable, not a fabricated color.
 const SCHEME_SLOTS: [&str; 12] = [
     "dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6",
@@ -110,7 +133,7 @@ pub struct ColorScheme {
 
 impl ColorScheme {
     /// The resolved color for a direct scheme slot name (`"dk1"`,
-    /// `"accent3"`, …). `None` for an unknown name or an unparsed slot.
+    /// `"accent3"`, â€¦). `None` for an unknown name or an unparsed slot.
     #[must_use]
     pub fn slot(&self, name: &str) -> Option<Rgb> {
         SCHEME_SLOTS
@@ -133,7 +156,7 @@ pub struct ClrMap {
 }
 
 impl ClrMap {
-    /// The scheme slot name `position` (`"bg1"`, `"tx2"`, …) maps to.
+    /// The scheme slot name `position` (`"bg1"`, `"tx2"`, â€¦) maps to.
     #[must_use]
     pub fn resolve(&self, position: &str) -> Option<&'static str> {
         CLR_MAP_POSITIONS
@@ -143,9 +166,9 @@ impl ClrMap {
     }
 }
 
-/// Resolve an `a:schemeClr@val` name (either a mapped name — `bg1`/`tx1`/
-/// `bg2`/`tx2` — or a direct scheme slot name) to its color, per
-/// [`ClrMap`] then [`ColorScheme`]. `"phClr"` (placeholder color — only
+/// Resolve an `a:schemeClr@val` name (either a mapped name â€” `bg1`/`tx1`/
+/// `bg2`/`tx2` â€” or a direct scheme slot name) to its color, per
+/// [`ClrMap`] then [`ColorScheme`]. `"phClr"` (placeholder color â€” only
 /// meaningful inside a `fmtScheme` style reference, never on a shape's
 /// own `p:spPr`) and any other unrecognized name resolve to `None`.
 #[must_use]
@@ -165,8 +188,8 @@ pub fn resolve_scheme_color_name(
 
 /// Read `a:clrScheme`'s twelve rows from a parsed theme part
 /// (`a:theme/a:themeElements/a:clrScheme`). Each row is either
-/// `a:srgbClr val="RRGGBB"` (used directly) or `a:sysClr val="…"
-/// lastClr="RRGGBB"` (the `lastClr` fallback — this slice has no live
+/// `a:srgbClr val="RRGGBB"` (used directly) or `a:sysClr val="â€¦"
+/// lastClr="RRGGBB"` (the `lastClr` fallback â€” this slice has no live
 /// system color source, same posture as every other headless-engine
 /// reader of `sysClr`).
 #[must_use]
@@ -200,7 +223,7 @@ pub fn read_color_scheme(theme_tree: &RawTree) -> Option<ColorScheme> {
 
 /// Read `p:clrMap`'s twelve attributes from a parsed slide master part's
 /// root (`p:sldMaster@clrMap` is actually a `<p:clrMap .../>` child
-/// element per ECMA-376, not attributes on the root — read accordingly).
+/// element per ECMA-376, not attributes on the root â€” read accordingly).
 #[must_use]
 pub fn read_clr_map(master_tree: &RawTree) -> Option<ClrMap> {
     let clr_map_node = find_first_by_local_name(master_tree, master_tree.root_index(), b"clrMap")?;
@@ -227,12 +250,12 @@ pub fn read_clr_map(master_tree: &RawTree) -> Option<ClrMap> {
 /// child) declares as its *base* color, unresolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FillColorRef {
-    /// `a:schemeClr@val` — resolve via [`resolve_scheme_color_name`].
+    /// `a:schemeClr@val` â€” resolve via [`resolve_scheme_color_name`].
     Scheme(String),
     /// `a:srgbClr@val`, or an already-resolved `a:sysClr@lastClr`/
     /// `a:prstClr@val` (LR-A2: sysClr resolves via its `lastClr`
-    /// fallback — no live system-color source; prstClr resolves via
-    /// [`preset_color_rgb`]'s table) — already a concrete color either
+    /// fallback â€” no live system-color source; prstClr resolves via
+    /// [`preset_color_rgb`]'s table) â€” already a concrete color either
     /// way.
     Srgb(Rgb),
 }
@@ -265,12 +288,12 @@ pub fn shape_solid_fill(sp_pr_bag: &UnknownBag) -> Option<FillRef> {
 }
 
 /// Find the first recognized color-base element (`a:schemeClr`/
-/// `a:srgbClr`/`a:sysClr`/`a:prstClr`, checked in that order — only one
+/// `a:srgbClr`/`a:sysClr`/`a:prstClr`, checked in that order â€” only one
 /// is ever present per ECMA's `EG_ColorChoice` choice group) anywhere in
 /// `text`, and build its [`FillRef`]: the base color plus its ordered
 /// transform-child ops ([`color_transform_ops`]). Shared by
 /// [`shape_solid_fill`] (scans a `p:spPr/a:solidFill`'s bytes) and
-/// [`shape_style_fill_ref`] (scans an `a:fillRef`'s bytes) — the same
+/// [`shape_style_fill_ref`] (scans an `a:fillRef`'s bytes) â€” the same
 /// color-choice grammar appears in both places.
 fn color_ref_in(text: &str) -> Option<FillRef> {
     for tag in ["schemeClr", "srgbClr", "sysClr", "prstClr"] {
@@ -295,7 +318,7 @@ fn color_ref_in(text: &str) -> Option<FillRef> {
         };
         let Some(base) = base else {
             // Recognized color-element tag but an unparseable/absent
-            // `val` (or `lastClr`) — an anomaly, not a different color
+            // `val` (or `lastClr`) â€” an anomaly, not a different color
             // kind; keep scanning in case a later tag in the priority
             // list also matches (shouldn't happen in conformant XML, but
             // degrading to "unresolved" rather than panicking either way).
@@ -312,7 +335,7 @@ fn color_ref_in(text: &str) -> Option<FillRef> {
 /// <a:lumMod val="60000"/></a:schemeClr>`) for its direct transform-
 /// element children, in document order, mapping the nine LR-A2 op names
 /// to [`ColorTransformOp`]. A child element outside that documented nine
-/// (`a:satOff`, `a:hueOff`, `a:gamma`, …) is skipped, not diagnosed — see
+/// (`a:satOff`, `a:hueOff`, `a:gamma`, â€¦) is skipped, not diagnosed â€” see
 /// the module docs' scope note. Self-closing color elements (no
 /// children at all, e.g. `<a:srgbClr val="FF0000"/>`) return empty.
 fn color_transform_ops(text: &str, tag_start: usize, tag_end: usize) -> Vec<ColorTransformOp> {
@@ -399,7 +422,7 @@ pub fn resolve_shape_fill(
 }
 
 /// A shape's `p:style/a:fillRef`: the style-matrix index it points at
-/// (0 = "no fill", per the matrix convention — App K/SPEC-04's style-
+/// (0 = "no fill", per the matrix convention â€” App K/SPEC-04's style-
 /// reference recipe) plus the color reference (base + transform chain)
 /// declared as its own child (the value that substitutes for `phClr` in
 /// the theme's list entry).
@@ -412,7 +435,7 @@ pub struct StyleFillRef {
 }
 
 /// Scan a shape's *own* [`UnknownBag`] (`p:sp`'s children, not
-/// `p:spPr`'s — `p:style` is `p:spPr`'s sibling, not its child) for
+/// `p:spPr`'s â€” `p:style` is `p:spPr`'s sibling, not its child) for
 /// `p:style/a:fillRef` and extract its index + color reference.
 #[must_use]
 pub fn shape_style_fill_ref(shape_bag: &UnknownBag) -> Option<StyleFillRef> {
@@ -431,12 +454,12 @@ pub fn shape_style_fill_ref(shape_bag: &UnknownBag) -> Option<StyleFillRef> {
 }
 
 /// Is `a:fmtScheme/a:fillStyleLst`'s `idx`-th entry (1-based, ECMA's
-/// convention — `idx == 0` always means "no fill" and is never looked
+/// convention â€” `idx == 0` always means "no fill" and is never looked
 /// up here) a plain solid fill whose color is `a:schemeClr val="phClr"`
-/// — the only list-entry shape this slice resolves. Gradient/pattern
+/// â€” the only list-entry shape this slice resolves. Gradient/pattern
 /// fills, or a non-`phClr` color, are recorded as present but
 /// unsupported (this function returns `false` for them too, same as
-/// "no such slot" — callers that need to tell "unsupported" apart from
+/// "no such slot" â€” callers that need to tell "unsupported" apart from
 /// "absent" would need a richer return type; this slice does not).
 #[must_use]
 pub fn fill_style_slot_is_phclr_solid(theme_tree: &RawTree, idx: u32) -> bool {
@@ -452,7 +475,7 @@ pub fn fill_style_slot_is_phclr_solid(theme_tree: &RawTree, idx: u32) -> bool {
         return false;
     };
     // `children` includes whitespace text nodes between elements (and any
-    // comments/PIs) — index into *element* children only, matching the
+    // comments/PIs) â€” index into *element* children only, matching the
     // 1-based ECMA style-matrix position, not the raw child-node list.
     let element_children: Vec<usize> = children
         .iter()
@@ -515,9 +538,207 @@ pub fn resolve_shape_fill_full(
     ))
 }
 
+// --------------------------------------------------------------- line color
+// (`a:lnRef`, `a:fillRef`'s style-matrix sibling â€” see the module docs'
+// "Also reads line/stroke color" section)
+
+/// A shape's `p:style/a:lnRef`: the style-matrix index it points at (0 =
+/// "no line", same convention as `a:fillRef`) plus the color reference
+/// (base + transform chain) declared as its own child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleLineRef {
+    /// `a:lnRef@idx`.
+    pub idx: u32,
+    /// The color `a:lnRef`'s own child declares.
+    pub fill: FillRef,
+}
+
+/// Scan a shape's own `p:spPr` [`UnknownBag`] for its `a:ln` child (if
+/// any) and extract the line color it declares directly
+/// (`a:ln/a:solidFill/{a:schemeClr,a:srgbClr,a:sysClr,a:prstClr}`) via
+/// [`color_ref_in`], same grammar as [`shape_solid_fill`]'s
+/// `a:solidFill` reading â€” `a:ln` is a distinct bag entry (`p:spPr`'s
+/// child, sibling to the shape's own top-level `a:solidFill`), never
+/// confused with it. `None` when there is no `a:ln` entry, or the `a:ln`
+/// has no recognized color child (e.g. `a:noFill`, or no fill element at
+/// all â€” both correctly unresolved, not a fabricated color).
+#[must_use]
+pub fn shape_line_solid_fill(sp_pr_bag: &UnknownBag) -> Option<FillRef> {
+    let ln_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(ln_bytes).ok()?;
+    color_ref_in(text)
+}
+
+/// Scan a shape's *own* [`UnknownBag`] (`p:style`'s bytes, same source as
+/// [`shape_style_fill_ref`]) for `p:style/a:lnRef` and extract its index
+/// + color reference.
+#[must_use]
+pub fn shape_style_line_ref(shape_bag: &UnknownBag) -> Option<StyleLineRef> {
+    let style_bytes = shape_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"style".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(style_bytes).ok()?;
+    let ln_ref_start = find_tag_start(text, "lnRef")?;
+    let idx: u32 = extract_own_attr(text, ln_ref_start, "idx").and_then(|s| s.parse().ok())?;
+    let ln_ref_end = find_tag_close(text, ln_ref_start, "lnRef")?;
+    let ln_ref_text = &text[ln_ref_start..ln_ref_end];
+    let fill = color_ref_in(ln_ref_text)?;
+    Some(StyleLineRef { idx, fill })
+}
+
+/// Is `a:fmtScheme/a:lnStyleLst`'s `idx`-th entry (1-based, same
+/// convention as [`fill_style_slot_is_phclr_solid`]) an `a:ln` whose own
+/// `a:solidFill` child is a plain `<a:schemeClr val="phClr"/>` â€” the only
+/// line-style-list shape this slice resolves. Unlike `a:fillStyleLst`
+/// (whose entries *are* the fill elements directly), `a:lnStyleLst`'s
+/// entries are `a:ln` elements one level further in (width/cap/dash
+/// properties plus a nested `a:solidFill`), so this looks one level
+/// deeper than the fill version before checking the same `phClr`
+/// condition.
+#[must_use]
+pub fn line_style_slot_is_phclr_solid(theme_tree: &RawTree, idx: u32) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    let Some(list_node) =
+        find_first_by_local_name(theme_tree, theme_tree.root_index(), b"lnStyleLst")
+    else {
+        return false;
+    };
+    let RawKind::Element { children, .. } = &theme_tree.node(list_node).kind else {
+        return false;
+    };
+    let element_children: Vec<usize> = children
+        .iter()
+        .copied()
+        .filter(|&c| matches!(theme_tree.node(c).kind, RawKind::Element { .. }))
+        .collect();
+    let Some(&entry) = element_children.get((idx - 1) as usize) else {
+        return false;
+    };
+    let RawKind::Element {
+        name,
+        children: ln_children,
+        ..
+    } = &theme_tree.node(entry).kind
+    else {
+        return false;
+    };
+    if local_tag(name) != b"ln" {
+        return false; // not even a line-style entry (shouldn't happen in conformant XML)
+    }
+    let Some(&solid_fill) = ln_children.iter().find(|&&c| {
+        matches!(&theme_tree.node(c).kind, RawKind::Element { name, .. } if local_tag(name) == b"solidFill")
+    }) else {
+        return false; // gradFill/noFill/pattFill (or no fill at all): not resolved by this slice
+    };
+    let RawKind::Element {
+        children: solid_fill_children,
+        ..
+    } = &theme_tree.node(solid_fill).kind
+    else {
+        return false;
+    };
+    solid_fill_children.iter().any(|&c| {
+        let RawKind::Element {
+            name: color_name,
+            attrs,
+            ..
+        } = &theme_tree.node(c).kind
+        else {
+            return false;
+        };
+        local_tag(color_name) == b"schemeClr"
+            && attrs
+                .iter()
+                .any(|a| a.name.as_slice() == b"val" && a.value_raw == b"phClr")
+    })
+}
+
+/// Fully resolve a shape's line/stroke color: its own `p:spPr/a:ln/
+/// a:solidFill` first (direct properties win over style references,
+/// same ECMA precedence as the fill category), falling back to
+/// `p:style/a:lnRef` when the referenced style-matrix slot is a plain
+/// `phClr` solid fill ([`line_style_slot_is_phclr_solid`]).
+#[must_use]
+pub fn resolve_shape_line_color_full(
+    shape_bag: &UnknownBag,
+    sp_pr_bag: &UnknownBag,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    if let Some(FillRef { base, transforms }) = shape_line_solid_fill(sp_pr_bag) {
+        let rgb = resolve_fill_color_ref(&base, clr_map, scheme)?;
+        return Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms));
+    }
+    let style_ref = shape_style_line_ref(shape_bag)?;
+    if !line_style_slot_is_phclr_solid(theme_tree, style_ref.idx) {
+        return None;
+    }
+    let rgb = resolve_fill_color_ref(&style_ref.fill.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &style_ref.fill.transforms,
+    ))
+}
+
+/// Every shape's (id, resolved line/stroke color) pair in `tree` that
+/// resolves to a color, own `a:ln/a:solidFill` first then `p:style/
+/// a:lnRef` ([`resolve_shape_line_color_full`]) â€” descends into groups,
+/// same posture as [`resolve_slide_fills`]. **No placeholder-chain
+/// inheritance yet** (see the module docs' documented gap) â€” a
+/// placeholder shape with no line color of its own is simply absent here,
+/// never falling back to its layout/master placeholder's line color.
+#[must_use]
+pub fn resolve_slide_strokes(
+    tree: &ShapeTree,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedColor)> {
+    let mut out = Vec::new();
+    collect_strokes(&tree.shapes, theme_tree, clr_map, scheme, &mut out);
+    out
+}
+
+fn collect_strokes(
+    nodes: &[ShapeNode],
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedColor)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) => {
+                if let Some(sp_pr) = &s.sp_pr {
+                    if let Some(rgb) = resolve_shape_line_color_full(
+                        &s.unknown,
+                        &sp_pr.unknown,
+                        theme_tree,
+                        clr_map,
+                        scheme,
+                    ) {
+                        out.push((s.id, rgb));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_strokes(&g.children, theme_tree, clr_map, scheme, out),
+            ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
 /// Every shape's (id, resolved fill) pair in `tree` that resolves to a
 /// color, own `a:solidFill` first then `p:style/a:fillRef`
-/// ([`resolve_shape_fill_full`]) — descends into groups (their own fill,
+/// ([`resolve_shape_fill_full`]) â€” descends into groups (their own fill,
 /// if any, is themselves resolved the same way; nested shapes are not
 /// tinted by an ancestor group's fill, ECMA has no such inheritance).
 #[must_use]
@@ -561,27 +782,27 @@ fn collect_fills(
 }
 
 /// Like [`resolve_slide_fills`], but with fill **inheritance** through the
-/// placeholder chain — LR-A1 step 3's fill/style property category, the
+/// placeholder chain â€” LR-A1 step 3's fill/style property category, the
 /// natural next step once geometry already inherited
 /// ([`xenon_layout::scene::resolve_scene_with_chain`]): a shape with a
 /// `p:ph` link and no fill of its own (neither a direct
 /// `p:spPr/a:solidFill` nor a resolvable `p:style/a:fillRef`,
 /// [`resolve_shape_fill_full`]) looks up the matching placeholder in
 /// `layout_tree`, then `master_tree`
-/// ([`xenon_layout::placeholder::resolve_placeholder_property`] — the
+/// ([`xenon_layout::placeholder::resolve_placeholder_property`] â€” the
 /// *exact* LR-REQ-23 matching/level-walk the geometry category's own
 /// `resolve_placeholder_xfrm` uses, reused here rather than a second,
 /// parallel lookup; this module supplies its own per-shape fill-resolution
-/// closure since that logic — and the theme/clrMap it needs — is this
+/// closure since that logic â€” and the theme/clrMap it needs â€” is this
 /// crate's, not `xenon-layout`'s, to know), and resolves *that*
 /// placeholder shape's own fill instead. "First explicit value along
-/// slide→layout→master wins" (LR-A1 step 3), same rule the geometry
+/// slideâ†’layoutâ†’master wins" (LR-A1 step 3), same rule the geometry
 /// category already follows.
 ///
 /// **Scope note, same posture as the geometry category's own chain
 /// resolution**: placeholders are only ever direct `p:spTree` children
 /// (never nested inside a `p:grpSp`), so a shape's `p:ph` link is matched
-/// only against `layout_tree`/`master_tree`'s top-level shapes — regardless
+/// only against `layout_tree`/`master_tree`'s top-level shapes â€” regardless
 /// of how deeply the querying shape is itself nested inside slide-side
 /// groups (mirrors `xenon_layout::scene::resolve_scene_with_chain`'s
 /// identical posture for geometry).
@@ -708,7 +929,7 @@ fn local_tag(name: &[u8]) -> &[u8] {
     }
 }
 
-/// `<a:srgbClr val="RRGGBB"/>` -> its RGB; `<a:sysClr val="…"
+/// `<a:srgbClr val="RRGGBB"/>` -> its RGB; `<a:sysClr val="â€¦"
 /// lastClr="RRGGBB"/>` -> its `lastClr` RGB; anything else -> `None`.
 fn color_element_rgb(tree: &RawTree, node: usize) -> Option<Rgb> {
     let RawKind::Element { name, attrs, .. } = &tree.node(node).kind else {
@@ -1151,7 +1372,7 @@ fn preset_color_rgb(name: &str) -> Option<Rgb> {
         .map(|&(_, rgb)| rgb)
 }
 
-/// The local (prefix-stripped) element name of one `<tag …>`-starting
+/// The local (prefix-stripped) element name of one `<tag â€¦>`-starting
 /// byte span, or `None` if `bytes` does not start with a `<` tag open.
 fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
     let rest = bytes.strip_prefix(b"<")?;
@@ -1181,7 +1402,7 @@ fn find_tag_start(text: &str, tag: &str) -> Option<usize> {
 }
 
 /// The value of `attr` on the *opening* tag starting at `tag_start`
-/// (as returned by [`find_tag_start`]) — an attribute on the tag itself,
+/// (as returned by [`find_tag_start`]) â€” an attribute on the tag itself,
 /// never one belonging to a descendant.
 fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> {
     let attrs_end = text[tag_start..].find(['>', '/'])? + tag_start;
@@ -1194,7 +1415,7 @@ fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> 
 }
 
 /// The byte offset just past the matching close of the tag opened at
-/// `tag_start` (self-closing `<tag .../>`, or the paired `</…tag>` —
+/// `tag_start` (self-closing `<tag .../>`, or the paired `</â€¦tag>` â€”
 /// prefix-agnostic, same as [`find_tag_start`]). Assumes `tag` does not
 /// nest inside itself (true for every leaf ref element this module
 /// reads: `a:fillRef`/`a:lnRef`/etc. never contain another of the same
@@ -1540,7 +1761,10 @@ mod tests {
         <a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"/></a:gs></a:gsLst></a:gradFill>
         <a:solidFill><a:schemeClr val="accent3"/></a:solidFill>
       </a:fillStyleLst>
-      <a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>
+      <a:lnStyleLst>
+        <a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+        <a:ln w="12700"><a:solidFill><a:schemeClr val="accent3"/></a:solidFill></a:ln>
+      </a:lnStyleLst>
     </a:fmtScheme>
   </a:themeElements>
 </a:theme>"#;
@@ -1721,6 +1945,258 @@ mod tests {
         assert_eq!(
             resolve_shape_fill_full(&no_fill_bag, &empty_sp_pr, &theme, &map, &scheme),
             None
+        );
+    }
+
+    // ---- a:ln/a:solidFill (direct line color) --------------------------
+
+    #[test]
+    fn shape_line_solid_fill_reads_the_lns_own_color() {
+        let bag = bag_with(br#"<a:ln><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:ln>"#);
+        assert_eq!(
+            shape_line_solid_fill(&bag),
+            Some(FillRef {
+                base: FillColorRef::Srgb(Rgb { r: 0, g: 255, b: 0 }),
+                transforms: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn shape_line_solid_fill_ignores_the_shapes_own_top_level_fill() {
+        // A top-level a:solidFill entry (the *shape's* fill, not the
+        // line's) must never be mistaken for a:ln's color -- the mirror
+        // image of shape_solid_fill_ignores_unrelated_bag_entries.
+        let bag = bag_with(br#"<a:solidFill><a:srgbClr val="FF00FF"/></a:solidFill>"#);
+        assert_eq!(shape_line_solid_fill(&bag), None);
+    }
+
+    #[test]
+    fn shape_line_solid_fill_none_for_nofill_or_absent_ln() {
+        assert_eq!(shape_line_solid_fill(&UnknownBag::new()), None);
+        let no_fill_bag = bag_with(br#"<a:ln><a:noFill/></a:ln>"#);
+        assert_eq!(shape_line_solid_fill(&no_fill_bag), None);
+    }
+
+    // ---- p:style/a:lnRef (style-matrix line-color resolution) ----------
+
+    #[test]
+    fn line_style_slot_is_phclr_solid_true_for_a_plain_phclr_entry() {
+        let tree = fmt_scheme_theme_tree();
+        assert!(line_style_slot_is_phclr_solid(&tree, 1)); // slot 1: ln/solidFill/phClr
+    }
+
+    #[test]
+    fn line_style_slot_is_phclr_solid_false_for_a_non_phclr_entry() {
+        let tree = fmt_scheme_theme_tree();
+        assert!(!line_style_slot_is_phclr_solid(&tree, 2)); // slot 2: ln/solidFill/accent3
+    }
+
+    #[test]
+    fn line_style_slot_is_phclr_solid_false_for_idx_zero_and_out_of_range() {
+        let tree = fmt_scheme_theme_tree();
+        assert!(!line_style_slot_is_phclr_solid(&tree, 0)); // 0 = "no line" by convention
+        assert!(!line_style_slot_is_phclr_solid(&tree, 99));
+    }
+
+    #[test]
+    fn shape_style_line_ref_reads_idx_and_its_own_transform_chain() {
+        // The real p:style block this run found in Test_Examples/pptx/
+        // poi_shapes.pptx (verbatim, see render_e2e.rs's real-file test).
+        let bag = bag_with(
+            br#"<p:style><a:lnRef idx="2"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let style_ref = shape_style_line_ref(&bag).expect("lnRef found");
+        assert_eq!(style_ref.idx, 2);
+        assert_eq!(
+            style_ref.fill,
+            FillRef {
+                base: FillColorRef::Scheme("accent1".to_string()),
+                transforms: vec![ColorTransformOp::Shade(50_000)],
+            }
+        );
+    }
+
+    #[test]
+    fn shape_style_line_ref_none_without_a_style_element() {
+        let bag = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(shape_style_line_ref(&bag), None);
+    }
+
+    #[test]
+    fn resolve_shape_line_color_full_prefers_direct_ln_over_style_ref() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></p:style>"#,
+        );
+        let sp_pr_bag =
+            bag_with(br#"<a:ln><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:ln>"#);
+        assert_eq!(
+            resolve_shape_line_color_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme),
+            Some(ResolvedColor {
+                r: 0,
+                g: 255,
+                b: 0,
+                a: 255
+            }),
+            "the shape's own direct a:ln solidFill must win over the style reference"
+        );
+    }
+
+    #[test]
+    fn resolve_shape_line_color_full_falls_back_to_lnref_via_phclr_slot() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4, mapped identity
+        let theme = fmt_scheme_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></p:style>"#,
+        );
+        let empty_sp_pr = UnknownBag::new();
+        assert_eq!(
+            resolve_shape_line_color_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme),
+            Some(ResolvedColor {
+                r: 0x44,
+                g: 0x72,
+                b: 0xC4,
+                a: 255
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_shape_line_color_full_applies_the_lnrefs_own_transform_chain() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4, mapped identity
+        let theme = fmt_scheme_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:lnRef idx="1"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:lnRef></p:style>"#,
+        );
+        let empty_sp_pr = UnknownBag::new();
+        let resolved =
+            resolve_shape_line_color_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme)
+                .expect("resolves");
+        let expected =
+            apply_color_transforms((0x44, 0x72, 0xC4), &[ColorTransformOp::Shade(50_000)]);
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (expected.r, expected.g, expected.b)
+        );
+    }
+
+    #[test]
+    fn resolve_shape_line_color_full_none_when_style_slot_is_unsupported_or_no_line() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        let empty_sp_pr = UnknownBag::new();
+
+        // idx=2 is a non-phClr (accent3) slot -- present but unsupported.
+        let non_phclr_bag = bag_with(
+            br#"<p:style><a:lnRef idx="2"><a:schemeClr val="accent1"/></a:lnRef></p:style>"#,
+        );
+        assert_eq!(
+            resolve_shape_line_color_full(&non_phclr_bag, &empty_sp_pr, &theme, &map, &scheme),
+            None
+        );
+
+        // idx=0 is the "no line" marker.
+        let no_line_bag = bag_with(
+            br#"<p:style><a:lnRef idx="0"><a:schemeClr val="accent1"/></a:lnRef></p:style>"#,
+        );
+        assert_eq!(
+            resolve_shape_line_color_full(&no_line_bag, &empty_sp_pr, &theme, &map, &scheme),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_slide_strokes_resolves_direct_and_style_ref_and_descends_into_groups() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let direct = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("s#direct"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(
+                    br#"<a:ln><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:ln>"#,
+                ),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let unresolved = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("s#none"),
+            cnvpr_id: 2,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::new(),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let inner = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("s#g#styled"),
+            cnvpr_id: 3,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::new(),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: bag_with(
+                br#"<p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></p:style>"#,
+            ),
+            at: cr(),
+        });
+        let group = ShapeNode::Group(GroupShape {
+            id: ObjectId::from_key("s#g"),
+            cnvpr_id: 4,
+            name: String::new(),
+            grp_sp_pr: None,
+            children: vec![inner],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let tree = tree_of_shapes(vec![direct, unresolved, group]);
+
+        let strokes = resolve_slide_strokes(&tree, &theme, &map, &scheme);
+        assert_eq!(
+            strokes.len(),
+            2,
+            "only the two resolvable shapes appear: {strokes:?}"
+        );
+        let direct_stroke = strokes
+            .iter()
+            .find(|(id, _)| *id == ObjectId::from_key("s#direct"))
+            .expect("direct stroke present");
+        assert_eq!(
+            (direct_stroke.1.r, direct_stroke.1.g, direct_stroke.1.b),
+            (0x11, 0x22, 0x33)
+        );
+        let group_stroke = strokes
+            .iter()
+            .find(|(id, _)| *id == ObjectId::from_key("s#g#styled"))
+            .expect("group-descended style-ref stroke present");
+        assert_eq!(
+            (group_stroke.1.r, group_stroke.1.g, group_stroke.1.b),
+            (0x44, 0x72, 0xC4)
         );
     }
 

@@ -1127,6 +1127,180 @@ fn placeholder_fill_inheritance_is_ignored_by_the_simple_and_chain_only_paths() 
 }
 
 // ---------------------------------------------------------------------
+// a:lnRef / direct a:ln stroke color (crate::theme::resolve_slide_strokes,
+// SPEC-04 LR-A1's combined fill/line/effect property category's line
+// half), wired into render_slide_png_with_theme -- against two real,
+// found files covering both ends of the precedence rule: a shape with
+// both a direct a:ln/a:solidFill AND an also-present p:style/a:lnRef
+// (direct must win), and a shape with a style-ref-only a:lnRef and no
+// direct a:ln at all (must resolve through the theme's lnStyleLst phClr
+// slot + the lnRef's own transform chain).
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_sd_shape-soft-edges.pptx` slide1's "Diamond 3"
+/// (`cNvPr id="65"`): both a direct `p:spPr/a:ln/a:solidFill/a:srgbClr
+/// val="325490"` AND a `p:style/a:lnRef idx="2"` (`a:schemeClr
+/// val="accent1"` + `a:shade val="50000"`) are present on the same shape
+/// (hand-verified against the raw XML) -- proving the "direct properties
+/// win over style references" precedence rule against a real author's
+/// file, not just a hand-built unit test. The slide's other shape (a text
+/// box) has an explicit `<a:ln w="0"><a:noFill/></a:ln>` and no
+/// `p:style`, so it must not appear in `strokes` at all.
+#[test]
+fn real_world_direct_ln_solid_fill_wins_over_a_present_style_lnref() {
+    let bytes = test_examples_pptx("lo_sd_shape-soft-edges.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, &names[0]).expect("resolves");
+    assert_eq!(
+        with_fills.strokes.len(),
+        1,
+        "only the diamond has a resolvable line color; the text box's \
+         a:ln is an explicit noFill with no style ref of its own"
+    );
+    let (stroke_id, stroke) = with_fills.strokes[0];
+    assert_eq!(
+        (stroke.r, stroke.g, stroke.b, stroke.a),
+        (0x32, 0x54, 0x90, 255),
+        "the shape's own direct a:ln/a:solidFill (325490) must win over \
+         its also-present p:style/a:lnRef idx=2 (accent1+shade 50000)"
+    );
+
+    let (_, fill) = *with_fills
+        .fills
+        .iter()
+        .find(|(id, _)| *id == stroke_id)
+        .expect("the same shape also resolves a direct solidFill");
+    assert_eq!((fill.r, fill.g, fill.b, fill.a), (0x44, 0x72, 0xC4, 255));
+
+    let shape = with_fills
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == stroke_id)
+        .expect("the stroked shape is also geometry-resolved");
+    let (min_x, min_y, max_x, _) = shape.device_aabb();
+    let top_row = xenon_layout::math::emu_to_px(min_y) as u32;
+    let mid_col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0]).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(
+        top_row < h && mid_col < w,
+        "sampled point inside the canvas"
+    );
+    let idx = ((top_row * w + mid_col) * 4) as usize;
+    let got = &pixels[idx..idx + 4];
+
+    // The shape's top edge sits exactly on an integer device-pixel
+    // boundary (this test's own `emu_to_px` call is the identical
+    // rounding the renderer itself applies before building the quad), so
+    // the 1px hairline stroke centered on it is split ~50/50 between the
+    // row above and this one: the actual pixel is close to the fill/
+    // stroke average, not the fill alone and not a black/fill blend
+    // (what the pre-this-slice hardcoded stroke default would have
+    // produced instead: (34,57,98)).
+    let expected: [u8; 3] = [
+        ((u16::from(fill.r) + u16::from(stroke.r)) / 2) as u8,
+        ((u16::from(fill.g) + u16::from(stroke.g)) / 2) as u8,
+        ((u16::from(fill.b) + u16::from(stroke.b)) / 2) as u8,
+    ];
+    for (ch, (&g, &e)) in got[..3].iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (i16::from(g) - i16::from(e)).abs() <= 4,
+            "channel {ch}: got {g}, expected ~{e} (fill/resolved-stroke \
+             50/50 AA blend, +-4 tolerance) -- pixels: {got:?}"
+        );
+    }
+}
+
+/// `Test_Examples/pptx/lo_sd_accent-color.pptx` slide1's "Prostokąt 3"
+/// (a plain rect, no own `a:xfrm`-level fill/line at all): its **only**
+/// line color source is `p:style/a:lnRef idx="2"` (`a:schemeClr
+/// val="accent6"` + `a:shade val="50000"`) -- no direct `a:ln` anywhere
+/// in `p:spPr` (hand-verified against the raw XML). `ppt/theme/
+/// theme1.xml`'s `a:lnStyleLst` 2nd entry (`w="12700"`) is a plain
+/// `<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>` (hand-
+/// verified), so this exercises the full style-matrix path: theme lookup
+/// -> `phClr`-slot check -> base color (`accent6` = `70AD47`, identity
+/// `clrMap`) -> the `lnRef`'s own `shade 50000` transform.
+#[test]
+fn real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_transform_chain() {
+    use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
+
+    let bytes = test_examples_pptx("lo_sd_accent-color.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert_eq!(
+        with_fills.strokes.len(),
+        1,
+        "the slide's one shape has no direct a:ln, only a style-ref lnRef"
+    );
+    let (stroke_id, stroke) = with_fills.strokes[0];
+    let expected_stroke =
+        apply_color_transforms((0x70, 0xAD, 0x47), &[ColorTransformOp::Shade(50_000)]);
+    assert_eq!(
+        (stroke.r, stroke.g, stroke.b, stroke.a),
+        (
+            expected_stroke.r,
+            expected_stroke.g,
+            expected_stroke.b,
+            expected_stroke.a
+        ),
+        "lnRef idx=2's own accent6+shade(50000) chain, applied via the \
+         same xenon_layout::color function this crate's fill category uses"
+    );
+
+    let (_, fill) = *with_fills
+        .fills
+        .iter()
+        .find(|(id, _)| *id == stroke_id)
+        .expect("the same shape also resolves a fillRef-based fill");
+
+    let shape = with_fills
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == stroke_id)
+        .expect("the stroked shape is also geometry-resolved");
+    let (min_x, min_y, max_x, _) = shape.device_aabb();
+    let top_row = xenon_layout::math::emu_to_px(min_y) as u32;
+    let mid_col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(
+        top_row < h && mid_col < w,
+        "sampled point inside the canvas"
+    );
+    let idx = ((top_row * w + mid_col) * 4) as usize;
+    let got = &pixels[idx..idx + 4];
+
+    // Same 50/50 top-edge hairline-stroke-over-fill reasoning as the
+    // direct-a:ln test above.
+    let expected: [u8; 3] = [
+        ((u16::from(fill.r) + u16::from(stroke.r)) / 2) as u8,
+        ((u16::from(fill.g) + u16::from(stroke.g)) / 2) as u8,
+        ((u16::from(fill.b) + u16::from(stroke.b)) / 2) as u8,
+    ];
+    for (ch, (&g, &e)) in got[..3].iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (i16::from(g) - i16::from(e)).abs() <= 4,
+            "channel {ch}: got {g}, expected ~{e} (fill/resolved-stroke \
+             50/50 AA blend, +-4 tolerance) -- pixels: {got:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
 // CLI-example currency (the "render_slide.rs keeps calling a stale,
 // less-capable render_slide_png_with_* function" regression that has
 // already happened twice: `_with_chain` landed but the example kept
