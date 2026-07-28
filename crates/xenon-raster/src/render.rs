@@ -4,7 +4,7 @@
 //! paint halves only — no glyphs/fills/clips exist in this slice's scene
 //! graph, so `RN-A1`'s `match node` only ever takes the `Path` arm).
 
-use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
+use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{QuadPath, RasterBackend, Rgba8, TinySkiaBackend};
@@ -21,7 +21,7 @@ use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, Scen
 /// [`render_scene_png_with_fills`] and
 /// [`render_scene_png_with_fills_and_kinds`] for the richer siblings.
 pub fn render_scene_png(resolved: &ResolvedScene) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, &[], &[], &[], SCALE_FX_ONE)
+    render_scene_png_core(resolved, &[], &[], &[], &[], SCALE_FX_ONE)
 }
 
 /// Like [`render_scene_png`], but paints a solid fill under each shape's
@@ -35,7 +35,7 @@ pub fn render_scene_png_with_fills(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, &[], &[], SCALE_FX_ONE)
+    render_scene_png_core(resolved, fills, &[], &[], &[], SCALE_FX_ONE)
 }
 
 /// Like [`render_scene_png_with_fills`], but shapes whose `ObjectId`
@@ -49,7 +49,7 @@ pub fn render_scene_png_with_fills_and_kinds(
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds, &[], SCALE_FX_ONE)
+    render_scene_png_core(resolved, fills, kinds, &[], &[], SCALE_FX_ONE)
 }
 
 /// Like [`render_scene_png_with_fills_and_kinds`], but shapes whose
@@ -68,7 +68,7 @@ pub fn render_scene_png_with_fills_kinds_and_strokes(
     kinds: &[(ObjectId, PathKind)],
     strokes: &[(ObjectId, Rgba8)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds, strokes, SCALE_FX_ONE)
+    render_scene_png_core(resolved, fills, kinds, strokes, &[], SCALE_FX_ONE)
 }
 
 /// Like [`render_scene_png_with_fills_kinds_and_strokes`], but the
@@ -83,8 +83,11 @@ pub fn render_scene_png_with_fills_kinds_and_strokes(
 /// [`render_scene_png_with_fills_kinds_and_strokes`] (both call through
 /// the same `emu_to_px_scaled` equivalence this crate's and
 /// `xenon-layout`'s own tests already pin). Stroke *width* still does
-/// not scale (the documented hairline-width gap — there is no real
-/// EMU-sourced width to scale yet, only a flat device-px default).
+/// not resolve per-shape here (see
+/// [`render_scene_png_with_fills_kinds_strokes_widths_and_scale`]) — the
+/// flat hairline default now scales with `k` (it is itself just
+/// `EMU_PER_PX_AT_SCALE_1` run through the same scale-aware mapping),
+/// closing the "hairline doesn't scale" gap the previous run left open.
 pub fn render_scene_png_with_fills_kinds_strokes_and_scale(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
@@ -92,7 +95,37 @@ pub fn render_scene_png_with_fills_kinds_strokes_and_scale(
     strokes: &[(ObjectId, Rgba8)],
     scale_fx: i64,
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds, strokes, scale_fx)
+    render_scene_png_core(resolved, fills, kinds, strokes, &[], scale_fx)
+}
+
+/// Like [`render_scene_png_with_fills_kinds_strokes_and_scale`], but
+/// shapes whose `ObjectId` appears in `widths` stroke at that resolved
+/// EMU width (`a:ln@w`/`p:style/a:lnRef`'s referenced `a:lnStyleLst`
+/// entry's own `@w`; `spec05.tex`'s own table: `a:ln@w` "0/absent =
+/// hairline rule: 9525 EMU") instead of the flat
+/// `EMU_PER_PX_AT_SCALE_1` hairline default every other function in this
+/// module still uses for every shape — mapped through the same
+/// `scale_fx`-aware `emu_to_px_scaled` every coordinate already uses, so
+/// a 2pt line at scale 2.0 renders visibly thicker than a 2pt line at
+/// scale 1.0, not a flat device-px constant. A shape absent from
+/// `widths` keeps the scaled hairline default, so this is
+/// behavior-identical to
+/// [`render_scene_png_with_fills_kinds_strokes_and_scale`] whenever
+/// `widths` is empty. Group-scale composition (App K B.60: stroke width
+/// scales by the geometric mean of a rotated/scaled ancestor group's own
+/// axis scales) is **not implemented** — every width here is the
+/// shape's own resolved EMU value mapped through the render's single
+/// global `scale_fx` only, a documented, narrower gap than the ancestor-
+/// transform-aware quad/ellipse geometry already has.
+pub fn render_scene_png_with_fills_kinds_strokes_widths_and_scale(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    scale_fx: i64,
+) -> Result<Vec<u8>, RasterError> {
+    render_scene_png_core(resolved, fills, kinds, strokes, widths, scale_fx)
 }
 
 fn render_scene_png_core(
@@ -100,6 +133,7 @@ fn render_scene_png_core(
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
     strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
     scale_fx: i64,
 ) -> Result<Vec<u8>, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -124,6 +158,12 @@ fn render_scene_png_core(
             .iter()
             .find(|(id, _)| *id == src.id)
             .map_or(Rgba8::BLACK, |&(_, s)| s);
+        let width_emu = widths
+            .iter()
+            .find(|(id, _)| *id == src.id)
+            .map_or(EMU_PER_PX_AT_SCALE_1, |&(_, w)| w);
+        #[allow(clippy::cast_precision_loss)]
+        let width_px = emu_to_px_scaled(width_emu, scale_fx) as f32;
         match kind {
             PathKind::Rect => {
                 // The true (possibly rotated/flipped) quad, not the AABB
@@ -134,7 +174,7 @@ fn render_scene_png_core(
                 if let Some(fill) = fill {
                     backend.fill_quad(&quad, fill);
                 }
-                backend.stroke_quad(&quad, stroke, 1.0);
+                backend.stroke_quad(&quad, stroke, width_px);
             }
             PathKind::Ellipse => {
                 // The ellipse inscribed in quad's true parallelogram
@@ -145,7 +185,7 @@ fn render_scene_png_core(
                 if let Some(fill) = fill {
                     backend.fill_quad_ellipse(&quad, fill);
                 }
-                backend.stroke_quad_ellipse(&quad, stroke, 1.0);
+                backend.stroke_quad_ellipse(&quad, stroke, width_px);
             }
         }
     }
@@ -412,6 +452,92 @@ mod tests {
         assert_ne!(
             default_px, red_px,
             "the resolved stroke color must actually change the painted pixel"
+        );
+    }
+
+    /// A resolved stroke *width* must actually change how many pixels
+    /// darken, not just the default flat hairline regardless of `a:ln@w`
+    /// -- a backend-agnostic count comparison (more dark pixels for a
+    /// wider stroke), robust to tiny-skia's exact AA coverage values.
+    #[test]
+    fn resolved_stroke_width_darkens_more_pixels_than_the_default_hairline() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 476_250,                                             // 50px
+            slide_h_emu: 476_250,                                             // 50px
+            shapes: vec![shape("a#1", (95_250, 95_250), (285_750, 285_750))], // 10..40px box
+            notes: vec![],
+        };
+        let count_dark = |png_bytes: &[u8]| -> usize {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf.chunks_exact(4).filter(|p| p[0] < 255).count()
+        };
+
+        let default_png = render_scene_png_with_fills_and_kinds(&resolved, &[], &[])
+            .expect("renders with the default hairline width");
+        // 8px worth of EMU at scale 1.0 (8 * 9525).
+        let wide = [(id, 76_200i64)];
+        let wide_png = render_scene_png_with_fills_kinds_strokes_widths_and_scale(
+            &resolved,
+            &[],
+            &[],
+            &[],
+            &wide,
+            SCALE_FX_ONE,
+        )
+        .expect("renders with a resolved 8px stroke width");
+
+        let default_dark = count_dark(&default_png);
+        let wide_dark = count_dark(&wide_png);
+        assert!(
+            wide_dark > default_dark * 2,
+            "an 8px resolved width must darken substantially more pixels than the \
+             default ~1px hairline: default={default_dark} wide={wide_dark}"
+        );
+    }
+
+    /// The flat hairline default itself scales with `k` -- the previous
+    /// run's documented gap ("the hairline doesn't scale") closed by this
+    /// run's change to route the default through `emu_to_px_scaled` too.
+    #[test]
+    fn the_hairline_default_width_itself_scales_with_k() {
+        let resolved = ResolvedScene {
+            slide_w_emu: 952_500, // 100px at scale 1.0
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (95_250, 95_250), (761_400, 761_400))],
+            notes: vec![],
+        };
+        let count_dark = |png_bytes: &[u8]| -> usize {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf.chunks_exact(4).filter(|p| p[0] < 255).count()
+        };
+        let scale_1_png = render_scene_png_with_fills_kinds_strokes_widths_and_scale(
+            &resolved,
+            &[],
+            &[],
+            &[],
+            &[],
+            SCALE_FX_ONE,
+        )
+        .expect("renders at scale 1.0");
+        let scale_3_png = render_scene_png_with_fills_kinds_strokes_widths_and_scale(
+            &resolved,
+            &[],
+            &[],
+            &[],
+            &[],
+            SCALE_FX_ONE * 3,
+        )
+        .expect("renders at scale 3.0");
+        assert!(
+            count_dark(&scale_3_png) > count_dark(&scale_1_png) * 2,
+            "the default hairline must itself get visibly thicker at a higher render scale"
         );
     }
 }

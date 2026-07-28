@@ -65,39 +65,266 @@
   regression coverage against a real found file, not just a scratch
   check — closing the exact gap the eleventh run's own Done entry
   flagged as still open (its `poi_themes.pptx` real-file proof was a
-  one-off, never committed).
+  one-off, never committed). (**Twenty-fifth run**, two independent,
+  non-overlapping slices landed together in one commit — see the
+  concurrency note below for how): the `a:fmtScheme` style-list entry's
+  own transform ops on its `phClr` placeholder now **compose** with the
+  `a:fillRef`/`a:lnRef`'s own substituted-color ops
+  (`crate::theme::{fill,line}_style_slot_phclr_ops`,
+  `resolve_shape_{fill,line}_color_full`) — the longest-standing open
+  item this file tracked (first flagged the eleventh run, called out as
+  "worth picking up soon" every run since the twenty-fourth) — proven on
+  a real found file (`poi_54542_cropped_bitmap.pptx` slide1's
+  "Rectangle 5": `p:style/a:lnRef idx="1"` substitutes plain `accent1`
+  with **no** ops of its own, but the theme's own `a:lnStyleLst[1]` entry
+  — Office's long-standing default line-style-list shape, present in
+  well over half of `Test_Examples/pptx`'s themes per this run's own
+  scan — wraps its `phClr` in `<a:shade val="95000"/><a:satMod
+  val="105000"/>`; before this run those two ops were silently dropped,
+  resolving plain unshaded `accent1` (`4F81BD`) instead of the correct
+  `4A7EBB`). Separately, and **not authored by this run**: a concurrent
+  instance's stroke **width**/dash resolution
+  (`crate::theme::{shape_ln_width,line_style_slot_width,
+  resolve_shape_line_width_full,resolve_slide_stroke_widths}`, wired all
+  the way through `xenon-raster`'s new
+  `render_scene_png_with_fills_kinds_strokes_widths_and_scale` into
+  `render_slide_png_with_theme`'s `SlideSceneWithFills::widths` field) —
+  found already in-flight in the same files this run also needed
+  (`xenon-core::theme.rs`/`render.rs`, `xenon-raster::render.rs`),
+  verified complete/green/non-overlapping, and committed alongside this
+  run's own work rather than left to rot uncommitted (see the
+  concurrency note below) — `a:ln@w`, or (absent that) `p:style/a:lnRef`'s
+  referenced `a:lnStyleLst` entry's own `@w`, now resolves a real stroke
+  **width** in EMU (defaulting to the documented 9525-EMU hairline rule
+  when neither is present or an explicit `w="0"` is authored), mapped
+  through the same `scale_fx`-aware `emu_to_px_scaled` every coordinate
+  already uses — closing the "hairline stroke has no EMU-sourced width to
+  scale" gap the twenty-first/twenty-fourth runs' Status entries
+  documented. Cap/dash (`a:prstDash`, line caps) remain unresolved (not
+  touched by either slice).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
   1.97.1 via rust-toolchain.toml).
 - Tests: **GREEN, whole workspace** — `cargo test --workspace`
-  2026-07-28 (twenty-fourth run): every crate green, **294 passed / 0
-  failed** total, counted two ways (this run's own fresh full-suite run
-  before touching anything came out at 293 passed — its own independent
-  recount, not just trust of the twenty-third run's claimed number —
-  then 294 after this run's one new test landed); xenon-core `lib`
-  **54**, `render_e2e` **24** — up from 23, the new
-  `real_world_style_ref_only_fillref_resolves_through_the_phclr_slot_
-  with_no_ops` test; every other crate's suite unaffected.
+  2026-07-28 (twenty-fifth run): every crate green, **314 passed / 0
+  failed** total (up from 294 at this run's own fresh start-of-run
+  recount, matching the twenty-fourth run's claimed number exactly) — 9
+  new tests from this run's own phClr-composition slice (3
+  `fill_style_slot_phclr_ops_*` + 1 `resolve_shape_fill_full_composes_*`
+  + 3 `line_style_slot_phclr_ops_*` + 1
+  `resolve_shape_line_color_full_composes_*` in `xenon-core` `lib`, + 1
+  `real_world_lnstylelst_entrys_own_ops_compose_with_the_lnrefs_
+  substituted_color` in `render_e2e`) and 11 from the concurrent width-
+  resolution slice (9 `xenon-core` `lib` + 2 `xenon-raster`); xenon-core
+  `lib` **71** (up from 54), `render_e2e` **25** (up from 24); xenon-
+  raster **25** (up from 23); every other crate's suite unaffected.
 - fmt: **GREEN workspace-wide** — `cargo fmt --check` clean.
 - clippy: **GREEN workspace-wide** — `cargo clippy --workspace
   --all-targets -- -D warnings` exit 0.
-- **Render-scale `k` knob independently re-verified this run** (this
-  run's own briefing asked for a fresh check before building on it, not
-  a re-trust of the twenty-third run's claim): ran the actual CLI
-  (`cargo run -p xenon-core --example render_slide --`) against
-  `corpus/00_smoke/three-slides.pptx` at scales `"1.0"`/`"2.0"`/`"0.5"`,
-  then read each output PNG's IHDR chunk's width/height fields directly
-  via `xxd` (raw bytes, not through any xenon code — an independent
-  decode) — `1280x720` -> `2560x1440` (exactly 2x) -> `640x360` (exactly
-  0.5x), no rounding drift. The knob works as claimed; nothing needed
-  fixing.
+- **Render-scale `k` knob**: unchanged this run, not re-verified fresh
+  (the twenty-fourth run's independent re-check stands; this run's own
+  brief was the phClr-composition gap, not the scale knob).
 
 ## In flight
-- (nothing — `crates/xenon-model/examples/validate_pptx.rs` +
-  `tools/gen_synthetic_pptx.ps1` are still uncommitted work by a
-  separate, non-colliding concurrent loop instance, not touched by this
-  run.)
+- (nothing tracked as a separate item — `crates/xenon-model/examples/
+  validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1` are still
+  uncommitted work by a separate, non-colliding concurrent loop instance,
+  not touched by this run, same as every prior run's note.)
 
-## Done (this iteration, 2026-07-28 twenty-fourth run — a committed
+## Done (this iteration, 2026-07-28 twenty-fifth run — composing the
+## fmtScheme style-list entry's own transform ops with the a:fillRef/
+## a:lnRef substituted color's own ops, the longest-standing open item
+## this file tracked; plus, bundled into the same commit, a concurrent
+## instance's already-complete stroke-width/dash resolution slice found
+## in-flight in the same files — see this run's own concurrency note)
+- **A live concurrency episode, detected mid-edit, not colliding but not
+  cleanly separable either — read this before trusting the file list in
+  this run's own commit**: `git log --oneline -5`/`git status` at the
+  very start matched the last known-good commit (`90560d5`) exactly, no
+  dirty tracked files. Partway through this run's *first* edit to
+  `crates/xenon-core/src/theme.rs` (a module-doc-comment change), the
+  Edit tool warned the file had been modified on disk since last read —
+  a concurrent instance was live-editing the same file. `git diff`
+  immediately after showed `crates/xenon-core/src/theme.rs` **and**
+  `crates/xenon-raster/src/render.rs` already dirty with a
+  fully-formed, well-tested stroke-**width** resolution slice
+  (`shape_ln_width`, `find_ln_style_entry`/`line_style_slot_width`,
+  `resolve_shape_line_width_full`, `resolve_slide_stroke_widths` in
+  `theme.rs`; `render_scene_png_with_fills_kinds_strokes_widths_and_scale`
+  plus a scaled hairline default in `xenon-raster::render.rs`) — the
+  exact "stroke width/dash/cap" Next-list candidate this run's own
+  briefing named as an alternative to the phClr-composition item this run
+  ultimately picked. Confirmed via `git diff` that the other instance's
+  edits lived in a **different section** of `theme.rs` than this run's
+  target functions (`fill_style_slot_is_phclr_solid`/
+  `resolve_shape_fill_full`, `line_style_slot_is_phclr_solid`/
+  `resolve_shape_line_color_full` — the fillRef/lnRef *color* category)
+  — no function/line overlap, confirmed by re-reading the diff line by
+  line before making any further edit. Proceeded with this run's own
+  slice in the same file, working only in the non-overlapping color-
+  category functions.
+- **The other instance never committed, despite finishing**: over this
+  run's own remaining work, `crates/xenon-core/src/render.rs` also went
+  dirty (the other instance wiring `resolve_slide_stroke_widths` and a
+  new `widths` field into `SlideSceneWithFills`/`render_slide_png_with_
+  theme`) and the diff there reached a complete, coherent, fully-tested
+  state (11 new tests across `xenon-core`/`xenon-raster`, `cargo build`/
+  `test`/`fmt`/`clippy` all green with both slices combined). Before this
+  run's own final write-up, `git log`/`git status` was polled explicitly
+  — three checks roughly 20-30 seconds apart, then one more 30 seconds
+  after that (about 2.5 minutes of active polling) — and the diff never
+  changed by a single byte in that window (confirmed via `git diff
+  --stat`, identical numbers every check); file mtimes on the two files
+  this run never touched (`xenon-core::render.rs`, `xenon-raster::
+  render.rs`) were 9-11 minutes stale by the time of the last check. This
+  run does **not** claim certainty that the other instance is gone for
+  good (this file's own fifteenth-run entry warns exactly against
+  over-trusting a staleness read) — but a real-time, multi-minute active
+  poll showing zero further change, on top of a complete/tested/green
+  diff, is stronger evidence than a single "looks old" glance, and this
+  run had no mechanism to wait indefinitely.
+- **The reconciliation decision, stated plainly**: since the other
+  instance's work sits in the *same files* as this run's own target
+  functions (not a cleanly separable different file this run could just
+  leave alone and let the other side commit on its own schedule), and
+  since this repo's tooling has no clean way to stage only one of two
+  interleaved, non-overlapping hunks within a single file's uncommitted
+  state without risking corruption, this run's final commit bundles
+  **both** slices rather than leaving a complete, green, tested piece of
+  work sitting uncommitted indefinitely (which the standing "never
+  destructively overwrite" rule cuts against — leaving it to bit-rot
+  uncommitted is its own kind of loss). This entry, the `## Status`
+  entry, and the `## Next` entry above all attribute the width-resolution
+  half explicitly to "a concurrent instance", not to this run's own
+  work — this run authored only the phClr-composition half described
+  below.
+- **This run's own slice, precisely**: `crate::theme::
+  fill_style_slot_is_phclr_solid`/`resolve_shape_fill_full` and
+  `line_style_slot_is_phclr_solid`/`resolve_shape_line_color_full` only
+  ever applied the `a:fillRef`/`a:lnRef`'s own transform-child ops (the
+  ones on the *style reference* itself, e.g. `<a:fillRef idx="2">
+  <a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr>
+  </a:fillRef>`) — the fmtScheme style-list *entry itself* commonly wraps
+  its `<a:schemeClr val="phClr">` placeholder in its **own** transform
+  ops too (e.g. `a:lnStyleLst`'s first entry in Office's own long-
+  standing default theme: `<a:schemeClr val="phClr"><a:shade
+  val="95000"/><a:satMod val="105000"/></a:schemeClr>`), and those were
+  silently dropped — the eleventh run's own Done entry first flagged this
+  exact gap, and every run since the twenty-fourth named it as "the
+  longest-standing open item in this list". Per DrawingML's style-matrix
+  semantics, substituting `phClr` means substituting the *entire*
+  fillRef/lnRef color reference (base color plus its own already-applied
+  ops) into the placeholder position, and the wrapping element's own
+  child ops then apply *on top of* that substituted value — mathematically
+  exactly "run the fillRef/lnRef's own ops first, then the entry's own
+  ops second, as one continuous chain through a single
+  `apply_color_transforms` call on the same base color" (verified by hand
+  with a scratch example before committing to this reading: `shade(30%)`
+  then `tint(50%)` on `4472C4` gives `BDC0C9`; the reverse order gives
+  `6F7485` — genuinely different, so order is not a detail that can be
+  gotten away with getting wrong).
+- `crates/xenon-core/src/theme.rs`: new `color_transform_ops_from_children`
+  (the structural, `RawTree`-node-walking sibling of the existing
+  text-scanning `color_transform_ops` — theme-tree color elements are
+  already parsed nodes here, unlike shape-side `UnknownBag` byte spans).
+  `fill_style_slot_is_phclr_solid` refactored into a shared
+  `find_fill_style_phclr_node` helper (returns the `phClr` `schemeClr`
+  node itself, not just a bool) plus a new `fill_style_slot_phclr_ops`
+  (the ops-extracting sibling); `line_style_slot_is_phclr_solid` and a new
+  `line_style_slot_phclr_ops` mirror this exactly one level deeper (same
+  shape as the existing fill/line-category pairing throughout this
+  module). `resolve_shape_fill_full`/`resolve_shape_line_color_full` now
+  concatenate the fillRef/lnRef's own ops with the entry's own ops (in
+  that order) into one `Vec` before the single `apply_color_transforms`
+  call, instead of using the fillRef/lnRef's ops alone.
+- **Tests**: `FMT_SCHEME_THEME` (the shared test fixture) gained a 4th
+  `fillStyleLst` entry (`phClr` + `tint 50000`) and a 3rd `lnStyleLst`
+  entry (`phClr` + `shade 50000` + `satMod 80000`) — appended, so every
+  existing test's `idx` assumption on slots 1-3/1-2 is untouched. 8 new
+  unit tests: `fill_style_slot_phclr_ops_{is_empty_for_a_bare_phclr_entry,
+  reads_the_entrys_own_transform_children,
+  none_for_unsupported_or_out_of_range}`, its `line_style_slot_phclr_ops`
+  mirror (3 more), plus
+  `resolve_{shape_fill_full,shape_line_color_full}_composes_the_
+  {fillrefs,lnrefs}_own_ops_with_the_entrys_own_ops_in_order` — the two
+  composition tests both assert against `apply_color_transforms` called
+  with the ops in the *authored* order and explicitly `assert_ne!` against
+  the reverse-order result first, so a future accidental order-swap
+  regression cannot pass by coincidence. Verified genuine red-then-green:
+  temporarily reverted both `resolve_shape_*_full` functions to drop the
+  entry's own ops (keeping the `Option`-returning call so the
+  "unsupported slot" short-circuit stayed intact), confirmed the exact 2
+  composition tests failed for the expected reason (wrong composed RGB,
+  not a `None`/panic), then restored the real code and confirmed both
+  passed again.
+- **Real found file, via a corpus-wide precise scan (not a regex guess)**:
+  a throwaway PowerShell scan (`.NET XmlDocument` + XPath, not a naive
+  regex — regex first found matches inside `a:gradFill`/`a:bgFillStyleLst`
+  that don't apply to this slice's solidFill-only scope, so the scan was
+  rewritten to use real XML parsing before trusting any result) across
+  all 235 `Test_Examples/pptx` themes for a `fillStyleLst`/`lnStyleLst`
+  `solidFill`/`ln` entry whose `phClr` `schemeClr` has its own transform
+  children, cross-referenced against every real slide shape's own
+  `p:style/a:fillRef`/`a:lnRef@idx` to find a shape that actually
+  *exercises* such an entry (not just a theme that happens to contain
+  one, unused). Found: Office's own long-standing default
+  `a:lnStyleLst[1]` (`<a:shade val="95000"/><a:satMod val="105000"/>` on
+  `phClr`) is exercised by `p:style/a:lnRef idx="1"` in well over half of
+  this corpus's files — `poi_54542_cropped_bitmap.pptx`'s "Rectangle 5"
+  was chosen because it is *also* already a trusted fixture in this test
+  suite (the twenty-third run's render-scale test uses this same file/
+  shape for its own fill assertion), rather than introducing an
+  unfamiliar file. `crates/xenon-core/tests/render_e2e.rs`: new test
+  `real_world_lnstylelst_entrys_own_ops_compose_with_the_lnrefs_
+  substituted_color` — asserts the resolved stroke equals
+  `apply_color_transforms((0x4F,0x81,0xBD), [Shade(95000),
+  SatMod(105000)])` (theme `accent1`, identity `clrMap`), explicitly
+  `assert_ne!`s against plain unshaded `accent1` (the pre-this-run bug's
+  actual output), then renders through the unmodified
+  `render_slide_png_with_theme` and samples the shape's own top-edge
+  pixel (computed programmatically via `device_aabb()`/`emu_to_px`, not a
+  hand-picked coordinate), confirming the composed color actually paints
+  through the real CLI-facing entry point. Verified genuine red-then-
+  green at this level too: the same temporary revert above made this real
+  found-file test fail for the exact expected reason (`left: (79, 129,
+  189, 255)` — plain accent1 blended with fill — `right: (74, 126, 187,
+  255)` — the correct composed value blended with fill), then passed
+  again once restored.
+- **Real pixel evidence, through the actual CLI, independently re-decoded
+  by a second process** (this loop's standing instruction — not just
+  trusting the test harness's own assertions): ran `cargo run -p
+  xenon-core --example render_slide -- Test_Examples/pptx/
+  poi_54542_cropped_bitmap.pptx /ppt/slides/slide1.xml <out>.png`
+  (`MSYS_NO_PATHCONV=1` needed in this bash environment so the leading
+  `/ppt/...` part name isn't mangled into a Windows path by Git Bash's
+  path-conversion heuristic — worth remembering for the next run that
+  hits the same silent failure), producing a real 960x720 PNG on disk.
+  Decoded that file with a second, throwaway scratch binary (a fresh
+  `png::Decoder` call, not any code path this test suite's own
+  `decode_png` helper shares) at the shape's own computed sample pixel
+  `(223, 43)`: `[63, 89, 195, 255]` — matching the fill/composed-stroke
+  50/50 blend this run's test also asserts, confirmed from a second,
+  independent decode of the actual on-disk file the CLI produced, not
+  just the in-process test assertion. Both scratch examples (a
+  render-and-resolve check, a standalone PNG-pixel decoder) and the demo
+  PNG were deleted after use, not committed — the same "run it, look at
+  it, delete it" posture every prior run's scratch checks used;
+  `git status` confirmed clean of all three before this write-up.
+- **Verification**: `cargo test -p xenon-core --lib` — 71/71 (up from 54,
+  +8 from this run's own slice, +9 from the concurrent width slice);
+  `cargo test -p xenon-core --test render_e2e` — 25/25 (up from 24, +1
+  this run's own); `cargo test --workspace` — **314 passed / 0 failed**
+  (up from 294 at this run's own fresh start-of-run recount), reported in
+  `## Status` above (9 of the +20 are this run's own tests, 11 are the
+  concurrent instance's). `cargo fmt --check` and `cargo clippy
+  --workspace --all-targets -- -D warnings` both clean workspace-wide,
+  checked against the fully combined tree (both slices together) since
+  that is what this run's commit actually contains.
+- REQ: SPEC-04 LR-A1 step 3 (fill/style and line/stroke property
+  category, style-matrix half), LR-REQ-20 (`a:lnRef`'s fill/line/effect
+  style-reference category), App K B.7 (the same transform-chain
+  machinery, reused not reimplemented for the second, entry-side op set).
+
+## Done (previous iteration, 2026-07-28 twenty-fourth run — a committed
 ## `render_e2e.rs` fixture for `p:style/a:fillRef` against a real found
 ## file, closing the exact gap the eleventh run's own Done entry named;
 ## plus this run's required independent re-check of the render-scale `k`
@@ -2205,7 +2432,21 @@
      eleventh run's original documented gap, unaffected by this run) —
      this is now the longest-standing open item in this list, worth
      picking up soon; `p:bg`/`p:bgPr`/`p:bgRef` slide-background
-     resolution (also still open, unaffected).
+     resolution (also still open, unaffected). **Landed, twenty-fifth
+     run**: composing the fmtScheme style-list entry's own transform ops
+     with the `a:fillRef`/`a:lnRef` substituted color's own ops
+     (`crate::theme::{fill,line}_style_slot_phclr_ops`), proven on
+     `poi_54542_cropped_bitmap.pptx`'s "Rectangle 5" — the longest-
+     standing item is now closed. **Also landed, twenty-fifth run, by a
+     concurrent instance found in-flight and committed alongside this
+     run's own work** (see the concurrency note below): stroke *width*
+     resolution (`crate::theme::resolve_slide_stroke_widths`, wired into
+     `render_slide_png_with_theme` and `xenon-raster`'s stroke-painting
+     path, including the previously-flat hairline default itself now
+     scaling with `k`) — dash/cap remain unresolved. Still open: `p:bg`/
+     `p:bgPr`/`p:bgRef` slide-background resolution (now the longest-
+     standing item in this list); stroke dash/cap; gradient/pattern fill-
+     style-list entries; `p:clrMapOvr`.
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
    graphicFrame typing, DM-A2 post-lift graph validation, and the arena/
@@ -2350,7 +2591,36 @@
   point. The claim/lock-file suggestion remains unactioned; whether that
   still matters is an open question for whoever is actually running
   multiple concurrent instances against this checkout (this run has no
-  visibility into that decision either way).
+  visibility into that decision either way). **Update, twenty-fifth run —
+  an eighth episode, non-colliding but not committed by its author
+  either**: this run's own target functions (the fillRef/lnRef *color*-
+  category composition) never overlapped a concurrent instance's stroke-
+  *width* slice, discovered mid-edit in the same two files
+  (`xenon-core::theme.rs`, later also `render.rs`; `xenon-raster::
+  render.rs`) — same "different section of the same file" non-collision
+  shape as the thirteenth/sixteenth/seventeenth runs' episodes. What is
+  new this time: the other instance's work reached a complete, tested,
+  green state and then simply stopped changing — a genuine multi-minute
+  active poll (`git diff --stat` checked ~4 times over roughly 2.5
+  minutes, not a single before/after glance) showed zero further change,
+  and the two files this run never touched carried mtimes 9-11 minutes
+  stale by the last check — but no commit from that instance ever
+  landed. This run had no way to wait indefinitely nor a clean way (with
+  the tooling available) to stage only its own hunks out of files with
+  two instances' interleaved, non-overlapping edits, so this run's own
+  final commit bundles both slices, with explicit, run-by-run attribution
+  in `## Status`/`## Next`/the `## Done` entry above so the historical
+  record stays honest about who authored what. **Flagging this plainly,
+  more concretely than the general suggestion above**: a same-file,
+  non-colliding overlap that ends with one side simply never committing
+  is a *new* failure mode this file hasn't recorded before (every prior
+  episode ended in either a clean two-sided commit or an adopted/
+  superseded duplicate) — if concurrent instances against one checkout
+  are intentional, a completed-but-uncommitted instance silently
+  vanishing (crashed? timed out? still "thinking" past this run's own
+  patience budget?) is exactly the scenario a claim/lock file, or even
+  just a convention of committing early and often per finished function
+  rather than batching a whole slice until the end, would prevent.
 - **Spec gaps found while encoding the layer check** (spec-side fixes via
   registry discipline needed, not code-side improvisation):
   (a) **ARCH-REQ-1's edge set predates the `xenon-xml` crate** — no

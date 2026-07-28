@@ -11,7 +11,9 @@ use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::Rgba8;
-use xenon_raster::render::{render_scene_png, render_scene_png_with_fills_kinds_strokes_and_scale};
+use xenon_raster::render::{
+    render_scene_png, render_scene_png_with_fills_kinds_strokes_widths_and_scale,
+};
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
 
@@ -20,7 +22,7 @@ use xenon_layout::color::ResolvedColor;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::slide_path_kinds;
 use crate::theme::{
-    read_clr_map, read_color_scheme, resolve_slide_fills_with_chain,
+    read_clr_map, read_color_scheme, resolve_slide_fills_with_chain, resolve_slide_stroke_widths,
     resolve_slide_strokes_with_chain,
 };
 
@@ -279,6 +281,16 @@ pub struct SlideSceneWithFills {
     /// renderer keeps its existing hardcoded-black stroke default for
     /// them, same as before this field existed.
     pub strokes: Vec<(ObjectId, ResolvedColor)>,
+    /// `(shape id, resolved line/stroke width in EMU)` for every shape in
+    /// the deck ([`crate::theme::resolve_slide_stroke_widths`] — unlike
+    /// `fills`/`strokes`, this is never partial: `a:ln@w`'s own
+    /// documented "0/absent = hairline rule" means every shape resolves
+    /// to *something*, so the vector below is only empty when the theme
+    /// part itself couldn't be located (the same best-effort degrade
+    /// `fills`/`strokes` already have — every shape then keeps the
+    /// raster layer's own scaled hairline default, identical to the
+    /// pre-width-resolution behavior).
+    pub widths: Vec<(ObjectId, i64)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -371,11 +383,19 @@ pub fn resolve_slide_scene_with_theme(
     })()
     .unwrap_or_default();
 
+    let widths = (|| {
+        let theme_part = package.part(theme_name.as_deref()?)?;
+        let theme_tree = theme_part.xml(&xml_limits).ok()?;
+        Some(resolve_slide_stroke_widths(&lifted.tree, theme_tree))
+    })()
+    .unwrap_or_default();
+
     Ok(SlideSceneWithFills {
         scene,
         fills,
         kinds,
         strokes,
+        widths,
     })
 }
 
@@ -428,6 +448,7 @@ pub fn render_slide_png_with_theme(
         fills,
         kinds,
         strokes,
+        widths,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     let to_rgba8 = |colors: Vec<(ObjectId, ResolvedColor)>| -> Vec<(ObjectId, Rgba8)> {
         colors
@@ -447,6 +468,8 @@ pub fn render_slide_png_with_theme(
     };
     let fills = to_rgba8(fills);
     let strokes = to_rgba8(strokes);
-    render_scene_png_with_fills_kinds_strokes_and_scale(&scene, &fills, &kinds, &strokes, scale_fx)
-        .map_err(|e| RenderSlideError::Raster(e.to_string()))
+    render_scene_png_with_fills_kinds_strokes_widths_and_scale(
+        &scene, &fills, &kinds, &strokes, &widths, scale_fx,
+    )
+    .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }

@@ -1408,6 +1408,138 @@ fn real_world_style_ref_only_fillref_resolves_through_the_phclr_slot_with_no_ops
 }
 
 // ---------------------------------------------------------------------
+// Composing the fmtScheme style-list entry's own transform ops (on its
+// `phClr` placeholder) with the `a:fillRef`/`a:lnRef`'s substituted
+// color's own ops (crate::theme::{fill,line}_style_slot_phclr_ops +
+// resolve_shape_{fill,line}_color_full, twenty-fifth run) -- the longest-
+// standing open item this file's own eleventh-run Done entry first
+// flagged (and every later run's Next list kept naming): a
+// `p:style/a:fillRef`/`a:lnRef` idx whose fmtScheme-side list entry wraps
+// `<a:schemeClr val="phClr">` in its *own* transform ops (e.g. `<a:shade
+// val="95000"/><a:satMod val="105000"/>`) now has those ops applied on
+// top of the fillRef/lnRef's own substituted color, not silently
+// dropped.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_54542_cropped_bitmap.pptx` slide1's
+/// "Rectangle 5" (`cNvPr id="6"`, the same shape
+/// `real_world_literal_hex_solid_fill_paints_the_exact_authored_color`
+/// above already uses for its *fill*): its `p:style/a:lnRef idx="1"` own
+/// child is a bare `<a:schemeClr val="accent1"/>` with **no** transform
+/// ops of its own (hand-verified against the raw XML) -- but `ppt/theme/
+/// theme1.xml`'s `a:fmtScheme/a:lnStyleLst`'s 1st entry (also hand-
+/// verified) is `<a:ln w="9525"><a:solidFill><a:schemeClr
+/// val="phClr"><a:shade val="95000"/><a:satMod val="105000"/></a:schemeClr>
+/// </a:solidFill></a:ln>` -- the *entry itself* carries two ops on its
+/// `phClr` placeholder, with nothing on the lnRef's own side to compose
+/// with. This is the real-world shape this run's own corpus-wide scan
+/// (`Test_Examples/pptx`, 235 files) turned up: well over half of this
+/// corpus's themes carry this exact `a:lnStyleLst[1]` shape (it is
+/// Office's own long-standing default line-style-list entry), and this
+/// specific file/shape combination was chosen because it is *also*
+/// already a trusted, previously-verified fixture in this test suite
+/// (the render-scale tests above use the same file and shape for their
+/// own fill assertions) -- reusing it here instead of introducing a new,
+/// unfamiliar file. Before this run, `resolve_shape_line_color_full`
+/// resolved this shape's stroke to plain, unshaded `accent1` (`4F81BD`)
+/// -- the entry's own `shade`/`satMod` silently dropped; this test pins
+/// the corrected, composed value instead.
+#[test]
+fn real_world_lnstylelst_entrys_own_ops_compose_with_the_lnrefs_substituted_color() {
+    use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
+    use xenon_model::object_id::ObjectId;
+
+    let bytes = test_examples_pptx("poi_54542_cropped_bitmap.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+    let slide1 = &names[0];
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+
+    // "Rectangle 5" is cNvPr id=6 on this slide -- computed the same way
+    // the model layer itself derives every shape's identity (SPEC-01 §5/
+    // App K B.4), not a hand-picked index into `strokes`/`fills` (the
+    // slide has several near-identical rectangles sharing the same
+    // resolved stroke color, so index position alone would not
+    // distinguish them).
+    let rectangle_5 = ObjectId::derive_shape(slide1, 6);
+
+    let (_, stroke) = *with_fills
+        .strokes
+        .iter()
+        .find(|(id, _)| *id == rectangle_5)
+        .expect("Rectangle 5 resolves a stroke color via its p:style/a:lnRef");
+    let expected_stroke = apply_color_transforms(
+        (0x4F, 0x81, 0xBD), // theme accent1, identity clrMap
+        &[
+            ColorTransformOp::Shade(95_000),
+            ColorTransformOp::SatMod(105_000),
+        ],
+    );
+    assert_eq!(
+        (stroke.r, stroke.g, stroke.b, stroke.a),
+        (
+            expected_stroke.r,
+            expected_stroke.g,
+            expected_stroke.b,
+            expected_stroke.a
+        ),
+        "the lnStyleLst[1] entry's own shade+satMod, applied on top of \
+         the lnRef's un-transformed accent1 -- not plain, unshaded accent1"
+    );
+    assert_ne!(
+        (stroke.r, stroke.g, stroke.b),
+        (0x4F, 0x81, 0xBD),
+        "sanity check: composing must actually change the color, or this \
+         test cannot distinguish the fix from the pre-this-run bug"
+    );
+
+    let (_, fill) = *with_fills
+        .fills
+        .iter()
+        .find(|(id, _)| *id == rectangle_5)
+        .expect("Rectangle 5 also resolves its own direct solidFill");
+    assert_eq!((fill.r, fill.g, fill.b, fill.a), (0x33, 0x33, 0xCC, 255));
+
+    let shape = with_fills
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == rectangle_5)
+        .expect("Rectangle 5 is also geometry-resolved");
+    let (min_x, min_y, max_x, _) = shape.device_aabb();
+    let top_row = xenon_layout::math::emu_to_px(min_y) as u32;
+    let mid_col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(
+        top_row < h && mid_col < w,
+        "sampled point inside the canvas"
+    );
+    let idx = ((top_row * w + mid_col) * 4) as usize;
+    let got = &pixels[idx..idx + 4];
+
+    // Same 50/50 top-edge hairline-stroke-over-fill reasoning as this
+    // file's other real-world stroke tests: the shape's top edge sits on
+    // an integer device-pixel boundary, so the hairline stroke blends
+    // ~50/50 with the fill immediately below it.
+    let expected: [u8; 3] = [
+        ((u16::from(fill.r) + u16::from(stroke.r)) / 2) as u8,
+        ((u16::from(fill.g) + u16::from(stroke.g)) / 2) as u8,
+        ((u16::from(fill.b) + u16::from(stroke.b)) / 2) as u8,
+    ];
+    for (ch, (&g, &e)) in got[..3].iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (i16::from(g) - i16::from(e)).abs() <= 4,
+            "channel {ch}: got {g}, expected ~{e} (fill/composed-stroke \
+             50/50 AA blend, +-4 tolerance) -- pixels: {got:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
 // Placeholder line/stroke color *inheritance* (crate::theme::
 // resolve_slide_strokes_with_chain, LR-A1 step 3's fill/line/effect
 // property category's line half -- the exact `resolve_slide_fills_with_
