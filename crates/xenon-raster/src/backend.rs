@@ -17,7 +17,12 @@
 //! identical RAS-* acceptance battery" (RN-REQ-18) a meaningful statement
 //! about the trait's eventual full shape.
 
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform};
+use tiny_skia::{
+    Color, FillRule, Paint, PathBuilder, Pixmap, Point, Rect, Shader, SpreadMode, Stroke,
+    StrokeDash, Transform,
+};
+
+use xenon_layout::affine::{sincos_60kdeg, FX_ONE};
 
 use crate::raster::RasterError;
 
@@ -197,6 +202,41 @@ pub struct StrokeStyle {
     pub dash: DashPattern,
 }
 
+/// One linear-gradient color stop, backend-agnostic (mirrors [`Rgba8`]'s
+/// own posture, not `tiny_skia::GradientStop` directly): position
+/// (`ST_Percentage`, Pct1000, `0..=100_000`) plus straight (non-
+/// premultiplied) color. Callers are expected to hand many closely
+/// spaced stops rather than just the shape's originally authored two
+/// (see `xenon-core::render`'s own doc note on why — in short, linear-
+/// light color-space interpolation happens *before* this crate ever sees
+/// the stops, so this crate's own stop-to-stop interpolation, whatever
+/// color space it happens to use internally, only ever runs across tiny,
+/// closely spaced gaps) — this type itself makes no assumption about
+/// stop count or spacing, it just wraps whatever the caller supplies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GradientStop {
+    /// `a:gs@pos`, `ST_Percentage` (Pct1000).
+    pub pos: u32,
+    /// This stop's own straight color.
+    pub color: Rgba8,
+}
+
+/// A shape's resolved linear gradient fill (`a:gradFill`/`a:lin`, App K's
+/// `EG_ShadeProperties` choice's `a:lin` branch — `a:path` radial/
+/// rectangular/shape gradients are a separate, deferred ticket): two or
+/// more stops, sorted ascending by `pos`, plus the linear axis angle.
+/// Backend-agnostic (not `tiny_skia::LinearGradient` directly, same
+/// posture as every other type in this module) — this crate's one
+/// implementation builds the actual device-space axis and shader
+/// internally from a shape's own [`QuadPath`] at paint time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinearGradient {
+    /// Two or more stops, sorted ascending by `pos`.
+    pub stops: Vec<GradientStop>,
+    /// `a:lin@ang`, 60000ths of a degree, clockwise from 3 o'clock.
+    pub angle_60000ths: i64,
+}
+
 /// RN-REQ-18's backend trait (see module docs for the adaptation note).
 pub trait RasterBackend {
     /// Allocate the target at `width_px x height_px` and paint the
@@ -245,6 +285,24 @@ pub trait RasterBackend {
         width_px: f32,
         style: StrokeStyle,
     );
+    /// Fill a quadrilateral with a linear gradient — `a:gradFill`/`a:lin`,
+    /// [`Self::fill_quad`]'s gradient-paint sibling. The gradient axis
+    /// spans `quad`'s own device-space **axis-aligned bounding box**
+    /// (deliberately *not* `quad`'s true rotated parallelogram — a
+    /// narrower scope than [`Self::fill_quad`]'s own rotation-aware
+    /// precedent, the same "AABB first, true rotated quad later"
+    /// incremental order RN-REQ-16 itself originally followed for solid
+    /// fills; see `xenon-core::render`'s own wiring note), projected
+    /// along `gradient`'s own `angle_60000ths`. A `gradient` with fewer
+    /// than two stops paints nothing (a malformed caller input this
+    /// trait method does not itself validate against).
+    fn fill_quad_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient);
+    /// [`Self::fill_quad_gradient`]'s ellipse-inscribed-in-`quad`
+    /// sibling, same relationship as [`Self::fill_quad_ellipse`] to
+    /// [`Self::fill_quad`] — the gradient axis still spans `quad`'s own
+    /// AABB (not the ellipse's own bounds specifically), same scope note
+    /// as [`Self::fill_quad_gradient`].
+    fn fill_quad_ellipse_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient);
     /// RN-REQ-19 glyph compositing — no-op (no `GlyphRun` nodes exist).
     fn blit_glyphs(&mut self);
     /// RN-REQ-20 clip-stack push (`true`) / pop (`false`) — no-op (no
@@ -401,6 +459,76 @@ fn quad_ellipse_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
     pb.finish()?.transform(quad_ellipse_transform(quad))
 }
 
+/// Build a `tiny_skia` linear-gradient shader for `gradient`, its axis
+/// spanning `quad`'s device-space AABB along `gradient.angle_60000ths`
+/// (App K/spec05.tex: "ang in 60000ths clockwise from 3 o'clock", "the
+/// gradient line spans the shape's bounding box projection").
+///
+/// **The direction vector comes from [`sincos_60kdeg`]** — the exact
+/// same pinned, integer, 1440-step-per-circle trig table
+/// `xenon-layout::affine` already uses for shape *rotation* (`a:xfrm@rot`
+/// shares the identical 60000ths-of-a-degree unit) — rather than a
+/// runtime `f32::sin`/`cos` call, even though this function already sits
+/// at the crate's one sanctioned float boundary (`QuadPath`'s own
+/// corners are `f32`, same as every other geometry value `tiny_skia`
+/// itself consumes): the *direction* is the one number in this whole
+/// computation with real determinism stakes (a libm `sin`/`cos` can
+/// differ in its last bit across platforms — the exact reason this
+/// workspace built that table in the first place, per `affine.rs`'s own
+/// module docs); the bounding-box projection arithmetic that follows is
+/// ordinary `f32` geometry, the same posture [`quad_ellipse_transform`]'s
+/// own corner midpoints already use.
+///
+/// **Scope note**: the axis spans `quad`'s AABB, not its true rotated
+/// parallelogram — see [`RasterBackend::fill_quad_gradient`]'s own doc
+/// comment for why. `None` when `gradient` has fewer than two stops, or
+/// `tiny_skia::LinearGradient::new` itself rejects the computed axis
+/// (start == end, a `quad` collapsed to a single point).
+fn linear_gradient_shader(quad: &QuadPath, gradient: &LinearGradient) -> Option<Shader<'static>> {
+    if gradient.stops.len() < 2 {
+        return None;
+    }
+    let sk_stops: Vec<tiny_skia::GradientStop> = gradient
+        .stops
+        .iter()
+        .map(|s| {
+            let t = (s.pos.min(100_000) as f32 / 100_000.0).clamp(0.0, 1.0);
+            tiny_skia::GradientStop::new(
+                t,
+                Color::from_rgba8(s.color.r, s.color.g, s.color.b, s.color.a),
+            )
+        })
+        .collect();
+
+    let (min_x, min_y, max_x, max_y) = quad.corners.iter().fold(
+        (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+        |(min_x, min_y, max_x, max_y), &(x, y)| {
+            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+        },
+    );
+    let cx = (min_x + max_x) / 2.0;
+    let cy = (min_y + max_y) / 2.0;
+    let (sin_fx, cos_fx) = sincos_60kdeg(i32::try_from(gradient.angle_60000ths).unwrap_or(0));
+    let dx = cos_fx as f32 / FX_ONE as f32;
+    let dy = sin_fx as f32 / FX_ONE as f32;
+
+    let corners = [
+        (min_x, min_y),
+        (max_x, min_y),
+        (max_x, max_y),
+        (min_x, max_y),
+    ];
+    let (mut t_min, mut t_max) = (f32::MAX, f32::MIN);
+    for &(x, y) in &corners {
+        let t = (x - cx) * dx + (y - cy) * dy;
+        t_min = t_min.min(t);
+        t_max = t_max.max(t);
+    }
+    let start = Point::from_xy(cx + dx * t_min, cy + dy * t_min);
+    let end = Point::from_xy(cx + dx * t_max, cy + dy * t_max);
+    tiny_skia::LinearGradient::new(start, end, sk_stops, SpreadMode::Pad, Transform::identity())
+}
+
 impl RasterBackend for TinySkiaBackend {
     fn begin(
         &mut self,
@@ -484,6 +612,52 @@ impl RasterBackend for TinySkiaBackend {
         let stroke = sk_stroke(width_px, style);
         if let Some(sk_path) = quad_ellipse_path(quad) {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    fn fill_quad_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(shader) = linear_gradient_shader(quad, gradient) else {
+            return;
+        };
+        let mut paint = Paint {
+            shader,
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        if let Some(sk_path) = quad_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_ellipse_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(shader) = linear_gradient_shader(quad, gradient) else {
+            return;
+        };
+        let mut paint = Paint {
+            shader,
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        if let Some(sk_path) = quad_ellipse_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -871,6 +1045,173 @@ mod tests {
             px(&dash_buf, sample_x, sample_y),
             [255, 255, 255, 255],
             "the same sample point must be a real gap under Dash, not painted"
+        );
+    }
+
+    fn px(buf: &RgbaBuf, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * buf.width + x) * 4) as usize;
+        [
+            buf.pixels[i],
+            buf.pixels[i + 1],
+            buf.pixels[i + 2],
+            buf.pixels[i + 3],
+        ]
+    }
+
+    #[test]
+    fn linear_gradient_shader_none_for_fewer_than_two_stops() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+        };
+        let one_stop = LinearGradient {
+            stops: vec![GradientStop {
+                pos: 0,
+                color: Rgba8::BLACK,
+            }],
+            angle_60000ths: 0,
+        };
+        assert!(linear_gradient_shader(&quad, &one_stop).is_none());
+        let no_stops = LinearGradient {
+            stops: vec![],
+            angle_60000ths: 0,
+        };
+        assert!(linear_gradient_shader(&quad, &no_stops).is_none());
+    }
+
+    #[test]
+    fn fill_quad_gradient_paints_a_real_left_to_right_transition_at_angle_zero() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)],
+        };
+        let gradient = LinearGradient {
+            stops: vec![
+                GradientStop {
+                    pos: 0,
+                    color: Rgba8 {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    },
+                },
+                GradientStop {
+                    pos: 100_000,
+                    color: Rgba8 {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 255,
+                    },
+                },
+            ],
+            angle_60000ths: 0, // 3 o'clock = left to right
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_gradient(&quad, &gradient);
+        let buf = backend.end().expect("end ok");
+
+        let left = px(&buf, 1, 10);
+        let mid = px(&buf, 20, 10);
+        let right = px(&buf, 38, 10);
+        assert!(
+            left[0] < mid[0] && mid[0] < right[0],
+            "left({left:?}) < mid({mid:?}) < right({right:?}): a real left-to-right \
+             gradient, not a flat fill or a single averaged color"
+        );
+        assert!(left[0] < 40, "left edge is near-black: {left:?}");
+        assert!(right[0] > 215, "right edge is near-white: {right:?}");
+    }
+
+    #[test]
+    fn fill_quad_gradient_at_90_degrees_transitions_top_to_bottom_not_left_to_right() {
+        // spec05.tex's own worked example: ang=5400000 (90 degrees) =>
+        // vertical top-to-bottom, not horizontal.
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 40.0), (0.0, 40.0)],
+        };
+        let gradient = LinearGradient {
+            stops: vec![
+                GradientStop {
+                    pos: 0,
+                    color: Rgba8 {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    },
+                },
+                GradientStop {
+                    pos: 100_000,
+                    color: Rgba8 {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 255,
+                    },
+                },
+            ],
+            angle_60000ths: 5_400_000,
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_gradient(&quad, &gradient);
+        let buf = backend.end().expect("end ok");
+
+        let top = px(&buf, 10, 1);
+        let bottom = px(&buf, 10, 38);
+        assert!(
+            top[0] < bottom[0],
+            "top({top:?}) must be darker than bottom({bottom:?}) at ang=90deg"
+        );
+        // Same y, different x -- must be (near-)identical, since the
+        // gradient is purely vertical, not horizontal.
+        let left_mid = px(&buf, 1, 20);
+        let right_mid = px(&buf, 18, 20);
+        assert!(
+            left_mid[0].abs_diff(right_mid[0]) <= 2,
+            "no meaningful horizontal variation at ang=90deg: \
+             left({left_mid:?}) vs right({right_mid:?})"
+        );
+    }
+
+    #[test]
+    fn fill_quad_ellipse_gradient_paints_only_inside_the_inscribed_ellipse() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+        };
+        let gradient = LinearGradient {
+            stops: vec![
+                GradientStop {
+                    pos: 0,
+                    color: Rgba8::BLACK,
+                },
+                GradientStop {
+                    pos: 100_000,
+                    color: Rgba8 {
+                        r: 128,
+                        g: 128,
+                        b: 128,
+                        a: 255,
+                    },
+                },
+            ],
+            angle_60000ths: 0,
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_ellipse_gradient(&quad, &gradient);
+        let buf = backend.end().expect("end ok");
+
+        assert_ne!(
+            px(&buf, 20, 20),
+            [255, 255, 255, 255],
+            "the ellipse's own center must be painted"
+        );
+        assert_eq!(
+            px(&buf, 1, 1),
+            [255, 255, 255, 255],
+            "the quad's corner, outside the inscribed ellipse, stays unpainted"
         );
     }
 }

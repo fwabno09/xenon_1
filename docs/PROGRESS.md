@@ -193,7 +193,48 @@
   wired into `resolve_slide_background` via a new `theme_tree` parameter
   and threaded from `xenon-core::render.rs`) — closing the twenty-sixth
   run's own deliberately-deferred gap ("`p:bgRef`'s style-matrix
-  indirection is a deliberate, deferred gap").
+  indirection is a deliberate, deferred gap"). **Thirty-second run**: a
+  shape's own direct `p:spPr/a:gradFill`/`a:lin` now resolves and paints
+  a real **linear gradient** — App K's `EG_ShadeProperties` choice's
+  `a:lin` branch, spec05.tex's own gradient worked example, `a:path`
+  (radial/rectangular/shape-following gradients) and `p:style/a:fillRef`
+  pointing at a gradient style-list slot both deliberately deferred, same
+  incremental order every earlier fill/line/background category
+  followed. The color math (`xenon_layout::color::
+  lerp_srgb8_linear_light`) reuses the exact `linearize_fx`/
+  `delinearize_fx` LUT pair `tint`/`shade` already lean on — the spec's
+  own text names the same "linear-light" space for both — and pins the
+  independently-recomputed midpoint of the spec's own two-stop worked
+  example (`4472C4`/`FFFFFF` at t=50%): `C0C9E4`, not the spec's own
+  illustrative `A6B9E2` text, which turns out to be exactly reproducible
+  by a naive **gamma-space** average instead (green/blue channels match
+  a plain `(a+b)/2` exactly) — the same documented divergence pattern
+  flag (j) already tracks for three `tint`/`shade`/`lumMod` vector-table
+  rows, now extended to cover the gradient worked example too.
+  `densify_gradient_stops` samples a resolved (arbitrary-stop-count)
+  gradient at 64 evenly spaced points in the deterministic fixed-point
+  domain *before* handing them to the raster backend's own native
+  gradient shader (`tiny_skia::LinearGradient`, `ColorSpace::Linear` —
+  deliberately **not** `FullSRGBGamma` despite it implementing the
+  identical sRGB EOTF/OETF formulas, since that path runs through
+  `tiny_skia`'s own `approx_powf`/float pipeline at *every rendered
+  pixel*, reintroducing exactly the platform-dependent non-determinism
+  this workspace's own `LINEARIZE_LUT` was built to avoid) — the
+  backend's own stop-to-stop interpolation, whatever color space it
+  happens to use, only ever runs across tiny, closely spaced synthesized
+  gaps this way. The gradient axis spans the shape's device-space
+  **AABB** (not its true rotated parallelogram — a deliberately narrower
+  scope than RN-REQ-16's own rotation-aware quad precedent, the same
+  "AABB first, true quad later" incremental order that precedent itself
+  originally followed), with the direction vector computed via
+  `xenon_layout::affine::sincos_60kdeg` — the same pinned integer trig
+  table shape rotation already uses, not a runtime `f32::sin`/`cos` call,
+  even though this sits at the crate's one sanctioned float boundary.
+  Proven on a real found file: `poi_backgrounds.pptx` slide4's
+  "Rectangle 5" (`tx2`->`bg1`, `ang=5400000` — spec05.tex's own
+  vertical-top-to-bottom worked-example angle), rendered through the
+  actual CLI and visually confirmed as a clean, smooth dark-blue-to-white
+  transition (three gradient shapes visible on that one slide).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
   1.97.1 via rust-toolchain.toml).
 - Tests: **GREEN, whole workspace** — `cargo test --workspace`
@@ -255,43 +296,226 @@
   and a `grep "test result:" | grep -oE` pipeline summed separately —
   both **71**) per this loop's own standing self-reporting-accuracy fix.
   `cargo fmt -p xenon-model` / `cargo clippy -p xenon-model --all-targets
-  -- -D warnings` both clean. Workspace-wide `cargo build --workspace`
-  was green at this run's own final check; workspace-wide `cargo test
-  --workspace` was **not** green at that same moment — one failing test
-  in a live concurrent instance's own in-flight, uncommitted feature (see
-  `## In flight` below), not touched by this run and not this run's to
-  fix.
+  -- -D warnings` both clean. That run's own snapshot found workspace-wide
+  `cargo test --workspace` **not** green at that moment — one failing
+  test in this run's own gradient-fill work, still mid-flight at the
+  time; that failure was this run's own test assertion having its
+  comparison direction backwards (`top[2] > bottom[2]` instead of
+  `top[0] < bottom[0]` — a self-caught red-then-green fix, not a real
+  engine bug), long since fixed. **Thirty-second run, whole workspace,
+  after both this run's own gradient-fill work and the thirty-first
+  run's `xenon-model` work landed**: `cargo test --workspace` —
+  **373 passed / 0 failed** (fresh, independently summed via
+  `grep "test result:" | Select-String` across every binary, not copied
+  from either prior claim) — xenon-core `lib` **98** (up from 91, +7, all
+  this run's own gradient-parsing/resolution tests:
+  `shape_grad_fill_reads_two_stops_and_angle`,
+  `shape_grad_fill_defaults_angle_to_zero_when_lin_has_no_ang`,
+  `shape_grad_fill_none_for_absent_gradfill_or_fewer_than_two_stops`,
+  `shape_grad_fill_none_for_a_path_gradient_not_linear`,
+  `resolve_shape_gradient_fill_resolves_colors_and_sorts_out_of_order_
+  stops`, `resolve_shape_gradient_fill_none_when_a_stop_color_fails_to_
+  resolve`, `resolve_slide_gradient_fills_resolves_only_shapes_with_
+  their_own_gradfill`); xenon-layout `lib` **67** (up from 57, +10, all
+  this run's own: 4 `lerp_srgb8_linear_light` tests + 6
+  `densify_gradient_stops` tests, both named in the Status paragraph
+  above); xenon-raster `lib` **36** (up from 31, +5, all this run's own:
+  4 in `backend.rs` — `linear_gradient_shader_none_for_fewer_than_two_
+  stops`, `fill_quad_gradient_paints_a_real_left_to_right_transition_at_
+  angle_zero`, `fill_quad_gradient_at_90_degrees_transitions_top_to_
+  bottom_not_left_to_right`, `fill_quad_ellipse_gradient_paints_only_
+  inside_the_inscribed_ellipse` — plus 1 in `render.rs`:
+  `resolved_gradient_reaches_the_backend_and_paints_a_real_transition`);
+  `xenon-core`'s `tests/render_e2e.rs` **28** (up from 27, +1, this run's
+  own real-world fixture:
+  `real_world_shape_gradient_fill_paints_a_genuine_vertical_transition`,
+  `poi_backgrounds.pptx` slide4's "Rectangle 5"); `xenon-model` **71**
+  (the thirty-first run's own count, unaffected by this run, reconfirmed
+  unchanged); every other crate's suite unaffected. `cargo fmt --check`
+  and `cargo clippy --workspace --all-targets -- -D warnings` both clean
+  on the fully combined tree.
 
 ## In flight
-- **Live, uncommitted, not touched by this run (thirty-first run's own
-  finding)**: a separate concurrent instance is implementing
-  gradient/pattern fill-style-list entries — the Next list's own
-  longest-standing open item, first flagged the tenth run —
-  `crates/xenon-core/src/{theme,render}.rs`,
-  `crates/xenon-layout/src/color.rs`, `crates/xenon-raster/src/
-  {backend,render}.rs`, `crates/xenon-core/tests/render_e2e.rs`, plus an
-  untracked scratch scan `crates/xenon-core/examples/
-  scratch_gradfill_scan.rs`. Confirmed genuinely live (not stale) at this
-  run's own start — `backend.rs`'s mtime was **seconds** old against the
-  check clock — so per this run's own briefing, all of these files were
-  avoided entirely rather than risked for a same-file collision; a
-  genuinely disjoint Next-list item was picked instead (SPEC-01's
-  `a:rPr` attribute-lift table, entirely inside `xenon-model` — see this
-  run's own Done entry). Polled `git status`/mtimes a handful of times
-  over about two minutes mid-run: the touched-file set only grew: more
-  raster/render files plus the new scratch-scan example appeared. At
-  this run's own final check, `cargo build --workspace` succeeded but
-  `cargo test --workspace` still had one real failure inside that
-  feature (`real_world_shape_gradient_fill_paints_a_genuine_vertical_
-  transition` in `xenon-core::tests::render_e2e.rs`) — genuinely
-  mid-flight, not finished, not committed. Left entirely alone; whoever
-  picks this up next should re-check `git log`/`git status` fresh rather
-  than trust this snapshot, per this file's own standing rule about
-  relayed staleness claims going stale themselves.
+- **Resolved since the thirty-first run's own snapshot above**: the
+  gradient-fill work that snapshot found live/in-flight (and one test
+  failing) is this run's own (the thirty-second run) — it has since
+  finished, the failing assertion was fixed (see the Tests bullet above),
+  and the whole thing is landing in this run's own commit below. Recorded
+  here so a future reader doesn't go looking for a still-open instance
+  that no longer exists.
 - (`crates/xenon-model/examples/validate_pptx.rs` + `tools/
   gen_synthetic_pptx.ps1` are still uncommitted work by a separate,
   non-colliding concurrent loop instance, not touched by this run, same
   as every prior run's note.)
+
+## Done (this iteration, 2026-07-28 thirty-second run — shape linear
+## gradient fills (`a:gradFill`/`a:lin`), the Next list's own
+## longest-standing open item, first flagged the tenth run; ran fully
+## concurrently with the thirty-first run's own `xenon-model` `a:rPr`
+## work in disjoint files, no collision)
+- **Collision-zone check, done first per this run's own briefing**: `git
+  status`/`git log --oneline -5` at the very start showed `d6beba0` at
+  HEAD (the thirtieth run's own dash + `p:bgRef` commit) with a clean
+  tree apart from the usual pre-existing, non-colliding
+  `xenon-model/examples/validate_pptx.rs` + `gen_synthetic_pptx.ps1` — no
+  live edit in progress anywhere this run needed. Read SPEC-05's own
+  "Gradient rendering (worked example)" section and App K's
+  `EG_ShadeProperties`/`EG_FillProperties` choice groups before scoping.
+- **Scope decision**: full gradient support (`a:lin` + `a:path` radial/
+  rect/shape variants, multi-stop, `p:style/a:fillRef` pointing at a
+  gradient style-list slot, `scaled`/tile-rect interactions) is a large
+  surface. Scoped this run to **direct `p:spPr/a:gradFill` with `a:lin`
+  only**, arbitrary stop count — the same "direct properties first,
+  style-ref/exotic variants later" incremental order every other
+  fill/line/background category in this file has followed from its own
+  first slice. `a:path` gradients, gradient style-list-slot resolution,
+  and pattern fills (`a:pattFill`) all remain open, explicitly deferred
+  (not silently dropped) — see the updated `## Next` list.
+- **The color-space decision, the one genuinely non-obvious design
+  choice this run made**: spec05.tex's own gradient worked example names
+  "linear-light" as the interpolation space, explicitly the same
+  `\spike`-tagged registry `tint`/`shade` already use (App K B.7). Rather
+  than re-deriving that math, `xenon_layout::color::
+  lerp_srgb8_linear_light` reuses the *exact* `linearize_fx`/
+  `delinearize_fx` LUT pair those ops already call. Cross-checked
+  against the spec's own two-stop worked example
+  (`4472C4`/`FFFFFF`, `t=50%`): this module computes `C0C9E4`,
+  independently confirmed via a from-scratch PowerShell IEEE-754-double
+  reimplementation of the identical literal B.7 formulas (exact match).
+  The spec's own illustrative text says `A6B9E2`-class — this run found
+  *why* they diverge, not just that they do: `A6B9E2`'s green/blue
+  channels (`B9`, `E2`) are *exactly* reproducible by a naive
+  **gamma-space** `(a+b)/2` average (`(0x72+0xFF)/2=0xB9` exact,
+  `(0xC4+0xFF)/2=0xE2` exact; red is off by one nibble from the same
+  naive formula, plausibly a rounding-tiebreak variant) — the identical
+  divergence shape this module's own flag (j) already documents for
+  three `tint`/`shade`/`lumMod` vector-table rows (a spec-stated
+  "linear" result that is actually a gamma-space blend). Per that same
+  established precedent, code follows the verified math
+  (`lerp_matches_spec05_gradient_worked_example_at_the_midpoint` pins
+  `C0C9E4`), not the spec's own unreconciled illustration.
+- **The densify-before-handing-to-the-backend decision**: rather than
+  giving the raster backend the shape's own 2 (or N) authored stops
+  directly and letting `tiny_skia`'s own gradient shader interpolate
+  between them, `xenon_layout::color::densify_gradient_stops` samples 64
+  evenly spaced points across the full resolved gradient (in the
+  deterministic fixed-point domain, reusing `lerp_srgb8_linear_light`
+  between each bracketing pair of authored stops) *before* it ever
+  reaches `xenon-raster`. Considered and rejected: setting
+  `tiny_skia::Paint::colorspace = ColorSpace::FullSRGBGamma` (which
+  implements the *identical* sRGB EOTF/OETF formulas as
+  `linearize_fx`/`delinearize_fx`, confirmed by reading `tiny-skia`
+  0.12.0's own source) and handing it the raw 2-stop list directly —
+  simpler, and genuinely continuous rather than a 64-sample
+  approximation. Rejected because that path runs `tiny_skia`'s own
+  `approx_powf` (a `f32` transcendental-function approximation) at
+  *every rendered pixel*, reintroducing exactly the platform-dependent
+  floating-point non-determinism this workspace's own 256-entry
+  `LINEARIZE_LUT` was built to eliminate (per that table's own doc
+  comment: "a `^2.4` ... cannot be computed exactly in fixed point at
+  runtime with the tools this workspace allows"). Densifying keeps every
+  genuinely color-critical computation in the governed, tested,
+  reproducible LUT domain; `tiny_skia`'s own interpolation (`ColorSpace::
+  Linear`, its *default*, which despite the name does no colorspace
+  transform at all) only ever blends between two adjacent, closely
+  spaced synthesized samples, keeping any resulting discrepancy far below
+  one 8-bit rounding step for any realistic gradient extent — the same
+  "control error via sample density" precedent `LINEARIZE_LUT` itself
+  already established, applied one level up.
+- **The gradient-axis decision**: the axis spans the shape's device-space
+  **AABB**, not `QuadPath`'s true rotated parallelogram (`fill_quad`'s
+  own RN-REQ-16 precedent) — a deliberately narrower scope, matching the
+  same "AABB first, true rotated quad later" incremental order RN-REQ-16
+  itself originally followed for solid fills before a later run added
+  true-quad support. Direction comes from `xenon_layout::affine::
+  sincos_60kdeg` (the exact pinned 1440-step-per-circle integer trig
+  table shape rotation already uses, sharing the identical 60000ths-of-
+  a-degree unit `a:lin@ang` and `a:xfrm@rot` both use) rather than a
+  runtime `f32::sin`/`cos` call, even though `linear_gradient_shader`
+  already sits at `xenon-raster`'s one sanctioned float boundary (`Point`/
+  `Transform`/`QuadPath.corners` are already `f32` there) — the
+  *direction* is the one number in this computation with real
+  determinism stakes; the bounding-box projection arithmetic that
+  follows it is ordinary `f32` geometry, the same posture
+  `quad_ellipse_transform`'s own corner midpoints already use.
+- `crates/xenon-layout/src/color.rs`: `lerp_srgb8_linear_light`,
+  `ResolvedGradientStop`, `densify_gradient_stops` (+ private
+  `sample_gradient_at`) — pure math, no XML, matching this module's own
+  stated charter.
+- `crates/xenon-core/src/theme.rs`: `GradientStop`/`GradientFill`
+  (unresolved, `FillRef`-carrying), `shape_grad_fill` (direct `a:ln`-
+  style raw-text scan, mirroring `shape_solid_fill`'s own shape exactly),
+  `ResolvedGradient`, `resolve_shape_gradient_fill`,
+  `resolve_slide_gradient_fills` (+ private `collect_gradient_fills`,
+  mirroring `resolve_slide_fills`/`collect_fills` exactly, direct-only,
+  no chain inheritance yet — same posture `styles` already has).
+- `crates/xenon-raster/src/backend.rs`: `GradientStop`/`LinearGradient`
+  (backend-agnostic, mirroring `Rgba8`'s posture), `RasterBackend::
+  fill_quad_gradient`/`fill_quad_ellipse_gradient` (two new trait
+  methods, not signature changes to existing ones — a shape's fill is
+  either solid or gradient, never both, so this couldn't reuse
+  `fill_quad`'s own signature), private `linear_gradient_shader` builds
+  the actual `tiny_skia::LinearGradient` shader from a `QuadPath` +
+  `LinearGradient` at paint time.
+- `crates/xenon-raster/src/render.rs`: new
+  `render_scene_png_with_fills_kinds_strokes_widths_styles_scale_
+  background_and_gradients` (the next additive-sibling rung, 9
+  parameters now); `render_scene_png_core` grew a `gradients` parameter,
+  and its paint loop checks `gradients` before `fills` per shape
+  (`EG_FillProperties` is a choice group — a `gradients` entry always
+  wins when present, never composed with `fills`). Every earlier ladder
+  function passes `&[]` explicitly, so all stay byte-identical to before
+  this run.
+- `crates/xenon-core/src/render.rs`: `SlideSceneWithFills` gains a
+  `gradients: Vec<(ObjectId, xenon_raster::backend::LinearGradient)>`
+  field, built via `resolve_slide_gradient_fills` then
+  `densify_gradient_stops` (64 steps, a new `GRADIENT_LUT_STEPS`
+  constant) then `ResolvedColor` -> `Rgba8` conversion, same closure-
+  gated best-effort pattern `fills` already uses (an unresolvable theme/
+  master degrades to no gradients resolved, not an error).
+  `render_slide_png_with_theme` threads it through to the new raster
+  entry point.
+- **Verification**: `cargo test --workspace` — **373 passed / 0 failed**,
+  full breakdown in `## Status` above (this run's own gradient tests plus
+  the concurrent `xenon-model` `a:rPr` work, both independently green,
+  verified together on the combined tree); `cargo fmt`/`cargo fmt --check`
+  (several reformats needed on the new gradient code, applied and
+  re-verified clean) and `cargo clippy --workspace --all-targets -- -D
+  warnings` (two real findings: `unused_must_use` on a
+  `#[should_panic]` test not using `densify_gradient_stops`'s return
+  value, fixed with `let _ =`; `doc_lazy_continuation` on a doc comment
+  whose second line started with `+ ` — rustdoc read it as an
+  unindented markdown list continuation — fixed by rewording) both clean
+  on the fully combined tree. Real-world proof:
+  `poi_backgrounds.pptx` slide4's "Rectangle 5" (`tx2`->`bg1`,
+  `ang=5400000`), rendered through the real
+  `render_slide_png_with_theme` entry point, decoded back to RGBA8, and
+  checked both for the correct vertical top-to-bottom color transition
+  (top pixel's red channel `<` bottom pixel's, at the shape's own near-
+  edge sample points) and for the *absence* of horizontal variation
+  (`ang=90deg` means purely vertical) — plus the same file's CLI render
+  visually confirmed: three gradient shapes on one slide, all clean
+  dark-blue-to-white transitions, no banding or discretization artifacts
+  visible at normal viewing size despite the 64-sample densification.
+- **Concurrency, resolved by non-overlapping files, not waiting**: this
+  run and the thirty-first run (`xenon-model`'s `a:rPr` work) ran fully
+  concurrently in entirely disjoint file sets (`xenon-core`/
+  `xenon-layout`/`xenon-raster` here, `xenon-model` there) — the
+  thirty-first run's own PROGRESS.md snapshot correctly identified this
+  run as live and in-flight (down to a still-failing test from a since-
+  fixed backwards assertion, see the Tests bullet above) and picked a
+  genuinely disjoint target rather than risk a collision. The two
+  runs' `docs/PROGRESS.md` edits themselves *did* briefly collide on the
+  same file (both editing `## Status`/`## In flight` around the same
+  time) — resolved by waiting for the thirty-first run's own commit
+  (`2aebbca`) to land first, then rebasing this run's own write-up on
+  top of the committed result rather than fighting over the working
+  copy, the same "wait, don't force" posture established precedent
+  (twenty-ninth run) already used for a same-file source-code collision.
+- REQ: SPEC-05 (App K's "Gradient rendering (worked example)" section,
+  `EG_ShadeProperties`'s `a:lin` branch); SPEC-04 (App K B.7's linear-
+  light color space, reused verbatim from the existing LR-A2
+  implementation).
 
 ## Done (this iteration, 2026-07-28 thirty-first run — SPEC-01 §16's
 ## `a:rPr` attribute-lift table (scalar attributes: sz/b/i/u/strike/spc/
@@ -3514,9 +3738,17 @@
      resolve_bg_full}`, wired into `resolve_slide_background` via a new
      `theme_tree` parameter) — the slide-background category is now at
      the same fill/style-ref maturity level shape fills reached the
-     twenty-fifth run. Still open: gradient/pattern fill-style-list
-     entries (now the sole longest-standing item in this list, first
-     flagged the tenth run); `p:clrMapOvr` (**confirmed, twenty-ninth
+     twenty-fifth run. **Landed, thirty-second run**: shape linear
+     gradient fills (direct `p:spPr/a:gradFill`/`a:lin` only —
+     `xenon_layout::color::{lerp_srgb8_linear_light,
+     densify_gradient_stops}`, `crate::theme::resolve_slide_gradient_
+     fills`, `xenon_raster::backend::LinearGradient`), proven on
+     `poi_backgrounds.pptx` slide4's "Rectangle 5" — the tenth run's own
+     longest-standing item is now *partially* closed: still open are
+     `a:path` (radial/rectangular/shape) gradients, `p:style/a:fillRef`
+     pointing at a gradient style-list slot, and `a:pattFill` pattern
+     fills — each its own real ticket, not folded into this one. Still
+     open otherwise: `p:clrMapOvr` (**confirmed, twenty-ninth
      run**: this one lives beside `xenon-core::theme.rs`'s existing
      `read_clr_map`/`read_clr_map_for`, so it collides with this file's
      own rendering-track collision zone whenever that's live — check

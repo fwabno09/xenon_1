@@ -10,21 +10,35 @@ use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene};
 use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
 use xenon_opc::container::OpcLimits;
-use xenon_raster::backend::{Rgba8, StrokeStyle};
+use xenon_raster::backend::{GradientStop, LinearGradient, Rgba8, StrokeStyle};
 use xenon_raster::render::{
-    render_scene_png, render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_background,
+    render_scene_png,
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients,
 };
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
 
-use xenon_layout::color::ResolvedColor;
+use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::slide_path_kinds;
 use crate::theme::{
     read_clr_map, read_color_scheme, resolve_slide_background, resolve_slide_fills_with_chain,
-    resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
+    resolve_slide_gradient_fills, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
+    resolve_slide_strokes_with_chain,
 };
+
+/// How many evenly spaced samples [`densify_gradient_stops`] generates
+/// across a resolved gradient's full `pos` range before handing them to
+/// the raster backend's own native gradient shader — see that function's
+/// own doc comment for why densifying at all (keeping the linear-light
+/// color math in this workspace's deterministic fixed-point domain,
+/// letting the backend's own stop-to-stop interpolation, whatever color
+/// space it happens to use, only ever run across tiny, closely spaced
+/// gaps). 64 gives sub-2-device-pixel spacing for any gradient axis up
+/// to ~128px long — comfortably covering typical shape sizes — while
+/// keeping the per-shape stop list small.
+const GRADIENT_LUT_STEPS: u32 = 64;
 
 /// Relationship-type URI suffixes IO-A1's edges use to find a slide's
 /// layout and a layout's master (both Transitional and Strict URI bases
@@ -262,8 +276,11 @@ pub struct SlideSceneWithFills {
     /// ([`xenon_layout::color::apply_color_transforms`]), alpha included.
     /// Shapes without any resolvable fill at any chain level (no
     /// `a:solidFill`/style ref anywhere in the chain, an unresolvable
-    /// `schemeClr`, `a:noFill`, a gradient/pattern/picture fill, …) are
-    /// simply absent — never a fabricated default.
+    /// `schemeClr`, `a:noFill`, a pattern/picture fill, …) are simply
+    /// absent — never a fabricated default. A shape with a direct
+    /// `a:gradFill` instead appears in [`Self::gradients`], not here —
+    /// the two fields are mutually exclusive per shape
+    /// (`EG_FillProperties` is a choice group).
     pub fills: Vec<(ObjectId, ResolvedColor)>,
     /// `(shape id, PathKind)` for every shape whose `prstGeom` is
     /// `ellipse` (shapes not listed paint as [`PathKind::Rect`], the
@@ -307,6 +324,17 @@ pub struct SlideSceneWithFills {
     /// all — direct `srgbClr`/`prstClr` backgrounds still resolve even
     /// without a theme; only `schemeClr` ones need one).
     pub background: ResolvedColor,
+    /// `(shape id, resolved linear gradient)` for every shape whose own
+    /// direct `p:spPr/a:gradFill`/`a:lin` resolved
+    /// ([`crate::theme::resolve_slide_gradient_fills`] — direct
+    /// properties only, no `p:style/a:fillRef` pointing at a gradient
+    /// style-list slot yet, same incremental order every other category
+    /// followed). Each entry's stop list is already densified
+    /// ([`densify_gradient_stops`], [`GRADIENT_LUT_STEPS`] samples) and
+    /// converted to straight [`Rgba8`] — the raster backend receives
+    /// already-correct discrete samples, never authored stops directly.
+    /// Mutually exclusive with [`Self::fills`] per shape.
+    pub gradients: Vec<(ObjectId, LinearGradient)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -439,6 +467,37 @@ pub fn resolve_slide_scene_with_theme(
     let background =
         resolve_slide_background(tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme);
 
+    // Direct properties only, same posture as `styles` -- reuses the
+    // already-computed total-with-defaults `clr_map`/`scheme` above
+    // (an unresolvable theme/master degrades to no gradients resolved,
+    // same as `fills`' own best-effort posture, not an error).
+    let gradients: Vec<(ObjectId, LinearGradient)> =
+        resolve_slide_gradient_fills(&lifted.tree, &clr_map, &scheme)
+            .into_iter()
+            .map(|(id, grad)| {
+                let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
+                let stops = dense
+                    .into_iter()
+                    .map(|s| GradientStop {
+                        pos: s.pos,
+                        color: Rgba8 {
+                            r: s.color.r,
+                            g: s.color.g,
+                            b: s.color.b,
+                            a: s.color.a,
+                        },
+                    })
+                    .collect();
+                (
+                    id,
+                    LinearGradient {
+                        stops,
+                        angle_60000ths: grad.angle_60000ths,
+                    },
+                )
+            })
+            .collect();
+
     Ok(SlideSceneWithFills {
         scene,
         fills,
@@ -447,6 +506,7 @@ pub fn resolve_slide_scene_with_theme(
         widths,
         styles,
         background,
+        gradients,
     })
 }
 
@@ -502,6 +562,7 @@ pub fn render_slide_png_with_theme(
         widths,
         styles,
         background,
+        gradients,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     let to_rgba8 = |rgb: ResolvedColor| -> Rgba8 {
         Rgba8 {
@@ -517,7 +578,7 @@ pub fn render_slide_png_with_theme(
         .into_iter()
         .map(|(id, c)| (id, to_rgba8(c)))
         .collect();
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_background(
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients(
         &scene,
         &fills,
         &kinds,
@@ -526,6 +587,7 @@ pub fn render_slide_png_with_theme(
         &styles,
         scale_fx,
         to_rgba8(background),
+        &gradients,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }

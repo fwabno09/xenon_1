@@ -112,7 +112,9 @@
 //! [`color_transform_ops`], not diagnosed: a documented scope gap, not a
 //! parse failure.
 
-use xenon_layout::color::{apply_color_transforms, ColorTransformOp, ResolvedColor};
+use xenon_layout::color::{
+    apply_color_transforms, ColorTransformOp, ResolvedColor, ResolvedGradientStop,
+};
 use xenon_layout::math::EMU_PER_PX_AT_SCALE_1;
 use xenon_model::package::Package;
 use xenon_model::tree::{ShapeNode, ShapeTree};
@@ -1410,6 +1412,183 @@ fn collect_fills(
     }
 }
 
+// --------------------------------------------------------------- gradient fill
+// (`a:gradFill`, `a:solidFill`'s `EG_FillProperties` choice-group sibling
+// -- linear (`a:lin`) gradients only, direct properties only; see
+// [`shape_grad_fill`]'s own doc comment for the exact, deliberately
+// narrow scope this slice covers).
+
+/// One `a:gs` gradient stop, unresolved: `@pos` (`ST_Percentage`,
+/// Pct1000, `0..=100000` in a conformant document) plus the color
+/// reference (base + transform chain) its own color child declares --
+/// [`color_ref_in`]'s exact grammar, same as every other color-bearing
+/// element this module reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GradientStop {
+    /// `a:gs@pos`.
+    pub pos: u32,
+    /// The color `a:gs`'s own child declares.
+    pub fill: FillRef,
+}
+
+/// A shape's own `p:spPr/a:gradFill`, unresolved: its stop list (document
+/// order, not yet sorted -- [`resolve_shape_gradient_fill`] sorts once,
+/// after resolution, per spec05.tex's own "ties: document order" rule)
+/// plus `a:lin@ang` (spec05.tex's own gradient worked example: "ang in
+/// 60000ths clockwise from 3 o'clock").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GradientFill {
+    /// `a:gsLst/a:gs*`, at least two (fewer is `None` -- see
+    /// [`shape_grad_fill`]).
+    pub stops: Vec<GradientStop>,
+    /// `a:lin@ang`, defaulting to `0` (ECMA's own default, "3 o'clock",
+    /// i.e. left-to-right) when `a:lin` is present with no `ang` of its
+    /// own.
+    pub angle_60000ths: i64,
+}
+
+/// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:gradFill` child and
+/// extract its stop list + linear axis angle, direct properties only (no
+/// `p:style/a:fillRef` pointing at a gradient style-list slot yet, same
+/// incremental order every other fill/line/background category in this
+/// module has followed: base color/geometry first, style-ref later).
+///
+/// **Scope, deliberately narrow** (spec05.tex's own gradient section
+/// covers only `a:lin` in any depth; App K's `EG_ShadeProperties` choice
+/// also allows `a:path` -- radial/rectangular/shape-following gradients,
+/// each needing genuinely different device-space geometry than a linear
+/// axis, not just a different formula -- deferred): `None` when there is
+/// no `a:gradFill` at all, its `a:gsLst` has fewer than two parseable
+/// stops (a gradient needs at least two colors to interpolate between;
+/// spec05.tex's own edge-case table separately states "gradient with 1
+/// stop -> solid fill of that stop", a real but rare authoring pattern
+/// this slice does not special-case), or it uses `a:path` instead of
+/// `a:lin`.
+#[must_use]
+pub fn shape_grad_fill(sp_pr_bag: &UnknownBag) -> Option<GradientFill> {
+    let grad_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"gradFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(grad_bytes).ok()?;
+
+    let gs_lst_start = find_tag_start(text, "gsLst")?;
+    let gs_lst_end = find_tag_close(text, gs_lst_start, "gsLst")?;
+    let mut rest = &text[gs_lst_start..gs_lst_end];
+    let mut stops = Vec::new();
+    while let Some(gs_start) = find_tag_start(rest, "gs") {
+        let Some(pos) = extract_own_attr(rest, gs_start, "pos").and_then(|s| s.parse().ok()) else {
+            break;
+        };
+        let Some(gs_end) = find_tag_close(rest, gs_start, "gs") else {
+            break;
+        };
+        if let Some(fill) = color_ref_in(&rest[gs_start..gs_end]) {
+            stops.push(GradientStop { pos, fill });
+        }
+        rest = &rest[gs_end..];
+    }
+    if stops.len() < 2 {
+        return None;
+    }
+
+    let lin_start = find_tag_start(text, "lin")?; // a:path: out of scope, see doc comment
+    let angle_60000ths: i64 = extract_own_attr(text, lin_start, "ang")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Some(GradientFill {
+        stops,
+        angle_60000ths,
+    })
+}
+
+/// Fully resolve a shape's `a:gradFill` ([`shape_grad_fill`]): every
+/// stop's base color reference resolved through [`resolve_fill_color_ref`]
+/// and [`apply_color_transforms`] (the same two-step every other color
+/// resolver in this module uses), then sorted by `pos` (a stable sort,
+/// preserving document order on ties -- spec05.tex's own step 1). `None`
+/// if [`shape_grad_fill`] itself returns `None`, or any stop's base color
+/// fails to resolve (e.g. an unmapped `schemeClr` slot).
+#[must_use]
+pub fn resolve_shape_gradient_fill(
+    sp_pr_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
+    let grad = shape_grad_fill(sp_pr_bag)?;
+    let mut stops: Vec<ResolvedGradientStop> = grad
+        .stops
+        .iter()
+        .map(|s| {
+            let rgb = resolve_fill_color_ref(&s.fill.base, clr_map, scheme)?;
+            Some(ResolvedGradientStop {
+                pos: s.pos,
+                color: apply_color_transforms((rgb.r, rgb.g, rgb.b), &s.fill.transforms),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    stops.sort_by_key(|s| s.pos);
+    Some(ResolvedGradient {
+        stops,
+        angle_60000ths: grad.angle_60000ths,
+    })
+}
+
+/// A shape's fully resolved gradient fill: two-or-more stops
+/// ([`ResolvedGradientStop`]), sorted by `pos`, plus the linear axis
+/// angle. Kept as its own type distinct from [`ResolvedColor`] (rather
+/// than, say, collapsing to an average color) since a shape's fill is
+/// *either* a plain color *or* a gradient (`EG_FillProperties` is a
+/// choice group, never both) -- callers thread this table alongside, not
+/// instead of, [`resolve_slide_fills`]'s own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGradient {
+    /// Two or more stops, sorted ascending by `pos`.
+    pub stops: Vec<ResolvedGradientStop>,
+    /// `a:lin@ang`, 60000ths of a degree, clockwise from 3 o'clock.
+    pub angle_60000ths: i64,
+}
+
+/// Every shape's (id, resolved gradient) pair in `tree` that resolves a
+/// direct `p:spPr/a:gradFill` ([`resolve_shape_gradient_fill`]) --
+/// [`resolve_slide_fills`]'s gradient-category sibling, same recursive
+/// group-descent shape. A shape never appears in both this table and
+/// `resolve_slide_fills`'s own (the `EG_FillProperties` choice group
+/// guarantees at most one fill kind per shape).
+#[must_use]
+pub fn resolve_slide_gradient_fills(
+    tree: &ShapeTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedGradient)> {
+    let mut out = Vec::new();
+    collect_gradient_fills(&tree.shapes, clr_map, scheme, &mut out);
+    out
+}
+
+fn collect_gradient_fills(
+    nodes: &[ShapeNode],
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedGradient)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) => {
+                if let Some(sp_pr) = &s.sp_pr {
+                    if let Some(grad) = resolve_shape_gradient_fill(&sp_pr.unknown, clr_map, scheme)
+                    {
+                        out.push((s.id, grad));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_gradient_fills(&g.children, clr_map, scheme, out),
+            ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
 /// Like [`resolve_slide_fills`], but with fill **inheritance** through the
 /// placeholder chain â€” LR-A1 step 3's fill/style property category, the
 /// natural next step once geometry already inherited
@@ -2363,6 +2542,205 @@ mod tests {
             (resolved.r, resolved.g, resolved.b, resolved.a),
             (0xB4, 0xC7, 0xE7, 255)
         );
+    }
+
+    // ---- a:gradFill (direct, a:lin only) --------------------------------
+
+    #[test]
+    fn shape_grad_fill_reads_two_stops_and_angle() {
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill rotWithShape="1"><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="4472C4"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            shape_grad_fill(&bag),
+            Some(GradientFill {
+                stops: vec![
+                    GradientStop {
+                        pos: 0,
+                        fill: FillRef {
+                            base: FillColorRef::Srgb(Rgb {
+                                r: 0x44,
+                                g: 0x72,
+                                b: 0xC4
+                            }),
+                            transforms: vec![],
+                        },
+                    },
+                    GradientStop {
+                        pos: 100_000,
+                        fill: FillRef {
+                            base: FillColorRef::Srgb(Rgb {
+                                r: 0xFF,
+                                g: 0xFF,
+                                b: 0xFF
+                            }),
+                            transforms: vec![],
+                        },
+                    },
+                ],
+                angle_60000ths: 5_400_000,
+            })
+        );
+    }
+
+    #[test]
+    fn shape_grad_fill_defaults_angle_to_zero_when_lin_has_no_ang() {
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"</a:gsLst><a:lin/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        assert_eq!(shape_grad_fill(&bag).map(|g| g.angle_60000ths), Some(0));
+    }
+
+    #[test]
+    fn shape_grad_fill_none_for_absent_gradfill_or_fewer_than_two_stops() {
+        assert_eq!(shape_grad_fill(&UnknownBag::new()), None);
+        let one_stop = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            shape_grad_fill(&one_stop),
+            None,
+            "spec05.tex's own edge case (1 stop = solid) is a deliberately \
+             unhandled rare pattern this slice leaves unresolved"
+        );
+    }
+
+    #[test]
+    fn shape_grad_fill_none_for_a_path_gradient_not_linear() {
+        let bag = bag_with(concat!(
+            r#"<a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+            r#"</a:gsLst><a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path></a:gradFill>"#,
+        ).as_bytes());
+        assert_eq!(
+            shape_grad_fill(&bag),
+            None,
+            "radial/rect/shape path gradients are a deferred, separate ticket"
+        );
+    }
+
+    #[test]
+    fn resolve_shape_gradient_fill_resolves_colors_and_sorts_out_of_order_stops() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4
+                                              // Authored out of pos order (100000 before 0) -- must still sort
+                                              // ascending, per spec05.tex's own step 1.
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"<a:gs pos="0"><a:schemeClr val="accent1"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="5400000"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        let grad = resolve_shape_gradient_fill(&bag, &map, &scheme).expect("resolves");
+        assert_eq!(grad.angle_60000ths, 5_400_000);
+        assert_eq!(grad.stops.len(), 2);
+        assert_eq!(grad.stops[0].pos, 0);
+        assert_eq!(
+            (
+                grad.stops[0].color.r,
+                grad.stops[0].color.g,
+                grad.stops[0].color.b
+            ),
+            (0x44, 0x72, 0xC4)
+        );
+        assert_eq!(grad.stops[1].pos, 100_000);
+        assert_eq!(
+            (
+                grad.stops[1].color.r,
+                grad.stops[1].color.g,
+                grad.stops[1].color.b
+            ),
+            (0xFF, 0xFF, 0xFF)
+        );
+    }
+
+    #[test]
+    fn resolve_shape_gradient_fill_none_when_a_stop_color_fails_to_resolve() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:schemeClr val="notAScheme"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        assert_eq!(resolve_shape_gradient_fill(&bag, &map, &scheme), None);
+    }
+
+    #[test]
+    fn resolve_slide_gradient_fills_resolves_only_shapes_with_their_own_gradfill() {
+        let (scheme, map) = scheme_and_map();
+        let gradient_shape = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("s#grad"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(
+                    concat!(
+                        r#"<a:gradFill><a:gsLst>"#,
+                        r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+                        r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                        r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+                    )
+                    .as_bytes(),
+                ),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let solid_shape = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("s#solid"),
+            cnvpr_id: 2,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(br#"<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>"#),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let tree = tree_of_shapes(vec![gradient_shape, solid_shape]);
+
+        let grads = resolve_slide_gradient_fills(&tree, &map, &scheme);
+        assert_eq!(
+            grads.len(),
+            1,
+            "only the shape with its own a:gradFill gets an entry: {grads:?}"
+        );
+        assert_eq!(grads[0].0, ObjectId::from_key("s#grad"));
     }
 
     // ---- p:style/a:fillRef (style-matrix resolution) -------------------

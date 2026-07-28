@@ -7,7 +7,9 @@
 use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
-use crate::backend::{QuadPath, RasterBackend, Rgba8, StrokeStyle, TinySkiaBackend};
+use crate::backend::{
+    LinearGradient, QuadPath, RasterBackend, Rgba8, StrokeStyle, TinySkiaBackend,
+};
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
 
@@ -30,6 +32,7 @@ pub fn render_scene_png(resolved: &ResolvedScene) -> Result<Vec<u8>, RasterError
         &[],
         SCALE_FX_ONE,
         Rgba8::WHITE,
+        &[],
     )
 }
 
@@ -53,6 +56,7 @@ pub fn render_scene_png_with_fills(
         &[],
         SCALE_FX_ONE,
         Rgba8::WHITE,
+        &[],
     )
 }
 
@@ -76,6 +80,7 @@ pub fn render_scene_png_with_fills_and_kinds(
         &[],
         SCALE_FX_ONE,
         Rgba8::WHITE,
+        &[],
     )
 }
 
@@ -104,6 +109,7 @@ pub fn render_scene_png_with_fills_kinds_and_strokes(
         &[],
         SCALE_FX_ONE,
         Rgba8::WHITE,
+        &[],
     )
 }
 
@@ -140,6 +146,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_and_scale(
         &[],
         scale_fx,
         Rgba8::WHITE,
+        &[],
     )
 }
 
@@ -179,6 +186,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_and_scale(
         &[],
         scale_fx,
         Rgba8::WHITE,
+        &[],
     )
 }
 
@@ -209,6 +217,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_scale_and_background(
         &[],
         scale_fx,
         background,
+        &[],
     )
 }
 
@@ -239,7 +248,45 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_backgro
     background: Rgba8,
 ) -> Result<Vec<u8>, RasterError> {
     render_scene_png_core(
-        resolved, fills, kinds, strokes, widths, styles, scale_fx, background,
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        &[],
+    )
+}
+
+/// Like
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_background`],
+/// but shapes whose `ObjectId` appears in `gradients` paint a real linear
+/// gradient (`a:gradFill`/`a:lin`, App K's `EG_ShadeProperties` choice's
+/// `a:lin` branch — spec05.tex's own gradient worked example) instead of
+/// `fills`' plain solid color. `fills` and `gradients` are mutually
+/// exclusive per shape by construction (`EG_FillProperties` is a choice
+/// group — a shape's fill is never both a solid color and a gradient);
+/// when a shape's `ObjectId` appears in both tables (a malformed caller
+/// input this function does not itself validate against), `gradients`
+/// wins. A shape absent from `gradients` renders exactly as
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_background`]
+/// would, so this is behavior-identical whenever `gradients` is empty.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+) -> Result<Vec<u8>, RasterError> {
+    render_scene_png_core(
+        resolved, fills, kinds, strokes, widths, styles, scale_fx, background, gradients,
     )
 }
 
@@ -253,6 +300,7 @@ fn render_scene_png_core(
     styles: &[(ObjectId, StrokeStyle)],
     scale_fx: i64,
     background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
 ) -> Result<Vec<u8>, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -272,6 +320,14 @@ fn render_scene_png_core(
         };
         let quad = QuadPath { corners };
         let fill = fills.iter().find(|(id, _)| *id == src.id).map(|&(_, f)| f);
+        // `EG_FillProperties` is a choice group — a shape's fill is never
+        // both a solid color and a gradient — so a `gradients` entry, if
+        // present, always wins over `fills` rather than the two being
+        // composed or independently checked.
+        let gradient = gradients
+            .iter()
+            .find(|(id, _)| *id == src.id)
+            .map(|(_, g)| g);
         let stroke = strokes
             .iter()
             .find(|(id, _)| *id == src.id)
@@ -293,7 +349,9 @@ fn render_scene_png_core(
                 // ancestor chain has quad_px == rect_px's four corners,
                 // so this renders identically to the old rect path in
                 // that (common) case and correctly slanted otherwise.
-                if let Some(fill) = fill {
+                if let Some(gradient) = gradient {
+                    backend.fill_quad_gradient(&quad, gradient);
+                } else if let Some(fill) = fill {
                     backend.fill_quad(&quad, fill);
                 }
                 backend.stroke_quad(&quad, stroke, width_px, style);
@@ -304,7 +362,9 @@ fn render_scene_png_core(
                 // shape's quad equals its AABB corners, so this renders
                 // identically to the old bounding-box-only ellipse path
                 // in that (common) case and correctly slanted otherwise.
-                if let Some(fill) = fill {
+                if let Some(gradient) = gradient {
+                    backend.fill_quad_ellipse_gradient(&quad, gradient);
+                } else if let Some(fill) = fill {
                     backend.fill_quad_ellipse(&quad, fill);
                 }
                 backend.stroke_quad_ellipse(&quad, stroke, width_px, style);
@@ -544,6 +604,81 @@ mod tests {
         assert!(
             buf.chunks_exact(4).any(|p| p != [255, 255, 255, 255]),
             "the styled stroke must still paint something"
+        );
+    }
+
+    /// A resolved [`LinearGradient`] reaches the backend, through the
+    /// real public entry point, and paints a genuine left-to-right color
+    /// transition — not a flat average, not a crash, and not silently
+    /// ignored in favor of `fills` (empty here, proving `gradients` alone
+    /// drives the paint). The precise axis/stop-mapping math itself is
+    /// checked directly in `backend.rs`'s own gradient tests; this test
+    /// is the end-to-end wiring proof through
+    /// `render_scene_png_with_fills_kinds_strokes_widths_styles_scale_
+    /// background_and_gradients` specifically.
+    #[test]
+    fn resolved_gradient_reaches_the_backend_and_paints_a_real_transition() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 190_500, // 20px
+            shapes: vec![shape("a#1", (0, 0), (381_000, 190_500))],
+            notes: vec![],
+        };
+        let gradient = LinearGradient {
+            stops: vec![
+                (
+                    0,
+                    Rgba8 {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    },
+                ),
+                (
+                    100_000,
+                    Rgba8 {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 255,
+                    },
+                ),
+            ]
+            .into_iter()
+            .map(|(pos, color)| crate::backend::GradientStop { pos, color })
+            .collect(),
+            angle_60000ths: 0,
+        };
+        let png_bytes =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[(id, gradient)],
+            )
+            .expect("renders with a resolved gradient");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        let info = reader.next_frame(&mut buf).expect("decode frame");
+        let width = info.width;
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * width + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let left = px(1, 10);
+        let right = px(38, 10);
+        assert!(
+            left[0] < right[0],
+            "left({left:?}) must be darker than right({right:?}) — a real gradient, \
+             not a flat fill"
         );
     }
 

@@ -408,6 +408,168 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
     }
 }
 
+/// spec05.tex's own gradient worked example, as a pure function: two
+/// sRGB8 endpoint colors, decoded to linear light
+/// ([`linearize_fx`]), linearly interpolated at parameter `t_fx` (Q16.16,
+/// clamped to `[0, FX_ONE]`), and re-encoded ([`delinearize_fx`]) --
+/// reusing the exact same LUT-based pair [`apply_color_transforms`]'s own
+/// `tint`/`shade` ops already lean on ("`\spike`, same registry as the
+/// tint/shade space -- one space decision governs both", per the spec's
+/// own gradient section). `t_fx = 0` returns `a` exactly, `t_fx = FX_ONE`
+/// returns `b` exactly (both endpoints round-trip losslessly through
+/// linearize/delinearize, pinned by
+/// [`tests::lerp_endpoints_are_exact`]).
+#[must_use]
+pub fn lerp_srgb8_linear_light(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8, u8) {
+    let t_fx = clamp_fx(t_fx);
+    let mix = |ca: u8, cb: u8| -> u8 {
+        let lin_a = linearize_fx(gamma8_to_fx(i64::from(ca)));
+        let lin_b = linearize_fx(gamma8_to_fx(i64::from(cb)));
+        let mixed = round_emu(
+            i128::from(lin_a) * i128::from(FX_ONE - t_fx) + i128::from(lin_b) * i128::from(t_fx),
+            i128::from(FX_ONE),
+        );
+        fx_to_gamma8(delinearize_fx(clamp_fx(mixed)))
+    };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// One gradient color stop after resolution: `a:gs@pos` (`ST_Percentage`,
+/// Pct1000, `0..=100000` in a conformant document) plus its own resolved
+/// color. Resolving *which* base color a stop's `schemeClr`/`srgbClr`/
+/// etc. names is `xenon_core::theme`'s job (the same module split as
+/// every other type here); this type is the pure-data result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedGradientStop {
+    /// `a:gs@pos`.
+    pub pos: u32,
+    /// This stop's own resolved color.
+    pub color: ResolvedColor,
+}
+
+/// Densify a **sorted-by-`pos`** (ties broken by original document order
+/// -- the caller's job; spec05.tex's own gradient-rendering step 1:
+/// "stops sorted by pos (ties: document order)"), two-or-more-stop
+/// authored gradient into `steps + 1` evenly spaced samples covering the
+/// full `[0, 100000]` `pos` range, each sample's color computed via
+/// [`lerp_srgb8_linear_light`] between its bracketing pair of authored
+/// stops (a position at or beyond an end stop clamps to that stop's own
+/// color -- `ST_Percentage` gradient stops are not required to span the
+/// full range). Alpha interpolates as plain linear percent, the same
+/// posture [`apply_color_transforms`]'s own `alpha`/`alphaMod`/
+/// `alphaOff` ops already use (no linearization -- only the RGB channels
+/// go through the linear-light B.7 space).
+///
+/// **Why densify at all, rather than handing the raster backend just the
+/// authored stops directly:** this keeps the backend a dumb consumer of
+/// many already-correct discrete samples (fed to its own native gradient
+/// shader, e.g. `tiny_skia::LinearGradient`) instead of needing its own
+/// linear-light-aware interpolation logic duplicated at that layer -- the
+/// backend's own stop-to-stop interpolation (whatever color space it
+/// happens to use internally) only ever runs between two *adjacent,
+/// closely-spaced* synthesized samples, keeping any discrepancy from
+/// that internal interpolation far below one 8-bit rounding step for any
+/// reasonable gradient extent -- the same "control error via sample
+/// density" precedent [`LINEARIZE_LUT`]'s own 256-entry table already
+/// established for this workspace, applied one level up.
+///
+/// # Panics
+/// If `stops` has fewer than two entries, or `steps` is zero -- both are
+/// caller invariants (every real call site builds this from an
+/// already-validated `>= 2`-stop, `>= 1`-step gradient).
+#[must_use]
+pub fn densify_gradient_stops(
+    stops: &[ResolvedGradientStop],
+    steps: u32,
+) -> Vec<ResolvedGradientStop> {
+    assert!(stops.len() >= 2, "a gradient needs at least two stops");
+    assert!(steps >= 1, "at least one step is required");
+    (0..=steps)
+        .map(|i| {
+            let pos = round_emu(100_000i128 * i128::from(i), i128::from(steps)) as u32;
+            sample_gradient_at(stops, pos)
+        })
+        .collect()
+}
+
+fn sample_gradient_at(stops: &[ResolvedGradientStop], pos: u32) -> ResolvedGradientStop {
+    // `densify_gradient_stops` asserts `stops.len() >= 2` before ever
+    // calling this, so `first`/`last` always exist in practice; degrading
+    // to a defined, harmless value on an (unreachable) empty slice avoids
+    // `expect`/`unwrap` in this non-test path (denied workspace-wide)
+    // without a caller-facing panic that duplicates the public function's
+    // own already-documented assert.
+    let (Some(&first), Some(&last)) = (stops.first(), stops.last()) else {
+        return ResolvedGradientStop {
+            pos,
+            color: ResolvedColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            },
+        };
+    };
+    if pos <= first.pos {
+        return ResolvedGradientStop {
+            pos,
+            color: first.color,
+        };
+    }
+    if pos >= last.pos {
+        return ResolvedGradientStop {
+            pos,
+            color: last.color,
+        };
+    }
+    let mut bracket = None;
+    for w in stops.windows(2) {
+        if pos >= w[0].pos && pos <= w[1].pos {
+            bracket = Some((w[0], w[1]));
+            break;
+        }
+    }
+    // `pos` is strictly within `(first.pos, last.pos)` by the two checks
+    // above, so a bracketing pair always exists for a real, sorted,
+    // >=2-stop input; falling back to `last`'s color keeps this branch
+    // non-panicking rather than asserting an invariant already enforced
+    // by the caller.
+    let Some((a, b)) = bracket else {
+        return ResolvedGradientStop {
+            pos,
+            color: last.color,
+        };
+    };
+    if a.pos == b.pos {
+        return ResolvedGradientStop {
+            pos,
+            color: b.color,
+        };
+    }
+    let span = i128::from(b.pos - a.pos);
+    let t_fx = round_emu(i128::from(pos - a.pos) * i128::from(FX_ONE), span);
+    let (r, g, bl) = lerp_srgb8_linear_light(
+        (a.color.r, a.color.g, a.color.b),
+        (b.color.r, b.color.g, b.color.b),
+        t_fx,
+    );
+    let alpha = round_emu(
+        i128::from(a.color.a) * i128::from(b.pos - pos)
+            + i128::from(b.color.a) * i128::from(pos - a.pos),
+        span,
+    )
+    .clamp(0, 255) as u8;
+    ResolvedGradientStop {
+        pos,
+        color: ResolvedColor {
+            r,
+            g,
+            b: bl,
+            a: alpha,
+        },
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -601,5 +763,174 @@ mod tests {
             let c = apply_color_transforms((r, g, b), &[]);
             assert_eq!((c.r, c.g, c.b, c.a), (r, g, b, 255));
         }
+    }
+
+    // ------------------------------------------- lerp_srgb8_linear_light
+
+    #[test]
+    fn lerp_endpoints_are_exact() {
+        let a = (0x44, 0x72, 0xC4);
+        let b = (0xFF, 0xFF, 0xFF);
+        assert_eq!(lerp_srgb8_linear_light(a, b, 0), a);
+        assert_eq!(lerp_srgb8_linear_light(a, b, FX_ONE), b);
+    }
+
+    /// spec05.tex's own gradient worked example: `a:gradFill` stops
+    /// `srgbClr 4472C4` (pos 0) and `srgbClr FFFFFF` (pos 100000), sampled
+    /// at `t=50000` (the midpoint) -- the spec states the result is
+    /// "`A6B9E2`-class values (exact integer output pinned in the
+    /// gradient vector table; the hex here is illustrative of magnitude,
+    /// the vector table is normative)", but no such vector table actually
+    /// exists anywhere in this repo's spec sources (confirmed by grep
+    /// across `specs/*.tex` before writing this test). This module's own
+    /// `linearize_fx`/`delinearize_fx` pair (the same LUT `tint`/`shade`
+    /// already use, per B.7's literal linearize/lerp/delinearize
+    /// formulas) deterministically computes `C0C9E4`, not `A6B9E2` --
+    /// **and the discrepancy is explained, not just noted**: `A6B9E2`'s
+    /// own green/blue channels (`B9`, `E2`) are *exactly* what a naive
+    /// **gamma-space** average produces (`(0x72+0xFF)/2 = 0xB9`,
+    /// `(0xC4+0xFF)/2 = 0xE2`, both exact; red is `0xA2` by the same
+    /// naive average, one nibble off the spec's stated `0xA6`, plausibly
+    /// a rounding-tiebreak variant of the same naive computation) -- the
+    /// identical pattern this module's own top doc comment's flag (j)
+    /// already documents for three `tint`/`shade`/`lumMod` vector-table
+    /// rows: a spec-stated "linear-space" result that is actually
+    /// reproducible by a naive gamma-space blend instead. Per that same
+    /// established precedent (follow the verified math over an
+    /// unreconciled spec illustration), this test pins the independently
+    /// cross-checked value (a from-scratch PowerShell/IEEE-754-double
+    /// reimplementation of the identical literal B.7 formulas agrees):
+    /// `C0C9E4`.
+    #[test]
+    fn lerp_matches_spec05_gradient_worked_example_at_the_midpoint() {
+        let a = (0x44, 0x72, 0xC4);
+        let b = (0xFF, 0xFF, 0xFF);
+        let mid = lerp_srgb8_linear_light(a, b, FX_ONE / 2);
+        assert_eq!(format!("{:02X}{:02X}{:02X}", mid.0, mid.1, mid.2), "C0C9E4");
+    }
+
+    #[test]
+    fn lerp_is_symmetric_under_endpoint_swap() {
+        let a = (0x10, 0x80, 0xF0);
+        let b = (0xE0, 0x20, 0x05);
+        let t = FX_ONE / 3;
+        assert_eq!(
+            lerp_srgb8_linear_light(a, b, t),
+            lerp_srgb8_linear_light(b, a, FX_ONE - t)
+        );
+    }
+
+    #[test]
+    fn lerp_black_to_white_is_monotonically_increasing() {
+        let mut prev = (0u8, 0u8, 0u8);
+        for step in 0..=16 {
+            let t = FX_ONE * step / 16;
+            let c = lerp_srgb8_linear_light((0, 0, 0), (255, 255, 255), t);
+            assert!(c.0 >= prev.0, "step {step}: {c:?} regressed from {prev:?}");
+            prev = c;
+        }
+        assert_eq!(prev, (255, 255, 255));
+    }
+
+    // ------------------------------------------------ densify_gradient_stops
+
+    fn stop(pos: u32, r: u8, g: u8, b: u8) -> ResolvedGradientStop {
+        ResolvedGradientStop {
+            pos,
+            color: ResolvedColor { r, g, b, a: 255 },
+        }
+    }
+
+    #[test]
+    fn densify_endpoints_match_the_authored_stops_exactly() {
+        let stops = [stop(0, 0x44, 0x72, 0xC4), stop(100_000, 0xFF, 0xFF, 0xFF)];
+        let dense = densify_gradient_stops(&stops, 8);
+        assert_eq!(dense.len(), 9);
+        assert_eq!(dense.first().unwrap().color, stops[0].color);
+        assert_eq!(dense.last().unwrap().color, stops[1].color);
+        assert_eq!(dense.first().unwrap().pos, 0);
+        assert_eq!(dense.last().unwrap().pos, 100_000);
+    }
+
+    #[test]
+    fn densify_midpoint_matches_the_gradient_worked_example() {
+        let stops = [stop(0, 0x44, 0x72, 0xC4), stop(100_000, 0xFF, 0xFF, 0xFF)];
+        // steps=2 puts one sample exactly at pos=50000, the spec's own
+        // worked-example midpoint -- must match lerp_srgb8_linear_light
+        // called directly at t=FX_ONE/2 (the two-stop, single-segment
+        // case makes this an exact cross-check, not just a sanity bound).
+        let dense = densify_gradient_stops(&stops, 2);
+        assert_eq!(dense[1].pos, 50_000);
+        assert_eq!(hex(dense[1].color), "C0C9E4");
+    }
+
+    #[test]
+    fn densify_positions_outside_the_authored_range_clamp_to_the_nearest_end_stop() {
+        // Authored stops don't span the full [0, 100000] range.
+        let stops = [stop(20_000, 255, 0, 0), stop(80_000, 0, 0, 255)];
+        let dense = densify_gradient_stops(&stops, 10);
+        assert_eq!(
+            dense[0].color, stops[0].color,
+            "pos=0, before the first stop, clamps to it"
+        );
+        assert_eq!(
+            dense.last().unwrap().color,
+            stops[1].color,
+            "pos=100000, after the last stop, clamps to it"
+        );
+    }
+
+    #[test]
+    fn densify_three_stops_interpolates_within_each_segment_independently() {
+        // Red -> green -> blue: a sample between stops 1/2 must only
+        // ever blend red/green, never touch blue, and vice versa for the
+        // second segment.
+        let stops = [
+            stop(0, 255, 0, 0),
+            stop(50_000, 0, 255, 0),
+            stop(100_000, 0, 0, 255),
+        ];
+        let dense = densify_gradient_stops(&stops, 4);
+        assert_eq!(dense[0].color, stops[0].color);
+        assert_eq!(
+            dense[2].color, stops[1].color,
+            "pos=50000 hits stop 2 exactly"
+        );
+        assert_eq!(dense[4].color, stops[2].color);
+        assert_eq!(dense[1].color.b, 0, "first segment never touches blue");
+        assert_eq!(dense[3].color.r, 0, "second segment never touches red");
+    }
+
+    #[test]
+    fn densify_interpolates_alpha_linearly() {
+        let stops = [
+            ResolvedGradientStop {
+                pos: 0,
+                color: ResolvedColor {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                },
+            },
+            ResolvedGradientStop {
+                pos: 100_000,
+                color: ResolvedColor {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+            },
+        ];
+        let dense = densify_gradient_stops(&stops, 4);
+        assert_eq!(dense[2].color.a, 128, "midpoint alpha is half of 255");
+    }
+
+    #[test]
+    #[should_panic(expected = "at least two stops")]
+    fn densify_panics_on_fewer_than_two_stops() {
+        let stops = [stop(0, 0, 0, 0)];
+        let _ = densify_gradient_stops(&stops, 4);
     }
 }

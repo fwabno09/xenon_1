@@ -1996,6 +1996,112 @@ fn real_entry_point_paints_a_genuine_dash_gap_not_a_solid_line() {
 }
 
 // ---------------------------------------------------------------------
+// Shape linear gradient fills (crate::theme::{shape_grad_fill,
+// resolve_shape_gradient_fill,resolve_slide_gradient_fills},
+// xenon_raster::backend::LinearGradient, this run) -- a shape's own
+// direct p:spPr/a:gradFill (a:lin only; a:path radial/rect/shape
+// gradients remain unresolved), the fill category's own gradient
+// sibling to the plain a:solidFill resolve_slide_fills already handles.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_backgrounds.pptx` slide4's "Rectangle 5"
+/// (`cNvPr id="6"`): a direct `<a:gradFill><a:gsLst><a:gs pos="0">
+/// <a:schemeClr val="tx2"/></a:gs><a:gs pos="100000"><a:schemeClr
+/// val="bg1"/></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/>
+/// </a:gradFill>` (hand-verified against the raw XML) -- neither stop
+/// has any transform ops of its own. The slide's `p:clrMapOvr` is
+/// `<a:masterClrMapping/>` (inherits the master's own map unchanged):
+/// `tx2` -> `dk2` -> the theme's own `<a:srgbClr val="1F497D"/>`, `bg1`
+/// -> `lt1` -> `<a:sysClr val="window" lastClr="FFFFFF"/>` (hand-verified
+/// against the raw master/theme XML). `ang=5400000` (90 degrees) is
+/// spec05.tex's own gradient worked example's exact angle: "vertical
+/// top-to-bottom". This slide has three gradient shapes total (a 3-stop
+/// `TextBox 2` and two structurally identical 2-stop rectangles,
+/// `Rectangle 5`/`Rectangle 6`, at different positions); `Rectangle 5` is
+/// located by its own hand-verified raw-XML geometry (`a:off x="0"
+/// y="0"`, `a:ext cx="7467600" cy="1219200"`) rather than an arbitrary
+/// index, since [`crate::render::SlideSceneWithFills::gradients`]' own
+/// stop lists are already densified by the time this test sees them, so
+/// authored stop count (2 vs 3) is no longer a distinguishing signal at
+/// this layer.
+#[test]
+fn real_world_shape_gradient_fill_paints_a_genuine_vertical_transition() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_backgrounds.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide4 = names
+        .iter()
+        .find(|n| n.ends_with("slide4.xml"))
+        .expect("slide4 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide4).expect("resolves");
+    let shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.device_aabb() == (0, 0, 7_467_600, 1_219_200))
+        .expect("Rectangle 5 at its known raw-XML off/ext is geometry-resolved");
+    let (_, grad) = scene
+        .gradients
+        .iter()
+        .find(|(id, _)| *id == shape.id)
+        .expect("Rectangle 5 resolves a gradient");
+    assert_eq!(
+        grad.angle_60000ths, 5_400_000,
+        "a:lin ang=5400000, spec05.tex's own vertical-top-to-bottom worked example"
+    );
+    // Densified stop list: first sample must be tx2 (dk2 -> 1F497D), last
+    // must be bg1 (lt1 -> FFFFFF) -- the two authored endpoints, exactly
+    // (densify_gradient_stops's own endpoint-exactness guarantee).
+    let first = grad.stops.first().expect("non-empty");
+    let last = grad.stops.last().expect("non-empty");
+    assert_eq!(
+        (first.color.r, first.color.g, first.color.b),
+        (0x1F, 0x49, 0x7D)
+    );
+    assert_eq!(
+        (last.color.r, last.color.g, last.color.b),
+        (0xFF, 0xFF, 0xFF)
+    );
+
+    let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+    let cx = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
+    let top_y = xenon_layout::math::emu_to_px(min_y + (max_y - min_y) / 20) as u32;
+    let bottom_y = xenon_layout::math::emu_to_px(max_y - (max_y - min_y) / 20) as u32;
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide4, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(
+        cx < w && top_y < h && bottom_y < h,
+        "sampled points inside the canvas"
+    );
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    let top = px(cx, top_y);
+    let bottom = px(cx, bottom_y);
+    assert!(
+        top[0] < bottom[0],
+        "top({top:?}, near 1F497D) must be darker than bottom({bottom:?}, near-white FFFFFF) \
+         at the shape's own near-top/near-bottom edges"
+    );
+    // Same y, different x within the shape -- the gradient is purely
+    // vertical (ang=90deg), so horizontal position must not matter.
+    let left_x = xenon_layout::math::emu_to_px(min_x + (max_x - min_x) / 10) as u32;
+    let right_x = xenon_layout::math::emu_to_px(max_x - (max_x - min_x) / 10) as u32;
+    let mid_y = xenon_layout::math::emu_to_px((min_y + max_y) / 2) as u32;
+    let left = px(left_x, mid_y);
+    let right = px(right_x, mid_y);
+    assert!(
+        left[0].abs_diff(right[0]) <= 2,
+        "no meaningful horizontal variation at ang=90deg: left({left:?}) vs right({right:?})"
+    );
+}
+
+// ---------------------------------------------------------------------
 // p:bgRef's "1000-offset bgFillStyleLst" style-matrix indirection
 // (crate::theme::{bg_style_ref,bg_style_slot_phclr_ops,resolve_bg_full},
 // this run) -- the twenty-sixth run's own deliberately deferred gap: a
