@@ -4,23 +4,24 @@
 //! paint halves only — no glyphs/fills/clips exist in this slice's scene
 //! graph, so `RN-A1`'s `match node` only ever takes the `Path` arm).
 
-use xenon_layout::math::emu_to_px;
+use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{QuadPath, RasterBackend, Rgba8, TinySkiaBackend};
 use crate::raster::RasterError;
-use crate::scene::{build_scene_with_kinds, paint_order, PathKind, SceneNode};
+use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
 
 /// Render one resolved slide to PNG bytes under the pinned encoder
 /// settings (App K B.10): RGBA8, bit depth 8, filter `None`, compression
 /// level 6, chunk order IHDR->IDAT->IEND, no ancillary chunks. Render
-/// scale is hardcoded to 1.0 (RN-INV-2's decimal-string `k` knob is a
-/// later ticket) — `px = round_emu(emu, 9525)` at 96 DPI. Every shape is
-/// stroked outline-only, never filled, and painted as a rectangle — see
+/// scale fixed at 1.0 — `px = round_emu(emu, 9525)` at 96 DPI; see
+/// [`render_scene_png_with_fills_kinds_strokes_and_scale`] for
+/// RN-INV-2's decimal-string `k` knob. Every shape is stroked
+/// outline-only, never filled, and painted as a rectangle — see
 /// [`render_scene_png_with_fills`] and
 /// [`render_scene_png_with_fills_and_kinds`] for the richer siblings.
 pub fn render_scene_png(resolved: &ResolvedScene) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, &[], &[], &[])
+    render_scene_png_core(resolved, &[], &[], &[], SCALE_FX_ONE)
 }
 
 /// Like [`render_scene_png`], but paints a solid fill under each shape's
@@ -34,7 +35,7 @@ pub fn render_scene_png_with_fills(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, &[], &[])
+    render_scene_png_core(resolved, fills, &[], &[], SCALE_FX_ONE)
 }
 
 /// Like [`render_scene_png_with_fills`], but shapes whose `ObjectId`
@@ -48,7 +49,7 @@ pub fn render_scene_png_with_fills_and_kinds(
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds, &[])
+    render_scene_png_core(resolved, fills, kinds, &[], SCALE_FX_ONE)
 }
 
 /// Like [`render_scene_png_with_fills_and_kinds`], but shapes whose
@@ -67,7 +68,31 @@ pub fn render_scene_png_with_fills_kinds_and_strokes(
     kinds: &[(ObjectId, PathKind)],
     strokes: &[(ObjectId, Rgba8)],
 ) -> Result<Vec<u8>, RasterError> {
-    render_scene_png_core(resolved, fills, kinds, strokes)
+    render_scene_png_core(resolved, fills, kinds, strokes, SCALE_FX_ONE)
+}
+
+/// Like [`render_scene_png_with_fills_kinds_and_strokes`], but the
+/// EMU-to-pixel mapping applies `scale_fx` (App K B.10/B.52's render
+/// scale `k`, Q16.16 fixed point — [`xenon_layout::math::parse_scale_fx`]
+/// produces one from the documented decimal-string grammar) instead of
+/// the fixed 1.0 every other function in this module still uses,
+/// including the *output canvas dimensions* (`slide_w_emu`/
+/// `slide_h_emu` scale too, not just shape coordinates — RN-INV-2's "no
+/// other scaling anywhere" posture applies uniformly). `scale_fx =
+/// `[`SCALE_FX_ONE`]` is byte-identical to
+/// [`render_scene_png_with_fills_kinds_and_strokes`] (both call through
+/// the same `emu_to_px_scaled` equivalence this crate's and
+/// `xenon-layout`'s own tests already pin). Stroke *width* still does
+/// not scale (the documented hairline-width gap — there is no real
+/// EMU-sourced width to scale yet, only a flat device-px default).
+pub fn render_scene_png_with_fills_kinds_strokes_and_scale(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    scale_fx: i64,
+) -> Result<Vec<u8>, RasterError> {
+    render_scene_png_core(resolved, fills, kinds, strokes, scale_fx)
 }
 
 fn render_scene_png_core(
@@ -75,11 +100,12 @@ fn render_scene_png_core(
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
     strokes: &[(ObjectId, Rgba8)],
+    scale_fx: i64,
 ) -> Result<Vec<u8>, RasterError> {
-    let w = px_dimension(resolved.slide_w_emu).ok_or(RasterError::InvalidDimensions)?;
-    let h = px_dimension(resolved.slide_h_emu).ok_or(RasterError::InvalidDimensions)?;
+    let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
+    let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
 
-    let scene = build_scene_with_kinds(resolved, kinds);
+    let scene = build_scene_with_kinds_and_scale(resolved, kinds, scale_fx);
     let mut backend = TinySkiaBackend::default();
     backend.begin(w, h, Rgba8::WHITE)?;
     for node in paint_order(&scene) {
@@ -127,8 +153,8 @@ fn render_scene_png_core(
     encode_png(buf.width, buf.height, &buf.pixels)
 }
 
-fn px_dimension(emu: i64) -> Option<u32> {
-    let px = emu_to_px(emu);
+fn px_dimension(emu: i64, scale_fx: i64) -> Option<u32> {
+    let px = emu_to_px_scaled(emu, scale_fx);
     u32::try_from(px).ok().filter(|&p| p > 0)
 }
 
@@ -214,6 +240,32 @@ mod tests {
         assert_eq!(reader.info().height, 720);
         assert_eq!(reader.info().color_type, png::ColorType::Rgba);
         assert_eq!(reader.info().bit_depth, png::BitDepth::Eight);
+    }
+
+    /// App K B.52's own worked example: scale "1.5" on the 16:9 default
+    /// slide size maps to a 1920x1080 canvas exactly (not 1280x720 scaled
+    /// by rounding drift) — proves the scale reaches the *canvas*
+    /// dimensions, not just shape coordinates.
+    #[test]
+    fn renders_at_the_requested_render_scale() {
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![shape("a#1", (914_400, 914_400), (1_828_800, 914_400))],
+            notes: vec![],
+        };
+        let png_bytes = render_scene_png_with_fills_kinds_strokes_and_scale(
+            &resolved,
+            &[],
+            &[],
+            &[],
+            98_304, // 1.5
+        )
+        .expect("render succeeds");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
+        let reader = decoder.read_info().expect("valid PNG");
+        assert_eq!(reader.info().width, 1920);
+        assert_eq!(reader.info().height, 1080);
     }
 
     #[test]

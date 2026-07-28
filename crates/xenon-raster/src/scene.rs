@@ -21,7 +21,7 @@
 //! everything as a rectangle, unchanged, for callers with no shape-kind
 //! data to supply.
 
-use xenon_layout::math::emu_to_px;
+use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 /// Which `prstGeom` this slice can tell apart and paint distinctly (App
@@ -100,31 +100,62 @@ pub fn build_scene(resolved: &ResolvedScene) -> SceneNode {
 /// paint as that [`PathKind`] instead of the default [`PathKind::Rect`]
 /// (a linear scan against `kinds` per shape — no `HashMap`, App K B.2,
 /// same posture as [`crate::render::render_scene_png_with_fills`]'s fill
-/// table).
+/// table). Render scale fixed at 1.0 — see
+/// [`build_scene_with_kinds_and_scale`] for the render-scale-aware
+/// sibling.
 #[must_use]
 pub fn build_scene_with_kinds(
     resolved: &ResolvedScene,
     kinds: &[(ObjectId, PathKind)],
+) -> SceneNode {
+    build_scene_with_kinds_and_scale(resolved, kinds, SCALE_FX_ONE)
+}
+
+/// Like [`build_scene_with_kinds`], but the EMU-to-pixel mapping applies
+/// `scale_fx` (App K B.10/B.52's render-scale `k`, Q16.16 fixed point —
+/// [`xenon_layout::math::parse_scale_fx`] produces one from the
+/// documented decimal-string grammar) instead of the fixed 1.0 every
+/// other builder in this crate still uses. `scale_fx =
+/// `[`SCALE_FX_ONE`]` is byte-identical to [`build_scene_with_kinds`]
+/// (proven by `xenon-layout`'s own `emu_to_px_scaled`-vs-`emu_to_px`
+/// equivalence test, reused transitively here rather than re-proven).
+#[must_use]
+pub fn build_scene_with_kinds_and_scale(
+    resolved: &ResolvedScene,
+    kinds: &[(ObjectId, PathKind)],
+    scale_fx: i64,
 ) -> SceneNode {
     let children = resolved
         .shapes
         .iter()
         .map(|shape| {
             let (min_x, min_y, max_x, max_y) = shape.device_aabb();
-            let x = emu_to_px(min_x);
-            let y = emu_to_px(min_y);
-            let w = emu_to_px(max_x) - x;
-            let h = emu_to_px(max_y) - y;
+            let x = emu_to_px_scaled(min_x, scale_fx);
+            let y = emu_to_px_scaled(min_y, scale_fx);
+            let w = emu_to_px_scaled(max_x, scale_fx) - x;
+            let h = emu_to_px_scaled(max_y, scale_fx) - y;
             // device_corners() is [TL, TR, BL, BR] (the input-box corner
             // order); reorder to perimeter order [TL, TR, BR, BL] so a
             // path built by visiting these in order never self-
             // intersects (a "bowtie" would result from the raw order).
             let raw = shape.device_corners();
             let quad_px = [
-                (emu_to_px(raw[0].0), emu_to_px(raw[0].1)),
-                (emu_to_px(raw[1].0), emu_to_px(raw[1].1)),
-                (emu_to_px(raw[3].0), emu_to_px(raw[3].1)),
-                (emu_to_px(raw[2].0), emu_to_px(raw[2].1)),
+                (
+                    emu_to_px_scaled(raw[0].0, scale_fx),
+                    emu_to_px_scaled(raw[0].1, scale_fx),
+                ),
+                (
+                    emu_to_px_scaled(raw[1].0, scale_fx),
+                    emu_to_px_scaled(raw[1].1, scale_fx),
+                ),
+                (
+                    emu_to_px_scaled(raw[3].0, scale_fx),
+                    emu_to_px_scaled(raw[3].1, scale_fx),
+                ),
+                (
+                    emu_to_px_scaled(raw[2].0, scale_fx),
+                    emu_to_px_scaled(raw[2].1, scale_fx),
+                ),
             ];
             let kind = kinds
                 .iter()
@@ -220,6 +251,28 @@ mod tests {
             SceneNode::Path { rect_px, .. } => assert_eq!(*rect_px, (96, 96, 192, 96)),
             SceneNode::Group { .. } => panic!("expected a Path node"),
         }
+    }
+
+    #[test]
+    fn build_scene_with_kinds_and_scale_scales_every_coordinate() {
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![shape("a#1", (914_400, 914_400), (1_828_800, 914_400))],
+            notes: vec![],
+        };
+        let scale_1 = build_scene_with_kinds_and_scale(&resolved, &[], SCALE_FX_ONE);
+        let scale_1_5 = build_scene_with_kinds_and_scale(&resolved, &[], 98_304); // 1.5
+        let rect_px = |scene: &SceneNode| match paint_order(scene)[0] {
+            SceneNode::Path { rect_px, .. } => *rect_px,
+            SceneNode::Group { .. } => unreachable!(),
+        };
+        assert_eq!(rect_px(&scale_1), (96, 96, 192, 96), "scale 1.0 baseline");
+        assert_eq!(
+            rect_px(&scale_1_5),
+            (144, 144, 288, 144),
+            "scale 1.5 must scale every coordinate by exactly 1.5x"
+        );
     }
 
     #[test]

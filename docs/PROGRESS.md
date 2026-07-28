@@ -39,36 +39,155 @@
   (`crate::theme::resolve_slide_strokes_with_chain`) — a placeholder
   shape with no line color of its own (direct or style-referenced) now
   resolves its matching layout, then master, placeholder's own line
-  color instead of staying strokeless. Still ahead: gradient/pattern
-  fill style-list entries (recorded as
+  color instead of staying strokeless; and (**twenty-second run**) the
+  render-scale `k` knob (App K B.10/B.52's decimal-string grammar, 16.16
+  fixed point) is no longer hardcoded to 1.0 — `xenon_layout::math::
+  parse_scale_fx`/`emu_to_px_scaled` implement the normative mapping (a
+  single `round_emu` call, no floats), and `xenon-raster` now has a
+  scale-aware render entry point
+  (`render_scene_png_with_fills_kinds_strokes_and_scale`) that applies it
+  to every coordinate *and* the output canvas dimensions, proven against
+  App K B.52's own worked example (`"1.5"` on the 16:9 default -> exactly
+  1920x1080) and visually on a real found file at three scales. **Not
+  yet wired into `xenon-core`/the CLI** — a deliberate, documented,
+  narrower gap than usual (see this run's own Done entry for why).
+  Still ahead: gradient/pattern fill style-list entries (recorded as
   present-but-unresolved); `clrMapOvr`; text shaping/autofit; the other
   185 `prstGeom` presets + `custGeom` (App K B.9 — still 2 of 187, both
   with full rotation support); the layout-type-conditional placeholder
-  type-equivalence refinement; the render-scale `k` knob (hardcoded to
-  1.0); stroke *width*/dash/cap (only the line *color* resolves — direct
-  or inherited; the raster stroke stays a hardcoded 1px hairline
-  regardless).
+  type-equivalence refinement; stroke *width*/dash/cap (only the line
+  *color* resolves — direct or inherited; the raster stroke stays a
+  hardcoded 1px hairline regardless, and does not itself scale with `k`
+  yet either — a further documented gap on top of the width gap itself);
+  wiring the render-scale knob into `xenon-core`/`render_slide.rs`/the
+  future public API's `scale` query param.
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
   1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN, whole workspace** — `cargo test --workspace`
-  2026-07-28 (twenty-first run): **285 passed / 0 failed** across every
-  crate (xenon-core lib **54** — up from 49, the 5 new
-  `resolve_slide_strokes_with_chain` unit tests below; `render_e2e`
-  **22** — up from 20, the 2 new hand-built placeholder-stroke-
-  inheritance integration tests below; every other crate's suite
-  unaffected, re-verified fresh in this same run).
-- fmt: **GREEN workspace-wide** — `cargo fmt --check` clean.
-- clippy: **GREEN workspace-wide** — `cargo clippy --workspace
-  --all-targets -- -D warnings` exit 0.
+- Tests: **GREEN for the files this run touched** — `cargo test -p
+  xenon-layout -p xenon-raster` 2026-07-28 (twenty-second run): xenon-
+  layout lib **64** (up from 57 — 7 new `parse_scale_fx`/
+  `emu_to_px_scaled` tests); xenon-raster lib **23** (up from 21 — 2 new:
+  a scene-level scale test, a render-level canvas-dimension scale test).
+  Full-workspace count last independently re-verified at the twenty-
+  first run (285 passed) and not re-run whole-workspace this run since
+  `xenon-core` was mid-edit by a concurrent process (stroke-color chain
+  inheritance, landed as commit `01d4166` partway through this run) —
+  `cargo build --workspace` re-checked clean both before and after that
+  commit landed.
+- fmt: **GREEN for xenon-layout/xenon-raster** — `cargo fmt -p
+  xenon-layout -p xenon-raster` clean.
+- clippy: **GREEN for xenon-layout/xenon-raster** — `cargo clippy -p
+  xenon-layout -p xenon-raster --all-targets -- -D warnings` exit 0.
 ## In flight
-- (nothing of this run's own — this run's stroke-color placeholder-
-  chain inheritance work (below) is committed, not in-flight.
-  `crates/xenon-model/examples/
-  validate_pptx.rs` + `tools/gen_synthetic_pptx.ps1` are still
-  uncommitted work by a separate, non-colliding concurrent loop
-  instance, not touched by this run either.)
+- (nothing of this run's own — wiring the render-scale knob into
+  `xenon-core` is explicitly deferred, not in-flight, see this run's own
+  Done entry. `crates/xenon-model/examples/validate_pptx.rs` +
+  `tools/gen_synthetic_pptx.ps1` are still uncommitted work by a
+  separate, non-colliding concurrent loop instance, not touched by this
+  run either.)
 
-## Done (this iteration, 2026-07-28 twenty-first run — stroke-color
+## Done (this iteration, 2026-07-28 twenty-second run — the render-scale
+## `k` knob: App K B.10/B.52's decimal-string grammar and 16.16 fixed-
+## point mapping, wired all the way through xenon-raster's render entry
+## point, xenon-core wiring deliberately deferred)
+- **Picked after checking what was safe, not the loop's own first
+  suggestion**: the previous run's handoff prompt's top candidates
+  (`a:lnRef` follow-on, slide background, gradient/pattern fills) all
+  live in `xenon-core::theme.rs`/`render.rs`, which `git status` showed
+  dirty with a live concurrent instance's stroke-color-chain-inheritance
+  work for this run's entire first half (landed as commit `01d4166`
+  partway through). The layout-type-conditional placeholder refinement
+  (another candidate) turned out to need `p:sldLayout@type`, which is
+  not in any typed model anywhere (root attributes are deliberately
+  "not re-modeled" per `xenon_model::tree`'s own doc comment) — reading
+  it would mean plumbing a new parameter through
+  `xenon_layout::placeholder`/`scene`'s public signatures *and*
+  `xenon-core::render`'s orchestration (the dirty file again), too
+  invasive for a one-file-collision-avoiding slice. The render-scale `k`
+  knob was the one Status-list item with a fully self-contained, already
+  well-specified implementation (App K B.52's worked example gives an
+  exact test oracle) reachable without touching `xenon-core` at all.
+- `crates/xenon-layout/src/math.rs`: `parse_scale_fx(s: &str) ->
+  Option<i64>` parses App K B.52/Appendix L's decimal-string grammar
+  (`[0-9]+` or `[0-9]+.[0-9]+`, no sign/exponent/whitespace) to Q16.16,
+  rejecting anything outside Appendix L's documented `0 < scale <= 16.0`
+  range (the `E_INVALID_ARG` boundary at a future API layer — this
+  function only classifies). No floats anywhere in the parse
+  (ARCH-REQ-18): the fractional digits round to Q16.16 via `round_emu`
+  itself, not an `f64` parse-and-round shortcut. `emu_to_px_scaled(emu,
+  scale_fx)` is the full RN-INV-2 mapping (`k` applied *before* the
+  division, one `round_emu` call: `round_emu(emu * scale_fx, 9525 *
+  65536)`); `emu_to_px` (scale-1.0) is left untouched, not rewritten in
+  terms of the new function, so its already-pinned call sites/tests stay
+  exactly as they were — a new `emu_to_px_scaled_at_scale_one_matches_
+  emu_to_px` test proves the two are provably equivalent at `scale_fx =
+  SCALE_FX_ONE` instead. New `pub const SCALE_FX_ONE` (Q16.16 "1.0",
+  deliberately not shared with `affine::FX_ONE` — same value, different
+  concept, and `math` stays this crate's dependency-free foundation).
+- `crates/xenon-raster/src/scene.rs`: `build_scene_with_kinds` now
+  delegates to a new `build_scene_with_kinds_and_scale(resolved, kinds,
+  scale_fx)`, which is what actually calls `emu_to_px_scaled` for every
+  coordinate (AABB corners *and* the true RN-REQ-16 quad corners) instead
+  of the fixed-scale `emu_to_px`.
+- `crates/xenon-raster/src/render.rs`: new
+  `render_scene_png_with_fills_kinds_strokes_and_scale` (the next rung
+  on this module's existing additive-sibling ladder —
+  `render_scene_png` -> `_with_fills` -> `_and_kinds` -> `_and_strokes`
+  -> `_and_scale`) — scales the *canvas dimensions* too
+  (`px_dimension` now takes `scale_fx`), not just shape coordinates,
+  per RN-INV-2's "no other scaling anywhere" posture applying uniformly.
+  Every earlier function in the ladder now passes `SCALE_FX_ONE`
+  through unchanged, so all of them stay byte-identical to before this
+  run. Stroke *width* still does not scale (documented: there is no real
+  EMU-sourced width to scale yet, only the existing flat 1px hairline
+  default).
+- **Tests**: 7 new `xenon-layout::math` tests (worked-example values,
+  out-of-range rejection at both ends of `(0, 16.0]`, malformed-grammar
+  rejection covering multiple-decimal-points/no-digits-around-the-point/
+  whitespace/exponent notation/sign, and the scale-1.0 equivalence
+  proof) plus the B.52 worked example itself
+  (`emu_to_px_scaled_matches_b52_worked_example`: `"1.5"` on
+  12192000x6858000 EMU -> exactly 1920x1080, no remainder). 2 new
+  `xenon-raster` tests: a scene-level test proving every coordinate
+  scales by exactly 1.5x, and a render-level test proving the *canvas*
+  itself comes out 1920x1080 (not just shape coordinates inside a
+  fixed-size canvas). `cargo test -p xenon-layout -p xenon-raster`:
+  64/64 and 23/23 green; `cargo fmt`/`cargo clippy -- -D warnings` clean
+  for both crates; `cargo build --workspace` clean, both before and
+  after the concurrent stroke-chain commit landed mid-run.
+- **Visual verification**: a scratch-only (never-committed) example in
+  `crates/xenon-core/examples/` loaded a real deck
+  (`poi_layouts.pptx` slide9, the same picture-placeholder fixture the
+  nineteenth run used) through the real, unmodified
+  `resolve_slide_scene_with_theme`, then called the new
+  `render_scene_png_with_fills_kinds_strokes_and_scale` directly
+  (bypassing `render_slide_png_with_theme`, which does not know about
+  scale yet) at three scales — confirmed exact proportional output:
+  960x720 (1.0) -> 1440x1080 (1.5) -> 480x360 (0.5), and visually
+  confirmed the 1.5x render is the same layout, correctly scaled, not
+  cropped or distorted.
+- **Deliberately not done this run**: wiring `scale_fx` into
+  `xenon-core::render::render_slide_png_with_theme`/`render_slide.rs` —
+  unlike most features this session, this one stops at a fully tested,
+  fully working *library* capability without a CLI-reachable caller yet.
+  This is an honest, recorded gap (Status above), not an oversight: the
+  natural wiring point is a new CLI flag/argument on `render_slide.rs`
+  plus a `scale`-aware sibling of `render_slide_png_with_theme`
+  (per that function's own "extend in place" convention, once a human or
+  a future run decides the CLI's argument shape) — deferred rather than
+  designed under a live-collision time crunch with the file that
+  function lives in.
+- **Concurrency note**: `git status`/`git log --oneline -5` checked
+  before starting (dirty: `xenon-core::{theme,render}.rs`,
+  `render_e2e.rs`, all from the live stroke-chain-inheritance instance)
+  and again before this write-up (clean apart from the pre-existing,
+  non-colliding `xenon-model/examples/validate_pptx.rs` +
+  `gen_synthetic_pptx.ps1`); the concurrent instance's own commit
+  (`01d4166`) landed partway through this run with zero overlap against
+  this run's files (`xenon-layout::math.rs`, `xenon-raster::{scene,
+  render}.rs`).
+
+## Done (previous iteration, 2026-07-28 twenty-first run — stroke-color
 ## placeholder-chain **inheritance**: `resolve_slide_strokes_with_chain`,
 ## the exact `resolve_slide_fills_with_chain` sibling for the line/stroke
 ## category, closing the gap the twentieth run's own Status explicitly
@@ -1872,9 +1991,15 @@
      now with full RN-REQ-16 rotation support as of the eighteenth run);
      gradient/pattern fill-style-list entries (currently recorded as
      present-but-unresolved); `p:clrMapOvr`; the layout-type-conditional
-     refinement on the placeholder body/subTitle type-equivalence class;
-     the render-scale `k` knob (App K B.10/B.52, currently hardcoded to
-     1.0); a proper `p:sldIdLst`-order slide
+     refinement on the placeholder body/subTitle type-equivalence class
+     (needs `p:sldLayout@type`, not in any typed model yet — see the
+     twenty-second run's Done entry for why that ticket was skipped);
+     wiring the now-landed render-scale `k` knob
+     (`xenon_layout::math::parse_scale_fx`/`emu_to_px_scaled`,
+     `xenon_raster::render::render_scene_png_with_fills_kinds_strokes_
+     and_scale`, twenty-second run) into `xenon-core`/`render_slide.rs` —
+     the library capability is done and tested, only the CLI/API caller
+     is missing; a proper `p:sldIdLst`-order slide
      enumeration (xenon-model doesn't model `p:presentation` yet —
      `xenon-core::presentation`/`slide_part_names` are stopgaps, flagged
      in-code). **Landed, seventeenth run**: fill/style *inheritance*

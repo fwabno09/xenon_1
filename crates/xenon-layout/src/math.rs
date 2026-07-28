@@ -69,6 +69,78 @@ pub fn emu_to_px(emu: i64) -> i64 {
     round_emu(i128::from(emu), i128::from(EMU_PER_PX_AT_SCALE_1))
 }
 
+/// Q16.16 "1.0" for the render-scale `k` knob (App K B.10/B.52) — the
+/// value [`emu_to_px_scaled`] callers pass for "no scaling" (this
+/// module's own test suite proves the two are then byte-identical to
+/// [`emu_to_px`]). Deliberately not shared with
+/// [`crate::affine::FX_ONE`] (same value, different concept — this one
+/// is the base of a *scale factor*, not an affine matrix's identity
+/// diagonal) — `math` is this crate's dependency-free foundation
+/// (`affine`/`geometry`/`color` all import from it; it imports from
+/// nothing), and keeping it that way is more valuable than deduplicating
+/// one constant. `pub` so downstream crates (`xenon-raster`) have a
+/// canonical "identity scale" to pass without redeclaring the value.
+pub const SCALE_FX_ONE: i64 = 1 << 16;
+
+/// Parse App K B.52's render-scale grammar — a plain decimal string
+/// (`[0-9]+` or `[0-9]+.[0-9]+`, no sign, no exponent, no leading/
+/// trailing whitespace) — to Q16.16 fixed point, or `None` if the string
+/// doesn't match that grammar *or* the parsed value falls outside
+/// Appendix L's documented range `0 < scale <= 16.0` (the `E_INVALID_ARG`
+/// boundary at the API layer; this function only classifies, callers
+/// decide the error). No floats anywhere in the parse (ARCH-REQ-18): the
+/// fractional digits are rounded to Q16.16 via [`round_emu`] itself —
+/// the one rounding site — rather than any ad-hoc `f64` parse-and-round.
+///
+/// Worked example (App K B.52): `"1.5"` -> `98304` (1.5 * 65536 exactly).
+#[must_use]
+pub fn parse_scale_fx(s: &str) -> Option<i64> {
+    let (int_part, frac_part) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s, None),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let int_val: i128 = int_part.parse().ok()?;
+    let frac_fx: i128 = match frac_part {
+        None => 0,
+        Some(f) if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) => return None,
+        Some(f) => {
+            let frac_num: i128 = f.parse().ok()?;
+            let den: i128 = 10i128.checked_pow(u32::try_from(f.len()).ok()?)?;
+            i128::from(round_emu(frac_num * i128::from(SCALE_FX_ONE), den))
+        }
+    };
+    let scale_fx = int_val
+        .checked_mul(i128::from(SCALE_FX_ONE))?
+        .checked_add(frac_fx)?;
+    let scale_fx = i64::try_from(scale_fx).ok()?;
+    if scale_fx > 0 && scale_fx <= 16 * SCALE_FX_ONE {
+        Some(scale_fx)
+    } else {
+        None
+    }
+}
+
+/// Convert one EMU coordinate to a device pixel at an arbitrary render
+/// scale (App K B.10/B.52's full `RN-INV-2` mapping, `k` applied
+/// *before* the division, single [`round_emu`] call): `px =
+/// round_emu(emu * scale_fx, 9525 * 65536)`. [`emu_to_px`] is the
+/// scale-1.0 special case (kept separate, not rewritten in terms of this
+/// function, to leave its already-pinned call sites and tests
+/// untouched) — the two are provably equivalent at `scale_fx =
+/// `[`SCALE_FX_ONE`]` since scaling both the numerator and denominator of
+/// an exact rational by the same positive factor never changes
+/// `round_emu`'s half-away-from-zero decision.
+#[must_use]
+pub fn emu_to_px_scaled(emu: i64, scale_fx: i64) -> i64 {
+    round_emu(
+        i128::from(emu) * i128::from(scale_fx),
+        i128::from(EMU_PER_PX_AT_SCALE_1) * i128::from(SCALE_FX_ONE),
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -123,6 +195,72 @@ mod tests {
     fn emu_to_px_matches_b52_worked_constant() {
         assert_eq!(emu_to_px(12_192_000), 1280);
         assert_eq!(emu_to_px(6_858_000), 720);
+    }
+
+    #[test]
+    fn parse_scale_fx_worked_examples() {
+        assert_eq!(parse_scale_fx("1.5"), Some(98_304));
+        assert_eq!(parse_scale_fx("1.0"), Some(65_536));
+        assert_eq!(
+            parse_scale_fx("1"),
+            Some(65_536),
+            "no fractional part is legal"
+        );
+        assert_eq!(parse_scale_fx("0.5"), Some(32_768));
+        assert_eq!(
+            parse_scale_fx("16.0"),
+            Some(1_048_576),
+            "upper bound is inclusive"
+        );
+    }
+
+    #[test]
+    fn parse_scale_fx_rejects_out_of_range() {
+        assert_eq!(parse_scale_fx("16.1"), None, "above 16.0");
+        assert_eq!(parse_scale_fx("0"), None, "must be strictly positive");
+        assert_eq!(parse_scale_fx("0.0"), None);
+        assert_eq!(parse_scale_fx("-1.0"), None, "no sign in the grammar");
+    }
+
+    #[test]
+    fn parse_scale_fx_rejects_malformed_strings() {
+        assert_eq!(parse_scale_fx(""), None);
+        assert_eq!(parse_scale_fx("abc"), None);
+        assert_eq!(parse_scale_fx("1.2.3"), None, "at most one decimal point");
+        assert_eq!(
+            parse_scale_fx("1."),
+            None,
+            "digits required after the point"
+        );
+        assert_eq!(
+            parse_scale_fx(".5"),
+            None,
+            "digits required before the point"
+        );
+        assert_eq!(parse_scale_fx(" 1.0"), None, "no surrounding whitespace");
+        assert_eq!(parse_scale_fx("1.0 "), None);
+        assert_eq!(parse_scale_fx("1e1"), None, "no exponent notation");
+    }
+
+    /// App K B.52's own worked example, verbatim: scale "1.5" (fx 98304)
+    /// on a 12192000x6858000 EMU slide (the 16:9 default) maps to
+    /// 1920x1080 px exactly, no remainder.
+    #[test]
+    fn emu_to_px_scaled_matches_b52_worked_example() {
+        let scale_fx = parse_scale_fx("1.5").expect("valid scale");
+        assert_eq!(emu_to_px_scaled(12_192_000, scale_fx), 1920);
+        assert_eq!(emu_to_px_scaled(6_858_000, scale_fx), 1080);
+    }
+
+    #[test]
+    fn emu_to_px_scaled_at_scale_one_matches_emu_to_px() {
+        for emu in [0, 1, -1, 4762, 4763, 12_192_000, 6_858_000, -9_999_999] {
+            assert_eq!(
+                emu_to_px_scaled(emu, SCALE_FX_ONE),
+                emu_to_px(emu),
+                "scale 1.0 must be byte-identical to the unscaled mapping, emu={emu}"
+            );
+        }
     }
 
     #[test]
