@@ -28,10 +28,15 @@
 //! fails a test here rather than silently shipping a stale CLI.
 //!
 //! Usage: `cargo run -p xenon-core --example render_slide -- <deck.pptx>
-//! [part-name] [out.png]` — `part-name` defaults to the first slide-typed
-//! part found (lexicographic order, see
+//! [part-name] [out.png] [scale]` — `part-name` defaults to the first
+//! slide-typed part found (lexicographic order, see
 //! `xenon_core::render::slide_part_names`'s recorded ordering note);
-//! `out.png` defaults to `<deck-stem>.png` in the current directory.
+//! `out.png` defaults to `<deck-stem>.png` in the current directory;
+//! `scale` is App K B.10/B.52's render-scale `k` (a decimal string, e.g.
+//! `"1.5"`; defaults to `"1.0"` — `xenon_layout::math::parse_scale_fx`'s
+//! documented grammar and `0 < scale <= 16.0` range apply here too, an
+//! out-of-grammar/out-of-range value fails with a usage error rather than
+//! silently clamping).
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -40,6 +45,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use xenon_layout::math::parse_scale_fx;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
@@ -48,8 +54,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let Some(pptx_path) = args.get(1) else {
         eprintln!(
-            "usage: render_slide <deck.pptx> [part-name] [out.png]\n\
-             (part-name defaults to the first slide part found; out.png defaults to <deck-stem>.png)"
+            "usage: render_slide <deck.pptx> [part-name] [out.png] [scale]\n\
+             (part-name defaults to the first slide part found; out.png defaults to \
+             <deck-stem>.png; scale is a decimal string, e.g. \"1.5\", defaulting to \"1.0\")"
         );
         return ExitCode::FAILURE;
     };
@@ -78,7 +85,20 @@ fn main() -> ExitCode {
         None => default_out_path(pptx_path),
     };
 
-    match xenon_core::render::render_slide_png_with_theme(&bytes, &part_name) {
+    let scale_fx = match args.get(4) {
+        Some(s) => match parse_scale_fx(s) {
+            Some(fx) => fx,
+            None => {
+                eprintln!(
+                    "invalid scale {s:?}: must be a decimal string in (0, 16.0], e.g. \"1.5\""
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => xenon_layout::math::SCALE_FX_ONE,
+    };
+
+    match xenon_core::render::render_slide_png_with_theme(&bytes, &part_name, scale_fx) {
         Ok(png_bytes) => match fs::write(&out_path, &png_bytes) {
             Ok(()) => {
                 println!(

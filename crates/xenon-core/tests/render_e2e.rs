@@ -14,6 +14,7 @@ use xenon_core::render::{
     resolve_slide_scene, resolve_slide_scene_with_chain, resolve_slide_scene_with_theme,
     slide_part_names,
 };
+use xenon_layout::math::SCALE_FX_ONE;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
@@ -666,7 +667,7 @@ fn schemeclr_solid_fill_resolves_through_the_full_layout_master_theme_chain() {
         "theme accent1 is pure red in this fixture"
     );
 
-    let png_bytes = render_slide_png_with_theme(&bytes, &names[0]).expect("renders");
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert_eq!((w, h), (192, 96)); // 1828800x914400 EMU / 9525
     let center = ((h / 2 * w + w / 2) * 4) as usize;
@@ -736,7 +737,7 @@ fn real_world_literal_hex_solid_fill_paints_the_exact_authored_color() {
         "the file's own srgbClr val=\"3333CC\", no transform ops present"
     );
 
-    let png_bytes = render_slide_png_with_theme(&bytes, &names[0]).expect("renders");
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     // sldSz 9144000x6858000 (4:3) / 9525 = 960x720 exactly.
     assert_eq!((w, h), (960, 720));
@@ -749,6 +750,35 @@ fn real_world_literal_hex_solid_fill_paints_the_exact_authored_color() {
         &pixels[idx..idx + 4],
         &[0x33, 0x33, 0xCC, 0xFF],
         "the rendered PNG's actual pixel color at the shape's location"
+    );
+}
+
+/// The same real found file and shape as
+/// `real_world_literal_hex_solid_fill_paints_the_exact_authored_color`,
+/// rendered through the CLI-facing `render_slide_png_with_theme` at App K
+/// B.52's own worked scale ("1.5") instead of `SCALE_FX_ONE` -- proves the
+/// render-scale `k` knob (twenty-second/twenty-third runs) reaches the
+/// real end-to-end entry point, not just `xenon-raster`'s own unit tests:
+/// the canvas comes out exactly 1.5x (960x720 -> 1440x1080, no rounding
+/// drift) and the shape's resolved fill color still paints correctly at
+/// its scaled position.
+#[test]
+fn real_world_deck_renders_at_a_non_default_render_scale() {
+    let bytes = test_examples_pptx("poi_54542_cropped_bitmap.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+
+    let scale_fx = xenon_layout::math::parse_scale_fx("1.5").expect("valid scale");
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], scale_fx).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1440, 1080), "960x720 scaled by exactly 1.5x");
+    // The same shape location as the scale-1.0 test, scaled by 1.5x.
+    let (px, py) = (225u32, 135u32);
+    let idx = ((py * w + px) * 4) as usize;
+    assert_eq!(
+        &pixels[idx..idx + 4],
+        &[0x33, 0x33, 0xCC, 0xFF],
+        "the shape's resolved fill color is unaffected by render scale"
     );
 }
 
@@ -819,7 +849,7 @@ fn real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_paints() 
     let cx = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
     let cy = xenon_layout::math::emu_to_px((min_y + max_y) / 2) as u32;
 
-    let png_bytes = render_slide_png_with_theme(&bytes, &slide2).expect("renders");
+    let png_bytes = render_slide_png_with_theme(&bytes, &slide2, SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert!(cx < w && cy < h, "sampled point must be inside the canvas");
     let idx = ((cy * w + cx) * 4) as usize;
@@ -892,7 +922,7 @@ fn real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box() {
         "exactly one ellipse-prstGeom shape on this slide"
     );
 
-    let png_bytes = render_slide_png_with_theme(&bytes, slide3).expect("renders");
+    let png_bytes = render_slide_png_with_theme(&bytes, slide3, SCALE_FX_ONE).expect("renders");
     let (width, height, pixels) = decode_png(&png_bytes);
     // ppt/presentation.xml declares sldSz cx="9144000" cy="6858000" (4:3)
     // -> 960x720 device px exactly (both divisions exact by 9525).
@@ -1087,7 +1117,7 @@ fn placeholder_with_no_own_fill_inherits_its_layout_placeholders_fill() {
     );
 
     // The real CLI entry point, not just the library resolution function.
-    let png_bytes = render_slide_png_with_theme(&bytes, &names[0]).expect("renders");
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert_eq!((w, h), (192, 96)); // 1828800x914400 EMU / 9525
     let center = ((h / 2 * w + w / 2) * 4) as usize;
@@ -1185,7 +1215,7 @@ fn real_world_direct_ln_solid_fill_wins_over_a_present_style_lnref() {
     let top_row = xenon_layout::math::emu_to_px(min_y) as u32;
     let mid_col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
 
-    let png_bytes = render_slide_png_with_theme(&bytes, &names[0]).expect("renders");
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert!(
         top_row < h && mid_col < w,
@@ -1275,7 +1305,7 @@ fn real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_transform
     let top_row = xenon_layout::math::emu_to_px(min_y) as u32;
     let mid_col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
 
-    let png_bytes = render_slide_png_with_theme(&bytes, slide1).expect("renders");
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert!(
         top_row < h && mid_col < w,
@@ -1479,7 +1509,7 @@ fn placeholder_with_no_own_line_color_inherits_its_layout_placeholders_line_colo
     let top_row = xenon_layout::math::emu_to_px(min_y) as u32;
     let mid_col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
 
-    let png_bytes = render_slide_png_with_theme(&bytes, &names[0]).expect("renders");
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert_eq!((w, h), (192, 96)); // 1828800x914400 EMU / 9525
     assert!(

@@ -11,7 +11,7 @@ use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::Rgba8;
-use xenon_raster::render::{render_scene_png, render_scene_png_with_fills_kinds_and_strokes};
+use xenon_raster::render::{render_scene_png, render_scene_png_with_fills_kinds_strokes_and_scale};
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
 
@@ -405,9 +405,23 @@ fn read_clr_map_for(
 /// sibling — a new sibling is invisible to the CLI example until someone
 /// remembers to update it by hand, which is exactly the gap that has
 /// already regressed this project's one real demo twice.
+///
+/// **Signature change, twenty-third run**: `scale_fx` (App K B.10/B.52's
+/// render scale `k`, Q16.16 fixed point —
+/// [`xenon_layout::math::parse_scale_fx`] produces one from the
+/// documented decimal-string grammar; pass
+/// [`xenon_layout::math::SCALE_FX_ONE`] for "no scaling") is a new
+/// required parameter, not threaded in via the growing
+/// [`SlideSceneWithFills`] struct the way `kinds`/`fills`/`strokes` were
+/// — those are all *derived from the deck's own XML*, so they had
+/// nothing for a caller to supply; render scale is a genuine caller
+/// option (thumbnailing, a retina-display request, …), so "extend in
+/// place" here means the signature itself grows, same as every other
+/// caller-supplied knob would.
 pub fn render_slide_png_with_theme(
     pptx_bytes: &[u8],
     part_name: &str,
+    scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let SlideSceneWithFills {
         scene,
@@ -433,6 +447,6 @@ pub fn render_slide_png_with_theme(
     };
     let fills = to_rgba8(fills);
     let strokes = to_rgba8(strokes);
-    render_scene_png_with_fills_kinds_and_strokes(&scene, &fills, &kinds, &strokes)
+    render_scene_png_with_fills_kinds_strokes_and_scale(&scene, &fills, &kinds, &strokes, scale_fx)
         .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
