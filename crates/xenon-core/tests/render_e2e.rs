@@ -1331,6 +1331,83 @@ fn real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_transform
 }
 
 // ---------------------------------------------------------------------
+// p:style/a:fillRef against a real found file, committed regression
+// coverage (Next-list item, closing the gap the eleventh run's own
+// Done entry named: that run's real-file proof --
+// `poi_themes.pptx` slide1's fillRef resolving to `#4F81BD` -- was a
+// one-off scratch check, never committed. This is the same category of
+// gap, closed with a different real found file, not a re-run of that
+// exact one.)
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_sd_accent-color.pptx` slide1's "Prostokąt 3"
+/// (`cNvPr id="4"`, the same shape/file
+/// `real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_
+/// transform_chain` above already uses for its *line* color): its
+/// `p:spPr` has **no** `a:solidFill` at all (hand-verified against the
+/// raw XML) -- the shape's only fill-color source is `p:style/a:fillRef
+/// idx="1"` (`a:schemeClr val="accent6"`, no transform ops on the
+/// fillRef's own color child). `ppt/theme/theme1.xml`'s
+/// `a:fmtScheme/a:fillStyleLst`'s 1st entry (hand-verified) is a bare
+/// `<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>` -- no
+/// fmtScheme-side transform ops on the `phClr` slot either, so this
+/// specific fixture's fillRef path has nothing left to compose (the
+/// documented "fillStyleLst-side ops not composed in" gap, `theme.rs`'s
+/// own module doc, does not apply here) -- a clean, unambiguous real
+/// found file pinning the base `p:style/a:fillRef` *resolution* itself:
+/// theme lookup -> `phClr` substitution -> `accent6` = `70AD47`, no
+/// further transform. (The existing lnRef test above touches this same
+/// shape's fill only incidentally, to compute an expected stroke/fill AA
+/// blend -- it never asserts the fill's own resolved value.)
+#[test]
+fn real_world_style_ref_only_fillref_resolves_through_the_phclr_slot_with_no_ops() {
+    let bytes = test_examples_pptx("lo_sd_accent-color.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert_eq!(
+        with_fills.fills.len(),
+        1,
+        "the slide's one shape has no direct a:solidFill, only a style-ref fillRef"
+    );
+    let (fill_id, fill) = with_fills.fills[0];
+    assert_eq!(
+        (fill.r, fill.g, fill.b, fill.a),
+        (0x70, 0xAD, 0x47, 255),
+        "fillRef idx=1's own accent6, no transform ops present on either \
+         the fillRef's own color child or the theme's fillStyleLst[1] \
+         phClr slot"
+    );
+
+    let shape = with_fills
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == fill_id)
+        .expect("the filled shape is also geometry-resolved");
+    let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+    let cx = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
+    let cy = xenon_layout::math::emu_to_px((min_y + max_y) / 2) as u32;
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(cx < w && cy < h, "sampled point inside the canvas");
+    let idx = ((cy * w + cx) * 4) as usize;
+    assert_eq!(
+        &pixels[idx..idx + 4],
+        &[0x70, 0xAD, 0x47, 0xFF],
+        "the rendered PNG's actual pixel color at the shape's center \
+         (well inside the stroke outline, unlike the edge samples the \
+         lnRef tests above use)"
+    );
+}
+
+// ---------------------------------------------------------------------
 // Placeholder line/stroke color *inheritance* (crate::theme::
 // resolve_slide_strokes_with_chain, LR-A1 step 3's fill/line/effect
 // property category's line half -- the exact `resolve_slide_fills_with_

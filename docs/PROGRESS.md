@@ -60,25 +60,137 @@
   regardless, and does not itself scale with `k` either — the render-
   scale knob now reaches every *coordinate*, but a hairline stroke has
   no EMU-sourced width to scale in the first place, same root cause as
-  the width gap itself).
+  the width gap itself); and (**twenty-fourth run**) the `p:style/
+  a:fillRef` style-matrix fill path now has **committed** `render_e2e.rs`
+  regression coverage against a real found file, not just a scratch
+  check — closing the exact gap the eleventh run's own Done entry
+  flagged as still open (its `poi_themes.pptx` real-file proof was a
+  one-off, never committed).
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
   1.97.1 via rust-toolchain.toml).
 - Tests: **GREEN, whole workspace** — `cargo test --workspace`
-  2026-07-28 (twenty-third run): every crate green (xenon-core `lib`
-  **54**, `render_e2e` **23** — up from 22, the new
-  `real_world_deck_renders_at_a_non_default_render_scale` test; every
-  other crate's suite unaffected, re-verified fresh in this same run
-  after the twenty-second run's `xenon-layout`/`xenon-raster` growth).
+  2026-07-28 (twenty-fourth run): every crate green, **294 passed / 0
+  failed** total, counted two ways (this run's own fresh full-suite run
+  before touching anything came out at 293 passed — its own independent
+  recount, not just trust of the twenty-third run's claimed number —
+  then 294 after this run's one new test landed); xenon-core `lib`
+  **54**, `render_e2e` **24** — up from 23, the new
+  `real_world_style_ref_only_fillref_resolves_through_the_phclr_slot_
+  with_no_ops` test; every other crate's suite unaffected.
 - fmt: **GREEN workspace-wide** — `cargo fmt --check` clean.
 - clippy: **GREEN workspace-wide** — `cargo clippy --workspace
   --all-targets -- -D warnings` exit 0.
+- **Render-scale `k` knob independently re-verified this run** (this
+  run's own briefing asked for a fresh check before building on it, not
+  a re-trust of the twenty-third run's claim): ran the actual CLI
+  (`cargo run -p xenon-core --example render_slide --`) against
+  `corpus/00_smoke/three-slides.pptx` at scales `"1.0"`/`"2.0"`/`"0.5"`,
+  then read each output PNG's IHDR chunk's width/height fields directly
+  via `xxd` (raw bytes, not through any xenon code — an independent
+  decode) — `1280x720` -> `2560x1440` (exactly 2x) -> `640x360` (exactly
+  0.5x), no rounding drift. The knob works as claimed; nothing needed
+  fixing.
+
 ## In flight
 - (nothing — `crates/xenon-model/examples/validate_pptx.rs` +
   `tools/gen_synthetic_pptx.ps1` are still uncommitted work by a
   separate, non-colliding concurrent loop instance, not touched by this
   run.)
 
-## Done (this iteration, 2026-07-28 twenty-third run — wiring the
+## Done (this iteration, 2026-07-28 twenty-fourth run — a committed
+## `render_e2e.rs` fixture for `p:style/a:fillRef` against a real found
+## file, closing the exact gap the eleventh run's own Done entry named;
+## plus this run's required independent re-check of the render-scale `k`
+## knob before building on it)
+- **Started clean, no concurrency episode this run**: `git log --oneline
+  -5`/`git status` at the very start matched the last known-good commit
+  (`5cd2da7`) exactly, same untracked-file set as recorded there
+  (`Test_Examples/`, `crates/xenon-model/examples/`,
+  `tools/gen_synthetic_pptx.ps1`, plus the loose PDF/zip files at repo
+  root). Re-checked again immediately before this write-up: still clean,
+  no new commits landed, nothing else dirty.
+- **Render-scale knob re-verification, done first per this run's own
+  briefing**: before building anything on top of the twenty-second/
+  twenty-third runs' render-scale work, ran the actual CLI (`cargo run -p
+  xenon-core --example render_slide -- corpus/00_smoke/three-slides.pptx
+  /ppt/slides/slide1.xml <out>.png <scale>`) at `"1.0"`, `"2.0"`, and
+  `"0.5"`, then decoded each output PNG's IHDR chunk's width/height
+  fields directly with `xxd -s 16 -l 8 -p` (raw bytes at the fixed IHDR
+  offset every PNG has — an independent check, not calling any xenon
+  decoding code): `1280x720` -> `2560x1440` (exactly 2.0x) ->
+  `640x360` (exactly 0.5x), no rounding drift in either direction. Also
+  re-ran `cargo build`/`cargo test --workspace`/`cargo fmt --check`/
+  `cargo clippy --workspace --all-targets -- -D warnings` fresh before
+  touching any file — all green, **293 passed / 0 failed** (this run's
+  own independent count, not just trusting the twenty-third run's
+  claimed number). Conclusion: the knob works exactly as claimed; no fix
+  was needed, so this run moved on to its actual target.
+- **The gap, precisely** (Next-list item 1, itself citing the eleventh
+  run's own Done entry): the eleventh run proved `p:style/a:fillRef`
+  resolves correctly against a real found file (`poi_themes.pptx`
+  slide1, `#4F81BD`) but that proof was "a one-off (not a committed
+  test... `Test_Examples/` isn't rights-cleared into the governed
+  corpus)" — every later run's real-world fillRef-adjacent coverage
+  (seventeenth run's fill-inheritance search, twentieth/twenty-first
+  runs' lnRef work) either used hand-built fixtures or touched a
+  fillRef-filled shape only incidentally (see next bullet), so no
+  committed `render_e2e.rs` test pinned the base `p:style/a:fillRef`
+  *resolution* itself against a real file's exact expected color.
+- **Found a real file that isolates the fillRef path cleanly, reusing an
+  already-present fixture rather than searching for a new one**:
+  `Test_Examples/pptx/lo_sd_accent-color.pptx` slide1's "Prostokąt 3" —
+  the exact same shape the twenty-first run's
+  `real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_
+  transform_chain` test already uses for its *line* color — has a
+  `p:spPr` with **no** `a:solidFill` at all (hand-verified against the
+  raw XML dumped via a throwaway PowerShell `ZipFile` read, not
+  committed): its only fill source is `p:style/a:fillRef idx="1"`
+  (`a:schemeClr val="accent6"`, no transform ops on the fillRef's own
+  color child). `ppt/theme/theme1.xml`'s `a:fmtScheme/a:fillStyleLst`'s
+  1st entry (also hand-verified) is a bare `<a:solidFill><a:schemeClr
+  val="phClr"/></a:solidFill>` — no fmtScheme-side transform ops on the
+  `phClr` slot either, so this specific fixture's fillRef path has
+  nothing left to compose (the documented "fillStyleLst-side ops not
+  composed in" gap, `theme.rs`'s own module doc, genuinely does not
+  apply to this fixture — checked, not assumed). The existing lnRef test
+  above already looks up this same shape's *fill* internally (to compute
+  an expected stroke/fill 50/50 AA blend) but never asserts the fill's
+  own resolved value against theme math — this run's new test is the
+  first to pin it.
+- `crates/xenon-core/tests/render_e2e.rs`: new test
+  `real_world_style_ref_only_fillref_resolves_through_the_phclr_slot_
+  with_no_ops` — asserts `resolve_slide_scene_with_theme`'s one resolved
+  fill is exactly `(0x70, 0xAD, 0x47, 255)` (theme `accent6`, no
+  transform), then renders through the unmodified
+  `render_slide_png_with_theme` and samples the decoded PNG at the
+  shape's own resolved `device_aabb()` center (computed programmatically
+  via `xenon_layout::math::emu_to_px`, not a hand-picked coordinate, and
+  deliberately the shape's *center* rather than an edge — unlike the
+  lnRef tests' edge samples, which need the edge for their stroke/fill
+  blend math, this test wants a point unaffected by any stroke
+  antialiasing) — confirms the exact same color paints through the real
+  CLI-facing entry point, not just the library call.
+- **Verified genuine red-then-green**: temporarily replaced
+  `resolve_shape_fill_full`'s `p:style/a:fillRef` fallback with a
+  hardcoded `None` (leaving the direct-`a:solidFill` branch intact),
+  confirmed the new test failed for the exact expected reason
+  (`left: 0, right: 1` on `with_fills.fills.len()`), then restored the
+  original file and confirmed the test passed again.
+- **Verification**: `cargo test -p xenon-core --test render_e2e` —
+  24/24 (up from 23); `cargo test --workspace` — **294 passed / 0
+  failed** (up from 293, reported in `## Status` above); `cargo fmt
+  --check`/`cargo clippy --workspace --all-targets -- -D warnings` both
+  clean workspace-wide. A scratch-only example
+  (`crates/xenon-core/examples/scratch_fillref_check.rs`, written, run
+  to confirm the resolved fill/geometry values before committing to
+  them in the real test, then deleted) and a scratch theme-XML dump
+  (`target/scratch_scan/`, deleted) were never committed — same "run it,
+  look at it, delete it" posture every prior run's scratch checks used;
+  `git status` confirmed clean of both before this write-up.
+- REQ: SPEC-04 LR-A1 step 3 (fill/style property category, style-matrix
+  half), same REQ the eleventh run's original (uncommitted) proof cited.
+
+## Done (previous iteration, 2026-07-28 twenty-third run — wiring the
 ## render-scale `k` knob all the way to the CLI, closing the exact gap
 ## the twenty-second run's own Status/Next lists named)
 - **Picked up its own handoff, this time with no collision**: `git
@@ -2014,13 +2126,17 @@
    sibling, so `render_slide.rs` and its guard test in `render_e2e.rs`
    need no further changes.
    Candidates, roughly plan-ordered (plan/plan.tex wk7-12):
-   - A **committed** `render_e2e.rs` fixture exercising the
-     `p:style/a:fillRef` path specifically with a real found file (the
-     eleventh run's real-file proof was a one-off scratch check, not
-     committed regression coverage) — this run's two new real-world
-     tests cover direct `a:solidFill` (base + full transform chain) but
-     not the style-ref path against a *found* file (only the tenth/
-     eleventh runs' hand-built fixtures exercise style-ref).
+   - ~~A **committed** `render_e2e.rs` fixture exercising the
+     `p:style/a:fillRef` path specifically with a real found file~~ —
+     **landed, twenty-fourth run**:
+     `real_world_style_ref_only_fillref_resolves_through_the_phclr_slot_
+     with_no_ops` (`lo_sd_accent-color.pptx` slide1's "Prostokąt 3",
+     `fillRef idx="1"` -> `accent6` = `70AD47`, no transform ops on
+     either the fillRef's own color child or the theme's
+     fillStyleLst[1] `phClr` slot) — the eleventh run's own real-file
+     proof (`poi_themes.pptx`, `#4F81BD`) is *still* not itself
+     committed, but the gap this item named (no committed real-world
+     fillRef coverage at all) is now closed by a different real file.
    - **Registry-disciplined spec edit for flag (j)** (new this run,
      below): reconcile spec04's inline color-vector table's three
      disagreeing rows against a from-scratch independent recomputation.
@@ -2076,11 +2192,20 @@
      `render_slide_png_with_theme` — no real found file exercises this
      exact gap (same 234/3441-file empty-search finding as the
      seventeenth run's identical fill-category search), so its committed
-     coverage is a hand-built fixture. Still open: stroke width/dash/cap
+     coverage is a hand-built fixture. **Landed, twenty-second/twenty-
+     third runs**: the render-scale `k` knob, library-only then wired
+     all the way to the CLI — independently re-verified working (not
+     just re-trusted) by the twenty-fourth run, see `## Status` above.
+     **Landed, twenty-fourth run**: a committed real-world `p:style/
+     a:fillRef` fixture (see the item this bullet block's own first
+     entry above, now struck through). Still open: stroke width/dash/cap
      (only line *color* resolves, direct or inherited), plus composing
      the fmtScheme fill-style-list entry's own transform ops with the
      `a:fillRef`/`a:lnRef` substituted color's own ops (still the
-     eleventh run's original documented gap, unaffected by this run).
+     eleventh run's original documented gap, unaffected by this run) —
+     this is now the longest-standing open item in this list, worth
+     picking up soon; `p:bg`/`p:bgPr`/`p:bgRef` slide-background
+     resolution (also still open, unaffected).
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
    graphicFrame typing, DM-A2 post-lift graph validation, and the arena/
@@ -2218,7 +2343,14 @@
   matched the last known-good commit exactly, with no other instance's
   files dirty in between. Recorded for completeness, not because
   anything eventful happened; the claim/lock-file suggestion remains
-  unactioned.
+  unactioned. **Update, twenty-second/twenty-third/twenty-fourth runs**:
+  three runs in a row with no colliding episode — each checked `git log`/
+  `git status` at start and end and found the tree exactly matching the
+  prior run's committed state, no other instance's files dirty at any
+  point. The claim/lock-file suggestion remains unactioned; whether that
+  still matters is an open question for whoever is actually running
+  multiple concurrent instances against this checkout (this run has no
+  visibility into that decision either way).
 - **Spec gaps found while encoding the layer check** (spec-side fixes via
   registry discipline needed, not code-side improvisation):
   (a) **ARCH-REQ-1's edge set predates the `xenon-xml` crate** — no
