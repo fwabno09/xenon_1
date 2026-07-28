@@ -222,9 +222,11 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_scale_and_background(
 /// this module still uses for every shape. A shape absent from `styles`
 /// keeps that default, so this is behavior-identical to
 /// [`render_scene_png_with_fills_kinds_strokes_widths_scale_and_background`]
-/// whenever `styles` is empty. Dash (`a:prstDash`) is **not
-/// implemented** — every stroke is solid regardless of the shape's own
-/// dash pattern, a documented, narrower gap than cap/join.
+/// whenever `styles` is empty. `StrokeStyle` also carries the resolved
+/// dash preset (`a:prstDash`, [`crate::backend::DashPattern`]) — a
+/// shape whose `StrokeStyle` resolves a non-`Solid` dash paints with
+/// real on/off gaps, scaled by the shape's own resolved stroke width,
+/// not just a solid line regardless of the authored pattern.
 #[allow(clippy::too_many_arguments)]
 pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_background(
     resolved: &ResolvedScene,
@@ -368,7 +370,7 @@ fn encode_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>, RasterEr
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::backend::{LineCap, LineJoin};
+    use crate::backend::{DashPattern, LineCap, LineJoin};
     use xenon_layout::affine::Affine2Fx;
     use xenon_layout::scene::{ObjectId, ResolvedShape};
 
@@ -519,6 +521,7 @@ mod tests {
             StrokeStyle {
                 cap: LineCap::Round,
                 join: LineJoin::Round,
+                dash: DashPattern::Solid,
             },
         )];
         let png_bytes =

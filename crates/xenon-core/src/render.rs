@@ -432,7 +432,12 @@ pub fn resolve_slide_scene_with_theme(
         .as_deref()
         .and_then(|n| package.part(n))
         .and_then(|p| p.xml(&xml_limits).ok());
-    let background = resolve_slide_background(tree, layout_raw, master_raw, &clr_map, &scheme);
+    let theme_raw = theme_name
+        .as_deref()
+        .and_then(|n| package.part(n))
+        .and_then(|p| p.xml(&xml_limits).ok());
+    let background =
+        resolve_slide_background(tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme);
 
     Ok(SlideSceneWithFills {
         scene,

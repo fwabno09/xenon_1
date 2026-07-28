@@ -17,7 +17,7 @@
 //! identical RAS-* acceptance battery" (RN-REQ-18) a meaningful statement
 //! about the trait's eventual full shape.
 
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform};
 
 use crate::raster::RasterError;
 
@@ -123,8 +123,68 @@ pub enum LineJoin {
     Bevel,
 }
 
-/// `a:ln`'s cap + join, always read together from the same element in
-/// practice — bundled into one type rather than two independent
+/// `a:prstDash@val` (App K B.10/`spec05.tex`'s own "Dash & arrowhead
+/// reference" pinned table): the preset on/off run-length vocabulary,
+/// each variant's [`Self::multiples`] giving its pattern in *line-width
+/// multiples* — the pattern is scaled by the shape's own resolved stroke
+/// width at raster time ([`sk_stroke`]), never a fixed device-pixel
+/// length, so the same preset looks proportionally right at any stroke
+/// width or render scale. `a:custDash` (arbitrary `ds`/`sp` pairs in
+/// Pct1000 of width) is out of scope for this slice — only the eleven
+/// named presets `spec05.tex` tabulates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DashPattern {
+    /// `val="solid"`, or absent (ECMA's own default) — no dash array at
+    /// all, a plain continuous stroke.
+    #[default]
+    Solid,
+    /// `1,3`.
+    Dot,
+    /// `4,3`.
+    Dash,
+    /// `8,3`.
+    LgDash,
+    /// `4,3,1,3`.
+    DashDot,
+    /// `8,3,1,3`.
+    LgDashDot,
+    /// `8,3,1,3,1,3`.
+    LgDashDotDot,
+    /// `3,1`.
+    SysDash,
+    /// `1,1`.
+    SysDot,
+    /// `3,1,1,1`.
+    SysDashDot,
+    /// `3,1,1,1,1,1`.
+    SysDashDotDot,
+}
+
+impl DashPattern {
+    /// This preset's on/off run lengths in line-width multiples
+    /// (`spec05.tex`'s pinned table, transcribed verbatim), or `None` for
+    /// [`Self::Solid`] — the "no dash array" case
+    /// (`tiny_skia::Stroke::dash: None`).
+    #[must_use]
+    pub fn multiples(self) -> Option<&'static [f32]> {
+        match self {
+            DashPattern::Solid => None,
+            DashPattern::Dot => Some(&[1.0, 3.0]),
+            DashPattern::Dash => Some(&[4.0, 3.0]),
+            DashPattern::LgDash => Some(&[8.0, 3.0]),
+            DashPattern::DashDot => Some(&[4.0, 3.0, 1.0, 3.0]),
+            DashPattern::LgDashDot => Some(&[8.0, 3.0, 1.0, 3.0]),
+            DashPattern::LgDashDotDot => Some(&[8.0, 3.0, 1.0, 3.0, 1.0, 3.0]),
+            DashPattern::SysDash => Some(&[3.0, 1.0]),
+            DashPattern::SysDot => Some(&[1.0, 1.0]),
+            DashPattern::SysDashDot => Some(&[3.0, 1.0, 1.0, 1.0]),
+            DashPattern::SysDashDotDot => Some(&[3.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+        }
+    }
+}
+
+/// `a:ln`'s cap + join + dash, always read together from the same element
+/// in practice — bundled into one type rather than independent
 /// parameters on every stroke call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StrokeStyle {
@@ -132,6 +192,9 @@ pub struct StrokeStyle {
     pub cap: LineCap,
     /// The line join (miter/round/bevel), miter limit fixed at 8.0.
     pub join: LineJoin,
+    /// The dash preset (`a:prstDash@val`), `Solid` (no dashing) by
+    /// default.
+    pub dash: DashPattern,
 }
 
 /// RN-REQ-18's backend trait (see module docs for the adaptation note).
@@ -210,6 +273,24 @@ fn sk_rect(path: &RectPath) -> Option<Rect> {
     Rect::from_xywh(path.x, path.y, path.w, path.h)
 }
 
+/// `DashPattern` -> `tiny_skia::StrokeDash`: each of the preset's own
+/// line-width multiples ([`DashPattern::multiples`]) scaled by the
+/// shape's actual resolved `width_px` (already scale-`k`-aware by the
+/// time it reaches here, same posture as every other stroke parameter in
+/// this module) — `spec05.tex`'s own table gives the pattern "in
+/// stroke-width multiples", not a fixed device length. Zero dash phase
+/// (`spec05.tex`: "dash phase starts at path start" — this crate paints
+/// no open subpaths yet, only closed quad/ellipse outlines, so there is
+/// no independent phase to author). `None` for [`DashPattern::Solid`]
+/// (no dash array — a plain continuous stroke) or on the degenerate
+/// `width_px <= 0.0` case (`StrokeDash::new` itself rejects an all-zero
+/// array, so this falls back to solid rather than panicking/erroring).
+fn sk_dash(dash: DashPattern, width_px: f32) -> Option<StrokeDash> {
+    let multiples = dash.multiples()?;
+    let array: Vec<f32> = multiples.iter().map(|m| m * width_px).collect();
+    StrokeDash::new(array, 0.0)
+}
+
 /// `StrokeStyle` -> `tiny_skia::Stroke`, miter limit fixed at 8.0
 /// (`spec05.tex`'s own "miter limit 8.0 fixed" policy — not a per-shape
 /// `a:miter@lim` read, so there is no limit parameter to thread through
@@ -228,7 +309,7 @@ fn sk_stroke(width_px: f32, style: StrokeStyle) -> Stroke {
             LineJoin::Round => tiny_skia::LineJoin::Round,
             LineJoin::Bevel => tiny_skia::LineJoin::Bevel,
         },
-        ..Stroke::default()
+        dash: sk_dash(style.dash, width_px),
     }
 }
 
@@ -461,12 +542,14 @@ mod tests {
         assert_eq!(s.line_cap, tiny_skia::LineCap::Butt);
         assert_eq!(s.line_join, tiny_skia::LineJoin::Miter);
         assert_eq!(s.miter_limit, 8.0, "spec05.tex's own fixed miter-8 policy");
+        assert_eq!(s.dash, None, "Solid (the default) carries no dash array");
 
         let s = sk_stroke(
             2.0,
             StrokeStyle {
                 cap: LineCap::Round,
                 join: LineJoin::Round,
+                dash: DashPattern::Solid,
             },
         );
         assert_eq!(s.line_cap, tiny_skia::LineCap::Round);
@@ -478,10 +561,62 @@ mod tests {
             StrokeStyle {
                 cap: LineCap::Square,
                 join: LineJoin::Bevel,
+                dash: DashPattern::Solid,
             },
         );
         assert_eq!(s.line_cap, tiny_skia::LineCap::Square);
         assert_eq!(s.line_join, tiny_skia::LineJoin::Bevel);
+    }
+
+    /// `DashPattern` -> `tiny_skia::StrokeDash`: each preset's own
+    /// line-width multiples ([`DashPattern::multiples`]) scaled by the
+    /// call's `width_px` -- checked via `StrokeDash`'s own `PartialEq`
+    /// (no public accessor exists, so equality against an independently
+    /// constructed expected value is the only way to check this from
+    /// outside `tiny_skia_path::dash`, and this module is not that crate,
+    /// so this is exactly as much inspection as is possible).
+    #[test]
+    fn sk_stroke_scales_the_dash_pattern_by_the_resolved_stroke_width() {
+        let s = sk_stroke(
+            2.0,
+            StrokeStyle {
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+                dash: DashPattern::Dash,
+            },
+        );
+        assert_eq!(
+            s.dash,
+            StrokeDash::new(vec![8.0, 6.0], 0.0),
+            "Dash's 4,3 multiples scaled by width_px=2.0"
+        );
+
+        let s = sk_stroke(
+            1.0,
+            StrokeStyle {
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+                dash: DashPattern::SysDashDotDot,
+            },
+        );
+        assert_eq!(
+            s.dash,
+            StrokeDash::new(vec![3.0, 1.0, 1.0, 1.0, 1.0, 1.0], 0.0),
+            "SysDashDotDot's own multiples, unscaled at width_px=1.0"
+        );
+    }
+
+    #[test]
+    fn sk_stroke_solid_has_no_dash_array_regardless_of_width() {
+        let s = sk_stroke(
+            5.0,
+            StrokeStyle {
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+                dash: DashPattern::Solid,
+            },
+        );
+        assert_eq!(s.dash, None);
     }
 
     #[test]
@@ -664,5 +799,78 @@ mod tests {
             .chunks_exact(4)
             .any(|p| p != [255, 255, 255, 255]);
         assert!(has_non_white, "stroking should darken at least one pixel");
+    }
+
+    /// The discriminating property that proves dashing is genuinely
+    /// applied to the painted pixels, not just carried as unused
+    /// metadata: `stroke_quad`'s top edge (`quad.corners[0]` ->
+    /// `corners[1]`, a straight horizontal run — the same edge
+    /// [`quad_path`] draws first, so the dash phase starts exactly at
+    /// `corners[0]`) with `DashPattern::Dash` (4-on/3-on multiples,
+    /// `width_px = 2.0` -> 8px-on/6px-off device pattern) must leave a
+    /// real gap partway along that edge where a solid stroke of the same
+    /// width would paint continuously — checked by comparing the same
+    /// sample point under `DashPattern::Solid` (painted) against
+    /// `DashPattern::Dash` (unpainted at that same point, which the
+    /// solid case proves *would* have been painted if dashing weren't
+    /// real).
+    #[test]
+    fn stroke_quad_dash_leaves_a_real_gap_a_solid_stroke_would_have_painted() {
+        let quad = QuadPath {
+            corners: [(2.0, 10.0), (38.0, 10.0), (38.0, 38.0), (2.0, 38.0)],
+        };
+        // Offset 12 along the top edge from corners[0] (x = 2.0 + 12.0 =
+        // 14.0) sits inside the dash pattern's first "off" run (8px on,
+        // then off for x in [10.0, 16.0) relative to the path start at
+        // x=2.0) but well inside the shape's own solid-stroke footprint.
+        let sample_x = 14u32;
+        let sample_y = 10u32;
+        let px = |buf: &RgbaBuf, x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+
+        let mut solid_backend = TinySkiaBackend::default();
+        solid_backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        solid_backend.stroke_quad(
+            &quad,
+            Rgba8::BLACK,
+            2.0,
+            StrokeStyle {
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+                dash: DashPattern::Solid,
+            },
+        );
+        let solid_buf = solid_backend.end().expect("end ok");
+        assert_ne!(
+            px(&solid_buf, sample_x, sample_y),
+            [255, 255, 255, 255],
+            "sanity check: a solid stroke paints this sample point"
+        );
+
+        let mut dash_backend = TinySkiaBackend::default();
+        dash_backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        dash_backend.stroke_quad(
+            &quad,
+            Rgba8::BLACK,
+            2.0,
+            StrokeStyle {
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+                dash: DashPattern::Dash,
+            },
+        );
+        let dash_buf = dash_backend.end().expect("end ok");
+        assert_eq!(
+            px(&dash_buf, sample_x, sample_y),
+            [255, 255, 255, 255],
+            "the same sample point must be a real gap under Dash, not painted"
+        );
     }
 }

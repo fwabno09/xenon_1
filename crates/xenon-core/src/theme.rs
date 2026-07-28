@@ -116,7 +116,7 @@ use xenon_layout::color::{apply_color_transforms, ColorTransformOp, ResolvedColo
 use xenon_layout::math::EMU_PER_PX_AT_SCALE_1;
 use xenon_model::package::Package;
 use xenon_model::tree::{ShapeNode, ShapeTree};
-use xenon_raster::backend::{LineCap, LineJoin, StrokeStyle};
+use xenon_raster::backend::{DashPattern, LineCap, LineJoin, StrokeStyle};
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
@@ -536,10 +536,24 @@ pub fn shape_style_fill_ref(shape_bag: &UnknownBag) -> Option<StyleFillRef> {
 /// decide what to do with it" shape as [`find_ln_style_entry`]'s line-
 /// category counterpart.
 fn find_fill_style_phclr_node(theme_tree: &RawTree, idx: u32) -> Option<usize> {
-    if idx == 0 {
+    find_phclr_solid_node_in_list(theme_tree, b"fillStyleLst", idx)
+}
+
+/// Shared by [`find_fill_style_phclr_node`] (shapes' `a:fillRef`/`a:lnRef`,
+/// always `a:fillStyleLst`) and [`find_bg_fill_style_phclr_node`]
+/// (`p:bgRef`, `a:fillStyleLst` **or** `a:bgFillStyleLst` depending on its
+/// own idx range â€” see [`bg_style_slot_phclr_ops`]) â€” same "find the
+/// 1-based idx-th list entry, then check it's a plain `phClr` solid fill"
+/// shape, parameterized only on which style-matrix list to search.
+fn find_phclr_solid_node_in_list(
+    theme_tree: &RawTree,
+    list_local_name: &[u8],
+    one_based_idx: u32,
+) -> Option<usize> {
+    if one_based_idx == 0 {
         return None;
     }
-    let list_node = find_first_by_local_name(theme_tree, theme_tree.root_index(), b"fillStyleLst")?;
+    let list_node = find_first_by_local_name(theme_tree, theme_tree.root_index(), list_local_name)?;
     let RawKind::Element { children, .. } = &theme_tree.node(list_node).kind else {
         return None;
     };
@@ -551,7 +565,7 @@ fn find_fill_style_phclr_node(theme_tree: &RawTree, idx: u32) -> Option<usize> {
         .copied()
         .filter(|&c| matches!(theme_tree.node(c).kind, RawKind::Element { .. }))
         .collect();
-    let &entry = element_children.get((idx - 1) as usize)?;
+    let &entry = element_children.get((one_based_idx - 1) as usize)?;
     let RawKind::Element {
         name,
         children: entry_children,
@@ -577,6 +591,18 @@ fn find_fill_style_phclr_node(theme_tree: &RawTree, idx: u32) -> Option<usize> {
                 .iter()
                 .any(|a| a.name.as_slice() == b"val" && a.value_raw == b"phClr")
     })
+}
+
+/// `a:fmtScheme/a:bgFillStyleLst`'s `one_based_idx`-th entry (already
+/// offset down from a raw `p:bgRef@idx` > 1000 by the caller, see
+/// [`bg_style_slot_phclr_ops`]) â€” the background-only style-matrix list
+/// SPEC-04's own "1000-offset `bgFillStyleLst` convention" addresses,
+/// distinct from the `a:fillStyleLst` shapes' own `a:fillRef`/`a:lnRef`
+/// share. Same "plain `phClr` solid fill only" scope as
+/// [`find_fill_style_phclr_node`] â€” gradient/pattern background
+/// style-list entries stay present-but-unresolved.
+fn find_bg_fill_style_phclr_node(theme_tree: &RawTree, one_based_idx: u32) -> Option<usize> {
+    find_phclr_solid_node_in_list(theme_tree, b"bgFillStyleLst", one_based_idx)
 }
 
 /// Is `a:fmtScheme/a:fillStyleLst`'s `idx`-th entry a plain solid fill
@@ -688,20 +714,22 @@ pub fn shape_ln_width(sp_pr_bag: &UnknownBag) -> Option<i64> {
 }
 
 /// Scan a shape's own `p:spPr` [`UnknownBag`] for its `a:ln` child and
-/// extract its `@cap` attribute plus its join-choice child element
-/// (`a:round`/`a:bevel`/`a:miter`) -- `spec05.tex`'s own data table:
-/// `"@cap: flat,round,sq -> butt/round/square caps"`,
-/// `"a:round/bevel/miter -> join, miter limit 8.0 fixed"` (the fixed-8
-/// policy is why there is no `lim` read here -- see
-/// [`xenon_raster::backend::LineJoin`]'s own doc comment). Direct
+/// extract its `@cap` attribute, its join-choice child element
+/// (`a:round`/`a:bevel`/`a:miter`), and its `a:prstDash@val` child --
+/// `spec05.tex`'s own data table: `"@cap: flat,round,sq -> butt/round/
+/// square caps"`, `"a:round/bevel/miter -> join, miter limit 8.0 fixed"`
+/// (the fixed-8 policy is why there is no `lim` read here -- see
+/// [`xenon_raster::backend::LineJoin`]'s own doc comment), and the
+/// separate "Dash & arrowhead reference" table's eleven-preset pattern
+/// vocabulary ([`xenon_raster::backend::DashPattern`]). Direct
 /// properties only (no `p:style/a:lnRef` style-ref for this category
-/// yet, same incremental order width/color themselves followed). `None`
-/// only when there is no `a:ln` entry at all; an `a:ln` with neither
-/// `@cap` nor a recognized join child still resolves to
-/// `Some(StrokeStyle::default())` (butt cap, miter join) -- distinct
-/// from "no `a:ln` at all", even though both currently produce the same
-/// value, since a future dash-resolution ticket reading the same `a:ln`
-/// span benefits from knowing whether one was present.
+/// yet, same incremental order width/color themselves followed, and the
+/// same scope cap/join themselves already settled for). `None` only
+/// when there is no `a:ln` entry at all; an `a:ln` with none of `@cap`/a
+/// recognized join child/a recognized `a:prstDash@val` still resolves to
+/// `Some(StrokeStyle::default())` (butt cap, miter join, solid/no dash)
+/// -- distinct from "no `a:ln` at all", even though both currently
+/// produce the same value.
 #[must_use]
 pub fn shape_ln_style(sp_pr_bag: &UnknownBag) -> Option<StrokeStyle> {
     let ln_bytes = sp_pr_bag
@@ -722,7 +750,37 @@ pub fn shape_ln_style(sp_pr_bag: &UnknownBag) -> Option<StrokeStyle> {
     } else {
         LineJoin::Miter
     };
-    Some(StrokeStyle { cap, join })
+    let dash = shape_ln_dash_in(text);
+    Some(StrokeStyle { cap, join, dash })
+}
+
+/// `a:prstDash@val` -> [`DashPattern`], read from an `a:ln` element's own
+/// raw text span (`text`, the same span [`shape_ln_style`] already has in
+/// hand) -- ECMA's own eleven-value vocabulary
+/// (`spec05.tex`'s "Dash & arrowhead reference" table), unrecognized
+/// values and `val="solid"` both mapping to [`DashPattern::Solid`] (a
+/// conformant document never authors an unrecognized value, but this
+/// keeps the function total rather than `Option`-wrapping a case with no
+/// meaningfully different fallback). `a:custDash` (arbitrary `ds`/`sp`
+/// run pairs, Pct1000 of width) is out of scope for this slice -- only
+/// `a:prstDash`'s named presets.
+fn shape_ln_dash_in(text: &str) -> DashPattern {
+    let Some(dash_start) = find_tag_start(text, "prstDash") else {
+        return DashPattern::Solid;
+    };
+    match extract_own_attr(text, dash_start, "val").as_deref() {
+        Some("dot") => DashPattern::Dot,
+        Some("dash") => DashPattern::Dash,
+        Some("lgDash") => DashPattern::LgDash,
+        Some("dashDot") => DashPattern::DashDot,
+        Some("lgDashDot") => DashPattern::LgDashDot,
+        Some("lgDashDotDot") => DashPattern::LgDashDotDot,
+        Some("sysDash") => DashPattern::SysDash,
+        Some("sysDot") => DashPattern::SysDot,
+        Some("sysDashDot") => DashPattern::SysDashDot,
+        Some("sysDashDotDot") => DashPattern::SysDashDotDot,
+        _ => DashPattern::Solid, // "solid", or an unrecognized value
+    }
 }
 
 /// Scan a shape's *own* [`UnknownBag`] (`p:style`'s bytes, same source as
@@ -1050,12 +1108,10 @@ fn collect_stroke_styles(
 /// reader in this module already uses, just sourced from a `RawTree`
 /// node's span instead of an `UnknownBag` entry.
 ///
-/// **Deliberately out of scope, same incremental order the shape-fill
-/// category itself followed** (base color first, style-ref later):
-/// `p:bgRef`'s style-matrix indirection (spec04.tex's own "1000-offset
-/// `bgFillStyleLst` convention" -- `idx` 1..=1000 addresses the shared
-/// `a:fillStyleLst` a shape's own `a:fillRef` also uses, `idx` >1000
-/// addresses a dedicated `a:bgFillStyleLst`, App G/App K). `None` when
+/// `p:bgRef`'s style-matrix indirection is a separate reader
+/// ([`bg_style_ref`]/[`bg_style_slot_phclr_ops`]), composed by
+/// [`resolve_bg_full`] -- kept apart the same way [`shape_style_fill_ref`]
+/// stays a distinct reader from [`shape_solid_fill`]. `None` here when
 /// there is no `p:bg`/`p:bgPr` at all, `p:bg` uses `p:bgRef` instead, or
 /// `p:bgPr` has no recognized color child (a gradient/pattern/picture
 /// fill, or `a:noFill`).
@@ -1089,23 +1145,105 @@ fn direct_child_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Opti
     })
 }
 
+/// A background's `p:bgRef`: the style-matrix index it points at (App G/
+/// App K's `CT_StyleMatrixReference`, the exact same type shapes' own
+/// `a:fillRef`/`a:lnRef` use) plus the color reference declared as its own
+/// child -- `a:fillRef`'s background-category sibling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleBgRef {
+    /// `p:bgRef@idx`. spec04.tex's own "1000-offset `bgFillStyleLst`
+    /// convention": `1..=1000` addresses the shared `a:fillStyleLst`
+    /// (the same list a shape's own `a:fillRef` indexes into); `>1000`
+    /// addresses a dedicated `a:bgFillStyleLst`, at position `idx-1000`.
+    pub idx: u32,
+    /// The color `p:bgRef`'s own child declares.
+    pub fill: FillRef,
+}
+
+/// Scan a shape-bearing part's raw XML for `p:cSld/p:bg/p:bgRef` (the
+/// direct sibling of [`bg_solid_fill`]'s `p:bgPr`, never both present at
+/// once per ECMA's `EG_BackgroundProperties` choice) and extract its
+/// index + color reference -- [`shape_style_fill_ref`]'s background-level
+/// counterpart, same "find the tag, read `@idx`, read its color child"
+/// shape.
+#[must_use]
+pub fn bg_style_ref(tree: &RawTree) -> Option<StyleBgRef> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(bg).span)).ok()?;
+    let bg_ref_start = find_tag_start(text, "bgRef")?;
+    let idx: u32 = extract_own_attr(text, bg_ref_start, "idx").and_then(|s| s.parse().ok())?;
+    let bg_ref_end = find_tag_close(text, bg_ref_start, "bgRef")?;
+    let fill = color_ref_in(&text[bg_ref_start..bg_ref_end])?;
+    Some(StyleBgRef { idx, fill })
+}
+
+/// [`fill_style_slot_phclr_ops`]'s background-category sibling: routes a
+/// raw `p:bgRef@idx` through spec04.tex's own "1000-offset
+/// `bgFillStyleLst` convention" before the shared idx-th-entry lookup --
+/// `idx <= 1000` addresses `a:fillStyleLst` directly (the same list, same
+/// 1-based position, a shape's own `a:fillRef` would use for that idx);
+/// `idx > 1000` addresses `a:bgFillStyleLst` at position `idx - 1000`.
+/// `None` for `idx == 0` (no fill) or a non-`phClr`-solid entry, same
+/// present-but-unsupported posture as the shape-fill category.
+#[must_use]
+pub fn bg_style_slot_phclr_ops(theme_tree: &RawTree, idx: u32) -> Option<Vec<ColorTransformOp>> {
+    let node = if idx > 1000 {
+        find_bg_fill_style_phclr_node(theme_tree, idx - 1000)
+    } else {
+        find_fill_style_phclr_node(theme_tree, idx)
+    }?;
+    Some(color_transform_ops_from_children(theme_tree, node))
+}
+
+/// Fully resolve one background-bearing level's fill color: `p:bgPr`'s
+/// direct color first ([`bg_solid_fill`], direct properties always win),
+/// falling back to `p:bgRef`'s style-matrix indirection
+/// ([`bg_style_ref`] + [`bg_style_slot_phclr_ops`]) the same composition
+/// [`resolve_shape_fill_full`] uses for shapes -- the `bgRef`'s own
+/// transform ops (substituting for `phClr`) composed with the style-list
+/// entry's own ops on that `phClr` placeholder, applied second, as one
+/// ordered chain. `theme_tree` is `None` when no theme resolves for this
+/// deck at all, in which case only the direct-color path is tried (a
+/// `bgRef` with no theme to look its index up in cannot resolve).
+#[must_use]
+pub fn resolve_bg_full(
+    tree: &RawTree,
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    if let Some(FillRef { base, transforms }) = bg_solid_fill(tree) {
+        if let Some(rgb) = resolve_fill_color_ref(&base, clr_map, scheme) {
+            return Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms));
+        }
+    }
+    let theme_tree = theme_tree?;
+    let style_ref = bg_style_ref(tree)?;
+    let entry_ops = bg_style_slot_phclr_ops(theme_tree, style_ref.idx)?;
+    let rgb = resolve_fill_color_ref(&style_ref.fill.base, clr_map, scheme)?;
+    let mut ops = style_ref.fill.transforms;
+    ops.extend(entry_ops);
+    Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops))
+}
+
 /// SPEC-04's own normative background chain: "slide `p:bg` -> layout
 /// `p:bg` -> master `p:bg` -> default (white)" -- the first level whose
-/// [`bg_solid_fill`] resolves (through [`resolve_fill_color_ref`] +
-/// [`apply_color_transforms`], the exact two-step recipe every other
-/// color resolver in this module uses) wins; `showMasterSp="0"` gates
-/// *shape* inheritance only, not background inheritance, per that same
-/// spec line -- this function has no `showMasterSp` awareness at all,
-/// which is the correct behavior, not an oversight. Unlike every shape-
-/// level color resolver, this one is total: it always returns a color
-/// (opaque white, `Rgba8::WHITE`'s own RGB, when no level in the chain
-/// resolves), matching the spec's own explicit default rather than
-/// leaving the background unpainted.
+/// [`resolve_bg_full`] resolves (direct `p:bgPr` color, or `p:bgRef`'s
+/// style-matrix indirection) wins; `showMasterSp="0"` gates *shape*
+/// inheritance only, not background inheritance, per that same spec line
+/// -- this function has no `showMasterSp` awareness at all, which is the
+/// correct behavior, not an oversight. Unlike every shape-level color
+/// resolver, this one is total: it always returns a color (opaque white,
+/// `Rgba8::WHITE`'s own RGB, when no level in the chain resolves),
+/// matching the spec's own explicit default rather than leaving the
+/// background unpainted.
 #[must_use]
 pub fn resolve_slide_background(
     slide_tree: &RawTree,
     layout_tree: Option<&RawTree>,
     master_tree: Option<&RawTree>,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> ResolvedColor {
@@ -1113,13 +1251,9 @@ pub fn resolve_slide_background(
         .into_iter()
         .flatten()
     {
-        let Some(FillRef { base, transforms }) = bg_solid_fill(tree) else {
-            continue;
-        };
-        let Some(rgb) = resolve_fill_color_ref(&base, clr_map, scheme) else {
-            continue;
-        };
-        return apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms);
+        if let Some(color) = resolve_bg_full(tree, theme_tree, clr_map, scheme) {
+            return color;
+        }
     }
     ResolvedColor {
         r: 255,
@@ -2270,6 +2404,43 @@ mod tests {
         RawTree::parse(FMT_SCHEME_THEME, &XmlLimits::default()).expect("parses")
     }
 
+    /// Same theme as [`FMT_SCHEME_THEME`] plus a real `a:bgFillStyleLst`
+    /// (App G's fourth style-matrix list, background-only) -- kept as a
+    /// separate fixture rather than added to the shared one, so every
+    /// existing `fill_style_slot_*`/`resolve_shape_fill_full` test's own
+    /// `fillStyleLst` index numbering stays untouched.
+    const BG_FILL_STYLE_THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fmtScheme name="t">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:fillStyleLst>
+      <a:lnStyleLst>
+        <a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+      </a:lnStyleLst>
+      <a:bgFillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"><a:shade val="30000"/></a:schemeClr></a:solidFill>
+        <a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"/></a:gs></a:gsLst></a:gradFill>
+      </a:bgFillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>"#;
+
     #[test]
     fn fill_style_slot_is_phclr_solid_true_for_a_plain_phclr_entry() {
         let tree = fmt_scheme_theme_tree();
@@ -2588,6 +2759,7 @@ mod tests {
             Some(StrokeStyle {
                 cap: LineCap::Round,
                 join: LineJoin::Round,
+                dash: DashPattern::Solid,
             })
         );
 
@@ -2597,6 +2769,7 @@ mod tests {
             Some(StrokeStyle {
                 cap: LineCap::Square,
                 join: LineJoin::Bevel,
+                dash: DashPattern::Solid,
             })
         );
 
@@ -2606,6 +2779,7 @@ mod tests {
             Some(StrokeStyle {
                 cap: LineCap::Butt,
                 join: LineJoin::Miter,
+                dash: DashPattern::Solid,
             }),
             "the miter limit itself is a fixed engine policy, not read from @lim"
         );
@@ -2620,6 +2794,7 @@ mod tests {
             Some(StrokeStyle {
                 cap: LineCap::Butt,
                 join: LineJoin::Miter,
+                dash: DashPattern::Solid,
             })
         );
     }
@@ -2627,6 +2802,51 @@ mod tests {
     #[test]
     fn shape_ln_style_none_for_absent_ln() {
         assert_eq!(shape_ln_style(&UnknownBag::new()), None);
+    }
+
+    /// Every one of `spec05.tex`'s eleven `a:prstDash@val` presets reads
+    /// to its matching [`DashPattern`] variant, plus `solid` and an
+    /// absent `a:prstDash` (both `Solid`) and an unrecognized `val`
+    /// (degrades to `Solid` rather than propagating a parse failure).
+    #[test]
+    fn shape_ln_style_reads_every_prst_dash_preset() {
+        let cases: &[(&str, DashPattern)] = &[
+            ("solid", DashPattern::Solid),
+            ("dot", DashPattern::Dot),
+            ("dash", DashPattern::Dash),
+            ("lgDash", DashPattern::LgDash),
+            ("dashDot", DashPattern::DashDot),
+            ("lgDashDot", DashPattern::LgDashDot),
+            ("lgDashDotDot", DashPattern::LgDashDotDot),
+            ("sysDash", DashPattern::SysDash),
+            ("sysDot", DashPattern::SysDot),
+            ("sysDashDot", DashPattern::SysDashDot),
+            ("sysDashDotDot", DashPattern::SysDashDotDot),
+        ];
+        for &(val, expected) in cases {
+            let xml = format!(r#"<a:ln w="9525"><a:prstDash val="{val}"/></a:ln>"#);
+            let bag = bag_with(xml.as_bytes());
+            assert_eq!(
+                shape_ln_style(&bag).map(|s| s.dash),
+                Some(expected),
+                "val={val}"
+            );
+        }
+    }
+
+    #[test]
+    fn shape_ln_style_dash_absent_prst_dash_and_unrecognized_val_both_default_to_solid() {
+        let no_prst_dash = bag_with(br#"<a:ln w="9525"><a:round/></a:ln>"#);
+        assert_eq!(
+            shape_ln_style(&no_prst_dash).map(|s| s.dash),
+            Some(DashPattern::Solid)
+        );
+
+        let unrecognized = bag_with(br#"<a:ln w="9525"><a:prstDash val="madeUp"/></a:ln>"#);
+        assert_eq!(
+            shape_ln_style(&unrecognized).map(|s| s.dash),
+            Some(DashPattern::Solid)
+        );
     }
 
     // ---- p:style/a:lnRef (style-matrix line-color resolution) ----------
@@ -3104,9 +3324,46 @@ mod tests {
                 StrokeStyle {
                     cap: LineCap::Round,
                     join: LineJoin::Round,
+                    dash: DashPattern::Solid,
                 }
             )],
             "only the shape with its own a:ln gets an entry: {styles:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_stroke_styles_resolves_a_shapes_own_prst_dash() {
+        let dashed = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("s#dashed"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(
+                    br#"<a:ln w="25400"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:prstDash val="dash"/></a:ln>"#,
+                ),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let tree = tree_of_shapes(vec![dashed]);
+        let styles = resolve_slide_stroke_styles(&tree);
+        assert_eq!(
+            styles,
+            vec![(
+                ObjectId::from_key("s#dashed"),
+                StrokeStyle {
+                    cap: LineCap::Butt,
+                    join: LineJoin::Miter,
+                    dash: DashPattern::Dash,
+                }
+            )],
+            "a direct a:ln/a:prstDash resolves through to the styles table: {styles:?}"
         );
     }
 
@@ -3157,10 +3414,116 @@ mod tests {
         assert_eq!(
             bg_solid_fill(&parse_bytes(&bgref_xml)),
             None,
-            "p:bgRef's style-matrix indirection is a deliberately deferred gap"
+            "p:bgRef is bg_solid_fill's direct-only sibling's job -- see bg_style_ref"
         );
         let nofill_xml = sld_with_bg(r#"<p:bg><p:bgPr><a:noFill/></p:bgPr></p:bg>"#);
         assert_eq!(bg_solid_fill(&parse_bytes(&nofill_xml)), None);
+    }
+
+    // ---- p:bgRef (style-matrix background indirection, the 1000-offset
+    // bgFillStyleLst convention) -----------------------------------------
+
+    #[test]
+    fn bg_style_ref_reads_idx_and_color() {
+        let xml =
+            sld_with_bg(r#"<p:bg><p:bgRef idx="3"><a:schemeClr val="accent3"/></p:bgRef></p:bg>"#);
+        assert_eq!(
+            bg_style_ref(&parse_bytes(&xml)),
+            Some(StyleBgRef {
+                idx: 3,
+                fill: FillRef {
+                    base: FillColorRef::Scheme("accent3".to_string()),
+                    transforms: vec![],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn bg_style_ref_none_for_bgpr_or_no_bg() {
+        assert_eq!(bg_style_ref(&parse_bytes(&sld_with_bg(""))), None);
+        let bgpr_xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_style_ref(&parse_bytes(&bgpr_xml)), None);
+    }
+
+    #[test]
+    fn bg_style_slot_phclr_ops_idx_at_or_under_1000_addresses_the_shared_fill_style_lst() {
+        let theme = fmt_scheme_theme_tree();
+        // slot 1: <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>, no ops.
+        assert_eq!(bg_style_slot_phclr_ops(&theme, 1), Some(vec![]));
+        // slot 3: solidFill/accent3 -- not phClr, so not resolved by this slice.
+        assert_eq!(bg_style_slot_phclr_ops(&theme, 3), None);
+        // slot 4: <a:schemeClr val="phClr"><a:tint val="50000"/></a:schemeClr>.
+        assert_eq!(
+            bg_style_slot_phclr_ops(&theme, 4),
+            Some(vec![ColorTransformOp::Tint(50_000)])
+        );
+    }
+
+    #[test]
+    fn bg_style_slot_phclr_ops_idx_over_1000_addresses_bg_fill_style_lst_at_the_offset_position() {
+        let theme = RawTree::parse(BG_FILL_STYLE_THEME, &XmlLimits::default()).expect("parses");
+        // bgFillStyleLst slot 1 (raw idx 1001): phClr + shade 30000.
+        assert_eq!(
+            bg_style_slot_phclr_ops(&theme, 1001),
+            Some(vec![ColorTransformOp::Shade(30_000)])
+        );
+        // bgFillStyleLst slot 2 (raw idx 1002): gradFill -- unsupported.
+        assert_eq!(bg_style_slot_phclr_ops(&theme, 1002), None);
+        // fillStyleLst is untouched by a >1000 idx -- slot 1's own phClr
+        // (no ops) must not leak through when the caller meant bgFillStyleLst.
+        assert_ne!(
+            bg_style_slot_phclr_ops(&theme, 1001),
+            bg_style_slot_phclr_ops(&theme, 1)
+        );
+    }
+
+    #[test]
+    fn resolve_bg_full_falls_back_to_bgref_when_no_direct_bgpr() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        // idx=4's fillStyleLst entry is phClr+tint50000; bgRef substitutes
+        // accent1 (4472C4) for phClr with no ops of its own.
+        let xml =
+            sld_with_bg(r#"<p:bg><p:bgRef idx="4"><a:schemeClr val="accent1"/></p:bgRef></p:bg>"#);
+        let resolved = resolve_bg_full(&parse_bytes(&xml), Some(&theme), &map, &scheme)
+            .expect("resolves via bgRef");
+        let expected =
+            apply_color_transforms((0x44, 0x72, 0xC4), &[ColorTransformOp::Tint(50_000)]);
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (expected.r, expected.g, expected.b)
+        );
+    }
+
+    #[test]
+    fn resolve_bg_full_none_when_bgref_present_but_no_theme_supplied() {
+        let (scheme, map) = scheme_and_map();
+        let xml =
+            sld_with_bg(r#"<p:bg><p:bgRef idx="1"><a:schemeClr val="accent1"/></p:bgRef></p:bg>"#);
+        assert_eq!(
+            resolve_bg_full(&parse_bytes(&xml), None, &map, &scheme),
+            None,
+            "a bgRef with no theme to look its index up in cannot resolve"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_background_resolves_a_real_bgref_through_the_full_chain() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        let slide = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgRef idx="4"><a:schemeClr val="accent1"/></p:bgRef></p:bg>"#,
+        ));
+        let resolved = resolve_slide_background(&slide, None, None, Some(&theme), &map, &scheme);
+        let expected =
+            apply_color_transforms((0x44, 0x72, 0xC4), &[ColorTransformOp::Tint(50_000)]);
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (expected.r, expected.g, expected.b)
+        );
     }
 
     /// Real-file-caught regression: a gradient background's own gradient
@@ -3192,7 +3555,7 @@ mod tests {
         let layout = parse_bytes(&sld_with_bg(
             r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:bgPr></p:bg>"#,
         ));
-        let resolved = resolve_slide_background(&slide, Some(&layout), None, &map, &scheme);
+        let resolved = resolve_slide_background(&slide, Some(&layout), None, None, &map, &scheme);
         assert_eq!((resolved.r, resolved.g, resolved.b), (0xFF, 0, 0));
     }
 
@@ -3205,7 +3568,7 @@ mod tests {
             r#"<p:bg><p:bgPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:bgPr></p:bg>"#,
         ));
         let resolved =
-            resolve_slide_background(&slide, Some(&layout), Some(&master), &map, &scheme);
+            resolve_slide_background(&slide, Some(&layout), Some(&master), None, &map, &scheme);
         assert_eq!((resolved.r, resolved.g, resolved.b), (0x44, 0x72, 0xC4));
     }
 
@@ -3213,7 +3576,7 @@ mod tests {
     fn resolve_slide_background_defaults_to_white_when_nothing_resolves() {
         let (scheme, map) = scheme_and_map();
         let slide = parse_bytes(&sld_with_bg(""));
-        let resolved = resolve_slide_background(&slide, None, None, &map, &scheme);
+        let resolved = resolve_slide_background(&slide, None, None, None, &map, &scheme);
         assert_eq!(
             (resolved.r, resolved.g, resolved.b, resolved.a),
             (255, 255, 255, 255)

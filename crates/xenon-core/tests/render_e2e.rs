@@ -1824,6 +1824,239 @@ fn placeholder_stroke_inheritance_is_ignored_by_the_simple_and_chain_only_paths(
 }
 
 // ---------------------------------------------------------------------
+// Stroke dash (a:prstDash) -- resolved through the real
+// render_slide_png_with_theme entry point end to end. A scratch (never-
+// committed) scan of every `ppt/slides/slideN.xml` part across all 135
+// `Test_Examples/pptx` files found the non-solid `a:prstDash` vocabulary
+// used *exclusively* on `p:cxnSp` connector shapes (10 hits, 2 files: 9
+// `sysDot` in `oxpt_PB001-Input1.pptx` slide2, 1 `dash` in
+// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide10) --
+// never on a plain `p:sp`. `xenon-model::tree::ShapeNode` does not model
+// `p:cxnSp` yet (the crate's own documented "preserved unknown until its
+// ticket lands" gap, unrelated to this run), so those real hits are
+// invisible to the lifted `ShapeTree` and cannot exercise this code path
+// today -- recorded honestly rather than silently claimed. This fixture
+// is hand-built instead, the same honest posture the seventeenth/twenty-
+// first runs' own fill/stroke-inheritance fixtures used when no real file
+// exercised those particular gaps either.
+// ---------------------------------------------------------------------
+
+/// A minimal package: one unfilled rect shape, `a:ln w="19050"` (2px at
+/// scale 1.0) with `a:prstDash val="dash"` (4,3 multiples scaled by
+/// width_px=2.0 -> an 8px-on/6px-off device pattern) and no
+/// `a:solidFill` under `a:ln` (so the stroke paints the renderer's own
+/// hardcoded-black default -- this fixture is about the *dash*, not the
+/// stroke *color* category, which already has its own committed
+/// coverage). Same minimal layout/master/theme skeleton as
+/// `build_solid_fill_package`, trimmed of anything schemeClr-dependent
+/// since nothing here needs it.
+fn build_dashed_stroke_package() -> Vec<u8> {
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldSz cx="1828800" cy="914400"/>
+</p:presentation>"#;
+
+    // 192x96 device px at 9525 EMU/px (scale 1.0). Shape off
+    // (95250,95250) = (10,10)px, ext (1638300,723900) = (172,76)px -- a
+    // 10px margin on every side so the top-edge stroke isn't half-
+    // clipped against the canvas boundary (clean, fully-covered pixels
+    // to sample against instead of a half-AA edge case).
+    const SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Dashed"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="95250" y="95250"/><a:ext cx="1638300" cy="723900"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        <a:ln w="19050"><a:prstDash val="dash"/></a:ln>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+
+    const SLIDE_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+    const LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sldLayout>"#;
+
+    const LAYOUT_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+
+    const MASTER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>"#;
+
+    const MASTER_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+
+    const THEME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="FF0000"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_XML),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_RELS),
+        ("ppt/slideLayouts/slideLayout1.xml", LAYOUT_XML),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", LAYOUT_RELS),
+        ("ppt/slideMasters/slideMaster1.xml", MASTER_XML),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", MASTER_RELS),
+        ("ppt/theme/theme1.xml", THEME_XML),
+    ])
+}
+
+/// The discriminating end-to-end property: a shape stroked with
+/// `a:prstDash val="dash"` must leave a real, sampleable gap along its
+/// own outline when rendered through the *actual*
+/// `render_slide_png_with_theme` entry point -- not just checked at
+/// `xenon-raster::backend`'s own unit level (`stroke_quad_dash_leaves_a_
+/// real_gap_a_solid_stroke_would_have_painted`), which never exercises
+/// `xenon-core::theme`'s `a:ln`/`a:prstDash` XML parsing or the
+/// `resolve_slide_stroke_styles` wiring in between.
+#[test]
+fn real_entry_point_paints_a_genuine_dash_gap_not_a_solid_line() {
+    let bytes = build_dashed_stroke_package();
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (192, 96));
+
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    // Top edge spans device x in [10, 182) at y=10 (off (10,10), ext
+    // (172,76)). Dash's 4,3 multiples scaled by width_px=2.0 (a:ln
+    // w="19050" = 2px) give an 8px-on/6px-off, 14px-period pattern
+    // starting at the path's own start (corners[0], the top-left).
+    let on_x = 12u32; // offset 2 from x=10: inside the first [0,8) on-run
+    let off_x = 20u32; // offset 10 from x=10: inside the [8,14) off-run
+    assert_ne!(
+        px(on_x, 10),
+        [255, 255, 255, 255],
+        "an 'on' sample along the dash pattern must be painted"
+    );
+    assert_eq!(
+        px(off_x, 10),
+        [255, 255, 255, 255],
+        "an 'off' sample along the same edge must be a real gap, not \
+         painted -- proves genuine dashing through the actual \
+         render_slide_png_with_theme entry point end to end"
+    );
+}
+
+// ---------------------------------------------------------------------
+// p:bgRef's "1000-offset bgFillStyleLst" style-matrix indirection
+// (crate::theme::{bg_style_ref,bg_style_slot_phclr_ops,resolve_bg_full},
+// this run) -- the twenty-sixth run's own deliberately deferred gap: a
+// background whose p:bg uses p:bgRef (not p:bgPr) now resolves through
+// the theme's style-matrix, including the `idx > 1000` case that
+// addresses a dedicated a:bgFillStyleLst rather than the shared
+// a:fillStyleLst shapes' own a:fillRef/a:lnRef already use.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_ca.ubc.cs.people_~emhill_presentations_
+/// HowWeRefactor.pptx`: neither slide1 nor its slideLayout authors a
+/// `p:bg` at all; `slideMaster1.xml` has `<p:bg><p:bgRef idx="1001">
+/// <a:schemeClr val="bg2"/></p:bgRef></p:bg>` (hand-verified against the
+/// raw XML), exercising the `idx > 1000` half of the "1000-offset"
+/// convention: `idx - 1000 = 1` addresses the theme's own dedicated
+/// `a:bgFillStyleLst`'s 1st entry, `<a:solidFill><a:schemeClr
+/// val="phClr"/></a:solidFill>` -- a bare `phClr` substitution with no
+/// ops of its own. `p:clrMap` on this master maps `bg2` to `dk2`, and the
+/// theme's own `a:clrScheme` resolves `dk2` to a literal `<a:srgbClr
+/// val="000000"/>` -- so the whole chain composes to plain opaque black.
+/// Before this run, `bg_solid_fill` returned `None` for every level (a
+/// `p:bgRef`-only `p:bg` has no `p:bgPr` at all), so this exact real file
+/// silently fell all the way through SPEC-04's chain to the white
+/// default; this test pins the corrected, resolved black instead, both
+/// as the resolved `SlideSceneWithFills::background` value and as the
+/// actual rendered PNG's own pixel data (through the real
+/// `render_slide_png_with_theme` entry point, not just the intermediate
+/// resolver).
+#[test]
+fn real_world_bgref_over_1000_resolves_through_the_dedicated_bg_fill_style_lst() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("poi_ca.ubc.cs.people_~emhill_presentations_HowWeRefactor.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert_eq!(
+        (scene.background.r, scene.background.g, scene.background.b),
+        (0, 0, 0),
+        "master's p:bgRef idx=1001 -> bgFillStyleLst[1] (phClr, no ops) \
+         substituted with bg2 -> clrMap dk2 -> theme srgbClr 000000"
+    );
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let corner_idx = 0usize; // (0,0): always background, never a shape.
+    assert_eq!(
+        &pixels[corner_idx..corner_idx + 4],
+        &[0, 0, 0, 255],
+        "the rendered PNG's own top-left corner pixel, {w}x{h}"
+    );
+}
+
+// ---------------------------------------------------------------------
 // CLI-example currency (the "render_slide.rs keeps calling a stale,
 // less-capable render_slide_png_with_* function" regression that has
 // already happened twice: `_with_chain` landed but the example kept
