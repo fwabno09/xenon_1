@@ -122,11 +122,23 @@
   tdf148478_transitionMusic.pptx` slide1 (`a:srgbClr val="000000"`, no
   theme needed) and `poi_missing-blip-fill.pptx` slide1 (`a:schemeClr
   val="bg1"` + `lumMod 95000`, theme+clrMap resolution) — both rendered
-  through the actual CLI and visually confirmed.
+  through the actual CLI and visually confirmed. **Twenty-seventh run**:
+  the test suite is now **hermetic** — an independent verifier found
+  that every prior "314/0"/"321/0" `cargo test --workspace` report was
+  only ever reproduced on a machine that already had the ad hoc,
+  untracked, not-rights-cleared `Test_Examples/` folder populated
+  locally; a bare fresh `git clone` actually got 14 passed / 11 failed
+  (11 `render_e2e.rs` tests panicking on a missing path). The 11 call
+  sites now skip gracefully (print `SKIPPED: ...`, return early) when
+  `Test_Examples/pptx/<file>` isn't present, verified against an actual
+  simulated fresh checkout (`git worktree`, no `Test_Examples/`) rather
+  than merely reasoned about — see this run's own Done entry for the
+  exact before/after.
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
   1.97.1 via rust-toolchain.toml).
-- Tests: **GREEN, whole workspace** — `cargo test --workspace`
-  2026-07-28 (twenty-sixth run): every crate green, xenon-core `lib`
+- Tests: **GREEN, whole workspace, AND now verified hermetic** —
+  `cargo test --workspace` 2026-07-28 (twenty-sixth run): every crate
+  green, xenon-core `lib`
   **77** (up from 71 — 6 new: `bg_solid_fill_reads_bgprs_own_color`,
   `bg_solid_fill_none_for_bgref_no_bg_or_nofill`,
   `bg_solid_fill_none_for_a_gradient_fill_despite_its_own_nested_
@@ -142,17 +154,153 @@
   for the right reason — the file's own background chain genuinely has
   no solid-color level, so it correctly falls through to the same white
   default the test's pre-existing alpha-blend-over-white math assumed).
+  **Twenty-seventh run, on top of the above**: total count is now **321**
+  passed workspace-wide on this dev machine (`Test_Examples/` present, so
+  all 11 real-world `render_e2e.rs` tests genuinely exercise, not skip) —
+  and, independently confirmed via an actual `git worktree` fresh-
+  checkout simulation with no `Test_Examples/`, **still 321 passed, 0
+  failed** there too (11 of `render_e2e.rs`'s 25 legitimately skipped
+  with a printed reason instead of failing, confirmed via `--nocapture`).
+  Before this run's fix, that same fresh-checkout simulation would have
+  shown 14 passed / 11 failed workspace-wide.
 - fmt: **GREEN workspace-wide** — `cargo fmt --check` clean.
 - clippy: **GREEN workspace-wide** — `cargo clippy --workspace
-  --all-targets -- -D warnings` exit 0.
+  --all-targets -- -D warnings` exit 0 (re-checked this run after the
+  hermeticity fix — no new warnings from the added `Option`/`let-else`
+  pattern).
 
 ## In flight
-- (nothing — `crates/xenon-model/examples/validate_pptx.rs` +
-  `tools/gen_synthetic_pptx.ps1` are still uncommitted work by a
-  separate, non-colliding concurrent loop instance, not touched by this
-  run, same as every prior run's note.)
+- `crates/xenon-model/examples/validate_pptx.rs` + `tools/
+  gen_synthetic_pptx.ps1` are still uncommitted work by a separate,
+  non-colliding concurrent loop instance, not touched by this run, same
+  as every prior run's note.
+- **New this run**: `crates/xenon-raster/src/backend.rs` and, a few
+  minutes later, `crates/xenon-raster/src/render.rs` too, were found
+  mid-edit by a *second*, live concurrent instance implementing stroke
+  cap/join (`StrokeStyle`/`LineCap`/`LineJoin`, `a:ln@cap` +
+  round/bevel/miter join, miter limit fixed at 8.0 per `spec05.tex`) —
+  exactly the standing "stroke dash/cap" Next-list item. Caught in a
+  genuinely non-compiling intermediate state: a mid-run `cargo check
+  --workspace` failed with `error[E0061]` (`stroke_quad`/
+  `stroke_quad_ellipse`'s trait signature had grown a 4th `style:
+  StrokeStyle` parameter, but `xenon-raster::render.rs`'s two call sites
+  hadn't been updated to pass one yet); re-checked a few minutes later
+  and the workspace compiled cleanly again, so that instance is actively
+  making progress, not stalled. This run never staged, edited, or
+  committed either file (this run's own commit added only
+  `crates/xenon-core/tests/render_e2e.rs`, staged explicitly by path,
+  never `git add -A`) — left for that instance to finish and commit
+  itself. If either file is still sitting uncommitted at the start of
+  the next run, verify it's complete + green (same as the twenty-fifth
+  run's precedent for the stroke-*width* slice) before touching it, and
+  commit with attribution rather than redoing the work.
 
-## Done (this iteration, 2026-07-28 twenty-sixth run — slide background
+## Done (this iteration, 2026-07-28 twenty-seventh run — test-suite
+## hermeticity fix: `Test_Examples`-dependent `render_e2e.rs` tests now
+## skip gracefully on a fresh checkout instead of panicking, closing a
+## real CI-readiness gap an independent verifier found)
+- **The finding, precisely**: an independent verifier reported that this
+  project's repeatedly-cited "314/0" (now 321/0) `cargo test --workspace`
+  result had never actually been reproduced on a fresh checkout — every
+  run so far happened on a machine that already had `Test_Examples/`
+  populated locally. A bare `git clone` + `cargo test --workspace`
+  instead gets **14 passed / 11 failed**: 11 tests in
+  `crates/xenon-core/tests/render_e2e.rs` `fs::read` a file under
+  `Test_Examples/pptx` — an ad hoc, untracked, **not-rights-cleared**
+  local corpus (see `Test_Examples/README.md`; explicitly not the
+  formal, synthetic, Apache-2.0, manifest-tracked `corpus/00_smoke`
+  fixture set per D19) — and `.unwrap_or_else(|e| panic!(...))` on the
+  resulting "cannot find the path specified" `io::Error`. Since CI
+  (`ci.yml`) has never actually run yet (see the Blockers list), this
+  meant CI's first real run, whenever that happens, would fail
+  immediately — and so would any fresh contributor clone, today.
+- **Root cause, not just symptom**: `Test_Examples/` was *deliberately*
+  kept out of git — its real-world files (pulled from python-pptx/
+  Apache POI/LibreOffice/Open-Xml-PowerTools test suites) have clear
+  upstream licenses for *those* projects' own use, but redistribution
+  into *this* project's repo was never separately cleared, correctly
+  per this project's own sourcing discipline (see
+  `Test_Examples/README.md`, `docs/PROGRESS.md`'s own prior notes). The
+  11 `render_e2e.rs` tests that read from it simply never accounted for
+  that folder being absent — they were written and always run on
+  developer machines that happened to have it, so the gap stayed
+  invisible until someone actually tried a clean checkout.
+- **Fix**: `test_examples_pptx` (the old panicking `Vec<u8>` reader) is
+  replaced with `test_examples_pptx_or_skip(name: &str) ->
+  Option<Vec<u8>>`, which checks the file's existence first and, if
+  absent, prints `"SKIPPED: Test_Examples/pptx/{name} not present
+  (...)"` and returns `None` instead of panicking. All 11 call sites now
+  read `let Some(bytes) = test_examples_pptx_or_skip(name) else {
+  return; };` — a plain early return, the simplest skip convention
+  available; grepped first for an existing `#[ignore]`/custom-harness
+  skip convention anywhere in this codebase (none found) rather than
+  inventing a second one. `Test_Examples/` itself was **not** committed
+  into git — considered and rejected, since that would be exactly the
+  licensing regression keeping it ad hoc was meant to prevent.
+- **No corpus/00_smoke conversion this run** (a judgement call, per this
+  run's own brief's "use your judgement" instruction): all 11 real-world
+  tests exercise properties — direct/style-ref solid fills, placeholder
+  fill/stroke inheritance, fillRef/lnRef style-matrix resolution,
+  ellipse `prstGeom`, render-scale — that this same test file's
+  hand-built `build_*_package()` OPC fixtures and/or `corpus/00_smoke`
+  already cover synthetically elsewhere; the real-world tests are
+  additional real-file reinforcement, not the only coverage of any given
+  property. Promoting any specific one to a narrow hand-authored
+  synthetic fixture (the brief's alternative suggestion) remains open
+  for a future run if a specific gap is judged worth it; not done here
+  so the hermeticity fix itself stayed the focus this run.
+- **Verified for real, twice, not just reasoned about**:
+  1. **Dev machine** (`Test_Examples/` present): `cargo test --workspace`
+     — 321 passed, 0 failed, 0 skipped; `render_e2e.rs` itself 25/25,
+     and re-ran with `cargo test -p xenon-core --test render_e2e --
+     --nocapture --test-threads=1` to confirm all 11 real-world tests
+     genuinely execute their assertions on this machine (no `SKIPPED`
+     lines printed).
+  2. **Simulated fresh checkout — the actual acceptance test**:
+     `git worktree add --detach ../Xenon-fresh-checkout-worktree
+     5274714` (this run's own commit) — a worktree materialized straight
+     from git's object database, so it starts with zero uncommitted/
+     untracked files, `Test_Examples/` included (confirmed: `ls
+     Test_Examples` in the worktree fails with "No such file or
+     directory", the same state a bare `git clone` would be in).
+     `cargo test --workspace` there: **exit code 0, 321 passed, 0
+     failed** — a skipped-and-returned-early test still reports "ok" to
+     the harness (the same posture this run's own brief anticipated:
+     "green, with some tests legitimately skipped"). Re-ran
+     `render_e2e.rs` alone with `--nocapture --test-threads=1` in that
+     same worktree to see the stdout cargo suppresses by default for
+     passing tests: all 11 `Test_Examples`-dependent tests printed their
+     own `SKIPPED: Test_Examples/pptx/<file> not present (...)` line and
+     returned early; the other 14 (`corpus/00_smoke` + this file's
+     hand-built OPC fixtures) ran and passed for real, unaffected. The
+     pre-fix 14/11 failure state was not separately re-reproduced in the
+     worktree (to avoid deliberately re-breaking a clean tree just to
+     watch it fail) — it follows directly from the unconditional
+     `.unwrap_or_else(|e| panic!(...))` the old `test_examples_pptx`
+     used on exactly this `io::Error`, which is the reported symptom
+     this run started from. Worktree removed (`git worktree remove
+     --force`) immediately after verification; nothing left behind.
+- **Concurrency, this run** (two separate episodes, both handled by
+  checking and waiting/not touching rather than by intervening — see
+  the `## In flight` section above for the second one in full):
+  1. `crates/xenon-model/examples/validate_pptx.rs` +
+     `tools/gen_synthetic_pptx.ps1` — pre-existing, non-colliding,
+     untouched, same as every prior run's note.
+  2. **New, and genuinely live during this run**:
+     `crates/xenon-raster/src/backend.rs`/`render.rs`, mid-edit by a
+     second concurrent instance implementing stroke cap/join. This
+     run's own commit (`5274714`) touched only
+     `crates/xenon-core/tests/render_e2e.rs`, staged explicitly by path
+     (`git add crates/xenon-core/tests/render_e2e.rs`, never
+     `git add -A`) specifically so the other instance's in-progress,
+     at-that-moment-non-compiling edit couldn't be swept into this run's
+     commit by accident.
+- **REQ/decision**: no SPEC REQ id applies — this is a test-infrastructure
+  fix, not an engine capability; D19 (corpus/00_smoke governance) is the
+  decision this fix upholds (by *not* promoting `Test_Examples/` into
+  the governed corpus) rather than violates.
+
+## Done (previous iteration, 2026-07-28 twenty-sixth run — slide background
 ## resolution: SPEC-04's own slide->layout->master->white chain, direct
 ## `p:bgPr/a:solidFill` only, closing "now the longest-standing item in
 ## this list" per the twenty-fifth run's own Next-list update)
