@@ -437,6 +437,42 @@ fn mine_ph(tree: &RawTree, ctx: &mut Ctx<'_>, nv: usize) -> Option<PhRef> {
     Some(PhRef { ph_type, idx })
 }
 
+/// SPEC-01 DM-A2 step 5 (the one step of that post-lift algorithm this
+/// per-part lift can actually check right now — see the module docs on
+/// why steps 1–2 need a `Presentation`/`Slide` graph this crate doesn't
+/// model yet, and why step 3's cycle check is moot given an owned
+/// `Vec<ShapeNode>` tree with no arena/back-edges to ever cycle through):
+/// diagnose a `p:ph@idx` value that repeats among this part's *top-level*
+/// shapes only — the same non-recursive scope
+/// `xenon_layout::placeholder::placeholder_candidates` already uses, so
+/// this diagnostic's scope matches exactly what SPEC-04's own
+/// placeholder-matching resolution actually looks at. One diagnostic per
+/// repeat occurrence (the 2nd, 3rd, … shape sharing a value), mirroring
+/// [`Ctx::alloc_id`]'s own duplicate-id counting shape.
+fn check_duplicate_placeholder_idx(
+    part_name: &str,
+    shapes: &[ShapeNode],
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut seen: BTreeMap<u32, u32> = BTreeMap::new();
+    for node in shapes {
+        let idx = match node {
+            ShapeNode::Shape(s) => s.ph.as_ref().and_then(|p| p.idx),
+            ShapeNode::Picture(p) => p.ph.as_ref().and_then(|p| p.idx),
+            ShapeNode::Group(_) => None,
+        };
+        let Some(idx) = idx else { continue };
+        let count = seen.entry(idx).or_insert(0);
+        if *count > 0 {
+            diags.push(Diagnostic::DuplicatePlaceholder {
+                part: part_name.to_string(),
+                idx,
+            });
+        }
+        *count += 1;
+    }
+}
+
 /// Mine `a:blip@r:embed` / `@r:link` from the (bag-preserved)
 /// `p:blipFill` (rel ids verbatim; target resolution is the rel graph's
 /// job, never this module's).
@@ -1016,6 +1052,8 @@ pub fn lift_part(
         });
         return Ok(None);
     }
+
+    check_duplicate_placeholder_idx(part_name, &shapes, ctx.diags);
 
     let csld_ref = root_cap.typed.first().map(child_ref).unwrap_or(ChildRef {
         ordinal: 0,

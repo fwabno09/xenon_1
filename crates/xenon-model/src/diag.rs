@@ -94,4 +94,21 @@ pub enum Diagnostic {
         /// Which ceiling, and what happens next.
         detail: String,
     },
+    /// SPEC-01 §"Algorithm DM-A2 — object-graph validation (post-lift)"
+    /// step 5: a `p:ph@idx` value repeats among a part's top-level shapes
+    /// (the same non-recursive scope `xenon_layout::placeholder`'s own
+    /// candidate scan already uses — placeholders are never authored
+    /// nested inside a `p:grpSp` in any real-world corpus file this
+    /// project has found, and SPEC-04's placeholder-matching algorithm
+    /// only ever looks at spTree's top level). Both shapes keep their
+    /// authored `idx` unchanged; this is purely informational — SPEC-04's
+    /// own matching rule (not this diagnostic) decides which one, if any,
+    /// a downstream chain lookup resolves to (`duplicate-placeholder`
+    /// info).
+    DuplicatePlaceholder {
+        /// Part carrying the duplicate.
+        part: String,
+        /// The repeated `p:ph@idx` value, verbatim.
+        idx: u32,
+    },
 }

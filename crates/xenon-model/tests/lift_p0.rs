@@ -840,3 +840,104 @@ fn picture_without_ph_lifts_to_none() {
     let pic = only_picture(&lp);
     assert!(pic.ph.is_none());
 }
+
+/// A minimal `p:sp` with a `p:ph@idx` (no `@type`, defaulting to body per
+/// ECMA) at a given `cNvPr@id` — the fixture builder for the DM-A2 step 5
+/// tests below.
+fn sp_with_ph_idx(cnvpr_id: u32, idx: u32) -> String {
+    format!(
+        concat!(
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"\"/><p:cNvSpPr/>",
+            "<p:nvPr><p:ph idx=\"{}\"/></p:nvPr>",
+            "</p:nvSpPr><p:spPr/></p:sp>"
+        ),
+        cnvpr_id, idx
+    )
+}
+
+/// SPEC-01 DM-A2 step 5: two top-level shapes sharing the same `p:ph@idx`
+/// get exactly one `duplicate-placeholder` diagnostic (the 2nd occurrence
+/// — mirroring `Ctx::alloc_id`'s own duplicate-id counting shape); both
+/// keep their authored `idx` unchanged (this is diagnosis, not repair —
+/// SPEC-04's own matching rule still decides resolution).
+#[test]
+fn duplicate_placeholder_idx_across_a_slide_gets_diag() {
+    let xml = slide_xml(&format!("{}{}", sp_with_ph_idx(7, 0), sp_with_ph_idx(8, 0)));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slide9.xml", &mut diags);
+    assert_eq!(lp.tree.shapes.len(), 2);
+    for s in &lp.tree.shapes {
+        match s {
+            ShapeNode::Shape(sp) => assert_eq!(sp.ph.as_ref().and_then(|p| p.idx), Some(0)),
+            other => panic!("expected sp, got {other:?}"),
+        }
+    }
+    let dup_count = diags
+        .iter()
+        .filter(|d| matches!(d, Diagnostic::DuplicatePlaceholder { idx: 0, .. }))
+        .count();
+    assert_eq!(
+        dup_count, 1,
+        "exactly one duplicate-placeholder diagnostic for idx 0: {diags:?}"
+    );
+    assert_emit_identity(&tree, &lp, "duplicate ph idx");
+}
+
+/// Negative case (the false-positive guard every diagnostic in this file
+/// needs): two top-level shapes with *distinct* `p:ph@idx` values get no
+/// `duplicate-placeholder` diagnostic at all.
+#[test]
+fn distinct_placeholder_idx_values_get_no_diag() {
+    let xml = slide_xml(&format!("{}{}", sp_with_ph_idx(7, 0), sp_with_ph_idx(8, 1)));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let _lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert!(
+        !diags
+            .iter()
+            .any(|d| matches!(d, Diagnostic::DuplicatePlaceholder { .. })),
+        "distinct idx values must not diagnose: {diags:?}"
+    );
+}
+
+/// Scope pin: a placeholder `idx` repeated only *inside* a nested
+/// `p:grpSp` (never at spTree's top level) is **not** flagged — this
+/// check's scope deliberately matches
+/// `xenon_layout::placeholder::placeholder_candidates`'s own
+/// non-recursive top-level-only scan (real-world placeholders are never
+/// authored inside a group; SPEC-04's own placeholder-matching algorithm
+/// never looks inside one either). The nested shape's own `idx` still
+/// lifts normally — this test would be vacuous otherwise.
+#[test]
+fn placeholder_idx_duplicated_only_inside_a_nested_group_is_not_flagged() {
+    let group = format!(
+        concat!(
+            "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"9\" name=\"G\"/><p:cNvGrpSpPr/><p:nvPr/>",
+            "</p:nvGrpSpPr><p:grpSpPr/>{}</p:grpSp>"
+        ),
+        sp_with_ph_idx(10, 0)
+    );
+    let xml = slide_xml(&format!("{}{}", sp_with_ph_idx(7, 0), group));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert_eq!(lp.tree.shapes.len(), 2);
+    match &lp.tree.shapes[1] {
+        ShapeNode::Group(g) => match &g.children[0] {
+            ShapeNode::Shape(c) => assert_eq!(
+                c.ph.as_ref().and_then(|p| p.idx),
+                Some(0),
+                "nested shape must really carry idx 0, or this test proves nothing"
+            ),
+            other => panic!("expected nested sp, got {other:?}"),
+        },
+        other => panic!("expected group, got {other:?}"),
+    }
+    assert!(
+        !diags
+            .iter()
+            .any(|d| matches!(d, Diagnostic::DuplicatePlaceholder { .. })),
+        "top-level-only scope must not flag a group-nested duplicate: {diags:?}"
+    );
+}

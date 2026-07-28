@@ -165,7 +165,13 @@
   ln`); xenon-raster lib **28** (up from 26 — 2 new: `sk_stroke_maps_
   cap_and_join_with_a_fixed_miter_limit` in `backend.rs`,
   `resolved_stroke_style_reaches_the_backend_and_still_renders` in
-  `render.rs`); every other crate's suite unaffected.
+  `render.rs`); every other crate's suite unaffected. **Twenty-ninth run,
+  on top of the above**: `xenon-model`'s `tests/lift_p0.rs` **23** (up
+  from 20 — 3 new: `duplicate_placeholder_idx_across_a_slide_gets_diag`,
+  `distinct_placeholder_idx_values_get_no_diag`,
+  `placeholder_idx_duplicated_only_inside_a_nested_group_is_not_flagged`);
+  workspace total **330 passed / 0 failed** (this run's own fresh,
+  independently-summed count).
 - fmt: **GREEN workspace-wide** — `cargo fmt --check` clean.
 - clippy: **GREEN workspace-wide** — `cargo clippy --workspace
   --all-targets -- -D warnings` exit 0.
@@ -174,12 +180,11 @@
 - (nothing — `crates/xenon-model/examples/validate_pptx.rs` + `tools/
   gen_synthetic_pptx.ps1` are still uncommitted work by a separate,
   non-colliding concurrent loop instance, not touched by this run, same
-  as every prior run's note. The twenty-seventh run's own in-flight note
-  about a *second* concurrent instance mid-editing `xenon-raster::
-  {backend,render}.rs` for stroke cap/join was this run itself — that
-  work is now complete, tested, and about to be committed below.)
+  as every prior run's note. The stroke cap/join work the twenty-seventh/
+  twenty-eighth runs' own notes tracked committed as `e0db4ff` partway
+  through this run — see this run's own concurrency note below.)
 
-## Done (this iteration, 2026-07-28 twenty-eighth run — stroke cap/join
+## Done (previous iteration, 2026-07-28 twenty-eighth run — stroke cap/join
 ## resolution, closing the "cap" half of the standing "stroke dash/cap"
 ## Next-list item; identified and picked up correctly by the twenty-
 ## seventh run's own concurrency note as this run's in-flight work)
@@ -286,6 +291,180 @@
   new commits landed while this run worked, tree otherwise clean apart
   from the pre-existing, non-colliding `xenon-model/examples/
   validate_pptx.rs` + `gen_synthetic_pptx.ps1`.
+
+## Done (this iteration, 2026-07-28 twenty-ninth run — DM-A2 step 5
+## (post-lift placeholder-idx duplicate diagnosis), the one step of that
+## algorithm this crate can actually check today; avoided the live
+## xenon-raster/xenon-core rendering collision zone entirely this run)
+- **Collision-zone check, done first per this run's own briefing**: `git
+  status`/`git log --oneline -5` at the very start showed all four named
+  files (`xenon-core::{render,theme}.rs`, `xenon-raster::{backend,
+  render}.rs`) still dirty, with `crates/xenon-core/src/render.rs` and
+  `crates/xenon-core/src/theme.rs` mtimed **3 minutes old** and the two
+  `xenon-raster` files 8-10 minutes old against the run's own clock start
+  — genuinely live, not stale (the fifteenth run's own standing warning
+  about trusting a staleness read applies in the opposite direction too:
+  fresh mtimes are strong live-evidence, not just "not yet proven stale").
+  Per this run's own briefing, avoided all four files entirely rather than
+  hoping the usual "wait and reconcile" pattern would resolve cleanly a
+  third time in a row.
+- **Both of the briefing's own suggested alternatives turned out to
+  collide too, once actually checked rather than assumed** — worth
+  recording precisely so a future run doesn't repeat the check from
+  scratch: `p:clrMapOvr` resolution necessarily lives beside
+  `xenon-core::theme.rs`'s existing `read_clr_map`/`read_clr_map_for`
+  (confirmed by grep — clrMapOvr is explicitly named in that file's own
+  module doc as "deliberately out of scope" future work, right next to
+  the very functions it would extend); gradient/pattern fill-style-list
+  entries were already flagged by the briefing itself as theme.rs-adjacent.
+  **Table (`a:tbl`/`p:graphicFrame`) support — the briefing's own headline
+  example of work living "in different files entirely" — turned out to
+  collide too, on inspection**: `xenon-model::tree::ShapeNode` (`Shape`/
+  `Picture`/`Group` only today; `p:cxnSp`/`p:graphicFrame` are the crate's
+  own documented "preserved unknown until their tickets land") is matched
+  *exhaustively* (no wildcard arm) in `xenon-core::theme.rs` (five
+  separate `collect_*`/`resolve_*_with_chain` functions) as well as in
+  `xenon-layout::{scene,geometry,placeholder}.rs` and
+  `xenon-core::shape_kind.rs` — adding a `GraphicFrame` variant to
+  `ShapeNode` (the obvious first step for *any* table work, modeled or
+  framed-opaque) would force a compile-breaking edit onto
+  `xenon-core::theme.rs` specifically, i.e. the exact live file this run
+  was told to avoid. Confirmed by grep before committing to this
+  conclusion, not assumed from the doc comment alone. Picking any of these
+  three would have meant either quietly avoiding the compile error by
+  leaving `ShapeNode` unchanged (defeating the point of "starting" table
+  support) or editing the collision file anyway — so all three were ruled
+  out, and this run picked a genuinely independent target instead (see
+  below). Flagging this for whoever hands off the next briefing: "lives in
+  different files" is worth re-verifying with a grep for exhaustive
+  matches on the type being extended, not just checked against the
+  crate/module boundary on paper.
+- **The target, precisely**: SPEC-01's own "Algorithm DM-A2 — object-graph
+  validation (post-lift)" (5 numbered steps) is on the Next list (item 2,
+  "DM-A2 post-lift graph validation") and touches only `xenon-model`
+  (`tree.rs`/`lift.rs`/`diag.rs`/`tests/lift_p0.rs`) — zero overlap with
+  the collision zone, confirmed by the clean `cargo build --workspace`
+  this run got immediately after its first edit (no exhaustive-match
+  breakage anywhere else in the workspace). Read all 5 steps before
+  picking a scope, and scoped down honestly rather than claiming "DM-A2
+  landed" wholesale:
+  - Steps 1-2 (`Presentation.slide_ids` uniqueness/resolvability; a
+    slide's `layout_ref`/layout's `master_ref` resolvability) need a
+    `Presentation`/`Slide` object graph this crate doesn't model yet
+    (`xenon-core::presentation`/`slide_part_names` are still the
+    documented stopgaps) — not attempted.
+  - Step 3 (DFS cycle check over parent/child arena links, on-stack set)
+    is **structurally moot** given this crate's actual architecture:
+    `ShapeTree`/`GroupShape.children` is a plain owned `Vec<ShapeNode>`
+    tree, not an arena-plus-indices graph (that's the still-open
+    DM-REQ-20 arena/ModelIndex ticket, item 2's own next bullet) — Rust's
+    ownership model makes a genuine child-to-ancestor cycle
+    unconstructible in the first place. Writing a "cycle detector" that
+    can never trigger against real data would be theater, not a real
+    check, so this run did not add one (flagging honestly rather than
+    padding the Done list with an inert function).
+  - Step 4 ("verify every UnknownBag owner id exists") doesn't map onto
+    this codebase's actual design either: every `UnknownBag` here is
+    owned inline by its parent struct (`Shape.unknown`, `SpPr.unknown`,
+    …), not indexed by a separate owner-id sidecar that could go stale —
+    there is no external index to verify against. Not attempted, same
+    honesty-over-padding reasoning as step 3.
+  - **Step 5 is the one genuinely actionable, genuinely useful piece**:
+    "Verify placeholder indices are within u32" was already true by
+    construction (`PhRef.idx: Option<u32>`, and `mine_ph`'s existing
+    `parse_num::<u32>` already diagnoses an unparseable/out-of-range
+    `idx` as `invalid-value` and falls back to `None` — unchanged by this
+    run). "duplicates across a slide diagnosed `duplicate-placeholder`
+    info (resolution handles matching, SPEC-04)" was the actual gap: this
+    run closed it.
+- `crates/xenon-model/src/diag.rs`: new `Diagnostic::DuplicatePlaceholder
+  { part, idx }` variant.
+- `crates/xenon-model/src/lift.rs`: new `check_duplicate_placeholder_idx`,
+  called once per part at the end of `lift_part` (after the DM-REQ-19
+  bag-ceiling early-return, so it never runs against a part whose lift got
+  discarded). Deliberately scoped to a part's **top-level** shapes only —
+  the exact same non-recursive scope
+  `xenon_layout::placeholder::placeholder_candidates` already uses (its
+  `_ => None` arm on `Group`, confirmed by reading it before matching its
+  scope rather than guessing) — so this diagnostic's notion of "the same
+  slide" matches exactly what SPEC-04's own placeholder-matching
+  resolution actually looks at, not a broader recursive notion that would
+  flag things resolution itself would never consider related. One
+  diagnostic per repeat occurrence (2nd, 3rd, … shape sharing a value),
+  mirroring `Ctx::alloc_id`'s own duplicate-id counting shape exactly
+  (`BTreeMap<u32, u32>` occurrence count, push on every count-after-the-
+  first).
+- **Tests** (`crates/xenon-model/tests/lift_p0.rs`, +3, 20 -> 23): a new
+  `sp_with_ph_idx(cnvpr_id, idx)` fixture helper, then
+  `duplicate_placeholder_idx_across_a_slide_gets_diag` (two top-level
+  shapes sharing `idx="0"` -> exactly one diagnostic; both shapes keep
+  `idx: Some(0)` unchanged — diagnosis, not repair),
+  `distinct_placeholder_idx_values_get_no_diag` (the false-positive guard
+  every diagnostic in this file needs — two shapes with *different* idx
+  values get no diagnostic at all), and
+  `placeholder_idx_duplicated_only_inside_a_nested_group_is_not_flagged`
+  (the scope pin: a top-level shape and a same-idx shape nested inside a
+  `p:grpSp` do **not** trigger the diagnostic — asserts the nested shape's
+  `idx` really did lift as `Some(0)` first, so the test isn't vacuous).
+  Verified genuine red-then-green: temporarily replaced the
+  `check_duplicate_placeholder_idx` call with a no-op, confirmed
+  `duplicate_placeholder_idx_across_a_slide_gets_diag` failed for the
+  exact expected reason (`left: 0, right: 1` on the diagnostic count, an
+  empty `diags` vec printed in the failure message), then restored the
+  real call and confirmed all 23 passed again.
+- **Real-world evidence, via a scratch (never-committed) scan across all
+  134 `Test_Examples/pptx` files' every slide/layout/master/notesSlide XML
+  part** (`crates/xenon-core/examples/scratch_ph_dup_scan.rs`, written,
+  run, then deleted — same "run it, look at it, delete it" posture every
+  prior run's scratch checks used; `git status` confirmed clean of it
+  before this write-up): this diagnostic **genuinely fires on real
+  files**, not just the hand-built fixture above — 26 hits across 4349
+  scanned XML parts in 4 distinct files. Two different real patterns,
+  both hand-verified against the actual authored XML (extracted via a
+  throwaway PowerShell `ZipFile` read, not assumed from the tool's own
+  output): (1) `poi_customGeo.pptx` slide24.xml, `poi_keyframes.pptx`
+  slideLayout1.xml, and two more, each authoring **two** placeholders with
+  the literal `idx="4294967295"` (`u32::MAX` — almost certainly a signed
+  `-1` round-tripped through an unsigned attribute by whatever tool
+  produced these Apache POI test fixtures); (2) `poi_45541_Footer.pptx`
+  and `poi_45545_Comment.pptx`, each with 11 `notesSlide*.xml` parts where
+  a `type="dt"` (date) placeholder and a `type="body"` placeholder both
+  author `idx="1"` — genuinely different placeholder *types* sharing one
+  `idx` value. Worth recording honestly: per the spec's own phrasing
+  ("resolution handles matching, SPEC-04"), this diagnostic is
+  deliberately idx-only and type-blind — whether `dt:1`/`body:1` would
+  ever actually collide during real placeholder *matching* (which may key
+  on the `(type, idx)` pair, not `idx` alone) is a separate question this
+  diagnostic does not answer and was never asked to; it flags the
+  coarser "idx repeats" fact SPEC-01's own field table names, nothing
+  more.
+- **Verification**: `cargo build --workspace` clean immediately after the
+  `ShapeNode`/`Diagnostic` changes (confirming no exhaustive-match
+  breakage anywhere, i.e. genuine non-collision); `cargo test --workspace`
+  — **330 passed / 0 failed** (this run's own fresh, independently-summed
+  count via `grep "test result:" | awk`, not copied from any prior claim
+  — up from the twenty-eighth run's own 327, +3 all this run's own);
+  `cargo fmt`/`cargo fmt --check` (one real reformat needed, applied and
+  re-verified clean) and `cargo clippy --workspace --all-targets -- -D
+  warnings` both clean on the fully combined tree.
+- **Concurrency, resolved by waiting, not forcing**: mid-run, the
+  concurrent stroke-cap/join instance's own `git status` check showed its
+  four files (`xenon-core::{render,theme}.rs`, `xenon-raster::{backend,
+  render}.rs`) *and* `docs/PROGRESS.md` all still dirty with its own
+  fully-drafted "twenty-eighth run" write-up already in place — a strong
+  signal it was about to commit, not early-stage. This run kept working
+  its own, disjoint files and re-checked periodically; the other instance
+  committed as `e0db4ff` (`core+raster: stroke cap/join resolution...`)
+  partway through this run's own verification pass, with zero overlap
+  (confirmed via `git status --short` immediately after: only this run's
+  three `xenon-model` files remained dirty). This run's own final
+  `cargo build`/`test`/`fmt`/`clippy` pass re-ran fresh against the
+  merged tree (their commit + this run's uncommitted work together), not
+  reused from before their commit landed, to be certain the combination
+  itself is green, not just each side individually.
+- REQ: SPEC-01 (DM-A2 step 5, the object-graph-validation algorithm's own
+  citation); no new REQ id (this is an existing algorithm's implementation
+  gap, not a new requirement).
 
 ## Done (previous iteration, 2026-07-28 twenty-seventh run — test-suite
 ## hermeticity fix: `Test_Examples`-dependent `render_e2e.rs` tests now
@@ -2832,12 +3011,40 @@
      stroke dash; `p:bgRef`'s "1000-offset `bgFillStyleLst`" style-matrix
      indirection; gradient/pattern fill-style-list entries (now the
      longest-standing item in this list, first flagged the tenth run);
-     `p:clrMapOvr`.
+     `p:clrMapOvr` (**confirmed, twenty-ninth run**: this one lives beside
+     `xenon-core::theme.rs`'s existing `read_clr_map`/`read_clr_map_for`,
+     so it collides with this file's own rendering-track collision zone
+     whenever that's live — check `git status` on `xenon-core::theme.rs`
+     before picking it up); `p:graphicFrame`/table support (**also
+     confirmed, twenty-ninth run**, and worth recording since it isn't
+     obvious on paper: adding a `GraphicFrame` variant to
+     `xenon-model::tree::ShapeNode` — the necessary first step for any
+     table work at all — forces a compile-breaking edit onto
+     `xenon-core::theme.rs`'s five exhaustive `ShapeNode` matches, so this
+     item collides with the rendering track too, despite living in a
+     different crate on paper; re-check the collision zone before picking
+     it up, don't assume crate boundaries alone mean non-overlap).
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16), cxnSp/
-   graphicFrame typing, DM-A2 post-lift graph validation, and the arena/
-   ModelIndex (DM-REQ-20; ObjectId registration currently lives only on
-   the nodes). Also still open: `xenon-model`'s P0 typed tree still does
+   graphicFrame typing, and the arena/ModelIndex (DM-REQ-20; ObjectId
+   registration currently lives only on the nodes). **DM-A2 post-lift
+   graph validation, partially landed, twenty-ninth run**: step 5
+   (`p:ph@idx` duplicate diagnosis across a part's top-level shapes,
+   `xenon_model::lift::check_duplicate_placeholder_idx`,
+   `Diagnostic::DuplicatePlaceholder`) is done and proven on 4 real found
+   files (26 hits across `Test_Examples/pptx`). Steps 1-2 still need the
+   `Presentation`/`Slide` object graph this crate doesn't model yet (same
+   gap the proper `p:sldIdLst`-order slide enumeration item below already
+   names); step 3 (cycle detection) is structurally moot given
+   `ShapeTree`'s plain owned `Vec<ShapeNode>` — no arena/back-edges exist
+   to ever cycle through, so there is nothing for a cycle check to
+   detect until the arena/ModelIndex ticket lands (if it ever introduces
+   index-based back-edges) — revisit only if that changes; step 4
+   ("verify every UnknownBag owner id exists") doesn't map onto this
+   codebase's inline-owned-bag design (no external owner-id-keyed sidecar
+   exists to go stale) — likely not applicable as literally worded
+   without a design change, not just unattempted. Also still open:
+   `xenon-model`'s P0 typed tree still does
    not type `p:spPr`'s fill (this run deliberately kept the raw-XML
    read-side approach the tenth/eleventh runs established in
    `xenon-core::theme` rather than introduce a competing typed-tree
