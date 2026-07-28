@@ -30,9 +30,34 @@ fn corpus_pptx(name: &str) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("read corpus fixture {name}: {e}"))
 }
 
-fn test_examples_pptx(name: &str) -> Vec<u8> {
-    fs::read(repo_root().join("Test_Examples").join("pptx").join(name))
-        .unwrap_or_else(|e| panic!("read Test_Examples fixture {name}: {e}"))
+/// Reads a `Test_Examples/pptx` real-world fixture -- or, if the file
+/// isn't present on this machine, prints a clear `SKIPPED:` reason and
+/// returns `None` instead of panicking.
+///
+/// `Test_Examples/` is an ad hoc, untracked, NOT-rights-cleared local
+/// corpus (see `Test_Examples/README.md`): real-world files pulled from
+/// other projects' test suites for manual/local verification, explicitly
+/// kept out of git because their redistribution rights were never cleared
+/// for this project's own repo -- unlike `corpus/00_smoke/`, which is the
+/// formal, synthetic, Apache-2.0, manifest-tracked fixture set (D19).
+/// Committing `Test_Examples/` would be a licensing regression, so a
+/// fresh `git clone` (and CI) never has it -- tests that depend on one of
+/// its files must degrade to a graceful, loudly-announced skip rather
+/// than fail the whole suite, so the test suite is hermetic: green (with
+/// some tests legitimately skipped) on a fresh checkout, and fully
+/// exercised (nothing skipped) on a developer machine that has the folder
+/// populated locally.
+fn test_examples_pptx_or_skip(name: &str) -> Option<Vec<u8>> {
+    let path = repo_root().join("Test_Examples").join("pptx").join(name);
+    if !path.exists() {
+        println!(
+            "SKIPPED: Test_Examples/pptx/{name} not present (ad hoc, untracked, \
+             not-rights-cleared local corpus -- see Test_Examples/README.md; \
+             this test only runs on a machine that has that folder populated)"
+        );
+        return None;
+    }
+    Some(fs::read(&path).unwrap_or_else(|e| panic!("read Test_Examples fixture {name}: {e}")))
 }
 
 fn open_package(bytes: &[u8]) -> Package {
@@ -284,7 +309,9 @@ fn ascii_text_resolves_its_one_textbox_at_the_authored_position() {
 
 #[test]
 fn python_pptx_real_world_fixture_resolves_seven_shapes_at_expected_positions() {
-    let bytes = test_examples_pptx("python-pptx_test_slides.pptx");
+    let Some(bytes) = test_examples_pptx_or_skip("python-pptx_test_slides.pptx") else {
+        return;
+    };
     let package = open_package(&bytes);
     let names = slide_part_names(&package);
     assert_eq!(names.len(), 1, "python-pptx_test_slides.pptx has one slide");
@@ -381,7 +408,9 @@ fn python_pptx_real_world_fixture_resolves_seven_shapes_at_expected_positions() 
 /// path above resolves 7 (title newly included).
 #[test]
 fn python_pptx_via_the_chain_aware_path_also_resolves_the_title_from_its_master() {
-    let bytes = test_examples_pptx("python-pptx_test_slides.pptx");
+    let Some(bytes) = test_examples_pptx_or_skip("python-pptx_test_slides.pptx") else {
+        return;
+    };
     let package = open_package(&bytes);
     let names = slide_part_names(&package);
     assert_eq!(names.len(), 1);
@@ -443,7 +472,9 @@ fn python_pptx_via_the_chain_aware_path_also_resolves_the_title_from_its_master(
 
 #[test]
 fn python_pptx_render_is_byte_identical_across_two_calls() {
-    let bytes = test_examples_pptx("python-pptx_test_slides.pptx");
+    let Some(bytes) = test_examples_pptx_or_skip("python-pptx_test_slides.pptx") else {
+        return;
+    };
     let package = open_package(&bytes);
     let name = slide_part_names(&package)
         .into_iter()
@@ -720,7 +751,9 @@ fn schemeclr_solid_fill_is_ignored_by_the_simple_and_chain_only_paths() {
 /// literal-hex base-color path, no theme/schemeClr lookup involved.
 #[test]
 fn real_world_literal_hex_solid_fill_paints_the_exact_authored_color() {
-    let bytes = test_examples_pptx("poi_54542_cropped_bitmap.pptx");
+    let Some(bytes) = test_examples_pptx_or_skip("poi_54542_cropped_bitmap.pptx") else {
+        return;
+    };
     let package = open_package(&bytes);
     let names = slide_part_names(&package);
     assert_eq!(names.len(), 1);
@@ -764,7 +797,9 @@ fn real_world_literal_hex_solid_fill_paints_the_exact_authored_color() {
 /// its scaled position.
 #[test]
 fn real_world_deck_renders_at_a_non_default_render_scale() {
-    let bytes = test_examples_pptx("poi_54542_cropped_bitmap.pptx");
+    let Some(bytes) = test_examples_pptx_or_skip("poi_54542_cropped_bitmap.pptx") else {
+        return;
+    };
     let package = open_package(&bytes);
     let names = slide_part_names(&package);
 
@@ -799,7 +834,9 @@ fn real_world_deck_renders_at_a_non_default_render_scale() {
 fn real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_paints() {
     use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
 
-    let bytes = test_examples_pptx("poi_backgrounds.pptx");
+    let Some(bytes) = test_examples_pptx_or_skip("poi_backgrounds.pptx") else {
+        return;
+    };
     let package = open_package(&bytes);
     let names = slide_part_names(&package);
     let slide2 = names
@@ -907,7 +944,9 @@ fn real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_paints() 
 /// plain `phClr` fill-style-list entry (no shade/tint modifiers).
 #[test]
 fn real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box() {
-    let bytes = test_examples_pptx("poi_shapes.pptx");
+    let Some(bytes) = test_examples_pptx_or_skip("poi_shapes.pptx") else {
+        return;
+    };
     let package = open_package(&bytes);
     let names = slide_part_names(&package);
     let slide3 = names
@@ -1178,7 +1217,9 @@ fn placeholder_fill_inheritance_is_ignored_by_the_simple_and_chain_only_paths() 
 /// `p:style`, so it must not appear in `strokes` at all.
 #[test]
 fn real_world_direct_ln_solid_fill_wins_over_a_present_style_lnref() {
-    let bytes = test_examples_pptx("lo_sd_shape-soft-edges.pptx");
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_shape-soft-edges.pptx") else {
+        return;
+    };
     let package = open_package(&bytes);
     let names = slide_part_names(&package);
     assert_eq!(names.len(), 1);
@@ -1260,7 +1301,9 @@ fn real_world_direct_ln_solid_fill_wins_over_a_present_style_lnref() {
 fn real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_transform_chain() {
     use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
 
-    let bytes = test_examples_pptx("lo_sd_accent-color.pptx");
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_accent-color.pptx") else {
+        return;
+    };
     let package = open_package(&bytes);
     let names = slide_part_names(&package);
     let slide1 = names
@@ -1361,7 +1404,9 @@ fn real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_transform
 /// blend -- it never asserts the fill's own resolved value.)
 #[test]
 fn real_world_style_ref_only_fillref_resolves_through_the_phclr_slot_with_no_ops() {
-    let bytes = test_examples_pptx("lo_sd_accent-color.pptx");
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_accent-color.pptx") else {
+        return;
+    };
     let package = open_package(&bytes);
     let names = slide_part_names(&package);
     let slide1 = names
@@ -1449,7 +1494,9 @@ fn real_world_lnstylelst_entrys_own_ops_compose_with_the_lnrefs_substituted_colo
     use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
     use xenon_model::object_id::ObjectId;
 
-    let bytes = test_examples_pptx("poi_54542_cropped_bitmap.pptx");
+    let Some(bytes) = test_examples_pptx_or_skip("poi_54542_cropped_bitmap.pptx") else {
+        return;
+    };
     let package = open_package(&bytes);
     let names = slide_part_names(&package);
     assert_eq!(names.len(), 1);
