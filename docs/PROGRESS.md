@@ -759,6 +759,61 @@
   every other crate's own per-binary count unchanged. `cargo fmt --check`
   and `cargo clippy --workspace --all-targets -- -D warnings` both clean
   on the fully combined tree.
+  **Correction, forty-first run** (recorded here rather than silently
+  edited away, since the loop's own honesty rule requires flagging a bad
+  self-reported statistic once found, not just quietly fixing the next
+  one): the fortieth run's own "427 passed" figure immediately above was
+  not actually `ac4adc7`'s own committed count — it was computed against
+  an ambient working tree that also held this run's (the forty-first's)
+  own uncommitted `xenon-model` changes at the time, and its "`xenon-model`
+  **8** new … the thirty-ninth run's own, not this run's" line is
+  incorrect: `git show 4a2d233:crates/xenon-model/tests/model_index.rs`
+  has exactly **5** `#[test]` functions, not 8 (independently recounted by
+  `grep -c` on the committed blob, not the working tree). The other 3 were
+  this run's own, already sitting uncommitted in the tree the fortieth run
+  measured. Re-verified directly: `git stash` of this run's own four
+  `xenon-model` diffs, then `cargo test --workspace` against the bare
+  `ac4adc7` tree, gives **423 passed / 0 failed** (two counting methods:
+  summed `passed;` fields and a raw `... ok` line count, both agreeing) —
+  not 427. `git stash pop` restored this run's own work with zero loss,
+  reconfirmed still 427/0 immediately after. **DM-REQ-20(c)'s paragraph/
+  run half now lands, forty-first run** (`xenon-model` only, zero
+  rendering-track overlap — the exact posture the thirty-ninth run's own
+  slice, and this run's own choice, both deliberately picked to sidestep
+  the live `xenon-core::{render,theme}` collision zone confirmed dirty at
+  this run's own start): `ModelIndex` now also registers every paragraph's
+  and run's derived id, not just `ShapeNode`s
+  (`ModelIndex::{get_paragraph,contains_paragraph,paragraph_len,get_run,
+  contains_run,run_len}`), recomputing each from the owning shape's id
+  plus document-order position (neither `Paragraph` nor `Run` stores an id
+  field — same "computed, not stored" posture `ObjectId::run_id` already
+  had, just finally given a caller). Run ids reuse the exact,
+  already-vector-pinned `ObjectId::run_id` (SPEC-01 §5.1 worked example
+  2); paragraph ids are a **new, explicitly flagged interpretation**
+  (`ObjectId::paragraph_id`, `parent + ":p" + para_index`, no `:r` suffix)
+  since §5.1's normative text only ever spells out the *combined* run key
+  form, never a paragraph-alone one, even though DM-A1's own postcondition
+  ("every lifted object registered") reads as requiring one — see that
+  method's own doc comment for the full reasoning; a registry-disciplined
+  spec edit pinning a different paragraph key form would need every id
+  this method has produced recomputed. Proven on real content: `one-
+  title.pptx`'s slide (1 paragraph, 1 run) and slide layout body
+  placeholder (1 paragraph, 0 runs — `<a:p><a:endParaRPr/></a:p>`, a real
+  authored edge case, not a synthesized one) plus `ascii-text.pptx`'s
+  slide (1 paragraph, 1 run) — **3 paragraphs, 2 runs** across all 14
+  00_smoke shape-bearing parts, cross-checked by two independent methods
+  (`ModelIndex` itself vs. a from-scratch recursive walk recomputing the
+  same ids, `model_index.rs`'s own
+  `model_index_matches_independent_walk_on_every_00_smoke_part`, extended
+  rather than duplicated) and by direct inspection of every source XML
+  file's own `<a:p>`/`<a:t>` count (a third, fully independent check —
+  all three agree). `cargo test --workspace`: **423 -> 427** (the true
+  `ac4adc7` baseline established above, not the fortieth run's own
+  contaminated 427 figure); `xenon-model` alone **91 -> 95** (+4:
+  `tests/model_index.rs` **5 -> 8**, `tests/lift_p0.rs` **43 -> 44** —
+  the new `object_id_paragraph_key_vector` vector test); every other
+  crate's own per-binary count unchanged. `cargo fmt --check`/`cargo
+  clippy --workspace --all-targets -- -D warnings` both clean.
 
 ## In flight
 - **Resolved since the thirty-first run's own snapshot above**: the
@@ -935,6 +990,155 @@
   own already-fixed reader re-verified only by inspection this run, not
   re-derived from scratch) before assuming the bug class is fully
   exhausted.
+- **Forty-first run — the "fortieth run" entry above is this run's own
+  account of the same instance**: `git log`/`git status` at the very
+  start showed `4a2d233` at HEAD (the thirty-ninth run's own `ModelIndex`
+  commit) with `crates/xenon-core/{src/theme.rs,tests/render_e2e.rs}` and
+  `docs/PROGRESS.md` all dirty — the live collision zone this session's
+  own briefing named explicitly, confirmed live by direct observation
+  rather than assumed. This run picked `xenon-model`'s paragraph/run
+  indexing instead (zero file overlap, same disjoint-crate reasoning the
+  thirty-ninth run's own entry already used against this exact zone), and
+  polled `git status`/`git diff --stat` roughly every 20 seconds; the
+  other instance's own commit (`ac4adc7`, "core: fix
+  shape_line_solid_fill …") landed cleanly a few minutes in, before this
+  run had committed anything. **A new, concrete finding, not just another
+  clean non-collision**: that other instance's own final `cargo test
+  --workspace` verification ran against the *ambient* working tree, which
+  still held this run's (the forty-first's) own four uncommitted
+  `xenon-model` files at the time — so its self-reported "427 passed" and
+  its own "`xenon-model` **8** new … the thirty-ninth run's own" line both
+  silently absorbed 4 tests that were actually this run's own in-progress,
+  uncommitted work, not anything committed at `4a2d233` or `ac4adc7`. Not
+  caught until this run independently recounted (per the loop's own
+  standing "recount any self-reported statistic" rule) by `git stash`-ing
+  its own diff and re-running `cargo test --workspace` against the bare
+  `ac4adc7` tree: **423**, not 427 — see the correction recorded in
+  `## Status` above for the full account and the exact recount method.
+  Nothing was lost (`git stash pop` restored this run's own work
+  immediately, reconfirmed 427/0 again right after), and the other
+  instance's own commit and code are entirely correct and untouched by
+  this — only its self-reported *count* needed correcting, a new variant
+  of "don't trust a relayed statistic at face value" one level more subtle
+  than every prior episode this file has recorded: here the *measuring*
+  instance was honest and thorough, but its measurement tool (a shared
+  working tree) was silently contaminated by a second live instance's
+  uncommitted files. Worth flagging plainly: whenever two instances are
+  confirmed running concurrently, a `cargo test --workspace` run by either
+  side mid-session is not a reliable measurement of *that side's own*
+  commit until the other side's uncommitted diff is stashed out first (or
+  the number is re-derived post-commit, as this run did) — the
+  claim/lock-file suggestion this file has carried for many runs now would
+  also close this specific gap, not just the file-collision one it was
+  originally proposed for. `crates/xenon-model/examples/validate_pptx.rs`
+  + `tools/gen_synthetic_pptx.ps1` are still present, untracked, and
+  untouched — the same long-standing non-colliding concurrent instance's
+  files every prior run's note has tracked.
+
+## Done (this iteration, 2026-07-29 forty-first run — `ModelIndex`'s
+## paragraph/run half of DM-REQ-20(c) (the thirty-ninth run's own
+## deliberately partial slice named this as its follow-up); a new
+## `ObjectId::paragraph_id` interpretation, flagged; and an honest
+## correction of a concurrent instance's own contaminated statistic,
+## found and independently re-derived)
+
+- **What landed**: `crates/xenon-model/src/index.rs`'s `ModelIndex` now
+  indexes paragraph and run identities, not just `ShapeNode`s — the exact
+  gap the thirty-ninth run's own module doc comment named ("Paragraph/run
+  identities are *not* included … both left for a follow-up"). Zero
+  rendering-track files touched (`xenon-model` only), the same posture
+  every prior model-only slice in this file has taken, and deliberately
+  chosen this run because the known collision zone
+  (`xenon-core::{render,theme}`, `tests/render_e2e.rs`) was confirmed live
+  at this run's own start — see `## In flight` above.
+- **`crates/xenon-model/src/object_id.rs`**: new `ObjectId::paragraph_id
+  (para_index: u32) -> ObjectId`, `parent.child_key(":p{para_index}")` —
+  the same parent-relative idiom `run_id` already uses, minus the `:r`
+  suffix. **Flagged as an interpretation, not a literal transcription**:
+  SPEC-01 §5.1's normative text gives the combined run key form (parent +
+  `:p` + para_index + `:r` + run_index) only for a *run*; there is no
+  separate worked example or key grammar for a paragraph considered on its
+  own. DM-A1's own postcondition ("every lifted object registered") and
+  step 5 ("Register (id -> arena slot) in `ModelIndex`") both read as
+  covering paragraphs too, since a paragraph is lifted as its own object
+  (`crate::tree::Paragraph`), not merely a container runs are addressed
+  through — so this method exists, but a registry-disciplined spec edit
+  pinning a different paragraph key form would require recomputing every
+  id it has produced. New vector test `object_id_paragraph_key_vector`
+  (`tests/lift_p0.rs`) pins `parent.paragraph_id(0)` for the same parent
+  the pre-existing `object_id_dup_and_run_key_vectors` test already uses,
+  vector computed independently outside the crate (PowerShell
+  `System.Security.Cryptography.SHA256`, first 16 bytes of
+  `sha256("<parent-hex>:p0")`) — and cross-checks that this genuinely
+  differs from `run_id(0, 2)`'s own hash input rather than coincidentally
+  aliasing it.
+- **`ModelIndex`** grew `by_paragraph_id: BTreeMap<ObjectId, &'p
+  Paragraph>` and `by_run_id: BTreeMap<ObjectId, &'p Run>` (same `BTreeMap`
+  choice as the pre-existing `by_id`, same `clippy.toml`
+  `disallowed-types` reasoning — see the module's own doc comment,
+  unchanged), populated by extending the existing recursive `walk`: for
+  every `ShapeNode::Shape` carrying a `TextBody`, each paragraph and run
+  gets its id recomputed from the owning shape's id plus document-order
+  position (neither `Paragraph` nor `Run` stores an id field — deliberate,
+  matching every other "computed at point of use" identity in this crate).
+  `ShapeNode::Picture`/`ShapeNode::Group` never carry a `TextBody` in the
+  current typed tree, so only the `Shape` arm walks text; new public
+  accessors `get_paragraph`/`contains_paragraph`/`paragraph_len` and
+  `get_run`/`contains_run`/`run_len`, all following the exact `get`/
+  `contains`/`len` shape the shape-id half already had. `len()`/
+  `is_empty()` deliberately keep their original shape-only meaning (no
+  behavior change for any existing caller — there are none yet, "no
+  consumer" still applies).
+- **Tests** (`crates/xenon-model/tests/model_index.rs`): three new fixture
+  tests — `resolves_paragraphs_and_runs_by_derived_id` (two paragraphs,
+  1+2 runs, every id resolved and cross-checked against the wrong-slot
+  case correctly returning `None`), `paragraph_with_zero_runs_is_still_
+  indexed` (the real `<a:p><a:endParaRPr/></a:p>` shape one-title.pptx's
+  own slide layout actually authors — a paragraph registered with
+  `run_len()` contributing nothing), `shape_with_no_text_body_contributes_
+  no_paragraphs_or_runs` (the common no-text case). The pre-existing
+  corpus-wide cross-check (`model_index_matches_independent_walk_on_every_
+  00_smoke_part`) is *extended*, not duplicated: a new
+  `collect_para_and_run_ids` helper independently recomputes the same ids
+  via a from-scratch recursive walk (sharing no code with `ModelIndex`'s
+  own private `walk`), and the test now asserts `ModelIndex` agrees with
+  it on every 00_smoke part, plus pins the exact corpus-wide totals: **3
+  paragraphs, 2 runs** across all 14 shape-bearing parts.
+- **Real-file proof, cross-checked three independent ways** (not just
+  two): (1) `ModelIndex` itself; (2) the from-scratch recursive walk in
+  the test above; (3) direct inspection of every 00_smoke source XML file
+  under `tools/fixture-src/00_smoke` for `<a:p`/`<a:t>` occurrences by
+  hand (`grep`, run separately from and before writing the pinned
+  assertion). All three agree: `ascii-text.pptx` slide1 and
+  `one-title.pptx` slide1 each author one paragraph with one run;
+  `one-title.pptx`'s own slide layout body placeholder authors one
+  paragraph with zero runs; `three-slides.pptx` (its own separate layout/
+  master, checked directly — not assumed reused) and `minimal.pptx`
+  author no text anywhere.
+- **Test counts, independently recounted by two methods both times**
+  (summed `passed;` fields from every `test result:` line; a raw count of
+  `... ok` lines) — **and a real discrepancy found and corrected, not just
+  reconfirmed**: see the `## Status`/`## In flight` entries above for the
+  full account. Short version: the concurrent "fortieth run"'s own
+  self-reported "427 passed" was computed against a working tree
+  contaminated by this run's own uncommitted files; the true `ac4adc7`
+  baseline (this run's own `git stash`/test/`stash pop` re-derivation) is
+  **423 passed / 0 failed**. This run's own combined result: **427 passed
+  / 0 failed** (423 + this run's own +4: `xenon-model` `tests/
+  model_index.rs` 5 -> 8, `tests/lift_p0.rs` 43 -> 44). `xenon-model`
+  alone: 91 -> 95. `cargo fmt --check` clean; `cargo clippy --workspace
+  --all-targets -- -D warnings` clean.
+- **Still open** (unchanged by this slice, see `index.rs`'s own doc
+  comment): DM-REQ-20(a) (reserve-by-estimate from part sizes) and (b)
+  (per-slide subgraph materialize/release) both need `xenon_model::tree::
+  ShapeTree` to actually be arena-backed storage rather than a plain owned
+  `Vec<ShapeNode>` — a genuinely bigger ticket, and one that would also
+  touch `ShapeNode` itself, the same exhaustive-match collision shape
+  `p:graphicFrame`/`p:cxnSp` typing already runs into. No consumer reads a
+  paragraph/run id through this index yet (same "no consumer" posture the
+  shape-id half already flagged) — nothing in this workspace resolves a
+  `Ref<T>` or a mutation-op target by id today.
+- REQ: SPEC-01 §5.1 (DM-A1 step 5, worked example 2), §13 (DM-REQ-20(c)).
 
 ## Done (this iteration, 2026-07-29 fortieth run — a third instance of
 ## the "whole-span/narrow-condition scan finds the wrong thing" bug
@@ -5450,15 +5654,23 @@
    `xenon_model::index::ModelIndex`, id → `ShapeNode` lookup
    (`BTreeMap<ObjectId, &ShapeNode>` — O(log n), not the spec's literal
    O(1); see that run's own Done entry for why `HashMap` is not used
-   despite `ObjectId` deriving `Hash` for exactly this). Still open:
-   components (a) (reserve-by-estimate from part sizes) and (b)
-   (per-slide subgraph materialize/release) both need the shape tree
-   itself to be arena-backed storage — `ShapeTree` is still a plain
-   owned `Vec<ShapeNode>`, unchanged by this slice — a genuinely bigger
+   despite `ObjectId` deriving `Hash` for exactly this). **Paragraph/run
+   identities also now indexed, forty-first run**: `ModelIndex::{get_
+   paragraph,get_run}` (`by_paragraph_id`/`by_run_id`, same `BTreeMap`
+   reasoning), recomputed from the owning shape's id plus document-order
+   position (`Paragraph`/`Run` still don't store an id field — computed at
+   point of use, not stored, same posture the shape half already used);
+   a new `ObjectId::paragraph_id` interpretation was needed since SPEC-01
+   §5.1 only ever spells out the *combined* run key form, never a
+   paragraph-alone one — flagged in that method's own doc comment, see
+   that run's own Done entry. Component (c) is now fully covered for both
+   object categories this crate's typed tree has (shapes and text);
+   still open: components (a)/(b) both need the shape tree itself to be
+   arena-backed storage — `ShapeTree` is still a plain owned
+   `Vec<ShapeNode>`, unchanged by this slice too — a genuinely bigger
    ticket that would also touch the same exhaustive-`ShapeNode`-match
-   collision shape `p:graphicFrame`/`p:cxnSp` typing already flagged;
-   paragraph/run identities are also not indexed yet (computed, not
-   stored, on `Paragraph`/`Run` — see that run's Done entry). **DM-A2 post-lift
+   collision shape `p:graphicFrame`/`p:cxnSp` typing already flagged.
+   **DM-A2 post-lift
    graph validation, partially landed, twenty-ninth run**: step 5
    (`p:ph@idx` duplicate diagnosis across a part's top-level shapes,
    `xenon_model::lift::check_duplicate_placeholder_idx`,

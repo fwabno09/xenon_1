@@ -343,6 +343,25 @@ fn object_id_dup_and_run_key_vectors() {
     assert_eq!(run.to_hex(), "b35baa71bf2aae9dc8c5c63955b5ac74");
 }
 
+/// `ObjectId::paragraph_id`'s own vector (see that method's doc comment
+/// for the interpretation this represents — §5.1 only spells out the
+/// combined run form verbatim). Same parent as the vector above, so this
+/// also cross-checks that dropping the `:r<run_index>` suffix really does
+/// change the hash input (and thus the id) rather than coincidentally
+/// aliasing the run key; vector computed outside the crate
+/// (PowerShell `System.Security.Cryptography.SHA256`, first 16 bytes).
+#[test]
+fn object_id_paragraph_key_vector() {
+    let parent = ObjectId::derive_shape("/ppt/slides/slide3.xml", 5);
+    let para0 = parent.paragraph_id(0);
+    assert_eq!(para0.to_hex(), "acd4bf639465666ef884a9f7d472b6c7");
+    assert_ne!(
+        para0.to_hex(),
+        parent.run_id(0, 2).to_hex(),
+        "paragraph and run keys off the same parent/paragraph index must not collide"
+    );
+}
+
 /// Field table: ObjectId ordering is byte order of the 128-bit value.
 #[test]
 fn object_id_ordering_is_byte_order() {

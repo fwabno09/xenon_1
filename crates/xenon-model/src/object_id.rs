@@ -72,6 +72,30 @@ impl ObjectId {
         self.child_key(&format!(":p{para_index}:r{run_index}"))
     }
 
+    /// Paragraph identity: `parent + ":p" + para_index` (0-based, document
+    /// order).
+    ///
+    /// **Interpretation, flagged honestly**: SPEC-01 §5.1's normative text
+    /// gives the combined key form (parent, a `:p` marker, the paragraph
+    /// index, a `:r` marker, then the run index) only for a *run* (worked
+    /// example 2 is run-only; there is no separate worked example, or
+    /// distinct key grammar, for a paragraph considered on its own) — yet
+    /// DM-A1's own postcondition ("every lifted object registered") and
+    /// its step 5 ("Register (id to arena slot) in `ModelIndex`") both
+    /// read as applying to paragraphs too, since a paragraph is lifted as
+    /// its own object ([`crate::tree::Paragraph`]), not merely a container
+    /// `Run`s are addressed through. This drops the trailing run-index
+    /// suffix from the run form — the same parent-relative idiom one level
+    /// up, not a new mechanism — since that is the natural "paragraph
+    /// alone" case of the identical addressing scheme runs already use. If
+    /// a registry-disciplined spec edit ever pins a different paragraph
+    /// key form, this method (and every id it has produced) would need to
+    /// change; until then this is the most literal minimal extension of
+    /// the stated formula, not a guess unrelated to it.
+    pub fn paragraph_id(&self, para_index: u32) -> ObjectId {
+        self.child_key(&format!(":p{para_index}"))
+    }
+
     /// The canonical rendering: 32 lowercase hex chars (SPEC-01 §4.2).
     pub fn to_hex(&self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
