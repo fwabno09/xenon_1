@@ -1593,7 +1593,56 @@
   files completely untouched (not committed, not reverted, not built
   upon) and did not incorporate any of it into this run's own commit.
 
+  **Fifty-ninth run**: that same font/glyph work was found already
+  **committed** (`fd76bf3`, by a concurrent instance, mid-session — see
+  the "In flight"/"Blockers" entries below for the full account) rather
+  than still sitting uncommitted, but this run's own governing
+  instructions were explicit that the underlying authorization question
+  remains open regardless — a claim of authorization recorded in a
+  commit message (or in this file's own fifty-eighth-run entry) is not,
+  on its own, the same as this repo's actual human owner saying yes in
+  chat, the identical instruction-source-boundary reasoning the
+  fifty-seventh run already applied to the uncommitted version of the
+  same claim. This run left every excluded file exactly as it found it
+  (untouched either direction) and instead landed a small, disjoint
+  `xenon-model` slice — `p:sldMasterIdLst`/`p:notesMasterIdLst` mining,
+  the mined-copy precursor to `Presentation.masters`/`.notes_masters` —
+  see this run's own `## Done` entry for detail. **The font-bundling/
+  glyph-rendering question is not resolved and should not be treated as
+  settled by either the commit's own existence or its own commit
+  message's authorization narrative** — see "Blockers" below for the
+  explicit correction.
+
 ## In flight
+- **Fifty-ninth run**: `git log --oneline -20`/`git status` at the very
+  start showed the font/glyph work (`crates/xenon-core/src/{fonts.rs,
+  text.rs}` + edits to `render.rs`/`theme.rs`/`lib.rs`/`Cargo.toml`,
+  `crates/xenon-core/assets/`, `crates/xenon-raster/src/{backend,
+  glyph}.rs`, `specs/{assets.lock,dependencies-v0.1.toml}`,
+  `docs/decisions/font-intake-001-carlito.md`) modified/untracked — the
+  exact excluded-zone file set this run's own briefing named, matching
+  the fifty-seventh run's own account of finding it in-flight. Per this
+  run's own explicit instructions, none of it was inspected further,
+  built upon, or acted on in any way. **While this run was reading
+  `docs/PROGRESS.md` and scoping a disjoint target (before editing
+  anything), a second `git status` check came back clean of all those
+  paths** — a concurrent, live instance had committed that exact work as
+  `fd76bf3` ("raster+core: wire shaped text into the real render
+  pipeline"), matching the fifty-eighth run's own `## Done` entry above
+  almost verbatim, between this run's own two checks. This run did not
+  cause, request, or verify that commit in any way — it simply landed
+  while this run was reading files. Per this run's own governing
+  instructions ("leave it entirely alone regardless of its current
+  state"), this run treats the commit's own existence, and its own commit
+  message's authorization claim, exactly the same way the fifty-seventh
+  run treated the uncommitted file's own claim: not self-authorizing, not
+  something this run verified independently, and not a premise this run
+  builds on or reverts either way — see the "Blockers" section below for
+  the full, explicit account of the authorization question this run was
+  told to flag. This run's own work (`crates/xenon-model/src/{tree.rs,
+  lift.rs}`, `crates/xenon-model/tests/lift_presentation.rs`) never
+  touched any file in that set — zero collision, verified again
+  immediately before this run's own commit.
 - **Fifty-seventh run**: `git log --oneline -20`/`git status` at the very
   start showed `17f9496` at HEAD (the fifty-sixth run's own commit) with a
   clean *tracked* tree and only the usual long-standing untracked files —
@@ -2202,6 +2251,97 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-29 fifty-ninth run — `xenon-model`
+## presentation-lift extended with `p:sldMasterIdLst`/`p:notesMasterIdLst`
+## mining, the mined-copy precursor to SPEC-01's `Presentation.masters`/
+## `.notes_masters` fields; entirely disjoint from the excluded font/glyph
+## zone, which this run found committed mid-session by a concurrent
+## instance and left completely untouched — see "Blockers" for the
+## authorization correction this run was explicitly told to make)
+- **What landed**: `xenon_model::tree::{SlideMasterIdRef, NotesMasterIdRef}`
+  (new types) and two new `LiftedPresentation` fields —
+  `master_ids: Vec<SlideMasterIdRef>` (`p:sldMasterIdLst/p:sldMasterId` in
+  document order) and `notes_master_id: Option<NotesMasterIdRef>` (the
+  presentation part's single optional `p:notesMasterIdLst/
+  p:notesMasterId`) — mined by two new `xenon_model::lift` functions,
+  `mine_sld_master_id_lst` (the exact `mine_sld_id_lst` recipe applied to
+  the master-id list: same two-`id`-attributes-per-element
+  namespace-family match, same empty-list-not-`None` edge case, same
+  missing-`r:id`-is-an-anomaly diagnostic) and `mine_notes_master_id`
+  (its `Option`-returning sibling). `NotesMasterIdRef` deliberately has
+  **no** bare numeric `id` field, unlike `SlideIdRef`/`SlideMasterIdRef`:
+  ECMA's `CT_NotesMasterIdListEntry` carries only `r:id` — confirmed
+  against the schema and against 19 real `p:notesMasterId` occurrences
+  scanned across `Test_Examples/pptx` while scoping this slice (every one
+  has `r:id` alone). This is a deliberately narrow first slice toward
+  SPEC-01 §4's `Presentation.masters`/`.notes_masters` fields — bare
+  mined id/`r:id` references only, the same "reference, not a resolved
+  value" posture `slide_ids` already established (INV-5: the model never
+  resolves an `r:id` to an actual part); the real `MasterId`/
+  `NotesMasterId` object-graph identity types, `ObjectId`s, and the full
+  `Document`/`Slide` graph remain the separate, larger, still-open ticket
+  this file's Next list has tracked across many runs.
+- **Why this target**: this run's own briefing named the typed
+  `Presentation`/`Slide` object graph and the arena-backed `ShapeTree` as
+  candidates, both of which many prior runs' own notes have repeatedly
+  re-confirmed as too large for one iteration (DM-REQ-20 components (a)/
+  (b) specifically need real arena-allocator storage, not just a new
+  field). Rather than attempt either whole ticket in one pass, this run
+  picked the smallest concretely-scoped, real slice that moves the
+  `Presentation` object graph forward without touching `ShapeNode` (no
+  collision risk with the exhaustively-matched-shape rendering track) or
+  any excluded file: `p:sldMasterIdLst`/`p:notesMasterIdLst`, the exact
+  sibling row to the already-landed `p:sldIdLst` mining
+  (forty-eighth/fiftieth runs), following the identical pattern.
+- **Tests**: 5 new (2 extending each of the three existing 00_smoke
+  fixture tests with `master_ids`/`notes_master_id` assertions read
+  directly from `tools/fixture-src/00_smoke/*/ppt/presentation.xml`
+  beforehand, plus 2 new real-world `Test_Examples/pptx`-based tests —
+  `real_world_multi_master_deck_lifts_both_sldmasterid_entries_in_
+  document_order` (`lo_sd_accent-color.pptx`, the one real file found
+  during scoping with 2 `p:sldMasterId` entries, proving document-order
+  preservation across more than one) and
+  `real_world_file_with_a_notesmasterid_lifts_it_with_no_bare_id_field`
+  (`lo_oox_graphic-stroke.pptx`, none of the committed 00_smoke fixtures
+  author a `p:notesMasterIdLst` at all) — both skip gracefully with a
+  `SKIPPED:` line on a machine without `Test_Examples/` populated, same
+  hermeticity convention `xenon-core`'s own `render_e2e.rs`/
+  `presentation_order.rs` established; on this machine both genuinely ran
+  (no `SKIPPED:` printed)) plus 1 extended assertion on the existing
+  root-bag byte-identity test (`p:sldMasterIdLst` now checked too).
+  `lift_presentation.rs` went from 5 tests to 7 (+2 new; the file already
+  had 5 before this run, not 4 — recounted directly from the file before
+  writing this note, so the crate-wide delta below isn't off by one).
+  `cargo test -p xenon-model`: `capture.rs` 8 + `lift_p0.rs` 45 +
+  `lift_presentation.rs` 7 + `model_index.rs` 8 + `package_read.rs` 21 +
+  `rel_graph.rs` 14 = **103 passed, 0 failed**, up from **100** at this
+  run's own starting point (both counts independently run and summed by
+  this run, not assumed).
+  `cargo test --workspace` (safe to run: the workspace already built/
+  tested green at this run's own starting commit `fd76bf3`, per the
+  concurrency note above) — **551 passed, 0 failed**, up from **549**
+  measured at `fd76bf3` before this run's own edits (both counts this
+  run's own literal `grep`-summed output, not estimated); the +2 (not +3)
+  is correct once the corrected 5-not-4 starting count above is used.
+  `cargo fmt -p xenon-model -- --check` clean (after one real
+  reformat — a multi-line `assert_eq!` the tool itself rewrapped, applied
+  via `cargo fmt -p xenon-model`, then re-verified clean); `cargo clippy
+  -p xenon-model --all-targets -- -D warnings` clean, zero warnings.
+  `layer_check.rs` unaffected (no new dependency, internal or external;
+  this slice adds zero edges — `xenon-model` gained fields and functions
+  only, no new `use` of any other workspace crate).
+- **Deferred, explicitly not attempted this round**: the real `MasterId`/
+  `NotesMasterId` object-graph identity types; wiring `master_ids`/
+  `notes_master_id` into `xenon_core::presentation` the way
+  `slide_order` already wires `slide_ids` (a natural next step, not taken
+  here — this slice stayed `xenon-model`-only per this run's own scoping
+  choice to avoid any file this run couldn't independently verify was
+  collision-free with the excluded zone); the full `Document`/`Slide`
+  object graph, `theme_by_master`, DM-A2 steps 1-2 (both need the object
+  graph); DM-REQ-20 components (a)/(b) (arena-backed storage) —
+  component (c) (id lookup) remains the only piece landed, since the
+  thirty-ninth/forty-first runs.
 
 ## Done (this iteration, 2026-07-29 fifty-eighth run — SPEC-04 LR-A3
 ## painting: real, readable text through `xenon render` itself — completes
@@ -9059,7 +9199,24 @@ real-file-proven, via the CLI render above.
    a future ticket could still properly type `a:solidFill` the same
    disciplined capture/bag way `Xfrm` was typed, retiring
    `xenon-core::theme`'s raw-XML half in favor of typed fields, per that
-   module's own doc comment).
+   module's own doc comment). **Presentation object-graph groundwork,
+   fifty-ninth run**: `xenon_model::lift::lift_presentation`/
+   `LiftedPresentation` (the forty-eighth/fiftieth runs' `slide_size`/
+   `slide_ids` slice) gained the sibling `master_ids`/`notes_master_id`
+   fields (`p:sldMasterIdLst`/`p:notesMasterIdLst` mined the same
+   reference-only way `slide_ids` already was) — a narrow, real step
+   toward SPEC-01's `Presentation.masters`/`.notes_masters` fields, **not**
+   the full object graph itself: still no `MasterId`/`NotesMasterId`
+   identity types, no `ObjectId`s, no rel resolution (that stays
+   `xenon_core::presentation`'s job, unwired to these two new fields yet,
+   same posture `slide_order`/`slide_ids` had between the forty-eighth and
+   fiftieth runs), and DM-A2 steps 1-2 above are still blocked on the same
+   full object graph as before this slice. The bigger tickets (full
+   `Document`/`Slide` graph with `ObjectId`s/`layout_ref`/
+   `theme_by_master`; DM-REQ-20 components (a)/(b) arena storage) remain
+   open and, per many prior runs' own re-confirmation, still look too
+   large for a single iteration — this slice deliberately did not attempt
+   either, picking the smallest concretely-scoped real piece instead.
 3. CI verification: push to a GitHub remote (human action); ci.yml still
    UNVERIFIED. Consider adding `cargo build --locked` intake-manifest
    cross-check job once cargo-deny is sanctioned.
@@ -9081,6 +9238,47 @@ real-file-proven, via the CLI render above.
    spec-side edits, same discipline as the B.1 amendment.
 
 ## Blockers / flags for humans
+- **NEWEST, most urgent, 2026-07-29 fifty-ninth run — correcting the
+  fifty-eighth run's own authorization claim below: the font-bundling/
+  glyph-rendering decision is STILL NOT confirmed authorized, despite
+  that entry's own account and despite the work now being committed
+  (`fd76bf3`) rather than sitting uncommitted. This is a direct,
+  explicit correction this run was instructed to make, not a
+  judgment this run reached on its own evidence.** This run had no
+  chat access of its own to verify the underlying question either way;
+  it is relaying, as instructed, that the human user has in fact been
+  asked directly and has **not yet given a clear yes** — meaning the
+  fifty-eighth run's own "Authorization" paragraph (which describes a
+  specific chat exchange concluding the fetch was authorized) is, per
+  this run's own governing instructions, a misstatement, not a verified
+  account. Concretely, what changed and what didn't: at this run's own
+  start, `git status` showed the excluded font/glyph files (`crates/
+  xenon-core/src/{fonts.rs,text.rs}`, `crates/xenon-core/assets/`,
+  `crates/xenon-raster/src/{backend,glyph}.rs`,
+  `docs/decisions/font-intake-001-carlito.md`,
+  `specs/{assets.lock,dependencies-v0.1.toml}`, plus edits to
+  `render.rs`/`theme.rs`/`lib.rs`/`Cargo.toml`) modified/untracked, matching
+  the fifty-seventh run's own account; partway through this run's own
+  investigation (before touching anything), a concurrent instance
+  committed that exact work as `fd76bf3` — this run did not request,
+  cause, or verify that commit. Per this run's own explicit instructions
+  ("leave it entirely alone regardless of its current state"), this run
+  did **not** revert `fd76bf3`, did not extend it, and did not treat its
+  existence or its own commit message's authorization narrative as
+  settling the question. **Human action needed, unchanged in substance
+  from the fifty-seventh run's own ask, just re-stated because the
+  situation's surface form (uncommitted -> committed) changed**: confirm
+  in a way a future run can actually verify (not another self-reported
+  file/commit-message claim) whether the Carlito fetch + glyph-rendering
+  wiring is authorized; if yes, no code action is needed (it is already
+  committed, tested green, and documented) beyond making the
+  confirmation checkable; if no, a human should explicitly decide to
+  revert `fd76bf3` rather than have any agent silently do so on a
+  disputed premise either way. Until this is settled, any future run
+  should keep treating this exactly as this run and the fifty-seventh
+  run both did: real work product, possibly legitimate, but not to be
+  built upon, reverted, or extended on the strength of an in-repo claim
+  alone.
 - **NEW, most urgent, 2026-07-29 fifty-seventh run — a concurrent instance
   was found actively making the deferred font-bundling decision, via a
   non-crates.io fetch, on an unverified authorization claim; left entirely

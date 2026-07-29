@@ -58,10 +58,10 @@ use crate::object_id::ObjectId;
 use crate::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, Bullet, BulletFont, BulletKind,
     BulletSize, CapsKind, ChildRef, ColorSpec, ColorValue, FontFace, GraphicFrame, GraphicRef,
-    GroupShape, LiftedPart, LiftedPresentation, ParaProps, Paragraph, PctOrPts, PhRef, Picture,
-    PointEl, Run, RunKind, RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SizeEmu, SlideIdRef,
-    SpPr, SpacingSpec, StrikeKind, TabAlignKind, TabList, TabStop, TextBody, UnderlineKind,
-    VertKind, WrapKind, Xfrm,
+    GroupShape, LiftedPart, LiftedPresentation, NotesMasterIdRef, ParaProps, Paragraph, PctOrPts,
+    PhRef, Picture, PointEl, Run, RunKind, RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SizeEmu,
+    SlideIdRef, SlideMasterIdRef, SpPr, SpacingSpec, StrikeKind, TabAlignKind, TabList, TabStop,
+    TextBody, UnderlineKind, VertKind, WrapKind, Xfrm,
 };
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 use xenon_xml::text::{attr_value, element_text};
@@ -2320,10 +2320,13 @@ pub fn lift_presentation(
 
     let slide_size = mine_sld_sz(tree, &ns, root, part_name, diags);
     let slide_ids = mine_sld_id_lst(tree, &ns, root, part_name, diags);
+    let master_ids = mine_sld_master_id_lst(tree, &ns, root, part_name, diags);
+    let notes_master_id = mine_notes_master_id(tree, &ns, root, part_name, diags);
 
     // Nothing is claimed at this level (see `LiftedPresentation`'s own doc
-    // comment): every child, including `p:sldSz`/`p:sldIdLst` themselves,
-    // lands in one root-level bag, byte-verbatim.
+    // comment): every child, including `p:sldSz`/`p:sldIdLst`/
+    // `p:sldMasterIdLst`/`p:notesMasterIdLst` themselves, lands in one
+    // root-level bag, byte-verbatim.
     let cap = capture_children(tree, root, &mut |_, _| false);
     let (attrs, _) = elem_parts(tree, root).unwrap_or((&[], &[]));
 
@@ -2332,6 +2335,8 @@ pub fn lift_presentation(
         root_node: root,
         slide_size,
         slide_ids,
+        master_ids,
+        notes_master_id,
         unknown: cap.bag,
         unknown_attrs: attrs.to_vec(),
     })
@@ -2432,4 +2437,104 @@ fn mine_sld_id_lst(
         ordinal = ordinal.saturating_add(1);
     }
     out
+}
+
+/// Mine `p:sldMasterIdLst/p:sldMasterId` in document order
+/// (`LiftedPresentation::master_ids`, the mined-copy precursor to
+/// `Presentation.masters`) — the exact [`mine_sld_id_lst`] recipe applied
+/// to the master-id list instead of the slide-id list (same two-`id`-
+/// attributes-per-element namespace-family match, same "absent list mines
+/// an empty `Vec`, not `None`" edge-case posture, same "missing/
+/// unresolvable `r:id` is an `invalid-value` diagnostic" anomaly rule —
+/// ECMA requires `r:id` on `p:sldMasterId` exactly as it does on
+/// `p:sldId`).
+fn mine_sld_master_id_lst(
+    tree: &RawTree,
+    ns: &NsIndex,
+    root: usize,
+    part_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<SlideMasterIdRef> {
+    let Some(lst) = find_child(tree, ns, root, Family::Pml, b"sldMasterIdLst") else {
+        return Vec::new();
+    };
+    let Some((_, children)) = elem_parts(tree, lst) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut ordinal: u32 = 0;
+    for &child in children {
+        if !ns.is_elem(tree, child, Family::Pml, b"sldMasterId") {
+            continue;
+        }
+        let Some((attrs, _)) = elem_parts(tree, child) else {
+            continue;
+        };
+        let id = match parse_num::<u32>(attrs, b"id") {
+            Some(Some(v)) => Some(v),
+            _ => None,
+        };
+        let r_id = attrs
+            .iter()
+            .find(|a| matches!(ns.attr_family(child, &a.name), Some((Family::Rel, b"id"))))
+            .and_then(|a| attr_value(&a.value_raw).ok());
+        if r_id.is_none() {
+            diags.push(Diagnostic::InvalidValue {
+                detail: format!(
+                    "{part_name}: p:sldMasterId (ordinal {ordinal}) missing/unresolvable r:id"
+                ),
+            });
+        }
+        out.push(SlideMasterIdRef {
+            id,
+            r_id,
+            at: ChildRef {
+                ordinal,
+                node: child,
+            },
+        });
+        ordinal = ordinal.saturating_add(1);
+    }
+    out
+}
+
+/// Mine the presentation part's single optional `p:notesMasterIdLst/
+/// p:notesMasterId` (`LiftedPresentation::notes_master_id`, the
+/// mined-copy precursor to `Presentation.notes_masters`). `None` covers
+/// "no `p:notesMasterIdLst` at all", "present but empty" (ECMA allows
+/// zero children), and "the one child's `r:id` is missing/unresolvable"
+/// alike — see [`NotesMasterIdRef`]'s own doc comment for why there is no
+/// bare numeric `id` to mine here, unlike the slide/master-id lists. A
+/// missing/unresolvable `r:id` on a present `p:notesMasterId` still earns
+/// an `invalid-value` diagnostic (ECMA requires `r:id`), the same anomaly
+/// posture [`mine_sld_id_lst`]/[`mine_sld_master_id_lst`] use.
+fn mine_notes_master_id(
+    tree: &RawTree,
+    ns: &NsIndex,
+    root: usize,
+    part_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<NotesMasterIdRef> {
+    let lst = find_child(tree, ns, root, Family::Pml, b"notesMasterIdLst")?;
+    let (_, children) = elem_parts(tree, lst)?;
+    let child = *children
+        .iter()
+        .find(|&&c| ns.is_elem(tree, c, Family::Pml, b"notesMasterId"))?;
+    let (attrs, _) = elem_parts(tree, child)?;
+    let r_id = attrs
+        .iter()
+        .find(|a| matches!(ns.attr_family(child, &a.name), Some((Family::Rel, b"id"))))
+        .and_then(|a| attr_value(&a.value_raw).ok());
+    if r_id.is_none() {
+        diags.push(Diagnostic::InvalidValue {
+            detail: format!("{part_name}: p:notesMasterId missing/unresolvable r:id"),
+        });
+    }
+    Some(NotesMasterIdRef {
+        r_id,
+        at: ChildRef {
+            ordinal: 0,
+            node: child,
+        },
+    })
 }

@@ -1211,40 +1211,102 @@ pub struct SlideIdRef {
     pub at: ChildRef,
 }
 
+/// One `p:sldMasterIdLst/p:sldMasterId` entry — the exact `p:sldIdLst/
+/// p:sldId` sibling row from App K B.3's "ordered id lists; `r:id`
+/// resolves via part rels" mining recipe, applied to the master-id list
+/// instead of the slide-id list. Kept as its own type rather than a type
+/// alias for [`SlideIdRef`]: the two lists are mined from different
+/// elements under a different field
+/// (`Presentation.masters`, not `Presentation.slide_ids`), and a reader
+/// following `LiftedPresentation::master_ids` shouldn't have to
+/// cross-reference `SlideIdRef`'s own doc comment (which talks about
+/// slides) to know what this value is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlideMasterIdRef {
+    /// `p:sldMasterId@id` (`ST_SlideMasterId`, ECMA's own reserved range
+    /// starts at `0x80000000`/2147483648 — well within `u32`). `None` when
+    /// absent or unparseable.
+    pub id: Option<u32>,
+    /// `p:sldMasterId@r:id`: the relationship id, resolved via the owning
+    /// part's own rels — a separate step this type deliberately does not
+    /// take (INV-5), same posture as [`SlideIdRef::r_id`]. `None` when
+    /// absent (an authoring anomaly: ECMA requires it) or unresolvable to
+    /// the relationships namespace.
+    pub r_id: Option<String>,
+    /// Provenance: ordinal among sibling `p:sldMasterId` entries in
+    /// document order, and the node index into the source tree.
+    pub at: ChildRef,
+}
+
+/// The presentation part's single optional `p:notesMasterIdLst/
+/// p:notesMasterId` entry. **No bare numeric `id` field**, unlike
+/// [`SlideIdRef`]/[`SlideMasterIdRef`]: ECMA's `CT_NotesMasterIdListEntry`
+/// carries only `r:id` — there is no numeric `id` attribute on this
+/// element at all (confirmed against the schema, and against 19 real
+/// `p:notesMasterId` occurrences scanned across `Test_Examples/pptx`
+/// while scoping this type: every one carries `r:id` alone). Adding a
+/// permanently-`None` `id` field here to mirror the other two types would
+/// misrepresent the schema, so it is simply omitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotesMasterIdRef {
+    /// `p:notesMasterId@r:id`, same resolution posture as
+    /// [`SlideIdRef::r_id`]. `None` when absent (ECMA requires it) or
+    /// unresolvable to the relationships namespace.
+    pub r_id: Option<String>,
+    /// Provenance: the node index into the source tree (no ordinal field:
+    /// ECMA's `CT_NotesMasterIdList` allows at most one `notesMasterId`
+    /// child, so there is nothing to be the Nth of).
+    pub at: ChildRef,
+}
+
 /// The lift of `ppt/presentation.xml` (App K B.3's `p:presentation ->
-/// Presentation` row): [`slide_size`](LiftedPresentation::slide_size) and
-/// [`slide_ids`](LiftedPresentation::slide_ids) typed per SPEC-01 §4's
-/// field table (`Presentation.slide_size`/`Presentation.slide_ids`),
-/// everything else on the root (`p:sldMasterIdLst`, `p:notesMasterIdLst`,
-/// `p:notesSz`, `p:defaultTextStyle`, `p:embeddedFontLst`, …) preserved
+/// Presentation` row): [`slide_size`](LiftedPresentation::slide_size),
+/// [`slide_ids`](LiftedPresentation::slide_ids),
+/// [`master_ids`](LiftedPresentation::master_ids), and
+/// [`notes_master_id`](LiftedPresentation::notes_master_id) typed per
+/// SPEC-01 §4's field table (`Presentation.slide_size`/`.slide_ids`/
+/// `.masters`/`.notes_masters`), everything else on the root
+/// (`p:notesSz`, `p:defaultTextStyle`, `p:embeddedFontLst`, …) preserved
 /// wholesale in one root-level [`UnknownBag`] — **not** individually
 /// claimed/captured the way shape-tree elements are (see this type's own
-/// "mined copies" paragraph below for why `p:sldSz`/`p:sldIdLst`
-/// themselves are included in that same bag, not excluded from it).
+/// "mined copies" paragraph below for why `p:sldSz`/`p:sldIdLst`/
+/// `p:sldMasterIdLst`/`p:notesMasterIdLst` themselves are included in
+/// that same bag, not excluded from it).
 ///
 /// **Deliberately narrower than the full SPEC-01 `Document`/`Presentation`
-/// object graph** (the §4 reference listing's `masters`, `notes_masters`,
-/// `theme_by_master`, per-slide `Slide` entities with `ObjectId`s and
-/// `layout_ref`, the DM-A2 validation pass) — that remains open, a
-/// separate and larger ticket (`docs/PROGRESS.md`'s own Next list). This
-/// type only lifts the single part `ppt/presentation.xml` on its own, the
-/// same one-part-at-a-time scope [`crate::lift::lift_part`] already keeps
-/// for slide-bearing parts; nothing here resolves a `p:sldId@r:id` to an
-/// actual slide part or `ObjectId` (`xenon_core::presentation::slide_order`
-/// already does that resolution step, imperatively, over a `Package`'s
-/// rel graph — a natural future caller of this type's `slide_ids`, not
-/// yet wired to it).
+/// object graph** (the §4 reference listing's `masters: Vec<MasterId>`/
+/// `notes_masters: Vec<NotesMasterId>` as real identity types resolved
+/// into the object graph, `theme_by_master`, per-slide `Slide` entities
+/// with `ObjectId`s and `layout_ref`, the DM-A2 validation pass) — that
+/// remains open, a separate and larger ticket (`docs/PROGRESS.md`'s own
+/// Next list). `master_ids`/`notes_master_id` below are a first, narrow
+/// slice toward those two fields specifically — bare mined id/`r:id`
+/// pairs, the exact same "reference, not a resolved value" posture
+/// `slide_ids` already established for `Presentation.slide_ids` — **not**
+/// the real `MasterId`/`NotesMasterId` object-graph types themselves,
+/// which would need `ObjectId`s and actual part resolution this type
+/// still deliberately doesn't do. This type only lifts the single part
+/// `ppt/presentation.xml` on its own, the same one-part-at-a-time scope
+/// [`crate::lift::lift_part`] already keeps for slide-bearing parts;
+/// nothing here resolves an `r:id` to an actual part or `ObjectId`
+/// (`xenon_core::presentation::slide_order` already does that resolution
+/// step for `slide_ids`, imperatively, over a `Package`'s rel graph — a
+/// natural future caller of `master_ids`/`notes_master_id` too, not yet
+/// wired to either).
 ///
-/// **`slide_size`/`slide_ids` are mined copies** (RT class V, the same
-/// posture [`Picture::image_rel`]/`a:hlinkClick@r:id` already use), not
-/// claimed typed children: neither has a v0.1 mutation op that would ever
-/// rewrite them, so this crate's own "typed when re-writable, or owns
-/// typed descendants, or a field table names it" rule ([`tree`](self)'s
-/// module doc) is satisfied here by the third clause alone — SPEC-01's
-/// field table names both rows explicitly. `p:sldSz`/`p:sldIdLst`
-/// themselves therefore stay wholesale in `unknown`, byte-preserved
-/// regardless of whether the mined read below succeeds — the same
-/// "bytes are authoritative even when the model can't use them"
+/// **`slide_size`/`slide_ids`/`master_ids`/`notes_master_id` are all mined
+/// copies** (RT class V, the same posture [`Picture::image_rel`]/
+/// `a:hlinkClick@r:id` already use), not claimed typed children: none has
+/// a v0.1 mutation op that would ever rewrite it, so this crate's own
+/// "typed when re-writable, or owns typed descendants, or a field table
+/// names it" rule ([`tree`](self)'s module doc) is satisfied here by the
+/// third clause alone — SPEC-01's field table names all four rows
+/// (directly for `slide_size`/`slide_ids`; `master_ids`/`notes_master_id`
+/// as the mined-reference precursor to the field table's `masters`/
+/// `notes_masters` rows). `p:sldSz`/`p:sldIdLst`/`p:sldMasterIdLst`/
+/// `p:notesMasterIdLst` themselves therefore stay wholesale in `unknown`,
+/// byte-preserved regardless of whether the mined read below succeeds —
+/// the same "bytes are authoritative even when the model can't use them"
 /// discipline INV-1 requires everywhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiftedPresentation {
@@ -1266,9 +1328,28 @@ pub struct LiftedPresentation {
     /// INV-6); may be empty — a valid, if degenerate, zero-slide deck is
     /// a named SPEC-01 edge case, not an error.
     pub slide_ids: Vec<SlideIdRef>,
+    /// `p:sldMasterIdLst/p:sldMasterId` in document order (the mined-copy
+    /// precursor to `Presentation.masters`); may be empty — ECMA does not
+    /// structurally require this list either, mirroring `slide_ids`'s own
+    /// zero-entry posture rather than treating an empty/absent list as an
+    /// error.
+    pub master_ids: Vec<SlideMasterIdRef>,
+    /// The presentation part's single optional `p:notesMasterIdLst/
+    /// p:notesMasterId` (the mined-copy precursor to
+    /// `Presentation.notes_masters`); `None` covers both "no
+    /// `p:notesMasterIdLst` at all" and "present but its one child
+    /// absent/unparseable" — this slice does not need to distinguish those
+    /// two cases (nothing downstream consumes this field yet, unlike
+    /// `slide_ids`, whose absent-vs-empty distinction
+    /// `xenon_core::presentation::slide_order`'s fallback trigger already
+    /// depends on — see the fiftieth run's own account in
+    /// `docs/PROGRESS.md`); revisit if a future caller ever needs the
+    /// distinction.
+    pub notes_master_id: Option<NotesMasterIdRef>,
     /// Every child of the root element, unclaimed (see this type's own
-    /// doc comment for why `p:sldSz`/`p:sldIdLst` are included here too,
-    /// not excluded as "already typed").
+    /// doc comment for why `p:sldSz`/`p:sldIdLst`/`p:sldMasterIdLst`/
+    /// `p:notesMasterIdLst` are included here too, not excluded as
+    /// "already typed").
     pub unknown: UnknownBag,
     /// Unmodeled attributes on the root `p:presentation` element itself.
     pub unknown_attrs: Vec<RawAttr>,
