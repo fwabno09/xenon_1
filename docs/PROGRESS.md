@@ -400,7 +400,25 @@
   valid inside `a:lvlNpPr`/`defPPr` too. No rendering-affecting change in
   this slice (model/lift-only), so no CLI render/pixel evidence is
   claimed or needed, same posture the thirty-first/thirty-third runs'
-  own slices took.
+  own slices took. **Thirty-sixth run** (`xenon-model` only, no
+  rendering-track change; completes a prior iteration's network-
+  interrupted work rather than authoring new code — see that run's own
+  Done entry for the full account of why): `a:rPr`'s remaining
+  `a:solidFill`/`a:highlight` (new `ColorSpec`/`ColorValue`, all six ECMA
+  `EG_ColorChoice` variants — `schemeClr`/`srgbClr`/`sysClr`/`prstClr`/
+  `hslClr`/`scrgbClr`), `a:latin`/`a:ea`/`a:cs` (new `FontFace`), and
+  `a:hlinkClick@r:id` (mined `RelId`-shaped copy, same posture `Picture::
+  image_rel` already takes for its own relationship id), plus `a:pPr`'s
+  own `a:buClr` (the same `ColorSpec`), now lift typed — closing both of
+  SPEC-01 §16's `a:rPr` and `a:pPr` attribute-lift tables in full, every
+  row either typed or a spec-declared unmodeled row (`a:prstTxWarp`),
+  none left as an open gap. Deliberately not decomposed any further: a
+  matched color element's own LR-A2 transform-op children (e.g.
+  `a:tint`/`a:lumMod` wrapping a themed `a:schemeClr`) stay unread by
+  this projection — resolving them remains `xenon-core::theme`'s job
+  over the original bytes, exactly as before this slice landed; no
+  rendering path reads any of these new fields yet, so nothing here
+  changes what any slide actually paints.
 - Build: **GREEN** — `cargo build --workspace` clean 2026-07-28 (rustc
   1.97.1 via rust-toolchain.toml).
 - Tests: **GREEN, whole workspace** — `cargo test --workspace`
@@ -564,7 +582,22 @@
   `real_world_style_ref_gradient_resolves_through_the_phclr_slot_with_
   composed_ops`); every other crate's own per-binary count unchanged.
   `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D
-  warnings` both clean on the fully combined tree.
+  warnings` both clean on the fully combined tree. **Thirty-sixth run**
+  (on top of the thirty-fifth run's own commit, `60ad818` at HEAD):
+  `cargo test --workspace` — still **397 passed / 0 failed**, unchanged
+  from the count immediately above (this slice converts existing
+  `lift_p0.rs` assertions/doc-comment text and adds typed fields read by
+  no rendering path yet, rather than adding new test functions),
+  confirmed fresh via the same two independent counting methods (a
+  `grep "test result:" | grep -oE ... | awk` sum-pipeline and a
+  `grep -c` count of individual `... ok`/`... FAILED` lines, both
+  **397** — run twice, once against `d65c595` before the thirty-fifth
+  run's own concurrent commit landed and once again against `60ad818`
+  after, to confirm nothing regressed across that handoff); `xenon-model`
+  alone **86**, unchanged (same reasoning), both methods agreeing; every
+  other crate's own per-binary count unchanged. `cargo fmt --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` both clean on
+  the fully combined tree; `layer_check.rs` reconfirmed green (3/3).
 
 ## In flight
 - **Resolved since the thirty-first run's own snapshot above**: the
@@ -612,6 +645,134 @@
   times before. This run's own scratch scan example
   (`scratch_gradref_scan.rs`) was written, run, and deleted before
   finishing, same disposal discipline as every prior scratch scan.
+- **Resolved since the thirty-fifth run's own snapshot above, thirty-
+  sixth run**: the `xenon-model` instance that snapshot found live/dirty
+  (`src/lift.rs`/`src/tree.rs`/`tests/lift_p0.rs`, at `d65c595`) was, on
+  fresh investigation, **not** a currently-live concurrent instance at
+  all — this run's own launch briefing identified it as an earlier
+  iteration's own agent process that had finished a complete, correct,
+  green typed-`ColorSpec`/`FontFace` implementation and then hit a
+  genuine "Connection closed mid-response"/"Unable to connect to API"
+  network failure before it could verify, update this file, or commit —
+  an infrastructure outage cutting that run off mid-flight, not a bug it
+  introduced or a choice it made. This run re-verified the leftover diff
+  fresh against the tree (build/test/fmt/clippy all green, twice — once
+  at `d65c595`, once again after `60ad818` landed mid-session, see the
+  next bullet), found it complete and correct with zero additional code
+  changes needed, and committed it as this run's own completion of that
+  interrupted work — see this run's own Done entry below for the full
+  account. Recorded here so a future reader doesn't go looking for a
+  still-open instance that no longer exists, and doesn't mistake it for
+  a concurrent-instance episode it wasn't.
+- **A genuinely separate, same-window concurrent-instance episode did
+  happen this run, though — the thirty-fifth run's own commit landing
+  live while this run was investigating the above**: `docs/PROGRESS.md`
+  was observed modified partway through this run's own investigation
+  (it was not modified at the session's own start, confirmed against
+  this run's own first `git status`), while the six originally-dirty
+  files' own mtimes stayed stable for 15-20 minutes — a genuinely
+  different, actively running instance, not this run's own edit (this
+  run had made none yet). Polling `git status`/`git log --oneline`
+  roughly every 20 seconds surfaced a real commit (`60ad818`, "core:
+  gradient style-ref resolution … + fix a real direct-fill-vs-style-ref
+  precedence bug") landing on its own between two consecutive polls —
+  that other instance's own `xenon-core`/`render_e2e.rs` slice (the
+  thirty-fifth run named above), complete, tested, and committed
+  entirely independently, with zero action needed from this side. This
+  run took no part in authoring or staging that commit; it is credited
+  to its own author in its own commit message and Done entry, not
+  reclaimed here. This is the first episode this file has recorded where
+  the *other* side of a same-window concurrent overlap finished and
+  committed entirely on its own while a second run merely watched and
+  polled — no bundling, no reconciliation, no adopted-duplicate handling
+  needed, the cleanest possible outcome of the failure mode the
+  twenty-fifth/thirtieth runs' own notes flagged as still open.
+
+## Done (this iteration, 2026-07-29 thirty-sixth run — completing a
+## prior iteration's network-interrupted `ColorSpec`/`FontFace` typed-
+## model work, SPEC-01 sec16's `a:rPr` color/typeface/hyperlink rows +
+## `a:pPr`'s `a:buClr`; zero new code authored this run, verification +
+## judgment + commit only)
+- **What this run found, per its own launch briefing**: a working tree
+  clean apart from six modified files across `xenon-core`/`xenon-model`,
+  framed as a prior iteration's own leftover from implementing a typed
+  `ColorSpec` when its own agent process hit a genuine network failure
+  mid-response — not a bug, not a choice, an infrastructure outage.
+  Investigated every one of the six files' own `git diff` before
+  touching anything, per this run's own first-job instruction.
+- **What the diff actually contained, on inspection**: two genuinely
+  separate, non-overlapping slices of work sitting in the same working
+  tree, not one — `crates/xenon-core/{src/render.rs,src/theme.rs,tests/
+  render_e2e.rs}` (the `p:style/a:fillRef` -> gradient-style-list-slot
+  resolution + the direct-fill-vs-style-ref precedence bugfix) and
+  `crates/xenon-model/{src/lift.rs,src/tree.rs,tests/lift_p0.rs}` (the
+  `ColorSpec`/`FontFace` typed model this run's own briefing named). Both
+  were coherent, complete, and documented in the same voice this file's
+  own convention has established throughout (SPEC-01 §16 table
+  citations, honest judgement-call flags on doc comments) — neither
+  looked half-written or in need of a from-scratch redo.
+- **Verification, first pass, with the full six-file diff applied
+  (before any commit landed)**: `cargo build --workspace` clean; `cargo
+  test --workspace` — **397 passed / 0 failed** (up from the 388
+  recorded at the last known-good commit, `d65c595`), confirmed via two
+  independent counting methods (a `grep "test result:" | grep -oE ... |
+  awk` sum-pipeline and a `grep -c` count of individual `... ok`/`...
+  FAILED` lines, both **397**); `cargo fmt --check` and `cargo clippy
+  --workspace --all-targets -- -D warnings` both clean; `layer_check.rs`
+  green (3/3). Real-pixel CLI evidence gathered for the rendering-
+  affecting half of the two slices (the gradient-style-ref work, **not**
+  authored by this run — see below): rendered `python-pptx_test_
+  slides.pptx` through the actual `render_slide` example (the CLI entry
+  point wrapping `render_slide_png_with_theme`) and visually confirmed
+  its two style-ref-only "Rounded Rectangle" shapes paint a genuine
+  blue-to-darker-blue gradient, not a flat fill; rendered `poi_54542_
+  cropped_bitmap.pptx` the same way and visually confirmed its six
+  direct-solid-fill rectangles paint flat solid blue, not a phantom
+  style-ref gradient — both consistent with that diff's own doc-comment
+  claims.
+- **A live concurrent instance surfaced mid-investigation, and resolved
+  itself cleanly without this run's help**: see the two `## In flight`
+  bullets immediately above for the full blow-by-blow — `docs/
+  PROGRESS.md` was found modified mid-session by a different, actively
+  running instance, which then committed its own complete `xenon-core`
+  gradient-style-ref slice (`60ad818`) entirely on its own while this run
+  polled and waited.
+- **What remained for this run to actually finish**: only the three
+  `xenon-model` files (`ColorSpec`/`FontFace`), since the other slice had
+  just committed itself. Re-ran the full verification fresh against the
+  new HEAD (`60ad818`) rather than trusting the pre-commit pass: `cargo
+  build --workspace` clean; `cargo test --workspace` — **397 passed / 0
+  failed** again (`xenon-core`'s own count unaffected by these remaining
+  files; `xenon-model`'s own **86** unchanged from the thirty-fourth
+  run's last fresh count — this slice converts existing `lift_p0.rs`
+  assertions/doc comments rather than adding new test functions), both
+  counting methods agreeing again; `cargo fmt --check` and `cargo clippy
+  --workspace --all-targets -- -D warnings` both clean. No CLI/pixel
+  evidence is claimed for this slice specifically — it is model/lift-
+  layer only; color resolution for `a:rPr`/`a:pPr` still lives entirely
+  in `xenon-core::theme`'s own raw-XML scan, completely unaffected by
+  these new typed fields, so nothing here changes what any slide
+  actually paints (same honest posture the thirty-third/thirty-fourth
+  runs' own model-only slices already took).
+- **What the (unauthored-by-this-run, now committed-by-this-run)
+  `ColorSpec`/`FontFace` slice itself contains**, for the record: a new
+  `ColorValue` enum (all six ECMA `EG_ColorChoice` variants — `Scheme`/
+  `Srgb`/`Sys{name,last_clr}`/`Preset`/`Hsl{hue,sat,lum}`/
+  `ScRgb{r,g,b}`) and `ColorSpec{value,at}` wrapper (deliberately not
+  required to be childless, unlike `SpacingSpec`'s own leaf precedent,
+  since real decks routinely wrap a themed color in its own LR-A2
+  transform-op children — those stay unread by this projection,
+  `xenon-core::theme`'s job, not this crate's); a new
+  `FontFace{typeface,unknown_attrs,at}` for `a:latin`/`a:ea`/`a:cs`.
+  `RunProps` gains `latin`/`ea`/`cs`/`color`/`highlight`/`hlink_rel` (the
+  last a mined `@r:id` copy, same posture `Picture::image_rel` already
+  takes — the `a:hlinkClick` element itself stays in `RunProps::
+  unknown`); `ParaProps` gains `bullet_clr: Option<ColorSpec>` for
+  `a:buClr`. Closes both of SPEC-01 §16's `a:rPr` and `a:pPr` attribute-
+  lift tables in full.
+- REQ: SPEC-01 §16 (the `a:rPr`/`a:pPr` attribute-lift tables' `ColorSpec`-
+  and font-family-typed rows, named in the table but not previously given
+  a worked type in this crate).
 
 ## Done (this iteration, 2026-07-29 thirty-fifth run — gradient style-ref
 ## resolution (`p:style/a:fillRef` -> a `gradFill` `a:fillStyleLst`

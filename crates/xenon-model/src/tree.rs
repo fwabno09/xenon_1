@@ -11,20 +11,22 @@
 //! subset only; no mutation op touches it yet, same as `a:xfrm`'s
 //! rot/flipH/flipV before any writer existed); [`ParaProps`] (`a:pPr`) and
 //! [`BodyPr`] (`a:bodyPr`) followed the identical pattern next — their own
-//! scalar-attribute subsets, **plus** (as of this slice) `a:pPr`'s
-//! spacing/bullet/tab-stop children and `a:bodyPr`'s autofit child, the
-//! table's remaining rows that don't need a typed `ColorSpec`/`RelId` this
-//! crate still doesn't have. Every typed element carries its own
-//! [`UnknownBag`] (unmodeled children, recorded anchors, byte-verbatim)
-//! and its unmodeled attributes in recorded order (B.5 companion rule).
-//! Everything else — `p:nvSpPr`, `p:blipFill`, `a:pPr`'s own `a:buClr`
-//! (needs `ColorSpec`), `a:bodyPr`'s own `a:prstTxWarp` (SPEC-01's own
-//! table declares this row unmodeled — an "A" grid state, not a gap),
+//! scalar-attribute subsets, **plus** `a:pPr`'s spacing/bullet/tab-stop
+//! children and `a:bodyPr`'s autofit child. A typed [`ColorSpec`]/
+//! [`FontFace`] joined next: `a:rPr`'s `a:solidFill`/`a:highlight`
+//! ([`ColorSpec`]), `a:latin`/`a:ea`/`a:cs` ([`FontFace`]), and
+//! `a:hlinkClick@r:id` (mined copy), plus `a:pPr`'s `a:buClr`
+//! ([`ColorSpec`]) — closing SPEC-01's `a:rPr`/`a:pPr` tables in full.
+//! Every typed element carries its own [`UnknownBag`] (unmodeled
+//! children, recorded anchors, byte-verbatim) and its unmodeled
+//! attributes in recorded order (B.5 companion rule). Everything else —
+//! `p:nvSpPr`, `p:blipFill`, `a:bodyPr`'s own `a:prstTxWarp` (SPEC-01's
+//! own table declares this row unmodeled — an "A" grid state, not a gap),
 //! `p:cxnSp`, foreign-namespace elements, … — stays in its parent's bag,
 //! byte-verbatim; fields the model still wants from those regions
-//! (`cnvpr_id`, `name`, `p:ph`, `r:embed`) are **mined copies**: read out
-//! for the model, never a serialization source (the bag bytes are; no
-//! v0.1 op rewrites them).
+//! (`cnvpr_id`, `name`, `p:ph`, `r:embed`, `a:hlinkClick@r:id`) are
+//! **mined copies**: read out for the model, never a serialization source
+//! (the bag bytes are; no v0.1 op rewrites them).
 //!
 //! Absent-vs-empty decisions of record (SPEC-01 §18): `xfrm: None` =
 //! inherit/degenerate rule, never a zero transform; `ph: None` = not a
@@ -339,6 +341,108 @@ pub enum VertKind {
     WordArtVertRtl,
 }
 
+/// A single ECMA `EG_ColorChoice` color-choice element's *base* value —
+/// SPEC-01's `ColorSpec` type (named in the `a:rPr`/`a:pPr` field tables
+/// but not itself given a worked grammar there), used by `a:rPr`'s
+/// `a:solidFill`/`a:highlight` rows and `a:pPr`'s `a:buClr` row alike —
+/// all three wrap exactly one of these six choices, never more than one,
+/// per `EG_ColorChoice`'s own ECMA definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColorValue {
+    /// `a:schemeClr@val`, the scheme-slot name verbatim (e.g. `accent1`,
+    /// `phClr`) — resolving it against a theme's color scheme + clrMap is
+    /// `xenon-core::theme`'s job (`resolve_scheme_color_name`), not this
+    /// crate's.
+    Scheme(String),
+    /// `a:srgbClr@val`, the six-hex-digit string verbatim (kept as
+    /// authored text, not pre-parsed to RGB bytes — hex validation is
+    /// resolution's job, the same division of labor [`RunProps::lang`]
+    /// already follows for its own string field).
+    Srgb(String),
+    /// `a:sysClr@val` (the named system color) plus its `@lastClr`
+    /// fallback hex (LR-A2: the only part of `sysClr` this engine ever
+    /// actually resolves, since there is no live system-color source);
+    /// both verbatim.
+    Sys {
+        /// `@val`.
+        name: String,
+        /// `@lastClr`; `None` = absent (an ECMA-conformant `sysClr`
+        /// always carries it, but this crate types the lexical space,
+        /// not a requirement, same posture every other field here
+        /// follows).
+        last_clr: Option<String>,
+    },
+    /// `a:prstClr@val`, the named preset color, verbatim.
+    Preset(String),
+    /// `a:hslClr@hue,@sat,@lum`, verbatim as authored (hue in 1/60000
+    /// degree, sat/lum in Pct1000 — ECMA `CT_HslColor`).
+    Hsl {
+        /// `@hue`.
+        hue: i32,
+        /// `@sat`.
+        sat: i32,
+        /// `@lum`.
+        lum: i32,
+    },
+    /// `a:scrgbClr@r,@g,@b`, verbatim as authored (each Pct1000 — ECMA
+    /// `CT_ScRgbColor`).
+    ScRgb {
+        /// `@r`.
+        r: i32,
+        /// `@g`.
+        g: i32,
+        /// `@b`.
+        b: i32,
+    },
+}
+
+/// One color-choice wrapper (`a:solidFill`/`a:highlight`/`a:buClr`): its
+/// base [`ColorValue`] plus provenance among its own parent's typed
+/// children. Deliberately **not** independently decomposed into
+/// typed/bag at this depth (the same "read-only value projection, no
+/// further split" posture [`SpacingSpec`] already established for its own
+/// wrapped leaf) — **with one deliberate difference from that
+/// precedent**: the matched color element is *not* required to be
+/// childless. Real-world decks routinely wrap an `a:schemeClr` in its own
+/// LR-A2 transform-op children (`a:tint`/`a:shade`/`a:lumMod`/`a:lumOff`/
+/// `a:satMod`/`a:hueMod`/`a:alpha`/`a:alphaMod`/`a:alphaOff`) —
+/// `xenon-core::theme`'s entire color-transform pipeline exists to
+/// resolve exactly this shape — so requiring childlessness the way
+/// [`SpacingSpec`]'s wrapped `a:spcPct`/`a:spcPts` leaves do (true
+/// ECMA-conformant childless leaves; a child there is a genuine anomaly)
+/// would make this row untypable for most themed colors actually found in
+/// the wild. Those transform-op children, when present, are simply not
+/// reflected in [`ColorSpec::value`] — resolving them stays
+/// `xenon-core::theme`'s job over the original bytes; this wrapper's own
+/// span still round-trips verbatim via `at` regardless of what this
+/// projection captures, the same loss-free guarantee every other
+/// read-only projection in this crate relies on. Flagged as a deliberate,
+/// spec-reading judgement call, not a transcription of any explicit
+/// SPEC-01 wording — SPEC-01 names the `ColorSpec` type but does not
+/// itself define its shape or this childless-vs-not distinction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorSpec {
+    /// The base color value.
+    pub value: ColorValue,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
+/// `a:latin`/`a:ea`/`a:cs` (SPEC-01 `a:rPr` table's combined "a:latin/ea/
+/// cs@typeface" row, ECMA `CT_TextFont`): a childless leaf with a required
+/// `@typeface`; `@panose`/`@pitchFamily`/`@charset` (its other ECMA
+/// attributes) stay in `unknown_attrs`, not separately named since the
+/// table only names `@typeface`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontFace {
+    /// `@typeface`, verbatim.
+    pub typeface: String,
+    /// Unmodeled attributes, recorded order.
+    pub unknown_attrs: Vec<RawAttr>,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
 /// `a:rPr` (SPEC-01 §16 attribute-lift table), the subset of attributes
 /// this run's own scope covers: scalar attributes only. Every field is
 /// `Option` even where the table's own "Default" column names a fixed
@@ -358,15 +462,17 @@ pub enum VertKind {
 /// synthesized here" posture). Flagged honestly as a spec-reading
 /// judgement call, not asserted as the only possible one.
 ///
-/// `a:latin`/`a:ea`/`a:cs@typeface`, `a:solidFill`, `a:highlight`, and
-/// `a:hlinkClick@r:id` (the table's remaining rows) are deliberately
-/// **not** typed this slice — the first three need a typed `ColorSpec`/
-/// font-family representation this crate doesn't have yet (color
-/// resolution today lives entirely in `xenon-core::theme`'s raw-XML
-/// scan, per that module's own doc comment), and `hlinkClick` needs a
-/// typed `RelId`; all stay in [`RunProps::unknown`] wholesale, same
-/// honest incremental-slice posture every prior rendering-track gap in
-/// `docs/PROGRESS.md` has used.
+/// `a:latin`/`a:ea`/`a:cs@typeface` ([`FontFace`]), `a:solidFill`/
+/// `a:highlight` ([`ColorSpec`]), and `a:hlinkClick@r:id` (the table's
+/// remaining four rows) are typed **as of this slice**, closing out
+/// SPEC-01's `a:rPr` table in full: the first two needed a typed
+/// `FontFace`/`ColorSpec` representation this crate now has (see those
+/// types' own doc comments); `hlinkClick`'s `@r:id` is a mined copy (RT
+/// class V, same posture [`crate::tree::Picture::image_rel`] already
+/// takes for its own relationship id) — the `a:hlinkClick` element itself
+/// stays in [`RunProps::unknown`] wholesale, only its `@r:id` is mined
+/// out. Full resolution of a resolved hyperlink target is the rel graph's
+/// job, never this crate's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunProps {
     /// `@sz` in centipoints (hundredths of a point).
@@ -390,11 +496,27 @@ pub struct RunProps {
     pub lang: Option<String>,
     /// `@altLang`, verbatim (RT class V).
     pub alt_lang: Option<String>,
+    /// `a:latin`.
+    pub latin: Option<FontFace>,
+    /// `a:ea`.
+    pub ea: Option<FontFace>,
+    /// `a:cs`.
+    pub cs: Option<FontFace>,
+    /// `a:solidFill`.
+    pub color: Option<ColorSpec>,
+    /// `a:highlight`.
+    pub highlight: Option<ColorSpec>,
+    /// `a:hlinkClick@r:id`, verbatim; mined copy (RT class V) — the
+    /// `a:hlinkClick` element itself is not otherwise decomposed and stays
+    /// in [`RunProps::unknown`].
+    pub hlink_rel: Option<String>,
     /// Unmodeled attributes, recorded order.
     pub unknown_attrs: Vec<RawAttr>,
-    /// Unmodeled children (`a:latin`/`a:ea`/`a:cs`, `a:solidFill`,
-    /// `a:highlight`, `a:hlinkClick`, …), anchored — see this struct's
-    /// own doc comment for why these stay opaque this slice.
+    /// Unmodeled children (`a:ln`, the non-solid fill choices, `a:effectLst`/
+    /// `a:effectDag`, `a:uLnTx`/`a:uLn`, `a:uFillTx`/`a:uFill`, `a:sym`,
+    /// `a:hlinkClick` (its `@r:id` mined into [`RunProps::hlink_rel`] but
+    /// the element itself preserved here), `a:hlinkMouseOver`, `a:extLst`,
+    /// …), anchored.
     pub unknown: UnknownBag,
     /// Provenance.
     pub at: ChildRef,
@@ -518,9 +640,8 @@ pub struct Bullet {
 }
 
 /// `a:buFont@typeface` (SPEC-01 §16 `a:pPr` table's "bullet face" half of
-/// the combined "bullet face/color" row — `a:buClr`, the color half,
-/// stays unmodeled pending a typed `ColorSpec`, see [`ParaProps::bullet_
-/// font`]'s own doc comment).
+/// the combined "bullet face/color" row — `a:buClr`, the color half, is
+/// typed separately as a [`ColorSpec`], [`ParaProps::bullet_clr`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulletFont {
     /// `@typeface`, verbatim.
@@ -597,11 +718,10 @@ pub struct TabList {
 /// `a:buSzPct`/`a:buSzPts` ([`ParaProps::bullet_size`]), `a:buFont`
 /// ([`ParaProps::bullet_font`]), and `a:tabLst` ([`ParaProps::tab_lst`]).
 ///
-/// `a:buClr` (the table's one remaining row) stays deliberately **not**
-/// typed — it needs the same typed `ColorSpec` [`RunProps`]'s own
-/// `a:solidFill`/`a:highlight` rows are waiting on; it stays in
-/// [`ParaProps::unknown`] wholesale, same honest incremental-slice
-/// posture.
+/// `a:buClr` (the table's one remaining row) is typed **as of this
+/// slice**, [`ParaProps::bullet_clr`] — the same [`ColorSpec`]
+/// [`RunProps`]'s own `a:solidFill`/`a:highlight` rows use, closing
+/// SPEC-01's `a:pPr` table in full.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParaProps {
     /// `@algn`.
@@ -635,16 +755,20 @@ pub struct ParaProps {
     pub bullet: Option<Bullet>,
     /// `a:buSzPct`/`a:buSzPts`.
     pub bullet_size: Option<BulletSize>,
-    /// `a:buFont`. `a:buClr` (the color half of this table row) is not
-    /// typed this slice — see this struct's own doc comment.
+    /// `a:buFont`.
     pub bullet_font: Option<BulletFont>,
+    /// `a:buClr` (the color half of the combined "bullet face/color"
+    /// table row — see [`BulletFont`]'s own doc comment for the other
+    /// half).
+    pub bullet_clr: Option<ColorSpec>,
     /// `a:tabLst`.
     pub tab_lst: Option<TabList>,
     /// Unmodeled attributes, recorded order.
     pub unknown_attrs: Vec<RawAttr>,
-    /// Unmodeled children (`a:buClr`, out-of-subset elements, …),
-    /// anchored — see this struct's own doc comment for why `a:buClr`
-    /// stays opaque this slice.
+    /// Unmodeled children (out-of-subset elements, `a:buClrTx` — the
+    /// "follow text" alternative at the same slot, a legitimate choice but
+    /// not itself `ColorSpec`-shaped, same posture as an unresolved
+    /// `a:gradFill`/`a:blipFill` sibling of `a:solidFill` — …), anchored.
     pub unknown: UnknownBag,
     /// Provenance.
     pub at: ChildRef,

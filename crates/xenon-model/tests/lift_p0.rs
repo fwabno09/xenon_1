@@ -22,9 +22,9 @@ use xenon_model::lift::{lift_part, MAX_GROUP_DEPTH};
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{
-    AlignKind, AnchorKind, AutofitKind, BulletKind, CapsKind, ChildRef, GroupShape, LiftedPart,
-    PctOrPts, Picture, RunKind, Shape, ShapeNode, StrikeKind, TabAlignKind, UnderlineKind,
-    VertKind, WrapKind,
+    AlignKind, AnchorKind, AutofitKind, BulletKind, CapsKind, ChildRef, ColorValue, GroupShape,
+    LiftedPart, PctOrPts, Picture, RunKind, Shape, ShapeNode, StrikeKind, TabAlignKind,
+    UnderlineKind, VertKind, WrapKind,
 };
 use xenon_opc::container::OpcLimits;
 use xenon_xml::emit::{emit_children, RawTypedChild, UnknownBag};
@@ -122,7 +122,8 @@ fn shape_checkpoints<'a>(node: &'a ShapeNode, out: &mut Vec<Checkpoint<'a>>) {
                     if let Some(props) = &para.props {
                         para_typed.push(props.at);
                         // props's own typed children: spacing/bullet/
-                        // tab-stop (`a:buClr` stays in props's own bag).
+                        // tab-stop/color (`a:buClr` typed as of the
+                        // ColorSpec slice).
                         let mut props_leaves: Vec<ChildRef> = Vec::new();
                         props_leaves.extend(props.line_spacing.as_ref().map(|s| s.at));
                         props_leaves.extend(props.space_before.as_ref().map(|s| s.at));
@@ -130,6 +131,7 @@ fn shape_checkpoints<'a>(node: &'a ShapeNode, out: &mut Vec<Checkpoint<'a>>) {
                         props_leaves.extend(props.bullet.as_ref().map(|b| b.at));
                         props_leaves.extend(props.bullet_size.as_ref().map(|s| s.at));
                         props_leaves.extend(props.bullet_font.as_ref().map(|f| f.at));
+                        props_leaves.extend(props.bullet_clr.as_ref().map(|c| c.at));
                         props_leaves.extend(props.tab_lst.as_ref().map(|t| t.at));
                         props_leaves.sort_by_key(|c| c.ordinal);
                         out.push(Checkpoint {
@@ -143,11 +145,19 @@ fn shape_checkpoints<'a>(node: &'a ShapeNode, out: &mut Vec<Checkpoint<'a>>) {
                         let mut run_typed: Vec<ChildRef> = run.t.into_iter().collect();
                         if let Some(r_pr) = &run.r_pr {
                             run_typed.push(r_pr.at);
-                            // r_pr's own children are all unmodeled this
-                            // slice (RunProps types attributes only).
+                            // r_pr's own typed children: font-face + color
+                            // (`a:hlinkClick`'s `@r:id` is mined but the
+                            // element itself stays in r_pr's own bag).
+                            let mut r_pr_leaves: Vec<ChildRef> = Vec::new();
+                            r_pr_leaves.extend(r_pr.latin.as_ref().map(|f| f.at));
+                            r_pr_leaves.extend(r_pr.ea.as_ref().map(|f| f.at));
+                            r_pr_leaves.extend(r_pr.cs.as_ref().map(|f| f.at));
+                            r_pr_leaves.extend(r_pr.color.as_ref().map(|c| c.at));
+                            r_pr_leaves.extend(r_pr.highlight.as_ref().map(|c| c.at));
+                            r_pr_leaves.sort_by_key(|c| c.ordinal);
                             out.push(Checkpoint {
                                 element: r_pr.at.node,
-                                typed: Vec::new(),
+                                typed: r_pr_leaves,
                                 bag: &r_pr.unknown,
                             });
                         }
@@ -1085,13 +1095,12 @@ fn para_props_none_when_paragraph_has_no_ppr_at_all() {
 
 /// SPEC-01 §16 `a:pPr` table's remaining rows: spacing
 /// (`a:lnSpc`/`a:spcBef`/`a:spcAft`), bullet size (`a:buSzPct`), bullet
-/// face (`a:buFont`), the bullet-kind choice (`a:buChar` here), and
-/// `a:tabLst` all lift typed in the same element; `a:buClr` (needs a
-/// typed `ColorSpec` this crate doesn't have yet — see [`BulletFont`]'s
-/// own doc comment) stays in `a:pPr`'s own bag, verbatim, proving the two
-/// categories coexist correctly. The emit-identity checkpoint still
-/// reproduces the paragraph's content region byte-for-byte with every one
-/// of these now a typed sibling of `a:r` rather than bag content.
+/// face (`a:buFont`), bullet color (`a:buClr`, a [`ColorValue::Srgb`]
+/// here), the bullet-kind choice (`a:buChar` here), and `a:tabLst` all
+/// lift typed in the same element — SPEC-01's `a:pPr` table is now closed
+/// in full. The emit-identity checkpoint still reproduces the paragraph's
+/// content region byte-for-byte with every one of these now a typed
+/// sibling of `a:r` rather than bag content.
 #[test]
 fn para_props_lifts_spacing_bullet_size_font_and_tablst() {
     let xml = slide_xml(concat!(
@@ -1149,10 +1158,16 @@ fn para_props_lifts_spacing_bullet_size_font_and_tablst() {
     assert_eq!(tabs[0].algn, Some(TabAlignKind::Left));
     assert_eq!(tabs[1].pos, 1_828_800);
     assert_eq!(tabs[1].algn, Some(TabAlignKind::Right));
+    // `a:buClr` is typed as of the ColorSpec slice (was: asserted unmodeled
+    // in the bag; SPEC-01's `a:pPr` table's one remaining row closed).
+    assert_eq!(
+        props.bullet_clr.as_ref().map(|c| c.value.clone()),
+        Some(ColorValue::Srgb("FF0000".to_string()))
+    );
     let bag = bag_texts(&props.unknown);
     assert!(
-        bag.iter().any(|s| s.contains("buClr")),
-        "a:buClr stays unmodeled in props's own bag: {bag:?}"
+        !bag.iter().any(|s| s.contains("buClr")),
+        "a:buClr is now typed, not left in props's own bag: {bag:?}"
     );
     assert_emit_identity(&tree, &lp, "pPr spacing/bullet/tablst children");
 }

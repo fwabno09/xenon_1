@@ -50,10 +50,10 @@ use crate::diag::Diagnostic;
 use crate::object_id::ObjectId;
 use crate::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, Bullet, BulletFont, BulletKind,
-    BulletSize, CapsKind, ChildRef, GroupShape, LiftedPart, ParaProps, Paragraph, PctOrPts, PhRef,
-    Picture, PointEl, Run, RunKind, RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SpPr,
-    SpacingSpec, StrikeKind, TabAlignKind, TabList, TabStop, TextBody, UnderlineKind, VertKind,
-    WrapKind, Xfrm,
+    BulletSize, CapsKind, ChildRef, ColorSpec, ColorValue, FontFace, GroupShape, LiftedPart,
+    ParaProps, Paragraph, PctOrPts, PhRef, Picture, PointEl, Run, RunKind, RunProps, Shape,
+    ShapeNode, ShapeTree, SizeEl, SpPr, SpacingSpec, StrikeKind, TabAlignKind, TabList, TabStop,
+    TextBody, UnderlineKind, VertKind, WrapKind, Xfrm,
 };
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 use xenon_xml::text::{attr_value, element_text};
@@ -821,6 +821,108 @@ fn bullet_font_fields(tree: &RawTree, node: usize) -> Option<(String, Vec<RawAtt
     Some((typeface, residual_attrs(attrs, &[b"typeface" as &[u8]])))
 }
 
+/// `a:latin`/`a:ea`/`a:cs` (SPEC-01 `a:rPr` table's combined "typeface"
+/// row, ECMA `CT_TextFont`): `None` when the leaf has element children of
+/// its own (none of the three define any) or `@typeface` is
+/// absent/unparseable.
+fn font_face_fields(tree: &RawTree, node: usize) -> Option<(String, Vec<RawAttr>)> {
+    let (attrs, children) = elem_parts(tree, node)?;
+    if !children.is_empty() {
+        return None;
+    }
+    let typeface = match attr_decoded(attrs, b"typeface") {
+        Some(Some(s)) => s,
+        _ => return None,
+    };
+    Some((typeface, residual_attrs(attrs, &[b"typeface" as &[u8]])))
+}
+
+/// SPEC-01's `ColorSpec` type: the single `EG_ColorChoice` child a color
+/// wrapper (`a:solidFill`, `a:highlight`, `a:buClr`) carries, resolved to
+/// its base [`ColorValue`] — see [`crate::tree::ColorSpec`]'s own doc
+/// comment for why the matched color element is deliberately *not*
+/// required to be childless the way [`spacing_wrapper_value`]'s own
+/// matched leaf is. `None` when no recognized color-choice child is found
+/// (a legitimate non-`ColorSpec` alternative at the same slot, e.g.
+/// `a:noFill`/`a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill` as
+/// `a:solidFill`'s sibling, or `a:buClrTx` as `a:buClr`'s) or the matched
+/// element's own required attribute(s) fail to parse (an authored
+/// anomaly — the whole wrapper then stays raw in its parent's bag, same
+/// "preserve authored value beats a lossy guess" posture every other
+/// typed leaf here follows).
+fn color_choice_fields(tree: &RawTree, ns: &NsIndex, node: usize) -> Option<ColorValue> {
+    let (_, children) = elem_parts(tree, node)?;
+    for &c in children {
+        let value = match ns.elem_name(tree, c) {
+            Some((Family::Dml, b"schemeClr")) => {
+                let (attrs, _) = elem_parts(tree, c)?;
+                match attr_decoded(attrs, b"val") {
+                    Some(Some(v)) => ColorValue::Scheme(v),
+                    _ => return None,
+                }
+            }
+            Some((Family::Dml, b"srgbClr")) => {
+                let (attrs, _) = elem_parts(tree, c)?;
+                match attr_decoded(attrs, b"val") {
+                    Some(Some(v)) => ColorValue::Srgb(v),
+                    _ => return None,
+                }
+            }
+            Some((Family::Dml, b"sysClr")) => {
+                let (attrs, _) = elem_parts(tree, c)?;
+                let name = match attr_decoded(attrs, b"val") {
+                    Some(Some(v)) => v,
+                    _ => return None,
+                };
+                let last_clr = match attr_decoded(attrs, b"lastClr") {
+                    None => None,
+                    Some(Some(v)) => Some(v),
+                    Some(None) => return None,
+                };
+                ColorValue::Sys { name, last_clr }
+            }
+            Some((Family::Dml, b"prstClr")) => {
+                let (attrs, _) = elem_parts(tree, c)?;
+                match attr_decoded(attrs, b"val") {
+                    Some(Some(v)) => ColorValue::Preset(v),
+                    _ => return None,
+                }
+            }
+            Some((Family::Dml, b"hslClr")) => {
+                let (attrs, _) = elem_parts(tree, c)?;
+                let hue = parse_num::<i32>(attrs, b"hue")??;
+                let sat = parse_num::<i32>(attrs, b"sat")??;
+                let lum = parse_num::<i32>(attrs, b"lum")??;
+                ColorValue::Hsl { hue, sat, lum }
+            }
+            Some((Family::Dml, b"scrgbClr")) => {
+                let (attrs, _) = elem_parts(tree, c)?;
+                let r = parse_num::<i32>(attrs, b"r")??;
+                let g = parse_num::<i32>(attrs, b"g")??;
+                let b_val = parse_num::<i32>(attrs, b"b")??;
+                ColorValue::ScRgb { r, g, b: b_val }
+            }
+            _ => continue,
+        };
+        return Some(value);
+    }
+    None
+}
+
+/// Mine `a:hlinkClick@r:id` out of the (bag-preserved) `a:hlinkClick`
+/// child of `a:rPr` (mined copy; the authored bytes stay in `a:rPr`'s own
+/// bag — same posture [`mine_blip_rels`] already takes for `p:blipFill`).
+fn mine_hlink_rel(tree: &RawTree, ns: &NsIndex, rpr: usize) -> Option<String> {
+    let hlink = find_child(tree, ns, rpr, Family::Dml, b"hlinkClick")?;
+    let (attrs, _) = elem_parts(tree, hlink)?;
+    for attr in attrs {
+        if let Some((Family::Rel, b"id")) = ns.attr_family(hlink, &attr.name) {
+            return attr_value(&attr.value_raw).ok();
+        }
+    }
+    None
+}
+
 /// `a:tabLst` (SPEC-01 §16 `a:pPr` table): every `a:tab` child must itself
 /// be a childless leaf with a parseable `@pos` (and optional `@algn`) for
 /// the whole list to lift; a single bad entry, or any non-`a:tab` element
@@ -1336,15 +1438,87 @@ fn build_sppr(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> SpPr {
     }
 }
 
-/// Build `a:rPr` (SPEC-01 §16): the typed attribute subset, everything
-/// else (font-family/color/hyperlink children, out-of-subset attributes)
-/// in the bag. `None` only if the trial itself now fails (deterministic
+/// Build `a:rPr` (SPEC-01 §16): the typed attribute subset plus the
+/// font-face/color children (`a:hlinkClick@r:id` mined separately, see
+/// [`mine_hlink_rel`]); everything else (`a:ln`, non-solid fill choices,
+/// effects, underline/fill-of-underline, `a:sym`, `a:hlinkClick` itself,
+/// `a:hlinkMouseOver`, `a:extLst`, out-of-subset attributes) stays in the
+/// bag. `None` only if the attribute trial itself now fails (deterministic
 /// over the same bytes — a genuine drift would be a lift-time bug, same
 /// posture [`build_xfrm`] takes on its own re-trial).
 fn build_run_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<RunProps> {
     let fields = run_props_attr_fields(tree, at.node)?;
-    let cap = capture_children(tree, at.node, &mut |_, _| false);
+    let hlink_rel = mine_hlink_rel(tree, &ctx.ns, at.node);
+    let mut seen_latin = false;
+    let mut seen_ea = false;
+    let mut seen_cs = false;
+    let mut seen_solid_fill = false;
+    let mut seen_highlight = false;
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| {
+            let Some((Family::Dml, local)) = ns.elem_name(t, n) else {
+                return false;
+            };
+            let (seen, ok): (&mut bool, bool) = match local {
+                b"latin" => (&mut seen_latin, font_face_fields(t, n).is_some()),
+                b"ea" => (&mut seen_ea, font_face_fields(t, n).is_some()),
+                b"cs" => (&mut seen_cs, font_face_fields(t, n).is_some()),
+                b"solidFill" => (
+                    &mut seen_solid_fill,
+                    color_choice_fields(t, ns, n).is_some(),
+                ),
+                b"highlight" => (&mut seen_highlight, color_choice_fields(t, ns, n).is_some()),
+                _ => return false,
+            };
+            if *seen || !ok {
+                return false;
+            }
+            *seen = true;
+            true
+        })
+    };
     ctx.note_bag(&cap);
+    let mut latin = None;
+    let mut ea = None;
+    let mut cs = None;
+    let mut color = None;
+    let mut highlight = None;
+    for ct in &cap.typed {
+        let leaf_at = child_ref(ct);
+        match ctx.ns.elem_name(tree, ct.node) {
+            Some((Family::Dml, b"latin")) => {
+                latin = font_face_fields(tree, ct.node).map(|(typeface, ua)| FontFace {
+                    typeface,
+                    unknown_attrs: ua,
+                    at: leaf_at,
+                });
+            }
+            Some((Family::Dml, b"ea")) => {
+                ea = font_face_fields(tree, ct.node).map(|(typeface, ua)| FontFace {
+                    typeface,
+                    unknown_attrs: ua,
+                    at: leaf_at,
+                });
+            }
+            Some((Family::Dml, b"cs")) => {
+                cs = font_face_fields(tree, ct.node).map(|(typeface, ua)| FontFace {
+                    typeface,
+                    unknown_attrs: ua,
+                    at: leaf_at,
+                });
+            }
+            Some((Family::Dml, b"solidFill")) => {
+                color = color_choice_fields(tree, &ctx.ns, ct.node)
+                    .map(|value| ColorSpec { value, at: leaf_at });
+            }
+            Some((Family::Dml, b"highlight")) => {
+                highlight = color_choice_fields(tree, &ctx.ns, ct.node)
+                    .map(|value| ColorSpec { value, at: leaf_at });
+            }
+            _ => {}
+        }
+    }
     Some(RunProps {
         sz_centipt: fields.sz_centipt,
         bold: fields.bold,
@@ -1356,6 +1530,12 @@ fn build_run_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Ru
         caps: fields.caps,
         lang: fields.lang,
         alt_lang: fields.alt_lang,
+        latin,
+        ea,
+        cs,
+        color,
+        highlight,
+        hlink_rel,
         unknown_attrs: fields.residual,
         unknown: cap.bag,
         at,
@@ -1363,10 +1543,10 @@ fn build_run_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Ru
 }
 
 /// Build `a:pPr` (SPEC-01 §16): the typed attribute subset plus the
-/// spacing/bullet/tab-stop children (`a:buClr`, out-of-subset attributes,
-/// stay in the bag — see [`ParaProps`]'s own doc comment). `None` only if
-/// the attribute trial itself now fails (deterministic over the same
-/// bytes, same posture [`build_run_props`] takes on its own re-trial).
+/// spacing/bullet/tab-stop/color children (out-of-subset attributes stay
+/// in the bag — see [`ParaProps`]'s own doc comment). `None` only if the
+/// attribute trial itself now fails (deterministic over the same bytes,
+/// same posture [`build_run_props`] takes on its own re-trial).
 fn build_para_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<ParaProps> {
     let fields = para_props_attr_fields(tree, at.node)?;
     let mut seen_lnspc = false;
@@ -1375,6 +1555,7 @@ fn build_para_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<P
     let mut seen_bullet = false;
     let mut seen_busz = false;
     let mut seen_bufont = false;
+    let mut seen_buclr = false;
     let mut seen_tablst = false;
     let cap = {
         let ns = &ctx.ns;
@@ -1391,6 +1572,7 @@ fn build_para_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<P
                 }
                 b"buSzPct" | b"buSzPts" => (&mut seen_busz, leaf_val_i32(t, n).is_some()),
                 b"buFont" => (&mut seen_bufont, bullet_font_fields(t, n).is_some()),
+                b"buClr" => (&mut seen_buclr, color_choice_fields(t, ns, n).is_some()),
                 b"tabLst" => (&mut seen_tablst, tab_lst_fields(t, ns, n).is_some()),
                 _ => return false,
             };
@@ -1408,6 +1590,7 @@ fn build_para_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<P
     let mut bullet = None;
     let mut bullet_size = None;
     let mut bullet_font = None;
+    let mut bullet_clr = None;
     let mut tab_lst = None;
     for ct in &cap.typed {
         let leaf_at = child_ref(ct);
@@ -1450,6 +1633,10 @@ fn build_para_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<P
                     at: leaf_at,
                 });
             }
+            Some((Family::Dml, b"buClr")) => {
+                bullet_clr = color_choice_fields(tree, &ctx.ns, ct.node)
+                    .map(|value| ColorSpec { value, at: leaf_at });
+            }
             Some((Family::Dml, b"tabLst")) => {
                 tab_lst = tab_lst_fields(tree, &ctx.ns, ct.node)
                     .map(|stops| TabList { stops, at: leaf_at });
@@ -1471,6 +1658,7 @@ fn build_para_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<P
         bullet,
         bullet_size,
         bullet_font,
+        bullet_clr,
         tab_lst,
         unknown_attrs: fields.residual,
         unknown: cap.bag,
