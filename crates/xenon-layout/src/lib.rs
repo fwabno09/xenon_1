@@ -35,12 +35,15 @@
 //! spec16.tex's own JIS-derived kinsoku set for free (Unicode's own
 //! `Line_Break` property already classifies most of it correctly), but not
 //! that spec's own *additional* tailoring on top of the bare algorithm
-//! (still open). LR-A4 face-resolution joins into the run boundaries remain
-//! open (needs the still-deferred font-bundling decision); so does actual
-//! BiDi visual reordering (UAX #9 L1-L4 — LR-A3 step 4's own later "reorder
-//! per line" step, which needs real line boxes to reorder within) and LR-A3
-//! steps 5-7 (greedy fill, justification, tabs, vertical stacking) in
-//! general, all still entirely unimplemented.
+//! (still open). [`segment::segment_text`] now joins those break
+//! opportunities onto [`runs::itemize_text_runs`]'s own run set (one
+//! [`segment::RunBreaks`] per run, carrying that run's own interior/
+//! trailing break opportunities) — LR-A4 face-resolution joins into the
+//! run boundaries remain open (needs the still-deferred font-bundling
+//! decision); so does actual BiDi visual reordering (UAX #9 L1-L4 — LR-A3
+//! step 4's own later "reorder per line" step, which needs real line boxes
+//! to reorder within) and LR-A3 steps 5-7 (greedy fill, justification,
+//! tabs, vertical stacking) in general, all still entirely unimplemented.
 #![forbid(unsafe_code)]
 
 pub mod affine;
@@ -53,4 +56,5 @@ pub mod math;
 pub mod placeholder;
 pub mod runs;
 pub mod scene;
+pub mod segment;
 pub mod shape;

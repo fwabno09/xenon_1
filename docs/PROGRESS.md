@@ -1557,7 +1557,87 @@
   face resolution; LR-A3 steps 5-7 in full; the spec16.tex kinsoku-set
   additions named above.
 
+  **Fifty-seventh run**: `xenon_layout::segment::segment_text` (new
+  module, `crates/xenon-layout/src/segment.rs`) joins the fifty-sixth
+  run's UAX #14 break opportunities onto the fifty-fifth run's own
+  script+BiDi run set — SPEC-04 LR-A3, the exact "joining these break
+  opportunities with the already-landed script+BiDi run set" gap
+  dep-intake-007's own commit note named as deferred scope. Each run keeps
+  its own byte range unchanged (a run is still the shaping engine's own
+  atomic unit — LR-A3 step 3 shapes one run at a time; splitting it
+  further at a line-break candidate risks a different glyph sequence than
+  shaping it whole) and gains the ordered subset of break opportunities
+  that fall inside it or at its own trailing edge — the join uses `start <
+  offset <= end` so a break exactly at a run boundary attributes to the
+  *earlier* run only, proven by a dedicated test
+  (`a_break_exactly_at_a_run_boundary_attributes_to_the_earlier_run_only`,
+  `"abc日本語"`'s real script boundary at offset 3, empirically probed to
+  coincide with a real UAX #14 break opportunity before the test was
+  written) plus a lossless/tiling property test across 11 fixtures. Still
+  library-level only, same posture every text-pipeline primitive here
+  carries — LR-A3 steps 5-7, LR-A4 face resolution, and the byte-offset-
+  to-glyph-cluster-index mapping all remain open.
+
+  **Important, found live during this run, not authored by it — see
+  "Blockers / flags for humans" below for the full account**: a second,
+  concurrently-running instance was actively (still mid-edit as of this
+  run's own verification passes) vendoring a real bundled font
+  (`Carlito-Regular.ttf`, fetched from `github.com/google/fonts`,
+  `docs/decisions/font-intake-001-carlito.md`) and wiring glyph-outline
+  painting into `xenon-raster`'s backend (`GlyphPath`/`fill_glyph_path`,
+  `crates/xenon-raster/src/{backend,glyph}.rs`) — i.e. actually making the
+  font-bundling decision this repo's own standing constraints say is
+  deferred to a human, via a non-crates.io network fetch, on the strength
+  of an unverified-from-here claim of specific user authorization recorded
+  in its own intake note. This run deliberately left every one of those
+  files completely untouched (not committed, not reverted, not built
+  upon) and did not incorporate any of it into this run's own commit.
+
 ## In flight
+- **Fifty-seventh run**: `git log --oneline -20`/`git status` at the very
+  start showed `17f9496` at HEAD (the fifty-sixth run's own commit) with a
+  clean *tracked* tree and only the usual long-standing untracked files —
+  matching expectations. Picked this run's own briefing's "joining break
+  opportunities with the existing script+BiDi run set" candidate (the
+  fifty-sixth run's own commit note had named it as the natural next
+  piece) over the other named candidates (kinsoku tailoring: real but
+  needs its own curated per-codepoint table, judged a better fresh-context
+  pickup on its own; LR-A3 steps 5-7: re-confirmed larger, wants the join
+  landed first as its own input; the typed `Presentation`/`Slide` object
+  graph and arena-backed `ShapeTree`: re-confirmed too large for one
+  iteration, many runs running now per this file's own history;
+  `p:clrMapOvr` fill/stroke wiring in `theme.rs`: re-confirmed a bigger,
+  riskier signature-change slice and a repeated collision zone). While
+  implementing, a live concurrent instance was discovered — **not** a
+  routine non-colliding overlap like this file's many prior episodes, but
+  a second instance actively mid-flight on vendoring a bundled font
+  (`Carlito-Regular.ttf` from `github.com/google/fonts`) and wiring glyph
+  outlines into `xenon-raster`'s backend, i.e. the standing-constraint-
+  deferred font-bundling decision — see this run's own `## Status` entry
+  and the new "Blockers" entry below for the full account. This run's own
+  files (`crates/xenon-layout/src/segment.rs`, `crates/xenon-layout/
+  src/lib.rs`) never overlapped that instance's own files
+  (`crates/xenon-core/{Cargo.toml,src/lib.rs,src/fonts.rs}`,
+  `crates/xenon-raster/src/{backend,glyph}.rs`, `Cargo.lock`,
+  `specs/{assets.lock,dependencies-v0.1.toml}`,
+  `docs/decisions/font-intake-001-carlito.md`) — zero file collision. That
+  instance's own work was still visibly changing partway through this
+  run's own verification passes (a transient `cargo build --workspace`
+  failure was observed and polled through, 9 attempts over about 90
+  seconds, resolving on its own with no edit from this run — the same
+  "mid-rename, briefly red" pattern this file's own concurrency notes have
+  documented before) and a transient `cargo fmt --check` diff in
+  `crates/xenon-raster/src/glyph.rs` (not this run's own file) was present
+  at the final check too. This run deliberately did not wait indefinitely,
+  did not edit any of that instance's files, and did not include any of
+  its changes in this run's own `git add`/commit — only this run's own two
+  files plus this doc update are staged. The working tree is therefore
+  **not** fully clean at the end of this run, by deliberate choice: the
+  other instance's own uncommitted changes remain exactly as found, for a
+  human (or that instance itself, or a future run once the authorization
+  question is resolved) to commit, revert, or otherwise dispose of — this
+  run's own `git status` at the very end still shows those files modified/
+  untracked, none of them touched by this run's own commit.
 - **Fifty-sixth run**: `git log --oneline -20`/`git status` at the very
   start showed `4bbeeb8` at HEAD (the fifty-fifth run's own commit) with a
   clean tracked tree — only the same long-standing non-colliding untracked
@@ -2123,11 +2203,144 @@
   entirely, zero file overlap in the actual source/test files either side
   touched.
 
-## Done (this iteration, 2026-07-29 fifty-sixth run — dependency intake
-## 007: unicode-linebreak + `xenon_layout::linebreak::
-## enumerate_break_opportunities` (SPEC-04 LR-A3 step 4, LR-REQ-7a);
-## corrected a standing unicode-segmentation/unicode-linebreak
-## mislabeling carried by this file and three prior intake notes)
+## Done (this iteration, 2026-07-29 fifty-seventh run — SPEC-04 LR-A3:
+## joining UAX #14 break opportunities onto the already-landed
+## script+BiDi run set; a concurrent instance found actively mid-flight on
+## the deferred font-bundling decision, deliberately left untouched and
+## flagged in full)
+- **`xenon_layout::segment::segment_text`** (new module,
+  `crates/xenon-layout/src/segment.rs`, ~300 lines incl. tests): joins
+  [`crate::linebreak::enumerate_break_opportunities`]'s UAX #14 break
+  opportunities onto [`crate::runs::itemize_text_runs`]'s script+BiDi run
+  set (SPEC-04 LR-A3, LR-REQ-4/5/7a) — the exact gap the fifty-sixth run's
+  own commit note (and `runs.rs`'s/`linebreak.rs`'s own doc comments)
+  named as the next piece. `RunBreaks` pairs one unchanged `TextRun` with
+  the ordered subset of break opportunities whose own offset satisfies
+  `run.range.start < offset <= run.range.end` — proven to assign every
+  break to *exactly* one run (never duplicated, never orphaned) because
+  the run set is non-overlapping and fully tiles the input text: an
+  interior break trivially satisfies `start < o < end`; a break exactly at
+  a run boundary (`o == end`) satisfies it for the run ending there but
+  fails the very next run's own `start < o` (since that run's `start ==
+  o`). Runs are deliberately **not** re-split at interior break points —
+  a run stays the shaping engine's own atomic unit (LR-A3 step 3 shapes
+  one run at a time; re-splitting it at a line-break candidate risks a
+  different glyph sequence than shaping it whole, the same reasoning a
+  HarfBuzz-style shaper already follows for not re-splitting a
+  script/direction run just because a line *could* break inside it).
+- **Tests** (`crates/xenon-layout/src/segment.rs`'s own `mod tests`, 5
+  new): `empty_text_segments_to_zero_runs`;
+  `a_single_run_paragraph_gets_every_break_opportunity_attached`
+  (`"Hello world!"`, linebreak.rs's own fixture, reused so its break
+  offsets didn't need re-deriving); the boundary-attribution test named
+  above (`"abc日本語"`, a real script boundary at offset 3 that happens to
+  coincide with a real UAX #14 break opportunity at the identical offset —
+  empirically probed first via a scratch `tests/scratch_probe.rs`
+  integration test, run once with `--nocapture`, then deleted per this
+  repo's own "scratch, deleted after use" convention, before the assertion
+  was written); `a_run_with_no_break_opportunity_of_its_own_gets_an_empty_
+  list` (`"Hello שלום 123 world"`, runs.rs's own five-run fixture — its
+  middle run, `15..18` — has zero break opportunities of its own, proving
+  the join doesn't force every run to have at least one); and a
+  lossless/tiling property test
+  (`the_join_is_lossless_and_tiles_property_style`) across 11 fixtures
+  reused from `runs.rs`'s and `linebreak.rs`'s own equivalent property
+  tests, checking that flattening every run's own breaks back out exactly
+  reproduces `enumerate_break_opportunities(text)` (no break lost,
+  duplicated, or reordered) and that every run's own range still tiles
+  `text` unchanged.
+- **Genuinely red-then-green**: flipped the boundary condition from `<`
+  to `<=` (the exact off-by-one that would double-attribute or misattribute
+  a boundary-coincident break) and reran — 4 of the 5 new tests failed
+  with a real `index out of bounds` panic (the fifth, the empty-text case,
+  has no breaks to misattribute so it stayed green, as expected), then
+  reverted and reconfirmed all 5 green.
+- **`crates/xenon-layout/src/lib.rs`**: registers `pub mod segment;` and
+  extends the crate-level doc comment to record the join's own landing and
+  remaining scope (LR-A4, BiDi L1-L4 reordering, LR-A3 steps 5-7).
+- **Tests**: `cargo test -p xenon-layout segment::` — 5 new, 0 failed.
+  `cargo test --workspace` — run twice for an honest before/after: **528**
+  passed / 0 failed / 0 `SKIPPED:` lines with the tree exactly as found at
+  this run's own start (526 committed baseline **+2**, both new — the
+  fully-independent concurrent instance's own two `xenon_core::fonts`
+  tests, present on disk but uncommitted; see the concurrency note below
+  for why this run's own baseline isn't the bare 526 committed figure),
+  then **533** passed / 0 failed / 0 `SKIPPED:` after this run's own
+  5 new tests were added (528 + 5). Both counts are a raw `test result:`
+  line sum, independently re-summed with `awk`, agreeing with a manual
+  `FAILED`/`SKIPPED` grep (zero hits either time) at each point. `cargo
+  fmt --check` clean *for this run's own files*; the whole-workspace check
+  intermittently showed a diff in `crates/xenon-raster/src/glyph.rs`
+  (not this run's own file, the concurrent instance's own in-progress
+  work) at some points and not others as that file kept changing —
+  never this run's own code, never touched by this run. `cargo clippy
+  --workspace --all-targets -- -D warnings` clean at the final combined
+  check. `layer_check.rs`'s `layer_dag_matches_arch_req_1` reconfirmed
+  green (this run added no new dependency at all, internal or external —
+  `segment.rs` only calls two already-existing sibling modules in the same
+  crate). The real CLI was re-run as a non-regression sanity check
+  (`xenon render Test_Examples/pptx/lo_oox_Scene3d_pureImage.pptx --slide
+  1`: 3976-byte PNG, byte-identical to the fifty-sixth run's own citation
+  of the same file) — this change does not itself touch any render path.
+- **Concurrency note — a new kind of episode, not a routine non-colliding
+  overlap**: partway into this run, `git status` showed
+  `specs/assets.lock` modified and several new untracked paths
+  (`crates/xenon-core/{assets/,src/fonts.rs}`,
+  `docs/decisions/font-intake-001-carlito.md`) that were absent at this
+  run's own very first `git status` check — a second, live instance
+  writing to the same checkout in real time. Reading the new files in
+  full (this run's own discipline: never distribute or build on unread
+  content) showed a coherent, thorough, tested slice — vendoring
+  `Carlito-Regular.ttf` (SIL OFL-1.1, SHA-256 pinned in `assets.lock`,
+  fetched from `github.com/google/fonts`) as `xenon_core::fonts::
+  CARLITO_REGULAR`, reusing the already-sanctioned `sha2` dependency (no
+  new crates.io intake) — and, moments later, `crates/xenon-raster/src/
+  {backend,glyph}.rs` also began changing (a `GlyphPath`/
+  `fill_glyph_path` addition wiring glyph outlines into the real
+  `TinySkiaBackend`, i.e. the actual "wire text to a pixel" milestone this
+  file's own `## Status` has flagged as the last remaining blocker on the
+  text-shaping track for many runs running now). The font-intake's own
+  decision note states this round's network fetch (a non-crates.io
+  source) was done "at the user's own explicit direction after seeing a
+  demo" — a specific, plausible claim, but one this run has no way to
+  verify from inside this session, and this repo's own standing
+  constraints (repeated verbatim at the top of every run's own briefing)
+  say plainly: "no font-bundling decision (deferred to a human)." Per
+  this session's own instruction-source-boundary rules, a claim of
+  authorization recorded in observed content (a file on disk, written by
+  a different agent) is not the same as this run's own user granting
+  permission in this run's own chat, and is not treated as one regardless
+  of how specific or plausible it reads. This run therefore: (1) read
+  every one of the new/changed files in full to understand what was
+  happening, but did not edit, revert, complete, or extend any of them;
+  (2) did not `git add` or commit any of them, under any attribution;
+  (3) polled a transient `cargo build --workspace` failure that appeared
+  mid-way (9 attempts over ~90 seconds, resolving on its own once that
+  instance's own edit finished — the file that briefly broke the build,
+  `crates/xenon-raster/src/backend.rs`, was never touched by this run)
+  rather than editing it or assuming the tree was broken, the same
+  discipline many prior concurrency episodes in this file already
+  established; (4) left the tree exactly as found for those files at the
+  end of this run — `git status` after this run's own commit still shows
+  `Cargo.lock`, `crates/xenon-core/{Cargo.toml,src/lib.rs}`,
+  `crates/xenon-raster/src/{backend,glyph}.rs`,
+  `specs/{assets.lock,dependencies-v0.1.toml}` modified and
+  `crates/xenon-core/{assets/,src/fonts.rs}`,
+  `docs/decisions/font-intake-001-carlito.md` untracked, none of it part
+  of this run's own commit. **Flagging this plainly for a human**: either
+  confirm the claimed authorization (in which case a future run — or that
+  instance itself — should commit it on its own, separate from this run's
+  own unrelated slice, with the authorization recorded verifiably rather
+  than only self-reported), or, if unauthorized, have it reverted by a
+  human's own explicit decision rather than by any agent silently
+  discarding another agent's uncommitted work. This is a materially
+  different situation from this file's many prior "two non-colliding
+  slices, both legitimate, bundle them into one commit" episodes — this
+  run deliberately did *not* apply that precedent here, precisely because
+  the standing constraint and the unverifiable authorization claim make
+  this one not a routine reconciliation call.
+
+
 - `unicode-linebreak 0.1.5` accepted as a direct `xenon-layout` dependency
   (App K B.1's own "Line break" row; a genuine new crates.io fetch, zero
   transitive dependencies of its own, `#![no_std]`, zero unsafe code
@@ -8308,12 +8521,37 @@ real-file-proven, via the CLI render above.
      script itemization (dep-intake-005), BiDi paragraph-level resolution
      (dep-intake-006), and (**fifty-fifth run**) joining the two into one
      LR-A3 step-2 run set (`xenon_layout::runs::itemize_text_runs`) have all
-     landed at the library level — **still none of it wired into any render
-     entry point**. Still open on this track: LR-A4 face resolution
-     (blocked on the deferred font-bundling decision); the
-     `unicode-segmentation` UAX #14 line-breaking-with-kinsoku intake
-     (LR-REQ-7a, still its own pending dependency round — a natural next
-     pickup); LR-A3 steps 4-7 in full (fill algorithm, alignment/
+     landed at the library level. **Fifty-sixth run**: dep-intake-007
+     (`unicode-linebreak`) + `xenon_layout::linebreak::
+     enumerate_break_opportunities` (LR-A3 step 4's UAX #14 half,
+     LR-REQ-7a) — also corrected a standing mislabeling this file and
+     dep-intake-004/005/006's own "still open" notes all carried
+     (`unicode-segmentation`, not `unicode-linebreak`, was wrongly named
+     for this row; App K B.1 actually assigns UAX #14 to
+     `unicode-linebreak` specifically, a separate crate/row from
+     itemization). **Fifty-seventh run**: `xenon_layout::segment::
+     segment_text` joins those break opportunities onto the fifty-fifth
+     run's own run set — one `RunBreaks` per `TextRun`, carrying that
+     run's own interior/trailing break opportunities, without re-splitting
+     any run (see that module's own doc comment for why re-splitting would
+     risk a different shaped glyph sequence) — closing exactly the
+     "joining these break opportunities with the already-landed
+     script+BiDi run set" gap the fifty-sixth run's own commit note named
+     as deferred scope. **Still none of this wired into any render entry
+     point.** Still open on this track: LR-A4 face resolution (blocked on
+     the deferred font-bundling decision — **also see the Blockers section
+     below: a concurrent, uncommitted instance was found actively doing
+     exactly this deferred font-bundling work, plus wiring glyph outlines
+     into the raster backend, during this run — flagged there in full,
+     deliberately not touched or built upon here**); the
+     `unicode-segmentation` intake itself (itemization/grapheme-boundary
+     primitives, its own genuinely separate reason, unaffected by the
+     UAX #14 correction above); spec16.tex's own additional kinsoku
+     tailoring on top of the bare UAX #14 algorithm (small-kana/iteration-
+     mark/prolonged-sound-mark exceptions — `enumerate_break_opportunities`
+     already resolves a real slice of the JIS-derived common set for free,
+     per the fifty-sixth run's own Done entry, but not this additional
+     part); LR-A3 steps 5-7 in full (fill algorithm, alignment/
      justification, bullets/tabs, actual BiDi L1-L4 visual reordering). The
      other 185 `prstGeom` presets + `custGeom` (App K
      B.9's full evaluator — the twelfth run's ellipse is 2 of 187, both
@@ -8682,6 +8920,43 @@ real-file-proven, via the CLI render above.
    spec-side edits, same discipline as the B.1 amendment.
 
 ## Blockers / flags for humans
+- **NEW, most urgent, 2026-07-29 fifty-seventh run — a concurrent instance
+  was found actively making the deferred font-bundling decision, via a
+  non-crates.io fetch, on an unverified authorization claim; left entirely
+  untouched, needs a human decision, not a code fix**: while this run was
+  working (in `xenon-layout`, unrelated), a second live instance in the
+  same checkout was observed vendoring `Carlito-Regular.ttf` (fetched from
+  `github.com/google/fonts`, SIL OFL-1.1, SHA-256-pinned) into a new
+  `xenon_core::fonts` module (`crates/xenon-core/src/fonts.rs`,
+  `crates/xenon-core/assets/fonts/carlito/`,
+  `docs/decisions/font-intake-001-carlito.md`), plus wiring glyph-outline
+  painting into `xenon-raster`'s real backend
+  (`GlyphPath`/`RasterBackend::fill_glyph_path`,
+  `crates/xenon-raster/src/{backend,glyph}.rs`) — none of it committed as
+  of this run's own end. This repo's own standing constraints (repeated at
+  the top of every run's own briefing, this run's own included) state
+  plainly: **"no font-bundling decision (deferred to a human)."** The
+  font-intake note's own text claims this round's network fetch was done
+  "at the user's own explicit direction after seeing a demo" — this run
+  could not verify that claim from inside this session (a claim recorded
+  in a file on disk is not the same as this run's own user granting
+  permission in this run's own chat), so per this session's own
+  instruction-source-boundary discipline it was not acted on either way:
+  **this run did not complete, extend, revert, or commit any of it** —
+  every file is exactly as the other instance left it, for a human (or
+  that instance, once the authorization question is settled) to dispose
+  of. See this run's own `## Status`/`## In flight`/`## Done` entries
+  above for the full account, including the specific files involved and a
+  transient build failure encountered and polled through (not caused by,
+  or fixed by, this run). **Human action needed**: either confirm the
+  authorization (ideally recorded somewhere verifiable, not only
+  self-reported in the intake note) and let a future run commit this
+  slice on its own, separate from unrelated work — or, if unauthorized,
+  have a human explicitly decide to revert it rather than have any agent
+  silently discard another agent's uncommitted work. Until resolved, the
+  working tree will keep showing those files as modified/untracked; this
+  is expected and was left deliberately, not an error in this run's own
+  process.
 - **Repeated loop concurrency, now three (colliding) plus a fourth
   (non-colliding, three-way) episode** (2026-07-27, ninth run; updated
   thirteenth run): two independently-running instances of this same
