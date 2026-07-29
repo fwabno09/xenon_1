@@ -1436,8 +1436,80 @@
   path is structurally identical (both arms call the same
   `shape_ln_style`), so this is very likely a real but low-risk gap, a
   good small pickup for a future run.
+  **Fifty-fifth run**: both gaps named directly above are now closed.
+  SPEC-04's own LR-A3 step 2 wording — "Itemize runs by (script via UAX #24
+  properties, direction via UAX #9 levels, resolved face via LR-A4)" — is
+  now joined for its first two clauses: `xenon_layout::runs::
+  itemize_text_runs` (new module) computes the common refinement of
+  `itemize_by_script`'s script runs and `itemize_by_bidi_level`'s BiDi-level
+  runs into one `TextRun` set — a boundary in *either* input forces a
+  boundary in the joined output, so every run carries one constant script
+  and one constant BiDi level. This is exactly the piece both dep-intake-005
+  and dep-intake-006's own doc comments independently flagged as still
+  missing ("a caller assembling the full LR-A3 step-2 run set still has to
+  intersect these ranges..."), on both sides now. Proven with a worked,
+  empirically-probed (scratch, deleted-after-use example) five-run case,
+  `"Hello שלום 123 world"`, where the bidi boundary (at byte 18) and the
+  script boundary (at byte 19) don't coincide, producing a joined run set
+  strictly larger than either input alone and including a one-byte run
+  whose script and level each come from a *different* one of the two
+  inputs — proof this is a genuine independent join, not just relabeling.
+  LR-A4 face resolution (the spec clause's third piece) remains open,
+  still blocked on the deferred font-bundling decision; so does BiDi's own
+  L1-L4 visual reordering and LR-A3 steps 4-7 in general (line breaking,
+  justification, tabs, vertical stacking) — **not wired into any render
+  entry point**, same posture every other text-pipeline primitive here
+  carries. Separately: `xenon-core::theme.rs`'s `resolve_slide_stroke_
+  styles` now has a committed test
+  (`resolve_slide_stroke_styles_resolves_a_pictures_own_prst_dash`) proving
+  a non-default `a:prstDash` (`lgDashDotDot`) resolves for a
+  `ShapeNode::Picture` specifically, not just its cap/join — no production
+  code changed, `collect_stroke_styles`'s `Picture` arm already shared the
+  identical `shape_ln_style` call `Shape`/`Connector` use; the test's own
+  non-vacuousness was verified by temporarily forcing the `Picture` arm's
+  resolved dash to `Solid` and confirming the new test failed for exactly
+  that reason before reverting. `cargo test --workspace`: **509** (re-
+  confirmed at the `cc05a1c` baseline before any edit) -> **518** (+9: +8
+  `xenon-layout::runs`, +1 `xenon-core::theme`), 0 failed, both the
+  aggregate `test result:` sum and the per-binary before/after diff
+  agreeing, 0 `SKIPPED:` lines either run. `cargo fmt --check`/`cargo
+  clippy --workspace --all-targets -- -D warnings` both clean;
+  `layer_check.rs` green (no new crate edge — `runs.rs` only calls sibling
+  `xenon-layout` modules). No new crates.io dependency needed —
+  `unicode-script`/`unicode-bidi` were already sanctioned. Still open:
+  `unicode-segmentation` (UAX #14 line-breaking, LR-REQ-7a) remains the
+  next "still pending" dependency intake on the text-pipeline track; LR-A4
+  face resolution; LR-A3 steps 4-7 in full.
 
 ## In flight
+- **Fifty-fifth run**: `git log --oneline -20`/`git status` at the very
+  start showed `cc05a1c` at HEAD (the fifty-fourth run's own commit) with a
+  clean tracked tree — only the same long-standing non-colliding untracked
+  files (`Test_Examples/`, `crates/xenon-model/examples/`, `tools/
+  gen_synthetic_pptx.ps1`, the PDF/zip spec archives) many prior runs have
+  already noted. No concurrent instance's files were ever dirty at any
+  point this run (re-checked again immediately before this run's own
+  commit). Picked up two items from this run's own briefing: (1) the
+  flagged Picture stroke-dash test-coverage gap (the briefing's own
+  suggested "quick, easy pickup first") — confirmed genuine by reading
+  `resolve_slide_strokes_treats_a_picture_like_a_shape_for_stroke_but_not_
+  fill`'s own fixture XML directly (`<a:ln w="19050" cap="rnd">...
+  <a:round/></a:ln>`, no `a:prstDash` at all, so dash always defaulted to
+  `Solid` there); (2) joining BiDi runs with script runs into one LR-A3
+  step-2 run set — picked over the briefing's other candidates
+  (`unicode-segmentation` line-breaking intake: a genuinely new dependency
+  intake, judged a better fresh-context pickup on its own rather than
+  bundled with an unrelated join; the typed `Presentation`/`Slide` object
+  graph and the arena-backed `ShapeTree`: both re-confirmed, many runs
+  running now, too large for one iteration; `p:clrMapOvr` fill/stroke
+  wiring in `theme.rs`: re-confirmed still the same bigger, riskier
+  signature-change slice the thirty-seventh run's own scoping notes
+  described, and a repeated collision zone) — because both
+  `itemize_by_script`'s and `itemize_by_bidi_level`'s own doc comments
+  already named the join as the exact next piece needed, making it the
+  most concretely-scoped of the remaining candidates. No new crates.io
+  dependency needed — `unicode-script`/`unicode-bidi` were already
+  sanctioned (dep-intake-005/006), so no network use this run.
 - **Fifty-fourth run**: `git log --oneline -3`/`git status` at the very
   start showed `8b9ec6e` at HEAD (the fifty-third run's own commit) with a
   clean tracked tree — only the usual long-standing non-colliding untracked
@@ -1945,6 +2017,68 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-29 fifty-fifth run — SPEC-04 LR-A3 step 2's
+## script+BiDi run join (`xenon_layout::runs::itemize_text_runs`,
+## LR-REQ-4/5); the fifty-fourth run's flagged Picture stroke-dash
+## test-coverage gap closed)
+
+See `## Status` and `## In flight` above for the full account (design
+choice, empirical verification method, red-then-green account, test/build/
+fmt/clippy/layer_check numbers). Summary:
+
+- `crates/xenon-layout/src/runs.rs` (new module, registered in `lib.rs`):
+  `TextRun`, `TextItemization`, `itemize_text_runs(text: &str, explicit_rtl:
+  Option<bool>)` — a sorted two-partition merge-join of
+  `crate::itemize::itemize_by_script`'s script runs and `crate::bidi::
+  itemize_by_bidi_level`'s BiDi-level runs into their common refinement
+  (every joined run has one constant script and one constant BiDi level).
+  Both inputs' own doc comments (dep-intake-005/006) already named this
+  exact join as the piece still missing; LR-A4 face resolution (the spec's
+  own third itemization clause) and BiDi's L1-L4 visual reordering remain
+  open, the former blocked on the deferred font-bundling decision, the
+  latter needing real line boxes (LR-A3 steps 4-7).
+- 8 new tests, all in `runs.rs`'s own inline test module. The worked
+  boundary-mismatch cases (`"abc日本語"`'s script-only split with no bidi
+  boundary; `"שלום 123"`'s bidi-only split with no script boundary; the
+  five-run `"Hello שלום 123 world"` combined case) were empirically probed
+  against the real `itemize_by_script`/`itemize_by_bidi_level` output first
+  (a scratch, deleted-after-use `crates/xenon-layout/examples/
+  scratch_run_join_probe.rs`), not hand-guessed, before any assertion was
+  written. Genuinely red-then-green: temporarily changed the merge's
+  `.min(...)` (whichever input run ends first) to `.max(...)` (the
+  wrong-direction interval-merge bug) and reran `cargo test -p xenon-layout
+  --lib runs::` — exactly the three tests exercising a genuine boundary
+  mismatch failed for the predicted reason (fewer, wrong-length runs), the
+  other five (empty input, single uniform run, explicit-provenance
+  passthrough, the tiling property, char-boundary safety) stayed green;
+  reverted, reconfirmed all 8 green.
+- `crates/xenon-core/src/theme.rs`: new test
+  `resolve_slide_stroke_styles_resolves_a_pictures_own_prst_dash` — a
+  `ShapeNode::Picture` with a direct `a:ln/a:prstDash val="lgDashDotDot"`
+  now has committed coverage proving `resolve_slide_stroke_styles` resolves
+  its dash pattern, not just cap/join (only `ShapeNode::Shape` had this
+  before — the fifty-fourth run's own flagged gap). No production code
+  changed — `collect_stroke_styles`'s `Picture` arm already shared the
+  identical `shape_ln_style` call `Shape`/`Connector` use. Verified
+  non-vacuous: temporarily forced the `Picture` arm's resolved `dash` field
+  to `DashPattern::Solid`, reran the new test alone, confirmed it failed
+  for the exact predicted reason, then reverted.
+- No new crates.io dependency — `unicode-script`/`unicode-bidi` were
+  already sanctioned (dep-intake-005/006); no `Cargo.toml`/`dependencies-
+  v0.1.toml`/`dependency-intake.md` changes needed this run.
+- `cargo test --workspace`: independently confirmed **509** passed / 0
+  failed at the `cc05a1c` baseline before any edit (aggregate `test
+  result:` sum over the full run; 0 `SKIPPED:` lines) -> **518** passed
+  (+9: +8 `xenon-layout::runs`, +1 `xenon-core::theme`) / 0 failed after,
+  the same aggregate-sum count plus a per-binary before/after diff (97->105
+  `xenon-layout`, 134->135 `xenon-core`) both agreeing, 0 `SKIPPED:` lines
+  either run. `cargo fmt --check` clean; `cargo clippy --workspace
+  --all-targets -- -D warnings` clean; `layer_check.rs` green (no new crate
+  edge at all — `runs.rs` only calls sibling `xenon-layout` modules, no new
+  external or internal-crate dependency).
+- Not wired into any render entry point — proven at the library level
+  only, same posture every other text-pipeline primitive here carries.
 
 ## Done (this iteration, 2026-07-29 fifty-fourth run — dependency intake
 ## 006: unicode-bidi + `xenon_layout::bidi::itemize_by_bidi_level`
@@ -7970,7 +8104,18 @@ real-file-proven, via the CLI render above.
      *backgrounds* with the same lumMod/lumOff chain shape fills use,
      currently unresolved since backgrounds aren't shapes).
    - Text shaping (rustybuzz — needs its own dependency intake) + line
-     breaking; the other 185 `prstGeom` presets + `custGeom` (App K
+     breaking. **Progress**: rustybuzz+skrifa shaping (dep-intake-004),
+     script itemization (dep-intake-005), BiDi paragraph-level resolution
+     (dep-intake-006), and (**fifty-fifth run**) joining the two into one
+     LR-A3 step-2 run set (`xenon_layout::runs::itemize_text_runs`) have all
+     landed at the library level — **still none of it wired into any render
+     entry point**. Still open on this track: LR-A4 face resolution
+     (blocked on the deferred font-bundling decision); the
+     `unicode-segmentation` UAX #14 line-breaking-with-kinsoku intake
+     (LR-REQ-7a, still its own pending dependency round — a natural next
+     pickup); LR-A3 steps 4-7 in full (fill algorithm, alignment/
+     justification, bullets/tabs, actual BiDi L1-L4 visual reordering). The
+     other 185 `prstGeom` presets + `custGeom` (App K
      B.9's full evaluator — the twelfth run's ellipse is 2 of 187, both
      now with full RN-REQ-16 rotation support as of the eighteenth run);
      gradient/pattern fill-style-list entries (currently recorded as

@@ -27,10 +27,13 @@
 //! embedding-level resolution, LR-A9 step 2 — see [`bidi`]) landed with
 //! dep-intake-006: a paragraph's own base level (explicit `@rtl` or the
 //! first-strong heuristic) plus its text split into maximal same-level
-//! runs. LR-A4 face-resolution joins into the same run boundaries remain
-//! open (needs the still-deferred font-bundling decision); so does actual
-//! BiDi visual reordering (UAX #9 L1-L4 — LR-A3 step 4's own later
-//! "reorder per line" step, which needs real line boxes to reorder within).
+//! runs. [`runs::itemize_text_runs`] now joins script and BiDi itemization
+//! into the one combined run set LR-A3 step 2 actually specifies (the
+//! common refinement of both inputs' own boundaries). LR-A4 face-resolution
+//! joins into the same run boundaries remain open (needs the still-deferred
+//! font-bundling decision); so does actual BiDi visual reordering (UAX #9
+//! L1-L4 — LR-A3 step 4's own later "reorder per line" step, which needs
+//! real line boxes to reorder within).
 #![forbid(unsafe_code)]
 
 pub mod affine;
@@ -40,5 +43,6 @@ pub mod geometry;
 pub mod itemize;
 pub mod math;
 pub mod placeholder;
+pub mod runs;
 pub mod scene;
 pub mod shape;

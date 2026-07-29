@@ -4849,6 +4849,53 @@ mod tests {
         );
     }
 
+    /// The Shape-only coverage above (`resolve_slide_stroke_styles_
+    /// resolves_a_shapes_own_prst_dash`) never proved a non-default
+    /// `a:prstDash` resolves for a `ShapeNode::Picture` specifically --
+    /// flagged as a real, narrow test-coverage gap by the fifty-fourth run
+    /// (`docs/PROGRESS.md`) since `collect_stroke_styles` reaches `Picture`
+    /// through the exact same `shape_ln_style` call the `Shape`/`Connector`
+    /// arm uses (see that function's own `ShapeNode::Picture` match arm and
+    /// its doc comment for why Picture is included here unlike every fill
+    /// category). Same shared code path, so no production behavior change
+    /// is expected -- this closes the coverage gap itself.
+    #[test]
+    fn resolve_slide_stroke_styles_resolves_a_pictures_own_prst_dash() {
+        let dashed = ShapeNode::Picture(Picture {
+            id: ObjectId::from_key("pic#dashed"),
+            cnvpr_id: 1,
+            name: String::from("Picture 1"),
+            ph: None,
+            image_rel: None,
+            image_link: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(
+                    br#"<a:ln w="25400"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:prstDash val="lgDashDotDot"/></a:ln>"#,
+                ),
+                at: cr(),
+            }),
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let tree = tree_of_shapes(vec![dashed]);
+        let styles = resolve_slide_stroke_styles(&tree);
+        assert_eq!(
+            styles,
+            vec![(
+                ObjectId::from_key("pic#dashed"),
+                StrokeStyle {
+                    cap: LineCap::Butt,
+                    join: LineJoin::Miter,
+                    dash: DashPattern::LgDashDotDot,
+                }
+            )],
+            "a picture's own direct a:ln/a:prstDash resolves through to the styles table, not just its cap/join: {styles:?}"
+        );
+    }
+
     // ---- slide background (p:cSld/p:bg/p:bgPr, slide->layout->master->white) --
 
     fn sld_with_bg(bg_xml: &str) -> Vec<u8> {
