@@ -21,7 +21,7 @@ use xenon_xml::guard::XmlLimits;
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
-use crate::shape_kind::slide_path_kinds;
+use crate::shape_kind::{slide_path_kinds, slide_unpaintable_ids};
 use crate::theme::{
     read_clr_map, read_color_scheme, resolve_slide_background, resolve_slide_fills_with_chain,
     resolve_slide_gradient_fills_with_chain, resolve_slide_stroke_styles,
@@ -336,6 +336,16 @@ pub struct SlideSceneWithFills {
     /// samples, never authored stops directly. Mutually exclusive with
     /// [`Self::fills`] per shape.
     pub gradients: Vec<(ObjectId, LinearGradient)>,
+    /// Every [`ShapeNode::GraphicFrame`](xenon_model::tree::ShapeNode::GraphicFrame)
+    /// id on this slide ([`crate::shape_kind::slide_unpaintable_ids`]) —
+    /// shapes whose geometry is resolved (present in [`Self::scene`]) but
+    /// that must never receive a painted fill or stroke, since
+    /// `CT_GraphicalObjectFrame` has no `p:spPr` at all (see that
+    /// function's own doc comment). [`render_slide_png_with_theme`] filters
+    /// these out of the scene it hands to the raster backend so the
+    /// renderer's own hairline-stroke default (painted for every shape
+    /// absent from `strokes`) never fabricates an outline for one.
+    pub unpaintable: Vec<ObjectId>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -513,6 +523,8 @@ pub fn resolve_slide_scene_with_theme(
         })
         .collect();
 
+    let unpaintable = slide_unpaintable_ids(&lifted.tree);
+
     Ok(SlideSceneWithFills {
         scene,
         fills,
@@ -522,6 +534,7 @@ pub fn resolve_slide_scene_with_theme(
         styles,
         background,
         gradients,
+        unpaintable,
     })
 }
 
@@ -570,7 +583,7 @@ pub fn render_slide_png_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let SlideSceneWithFills {
-        scene,
+        mut scene,
         fills,
         kinds,
         strokes,
@@ -578,7 +591,20 @@ pub fn render_slide_png_with_theme(
         styles,
         background,
         gradients,
+        unpaintable,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
+    // GraphicFrame shapes resolve real geometry (kept in the scene this
+    // function's own callers can inspect via `resolve_slide_scene_with_
+    // theme`), but must never reach the raster backend: that backend
+    // paints its hairline-stroke default for every shape it is handed,
+    // regardless of kind, and a GraphicFrame has no `p:spPr` to ever
+    // stroke (see `unpaintable`'s own doc comment) -- filtering here,
+    // right before rasterizing, is the one place that distinction can be
+    // enforced without teaching xenon-raster about model-layer shape
+    // kinds it is not layered to depend on.
+    if !unpaintable.is_empty() {
+        scene.shapes.retain(|s| !unpaintable.contains(&s.id));
+    }
     let to_rgba8 = |rgb: ResolvedColor| -> Rgba8 {
         Rgba8 {
             r: rgb.r,

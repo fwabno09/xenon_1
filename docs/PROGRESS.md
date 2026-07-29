@@ -971,8 +971,39 @@
   part of this run's own full-workspace build/test/fmt/clippy pass above
   (build/clippy were independently re-run clean after `cargo fmt` was
   applied to pick up this slice's own pre-existing formatting gaps too).
+- **Correction (forty-fourth run) to the forty-third run's own claim two
+  paragraphs up**: "the rendered canvas stays genuinely blank, since
+  `GraphicFrame` has no fill/stroke to paint" was **not actually verified**
+  when it was written — the new test that was supposed to prove it,
+  `real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels`,
+  called a fixture-lookup helper (`test_examples_pptx_or_skip`) hardcoded
+  to `Test_Examples/pptx/`, but its own fixture
+  (`gslides_004_table_heavy_3sl.pptx`) lives in `Test_Examples/
+  google_slides/` — a different subdirectory. The helper always reported
+  the file "not present," the test always printed `SKIPPED:` and returned
+  before its first assertion, and `cargo test` counted it as a pass
+  without ever running it. An independent verifier caught this from the
+  commit diff alone (never having run the suite) and flagged it as this
+  run's own first-priority ticket. Once the path bug was fixed (see this
+  run's own Done entry below), the test **genuinely failed on first run**:
+  the canvas was *not* blank (`[127,127,127,255]`/`[128,128,128,255]`/
+  `[64,64,64,255]` pixels present) — the raster backend paints its
+  hairline-stroke default for *every* resolved shape regardless of kind,
+  `GraphicFrame` included, so the forty-third run's own claim was false at
+  the time it was written, not merely unverified. This run fixed the
+  underlying rendering bug too (see below) so the claim is now actually
+  true — recorded here rather than silently edited into the forty-third
+  run's own entry above, so a future reader can see both what was claimed
+  and what was really the case at the time.
 
 ## In flight
+- **Forty-fourth run**: `git log --oneline -5`/`git status` at the start
+  and again immediately before committing both showed `d4aedee` at HEAD
+  with a clean tracked tree (only the usual long-standing non-colliding
+  untracked files: `Test_Examples/`, `crates/xenon-model/examples/`,
+  `tools/gen_synthetic_pptx.ps1`, the PDF/zip spec archives) — no
+  concurrent instance's files were ever dirty at any point this run, and
+  no reconciliation was needed.
 - **Forty-third run**: `git log --oneline -8`/`git status` at the start
   showed `fc8ad20` at HEAD (a docs-only commit recording the PDF-to-.pptx
   scope question as declined, landed by another instance in response to
@@ -1247,6 +1278,142 @@
   + `tools/gen_synthetic_pptx.ps1` are still present, untracked, and
   untouched — the same long-standing non-colliding concurrent instance's
   files every prior run's note has tracked.
+
+## Done (this iteration, 2026-07-29 forty-fourth run — fixed a confirmed
+## silent-skip-via-wrong-path test-coverage illusion in `render_e2e.rs`,
+## then fixed the real rendering bug it was hiding: `GraphicFrame` shapes
+## were getting a fabricated default outline stroke)
+
+- **The reported bug, confirmed**: `crates/xenon-core/tests/render_e2e.rs`'s
+  `test_examples_pptx_or_skip` helper only ever looked under
+  `Test_Examples/pptx/`. The forty-third run's new test
+  `real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels`
+  called it with `"gslides_004_table_heavy_3sl.pptx"`, but that file lives
+  in `Test_Examples/google_slides/` — a sibling subdirectory the helper
+  never looked in. The helper always reported the file absent, the test
+  always printed `SKIPPED: ...` and returned before its first assertion,
+  and `cargo test` counted it a pass (Rust's harness treats an early
+  `return` from a `#[test]` fn as success) without ever exercising it —
+  exactly the "test that looks like it validates something but never
+  actually executes" shape the loop's own briefing named.
+- **Swept for other instances of the same bug shape, workspace-wide, two
+  independent ways**: (1) `grep`'d every `#[test]`-bearing file under
+  `crates/**/tests/` (16 files) for `SKIPPED`/`.exists()`/`_or_skip` —
+  only `render_e2e.rs` has any fixture-skip helper at all;
+  `xenon-cli/tests/render_cli.rs`'s own `.exists()` calls are post-render
+  output-file checks, unrelated. (2) Extracted every literal fixture name
+  passed to `test_examples_pptx_or_skip` across the whole file (11 call
+  sites, one name repeated) and cross-checked each against a fresh `ls
+  Test_Examples/pptx/` — all 10 distinct names are genuinely present
+  there; only the `google_slides_` one (a separate, newer helper this run
+  added, see below) was ever pointed at the wrong subdirectory. One
+  confirmed instance, not more.
+- **The fix**: `Test_Examples/` was `ls`'d fresh rather than assumed —
+  it actually has five subdirectories (`pptx/`, `google_slides/`,
+  `keynote/`, `legacy_ppt/`, `preview_slide1/`; the latter two are out-of-
+  spec formats/scratch, not fixture pools this suite reads). Generalized
+  the helper to `test_examples_file_or_skip(subdir, name)` (the search
+  location is now an explicit parameter, not a baked-in assumption),
+  kept `test_examples_pptx_or_skip(name)` as a thin wrapper over
+  `"pptx"` (all 10 existing call sites unchanged), and added
+  `test_examples_google_slides_or_skip(name)` over `"google_slides"` for
+  the one call site that actually needed it.
+- **Verified the fix actually un-skips the test, not just that it
+  compiles**: ran `cargo test -p xenon-core --test render_e2e
+  real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels --
+  --nocapture` before touching anything else downstream. First run after
+  the path fix: **no `SKIPPED:` line, and a genuine assertion failure**
+  (`this slide's only shape is a graphicFrame, which paints nothing --
+  the canvas must stay blank`) — proof the test was really executing for
+  the first time, and proof its assertion did not "just happen" to pass.
+- **Root-caused the failure rather than loosening the assertion**: wrote
+  a throwaway debug example (`crates/xenon-core/examples/debug_scratch.rs`,
+  deleted before this commit) dumping `resolve_slide_scene_with_theme`'s
+  full output plus a pixel-color histogram of the rendered PNG. Findings:
+  geometry resolved correctly (1 shape, exact authored `p:xfrm` AABB),
+  `fills`/`strokes`/`gradients` all correctly empty for it, background
+  correctly white — yet the PNG had `[127,127,127,255]`/
+  `[128,128,128,255]`/`[64,64,64,255]` pixels. Traced to
+  `xenon-raster::render::render_scene_png_core`: it paints its hairline-
+  stroke default (`Rgba8::BLACK`, antialiased) for *every* `ResolvedShape*
+  it is handed, unconditionally — `ResolvedShape` (xenon-layout) carries
+  no node-kind information at all, so the raster layer has no way to know
+  a given shape came from a `p:graphicFrame`. This directly contradicts
+  `xenon_model::tree::GraphicFrame`'s own doc comment ("`CT_GraphicalObjectFrame`
+  has no `p:spPr`/fill/line choice group at all ... nothing paints for a
+  `GraphicFrame`") — a real, pre-existing rendering bug the path bug had
+  been silently hiding since the forty-third run introduced this shape
+  kind (that run's own `python_pptx_real_world_fixture_resolves_nine_
+  shapes...` test uses the same `render_slide_png`/plain path against a
+  9-shape fixture where 8 *other* shapes also paint, so `!all_pixels_
+  white` stayed true there and never caught it either).
+- **The actual fix, scoped to the one call site the newly-real test
+  exercises**: added `xenon_core::shape_kind::slide_unpaintable_ids(tree)`
+  (new, own unit test) — walks the shape tree (descending groups) and
+  collects every `ShapeNode::GraphicFrame` id, deliberately *not*
+  `Picture` (a `p:pic` genuinely has a `p:spPr` per ECMA; this engine
+  just doesn't resolve a picture's own stroke yet, a scoped-and-documented
+  gap, not a structural impossibility the way `GraphicFrame`'s absent
+  `p:spPr` is). Threaded a new `unpaintable: Vec<ObjectId>` field onto
+  `SlideSceneWithFills` (computed the same way `kinds`/`fills` already
+  are, from the already-lifted tree — no new caller-supplied knob, so
+  `render_slide_png_with_theme`'s signature is unchanged, per the
+  standing "extend in place" convention for that function); it filters
+  those ids out of the `ResolvedScene` copy it hands to the raster
+  backend, right before rasterizing — the scene `resolve_slide_scene_
+  with_theme` itself returns (what every geometry-checking test reads)
+  stays fully populated, `GraphicFrame` shapes included. Deliberately
+  scoped to `render_slide_png_with_theme` only (the actual CLI entry
+  point and the one this test exercises) rather than also touching the
+  simpler `render_slide_png`/`render_slide_png_with_chain` paths, which
+  keep their pre-existing "outline every resolved shape" behavior
+  undisturbed — a real, still-open, now-honestly-flagged gap for those
+  two, not silently fixed everywhere and not silently left unmentioned.
+- **Proof, the actual CLI entry point, real pixel evidence**: `cargo run
+  -p xenon-cli -- render Test_Examples/google_slides/
+  gslides_004_table_heavy_3sl.pptx --slide 1 --scale 1.0 -o
+  target/gslides004_slide1_fixed.png` (exit 0); decoded the output PNG
+  with a throwaway histogram script: 1280x720 = 921600 pixels, **100%**
+  `[255,255,255,255]` (before the fix, the same command produced 2552 +
+  2552 + 4 = 5108 non-white pixels forming a rectangular outline at the
+  table's resolved bounds). `cargo test -p xenon-core --test render_e2e
+  -- --nocapture` (all 42 tests, full file): zero `SKIPPED:` lines at all
+  (`Test_Examples/` is fully populated on this machine, so every real-file
+  test genuinely executes here), 42/42 passed.
+- **Verification, `cargo test --workspace` recounted two independent
+  ways**: (1) summed every `test result:` line's own passed count across
+  the full run: **453**, 0 failed (was 452 at `d4aedee`, per this file's
+  own prior entry, independently reproduced). (2) `git diff` against
+  `d4aedee` for `#[test]`-tagged lines: **+1, -0** (the new
+  `slide_unpaintable_ids_lists_only_graphic_frames_including_nested_in_
+  groups` unit test in `shape_kind.rs`; no test function was added,
+  removed, or renamed in `render_e2e.rs` itself — only its helper
+  functions and one call site changed) — both methods agree on 452+1=453,
+  and account for the exact single unit added rather than asserting a
+  round number. `cargo fmt --check`/`cargo clippy --workspace
+  --all-targets -- -D warnings` both clean (one real clippy hit fixed
+  along the way: `manual_contains`, `unpaintable.iter().any(|id| *id ==
+  s.id)` -> `unpaintable.contains(&s.id)`). `layer_check.rs` reconfirmed
+  green (no new crate-layering edge — the fix stays entirely inside
+  `xenon-core`, reading fields `xenon-layout`/`xenon-raster` already
+  expose).
+- **Deferred, flagged, not silently left**: `render_slide_png`/
+  `render_slide_png_with_chain` (the two simpler, non-theme-aware render
+  paths) still paint the default hairline outline for `GraphicFrame`
+  shapes too — no currently-committed test exercises this specific
+  combination (the one fixture with an isolated `GraphicFrame` slide,
+  `gslides_004`, is only ever rendered through `render_slide_png_with_
+  theme` in this suite), so nothing is red, but the same fabricated-pixel
+  gap exists there and a future run should close it the same way if it
+  becomes user-visible (would need each of those two functions to also
+  re-derive `slide_unpaintable_ids` from their own already-lifted tree
+  and filter before calling `render_scene_png`/`render_scene_png_with_
+  fills`).
+- REQ: SPEC-01 §7/§17 (`GraphicFrame`'s own "no `p:spPr`" posture,
+  DM-REQ-8), SPEC-04/SPEC-05 (scene resolution vs. raster paint — the
+  boundary this bug crossed), D19 (`Test_Examples/` provenance/skip
+  posture the helper's doc comment already stated but the code didn't
+  actually implement for every subdirectory).
 
 ## Done (this iteration, 2026-07-29 forty-third run — `p:graphicFrame`
 ## joins the P0 typed subset as its own dedicated `ShapeNode::
@@ -6125,7 +6292,17 @@
      genuine, real-file dash/stroke authoring exclusively on connectors
      — the same "add a variant to the exhaustively-matched `ShapeNode`
      enum" collision shape as `p:graphicFrame` above, so re-check the
-     collision zone the same way before picking it up).
+     collision zone the same way before picking it up). **Landed, forty-
+     third run**: `p:graphicFrame` itself now joins the P0 typed subset
+     (see that run's own Done entry) — geometry resolves, nothing paints,
+     proven on two real files. **Fixed, forty-fourth run**: the render
+     pipeline actually *was* painting a fabricated default outline for
+     `GraphicFrame` shapes through `render_slide_png_with_theme` (a real
+     bug, found only because this run also fixed the test-coverage
+     illusion hiding it — see that run's own Done entry); still open,
+     flagged there: `render_slide_png`/`render_slide_png_with_chain` (the
+     two simpler, non-theme-aware paths) still have the same fabricated-
+     outline gap for `GraphicFrame` shapes, untouched by that fix.
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16) —
    **`a:rPr`'s scalar-attribute subset landed, thirty-first run**

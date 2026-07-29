@@ -79,6 +79,40 @@ fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
     }
 }
 
+/// Every [`ShapeNode::GraphicFrame`] id in `tree` (descending into groups)
+/// -- shapes that must never receive a painted fill or stroke.
+///
+/// `CT_GraphicalObjectFrame` (ECMA's underlying type for `p:graphicFrame`)
+/// has no `p:spPr` at all -- not "empty", *absent* -- so there is no
+/// fill/line property a `GraphicFrame` could ever carry, in this deck or
+/// any other (see [`xenon_model::tree::GraphicFrame`]'s own doc comment).
+/// That is categorically different from e.g. [`ShapeNode::Picture`], whose
+/// underlying `CT_Picture` *does* have a real `p:spPr` (this engine simply
+/// doesn't resolve a picture's own stroke yet, a scoped-and-documented
+/// gap elsewhere, not a structural impossibility) -- so only `GraphicFrame`
+/// belongs in this list. A renderer that paints the resolved-geometry
+/// hairline default for every shape regardless of kind (the pre-this-fix
+/// behavior [`crate::render::render_slide_png_with_theme`] had) fabricates
+/// pixels for a node type the model layer itself documents as paint-less;
+/// this is the id list that lets the render path skip those shapes
+/// specifically while still resolving (and exposing) their geometry.
+#[must_use]
+pub fn slide_unpaintable_ids(tree: &ShapeTree) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    collect_unpaintable(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_unpaintable(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) => out.push(gf.id),
+            ShapeNode::Group(g) => collect_unpaintable(&g.children, out),
+            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
 /// The local (prefix-stripped) element name of one `<tag …>`-starting
 /// byte span, or `None` if `bytes` does not start with a `<` tag open.
 /// Same helper as `crate::theme`'s (kept separate rather than shared —
@@ -189,5 +223,54 @@ mod tests {
         };
         let kinds = slide_path_kinds(&tree);
         assert_eq!(kinds, vec![(ObjectId::from_key("a#2"), PathKind::Ellipse)]);
+    }
+
+    fn graphic_frame_node(id_key: &str) -> ShapeNode {
+        ShapeNode::GraphicFrame(xenon_model::tree::GraphicFrame {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            xfrm: None,
+            graphic_ref: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    fn group_node(id_key: &str, children: Vec<ShapeNode>) -> ShapeNode {
+        ShapeNode::Group(xenon_model::tree::GroupShape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            grp_sp_pr: None,
+            children,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    #[test]
+    fn slide_unpaintable_ids_lists_only_graphic_frames_including_nested_in_groups() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("a#1", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                graphic_frame_node("a#2"),
+                group_node(
+                    "a#3",
+                    vec![graphic_frame_node("a#4"), shape_node("a#5", None)],
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let mut ids = slide_unpaintable_ids(&tree);
+        ids.sort();
+        let mut expected = vec![ObjectId::from_key("a#2"), ObjectId::from_key("a#4")];
+        expected.sort();
+        assert_eq!(ids, expected);
     }
 }

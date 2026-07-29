@@ -31,9 +31,10 @@ fn corpus_pptx(name: &str) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("read corpus fixture {name}: {e}"))
 }
 
-/// Reads a `Test_Examples/pptx` real-world fixture -- or, if the file
-/// isn't present on this machine, prints a clear `SKIPPED:` reason and
-/// returns `None` instead of panicking.
+/// Reads a real-world fixture from a named subdirectory of `Test_Examples/`
+/// (e.g. `"pptx"`, `"google_slides"`) -- or, if the file isn't present on
+/// this machine, prints a clear `SKIPPED:` reason and returns `None`
+/// instead of panicking.
 ///
 /// `Test_Examples/` is an ad hoc, untracked, NOT-rights-cleared local
 /// corpus (see `Test_Examples/README.md`): real-world files pulled from
@@ -48,17 +49,42 @@ fn corpus_pptx(name: &str) -> Vec<u8> {
 /// some tests legitimately skipped) on a fresh checkout, and fully
 /// exercised (nothing skipped) on a developer machine that has the folder
 /// populated locally.
-fn test_examples_pptx_or_skip(name: &str) -> Option<Vec<u8>> {
-    let path = repo_root().join("Test_Examples").join("pptx").join(name);
+///
+/// `Test_Examples/` is not a single flat directory -- it has real
+/// subdirectory structure (`pptx/`, `google_slides/`, plus non-.pptx
+/// `keynote/` and `legacy_ppt/` corpora out of scope for this engine).
+/// A helper that only ever looked in one subdirectory while silently
+/// treating "file not found at this hardcoded path" the same as "fixture
+/// not present on this machine" would make a test pass by never truly
+/// running its assertions even on a machine that *does* have the file --
+/// just in a different subdirectory. `subdir` makes the search location
+/// an explicit, visible parameter instead of a baked-in assumption.
+fn test_examples_file_or_skip(subdir: &str, name: &str) -> Option<Vec<u8>> {
+    let path = repo_root().join("Test_Examples").join(subdir).join(name);
     if !path.exists() {
         println!(
-            "SKIPPED: Test_Examples/pptx/{name} not present (ad hoc, untracked, \
+            "SKIPPED: Test_Examples/{subdir}/{name} not present (ad hoc, untracked, \
              not-rights-cleared local corpus -- see Test_Examples/README.md; \
              this test only runs on a machine that has that folder populated)"
         );
         return None;
     }
     Some(fs::read(&path).unwrap_or_else(|e| panic!("read Test_Examples fixture {name}: {e}")))
+}
+
+/// `Test_Examples/pptx/{name}` -- the LibreOffice/POI/python-pptx-sourced
+/// real-world corpus (see `Test_Examples/README.md`).
+fn test_examples_pptx_or_skip(name: &str) -> Option<Vec<u8>> {
+    test_examples_file_or_skip("pptx", name)
+}
+
+/// `Test_Examples/google_slides/{name}` -- the Google-Slides-exported
+/// corpus (see `Test_Examples/README.md`), a *different* subdirectory
+/// from `pptx/`: a fixture name that lives only here must not be looked
+/// up via `test_examples_pptx_or_skip`, which would always report it
+/// absent and silently skip, even on a machine where the file is present.
+fn test_examples_google_slides_or_skip(name: &str) -> Option<Vec<u8>> {
+    test_examples_file_or_skip("google_slides", name)
 }
 
 fn open_package(bytes: &[u8]) -> Package {
@@ -2608,7 +2634,8 @@ fn real_world_cxnsp_resolves_geometry_and_stroke_through_the_actual_cli_entry_po
 /// fabricated outline just because the shape is now "supported".
 #[test]
 fn real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels() {
-    let Some(bytes) = test_examples_pptx_or_skip("gslides_004_table_heavy_3sl.pptx") else {
+    let Some(bytes) = test_examples_google_slides_or_skip("gslides_004_table_heavy_3sl.pptx")
+    else {
         return;
     };
     let package = open_package(&bytes);
