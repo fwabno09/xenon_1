@@ -706,6 +706,59 @@
   independently re-verified sound (full `cargo test --workspace`/`fmt`/
   `clippy` re-run against the combined tree, matching that commit's own
   self-reported 415/0) before this run built anything on top of it.
+  **Fortieth run**: found and fixed a **third** instance of the same
+  general bug family the thirty-fifth/thirty-eighth runs already caught
+  twice (a resolver's whole-span or narrow-condition scan mistaking
+  something that isn't the property it's looking for) — this time in
+  `shape_line_solid_fill` (`p:spPr/a:ln`'s own direct color reader,
+  landed many runs ago, well before gradients existed at all): `a:ln`'s
+  own `EG_LineFillProperties` fill choice can genuinely be `a:gradFill`
+  (a gradient-stroked outline — real, reachable ECMA content, confirmed
+  on `lo_sd_tdf114848.pptx` slide1's own raw XML), whose gradient stops
+  are real `a:schemeClr`/`a:srgbClr` elements nested inside `a:gsLst`.
+  `shape_line_solid_fill`'s first-ever implementation called
+  [`color_ref_in`] on `a:ln`'s **whole** span (the exact `bg_solid_fill`
+  bug spec05.tex's twenty-sixth run already fixed once, one level down,
+  for slide backgrounds), so it found the gradient's own first stop and
+  fabricated a flat stroke color for a shape whose real outline this
+  engine has never supported painting. Confirmed live and reachable via
+  a real corpus scan (`a:ln` elements containing a nested `a:gradFill`,
+  63 raw regex hits across many real files, several false positives from
+  unrelated `a:rPr`-level `a:ln`/`a:gradFill` pairs weeded out by hand —
+  the genuine `p:spPr`-level case on `lo_sd_tdf114848.pptx` slide1 was
+  independently confirmed by directly calling `resolve_slide_scene_with_
+  theme` before the fix and observing the fabricated stroke color
+  `9AB5E4` for a shape whose only line-color-relevant content is a
+  gradient). Fixed by requiring `a:ln`'s **direct** fill-choice tag
+  (whichever of `noFill`/`solidFill`/`gradFill`/`pattFill` appears first
+  in document order, ECMA's own child sequence) to genuinely be
+  `solidFill` before scanning for a color, and scoping that scan to the
+  `solidFill` element's own span, never the whole `a:ln`. Verified
+  genuinely red-then-green: temporarily reverted the guard, confirmed
+  both new regression tests failed for the expected reason (the
+  fabricated colors shown in full in the panic messages), then restored
+  and reconfirmed green. Checked the theme's own `a:lnStyleLst` entry
+  reader (`find_ln_style_phclr_node`) for the same shape and found it
+  already safe — it was built using proper `RawTree` node-structure
+  child-matching from the start, not a text scan, so it never had this
+  bug. Proven on the real file both directions: `lo_sd_tdf114848.pptx`
+  slide1 re-rendered through the actual CLI before/after — all four
+  placeholder outlines now show the correct plain black hairline border
+  instead of a fabricated colored one. `cargo test --workspace` —
+  **427 passed / 0 failed** (up from 415: the thirty-ninth run's own
+  `ModelIndex` commit landed a new `xenon-model` `tests/model_index.rs`
+  binary in between, plus this run's own +2 -- recomputed fresh via a
+  `grep -oE "^test result:.*" | awk` sum-pipeline and a manual
+  per-binary listing, both agreeing on **427**); `xenon-core` `lib` **123**
+  (up from 121, +2: `shape_line_solid_fill_none_for_a_gradient_outline_
+  despite_its_own_nested_schemeclr`, `shape_line_solid_fill_none_for_a_
+  pattern_outline`); `xenon-core`'s `tests/render_e2e.rs` **33** (up
+  from 32, +1: `real_world_gradient_stroked_outline_resolves_no_
+  fabricated_solid_color`); `xenon-model` **8** new
+  (`tests/model_index.rs`, the thirty-ninth run's own, not this run's);
+  every other crate's own per-binary count unchanged. `cargo fmt --check`
+  and `cargo clippy --workspace --all-targets -- -D warnings` both clean
+  on the fully combined tree.
 
 ## In flight
 - **Resolved since the thirty-first run's own snapshot above**: the
@@ -862,6 +915,128 @@
   gen_synthetic_pptx.ps1` are still present, untracked, and untouched —
   the same long-standing non-colliding concurrent instance's files every
   prior run's note has tracked.
+- **Fortieth run**: `git log --oneline -10`/`git status` at the start
+  showed `4a2d233` at HEAD (the thirty-ninth run's own `ModelIndex`
+  commit) with a clean tree apart from the usual pre-existing,
+  non-colliding `xenon-model/examples/validate_pptx.rs` +
+  `gen_synthetic_pptx.ps1`. A separate `xenon-model` instance's own work
+  (`src/index.rs`, `src/object_id.rs`, `tests/{lift_p0,model_index}.rs`)
+  appeared mid-run, entirely disjoint from this run's own `xenon-core`
+  files, no collision handling needed. This run's own scratch scans
+  (`scratch_ln_gradfill_scan.rs`, deleted before use in favor of a
+  PowerShell-based scan instead, and two small verification-only scratch
+  examples `scratch_ln_grad_check.rs`/`scratch_ln_grad_verify.rs`) were
+  written, run, and deleted before finishing. This run's own writeup
+  above documents a genuine third instance of the bug class the thirty-
+  fifth/thirty-eighth runs already found twice; per this session's own
+  standing instruction to keep looking, a future run should still check
+  the remaining fill-adjacent readers this run did *not* have time to
+  audit as carefully (e.g. `a:ln`'s own style-ref color path, `p:bgPr`'s
+  own already-fixed reader re-verified only by inspection this run, not
+  re-derived from scratch) before assuming the bug class is fully
+  exhausted.
+
+## Done (this iteration, 2026-07-29 fortieth run — a third instance of
+## the "whole-span/narrow-condition scan finds the wrong thing" bug
+## class, this time in `shape_line_solid_fill` (`p:spPr/a:ln`'s own
+## direct color reader) mistaking a gradient-stroked outline's own
+## nested gradient-stop color for the line's direct solid color)
+- **Collision-zone check, done first per this run's own briefing**: `git
+  status`/`git log --oneline -8` at the very start showed a clean tree
+  at `4a2d233` HEAD (the thirty-ninth run's own `ModelIndex` commit)
+  apart from the usual pre-existing, non-colliding `xenon-model/
+  examples/validate_pptx.rs` + `gen_synthetic_pptx.ps1`.
+- **What this run was asked to check, precisely**: the prior run's own
+  handoff asked whether `resolve_shape_line_color_full`/
+  `resolve_slide_strokes_with_chain` (the stroke/line-color category)
+  have the same "narrow condition instead of any-direct-property" gap
+  the fill/gradient category had twice already. Read both functions
+  before touching anything. `resolve_shape_line_color_full` itself
+  turned out fine on that exact axis (it already falls through to
+  style-ref correctly when `shape_line_solid_fill` returns `None`, and
+  a shape's `a:ln` fill choice not being `solidFill` is exactly a
+  legitimate "no direct line color" case, unlike the fill category's own
+  bug where a *different but real* direct fill should have blocked
+  inheritance) -- but reading `shape_line_solid_fill` itself surfaced a
+  **different, more direct** instance of the *sibling* bug family
+  (`bg_solid_fill`'s own original shape, a whole-span color scan
+  mistaking a descendant's color for the element's own direct one, not
+  the chain-inheritance shape the last two fixes were).
+- **The bug, precisely**: `shape_line_solid_fill` found `p:spPr`'s
+  `a:ln` entry, then called `color_ref_in` -- "find the first recognized
+  color tag (`schemeClr`/`srgbClr`/`sysClr`/`prstClr`) anywhere in this
+  text" -- on `a:ln`'s **entire** raw span. `a:ln`'s own
+  `EG_LineFillProperties` fill choice can genuinely be `a:gradFill` (a
+  gradient-stroked outline), whose own gradient stops
+  (`<a:gsLst><a:gs><a:schemeClr>...`) are real color elements nested
+  arbitrarily deep inside it. A shape with a gradient-stroked outline
+  and no `a:solidFill` anywhere therefore had its first gradient stop's
+  color mistaken for `a:ln`'s own direct solid line color -- fabricating
+  a flat stroke color for an outline this engine has never actually
+  supported painting (same posture as gradient/pattern-*filled*
+  interiors before their own tickets landed: correctly unresolved, not
+  approximated).
+- **Confirmed live and reachable, not just theoretical**: a real corpus
+  scan (PowerShell regex over every `ppt/{slides,slideLayouts,
+  slideMasters}` XML part in `Test_Examples/pptx`, `<a:ln...>...
+  </a:ln>` spans containing a nested `<a:gradFill`) found 63 raw hits
+  across many files; hand-inspecting several showed most were false
+  positives from the regex matching across unrelated *sibling*
+  `<a:ln w="..."/>` (self-closing, no children) and a later, unconnected
+  `</a:ln>` close tag inside `a:rPr` (text-run line properties, a
+  completely different context this function never reads) -- but
+  `lo_sd_tdf114848.pptx` slide1 has a genuine `p:spPr`-level `<a:ln>
+  <a:gradFill>...` case. Directly called `resolve_slide_scene_with_
+  theme` on that exact file/part *before* writing the fix and observed
+  the fabricated stroke color `9AB5E4` (matching `accent1`+`tint 66000`,
+  the gradient's own first stop, exactly as predicted) for a shape whose
+  only line-color-relevant content is that gradient -- proof the bug was
+  live, not just structurally possible.
+- `crates/xenon-core/src/theme.rs`: `shape_line_solid_fill` now finds
+  each `EG_LineFillProperties` candidate tag's (`solidFill`/`gradFill`/
+  `pattFill`/`noFill`) own position in the text and only proceeds to
+  extract a color when `solidFill` genuinely comes first (ECMA's own
+  fill-choice-is-the-first-child sequence) -- and scopes the
+  `color_ref_in` call to that `solidFill` element's own span specifically,
+  never the whole `a:ln`, mirroring `bg_solid_fill`'s own fix from the
+  twenty-sixth run exactly (same bug shape, applied to `a:ln` instead of
+  `p:bgPr`).
+- **Also checked, found already safe**: the theme's own `a:lnStyleLst`
+  entry reader, `find_ln_style_phclr_node` -- unlike `shape_line_solid_
+  fill`, it was built from the start using proper `RawTree` node-
+  structure child-matching (`ln_children.iter().find(|&&c| ... local_tag
+  == "solidFill")`), never a text scan, so it structurally cannot
+  mistake a nested descendant's color for the entry's own. Recorded so a
+  future run doesn't re-audit it from scratch.
+- **Tests** (`xenon-core` `lib`, +2):
+  `shape_line_solid_fill_none_for_a_gradient_outline_despite_its_own_
+  nested_schemeclr` (mirrors `bg_solid_fill_none_for_a_gradient_fill_
+  despite_its_own_nested_schemeclr`'s own name/shape exactly),
+  `shape_line_solid_fill_none_for_a_pattern_outline` (the `a:pattFill`
+  sibling case, same guard). Verified genuinely red-then-green:
+  temporarily reverted the fix (back to plain `color_ref_in(text)` on
+  the whole span), confirmed both new tests failed for the precise
+  expected reason (the panic messages show the fabricated `Some(FillRef
+  {...})` values in full, including the exact mined-from-the-gradient
+  `Tint(66000)` op), then restored and reconfirmed all green.
+  `render_e2e.rs` (+1): `real_world_gradient_stroked_outline_resolves_
+  no_fabricated_solid_color` (`lo_sd_tdf114848.pptx` slide1, the same
+  shape used for the live-reachability check above, asserting the shape
+  now resolves **no** stroke color entry at all rather than a specific
+  wrong one).
+- **Real-world verification**: `lo_sd_tdf114848.pptx` slide1 re-rendered
+  through the actual CLI before and after the fix -- all four visible
+  placeholder outlines now show the correct plain black hairline border;
+  before the fix, the gradient-stroked shape's outline rendered in a
+  fabricated flat blue-ish color instead.
+- **Verification**: `cargo test --workspace` — **427 passed / 0
+  failed**, full breakdown in `## Status` above; `cargo fmt`/`cargo fmt
+  --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+  both clean on the fully combined tree.
+- REQ: SPEC-05 (App K B.10/spec05.tex's own stroke-properties table,
+  the `a:ln` fill-choice grammar this reader implements); the same
+  precedent citation `bg_solid_fill`'s own twenty-sixth-run fix used for
+  the identical bug shape.
 
 ## Done (this iteration, 2026-07-29 thirty-ninth run — `ModelIndex`, a
 ## first and deliberately partial slice of the standing "arena/

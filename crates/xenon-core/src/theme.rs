@@ -808,9 +808,23 @@ pub struct StyleLineRef {
 /// [`color_ref_in`], same grammar as [`shape_solid_fill`]'s
 /// `a:solidFill` reading â€” `a:ln` is a distinct bag entry (`p:spPr`'s
 /// child, sibling to the shape's own top-level `a:solidFill`), never
-/// confused with it. `None` when there is no `a:ln` entry, or the `a:ln`
-/// has no recognized color child (e.g. `a:noFill`, or no fill element at
-/// all â€” both correctly unresolved, not a fabricated color).
+/// confused with it. `None` when there is no `a:ln` entry, `a:ln`'s own
+/// `EG_LineFillProperties` fill choice is not `a:solidFill` (`a:noFill`,
+/// or a real but unsupported `a:gradFill`/`a:pattFill` outline), or that
+/// `a:solidFill` has no recognized color child.
+///
+/// **Real-file-caught regression, the exact `bg_solid_fill` bug one
+/// level down**: `a:ln`'s fill choice can genuinely be `a:gradFill` (a
+/// gradient-stroked outline, real and reachable -- confirmed on
+/// `lo_sd_tdf114848.pptx` slide1) whose own gradient stops are real
+/// `a:schemeClr`/`a:srgbClr` elements nested arbitrarily deep inside
+/// `<a:gsLst><a:gs>...`. Calling [`color_ref_in`] on `a:ln`'s *whole*
+/// span (this function's first draft) found the gradient's first stop's
+/// color and mistook it for `a:ln`'s own direct solid color -- this
+/// function now finds each `EG_LineFillProperties` candidate tag's own
+/// position and only scans for a color when `a:solidFill` genuinely
+/// comes first (ECMA's own fill-choice-is-the-first-child sequence),
+/// scoped to that `a:solidFill`'s own span, never the whole `a:ln`.
 #[must_use]
 pub fn shape_line_solid_fill(sp_pr_bag: &UnknownBag) -> Option<FillRef> {
     let ln_bytes = sp_pr_bag
@@ -819,7 +833,14 @@ pub fn shape_line_solid_fill(sp_pr_bag: &UnknownBag) -> Option<FillRef> {
         .find(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()))
         .map(|e| e.bytes.as_slice())?;
     let text = std::str::from_utf8(ln_bytes).ok()?;
-    color_ref_in(text)
+    let solid_start = find_tag_start(text, "solidFill")?;
+    for other in ["gradFill", "pattFill", "noFill"] {
+        if find_tag_start(text, other).is_some_and(|p| p < solid_start) {
+            return None; // a:ln's real fill choice is not a:solidFill
+        }
+    }
+    let solid_end = find_tag_close(text, solid_start, "solidFill")?;
+    color_ref_in(&text[solid_start..solid_end])
 }
 
 /// Scan a shape's own `p:spPr` [`UnknownBag`] for its `a:ln` child and
@@ -3769,6 +3790,43 @@ mod tests {
         assert_eq!(shape_line_solid_fill(&UnknownBag::new()), None);
         let no_fill_bag = bag_with(br#"<a:ln><a:noFill/></a:ln>"#);
         assert_eq!(shape_line_solid_fill(&no_fill_bag), None);
+    }
+
+    /// Real-file-caught regression (`lo_sd_tdf114848.pptx` slide1): a
+    /// gradient-stroked outline's own gradient stops are real
+    /// `a:schemeClr`/`a:srgbClr` elements, nested arbitrarily deep inside
+    /// `a:gradFill`'s own `a:gsLst` -- a whole-`a:ln`-span color scan must
+    /// not mistake the gradient's first stop for `a:ln`'s own direct
+    /// color. The exact `bg_solid_fill_none_for_a_gradient_fill_despite_
+    /// its_own_nested_schemeclr` bug, one level down.
+    #[test]
+    fn shape_line_solid_fill_none_for_a_gradient_outline_despite_its_own_nested_schemeclr() {
+        let bag = bag_with(concat!(
+            r#"<a:ln><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:schemeClr val="accent1"><a:tint val="66000"/></a:schemeClr></a:gs>"#,
+            r#"<a:gs pos="100000"><a:schemeClr val="accent1"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="5400000"/></a:gradFill></a:ln>"#,
+        )
+        .as_bytes());
+        assert_eq!(
+            shape_line_solid_fill(&bag),
+            None,
+            "a gradient-stroked outline must not resolve as if it were a solid line color"
+        );
+    }
+
+    #[test]
+    fn shape_line_solid_fill_none_for_a_pattern_outline() {
+        let bag = bag_with(
+            concat!(
+                r#"<a:ln><a:pattFill prst="pct5">"#,
+                r#"<a:fgClr><a:schemeClr val="accent1"/></a:fgClr>"#,
+                r#"<a:bgClr><a:srgbClr val="FFFFFF"/></a:bgClr>"#,
+                r#"</a:pattFill></a:ln>"#,
+            )
+            .as_bytes(),
+        );
+        assert_eq!(shape_line_solid_fill(&bag), None);
     }
 
     #[test]

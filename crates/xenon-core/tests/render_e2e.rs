@@ -2289,6 +2289,57 @@ fn real_world_gradient_chain_inherits_a_placeholder_gradient_from_the_layout() {
     );
 }
 
+/// Real-file-caught regression: `Test_Examples/pptx/lo_sd_tdf114848.pptx`
+/// slide1 has a shape whose own `p:spPr/a:ln` fill choice is a real
+/// `a:gradFill` (a gradient-stroked outline, `a:path path="rect"` with
+/// three `accent1`-based stops -- hand-verified against the raw XML).
+/// Before this run, `shape_line_solid_fill`'s whole-`a:ln`-span
+/// `color_ref_in` scan mistook the gradient's own first stop
+/// (`accent1`+`tint 66000`+`satMod 160000`) for `a:ln`'s own direct
+/// solid color, resolving a fabricated flat stroke color for a shape
+/// whose real outline this engine doesn't support painting at all
+/// (gradient-stroked outlines are out of scope, same as gradient/
+/// pattern-filled shape interiors before their own tickets landed).
+/// This test pins the corrected behavior: the shape resolves **no**
+/// stroke color at all (`resolve_shape_line_color_full` correctly
+/// returns `None`), so it falls back to the raster layer's own default
+/// hairline-black outline rather than a phantom gradient-derived flat
+/// color.
+#[test]
+fn real_world_gradient_stroked_outline_resolves_no_fabricated_solid_color() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf114848.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| {
+            s.device_aabb()
+                == (
+                    1_371_600,
+                    3_886_200,
+                    1_371_600 + 6_400_800,
+                    3_886_200 + 1_752_600,
+                )
+        })
+        .expect("the gradient-stroked shape at its known raw-XML off/ext is geometry-resolved");
+    assert!(
+        !scene.strokes.iter().any(|(id, _)| *id == shape.id),
+        "a shape whose own a:ln fill is a:gradFill must resolve no stroke color at all, \
+         not a color mined from the gradient's own first stop: {:?}",
+        scene.strokes.iter().find(|(id, _)| *id == shape.id)
+    );
+}
+
 // ---------------------------------------------------------------------
 // p:bgRef's "1000-offset bgFillStyleLst" style-matrix indirection
 // (crate::theme::{bg_style_ref,bg_style_slot_phclr_ops,resolve_bg_full},
