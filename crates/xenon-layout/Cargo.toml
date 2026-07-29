@@ -21,6 +21,9 @@ unicode-script = { workspace = true }
 # intake 006 (docs/decisions/dep-intake-006-unicode-bidi.md): SPEC-04 LR-A9
 # step 2, UAX #9 BiDi paragraph-embedding-level resolution.
 unicode-bidi = { workspace = true }
+# intake 007 (docs/decisions/dep-intake-007-unicode-linebreak.md): SPEC-04
+# LR-A3 step 4, UAX #14 line-break-opportunity enumeration (LR-REQ-7a).
+unicode-linebreak = { workspace = true }
 
 [dev-dependencies]
 # Shared, purpose-built test-font corpus from the same project (fontations)

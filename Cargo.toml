@@ -68,3 +68,7 @@ unicode-script = "=0.5.8" # xenon-layout itemize::itemize_by_script
 # Default features (hardcoded-data + std): built-in Unicode-derived tables,
 # no external data-file loading at runtime.
 unicode-bidi = "=0.3.18" # xenon-layout bidi::itemize_by_bidi_level
+# intake 007 (docs/decisions/dep-intake-007-unicode-linebreak.md): UAX #14
+# line-break-opportunity enumeration (SPEC-04 LR-A3 step 4 / LR-REQ-7a).
+# #![no_std], no [features] table at all -- nothing to select.
+unicode-linebreak = "=0.1.5" # xenon-layout linebreak::enumerate_break_opportunities

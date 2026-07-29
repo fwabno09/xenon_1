@@ -21,6 +21,18 @@
 # Amended by dep-intake-006 (2026-07-29): unicode-bidi, a genuine new
 # crates.io fetch (direct xenon-layout dependency, zero transitive crates of
 # its own), for BiDi paragraph-embedding-level resolution (LR-A9 step 2).
+# Amended by dep-intake-007 (2026-07-29): unicode-linebreak, a genuine new
+# crates.io fetch (direct xenon-layout dependency, zero transitive crates of
+# its own, #![no_std]), for UAX #14 line-break-opportunity enumeration
+# (LR-A3 step 4 / LR-REQ-7a). Note: this is a *correction*, not just an
+# addition -- prior entries in this file and in docs/PROGRESS.md/
+# dep-intake-004/005/006's own "still open" notes had misattributed
+# LR-REQ-7a's UAX #14 line-breaking to `unicode-segmentation`; App K B.1's
+# own crate-manifest table (the authoritative mapping) assigns UAX #14 to
+# `unicode-linebreak` specifically ("Line break" row) and assigns
+# `unicode-segmentation` to the separate "Script, segmentation" /
+# itemization row instead. See dep-intake-007's own note for the full
+# correction.
 
 schema = 1
 
@@ -463,6 +475,17 @@ used_by = ["xenon-layout (bidi::itemize_by_bidi_level, LR-A9 step 2)"]
 features = ["default"] # default = hardcoded-data + std; both needed (see intake note)
 concern = "UAX #9 BiDi paragraph-embedding-level resolution (SPEC-04 LR-A9 step 2, LR-REQ-4/5); one unsafe block in the whole crate (Level::from_slice_unchecked, a documented repr(transparent) slice reinterpret, not itself called by this engine's own module); zero transitive dependencies of its own under this feature set"
 intake = "docs/decisions/dep-intake-006-unicode-bidi.md"
+
+[[dependency]]
+name = "unicode-linebreak"
+version = "0.1.5"
+checksum = "3b09c83c3c29d37506a3e260c08c03743a6bb66a9cd432c6934ab501a190571f"
+license = "Apache-2.0"
+kind = "direct"
+used_by = ["xenon-layout (linebreak::enumerate_break_opportunities, LR-A3 step 4 / LR-REQ-7a)"]
+features = [] # crate has no [features] table at all; #![no_std], nothing to select
+concern = "UAX #14 line-break-opportunity enumeration (SPEC-04 LR-A3 step 4, LR-REQ-7a; App K B.1's own 'Line break' row -- this crate, not unicode-segmentation, see the intake note's correction); zero unsafe code in the whole crate (grep-confirmed); zero transitive dependencies of its own"
+intake = "docs/decisions/dep-intake-007-unicode-linebreak.md"
 
 [[dependency]]
 name = "core_maths"

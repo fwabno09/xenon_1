@@ -1480,8 +1480,113 @@
   `unicode-segmentation` (UAX #14 line-breaking, LR-REQ-7a) remains the
   next "still pending" dependency intake on the text-pipeline track; LR-A4
   face resolution; LR-A3 steps 4-7 in full.
+  **Fifty-sixth run — a correction, then dependency intake 007**: before
+  starting, this run found that the wording directly above ("`unicode-
+  segmentation` (UAX #14 line-breaking, LR-REQ-7a)") and dep-intake-004/
+  005/006's own "still open" sections all misattribute LR-REQ-7a's UAX #14
+  line-breaking to `unicode-segmentation`. App K B.1's own crate-manifest
+  table has two separate rows — "BiDi -> unicode-bidi (UAX #9)", "Line
+  break -> unicode-linebreak (UAX #14)", "Script, segmentation ->
+  unicode-script, unicode-segmentation (itemization, B.8)" — and
+  `docs/dependency-intake.md`'s own "Intake-approved candidate set" list
+  had in fact always named both `unicode-linebreak` and
+  `unicode-segmentation` separately; only the running prose summaries (this
+  file, and each fonts/script/bidi intake note's own "still open" line)
+  repeatedly conflated the two. `unicode-linebreak` is the crate LR-REQ-7a
+  actually needs; `unicode-segmentation` is for the different "Script,
+  segmentation" itemization row and remains genuinely unadded for its own
+  reason. This round adds `unicode-linebreak 0.1.5` as a direct
+  `xenon-layout` dependency (a genuine new crates.io fetch, zero transitive
+  dependencies of its own, `#![no_std]`, zero unsafe code, no `[features]`
+  table at all — see `docs/decisions/dep-intake-007-unicode-linebreak.md`)
+  and lands `xenon_layout::linebreak::enumerate_break_opportunities` —
+  LR-A3 step 4's first clause, "Enumerate break opportunities (UAX #14
+  classes...)": given a `&str`, enumerate every UAX #14 break opportunity
+  (byte offset + `Mandatory`/`Allowed`), delegating the crate's own
+  default-tailored pair-table algorithm entirely. A genuinely useful
+  finding, empirically confirmed rather than assumed: the bare algorithm
+  already resolves a real slice of spec16.tex's own kinsoku-set requirement
+  for free, because Unicode's own `Line_Break` property already classifies
+  most of that JIS-derived common set correctly (e.g. `"「こんにちは」"`
+  produces no break opportunity either right after the opening quote or
+  right before the closing one, with zero extra code) — proven by two
+  dedicated tests, not merely claimed. What remains genuinely open, and
+  deliberately not attempted this round (real, separate scope, same
+  incremental-slice discipline BiDi's own L1-L4 deferral followed):
+  spec16.tex's own *additional* tailoring on top of the bare algorithm (the
+  small-kana/iteration-mark/prolonged-sound-mark exceptions, extra ASCII
+  forms, the oshidashi/oikomi "declared unsupported" diagnostic); LR-A3
+  steps 5-7 (greedy fill, justification, tabs, vertical stacking) that
+  would actually consume these break opportunities; mapping these byte
+  offsets through glyph cluster indices (B.8's own pipeline step 5); and
+  joining this module's output with the already-landed script+BiDi run set
+  (`crate::runs::itemize_text_runs`) into one final structure. **Not wired
+  into any render entry point** — same posture every other text-pipeline
+  primitive here carries. **Tests**: 8 new, all in
+  `xenon_layout::linebreak`'s own inline test module, every expected value
+  empirically probed against the real crate first (a scratch,
+  deleted-after-use example, `crates/xenon-layout/examples/
+  scratch_linebreak_probe.rs`) rather than assumed. Genuinely red-then-
+  green: temporarily swapped the `Mandatory`/`Allowed` mapping in
+  `enumerate_break_opportunities`, reran `cargo test -p xenon-layout --lib
+  linebreak::` — exactly the 5 tests whose assertions distinguish break
+  *kind* failed for the exact predicted reason (kinds swapped in the
+  printed `left`/`right`), while the other 3 (which only assert *whether*
+  a break exists at a given offset, never its kind) correctly stayed green
+  throughout; reverted and reconfirmed all 8 green. `cargo test
+  --workspace`: independently re-derived at a bare `4bbeeb8` baseline (this
+  run's own diff not yet applied) — **518** passed / 0 failed (both the
+  aggregate `test result:` sum and a raw `grep -c '\.\.\. ok$'` agreeing,
+  zero `SKIPPED:` lines — the real `Test_Examples/` corpus is present on
+  this machine), exactly matching this file's own committed baseline; then
+  with this round's own changes in place — **526** passed (+8, all in
+  `xenon_layout::linebreak`) / 0 failed, again both counts agreeing, again
+  zero `SKIPPED:` lines. `cargo fmt --check` clean; `cargo clippy
+  --workspace --all-targets -- -D warnings` clean; `layer_check.rs`'s
+  `layer_dag_matches_arch_req_1` reconfirmed green (only an external-crate
+  edge added, `xenon-layout -> unicode-linebreak`, never an internal
+  `xenon-*` one — `cargo tree -p xenon-layout` confirms the crate is a
+  genuine leaf node, zero transitive dependencies of its own). The real CLI
+  was re-run as a non-regression sanity check (`xenon render
+  Test_Examples/pptx/lo_oox_Scene3d_pureImage.pptx --slide 1`, 3976-byte
+  PNG, byte-identical to the fifty-fifth run's own citation of the same
+  file) — this change does not itself touch any render path, so this is a
+  non-regression check only. Still open: `unicode-segmentation`
+  (itemization/grapheme boundaries, its own genuinely different "still
+  pending" reason, not to be conflated with line-breaking again); LR-A4
+  face resolution; LR-A3 steps 5-7 in full; the spec16.tex kinsoku-set
+  additions named above.
 
 ## In flight
+- **Fifty-sixth run**: `git log --oneline -20`/`git status` at the very
+  start showed `4bbeeb8` at HEAD (the fifty-fifth run's own commit) with a
+  clean tracked tree — only the same long-standing non-colliding untracked
+  files (`Test_Examples/`, `Xenon-Design-Decisions(1) (1).pdf`,
+  `Xenon-Specifications-and-Plan-v1.0-tex.zip`, `crates/xenon-model/
+  examples/`, `tools/gen_synthetic_pptx.ps1`, `xenon-specs-v1.9 (1).zip`)
+  many prior runs have already noted. No concurrent instance's files were
+  ever dirty at any point this run (re-checked again immediately before
+  this run's own commit). This run's own briefing named four candidates:
+  the `unicode-segmentation` intake for "UAX #14 line-breaking, LR-REQ-7a";
+  the typed `Presentation`/`Slide` object graph; the arena-backed
+  `ShapeTree` (DM-REQ-20a/b); and `p:clrMapOvr` fill/stroke wiring in
+  `theme.rs` (flagged as a recurring collision zone). Before picking,
+  cross-checked the first candidate's own crate name against App K B.1's
+  crate-manifest table directly (`appendix/appK-body.tex` lines 19-21) and
+  found it names `unicode-linebreak` for UAX #14, not `unicode-segmentation`
+  (a separate row, for itemization) — a real, repeated mislabeling this
+  file and three prior intake notes all carried (see this run's own
+  `## Status` entry above for the full correction). Picked the corrected
+  target (`unicode-linebreak` intake + LR-A3 step 4's break-opportunity
+  enumeration) as the most concretely-scoped candidate once corrected — the
+  other three were re-confirmed but not investigated further: the object-
+  graph/`ShapeTree` items are the same "too large for one iteration" items
+  many prior runs' own notes have already re-confirmed; `theme.rs` was not
+  touched at all this run (a `git diff --stat` was never even needed since
+  this run's own work never touched that file), so its own collision-zone
+  status was neither re-confirmed nor disturbed. `git status` reconfirmed
+  clean immediately before committing; no concurrent instance's files were
+  dirty at any point this run.
 - **Fifty-fifth run**: `git log --oneline -20`/`git status` at the very
   start showed `cc05a1c` at HEAD (the fifty-fourth run's own commit) with a
   clean tracked tree — only the same long-standing non-colliding untracked
@@ -2017,6 +2122,101 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-29 fifty-sixth run — dependency intake
+## 007: unicode-linebreak + `xenon_layout::linebreak::
+## enumerate_break_opportunities` (SPEC-04 LR-A3 step 4, LR-REQ-7a);
+## corrected a standing unicode-segmentation/unicode-linebreak
+## mislabeling carried by this file and three prior intake notes)
+- `unicode-linebreak 0.1.5` accepted as a direct `xenon-layout` dependency
+  (App K B.1's own "Line break" row; a genuine new crates.io fetch, zero
+  transitive dependencies of its own, `#![no_std]`, zero unsafe code
+  grep-confirmed, no `[features]` table at all) —
+  `docs/decisions/dep-intake-007-unicode-linebreak.md`,
+  `docs/dependency-intake.md`'s round-7 status note,
+  `specs/dependencies-v0.1.toml`, root `Cargo.toml`'s
+  `[workspace.dependencies]`, `crates/xenon-layout/Cargo.toml`.
+- **The correction** (see this run's own `## Status`/`## In flight` entries
+  above for the full account): before scoping this round's work, App K
+  B.1's crate-manifest table (`appendix/appK-body.tex` lines 19-21) was
+  read directly and found to assign UAX #14 line-breaking to
+  `unicode-linebreak` specifically, a row separate from "Script,
+  segmentation -> unicode-script, unicode-segmentation (itemization)" —
+  contradicting this file's own standing prose (fifty-third through
+  fifty-fifth runs' entries) and dep-intake-004/005/006's own "still open"
+  sections, all of which had named `unicode-segmentation` as the crate
+  LR-REQ-7a needs. `docs/dependency-intake.md`'s own master "Intake-
+  approved candidate set" list was never wrong (it always named both
+  crates separately); only the running summaries repeatedly conflated
+  them. This round adds the crate the spec actually calls for; the past
+  decision notes (004/005/006) are left untouched as an honest historical
+  record (the same "don't rewrite history" posture this project's own
+  commit-message discipline follows) — the correction lives in
+  dep-intake-007's own note and this file's own entries instead.
+- New module `crates/xenon-layout/src/linebreak.rs`: `BreakOpportunity`
+  (a local two-variant mirror of `unicode_linebreak`'s own enum, not
+  leaked through this engine's public API — the same discipline
+  `xenon_raster::backend`'s `LineCap`/`LineJoin` established for
+  `tiny_skia`'s equivalents), `LineBreakOpportunity`,
+  `enumerate_break_opportunities`. Delegates the crate's own full
+  default-tailored UAX #14 pair-table algorithm; does not attempt
+  spec16.tex's own additional kinsoku tailoring (small-kana/iteration-mark/
+  prolonged-sound-mark exceptions, extra ASCII forms, oshidashi/oikomi),
+  LR-A3 steps 5-7, or joining these break opportunities with the
+  already-landed script+BiDi run set — all flagged as open, real, separate
+  scope in the module's own doc comment and the intake note.
+- A genuine, empirically-verified finding, not merely claimed: the bare
+  UAX #14 algorithm already resolves a real slice of spec16.tex's own
+  kinsoku-set requirement for free (Unicode's own `Line_Break` property
+  already classifies most of that JIS-derived common set correctly) —
+  `"「こんにちは」"` produces no break opportunity either right after the
+  opening quote or right before the closing one, proven by two dedicated
+  tests (`a_cjk_closing_quote_forbids_the_break_immediately_before_it`,
+  `a_cjk_opening_quote_forbids_the_break_immediately_after_it`), not just
+  asserted in prose.
+- **Tests**: 8 new, `xenon_layout::linebreak`'s own inline `#[cfg(test)]`
+  module, every expected value empirically probed against the real crate
+  first via a scratch, deleted-after-use example
+  (`crates/xenon-layout/examples/scratch_linebreak_probe.rs`, not
+  committed). Genuinely red-then-green: temporarily swapped the
+  `Mandatory`/`Allowed` mapping inside `enumerate_break_opportunities`,
+  reran `cargo test -p xenon-layout --lib linebreak::` — exactly the 5
+  tests whose assertions distinguish break *kind* failed for the exact
+  predicted reason (kinds swapped in the printed `left`/`right`), while
+  the other 3 (which only assert whether a break exists at a given offset,
+  never its kind) correctly stayed green throughout; reverted to the
+  correct mapping and reconfirmed all 8 green.
+- `cargo test --workspace`: independently re-derived at a bare `4bbeeb8`
+  baseline (this run's own diff not yet applied) — **518** passed / 0
+  failed, two independent counts (the aggregate `test result:` sum and a
+  raw `grep -c '\.\.\. ok$'`, both agreeing), 0 `SKIPPED:` lines (the real
+  `Test_Examples/` corpus is present on this machine, so every
+  corpus-gated test genuinely executed) — exactly matching this file's own
+  committed baseline; then with this run's own changes in place: **526**
+  passed (+8, all in `xenon_layout::linebreak`) / 0 failed, again both
+  counting methods agreeing, again 0 `SKIPPED:` lines. `cargo fmt --check`
+  clean. `cargo clippy --workspace --all-targets -- -D warnings` clean.
+  `layer_check.rs`'s `layer_dag_matches_arch_req_1` reconfirmed green —
+  only an external-crate edge added (`xenon-layout -> unicode-linebreak`),
+  never an internal `xenon-*` edge; `cargo tree -p xenon-layout` confirms
+  the crate pulls in zero further transitive crates of its own. The real
+  CLI was re-run as a non-regression sanity check (`xenon render
+  Test_Examples/pptx/lo_oox_Scene3d_pureImage.pptx --slide 1`): 3976-byte
+  PNG, byte-identical to the fifty-fifth run's own citation of the same
+  file/slide — this round does not itself touch any render path, so this
+  is a non-regression check only, not evidence of new rendering
+  capability (there is none yet to show).
+- Deferred, explicitly not attempted this round: `unicode-segmentation`
+  itself (itemization/grapheme boundaries, its own genuinely different
+  "still pending" reason — not to be conflated with line-breaking again);
+  spec16.tex's own additional kinsoku tailoring; LR-A4 face resolution
+  (still blocked on the deferred font-bundling decision); LR-A3 steps 5-7
+  in full (greedy fill, justification, tabs, vertical stacking); the typed
+  `Presentation`/`Slide` object graph and arena-backed `ShapeTree`
+  (DM-REQ-20a/b, re-confirmed too large for one iteration, not
+  investigated further this round); `p:clrMapOvr` fill/stroke wiring in
+  `theme.rs` (not touched this round, collision-zone status neither
+  re-confirmed nor disturbed).
 
 ## Done (this iteration, 2026-07-29 fifty-fifth run — SPEC-04 LR-A3 step 2's
 ## script+BiDi run join (`xenon_layout::runs::itemize_text_runs`,

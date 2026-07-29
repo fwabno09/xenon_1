@@ -29,11 +29,18 @@
 //! first-strong heuristic) plus its text split into maximal same-level
 //! runs. [`runs::itemize_text_runs`] now joins script and BiDi itemization
 //! into the one combined run set LR-A3 step 2 actually specifies (the
-//! common refinement of both inputs' own boundaries). LR-A4 face-resolution
-//! joins into the same run boundaries remain open (needs the still-deferred
-//! font-bundling decision); so does actual BiDi visual reordering (UAX #9
-//! L1-L4 — LR-A3 step 4's own later "reorder per line" step, which needs
-//! real line boxes to reorder within).
+//! common refinement of both inputs' own boundaries). UAX #14 line-break-
+//! opportunity enumeration (LR-A3 step 4's first clause, LR-REQ-7a — see
+//! [`linebreak`]) landed with dep-intake-007: this already resolves most of
+//! spec16.tex's own JIS-derived kinsoku set for free (Unicode's own
+//! `Line_Break` property already classifies most of it correctly), but not
+//! that spec's own *additional* tailoring on top of the bare algorithm
+//! (still open). LR-A4 face-resolution joins into the run boundaries remain
+//! open (needs the still-deferred font-bundling decision); so does actual
+//! BiDi visual reordering (UAX #9 L1-L4 — LR-A3 step 4's own later "reorder
+//! per line" step, which needs real line boxes to reorder within) and LR-A3
+//! steps 5-7 (greedy fill, justification, tabs, vertical stacking) in
+//! general, all still entirely unimplemented.
 #![forbid(unsafe_code)]
 
 pub mod affine;
@@ -41,6 +48,7 @@ pub mod bidi;
 pub mod color;
 pub mod geometry;
 pub mod itemize;
+pub mod linebreak;
 pub mod math;
 pub mod placeholder;
 pub mod runs;

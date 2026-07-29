@@ -45,6 +45,24 @@
 > `docs/decisions/dep-intake-006-unicode-bidi.md`. Zero new transitive
 > dependencies (`unicode-bidi` is a leaf node under its default feature
 > set).
+>
+> Status note (2026-07-29, round 7 executed): intake 007 accepted
+> unicode-linebreak 0.1.5 (xenon-layout, direct — a genuine new crates.io
+> fetch, zero transitive dependencies of its own, `#![no_std]`) for
+> `linebreak::enumerate_break_opportunities` (SPEC-04 LR-A3 step 4's own
+> "Enumerate break opportunities (UAX #14 classes...)" clause, LR-REQ-7a);
+> see `docs/decisions/dep-intake-007-unicode-linebreak.md`. **This intake
+> also corrects a standing mislabeling**: rounds 4-6's own "still open"
+> notes (and several `docs/PROGRESS.md` entries) had named
+> `unicode-segmentation` as the crate needed for "LR-REQ-7a's UAX #14
+> line-breaking" — but App K B.1's own crate-manifest table assigns UAX #14
+> to a distinct row, `unicode-linebreak`, and assigns `unicode-segmentation`
+> to the separate "Script, segmentation" / itemization row (grapheme/word
+> boundaries feeding B.8's own itemization step, not line-breaking at all).
+> `unicode-linebreak` is the crate this round actually adds;
+> `unicode-segmentation` remains on the "still pending" list below for its
+> own, different reason (itemization, not line-breaking) — see the intake
+> note's own "Scope" section for the full correction.
 
 ## The rule
 
