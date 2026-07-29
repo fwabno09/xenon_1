@@ -24,8 +24,8 @@ use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_E
 use crate::shape_kind::slide_path_kinds;
 use crate::theme::{
     read_clr_map, read_color_scheme, resolve_slide_background, resolve_slide_fills_with_chain,
-    resolve_slide_gradient_fills, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
-    resolve_slide_strokes_with_chain,
+    resolve_slide_gradient_fills_with_chain, resolve_slide_stroke_styles,
+    resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -324,16 +324,17 @@ pub struct SlideSceneWithFills {
     /// all — direct `srgbClr`/`prstClr` backgrounds still resolve even
     /// without a theme; only `schemeClr` ones need one).
     pub background: ResolvedColor,
-    /// `(shape id, resolved linear gradient)` for every shape whose own
-    /// direct `p:spPr/a:gradFill`/`a:lin` resolved
-    /// ([`crate::theme::resolve_slide_gradient_fills`] — direct
-    /// properties only, no `p:style/a:fillRef` pointing at a gradient
-    /// style-list slot yet, same incremental order every other category
-    /// followed). Each entry's stop list is already densified
-    /// ([`densify_gradient_stops`], [`GRADIENT_LUT_STEPS`] samples) and
-    /// converted to straight [`Rgba8`] — the raster backend receives
-    /// already-correct discrete samples, never authored stops directly.
-    /// Mutually exclusive with [`Self::fills`] per shape.
+    /// `(shape id, resolved linear gradient)` for every shape that
+    /// resolves one: direct `p:spPr/a:gradFill`/`a:lin`, a `p:style/
+    /// a:fillRef` pointing at a `gradFill` style-list slot, or (absent
+    /// both) inherited from the matching layout/master placeholder's own
+    /// gradient ([`crate::theme::resolve_slide_gradient_fills_with_chain`]
+    /// — the fill category's own chain-inheritance sibling). Each entry's
+    /// stop list is already densified ([`densify_gradient_stops`],
+    /// [`GRADIENT_LUT_STEPS`] samples) and converted to straight
+    /// [`Rgba8`] — the raster backend receives already-correct discrete
+    /// samples, never authored stops directly. Mutually exclusive with
+    /// [`Self::fills`] per shape.
     pub gradients: Vec<(ObjectId, LinearGradient)>,
 }
 
@@ -467,15 +468,25 @@ pub fn resolve_slide_scene_with_theme(
     let background =
         resolve_slide_background(tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme);
 
-    // Direct a:gradFill or a p:style/a:fillRef pointing at a gradFill
-    // style-list slot; reuses the already-computed total-with-defaults
-    // `clr_map`/`scheme` above, but genuinely needs a real theme tree for
-    // the style-ref half (unlike `clr_map`/`scheme`, `theme_raw` has no
+    // Direct a:gradFill, a p:style/a:fillRef pointing at a gradFill
+    // style-list slot, or (absent both) the matching layout/master
+    // placeholder's own gradient; reuses the already-computed
+    // total-with-defaults `clr_map`/`scheme` above, but genuinely needs a
+    // real theme tree (unlike `clr_map`/`scheme`, `theme_raw` has no
     // meaningful empty default to fall back to) -- an unresolvable theme
     // degrades to no gradients resolved, same as `fills`' own
     // best-effort posture, not an error.
     let gradients: Vec<(ObjectId, LinearGradient)> = theme_raw
-        .map(|theme_tree| resolve_slide_gradient_fills(&lifted.tree, theme_tree, &clr_map, &scheme))
+        .map(|theme_tree| {
+            resolve_slide_gradient_fills_with_chain(
+                &lifted.tree,
+                layout_tree.as_ref(),
+                master_tree.as_ref(),
+                theme_tree,
+                &clr_map,
+                &scheme,
+            )
+        })
         .unwrap_or_default()
         .into_iter()
         .map(|(id, grad)| {

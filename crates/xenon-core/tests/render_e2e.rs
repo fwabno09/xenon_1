@@ -2209,6 +2209,86 @@ fn real_world_style_ref_gradient_resolves_through_the_phclr_slot_with_composed_o
     );
 }
 
+/// `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide4's "Titel 1" title
+/// placeholder: `<p:spPr/>` is empty (hand-verified against the raw XML
+/// -- no direct fill of any kind), but its matching `slideLayout4.xml`
+/// title placeholder has a direct 3-stop `a:gradFill` (`accent6` +
+/// `lumMod`/`lumOff`/`shade`/`satMod` ops, `ang=5400000`). This is
+/// `resolve_slide_gradient_fills_with_chain`'s own genuine inheritance
+/// path (not the direct or style-ref path both already covered above) --
+/// the same real file also incidentally caught a real bug in this exact
+/// chain logic during development (a *different* shape on this same
+/// slide, "Inhaltsplatzhalter 2"/"3", has an empty `p:spPr` too but
+/// their own matching layout placeholders have no fill either, so they
+/// correctly resolve nothing; the bug this test's own existence guards
+/// against was a shape with a direct *unsupported* fill of its own, e.g.
+/// `a:blipFill`, incorrectly inheriting anyway -- see
+/// `poi_backgrounds.pptx` slide3's own case, not reachable from this
+/// file, hence the separate unit tests in `theme.rs` for that exact
+/// scenario).
+#[test]
+fn real_world_gradient_chain_inherits_a_placeholder_gradient_from_the_layout() {
+    use xenon_layout::color::apply_color_transforms;
+    use xenon_layout::color::ColorTransformOp;
+
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf114848.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide4 = names
+        .iter()
+        .find(|n| n.ends_with("slide4.xml"))
+        .expect("slide4 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide4).expect("resolves");
+    // The title placeholder's own device geometry (its p:ph inherits its
+    // xfrm from the layout too, same LR-A1 step 3 machinery already
+    // proven for geometry) -- found by angle rather than an assumed
+    // index, since this slide has several placeholders and only the
+    // title one resolves a gradient.
+    let (_, grad) = scene
+        .gradients
+        .iter()
+        .find(|(_, g)| g.angle_60000ths == 5_400_000)
+        .expect("the title placeholder inherits the layout's own gradient");
+    assert_eq!(
+        grad.stops.len(),
+        65,
+        "densified, GRADIENT_LUT_STEPS + 1 samples"
+    );
+
+    let accent6 = (0xF7, 0x96, 0x46);
+    let expected_first = apply_color_transforms(
+        accent6,
+        &[
+            ColorTransformOp::LumMod(40_000),
+            ColorTransformOp::LumOff(60_000),
+            ColorTransformOp::Shade(30_000),
+            ColorTransformOp::SatMod(115_000),
+        ],
+    );
+    let expected_last = apply_color_transforms(
+        accent6,
+        &[
+            ColorTransformOp::LumMod(40_000),
+            ColorTransformOp::LumOff(60_000),
+            ColorTransformOp::Shade(100_000),
+            ColorTransformOp::SatMod(115_000),
+        ],
+    );
+    let first = grad.stops.first().expect("non-empty");
+    let last = grad.stops.last().expect("non-empty");
+    assert_eq!(
+        (first.color.r, first.color.g, first.color.b),
+        (expected_first.r, expected_first.g, expected_first.b)
+    );
+    assert_eq!(
+        (last.color.r, last.color.g, last.color.b),
+        (expected_last.r, expected_last.g, expected_last.b)
+    );
+}
+
 // ---------------------------------------------------------------------
 // p:bgRef's "1000-offset bgFillStyleLst" style-matrix indirection
 // (crate::theme::{bg_style_ref,bg_style_slot_phclr_ops,resolve_bg_full},

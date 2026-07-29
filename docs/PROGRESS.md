@@ -635,6 +635,63 @@
   identical PNG output both times (SHA-256 verified equal for the first),
   confirming no regression on real files where `clrMapOvr` is present but
   — per the corpus scan — inert.
+  **Thirty-eighth run**: a shape's gradient now also **inherits** through
+  the placeholder chain (`crate::theme::resolve_slide_gradient_fills_
+  with_chain`, `resolve_slide_fills_with_chain`'s own gradient-category
+  sibling, same LR-A1 step 3 rule) — a `p:ph` shape with no gradient of
+  its own (direct, or style-ref) now resolves its matching layout, then
+  master, placeholder's own gradient instead of staying unfilled, closing
+  the same fill/style-ref maturity gap the twenty-fifth/thirty-fifth runs
+  already closed for solid fills. **A second real correctness bug was
+  found and fixed while verifying this against real files, one level up
+  from the thirty-fifth run's own fix**: a real corpus scan comparing
+  gradient-hit counts before/after wiring the chain resolver in found the
+  total *dropped* unexpectedly on `poi_backgrounds.pptx` slide3, tracing
+  to "Content Placeholder 2" — a shape with a direct `a:blipFill` (a
+  picture tile fill this engine doesn't resolve a color from) and a
+  `p:ph` link whose matching layout placeholder has its own real
+  `a:gradFill`. `resolve_shape_gradient_fill_full` itself correctly
+  returned `None` (no gradient of its own, direct or style-ref — the
+  thirty-fifth run's own `shape_has_any_direct_fill` guard did its job),
+  but the *chain-level* `.or_else` fallback in `collect_gradient_fills_
+  with_chain` only checked "did the full resolver return `None`", not
+  "does this shape have any direct fill of its own" — so it incorrectly
+  inherited the layout's gradient anyway. The pre-existing (many-runs-
+  old) `collect_fills_with_chain` had the *identical* shape, confirmed
+  by deliberately checking for it per this run's own standing
+  instruction to look for the same bug class elsewhere. Both fixed with
+  the same `shape_has_any_direct_fill` guard, applied one level up at
+  the inheritance step this time (not just the style-ref fallback
+  inside the resolver). Verified genuinely red-then-green: temporarily
+  neutralized both guards, confirmed the two new regression tests fail
+  for the expected reason (an inherited color/gradient present when it
+  should be empty), then restored and reconfirmed green. Proven on real
+  found files: `poi_backgrounds.pptx` slide3 re-rendered through the CLI
+  before/after, "Content Placeholder 2" now correctly stays unfilled
+  instead of showing a phantom gradient; `lo_sd_tdf114848.pptx` slide4's
+  title placeholder (empty `p:spPr`, genuinely no fill of its own) is a
+  clean real-world proof of the *positive* inheritance case, composed
+  stop colors pinned against `apply_color_transforms` directly. `cargo
+  test --workspace` — **415 passed / 0 failed** (up from 407, +8),
+  confirmed via two independent counting methods (a `grep -oE "^test
+  result:.*" | awk` sum-pipeline and a manual per-binary listing, both
+  agreeing); `xenon-core` `lib` **121** (up from 114, +7:
+  `resolve_slide_gradient_fills_with_chain_inherits_a_placeholder_
+  gradient_from_the_layout`, `resolve_slide_gradient_fills_with_chain_
+  prefers_the_shapes_own_gradient_over_inherited`,
+  `resolve_slide_gradient_fills_with_chain_falls_through_to_master_when_
+  the_layout_placeholder_has_no_gradient`, `resolve_slide_gradient_
+  fills_with_chain_does_not_fabricate_a_gradient_for_non_placeholder_
+  shapes`, `resolve_slide_gradient_fills_with_chain_descends_into_
+  groups`, plus the two bugfix regression tests `resolve_slide_
+  gradient_fills_with_chain_a_direct_unsupported_fill_suppresses_
+  inheritance` and `resolve_slide_fills_with_chain_a_direct_unsupported_
+  fill_suppresses_inheritance`); `xenon-core`'s `tests/render_e2e.rs`
+  **32** (up from 31, +1: `real_world_gradient_chain_inherits_a_
+  placeholder_gradient_from_the_layout`); every other crate's own
+  per-binary count unchanged. `cargo fmt --check` and `cargo clippy
+  --workspace --all-targets -- -D warnings` both clean on the fully
+  combined tree.
 
 ## In flight
 - **Resolved since the thirty-first run's own snapshot above**: the
@@ -738,6 +795,143 @@
   inspection directories (repo root, never tracked) were written, run,
   and deleted before finishing, same disposal discipline every prior
   scratch scan in this file has followed.
+- **Thirty-eighth run**: `git log --oneline -8`/`git status` matched the
+  thirty-seventh run's own committed state (`c93651c` at HEAD) at the
+  start, mid-run, and again immediately before committing -- no other
+  instance's tracked files were ever dirty at any point this run. The
+  same long-standing non-colliding concurrent instance's own untracked
+  files (`crates/xenon-model/examples/validate_pptx.rs`, `tools/
+  gen_synthetic_pptx.ps1`) are still present, untouched. This run's own
+  three scratch scan/probe examples (`scratch_gradchain_scan.rs`,
+  `scratch_gradchain_id.rs`, under `crates/xenon-core/examples/`) were
+  written, run, and deleted before finishing, same disposal discipline
+  every prior scratch scan in this file has followed. One self-inflicted
+  near-miss, caught and recovered before it mattered: a shell one-liner
+  meant to back up `theme.rs` before a deliberate temporary revert (for
+  the red-then-green verification below) used a `cp ... || cp ...`
+  fallback chain where the *first* branch silently succeeded (writing to
+  `/tmp`, which resolves under this environment's Git-Bash layer) rather
+  than falling through to the intended `.bak`-suffixed sibling in the
+  repo -- a subsequent `mv` of the never-created `.bak` file then
+  deleted the working `theme.rs` outright. Recovered immediately via the
+  actual `/tmp` copy (never lost, just not where expected) and
+  reconfirmed via `git diff --stat` that the restored file was purely
+  additive versus HEAD (zero deletions) before proceeding -- flagged
+  here as a concrete reminder that shell fallback chains deserve the
+  same scrutiny as the code changes themselves, not because it caused
+  any actual data loss.
+
+## Done (this iteration, 2026-07-29 thirty-eighth run — gradient
+## placeholder-chain inheritance (`resolve_slide_gradient_fills_with_
+## chain`), the fill category's own LR-A1 step 3 sibling; plus a second
+## real correctness bug found and fixed in the same "narrow condition
+## instead of any-direct-fill" class as the thirty-fifth run's own,
+## this time one level up at the chain-inheritance step, in both the
+## new gradient chain resolver and the pre-existing solid-fill one)
+- **Collision-zone check, done first per this run's own briefing**: `git
+  status`/`git log --oneline -8` at the very start showed `c93651c` at
+  HEAD (the thirty-seventh run's own `p:clrMapOvr` commit) with a clean
+  tree apart from the usual pre-existing, non-colliding `xenon-model/
+  examples/validate_pptx.rs` + `gen_synthetic_pptx.ps1`.
+- **Target selection**: re-checked the two candidates the prior handoff
+  named (`a:pattFill` pattern fills, `a:path` radial gradients) against
+  `specs/*.tex` directly before picking either. `a:pattFill`: zero
+  mentions anywhere of `pattFill`/`prstPatt`/`fgClr`/`bgClr` in any spec
+  source (confirmed by grep) -- the *only* pattern-fill-adjacent text in
+  the whole spec suite is a single fallback-behavior table row ("Pattern
+  fill unsupported tile mode -> nearest supported + diagnostic"), with
+  no enumeration of ECMA's ~48 named presets, no tile geometry, nothing
+  to implement against without vendoring or inventing content -- the
+  same class of blocker as `presetShapeDefinitions.xml` (already
+  standing-blocked on a human network/licence sanction), worse even than
+  `a:path` radial gradients (which at least get named in spec05.tex's
+  own Paint-type enum). Both deferred again, explicitly, rather than
+  picking either. Instead picked gradient placeholder-chain inheritance:
+  well-grounded (the *exact* LR-A1 step 3 mechanism already proven twice
+  for solid fills/stroke color, `resolve_slide_fills_with_chain`/
+  `resolve_slide_strokes_with_chain`), zero new spec content needed, and
+  a real remaining gap (`resolve_slide_gradient_fills` had no chain
+  variant at all before this run).
+- `crates/xenon-core/src/theme.rs`: new `resolve_slide_gradient_fills_
+  with_chain`/`collect_gradient_fills_with_chain`, built by mirroring
+  `resolve_slide_fills_with_chain`/`collect_fills_with_chain` field-for-
+  field (own gradient first via `resolve_shape_gradient_fill_full`,
+  `.or_else` placeholder lookup via `xenon_layout::placeholder::
+  resolve_placeholder_property` on a miss). `crates/xenon-core/src/
+  render.rs`'s gradient-building block now calls the chain variant
+  (passing `layout_tree`/`master_tree`, already in scope from the
+  fill/stroke categories' own wiring) instead of the non-chain one --
+  the same "extend the actual wiring in place" upgrade the fill category
+  itself got in its own seventeenth run.
+- **The bug, found during real-corpus verification, not a pre-planned
+  test case**: comparing a before/after gradient-hit corpus scan while
+  verifying the new chain resolver, the total count dropped on
+  `poi_backgrounds.pptx` slide3 where it should only ever have grown (a
+  chain resolver is purely additive over its own non-chain base). Traced
+  to "Content Placeholder 2": a direct `<a:blipFill>` on its own
+  `p:spPr` (a picture tile fill this engine doesn't resolve a color
+  from) plus a `p:ph idx="1"` link whose matching `slideLayout2.xml`
+  placeholder has a genuine, real 3-stop `a:gradFill`. `resolve_shape_
+  gradient_fill_full` itself was already correct here (the thirty-fifth
+  run's own `shape_has_any_direct_fill` guard blocks its style-ref
+  fallback for exactly this shape) -- but `collect_gradient_fills_with_
+  chain`'s own `.or_else` inheritance fallback only checked "did the
+  full resolver return `None`", not "does this shape have *any* direct
+  fill of its own" -- a shape whose own real fill is an *unsupported*
+  kind (blip/pattern/no-fill) looks identical, from that one check
+  alone, to a shape with genuinely no fill at all, and only the latter
+  should ever inherit. Per this run's own standing instruction to
+  actively look for the same bug class elsewhere: checked
+  `collect_fills_with_chain` (the pre-existing, many-runs-old solid-fill
+  chain collector) and found the *identical* shape there too, never
+  previously triggered visibly because nothing in this codebase's own
+  test/corpus history happened to combine "direct unsupported fill" with
+  "placeholder link to an ancestor that has a fill" until this run's own
+  gradient work made that specific real file's shape newly reachable.
+  Both fixed with the same `shape_has_any_direct_fill` guard the thirty-
+  fifth run already introduced, applied one level up: the `.or_else`
+  closure now checks `has_own_direct_fill` first and returns `None`
+  immediately (skipping inheritance) before ever reaching the
+  placeholder lookup, in both `collect_fills_with_chain` and
+  `collect_gradient_fills_with_chain`.
+- **Tests** (`xenon-core` `lib`, +7): `resolve_slide_gradient_fills_
+  with_chain_inherits_a_placeholder_gradient_from_the_layout`,
+  `resolve_slide_gradient_fills_with_chain_prefers_the_shapes_own_
+  gradient_over_inherited`, `resolve_slide_gradient_fills_with_chain_
+  falls_through_to_master_when_the_layout_placeholder_has_no_gradient`,
+  `resolve_slide_gradient_fills_with_chain_does_not_fabricate_a_
+  gradient_for_non_placeholder_shapes`, `resolve_slide_gradient_fills_
+  with_chain_descends_into_groups` (all five mirroring the fill
+  category's own five-test suite exactly), plus the two bugfix
+  regression tests `resolve_slide_gradient_fills_with_chain_a_direct_
+  unsupported_fill_suppresses_inheritance` and `resolve_slide_fills_
+  with_chain_a_direct_unsupported_fill_suppresses_inheritance`. Verified
+  genuinely red-then-green for the bugfix specifically (not just the new
+  feature): temporarily neutralized both `has_own_direct_fill` checks
+  (`if false && has_own_direct_fill` at both call sites), confirmed both
+  regression tests failed for the exact expected reason (the test's own
+  panic message showing the wrongly-inherited color/gradient value in
+  full), then restored and reconfirmed all green. `render_e2e.rs` (+1):
+  `real_world_gradient_chain_inherits_a_placeholder_gradient_from_the_
+  layout` (`lo_sd_tdf114848.pptx` slide4's title placeholder, empty
+  `p:spPr`, inheriting `slideLayout4.xml`'s own `accent6`-based 3-stop
+  gradient, composed stop colors pinned against `apply_color_transforms`
+  directly).
+- **Real-world verification, both directions**: `poi_backgrounds.pptx`
+  slide3 re-rendered through the actual CLI before and after the fix --
+  "Content Placeholder 2" now correctly renders as an unfilled outline
+  (visually confirmed) instead of a phantom inherited gradient, while
+  "Title 1" on the same slide (which has its own genuine direct
+  gradient, unaffected by this bug) still renders its correct green-ish
+  gradient. `lo_sd_tdf114848.pptx` slide4 confirmed as the clean
+  positive case for the new inheritance path.
+- **Verification**: `cargo test --workspace` — **415 passed / 0
+  failed**, full breakdown in `## Status` above; `cargo fmt`/`cargo fmt
+  --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+  both clean on the fully combined tree.
+- REQ: SPEC-04 (LR-A1 step 3's fill/style property-category inheritance
+  rule, already normative for the solid-fill/stroke-color chain
+  resolvers this run's own gradient chain resolver mirrors).
 
 ## Done (this iteration, 2026-07-29 thirty-seventh run — `p:clrMapOvr`,
 ## SPEC-04 LR-REQ-16: a slide's/slideLayout's own color-map override,
@@ -4836,6 +5030,19 @@
      visible-difference one. Revisit the fill/stroke-category wiring if a
      genuinely distinguishing real file ever turns up, or when the
      signature-change cost is judged worth paying anyway even without one.
+     **Landed, thirty-eighth run**: gradient placeholder-chain
+     inheritance (`crate::theme::resolve_slide_gradient_fills_with_
+     chain`), the fill category's own LR-A1 step 3 sibling — proven on
+     `lo_sd_tdf114848.pptx` slide4's title placeholder. Also found and
+     fixed a second real bug in the same "narrow condition instead of
+     any-direct-fill" class the thirty-fifth run's own fix addressed,
+     this time one level up at the chain-inheritance step (both the new
+     gradient chain resolver and the pre-existing, many-runs-old solid-
+     fill chain resolver had it) — see that run's own Done entry.
+     `a:path` gradients and `a:pattFill` pattern fills remain open, both
+     still blocked on the same "no spec anchor in this repo's own
+     `specs/*.tex`" reasoning re-confirmed twice now (thirty-fifth and
+     thirty-eighth runs).
      `p:graphicFrame`/table support (**also confirmed, twenty-ninth
      run**, and worth recording since it isn't obvious on paper: adding a
      `GraphicFrame` variant to `xenon-model::tree::ShapeNode` — the

@@ -1873,6 +1873,113 @@ fn collect_gradient_fills(
     }
 }
 
+/// Like [`resolve_slide_gradient_fills`], but with gradient **inheritance**
+/// through the placeholder chain -- [`resolve_slide_fills_with_chain`]'s
+/// gradient-category sibling, same LR-A1 step 3 rule and same
+/// `xenon_layout::placeholder::resolve_placeholder_property` reuse: a
+/// shape with a `p:ph` link and no gradient of its own (neither a direct
+/// `p:spPr/a:gradFill` nor a resolvable `p:style/a:fillRef` pointing at a
+/// `gradFill` slot, [`resolve_shape_gradient_fill_full`]) looks up the
+/// matching layout, then master, placeholder and resolves *that*
+/// placeholder's own gradient instead. Same scope note as every other
+/// chain resolver in this module: a shape's `p:ph` link is matched only
+/// against `layout_tree`/`master_tree`'s top-level shapes, regardless of
+/// how deeply the querying shape is itself nested inside slide-side
+/// groups.
+#[must_use]
+pub fn resolve_slide_gradient_fills_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_tree: Option<&ShapeTree>,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedGradient)> {
+    let mut out = Vec::new();
+    collect_gradient_fills_with_chain(
+        &tree.shapes,
+        layout_tree,
+        master_tree,
+        theme_tree,
+        clr_map,
+        scheme,
+        &mut out,
+    );
+    out
+}
+
+fn collect_gradient_fills_with_chain(
+    nodes: &[ShapeNode],
+    layout_tree: Option<&ShapeTree>,
+    master_tree: Option<&ShapeTree>,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedGradient)>,
+) {
+    let empty_bag = UnknownBag::new();
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) => {
+                let own = s.sp_pr.as_ref().and_then(|sp_pr| {
+                    resolve_shape_gradient_fill_full(
+                        &s.unknown,
+                        &sp_pr.unknown,
+                        theme_tree,
+                        clr_map,
+                        scheme,
+                    )
+                });
+                // Same guard as collect_fills_with_chain's own (see its
+                // doc comment for the real file that caught this): a
+                // shape with any direct fill of its own, even an
+                // unsupported kind, must never inherit a placeholder's
+                // gradient.
+                let has_own_direct_fill = s
+                    .sp_pr
+                    .as_ref()
+                    .is_some_and(|sp_pr| shape_has_any_direct_fill(&sp_pr.unknown));
+                let inherited = own.or_else(|| {
+                    if has_own_direct_fill {
+                        return None;
+                    }
+                    let ph = s.ph.as_ref()?;
+                    xenon_layout::placeholder::resolve_placeholder_property(
+                        ph,
+                        layout_tree,
+                        master_tree,
+                        |candidate| {
+                            let sp_pr_bag =
+                                candidate.sp_pr.as_ref().map_or(&empty_bag, |p| &p.unknown);
+                            resolve_shape_gradient_fill_full(
+                                &candidate.unknown,
+                                sp_pr_bag,
+                                theme_tree,
+                                clr_map,
+                                scheme,
+                            )
+                        },
+                    )
+                    .map(|(grad, _level)| grad)
+                });
+                if let Some(grad) = inherited {
+                    out.push((s.id, grad));
+                }
+            }
+            ShapeNode::Group(g) => collect_gradient_fills_with_chain(
+                &g.children,
+                layout_tree,
+                master_tree,
+                theme_tree,
+                clr_map,
+                scheme,
+                out,
+            ),
+            ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
 /// Like [`resolve_slide_fills`], but with fill **inheritance** through the
 /// placeholder chain â€” LR-A1 step 3's fill/style property category, the
 /// natural next step once geometry already inherited
@@ -1936,7 +2043,27 @@ fn collect_fills_with_chain(
                 let own = s.sp_pr.as_ref().and_then(|sp_pr| {
                     resolve_shape_fill_full(&s.unknown, &sp_pr.unknown, theme_tree, clr_map, scheme)
                 });
+                // A shape with its own direct fill of *any* kind (even
+                // one this function doesn't itself resolve a color from,
+                // e.g. a:blipFill/a:pattFill/a:noFill) must never inherit
+                // a placeholder's fill -- the real bug shape_has_any_
+                // direct_fill's own doc comment names, one level up: that
+                // guard already stops resolve_shape_fill_full's own
+                // style-ref fallback, but this chain-level fallback is a
+                // *separate* inheritance step needing the identical
+                // guard (real-file-caught: poi_backgrounds.pptx slide3's
+                // "Content Placeholder 2" has a direct a:blipFill and a
+                // p:ph link whose matching layout placeholder has its own
+                // real gradFill -- without this check it incorrectly
+                // inherited that gradient instead of staying unfilled).
+                let has_own_direct_fill = s
+                    .sp_pr
+                    .as_ref()
+                    .is_some_and(|sp_pr| shape_has_any_direct_fill(&sp_pr.unknown));
                 let inherited = own.or_else(|| {
+                    if has_own_direct_fill {
+                        return None;
+                    }
                     let ph = s.ph.as_ref()?;
                     xenon_layout::placeholder::resolve_placeholder_property(
                         ph,
@@ -4829,6 +4956,319 @@ mod tests {
             resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].0, ObjectId::from_key("slide#g#title"));
+    }
+
+    // ---- resolve_slide_gradient_fills_with_chain: placeholder gradient
+    // inheritance (the fill category's own chain-inheritance sibling) ----
+
+    fn two_stop_grad_xml() -> Vec<u8> {
+        concat!(
+            r#"<a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:schemeClr val="accent1"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+        )
+        .as_bytes()
+        .to_vec()
+    }
+
+    #[test]
+    fn resolve_slide_gradient_fills_with_chain_inherits_a_placeholder_gradient_from_the_layout() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4, mapped identity
+        let theme = fmt_scheme_theme_tree();
+        let grad_xml = two_stop_grad_xml();
+
+        // Slide: a title placeholder with no gradient of its own.
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+        // Layout: the matching title placeholder, with a direct gradFill.
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(&grad_xml),
+        )]);
+
+        let grads = resolve_slide_gradient_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            &theme,
+            &map,
+            &scheme,
+        );
+        assert_eq!(grads.len(), 1);
+        assert_eq!(grads[0].0, ObjectId::from_key("slide#title"));
+        assert_eq!(grads[0].1.stops.len(), 2);
+        assert_eq!(
+            (
+                grads[0].1.stops[0].color.r,
+                grads[0].1.stops[0].color.g,
+                grads[0].1.stops[0].color.b
+            ),
+            (0x44, 0x72, 0xC4)
+        );
+    }
+
+    #[test]
+    fn resolve_slide_gradient_fills_with_chain_prefers_the_shapes_own_gradient_over_inherited() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        let own_grad_xml = concat!(
+            r#"<a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="00FF00"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+        )
+        .as_bytes();
+        let layout_grad_xml = two_stop_grad_xml();
+
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            Some(own_grad_xml),
+        )]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(&layout_grad_xml),
+        )]);
+
+        let grads = resolve_slide_gradient_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            &theme,
+            &map,
+            &scheme,
+        );
+        assert_eq!(grads.len(), 1);
+        assert_eq!(
+            (
+                grads[0].1.stops[1].color.r,
+                grads[0].1.stops[1].color.g,
+                grads[0].1.stops[1].color.b
+            ),
+            (0, 255, 0),
+            "the shape's own gradFill must win over the inherited placeholder gradient"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_gradient_fills_with_chain_falls_through_to_master_when_the_layout_placeholder_has_no_gradient(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        let master_grad_xml = concat!(
+            r#"<a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="123456"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="ABCDEF"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+        )
+        .as_bytes();
+
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+        // Layout has a matching placeholder, but it has no gradient of
+        // its own -- "skip missing level", same rule the fill category
+        // uses.
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+        let master = tree_of_shapes(vec![shape_node_with_ph(
+            "master#title",
+            Some("title"),
+            None,
+            Some(master_grad_xml),
+        )]);
+
+        let grads = resolve_slide_gradient_fills_with_chain(
+            &slide,
+            Some(&layout),
+            Some(&master),
+            &theme,
+            &map,
+            &scheme,
+        );
+        assert_eq!(grads.len(), 1);
+        assert_eq!(
+            (
+                grads[0].1.stops[0].color.r,
+                grads[0].1.stops[0].color.g,
+                grads[0].1.stops[0].color.b
+            ),
+            (0x12, 0x34, 0x56)
+        );
+    }
+
+    #[test]
+    fn resolve_slide_gradient_fills_with_chain_does_not_fabricate_a_gradient_for_non_placeholder_shapes(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        let grad_xml = two_stop_grad_xml();
+
+        let plain_shape = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("slide#plain"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::new(),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let slide = tree_of_shapes(vec![plain_shape]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(&grad_xml),
+        )]);
+
+        let grads = resolve_slide_gradient_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            &theme,
+            &map,
+            &scheme,
+        );
+        assert!(
+            grads.is_empty(),
+            "a shape with no p:ph link must never inherit a placeholder's gradient"
+        );
+    }
+
+    /// Real-file-caught regression: `poi_backgrounds.pptx` slide3's
+    /// "Content Placeholder 2" has a direct `a:blipFill` (a picture
+    /// tile fill this engine doesn't resolve a color from) *and* a
+    /// `p:ph` link whose matching layout placeholder has its own real
+    /// `a:gradFill`. Before this fix, `resolve_shape_gradient_fill_full`
+    /// correctly returned `None` for this shape (no gradient of its own,
+    /// direct or style-ref), but the chain-level `.or_else` fallback
+    /// only checked "did `resolve_shape_gradient_fill_full` return
+    /// `None`", not "does this shape have *any* direct fill of its own"
+    /// -- so it incorrectly inherited the layout's gradient anyway. The
+    /// fix is the same `shape_has_any_direct_fill` guard
+    /// `resolve_shape_gradient_fill_full`'s own style-ref fallback
+    /// already uses, applied one level up at the chain-inheritance step.
+    #[test]
+    fn resolve_slide_gradient_fills_with_chain_a_direct_unsupported_fill_suppresses_inheritance() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        let grad_xml = two_stop_grad_xml();
+
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#body",
+            None,
+            Some(1),
+            Some(br#"<a:blipFill><a:blip r:embed="rId1"/></a:blipFill>"#),
+        )]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#body",
+            None,
+            Some(1),
+            Some(&grad_xml),
+        )]);
+
+        let grads = resolve_slide_gradient_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            &theme,
+            &map,
+            &scheme,
+        );
+        assert!(
+            grads.is_empty(),
+            "a direct a:blipFill (unsupported but real) must suppress gradient inheritance \
+             entirely, not just the style-ref fallback: {grads:?}"
+        );
+    }
+
+    /// The same bug's fix, on the fill-category side (the pre-existing,
+    /// many-runs-old `collect_fills_with_chain` had the identical shape).
+    #[test]
+    fn resolve_slide_fills_with_chain_a_direct_unsupported_fill_suppresses_inheritance() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#body",
+            None,
+            Some(1),
+            Some(br#"<a:blipFill><a:blip r:embed="rId1"/></a:blipFill>"#),
+        )]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#body",
+            None,
+            Some(1),
+            Some(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
+        )]);
+
+        let fills =
+            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert!(
+            fills.is_empty(),
+            "a direct a:blipFill must suppress solid-fill inheritance entirely: {fills:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_gradient_fills_with_chain_descends_into_groups() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        let grad_xml = two_stop_grad_xml();
+
+        let inner = shape_node_with_ph("slide#g#title", Some("title"), None, None);
+        let group = ShapeNode::Group(GroupShape {
+            id: ObjectId::from_key("slide#g"),
+            cnvpr_id: 2,
+            name: String::new(),
+            grp_sp_pr: None,
+            children: vec![inner],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let slide = tree_of_shapes(vec![group]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(&grad_xml),
+        )]);
+
+        let grads = resolve_slide_gradient_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            &theme,
+            &map,
+            &scheme,
+        );
+        assert_eq!(grads.len(), 1);
+        assert_eq!(grads[0].0, ObjectId::from_key("slide#g#title"));
     }
 
     #[test]
