@@ -91,15 +91,21 @@ impl core::fmt::Display for RenderSlideError {
 impl std::error::Error for RenderSlideError {}
 
 /// Every slide-typed part name in the package (A14 content-type
-/// classification), sorted.
+/// classification), sorted lexicographically by part name.
 ///
-/// **Recorded ordering note:** this sorts part names lexicographically,
-/// which matches presentation order (`slide1.xml`, `slide2.xml`, …) for
-/// every fixture this iteration exercises (single-digit slide counts).
-/// True presentation order comes from `p:presentation/p:sldIdLst`'s `r:id`
-/// sequence, which `xenon-model` does not yet expose (same gap as
-/// [`crate::presentation`]'s scope note) — a future ticket's job, not
-/// silently claimed here.
+/// **Recorded ordering note:** lexicographic part-name order is *not*
+/// presentation order in general — it matches for single-digit slide
+/// counts (`slide1.xml` < `slide2.xml` < …) but is wrong for >= 10 slides
+/// (`"slide10.xml"` sorts before `"slide2.xml"`) and, more fundamentally,
+/// reflects when a part was first created, not the deck's current display
+/// order. [`crate::presentation::slide_order`] resolves the real
+/// `p:presentation/p:sldIdLst` order and is what this crate's own render
+/// entry points ([`render_slide_by_index`]/[`render_all_slides`], via
+/// [`ordered_slide_part_names`]) actually use; this function remains
+/// their fallback for the rare package where `slide_order` can't resolve
+/// at all (missing/malformed officeDocument rel, `sldIdLst`, or part
+/// rels), and stays public for callers (tests, `examples/render_slide.rs`)
+/// that only need "every slide part," not a guaranteed order.
 #[must_use]
 pub fn slide_part_names(package: &Package) -> Vec<String> {
     let mut names: Vec<String> = package
@@ -685,7 +691,7 @@ impl core::fmt::Display for CliRenderError {
 impl std::error::Error for CliRenderError {}
 
 /// Open `pptx_bytes`, pick its `slide_index_1based`'th slide-typed part in
-/// [`slide_part_names`]'s sorted order (defaulting to `1`, the first
+/// [`ordered_slide_part_names`]'s order (defaulting to `1`, the first
 /// slide, when `None`; `Some(0)` is out of range, not a silent alias for
 /// `1`), parse `scale` with [`xenon_layout::math::parse_scale_fx`]
 /// (defaulting to [`xenon_layout::math::SCALE_FX_ONE`] — "no scaling" —
@@ -712,10 +718,11 @@ pub fn render_slide_by_index(
         None => xenon_layout::math::SCALE_FX_ONE,
     };
 
-    let package = Package::open(pptx_bytes, &OpcLimits::default(), &XmlLimits::default())
+    let xml_limits = XmlLimits::default();
+    let package = Package::open(pptx_bytes, &OpcLimits::default(), &xml_limits)
         .map_err(CliRenderError::Package)?;
 
-    let names = slide_part_names(&package);
+    let names = ordered_slide_part_names(&package, &xml_limits);
     if names.is_empty() {
         return Err(CliRenderError::NoSlideParts);
     }
@@ -738,13 +745,30 @@ pub fn render_slide_by_index(
     render_slide_png_with_theme(pptx_bytes, part_name, scale_fx).map_err(CliRenderError::Render)
 }
 
+/// [`crate::presentation::slide_order`]'s true `p:sldIdLst`-resolved
+/// presentation order when it resolves, falling back to
+/// [`slide_part_names`]'s lexicographic-sort stopgap only when it doesn't
+/// (a missing/malformed officeDocument rel, `p:sldIdLst`, or part rels —
+/// the same defensive posture [`crate::presentation::slide_size_emu`]'s
+/// own fallback-to-default-size already uses). This is the wiring
+/// `slide_order`'s own doc comment named as its natural next step:
+/// `slide_order` existed and was proven correct at the library level, but
+/// neither of `xenon-core`'s two actual render entry points called it
+/// yet — both do now, so `xenon render`'s `--slide N` and `--all` both
+/// address slides in the deck's real, `sldIdLst`-recorded order, not
+/// lexicographic file-name order (wrong for >= 10 slides, and wrong in
+/// general for any deck reordered since its parts were first created).
+fn ordered_slide_part_names(package: &Package, limits: &XmlLimits) -> Vec<String> {
+    crate::presentation::slide_order(package, limits).unwrap_or_else(|| slide_part_names(package))
+}
+
 /// One slide's outcome within a [`render_all_slides`] batch: its 1-based
-/// index ([`slide_part_names`]'s own sorted order, the same order
+/// index ([`ordered_slide_part_names`]'s own order, the same order
 /// single-slide `--slide N` addresses) and either its rendered PNG bytes
 /// or the [`RenderSlideError`] that slide specifically hit.
 #[derive(Debug)]
 pub struct SlideRenderOutcome {
-    /// 1-based position in [`slide_part_names`]'s sorted order.
+    /// 1-based position in [`ordered_slide_part_names`]'s order.
     pub index_1based: u32,
     /// This slide's own render result — independent of every other
     /// slide's.
@@ -753,7 +777,7 @@ pub struct SlideRenderOutcome {
 
 /// Open `pptx_bytes`, parse `scale` once (same grammar/default as
 /// [`render_slide_by_index`]), and render **every** slide-typed part in
-/// [`slide_part_names`]'s sorted order — SPEC-11's `xenon render --all`
+/// [`ordered_slide_part_names`]'s order — SPEC-11's `xenon render --all`
 /// batch semantics: "continue, report per-slide errors on stderr, exit 1
 /// if any failed; `--fail-fast` flips it" (`crates/xenon-cli/src/
 /// main.rs`'s own module doc comment names the exact citation).
@@ -787,10 +811,11 @@ pub fn render_all_slides(
         None => xenon_layout::math::SCALE_FX_ONE,
     };
 
-    let package = Package::open(pptx_bytes, &OpcLimits::default(), &XmlLimits::default())
+    let xml_limits = XmlLimits::default();
+    let package = Package::open(pptx_bytes, &OpcLimits::default(), &xml_limits)
         .map_err(CliRenderError::Package)?;
 
-    let names = slide_part_names(&package);
+    let names = ordered_slide_part_names(&package, &xml_limits);
     if names.is_empty() {
         return Err(CliRenderError::NoSlideParts);
     }

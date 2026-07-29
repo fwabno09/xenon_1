@@ -1116,8 +1116,57 @@
   oversight: see the "why this item" note in this run's own Done entry
   below for the collision-avoidance reasoning, and see `## Next` for the
   small, low-risk follow-up this leaves for the next iteration.
+- **Forty-seventh run**: closed the forty-sixth run's own named follow-up
+  end to end. A new private `xenon_core::render::ordered_slide_part_names`
+  tries `presentation::slide_order` first, falling back to
+  `slide_part_names`'s lexicographic stopgap only when `slide_order`
+  can't resolve at all; both `render_slide_by_index` and
+  `render_all_slides` now call it instead of `slide_part_names` directly
+  — so `xenon render --slide N` and `xenon render --all` both address
+  slides in the deck's real, `sldIdLst`-recorded order for the first
+  time. `slide_part_names` itself is untouched (same signature, same
+  lexicographic behavior) — it remains the fallback and stays used
+  directly by ~40 existing tests and `examples/render_slide.rs` that only
+  need "every slide part," not a guaranteed order, so none of them needed
+  updating. Caught and fixed a test-design mistake while proving the
+  fix: the first real-file test attempt reused
+  `gslides_026_long_outline_100sl.pptx` (the forty-sixth run's own
+  fixture) and passed even with the fix deliberately disabled (`if
+  false`-style Edit-tool revert) — every slide in that fixture is a bare
+  `TextBox` with no `a:solidFill`/`a:ln` at all (only its *text*, which
+  this engine never renders, differs slide to slide), so all 100 slides
+  render byte-identical blank canvases regardless of which one is
+  selected, making that fixture structurally incapable of detecting a
+  wrong-slide bug through pixel comparison. Caught by including a sanity
+  `assert_ne!` between the two candidate slides' own rendered bytes
+  *before* trusting the main assertion — it failed, which is what exposed
+  the vacuous-test problem before it could land. Switched to
+  `gslides_033_shape_gallery_11sl.pptx` (11 slides, still >= 10, hand-
+  verified to have a genuinely different `srgbClr` fill on slide2 vs
+  slide10) and reran: genuine red (`render_slide_by_index(.., Some(2),
+  ..)` produced slide10's pixels, not slide2's), then green after
+  restoring the real fix. `cargo test --workspace`: 462 -> 463 (one new
+  test, `render_entry_points_use_true_presentation_order_not_
+  lexicographic`, run with `--nocapture` and confirmed no `SKIPPED:`
+  line). `cargo fmt --check`/`cargo clippy --workspace --all-targets --
+  D warnings` both clean.
 
 ## In flight
+- **Forty-seventh run**: `git status`/`git log --oneline -8` at the start
+  showed `6f49cb2` at HEAD with a clean tracked tree — the forty-sixth
+  run's own commit had already landed, no concurrent instance's files
+  were dirty. Re-ran `cargo build/test/clippy/fmt --workspace` against
+  the bare `6f49cb2` tree before touching anything (462 passed, 0
+  failed, matching that commit's own claim exactly) per this session's
+  own standing lesson: don't trust a Done entry's prose, re-run what it
+  cites. Picked up the forty-sixth run's own explicitly named follow-up
+  (wiring `slide_order` into the actual render entry points) rather than
+  auditing for a brand-new candidate, since it was already scoped,
+  already justified, and directly continues a clean handoff chain — the
+  briefing's own `a:grpFill`/`xenon verify`/`inspect` candidates were not
+  investigated this run as a result. `git status` reconfirmed clean
+  immediately before committing; no concurrent instance's files were
+  dirty at any point this run.
 - **Forty-sixth run — the known live collision zone from this run's own
   briefing had *just* committed, caught mid-transition, not resolved by
   assumption**: the briefing named `xenon-cli::{src/main.rs,tests/
@@ -1446,6 +1495,94 @@
   + `tools/gen_synthetic_pptx.ps1` are still present, untracked, and
   untouched — the same long-standing non-colliding concurrent instance's
   files every prior run's note has tracked.
+
+## Done (this iteration, 2026-07-29 forty-seventh run — wires
+## `presentation::slide_order` into `render_slide_by_index`/
+## `render_all_slides`, closing the forty-sixth run's own named
+## follow-up: `xenon render --slide N`/`--all` now address slides in
+## true presentation order, not lexicographic file-name order)
+
+- **Why this item**: the forty-sixth run's own `slide_order` doc comment
+  named this exactly ("Not yet wired into any render entry point... left
+  for the next iteration to do as a small, low-risk follow-up once that
+  file is confirmed idle") and its own `## In flight`/`## Status` entries
+  repeated the same flag. `git log`/`git status` confirmed `xenon-core::
+  render.rs` was no longer a live collision zone (the forty-fifth run's
+  own `--all` work and the concurrent CLI instance both long committed),
+  so the condition the forty-sixth run named for doing this safely was
+  now met. A well-scoped, already-justified, low-risk fix beats auditing
+  for a brand-new candidate when one this concrete and already-teed-up
+  exists.
+- **The fix**: a new private `xenon_core::render::ordered_slide_part_names(
+  package, limits) -> Vec<String>` tries `presentation::slide_order`
+  first, falling back to the pre-existing `slide_part_names` only when
+  `slide_order` can't resolve at all (missing/malformed officeDocument
+  rel, `sldIdLst`, or part rels) — the same defensive posture
+  `slide_size_emu`'s own fallback-to-default-size already uses.
+  `render_slide_by_index` and `render_all_slides` both now call this
+  instead of `slide_part_names` directly (two call sites, `xenon-core::
+  render.rs`). `slide_part_names` itself is completely unchanged (same
+  signature, same lexicographic behavior, still `pub`) — it remains the
+  fallback and stays used directly by roughly forty existing tests plus
+  `examples/render_slide.rs`, none of which needed updating since none of
+  them depend on a specific slide *order*, only on "every slide part"
+  membership/count. Every stale doc comment referencing `slide_part_
+  names`'s "sorted order" as what the render entry points use was updated
+  to name `ordered_slide_part_names` instead (`render_slide_by_index`,
+  `SlideRenderOutcome::index_1based`, `render_all_slides`, and
+  `slide_part_names`'s own doc comment, which previously still claimed
+  "`xenon-model` does not yet expose [true presentation order]" — false
+  as of the forty-sixth run's own `slide_order`, corrected here).
+- **A real test-design mistake, caught and fixed before landing, not
+  after**: the first attempt at a real-file proof reused the forty-sixth
+  run's own `gslides_026_long_outline_100sl.pptx` fixture and — with the
+  fix deliberately disabled via an Edit-tool `if false` revert, to
+  confirm genuine red before trusting genuine green — the test **passed
+  anyway**. Investigating why: every slide in that fixture is a single
+  `TextBox` with an `xfrm`/`prstGeom` but no `a:solidFill`/`a:ln` at all;
+  only the *text* differs slide to slide (`"Slide 2: glacier"`, `"Slide
+  3: ..."`, etc.), and this engine renders no text at all, so all 100
+  slides resolve and paint an identical blank white canvas regardless of
+  which one is actually selected — comparing rendered PNG bytes on that
+  fixture cannot distinguish "right slide" from "wrong slide," so the
+  test would have passed whether the fix worked or not. Caught by a
+  sanity `assert_ne!` between the two candidate slides' own independently
+  rendered bytes, placed *before* the real assertion specifically so a
+  vacuous fixture fails loudly instead of passing silently — it failed
+  first, which is what surfaced the problem. Switched to
+  `gslides_033_shape_gallery_11sl.pptx` (11 slides, still >= 10, so the
+  lexicographic bug still applies) after hand-verifying via `unzip`/
+  `grep` that slide2's and slide10's own first `srgbClr` fills genuinely
+  differ (`99CC33` vs `CC9933`) — reran with the fix still disabled:
+  genuine red (`render_slide_by_index(.., Some(2), ..)` produced
+  `lexicographic[1]`'s pixels, i.e. slide10's, not slide2's, a real
+  assertion failure on real rendered bytes, not a trivial one); restored
+  the real fix, reran: green, including the sanity `assert_ne!` and every
+  other assertion.
+- **Tests** (all in the forty-sixth run's own dedicated `presentation_
+  order.rs`, kept separate from `render_e2e.rs` for the same reason that
+  run gave — a clean diff, no risk of colliding with unrelated concurrent
+  edits to that much-shared file): one new test,
+  `render_entry_points_use_true_presentation_order_not_lexicographic`,
+  proving both `render_slide_by_index` and `render_all_slides` now
+  resolve `true_order[1]` (`slide2.xml`), not `lexicographic[1]`
+  (`slide10.xml`), on the 11-slide fixture — checked with `--nocapture`
+  and confirmed no `SKIPPED:` line, genuinely executed. The forty-sixth
+  run's own pre-existing test in the same file
+  (`real_world_100_slide_deck_lexicographic_sort_misorders_slides_but_
+  sldidlst_order_is_correct`) is unchanged and still passes — it calls
+  `slide_part_names`/`slide_order` directly, not through either render
+  entry point, so this run's own wiring change doesn't affect it either
+  way.
+- **Verification**: `cargo build --workspace --all-targets` clean;
+  `cargo test --workspace`: 462 -> 463 passed, 0 failed; `cargo fmt
+  --check`/`cargo clippy --workspace --all-targets -- -D warnings` both
+  clean (one `cargo fmt` pass applied first); `layer_check.rs`
+  reconfirmed green (no crate-layering edge crossed — the new helper
+  stays entirely inside `xenon-core`, calling `xenon-core::presentation`,
+  a sibling module in the same crate).
+- REQ: SPEC-01 `Presentation.slide_ids`/INV-6 ("document order"), SPEC-11
+  CLI-REQ-1 (`xenon render`'s `--slide`/`--all` addressing).
 
 ## Done (this iteration, 2026-07-29 forty-sixth run — `xenon_core::
 ## presentation::slide_order`: real `p:sldIdLst`/rels-resolved slide

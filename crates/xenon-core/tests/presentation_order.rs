@@ -17,7 +17,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use xenon_core::presentation::slide_order;
-use xenon_core::render::slide_part_names;
+use xenon_core::render::{
+    render_all_slides, render_slide_by_index, render_slide_png_with_theme, slide_part_names,
+};
+use xenon_layout::math::SCALE_FX_ONE;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
@@ -114,5 +117,80 @@ fn real_world_100_slide_deck_lexicographic_sort_misorders_slides_but_sldidlst_or
         lexicographic, true_order,
         "the two orderings must actually differ on this fixture -- otherwise this \
          test would not be exercising the bug it claims to"
+    );
+}
+
+/// The wiring fix: `render_slide_by_index`/`render_all_slides` (the two
+/// actual `xenon-cli` entry points) must address slides via
+/// `slide_order`'s true order, not `slide_part_names`'s lexicographic
+/// stopgap the test above proves is wrong once a deck has >= 10 slides.
+///
+/// **Deliberately a different fixture from the test above**:
+/// `gslides_026_long_outline_100sl.pptx`'s every slide is a single
+/// `TextBox` with an `xfrm`/`prstGeom` but no `a:solidFill`/`a:ln` at all
+/// (only its *text*, which this engine never renders, differs slide to
+/// slide) — every one of its 100 slides therefore resolves and paints
+/// identically (a blank white canvas), so comparing rendered PNG bytes on
+/// that fixture would pass trivially regardless of which slide was
+/// actually selected, proving nothing. `gslides_033_shape_gallery_11sl.
+/// pptx` (11 slides, still >= 10) instead has a real, distinct fill color
+/// per slide (hand-verified against the raw XML: slide2's first
+/// `srgbClr` is `99CC33`, slide10's is the different `CC9933`), so a
+/// wrong-slide selection produces genuinely different, checkable pixels.
+#[test]
+fn render_entry_points_use_true_presentation_order_not_lexicographic() {
+    let Some(bytes) =
+        test_examples_file_or_skip("google_slides", "gslides_033_shape_gallery_11sl.pptx")
+    else {
+        return;
+    };
+    let package =
+        Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default()).expect("package opens");
+    let limits = XmlLimits::default();
+
+    let lexicographic = slide_part_names(&package);
+    let true_order = slide_order(&package, &limits).expect("sldIdLst resolves on a real file");
+    assert_eq!(lexicographic.len(), 11);
+    assert_eq!(true_order.len(), 11);
+    assert_ne!(
+        true_order[1], lexicographic[1],
+        "sanity: the two orderings' second entries must differ on this fixture \
+         (true_order[1] should be slide2.xml, lexicographic[1] should be slide10.xml)"
+    );
+    assert!(true_order[1].ends_with("slide2.xml"), "{}", true_order[1]);
+    assert!(
+        lexicographic[1].ends_with("slide10.xml"),
+        "{}",
+        lexicographic[1]
+    );
+
+    let expected =
+        render_slide_png_with_theme(&bytes, &true_order[1], SCALE_FX_ONE).expect("renders");
+    let wrong_slide_would_be =
+        render_slide_png_with_theme(&bytes, &lexicographic[1], SCALE_FX_ONE).expect("renders");
+    assert_ne!(
+        expected, wrong_slide_would_be,
+        "sanity: slide2.xml and slide10.xml must actually render different pixels on \
+         this fixture, or a wrong-slide selection wouldn't be detectable below"
+    );
+
+    let via_index =
+        render_slide_by_index(&bytes, Some(2), None).expect("render_slide_by_index renders");
+    assert_eq!(
+        via_index, expected,
+        "render_slide_by_index(.., Some(2), ..) must render true_order[1] (slide2.xml), \
+         not lexicographic[1] (slide10.xml)"
+    );
+
+    let outcomes = render_all_slides(&bytes, None, false).expect("renders all");
+    assert_eq!(outcomes.len(), 11, "all 11 slide-typed parts attempted");
+    let second = outcomes[1]
+        .result
+        .as_ref()
+        .expect("slide 2 renders without error");
+    assert_eq!(
+        second, &expected,
+        "render_all_slides's second outcome must also match true_order[1], not \
+         lexicographic[1]"
     );
 }
