@@ -1056,12 +1056,18 @@
   admitted it sorts slide-typed part names lexicographically as a
   stopgap for true `p:sldIdLst` document order (SPEC-01
   `Presentation.slide_ids`, INV-6). A fresh 235-file scan across
-  `Test_Examples/{pptx,google_slides,legacy_ppt}` found this is not
-  hypothetical: 15 real files have >=10 slides, where plain string
-  comparison puts `"slide10.xml"` right after `"slide1.xml"` (`'1' <
-  '2'` at the first differing byte) — e.g. a real 100-slide file's
-  lexicographic order runs slide1, slide10, slide100, slide11, slide12,
-  …, completely scrambled from slide 2 onward. New
+  `Test_Examples/{pptx,google_slides}` (135 + 100; `legacy_ppt` holds one
+  `.ppt` binary file, out of this engine's OPC-only scope, contributing
+  nothing to either count) found this is not hypothetical: **89** real
+  files have >=10 slides (corrected, forty-eighth run, two independently
+  cross-checked recount methods — this run's own first-pass figure of
+  "15" was never re-verified before landing here and in the function's
+  own doc comment; see the forty-eighth run's own Done entry for the
+  full recount method and a real corpus anomaly it also surfaced), where
+  plain string comparison puts `"slide10.xml"` right after `"slide1.xml"`
+  (`'1' < '2'` at the first differing byte) — e.g. a real 100-slide
+  file's lexicographic order runs slide1, slide10, slide100, slide11,
+  slide12, …, completely scrambled from slide 2 onward. New
   `xenon_core::presentation::slide_order` reads `p:presentation/
   p:sldIdLst`'s ordered `p:sldId@r:id` sequence from the officeDocument
   part and resolves each `r:id` through the same part's own rels
@@ -1149,9 +1155,61 @@
   test, `render_entry_points_use_true_presentation_order_not_
   lexicographic`, run with `--nocapture` and confirmed no `SKIPPED:`
   line). `cargo fmt --check`/`cargo clippy --workspace --all-targets --
-  D warnings` both clean.
+  D warnings` both clean. (**Forty-eighth run**) `xenon-model` gained its
+  first typed lift of `ppt/presentation.xml` itself:
+  `xenon_model::lift::lift_presentation` -> `xenon_model::tree::
+  LiftedPresentation`, mining `p:sldSz` (`Presentation.slide_size`) and
+  `p:sldIdLst`'s ordered `p:sldId` entries (`Presentation.slide_ids`,
+  each entry's bare `id` + namespace-resolved `r:id`) per SPEC-01 §4's
+  field table and App K B.3's `p:presentation` row — a deliberately
+  narrower, single-part slice of the still-open "full typed
+  `Presentation`/`Slide` object graph" ticket (no `ObjectId`s, no rel
+  resolution, no `Slide`/`Document` yet; both fields are mined copies,
+  `p:sldSz`/`p:sldIdLst` themselves stay wholesale in one root-level
+  `UnknownBag`), entirely inside `xenon-model` with zero rendering-track
+  file overlap. Also (**forty-eighth run**) corrected a real, previously-
+  shipped wrong statistic: the forty-sixth run's own doc comment in
+  `xenon_core::presentation` claimed "15 of \[235\] files have >=10
+  slides"; recounted from scratch two independent ways (a `bash`/
+  `unzip -l` pipeline and a from-scratch PowerShell/`System.IO.
+  Compression.ZipFile` script, agreeing) against the real
+  `Test_Examples/{pptx,google_slides}` corpus: **89**, not 15 — see that
+  run's own Done entry for the full method and the one corpus file
+  (`poi_Divino_Revelado.pptx`) found unable to open as a standard ZIP
+  under either tool. `cargo test --workspace`: 463 -> 468 passed (5 new
+  `xenon-model` tests), 0 failed, recounted two independent ways (summed
+  `passed;` fields; raw `^test .* \.\.\. ok$` line count, both agreeing)
+  against a `git stash -u`-isolated baseline (463 at bare `0133241`,
+  matching that commit's own claim) and again with this run's own work
+  restored. `cargo fmt --check`/`cargo clippy --workspace --all-targets
+  -- -D warnings` both clean; `layer_check.rs` reconfirmed green (3/3 —
+  no new crate dependency, no layering edge crossed).
 
 ## In flight
+- **Forty-eighth run**: this run's own briefing named `xenon-core::
+  {src/render.rs,tests/presentation_order.rs}` as a live collision zone
+  as of its own writing, with explicit instructions to avoid those files
+  entirely if still live at start. The very first `git status` confirmed
+  both dirty; a second check ~15s later (mtimes ~13:58-13:59, current
+  time ~14:00) showed them still dirty and unchanged in that window —
+  consistent with the briefing, not stale by this run's own re-check, and
+  per the briefing's own explicit instruction this run avoided both files
+  entirely rather than polling further, and picked `xenon-model`'s own
+  presentation-part lift instead (zero file overlap by construction —
+  a different crate, new types/functions only). Partway through this
+  run's own work (after the new `xenon-model` code was written and
+  tested, before this run had committed anything), `git status` on those
+  two files came back clean and `git log` showed a new commit,
+  `0133241` ("core: wire slide_order into render_slide_by_index/
+  render_all_slides") — the forty-seventh run's own work, landing
+  independently. Read it in full and independently re-verified it
+  (`git stash -u` this run's own diff, `cargo test --workspace` against
+  the bare `0133241` tree: 463 passed/0 failed, matching that commit's
+  own claim exactly two ways; `git stash pop` restored this run's own
+  work) rather than trusting its message at face value. Zero overlap,
+  zero reconciliation needed — the cleanest non-collision shape this file
+  has on record (this run's own files were never touched by the other
+  side, and vice versa).
 - **Forty-seventh run**: `git status`/`git log --oneline -8` at the start
   showed `6f49cb2` at HEAD with a clean tracked tree — the forty-sixth
   run's own commit had already landed, no concurrent instance's files
@@ -1495,6 +1553,161 @@
   + `tools/gen_synthetic_pptx.ps1` are still present, untracked, and
   untouched — the same long-standing non-colliding concurrent instance's
   files every prior run's note has tracked.
+
+## Done (this iteration, 2026-07-29 forty-eighth run — `xenon-model`'s
+## first typed lift of `ppt/presentation.xml` itself
+## (`lift_presentation` -> `LiftedPresentation`: `p:sldSz`/`p:sldIdLst`
+## mined per SPEC-01 sec4/App K B.3); plus an honest, independently
+## recounted correction of the forty-sixth run's own wrong "15 files"
+## statistic (real count: 89))
+
+- **Why this item, out of the candidates the briefing named**: the known
+  live collision zone (`xenon-core::{render.rs,tests/
+  presentation_order.rs}`) was confirmed genuinely dirty at this run's
+  own start (two `git status` checks ~15s apart, both showing the same
+  two files modified with mtimes only 1-2 minutes old) — per the
+  briefing's own explicit instruction for that exact case, this run
+  avoided both files entirely rather than polling it out, and did not
+  revisit that decision even after the zone went clean partway through
+  (see this run's own concurrency note above for the full timeline: the
+  forty-seventh run's own commit, `0133241`, landed independently while
+  this run's own `xenon-model` work was already underway). Of the
+  remaining candidates: arena-backed `ShapeTree` (DM-REQ-20(a)/(b)) was
+  re-confirmed unchanged — still a genuinely bigger rewrite, and (worth
+  noting freshly this run) would force edits onto every exhaustive
+  `ShapeNode` match in `xenon-core::theme.rs`/`render.rs`, i.e. it isn't
+  actually collision-free just because it "lives in xenon-model" on
+  paper. `p:clrMapOvr` fill/stroke-chain wiring was skipped again for the
+  reason the thirty-seventh/forty-sixth runs' own entries already gave
+  (a real 632-pair corpus scan found zero files where it would currently
+  change any rendered color, and it sits in `xenon-core::theme.rs`,
+  historically the single most collision-prone file in this project) —
+  low-leverage and needlessly risky together, especially with the
+  render-track genuinely hot this run. `p:cxnSp`'s `stCxn`/`endCxn` was
+  independently re-confirmed out: a fresh grep of every `specs/*.tex`/
+  `appendix/*.tex` file for `stCxn`/`endCxn` still returns only App K
+  B.63's "endpoints preserved" gloss (already satisfied by this engine's
+  existing bag preservation) — typing these would mean inventing model
+  fields the spec doesn't name, not implementing something the spec
+  already specifies. Picked the typed `Presentation`/`Slide` object-graph
+  ticket's smallest honest first slice instead: a single-part,
+  capture-preserving lift of `ppt/presentation.xml` itself, the exact
+  "future Presentation-lift ticket" `xenon_core::presentation`'s own
+  top-of-file scope note has named since the rendering pipeline's early
+  runs — genuinely new code in `xenon-model` only, zero file overlap with
+  any rendering-track file, zero overlap with the concurrent instance's
+  own `render.rs`/`presentation_order.rs` work either.
+- **What landed**: `crates/xenon-model/src/tree.rs` gained
+  `SlideIdRef` (one `p:sldIdLst/p:sldId` entry: mined `id: Option<u32>`,
+  mined `r_id: Option<String>`, `at: ChildRef` provenance) and
+  `LiftedPresentation` (`part_name`, `root_node`, `slide_size:
+  Option<SizeEmu>`, `slide_ids: Vec<SlideIdRef>`, one root-level
+  `unknown: UnknownBag` + `unknown_attrs`). `crates/xenon-model/src/
+  lift.rs` gained `lift_presentation(tree, part_name, diags) ->
+  Option<LiftedPresentation>` (returns `None` when the root isn't a real
+  `p:presentation` element — the same "not this kind of part" signal
+  `lift_part` gives for parts missing `p:cSld`/`p:spTree`) plus two mining
+  helpers, `mine_sld_sz` (typed `cx`/`cy`, `invalid-value` diagnostic on
+  an authored-but-unparseable required attribute) and `mine_sld_id_lst`
+  (walks `p:sldIdLst`'s children in document order, namespace-resolving
+  `r:id` via `NsIndex::attr_family` — `mine_blip_rels`'s own style, not a
+  literal `"r:id"` string match, so an aliased relationships-namespace
+  prefix still resolves correctly; `invalid-value` diagnostic when an
+  entry's `r:id` doesn't resolve at all). **A deliberate, explicitly
+  scoped narrowing, not an oversight**: `slide_size`/`slide_ids` are
+  **mined copies** (the same RT-class-V posture `Picture::image_rel`/
+  `a:hlinkClick@r:id` already use), not claimed typed children — neither
+  has a v0.1 mutation op, and this crate's own "typed when re-writable, or
+  owns typed descendants, or a field table names it" rule is satisfied by
+  the third clause alone (SPEC-01's field table names both rows by name).
+  `p:sldSz`/`p:sldIdLst` themselves therefore stay wholesale in the root
+  `UnknownBag`, byte-preserved regardless of whether the mined read
+  succeeds — proven directly (not just asserted in a doc comment), see
+  the Tests bullet below. No `ObjectId`/rel resolution/`Slide`/`Document`
+  here — `xenon_core::presentation::slide_order` remains the only thing
+  in this repo that actually resolves a `p:sldId@r:id` to a real slide
+  part, over a `Package`'s rel graph; this type is a natural future input
+  to that resolution step, not yet wired to it (the full object graph
+  remains a separate, larger ticket, unchanged from every prior run's own
+  assessment).
+- **Tests** (all new, `crates/xenon-model/tests/lift_presentation.rs`,
+  five tests against three real 00_smoke fixtures — `minimal.pptx`/
+  `one-title.pptx`/`three-slides.pptx` — with every expected value read
+  directly out of `tools/fixture-src/00_smoke/*/ppt/presentation.xml`
+  before writing the assertions, not guessed): the single-`sldId` shape
+  on two independent one-slide fixtures (ruling out a coincidence
+  specific to either one's own numbering); the exact three-entry
+  `id`/`r:id` sequence (256/rId2, 257/rId3, 258/rId4) in document order
+  on `three-slides.pptx`; a `None` result (not a panic) on a real `p:sld`
+  part passed to `lift_presentation`; and the capture-identity proof that
+  `emit_children` over an *empty* typed-children slice plus this lift's
+  own `unknown` bag reproduces `p:presentation`'s entire content region
+  byte-for-byte (the same headline invariant `lift_p0.rs` pins for shape
+  parts) — directly proving "nothing is claimed here" rather than
+  trusting the doc comment's own claim or a fragile bag-entry head-count
+  (whitespace text nodes between pretty-printed siblings are legitimate
+  bag entries too; an early draft of this exact test asserted a literal
+  entry count and failed on real formatting noise it had no business
+  caring about, corrected before landing). Red-then-green proven twice,
+  independently, by temporarily breaking each mined field in turn (Edit
+  tool: `mine_sld_sz` forced to `None`, confirmed two tests fail with the
+  real expected-vs-actual mismatch; `mine_sld_id_lst`'s `r_id` forced to
+  `None`, confirmed three tests fail) and reverting each time, confirming
+  genuine green after. Run with `--nocapture`; no `SKIPPED:` line at any
+  point.
+- **A real, previously-shipped wrong statistic, found and corrected**:
+  this session's own standing rule ("never write a specific number into a
+  commit message or `docs/PROGRESS.md` without having run the exact
+  counting command yourself") applies retroactively too — the forty-sixth
+  run's own doc comment in `xenon_core::presentation::slide_order`
+  claimed "15 of \[the 235-file Test_Examples corpus\] have >=10 slides".
+  Recomputed from scratch, two independent ways, before touching that
+  comment: (1) a `bash` loop over `Test_Examples/{pptx,google_slides}`
+  (135 + 100 = 235 files, confirmed by a plain directory listing, not
+  assumed from the old comment's own count) piping each file through
+  `unzip -l`, counting unique `ppt/slides/slideN.xml` entries; (2) a
+  from-scratch PowerShell script over the same file list using
+  `System.IO.Compression.ZipFile`, entirely independent tooling. Both
+  agree: **89** files have >=10 such parts, not 15 — a 5.9x
+  undercount in the original claim. One genuine corpus anomaly surfaced
+  by this recount and worth recording on its own: `pptx/
+  poi_Divino_Revelado.pptx` fails to open as a standard ZIP archive under
+  *either* tool ("End-of-central-directory signature not found" from
+  `unzip`; an equivalent `InvalidDataException` from .NET's `ZipFile`) —
+  counted in the 235-file total by both methods (a plain directory
+  listing doesn't care whether a file is a valid ZIP), contributing to
+  neither method's >=10 bucket, consistently. (The first PowerShell
+  attempt at this recount had its own bug, caught before trusting its
+  output: `$n` was declared *inside* the `try` block, so when
+  `ZipFile::OpenRead` itself threw on that one file, `$n` silently kept
+  the *previous* file's value instead of resetting — the loop still
+  printed a final count that happened to match the `bash` method's 89,
+  but only by luck, since the stale `$n` could as easily have flipped an
+  extra file across the >=10 line. Fixed by resetting `$n = 0` before the
+  `try` and explicitly `continue`-ing past open failures, then re-ran: 89
+  again, this time without the bug — flagged here because "the buggy
+  version happened to agree with the other method" is exactly the kind
+  of near-miss this session's own standing rule exists to catch, not
+  wave through because the final number looked right.) Corrected both the
+  doc comment in `crates/xenon-core/src/presentation.rs` (which also
+  named `Test_Examples/legacy_ppt` as part of the scanned corpus; that
+  directory holds exactly one `.ppt` binary-format file, out of this
+  engine's OPC-only scope, contributing 0 to either count — corrected
+  too) and this file's own `## Status` entry above; the forty-sixth run's
+  own historical Done entry below is left as originally written (this
+  file's own established precedent — twenty-fifth/forty-first runs — is
+  to record a correction going forward, not silently rewrite a past
+  entry) but should be read with this correction in mind wherever it
+  quotes "15".
+- **Verification**: see `## Status` above for the full `cargo build/
+  test/fmt/clippy` account (468 passed, 0 failed, two independent counts
+  agreeing; `layer_check.rs` 3/3). No `Cargo.toml`/`Cargo.lock` change —
+  no new dependency, no crate-layering edge crossed (`xenon-model` gained
+  new public items in two files it already owns; nothing outside
+  `xenon-model` references either new type or function yet).
+- REQ: SPEC-01 §4 field table (`Presentation.slide_size`/
+  `Presentation.slide_ids`), App K B.3 (`p:presentation -> Presentation`
+  row).
 
 ## Done (this iteration, 2026-07-29 forty-seventh run — wires
 ## `presentation::slide_order` into `render_slide_by_index`/
@@ -6682,20 +6895,36 @@
      sequence and resolves it through the officeDocument part's own rels
      — proven against a real 100-slide found file where the old
      lexicographic stopgap is demonstrably wrong (`gslides_026_long_
-     outline_100sl.pptx`, see that run's own Done entry). **Deliberately
-     not wired into `slide_part_names`/`render_all_slides` yet** (both
-     still in `xenon-core::render.rs`, kept untouched this run for
-     collision-avoidance — see that run's own concurrency note) — the
-     CLI's actual `--all` output order is still the old, occasionally-
-     wrong lexicographic one; wiring the two together (`slide_part_names`
-     falling back to `slide_order` when it resolves, else its current
-     lexicographic sort) is a small, low-risk, next-iteration follow-up,
-     the natural next pick once `render.rs` is confirmed idle. The
-     full typed `Presentation`/`Slide` object graph (`ObjectId`s per
-     slide, `Slide.layout_ref`, DM-A2 validation) `xenon-model` itself
-     still doesn't model remains open, unaffected by this slice — a
-     separate, bigger ticket, re-confirmed too large for one iteration
-     while scoping this one. **Landed, seventeenth run**: fill/style *inheritance*
+     outline_100sl.pptx`, see that run's own Done entry). **Wired in,
+     forty-seventh run**: a new private `xenon_core::render::
+     ordered_slide_part_names` tries `slide_order` first, falling back to
+     `slide_part_names`'s lexicographic stopgap only when `slide_order`
+     can't resolve at all; both `render_slide_by_index` and
+     `render_all_slides` now call it — `xenon render`'s `--slide N` and
+     `--all` both address slides in the deck's real `sldIdLst` order for
+     the first time, proven on an 11-slide real file
+     (`gslides_033_shape_gallery_11sl.pptx`) after a first attempt on a
+     100-slide fixture turned out vacuous (every slide textually
+     distinct but pixel-identical once rendered — see that run's own Done
+     entry for the full "caught before it could land" account).
+     `slide_part_names` itself is unchanged and remains the fallback plus
+     the direct dependency of ~40 pre-existing tests that only need
+     "every slide part," not a guaranteed order. **`xenon-model` gained
+     its own single-part typed lift of `ppt/presentation.xml`, forty-
+     eighth run**: `xenon_model::lift::lift_presentation` ->
+     `xenon_model::tree::LiftedPresentation` mines `p:sldSz`
+     (`Presentation.slide_size`) and `p:sldIdLst`'s ordered entries
+     (`Presentation.slide_ids`) per SPEC-01 §4's field table — a
+     deliberately narrow first slice of the item below (no `ObjectId`s,
+     no rel resolution; `xenon_core::presentation::slide_order` remains
+     the only thing that actually resolves an `r:id` to a real part, and
+     is a natural future caller of this new type, not yet wired to it).
+     The full typed `Presentation`/`Slide` object graph (`ObjectId`s per
+     slide, `Slide.layout_ref`, masters/notes-masters/`theme_by_master`,
+     DM-A2 validation) `xenon-model` still doesn't model in full remains
+     open, unaffected beyond that one narrow slice — still a separate,
+     bigger ticket, re-confirmed too large for one iteration while
+     scoping this one too. **Landed, seventeenth run**: fill/style *inheritance*
      through the placeholder chain (geometry inherited since the eighth
      run; fill now does too, `xenon_core::theme::
      resolve_slide_fills_with_chain`) — no real found file was located

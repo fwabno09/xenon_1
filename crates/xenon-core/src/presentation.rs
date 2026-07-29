@@ -88,12 +88,31 @@ fn attr_i64(tree: &RawTree, node: usize, attr_name: &[u8]) -> Option<i64> {
 /// slide part's *file name* reflects when it was first created, never its
 /// current position — `p:sldIdLst` is the only field in the format that
 /// records the latter. (Confirmed while building this: a 235-file scan of
-/// `Test_Examples/{pptx,google_slides,legacy_ppt}` found every sampled
-/// file's `sldIdLst` order already agreeing with plain ascending
+/// `Test_Examples/{pptx,google_slides}` — 135 + 100; `Test_Examples/
+/// legacy_ppt` holds one `.ppt` binary-format file, out of this engine's
+/// OPC-only scope, contributing nothing to either count despite an earlier
+/// run's own doc comment here naming that directory too — found every
+/// sampled file's `sldIdLst` order already agreeing with plain ascending
 /// slide-number order — no actual *reordering* case turned up in this
-/// corpus — but 15 of those same 235 files have >=10 slides, where the
-/// lexicographic-string-sort bug is directly observable and currently
-/// live regardless.)
+/// corpus.
+///
+/// **Corrected count, independently re-run**: an earlier run of this same
+/// scan reported "15 of those same 235 files have >=10 slides" — that
+/// number was wrong and was never re-verified before landing in both this
+/// doc comment and `docs/PROGRESS.md`. Recounted from scratch two
+/// independent ways (a `bash`/`unzip -l` pipeline counting unique
+/// `ppt/slides/slideN.xml` entries per file; a from-scratch PowerShell
+/// script over `System.IO.Compression.ZipFile`), both agreeing: **89**
+/// of the 235 files have >=10 `ppt/slides/slideN.xml` parts, not 15 — the
+/// lexicographic-string-sort bug this module exists to fix is directly
+/// observable and currently live on over a third of this corpus, not the
+/// roughly 6% the old number implied. (One file, `pptx/
+/// poi_Divino_Revelado.pptx`, fails to open as a standard ZIP archive at
+/// all under either tool — "End-of-central-directory signature not
+/// found" / .NET's identical complaint — and is counted in the 235 but
+/// contributes to neither bucket by either method; a real, if unrelated,
+/// corpus anomaly worth a human's eventual attention, not silently
+/// swallowed here.)
 ///
 /// Returns `None` if the officeDocument part, `p:sldIdLst`, or the part's
 /// own rels can't be found/parsed at all — callers should fall back to

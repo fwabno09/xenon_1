@@ -42,6 +42,13 @@
 //! No serde anywhere on these types (DM-REQ-15); no `f32`/`f64` fields
 //! (ARCH-REQ-18 / B.2); `String` fields are decoded authored values,
 //! preserved verbatim including whitespace (field table).
+//!
+//! [`LiftedPresentation`] is a separate, single-part lift of
+//! `ppt/presentation.xml` (App K B.3's own `p:presentation` row) — not
+//! part of the shape tree above, and not the full SPEC-01 `Document`/
+//! `Presentation` object graph (per-slide `Slide` entities, `ObjectId`s,
+//! DM-A2 validation) either; see that type's own doc comment for the
+//! exact, deliberately narrower scope of this slice.
 
 use crate::object_id::ObjectId;
 // Re-exported (not just `use`d): xenon-layout consumes these typed-tree
@@ -1174,4 +1181,95 @@ pub struct LiftedPart {
     pub csld_unknown: UnknownBag,
     /// The shape tree.
     pub tree: ShapeTree,
+}
+
+/// One `p:sldIdLst/p:sldId` entry (App K B.3's "`p:sldMasterIdLst`/
+/// `p:sldIdLst` -> ordered id lists; `r:id` resolves via part rels" row),
+/// mined read-only from the presentation part — see [`LiftedPresentation`]'s
+/// own doc comment for why this stays a mined copy rather than a claimed,
+/// bag-owning element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlideIdRef {
+    /// `p:sldId@id`, the bare numeric slide id (distinct from `@r:id`;
+    /// nothing in SPEC-01 uses this value for anything normative — mined
+    /// alongside `r_id` for completeness). `None` when absent or
+    /// unparseable.
+    pub id: Option<u32>,
+    /// `p:sldId@r:id`: the relationship id that resolves, via the owning
+    /// part's own rels — a separate step this type deliberately does not
+    /// take (INV-5 "references, not values; the model never resolves",
+    /// the same posture [`Picture::image_rel`] already follows for its own
+    /// relationship id) — to a real slide part. `None` when absent
+    /// (an authoring anomaly: ECMA requires it) or when the attribute
+    /// cannot be resolved to the officeDocument relationships namespace at
+    /// all; see [`crate::lift::lift_presentation`]'s own diagnostic for
+    /// that case.
+    pub r_id: Option<String>,
+    /// Provenance: ordinal among sibling `p:sldId` entries in document
+    /// order (the INV-6 ordering this type exists to preserve) and the
+    /// node index into the source tree.
+    pub at: ChildRef,
+}
+
+/// The lift of `ppt/presentation.xml` (App K B.3's `p:presentation ->
+/// Presentation` row): [`slide_size`](LiftedPresentation::slide_size) and
+/// [`slide_ids`](LiftedPresentation::slide_ids) typed per SPEC-01 §4's
+/// field table (`Presentation.slide_size`/`Presentation.slide_ids`),
+/// everything else on the root (`p:sldMasterIdLst`, `p:notesMasterIdLst`,
+/// `p:notesSz`, `p:defaultTextStyle`, `p:embeddedFontLst`, …) preserved
+/// wholesale in one root-level [`UnknownBag`] — **not** individually
+/// claimed/captured the way shape-tree elements are (see this type's own
+/// "mined copies" paragraph below for why `p:sldSz`/`p:sldIdLst`
+/// themselves are included in that same bag, not excluded from it).
+///
+/// **Deliberately narrower than the full SPEC-01 `Document`/`Presentation`
+/// object graph** (the §4 reference listing's `masters`, `notes_masters`,
+/// `theme_by_master`, per-slide `Slide` entities with `ObjectId`s and
+/// `layout_ref`, the DM-A2 validation pass) — that remains open, a
+/// separate and larger ticket (`docs/PROGRESS.md`'s own Next list). This
+/// type only lifts the single part `ppt/presentation.xml` on its own, the
+/// same one-part-at-a-time scope [`crate::lift::lift_part`] already keeps
+/// for slide-bearing parts; nothing here resolves a `p:sldId@r:id` to an
+/// actual slide part or `ObjectId` (`xenon_core::presentation::slide_order`
+/// already does that resolution step, imperatively, over a `Package`'s
+/// rel graph — a natural future caller of this type's `slide_ids`, not
+/// yet wired to it).
+///
+/// **`slide_size`/`slide_ids` are mined copies** (RT class V, the same
+/// posture [`Picture::image_rel`]/`a:hlinkClick@r:id` already use), not
+/// claimed typed children: neither has a v0.1 mutation op that would ever
+/// rewrite them, so this crate's own "typed when re-writable, or owns
+/// typed descendants, or a field table names it" rule ([`tree`](self)'s
+/// module doc) is satisfied here by the third clause alone — SPEC-01's
+/// field table names both rows explicitly. `p:sldSz`/`p:sldIdLst`
+/// themselves therefore stay wholesale in `unknown`, byte-preserved
+/// regardless of whether the mined read below succeeds — the same
+/// "bytes are authoritative even when the model can't use them"
+/// discipline INV-1 requires everywhere else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiftedPresentation {
+    /// The part name (lookup form) this lift was keyed to.
+    pub part_name: String,
+    /// Arena index of the root `p:presentation` element at lift time.
+    pub root_node: usize,
+    /// `p:sldSz@cx`/`@cy` (`Presentation.slide_size`); `None` when absent
+    /// or unparseable — an authoring anomaly for a required ECMA
+    /// attribute (SPEC-15's own compatibility note records that
+    /// PowerPoint itself defaults an absent `p:sldSz` to 16:9 rather than
+    /// treating it as an error; this type does not synthesize that
+    /// default — callers needing it should use
+    /// `xenon_core::presentation::DEFAULT_SLIDE_W_EMU`/`_H_EMU` the same
+    /// way `xenon_core::presentation::slide_size_emu` already does, or
+    /// their own documented fallback).
+    pub slide_size: Option<SizeEmu>,
+    /// `p:sldIdLst/p:sldId` in document order (`Presentation.slide_ids`,
+    /// INV-6); may be empty — a valid, if degenerate, zero-slide deck is
+    /// a named SPEC-01 edge case, not an error.
+    pub slide_ids: Vec<SlideIdRef>,
+    /// Every child of the root element, unclaimed (see this type's own
+    /// doc comment for why `p:sldSz`/`p:sldIdLst` are included here too,
+    /// not excluded as "already typed").
+    pub unknown: UnknownBag,
+    /// Unmodeled attributes on the root `p:presentation` element itself.
+    pub unknown_attrs: Vec<RawAttr>,
 }

@@ -58,9 +58,10 @@ use crate::object_id::ObjectId;
 use crate::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, Bullet, BulletFont, BulletKind,
     BulletSize, CapsKind, ChildRef, ColorSpec, ColorValue, FontFace, GraphicFrame, GraphicRef,
-    GroupShape, LiftedPart, ParaProps, Paragraph, PctOrPts, PhRef, Picture, PointEl, Run, RunKind,
-    RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SpPr, SpacingSpec, StrikeKind, TabAlignKind,
-    TabList, TabStop, TextBody, UnderlineKind, VertKind, WrapKind, Xfrm,
+    GroupShape, LiftedPart, LiftedPresentation, ParaProps, Paragraph, PctOrPts, PhRef, Picture,
+    PointEl, Run, RunKind, RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SizeEmu, SlideIdRef,
+    SpPr, SpacingSpec, StrikeKind, TabAlignKind, TabList, TabStop, TextBody, UnderlineKind,
+    VertKind, WrapKind, Xfrm,
 };
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 use xenon_xml::text::{attr_value, element_text};
@@ -2287,4 +2288,148 @@ pub fn lift_part(
             at: sp_tree_ref,
         },
     }))
+}
+
+/// `ppt/presentation.xml` -> [`LiftedPresentation`] (see that type's own
+/// doc comment for scope: `p:sldSz`/`p:sldIdLst` mined read-only,
+/// everything else — including those two elements themselves — preserved
+/// wholesale in one root-level bag). Returns `None` when the root isn't a
+/// `p:presentation` element at all (i.e. this part isn't
+/// presentation.xml-shaped): the same "not this kind of part" signal
+/// [`lift_part`] gives for parts without `p:cSld`/`p:spTree`, not an
+/// error.
+///
+/// No `Ctx`/id-allocation machinery here (unlike [`lift_part`]): this
+/// slice derives no `ObjectId` for the presentation part or its slide
+/// entries at all (SPEC-01's DM-A1 derivation algorithm only ever defines
+/// keys for `cNvPr`-bearing shapes and their text descendants — a slide
+/// itself has neither, and the full typed `Presentation`/`Slide` graph
+/// that would need a `Slide` identity convention is the larger, deferred
+/// ticket this type's own doc comment names), so only a namespace index
+/// and the diagnostics sink are needed.
+pub fn lift_presentation(
+    tree: &RawTree,
+    part_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<LiftedPresentation> {
+    let ns = NsIndex::build(tree);
+    let root = tree.root_index();
+    if !ns.is_elem(tree, root, Family::Pml, b"presentation") {
+        return None;
+    }
+
+    let slide_size = mine_sld_sz(tree, &ns, root, part_name, diags);
+    let slide_ids = mine_sld_id_lst(tree, &ns, root, part_name, diags);
+
+    // Nothing is claimed at this level (see `LiftedPresentation`'s own doc
+    // comment): every child, including `p:sldSz`/`p:sldIdLst` themselves,
+    // lands in one root-level bag, byte-verbatim.
+    let cap = capture_children(tree, root, &mut |_, _| false);
+    let (attrs, _) = elem_parts(tree, root).unwrap_or((&[], &[]));
+
+    Some(LiftedPresentation {
+        part_name: part_name.to_string(),
+        root_node: root,
+        slide_size,
+        slide_ids,
+        unknown: cap.bag,
+        unknown_attrs: attrs.to_vec(),
+    })
+}
+
+/// Mine `p:sldSz@cx`/`@cy` (`Presentation.slide_size`). `None` covers "no
+/// `p:sldSz`" and "present but `cx`/`cy` missing or unparseable" alike —
+/// the latter earns an `invalid-value` diagnostic (a required ECMA
+/// attribute failing to parse is a genuine anomaly, not a normal absence).
+fn mine_sld_sz(
+    tree: &RawTree,
+    ns: &NsIndex,
+    root: usize,
+    part_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<SizeEmu> {
+    let node = find_child(tree, ns, root, Family::Pml, b"sldSz")?;
+    let (attrs, _) = elem_parts(tree, node)?;
+    let cx = match parse_num::<i64>(attrs, b"cx") {
+        Some(Some(v)) => v,
+        _ => {
+            diags.push(Diagnostic::InvalidValue {
+                detail: format!("{part_name}: p:sldSz missing/unparseable @cx"),
+            });
+            return None;
+        }
+    };
+    let cy = match parse_num::<i64>(attrs, b"cy") {
+        Some(Some(v)) => v,
+        _ => {
+            diags.push(Diagnostic::InvalidValue {
+                detail: format!("{part_name}: p:sldSz missing/unparseable @cy"),
+            });
+            return None;
+        }
+    };
+    Some(SizeEmu { cx, cy })
+}
+
+/// Mine `p:sldIdLst/p:sldId` in document order (`Presentation.slide_ids`).
+/// Absent `p:sldIdLst` mines an empty list (a valid, if degenerate,
+/// zero-slide deck — SPEC-01's own edge-case table), not `None`: unlike
+/// `p:sldSz`, an empty/missing slide list is not itself an anomaly.
+fn mine_sld_id_lst(
+    tree: &RawTree,
+    ns: &NsIndex,
+    root: usize,
+    part_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<SlideIdRef> {
+    let Some(lst) = find_child(tree, ns, root, Family::Pml, b"sldIdLst") else {
+        return Vec::new();
+    };
+    let Some((_, children)) = elem_parts(tree, lst) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut ordinal: u32 = 0;
+    for &child in children {
+        if !ns.is_elem(tree, child, Family::Pml, b"sldId") {
+            continue;
+        }
+        let Some((attrs, _)) = elem_parts(tree, child) else {
+            continue;
+        };
+        let id = match parse_num::<u32>(attrs, b"id") {
+            Some(Some(v)) => Some(v),
+            _ => None,
+        };
+        // `p:sldId` carries *two* `id`-named attributes: the bare `id`
+        // (just mined above, the numeric slide id) and the namespaced
+        // `r:id` (the relationship reference) — matched by resolved
+        // namespace family here (`mine_blip_rels`'s own style), not by a
+        // literal `"r:id"` name match, so an XML author aliasing the
+        // relationships namespace to a different prefix still resolves
+        // correctly (the one place this module's own `attr_decoded`/
+        // `parse_num` literal-name convention would silently pick the
+        // wrong attribute or miss it entirely).
+        let r_id = attrs
+            .iter()
+            .find(|a| matches!(ns.attr_family(child, &a.name), Some((Family::Rel, b"id"))))
+            .and_then(|a| attr_value(&a.value_raw).ok());
+        if r_id.is_none() {
+            diags.push(Diagnostic::InvalidValue {
+                detail: format!(
+                    "{part_name}: p:sldId (ordinal {ordinal}) missing/unresolvable r:id"
+                ),
+            });
+        }
+        out.push(SlideIdRef {
+            id,
+            r_id,
+            at: ChildRef {
+                ordinal,
+                node: child,
+            },
+        });
+        ordinal = ordinal.saturating_add(1);
+    }
+    out
 }
