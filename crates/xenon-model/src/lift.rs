@@ -14,9 +14,12 @@
 //! structured children, an `a:xfrm` whose typed attributes do not parse —
 //! stay in their parent's bag byte-verbatim, with an `invalid-value`
 //! diagnostic where the failure is an anomaly. Out-of-subset kinds
-//! (`p:cxnSp`, `p:graphicFrame`, foreign-namespace elements) capture
-//! silently: not anomalies, just not-yet-modeled (DM-REQ-8 — subset
-//! membership changes what can be said, never whether content survives).
+//! (`p:graphicFrame`, foreign-namespace elements) capture silently: not
+//! anomalies, just not-yet-modeled (DM-REQ-8 — subset membership changes
+//! what can be said, never whether content survives). `p:cxnSp` **joined
+//! the typed subset** as [`crate::tree::ShapeNode::Connector`] (built by
+//! [`build_cxn`], reusing [`crate::tree::Shape`] itself — see that
+//! variant's own doc comment for why).
 //!
 //! **Namespaces:** element and attribute names resolve through the
 //! in-scope `xmlns` bindings (prefixes are never trusted); both the ECMA
@@ -569,7 +572,7 @@ fn check_duplicate_placeholder_idx(
     let mut seen: BTreeMap<u32, u32> = BTreeMap::new();
     for node in shapes {
         let idx = match node {
-            ShapeNode::Shape(s) => s.ph.as_ref().and_then(|p| p.idx),
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => s.ph.as_ref().and_then(|p| p.idx),
             ShapeNode::Picture(p) => p.ph.as_ref().and_then(|p| p.idx),
             ShapeNode::Group(_) => None,
         };
@@ -624,6 +627,7 @@ fn shape_liftable(tree: &RawTree, ctx: &mut Ctx<'_>, node: usize, depth: u32) ->
         b"sp" => b"nvSpPr",
         b"pic" => b"nvPicPr",
         b"grpSp" => b"nvGrpSpPr",
+        b"cxnSp" => b"nvCxnSpPr",
         _ => return false,
     };
     if depth > MAX_GROUP_DEPTH {
@@ -1998,6 +2002,53 @@ fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture>
     })
 }
 
+/// `p:cxnSp` — built into a plain [`Shape`], never a dedicated struct
+/// (see [`ShapeNode::Connector`]'s own doc comment for why that reuse is
+/// a literal transcription of SPEC-01 §17, not this function's own
+/// shortcut). Mirrors [`build_pic`]'s shape exactly (mine `cNvPr`/`p:ph`
+/// from the nv-wrapper, capture only `p:spPr`), **not** [`build_sp`]'s: a
+/// real `p:cxnSp` has no `p:txBody` child at all (ECMA `CT_Connector`
+/// carries none), so this never even looks for one — `body` is always
+/// `None` on the result, same as if `build_sp`'s own `saw_body` flag could
+/// simply never trip. `p:nvCxnSpPr/p:cNvCxnSpPr`'s own `a:stCxn`/`a:endCxn`
+/// connection-site anchors have no typed representation (no SPEC-01 field-
+/// table row names them) and stay bag-preserved wholesale inside the
+/// result's own `unknown` — mined by nothing, same as every other
+/// out-of-subset nv-wrapper child.
+fn build_cxn(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Shape> {
+    let (cnvpr_id, name, nv) = mine_cnvpr(tree, ctx, at.node, b"nvCxnSpPr")?;
+    let id = ctx.alloc_id(cnvpr_id);
+    let ph = mine_ph(tree, ctx, nv);
+    let mut saw_sppr = false;
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| {
+            if saw_sppr || !ns.is_elem(t, n, Family::Pml, b"spPr") {
+                return false;
+            }
+            saw_sppr = true;
+            true
+        })
+    };
+    ctx.note_bag(&cap);
+    let mut sp_pr = None;
+    for ct in &cap.typed {
+        sp_pr = Some(build_sppr(tree, ctx, child_ref(ct)));
+    }
+    let (attrs, _) = elem_parts(tree, at.node)?;
+    Some(Shape {
+        id,
+        cnvpr_id,
+        name,
+        ph,
+        sp_pr,
+        body: None,
+        unknown_attrs: attrs.to_vec(),
+        unknown: cap.bag,
+        at,
+    })
+}
+
 fn build_grp(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef, depth: u32) -> Option<GroupShape> {
     let (cnvpr_id, name, _nv) = mine_cnvpr(tree, ctx, at.node, b"nvGrpSpPr")?;
     let id = ctx.alloc_id(cnvpr_id);
@@ -2050,6 +2101,7 @@ fn build_shape_node(
         b"sp" => build_sp(tree, ctx, at).map(ShapeNode::Shape),
         b"pic" => build_pic(tree, ctx, at).map(ShapeNode::Picture),
         b"grpSp" => build_grp(tree, ctx, at, depth).map(ShapeNode::Group),
+        b"cxnSp" => build_cxn(tree, ctx, at).map(ShapeNode::Connector),
         _ => None,
     }
 }

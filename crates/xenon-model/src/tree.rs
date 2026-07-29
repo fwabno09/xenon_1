@@ -1,5 +1,7 @@
 //! P0 typed tree (SPEC-01 §4/§17 reference listing, App K B.3 read-subset
-//! rows; plan W3–4 scope: sp / pic / grpSp, txBody, xfrm).
+//! rows; plan W3–4 scope: sp / pic / grpSp, txBody, xfrm — **plus cxnSp**,
+//! joined later as [`ShapeNode::Connector`], reusing [`Shape`] itself per
+//! SPEC-01 §17's own reference listing).
 //!
 //! Shape of the data, stated once (the B.5 discipline every struct here
 //! follows): an element is **typed** exactly when some part of it must be
@@ -994,9 +996,28 @@ pub struct GroupShape {
 }
 
 /// One node of the shape tree (P0 subset: the B.3 rows for `p:sp`,
-/// `p:pic`, `p:grpSp`; `p:cxnSp` and `p:graphicFrame` are preserved
-/// unknown until their tickets land — DM-REQ-8: subset membership changes
-/// what can be *said*, never whether content *survives*).
+/// `p:pic`, `p:grpSp`; **`p:cxnSp` joined this slice** as
+/// [`ShapeNode::Connector`] — `p:graphicFrame` is still preserved unknown
+/// until its own ticket lands — DM-REQ-8: subset membership changes what
+/// can be *said*, never whether content *survives*).
+///
+/// **`Connector` reuses [`Shape`] itself, rather than a dedicated struct**
+/// — a literal transcription of SPEC-01 §17's own core-model reference
+/// listing (`pub enum ShapeNode { Shape(Shape), Group(GroupShape),
+/// Connector(Shape), Picture(Picture), GraphicFrame(GraphicFrame) }`), not
+/// this crate's own invention: `p:cxnSp`'s ECMA shape (`CT_Connector`:
+/// `p:nvCxnSpPr`, `p:spPr`, `p:style?`, `p:extLst?`) is exactly the same
+/// "id/name/placeholder-link/spPr" shape [`Shape`] already types for
+/// `p:sp`, minus a `p:txBody` (`CT_Connector` has none — [`Shape::body`]
+/// is always `None` for a lifted connector, never omitted from the type,
+/// so every existing `Shape`-shaped consumer keeps working unchanged). The
+/// one real structural difference, `p:nvCxnSpPr/p:cNvCxnSpPr`'s own
+/// `a:stCxn`/`a:endCxn` connection-site anchors, has no SPEC-01 field-table
+/// row at all (not named anywhere in this crate's own reference listing)
+/// — those two elements stay bag-preserved wholesale inside [`Shape::
+/// unknown`], mined by nothing, same "not yet named by the spec, so not
+/// yet typed" posture every other out-of-subset child in this crate
+/// follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShapeNode {
     /// `p:sp`.
@@ -1005,13 +1026,16 @@ pub enum ShapeNode {
     Picture(Picture),
     /// `p:grpSp`.
     Group(GroupShape),
+    /// `p:cxnSp` — see this enum's own doc comment for why this variant
+    /// wraps [`Shape`] rather than a dedicated struct.
+    Connector(Shape),
 }
 
 impl ShapeNode {
     /// The node's derived identity.
     pub fn id(&self) -> ObjectId {
         match self {
-            ShapeNode::Shape(s) => s.id,
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => s.id,
             ShapeNode::Picture(p) => p.id,
             ShapeNode::Group(g) => g.id,
         }
@@ -1020,7 +1044,7 @@ impl ShapeNode {
     /// The node's provenance.
     pub fn at(&self) -> ChildRef {
         match self {
-            ShapeNode::Shape(s) => s.at,
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => s.at,
             ShapeNode::Picture(p) => p.at,
             ShapeNode::Group(g) => g.at,
         }
@@ -1029,7 +1053,7 @@ impl ShapeNode {
     /// The node's own unknown-children bag.
     pub fn unknown_bag(&self) -> &UnknownBag {
         match self {
-            ShapeNode::Shape(s) => &s.unknown,
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => &s.unknown,
             ShapeNode::Picture(p) => &p.unknown,
             ShapeNode::Group(g) => &g.unknown,
         }

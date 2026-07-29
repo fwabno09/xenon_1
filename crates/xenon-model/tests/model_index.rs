@@ -93,7 +93,7 @@ fn collect_para_and_run_ids(
 ) {
     for s in shapes {
         match s {
-            ShapeNode::Shape(shape) => {
+            ShapeNode::Shape(shape) | ShapeNode::Connector(shape) => {
                 if let Some(body) = &shape.body {
                     for (p, para) in body.paragraphs.iter().enumerate() {
                         let p = u32::try_from(p).expect("test fixtures stay well under u32::MAX");

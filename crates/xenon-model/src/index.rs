@@ -25,8 +25,13 @@
 //!   but now establishes: neither struct grows a field, this module is
 //!   simply the first place in the crate that needs the position-derived
 //!   id at all). `ShapeNode::Picture`/`ShapeNode::Group` never carry a
-//!   `TextBody` in the current typed tree, so only the `Shape` arm walks
-//!   text. **The paragraph key itself is an interpretation, not a literal
+//!   `TextBody` in the current typed tree, so only the `Shape`/`Connector`
+//!   arm walks text — merged into one match arm since `ShapeNode::
+//!   Connector` wraps the identical `Shape` struct (a lifted `p:cxnSp`'s
+//!   own `body` field is always `None`, so this arm's existing `if let
+//!   Some(body)` guard already does the right, no-op thing for it without
+//!   any special-casing). **The paragraph key itself is an interpretation,
+//!   not a literal
 //!   transcription** — see [`crate::object_id::ObjectId::paragraph_id`]'s
 //!   own doc comment for why (§5.1's normative text gives the combined
 //!   run form only; there is no separate worked example for a paragraph
@@ -202,7 +207,7 @@ fn walk<'p>(
         let id = node.id();
         by_id.insert(id, node);
         match node {
-            ShapeNode::Shape(shape) => {
+            ShapeNode::Shape(shape) | ShapeNode::Connector(shape) => {
                 if let Some(body) = &shape.body {
                     for (para_idx, para) in body.paragraphs.iter().enumerate() {
                         // Saturating, not panicking, on the (astronomically

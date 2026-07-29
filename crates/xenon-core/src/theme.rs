@@ -843,6 +843,37 @@ pub fn shape_line_solid_fill(sp_pr_bag: &UnknownBag) -> Option<FillRef> {
     color_ref_in(&text[solid_start..solid_end])
 }
 
+/// Whether a shape's own `p:spPr/a:ln` has **any** direct
+/// `EG_LineFillProperties` fill choice of its own (`a:noFill`/
+/// `a:solidFill`/`a:gradFill`/`a:pattFill`) -- [`shape_has_any_direct_
+/// fill`]'s line-category sibling, used by [`collect_strokes_with_
+/// chain`] to decide whether placeholder-chain line-color inheritance
+/// should be attempted at all: a shape whose own `a:ln` has a real
+/// (even unsupported) fill choice, e.g. a gradient-stroked outline,
+/// must never inherit a placeholder's line color -- that direct
+/// property already fully determines the shape's own line, regardless
+/// of whether this engine can itself resolve a color from it. `a:ln`
+/// with no fill-choice child at all (e.g. only `@w` authored) returns
+/// `false`, same as no `a:ln` at all -- both are genuinely "nothing of
+/// its own to prefer over inheritance", unlike an authored-but-
+/// unsupported fill kind.
+fn shape_ln_has_any_direct_fill(sp_pr_bag: &UnknownBag) -> bool {
+    let Some(ln_bytes) = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()))
+        .map(|e| e.bytes.as_slice())
+    else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(ln_bytes) else {
+        return false;
+    };
+    ["noFill", "solidFill", "gradFill", "pattFill"]
+        .iter()
+        .any(|tag| find_tag_start(text, tag).is_some())
+}
+
 /// Scan a shape's own `p:spPr` [`UnknownBag`] for its `a:ln` child and
 /// extract its own `@w` (EMU) -- the direct-properties half of stroke
 /// *width* resolution, [`shape_line_solid_fill`]'s width-category
@@ -1124,7 +1155,7 @@ fn collect_strokes(
 ) {
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 if let Some(sp_pr) = &s.sp_pr {
                     if let Some(rgb) = resolve_shape_line_color_full(
                         &s.unknown,
@@ -1193,7 +1224,7 @@ fn collect_stroke_widths(
 ) {
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 let sp_pr_bag = s.sp_pr.as_ref().map(|p| &p.unknown);
                 let empty_bag = UnknownBag::new();
                 let width = resolve_shape_line_width_full(
@@ -1236,7 +1267,7 @@ fn collect_stroke_styles(
 ) {
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 if let Some(sp_pr) = &s.sp_pr {
                     if let Some(style) = shape_ln_style(&sp_pr.unknown) {
                         out.push((s.id, style));
@@ -1489,7 +1520,7 @@ fn collect_strokes_with_chain(
     let empty_bag = UnknownBag::new();
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 let own = s.sp_pr.as_ref().and_then(|sp_pr| {
                     resolve_shape_line_color_full(
                         &s.unknown,
@@ -1499,7 +1530,24 @@ fn collect_strokes_with_chain(
                         scheme,
                     )
                 });
+                // Same guard `collect_fills_with_chain`/`collect_
+                // gradient_fills_with_chain` already carry (thirty-
+                // eighth run): a shape whose own `a:ln` has *any* direct
+                // fill choice, even one this engine doesn't resolve a
+                // color from (`a:gradFill`/`a:pattFill`/`a:noFill`),
+                // must never inherit a placeholder's line color -- that
+                // direct (if unsupported) property already fully
+                // determines the shape's own line, the same "direct
+                // properties win" precedence the fill category's own
+                // fix already established one category over.
+                let has_own_direct_line_fill = s
+                    .sp_pr
+                    .as_ref()
+                    .is_some_and(|sp_pr| shape_ln_has_any_direct_fill(&sp_pr.unknown));
                 let inherited = own.or_else(|| {
+                    if has_own_direct_line_fill {
+                        return None;
+                    }
                     let ph = s.ph.as_ref()?;
                     xenon_layout::placeholder::resolve_placeholder_property(
                         ph,
@@ -1563,7 +1611,7 @@ fn collect_fills(
 ) {
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 if let Some(sp_pr) = &s.sp_pr {
                     if let Some(rgb) = resolve_shape_fill_full(
                         &s.unknown,
@@ -1873,7 +1921,7 @@ fn collect_gradient_fills(
 ) {
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 if let Some(sp_pr) = &s.sp_pr {
                     if let Some(grad) = resolve_shape_gradient_fill_full(
                         &s.unknown,
@@ -1941,7 +1989,7 @@ fn collect_gradient_fills_with_chain(
     let empty_bag = UnknownBag::new();
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 let own = s.sp_pr.as_ref().and_then(|sp_pr| {
                     resolve_shape_gradient_fill_full(
                         &s.unknown,
@@ -2060,7 +2108,7 @@ fn collect_fills_with_chain(
     let empty_bag = UnknownBag::new();
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 let own = s.sp_pr.as_ref().and_then(|sp_pr| {
                     resolve_shape_fill_full(&s.unknown, &sp_pr.unknown, theme_tree, clr_map, scheme)
                 });
@@ -4315,6 +4363,84 @@ mod tests {
         );
     }
 
+    /// `ShapeNode::Connector` (`p:cxnSp`) resolves fill/stroke exactly like
+    /// `ShapeNode::Shape` -- both wrap the identical `Shape` struct and every
+    /// collector in this module matches them with the same `Shape(s) |
+    /// Connector(s)` arm (see that variant's own doc comment). This is a
+    /// real behavioral check, not just a compile check: a real found file
+    /// (`lo_oox_connectorConnection.pptx`) has exactly this shape --
+    /// `p:cxnSp` with a direct `a:ln/a:solidFill` and a `p:style/a:fillRef`
+    /// -- so both categories must resolve for a connector the same way they
+    /// already do for a generic shape.
+    #[test]
+    fn resolve_slide_fills_and_strokes_treat_a_connector_exactly_like_a_shape() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        // Two separate top-level `p:spPr` children -- real capture puts
+        // each in its own bag entry (`bag_with`'s single-entry helper
+        // would glue them into one blob instead, which `shape_solid_fill`'s
+        // own entry-by-entry scan would then simply not recognize).
+        let mut sp_pr_bag = UnknownBag::new();
+        sp_pr_bag.push(
+            Anchor::AtStart,
+            br#"<a:ln><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:ln>"#.to_vec(),
+        );
+        sp_pr_bag.push(
+            Anchor::AtStart,
+            br#"<a:solidFill><a:srgbClr val="445566"/></a:solidFill>"#.to_vec(),
+        );
+        let connector = ShapeNode::Connector(Shape {
+            id: ObjectId::from_key("cxn#direct"),
+            cnvpr_id: 7,
+            name: String::from("Connector: Elbow 6"),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: sp_pr_bag,
+                at: cr(),
+            }),
+            // A real p:cxnSp never has a p:txBody -- pinned here too, not
+            // just asserted by the lift path.
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let tree = tree_of_shapes(vec![connector]);
+
+        let fills = resolve_slide_fills(&tree, &theme, &map, &scheme);
+        assert_eq!(fills.len(), 1, "the connector's direct solidFill resolves");
+        assert_eq!(
+            (fills[0].0, (fills[0].1.r, fills[0].1.g, fills[0].1.b)),
+            (ObjectId::from_key("cxn#direct"), (0x44, 0x55, 0x66))
+        );
+
+        let strokes = resolve_slide_strokes(&tree, &theme, &map, &scheme);
+        assert_eq!(
+            strokes.len(),
+            1,
+            "the connector's direct line color resolves"
+        );
+        assert_eq!(
+            (
+                strokes[0].0,
+                (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b)
+            ),
+            (ObjectId::from_key("cxn#direct"), (0x11, 0x22, 0x33))
+        );
+
+        // The width/style/kind categories descend the same or-pattern arm
+        // too; a quick total-function sanity check that they don't panic
+        // or silently skip the connector.
+        assert_eq!(resolve_slide_stroke_widths(&tree, &theme).len(), 1);
+        assert!(
+            crate::shape_kind::slide_path_kinds(&tree).is_empty(),
+            "no prstGeom on this fixture -> default Rect, not listed"
+        );
+    }
+
     #[test]
     fn resolve_slide_stroke_widths_resolves_every_shape_including_the_hairline_default() {
         let theme = fmt_scheme_theme_tree();
@@ -5501,5 +5627,57 @@ mod tests {
             resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
         assert_eq!(strokes.len(), 1);
         assert_eq!(strokes[0].0, ObjectId::from_key("slide#g#title"));
+    }
+
+    /// A fourth instance of the same "narrow condition instead of
+    /// any-direct-property" bug family the thirty-eighth run already
+    /// fixed twice for fills/gradients, found by deliberately checking
+    /// the line/stroke category's own chain resolver for the analogous
+    /// gap: a shape with a direct but unsupported `a:ln` fill (a
+    /// gradient-stroked outline, real ECMA content -- confirmed on
+    /// `poi_backgrounds.pptx` slide2's own "Title 1", `lo_sd_
+    /// tdf114848.pptx` slide1's own shape) and a `p:ph` link must not
+    /// inherit a placeholder's line color, the same "direct properties
+    /// win, even an unsupported direct property" precedence
+    /// `shape_has_any_direct_fill` already established for fills. No
+    /// real corpus file happens to combine this exact shape with an
+    /// ancestor placeholder that has its own resolvable line color (both
+    /// real hits checked by hand resolve to zero inherited strokes
+    /// either way), so this is a hand-built fixture, same honest
+    /// posture the seventeenth/twenty-first runs' own inheritance tests
+    /// used when no real file exercised those gaps either.
+    #[test]
+    fn resolve_slide_strokes_with_chain_a_direct_unsupported_line_fill_suppresses_inheritance() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            Some(
+                concat!(
+                    r#"<a:ln><a:gradFill><a:gsLst>"#,
+                    r#"<a:gs pos="0"><a:schemeClr val="accent1"/></a:gs>"#,
+                    r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                    r#"</a:gsLst><a:lin ang="0"/></a:gradFill></a:ln>"#,
+                )
+                .as_bytes(),
+            ),
+        )]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
+        )]);
+
+        let strokes =
+            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert!(
+            strokes.is_empty(),
+            "a direct (gradient-stroked, unsupported) a:ln fill must suppress line-color \
+             inheritance entirely: {strokes:?}"
+        );
     }
 }

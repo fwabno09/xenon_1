@@ -64,7 +64,7 @@ pub fn slide_path_kinds(tree: &ShapeTree) -> Vec<(ObjectId, PathKind)> {
 fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 if let Some(sp_pr) = &s.sp_pr {
                     if let Some(kind) = prst_geom_kind(&sp_pr.unknown) {
                         if kind != PathKind::Rect {

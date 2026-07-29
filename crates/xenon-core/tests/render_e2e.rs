@@ -15,6 +15,7 @@ use xenon_core::render::{
     slide_part_names,
 };
 use xenon_layout::math::SCALE_FX_ONE;
+use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
@@ -302,13 +303,18 @@ fn ascii_text_resolves_its_one_textbox_at_the_authored_position() {
 // top-level textbox, two top-level "Rounded Rectangle" shapes, and a
 // 2-child group whose chOff/chExt exactly equal its own off/ext -- an
 // identity remap, so the group's picture and textbox children keep their
-// authored off/ext verbatim); and a connector (`p:cxnSp`) plus a table
-// (`p:graphicFrame`), both outside the P0 subset and so silently absent
-// from the resolved scene (DM-REQ-8), not a wrong count.
+// authored off/ext verbatim); **plus, as of `p:cxnSp` joining the P0
+// subset (`ShapeNode::Connector`), an eighth**: "Straight Arrow Connector
+// 14" (`p:cxnSp`, own `a:xfrm` off `(6566520,5974432)` ext
+// `(1101824,0)` -- a real zero-height horizontal connector, hand-verified
+// against the fixture's raw bytes), now resolved exactly like any other
+// xfrm-bearing shape. A table (`p:graphicFrame`) remains outside the P0
+// subset and so stays silently absent from the resolved scene (DM-REQ-8),
+// not a wrong count.
 // ---------------------------------------------------------------------
 
 #[test]
-fn python_pptx_real_world_fixture_resolves_seven_shapes_at_expected_positions() {
+fn python_pptx_real_world_fixture_resolves_eight_shapes_at_expected_positions() {
     let Some(bytes) = test_examples_pptx_or_skip("python-pptx_test_slides.pptx") else {
         return;
     };
@@ -321,11 +327,11 @@ fn python_pptx_real_world_fixture_resolves_seven_shapes_at_expected_positions() 
     assert_eq!(resolved.slide_h_emu, 6_858_000);
     assert_eq!(
         resolved.shapes.len(),
-        7,
-        "title (no xfrm) skipped; cxnSp/graphicFrame outside the P0 subset; \
-         7 xfrm-bearing sp/pic nodes remain (content placeholder, top-level \
-         picture, top-level textbox, two Rounded Rectangles, and the \
-         group's picture+textbox)"
+        8,
+        "title (no xfrm) skipped; graphicFrame outside the P0 subset; \
+         8 xfrm-bearing sp/pic/cxnSp nodes remain (content placeholder, \
+         top-level picture, top-level textbox, two Rounded Rectangles, the \
+         group's picture+textbox, and the straight-arrow connector)"
     );
 
     let mut aabbs: Vec<(i64, i64, i64, i64)> =
@@ -382,18 +388,22 @@ fn python_pptx_real_world_fixture_resolves_seven_shapes_at_expected_positions() 
             7_668_344 + 914_400,
             5_517_232 + 914_400,
         ),
+        // Straight Arrow Connector 14 (p:cxnSp, own xfrm, cy=0 -- a real
+        // zero-height horizontal connector, not a degenerate-rule case:
+        // both off and ext are directly authored).
+        (6_566_520, 5_974_432, 6_566_520 + 1_101_824, 5_974_432),
     ];
     expected.sort();
     assert_eq!(aabbs, expected);
 
     // Render for real and sanity-check pixel dimensions + a non-blank
-    // canvas (seven stroked rectangles, not zero).
+    // canvas (eight stroked shapes, not zero).
     let png_bytes = render_slide_png(&bytes, &names[0]).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert_eq!((w, h), (960, 720));
     assert!(
         !all_pixels_white(&pixels),
-        "7 resolved shapes should paint something"
+        "8 resolved shapes should paint something"
     );
 }
 
@@ -404,8 +414,8 @@ fn python_pptx_real_world_fixture_resolves_seven_shapes_at_expected_positions() 
 /// bytes — layout2's title `p:sp` carries a bare `<p:spPr/>`), so the
 /// chain must skip the layout level and inherit from slideMaster1.xml's
 /// title placeholder instead: off `(457200,274638)` ext
-/// `(8229600,1143000)`. That makes 8 resolved shapes where the simple
-/// path above resolves 7 (title newly included).
+/// `(8229600,1143000)`. That makes 9 resolved shapes where the simple
+/// path above resolves 8 (title newly included).
 #[test]
 fn python_pptx_via_the_chain_aware_path_also_resolves_the_title_from_its_master() {
     let Some(bytes) = test_examples_pptx_or_skip("python-pptx_test_slides.pptx") else {
@@ -418,8 +428,8 @@ fn python_pptx_via_the_chain_aware_path_also_resolves_the_title_from_its_master(
     let resolved = resolve_slide_scene_with_chain(&bytes, &names[0]).expect("resolves");
     assert_eq!(
         resolved.shapes.len(),
-        8,
-        "the 7 xfrm-bearing shapes plus the title, now inherited from the master"
+        9,
+        "the 8 xfrm-bearing shapes plus the title, now inherited from the master"
     );
     let title_aabb = (
         457_200i64,
@@ -448,7 +458,7 @@ fn python_pptx_via_the_chain_aware_path_also_resolves_the_title_from_its_master(
     assert_eq!((w, h), (960, 720));
     assert!(
         !all_pixels_white(&pixels),
-        "8 resolved shapes should paint something"
+        "9 resolved shapes should paint something"
     );
     let (bx0, by0, bx1, by1) = non_white_bbox(w, h, &pixels).expect("non-blank canvas");
     // The title's device rect (round_emu(emu, 9525), scale 1.0):
@@ -459,7 +469,7 @@ fn python_pptx_via_the_chain_aware_path_also_resolves_the_title_from_its_master(
     assert!(bx0 as i64 <= 48 + 2, "left edge at/near x=48, got {bx0}");
     assert!(by0 as i64 <= 29 + 2, "top edge at/near y=29, got {by0}");
     // Sanity: the bbox must extend well past the title alone (the other
-    // 7 shapes are still there too).
+    // 8 shapes are still there too).
     assert!(
         bx1 > 500,
         "bbox should extend past the title's own right edge, got {bx1}"
@@ -2489,6 +2499,81 @@ fn real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_to_exerc
         &pixels[0..4],
         &[255, 255, 255, 255],
         "the actual CLI entry point's own top-left corner pixel, real file, real PNG bytes"
+    );
+}
+
+// ---------------------------------------------------------------------
+// p:cxnSp real-world proof (crate::theme's fill/stroke/gradient/kind
+// collectors all now merge ShapeNode::Shape|Connector into one match arm;
+// this is the real-file check that the merge actually renders a
+// connector, not just that it compiles/unit-tests in isolation).
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_oox_connectorConnection.pptx` slide1: a real
+/// `p:cxnSp` ("Connector: Elbow 6", `cNvPr id="7"`, `bentConnector5`
+/// `prstGeom`, `rot="16200000" flipH="1"` own `a:xfrm`, `p:style/
+/// a:lnRef idx="2"` -> `accent1` with no ops of its own) that, before this
+/// slice, was entirely invisible to the layout/render pipeline -- `p:cxnSp`
+/// failed `shape_liftable`'s trial, so it never even entered `ShapeTree::
+/// shapes`, staying opaque inside its parent `p:spTree`'s own bag. This
+/// test proves it now resolves and paints through the actual CLI entry
+/// point, not merely that the workspace still compiles/builds.
+#[test]
+fn real_world_cxnsp_resolves_geometry_and_stroke_through_the_actual_cli_entry_point() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_connectorConnection.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1, "one slide in this fixture");
+    let slide1 = &names[0];
+
+    // The connector's own derived id -- same B.4 formula every other
+    // shape kind uses, computed here rather than hardcoded so this test
+    // documents *how* to derive it, not just its opaque hex value.
+    let connector_id = ObjectId::derive_shape(slide1, 7);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let resolved = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == connector_id)
+        .expect(
+            "the connector must be part of the resolved scene now -- it could not have \
+             been before this slice, since ShapeNode::Connector did not exist and p:cxnSp \
+             failed shape_liftable's trial",
+        );
+    // The connector's own authored a:xfrm, preserved exactly (off/ext are
+    // the *local* pre-transform frame `ResolvedShape` stores).
+    assert_eq!(resolved.local_off, (4_788_764, 1_292_439));
+    assert_eq!(resolved.local_ext, (2_179_467, 3_784_849));
+    assert_eq!(resolved.rot_60kdeg, 16_200_000);
+    assert!(resolved.flip_h);
+    assert!(!resolved.flip_v);
+
+    // Its p:style/a:lnRef idx=2 -> accent1 (no ops on this real shape's own
+    // fillRef/lnRef phClr) resolves a real stroke color -- the same
+    // resolve_slide_strokes_with_chain path every plain p:sp already uses,
+    // now also reached for a p:cxnSp.
+    let (_, stroke_color) = scene
+        .strokes
+        .iter()
+        .find(|(id, _)| *id == connector_id)
+        .expect("the connector's p:style/a:lnRef must resolve a stroke color");
+    assert!(
+        stroke_color.a > 0,
+        "resolved stroke color must be opaque-or-translucent, not a null/zero placeholder"
+    );
+
+    // Render for real through the actual CLI entry point and confirm the
+    // canvas is not blank -- real PNG bytes, not just resolved geometry.
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(w > 0 && h > 0, "a real decoded canvas, got {w}x{h}");
+    assert!(
+        !all_pixels_white(&pixels),
+        "the connector plus the two rectangles on this slide should paint something"
     );
 }
 

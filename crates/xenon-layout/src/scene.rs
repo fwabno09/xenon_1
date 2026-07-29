@@ -1,6 +1,9 @@
 //! SPEC-04 resolved-scene output (LR-REQ-13/14/15; LR-A6/A7; LR-INV-1/4):
-//! flattens the P0 shape tree (`p:sp`/`p:pic`/`p:grpSp`, any nesting depth)
-//! into a flat, z-ordered `Vec<ResolvedShape>` — group nesting does not
+//! flattens the P0 shape tree (`p:sp`/`p:pic`/`p:grpSp`/`p:cxnSp`, any
+//! nesting depth) into a flat, z-ordered `Vec<ResolvedShape>` — a
+//! `ShapeNode::Connector` resolves its geometry exactly like a
+//! `ShapeNode::Shape` (same match arm, both bind the identical `Shape`
+//! struct — see that variant's own doc comment). Group nesting does not
 //! survive into the resolved scene (LR-A7's reference pseudocode:
 //! `flatten_z(slide.shapes)`), each shape carrying the single composed
 //! [`crate::affine::Affine2Fx`] that maps its own authored `(off, ext)`
@@ -223,7 +226,7 @@ fn walk_with_chain(
 ) {
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => match sp_pr_xfrm(&s.sp_pr) {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => match sp_pr_xfrm(&s.sp_pr) {
                 Some(xfrm) => resolve_leaf_xfrm(s.id, xfrm, incoming, out),
                 None => match s
                     .ph
@@ -323,7 +326,9 @@ fn walk(
 ) {
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => resolve_leaf(s.id, &s.sp_pr, incoming, out, notes),
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                resolve_leaf(s.id, &s.sp_pr, incoming, out, notes)
+            }
             ShapeNode::Picture(p) => resolve_leaf(p.id, &p.sp_pr, incoming, out, notes),
             ShapeNode::Group(g) => {
                 let Some(xfrm) = sp_pr_xfrm(&g.grp_sp_pr) else {

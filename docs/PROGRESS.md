@@ -814,8 +814,115 @@
   the new `object_id_paragraph_key_vector` vector test); every other
   crate's own per-binary count unchanged. `cargo fmt --check`/`cargo
   clippy --workspace --all-targets -- -D warnings` both clean.
+  **Forty-second run**: `p:cxnSp` joins the P0 typed subset for the first
+  time, as `ShapeNode::Connector(Shape)` — a **literal transcription** of
+  SPEC-01 §17's own core-model reference listing (which already names
+  `Connector(Shape)` as a `ShapeNode` variant, reusing the exact struct
+  `p:sp` uses, not a dedicated type), not this crate's own invention. A
+  `p:cxnSp` was previously **entirely invisible** to the layout/render
+  pipeline — it failed `shape_liftable`'s trial outright (only `sp`/`pic`/
+  `grpSp` were recognized local names), so it never even entered
+  `ShapeTree::shapes`, staying opaque in its parent's raw bag. `xenon-
+  model::lift::build_cxn` mines `cNvPr`/`p:ph` out of `p:nvCxnSpPr` and
+  types `p:spPr`, mirroring `build_pic`'s shape exactly (never `build_sp`'s
+  — a real `CT_Connector` has no `p:txBody` at all, so `Shape::body` is
+  always `None` on a lifted connector, not just absent-by-fixture);
+  `p:nvCxnSpPr/p:cNvCxnSpPr`'s own `a:stCxn`/`a:endCxn` connection-site
+  anchors have no SPEC-01 field-table row naming them and stay
+  bag-preserved wholesale, mined by nothing. Every real exhaustive match on
+  `ShapeNode` this run found by grepping the whole workspace first (ten
+  files: `xenon-model::{tree,lift,index}` + two of its own test files,
+  `xenon-layout::{scene,geometry,placeholder}`, `xenon-core::{theme,
+  shape_kind}`) now merges `ShapeNode::Shape(s) | ShapeNode::Connector(s)`
+  into one arm wherever the two variants' identical `Shape` payload makes
+  the existing code correct unchanged (`placeholder.rs`'s own placeholder-
+  candidate scan already had a catch-all wildcard and needed no edit at
+  all — a connector is deliberately never treated as a placeholder-property
+  candidate, matching real-world usage) — no separate connector-shaped
+  logic anywhere in the fill/stroke/gradient/width/style resolvers, the
+  scene walker, the geometry walker, or the placeholder-idx duplicate
+  diagnostic. Proven on a real found file end to end, not just unit-level:
+  `Test_Examples/pptx/lo_oox_connectorConnection.pptx` slide1's "Connector:
+  Elbow 6" (own `a:xfrm` — `rot="16200000" flipH="1"`, off `(4788764,
+  1292439)`, ext `(2179467,3784849)` — `bentConnector5` `prstGeom`, falling
+  back to `PathKind::Rect` the same honest way every one of the other 185
+  unsupported presets already does, and `p:style/a:lnRef idx="2"` ->
+  `accent1`) now resolves through `resolve_slide_scene_with_theme` and
+  paints through the actual `render_slide_png_with_theme` CLI entry point —
+  a shape that rendered as nothing at all before this run now has a real
+  resolved geometry and stroke color. A second real file
+  (`python-pptx_test_slides.pptx`, already a committed `render_e2e.rs`
+  fixture) incidentally has its own `p:cxnSp` too, shifting that file's own
+  previously-pinned "seven/eight resolved shapes" counts up by exactly
+  one (now eight/nine) — both tests' names and pinned AABB lists updated
+  honestly to match the new, correct behavior, not silently left stale.
+  `p:graphicFrame` remains the one out-of-subset P0 shape kind (DM-REQ-8,
+  unchanged). **A live, same-file concurrency episode, detected and
+  reconciled cleanly, not avoided**: a concurrent instance was found
+  actively rewriting `xenon-core::theme.rs` mid-run (a transient compile
+  error — a call site referencing a not-yet-fully-written function name —
+  surfaced, then resolved on its own after the file's own mtime/line-count
+  stopped changing across repeated polls roughly a minute apart, the same
+  "don't trust a mid-write snapshot" pattern this file has documented
+  several times before); their complete, correct, independently-verified
+  slice (`shape_ln_has_any_direct_fill` + a `collect_strokes_with_chain`
+  guard suppressing placeholder line-color inheritance when a shape's own
+  `a:ln` has any direct, even unsupported, fill choice — the stroke
+  category's exact counterpart to the fill category's own thirty-eighth-run
+  guard) is bundled into this run's own commit alongside this run's own
+  work, credited separately here rather than claimed, per this file's own
+  established reconciliation precedent (twenty-fifth/thirtieth runs).
+  `cargo test --workspace`: **427 -> 431** (summed `passed;` fields and a
+  raw `... ok` line count agree, twice); of that +4, **three are this
+  run's own** (`xenon-core` lib's
+  `resolve_slide_fills_and_strokes_treat_a_connector_exactly_like_a_shape`,
+  `xenon-core::tests::render_e2e`'s
+  `real_world_cxnsp_resolves_geometry_and_stroke_through_the_actual_cli_entry_point`,
+  `xenon-model::tests::lift_p0`'s
+  `cxnsp_lifts_as_connector_with_ph_and_own_xfrm`) and **one is the
+  concurrent instance's own** (`xenon-core` lib's
+  `resolve_slide_strokes_with_chain_a_direct_unsupported_line_fill_suppresses_inheritance`).
+  Per-binary: `xenon-core` lib **123 -> 125**, `tests/render_e2e.rs`
+  **33 -> 34**, `xenon-model` `tests/lift_p0.rs` **44 -> 45**; every other
+  binary unchanged. `cargo fmt --check`/`cargo clippy --workspace
+  --all-targets -- -D warnings` both clean; `layer_check.rs` reconfirmed
+  green (3/3, unchanged — no crate-layering edge crossed).
 
 ## In flight
+- **Forty-second run**: `git log --oneline -3`/`git status` at the start
+  showed `a83ad55` at HEAD with a clean tree (only the usual long-standing
+  non-colliding untracked files: `Test_Examples/`, `crates/xenon-model/
+  examples/`, `tools/gen_synthetic_pptx.ps1`, two spec/decision archive
+  files). This run chose `p:cxnSp` support, which by its own nature had to
+  touch `xenon-core::theme.rs` (the collision zone many prior runs'
+  entries have named) to merge `ShapeNode::Connector` into eight existing
+  fill/stroke/gradient collectors there. A live collision was found
+  mid-run: a `cargo test --no-run` hit a transient "cannot find function
+  `shape_ln_has_any_direct_fill`" compile error referencing a function
+  whose definition a `git diff` moments later showed present and
+  correctly named — a concurrent instance's own in-progress rewrite of the
+  same file, caught mid-write between two tool calls. Polled `stat -c %Y`/
+  `wc -l` on `theme.rs` every 8-15 seconds; the file's mtime and line count
+  (5622 -> 5672) were still changing at the first two checks and fully
+  stable for over a minute afterward, confirming the write had finished
+  rather than merely pausing. Re-read the settled file: this run's own ten
+  `Shape(s) | Connector(s)` merges were all still present and correctly
+  spliced in around the other instance's own new `shape_ln_has_any_direct_
+  fill` function and its `collect_strokes_with_chain` guard (a stroke-
+  category counterpart to the existing fill-category direct-fill-vs-
+  inheritance guard) — both changes coexist in the same functions without
+  overlapping logic, confirmed by a clean rebuild and the full workspace
+  suite going green (431/0). `git log`/`git status` still showed `a83ad55`
+  at HEAD and the same file set dirty right up to this run's own commit —
+  the other instance never landed its own commit independently this run
+  (unlike the thirty-fifth run's own episode), so its complete, verified,
+  non-overlapping slice is bundled into this run's own commit below and
+  credited separately in `## Status` above, per this file's own established
+  reconciliation precedent (twenty-fifth/thirtieth runs) rather than left
+  to rot uncommitted or claimed as this run's own authorship. The same
+  long-standing non-colliding concurrent instance's own untracked files
+  (`crates/xenon-model/examples/validate_pptx.rs`, `tools/
+  gen_synthetic_pptx.ps1`) are still present, untouched.
 - **Resolved since the thirty-first run's own snapshot above**: the
   gradient-fill work that snapshot found live/in-flight (and one test
   failing) is this run's own (the thirty-second run) — it has since
@@ -1034,6 +1141,175 @@
   + `tools/gen_synthetic_pptx.ps1` are still present, untracked, and
   untouched — the same long-standing non-colliding concurrent instance's
   files every prior run's note has tracked.
+
+## Done (this iteration, 2026-07-29 forty-second run — `p:cxnSp` joins the
+## P0 typed subset as `ShapeNode::Connector(Shape)`, closing the standing
+## Next-list "p:cxnSp connector modeling" item; a live same-file
+## concurrency episode with `xenon-core::theme.rs` detected, waited out,
+## and reconciled by bundling the other instance's own complete, verified
+## slice into this commit with separate attribution)
+
+- **Why this item, out of this run's four candidates**: DM-REQ-20(a)/(b)
+  (arena-backed `ShapeTree` storage) was re-confirmed, per the forty-first
+  run's own Done entry, to need a genuinely bigger rewrite of `ShapeTree`'s
+  storage representation itself, not just a read-only index over it — out
+  of scope for one iteration. `p:graphicFrame`/table support needs its own
+  dedicated struct (`GraphicFrame { graphic_ref: GraphicRef, .. }` per
+  SPEC-01 §17's own reference listing) with real internals this engine
+  does not parse at all yet (App K §7's opaque-graphic-URI posture) — a
+  bigger, less-bounded ticket. Fill/stroke `p:clrMapOvr` wiring was
+  re-read against the thirty-seventh run's own deferred note: it needs a
+  breaking signature change threading each chain level's own raw XML (not
+  just its already-lifted `ShapeTree`) into `resolve_slide_{fills,
+  strokes}_with_chain`, and that run's own from-scratch 632-pair corpus
+  scan already found **zero** real files where it would currently produce
+  any visible difference for *any* color category — a real but low-
+  leverage, higher-risk change to make in the same collision-prone file
+  this run already had to touch for a different reason. `p:cxnSp`, by
+  contrast, turned out to be the smallest of the four once actually
+  investigated: SPEC-01 §17's own core-model reference listing already
+  spells out `Connector(Shape)` as a `ShapeNode` variant reusing the exact
+  struct `p:sp` uses — no new struct, no new fields, and (per a full
+  workspace grep run *before* committing to this target, this session's
+  own standing instruction) exactly ten files with a real exhaustive match
+  on `ShapeNode` to update, nine of which admit a one-line `Shape(s) |
+  Connector(s)` or-pattern merge since the bound value is identically
+  typed in both arms.
+- **What landed**:
+  - `crates/xenon-model/src/tree.rs`: `ShapeNode` grew a fourth variant,
+    `Connector(Shape)`; `id()`/`at()`/`unknown_bag()` merge it with `Shape`
+    via the same or-pattern the rest of the workspace now uses.
+  - `crates/xenon-model/src/lift.rs`: `shape_liftable` recognizes `p:cxnSp`
+    (nv-wrapper `p:nvCxnSpPr`); a new `build_cxn` mines `cNvPr`/`p:ph` out
+    of `p:nvCxnSpPr` and types `p:spPr`, mirroring `build_pic`'s shape
+    exactly (not `build_sp`'s — a real `CT_Connector` has no `p:txBody` at
+    all per ECMA, so `body` is hardcoded `None`, never even attempted);
+    `build_shape_node` dispatches `b"cxnSp"` to it; `check_duplicate_
+    placeholder_idx`'s own match merges `Shape`/`Connector`. `p:nvCxnSpPr/
+    p:cNvCxnSpPr`'s own `a:stCxn`/`a:endCxn` connection-site anchors have
+    no SPEC-01 field-table row naming them — left bag-preserved wholesale,
+    mined by nothing, an honest "not yet named by the spec, so not yet
+    typed" gap, not a silent drop (the bytes still round-trip via the
+    shape's own `UnknownBag`).
+  - `crates/xenon-model/src/index.rs`, `crates/xenon-layout/src/{scene,
+    geometry}.rs`, `crates/xenon-core/src/{theme,shape_kind}.rs`: every
+    real exhaustive `ShapeNode` match (ten in total, `theme.rs` alone
+    accounting for eight — `collect_{strokes,stroke_widths,stroke_styles,
+    strokes_with_chain,fills,gradient_fills,gradient_fills_with_chain,
+    fills_with_chain}`) merges `ShapeNode::Shape(s) | ShapeNode::
+    Connector(s)` into one arm. `xenon-layout::placeholder`'s own
+    placeholder-candidate scan already had a catch-all `_ => None` and
+    needed **no edit at all** — a deliberate, documented consequence: a
+    connector is never itself treated as a placeholder-property candidate
+    for chain inheritance, matching every real-world file this run
+    scanned (none place a placeholder connector).
+  - `crates/xenon-model/tests/{lift_p0,model_index}.rs`: two pre-existing
+    exhaustive test-helper matches (`shape_checkpoints`'s byte-round-trip
+    checkpoint walker, `collect_para_and_run_ids`'s independent paragraph/
+    run counter) needed the identical merge to keep compiling; three more
+    pre-existing matches already had `other => panic!()` catch-alls and
+    needed no change.
+- **New tests** (red-then-green in the sense every one of these either
+  could not have compiled before this slice — `ShapeNode::Connector` did
+  not exist — or asserts a count that was materially different before it):
+  - `xenon-model::tests::lift_p0::cxnsp_lifts_as_connector_with_ph_and_own_xfrm`:
+    a fixture mirroring `lo_oox_connectorConnection.pptx`'s real "Connector:
+    Elbow 6" byte-for-byte (rot/flipH `a:xfrm`, `bentConnector5`
+    `prstGeom`, `a:stCxn`/`a:endCxn`, plus a `p:ph` this run added to also
+    exercise placeholder mining on a connector, absent from the real
+    shape) — pins the derived id (`ObjectId::derive_shape`, the same B.4
+    formula every other kind uses), `body.is_none()` explicitly (not just
+    incidentally true of this fixture), xfrm fidelity, `p:ph` mining, and
+    full byte round-trip identity (`assert_emit_identity`).
+  - `xenon-model::tests::lift_p0::unknown_kinds_and_foreign_namespace_stay_in_bag`
+    (existing test, corrected rather than left stale): previously asserted
+    a `p:cxnSp` stayed bagged; now asserts it lifts as a `Connector` with
+    the right `cnvpr_id`, and that the bag no longer contains it (while
+    `p:graphicFrame`/foreign-namespace `x:sp` still do).
+  - `xenon-core::theme::tests::resolve_slide_fills_and_strokes_treat_a_connector_exactly_like_a_shape`:
+    a hand-built `ShapeNode::Connector` with a direct `a:ln` solid line
+    color and a separate direct shape `a:solidFill` (two distinct bag
+    entries — the first draft glued them into one string via the existing
+    single-entry `bag_with` helper and the fill assertion failed for
+    exactly the right structural reason, `shape_solid_fill`'s own
+    entry-by-entry element-name scan not finding a `solidFill` entry
+    inside one that starts with `<a:ln>`, real red-then-green before the
+    fix); confirms `resolve_slide_fills`/`resolve_slide_strokes` (and, by a
+    quick sanity assertion, `resolve_slide_stroke_widths`/`slide_path_
+    kinds`) resolve a connector exactly like a generic shape — proving the
+    or-pattern merges are behaviorally correct, not merely compiling.
+  - `xenon-core::tests::render_e2e::real_world_cxnsp_resolves_geometry_and_stroke_through_the_actual_cli_entry_point`:
+    the real, non-corpus `lo_oox_connectorConnection.pptx` slide1, gated by
+    the standing `test_examples_pptx_or_skip` graceful-skip convention.
+    Computes the connector's own id via `ObjectId::derive_shape` (not
+    hardcoded), finds it in `resolve_slide_scene_with_theme`'s resolved
+    scene (impossible before this slice — the type didn't exist and the
+    shape failed its lift trial), asserts its local off/ext/rot/flipH
+    match the real authored `a:xfrm` exactly, asserts its `p:style/
+    a:lnRef idx="2"` resolves a real, non-null stroke color through
+    `resolve_slide_strokes_with_chain`, and renders through the actual
+    `render_slide_png_with_theme` CLI entry point, confirming a non-blank
+    canvas.
+  - `xenon-core::tests::render_e2e::python_pptx_real_world_fixture_resolves_eight_shapes_at_expected_positions`
+    (renamed from `..._resolves_seven_shapes_...`) and `..._via_the_chain_
+    aware_path_also_resolves_the_title_from_its_master` (both pre-existing,
+    corrected rather than left stale): `python-pptx_test_slides.pptx`
+    slide1 has its own real `p:cxnSp` ("Straight Arrow Connector 14", own
+    `a:xfrm` off `(6566520,5974432)` ext `(1101824,0)` — a genuine
+    zero-height horizontal connector, both coordinates directly authored,
+    not a degenerate-rule case) that now resolves as an eighth (then
+    ninth, chain-aware) shape; both tests' pinned counts, AABB lists, and
+    prose updated to match, verified by an example run (`resolve_slide_
+    scene`/`_with_chain` printing every resolved id + AABB against the
+    real file, written, run, and deleted before this commit per this
+    file's scratch-disposal convention) before editing the assertions,
+    not guessed at.
+- **Live concurrency episode**: see `## In flight` above for the full
+  account (detection, polling method, and reconciliation). Short version:
+  `xenon-core::theme.rs` was found mid-write by a concurrent instance
+  adding its own `shape_ln_has_any_direct_fill` guard to `collect_strokes_
+  with_chain` (the stroke category's counterpart to the fill category's
+  pre-existing direct-fill-vs-inheritance guard); waited for the file to
+  stabilize (mtime/line-count unchanged across repeated polls a minute
+  apart), confirmed this run's own ten merges were still intact and
+  correctly interleaved with the other instance's own complete, tested
+  addition, and bundled both into this commit — that other slice is not
+  authored by this run and is credited separately here and in the commit
+  message, not claimed.
+- **Test counts, independently recounted by two methods both times**
+  (summed `passed;` fields; a raw `... ok` line count) **against the
+  combined working tree** (this run's own changes plus the concurrent
+  instance's bundled slice — there was no way to isolate a clean
+  hash-addressable baseline for *only* this run's diff mid-session since
+  both changes land in the same uncommitted files, not separate stashable
+  diffs; the honest per-test attribution below is by name, not by a stash
+  trick): **427 -> 431 passed / 0 failed**. Of the +4: three are this run's
+  own (`cxnsp_lifts_as_connector_with_ph_and_own_xfrm`, `resolve_slide_
+  fills_and_strokes_treat_a_connector_exactly_like_a_shape`, `real_world_
+  cxnsp_resolves_geometry_and_stroke_through_the_actual_cli_entry_point`)
+  and one is the concurrent instance's own (`resolve_slide_strokes_with_
+  chain_a_direct_unsupported_line_fill_suppresses_inheritance`). Per-binary:
+  `xenon-core` lib **123 -> 125**, `xenon-core::tests::render_e2e` **33 ->
+  34**, `xenon-model::tests::lift_p0` **44 -> 45**; every other binary
+  unchanged (`layer_check.rs` reconfirmed **3/3**, unchanged — no
+  crate-layering edge crossed by this slice). `cargo fmt --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` both clean on the
+  fully combined tree (re-verified after `touch`-ing every changed file to
+  rule out a stale-cache false negative).
+- **Real render/pixel evidence**: `lo_oox_connectorConnection.pptx` slide1
+  rendered through the actual `render_slide_png_with_theme` CLI entry
+  point — non-blank canvas, connector resolved with its exact authored
+  `a:xfrm` and a real resolved stroke color, none of which was true before
+  this slice (the shape was not part of the resolved scene at all).
+- **Still open**: `p:graphicFrame`/table support and `p:cxnSp`'s own
+  `a:stCxn`/`a:endCxn` connection-anchor typing (no SPEC-01 field-table row
+  names them yet) remain unaddressed; DM-REQ-20(a)/(b)'s arena-backed
+  storage rewrite is untouched; fill/stroke `p:clrMapOvr` wiring remains
+  deferred with the thirty-seventh run's own zero-visible-impact finding
+  still standing.
+- REQ: SPEC-01 §17 (core-model reference listing, `ShapeNode::Connector`),
+  §5 (DM-A1, B.3/B.4 identity/lift discipline), DM-REQ-8 (subset membership
+  never affects survival).
 
 ## Done (this iteration, 2026-07-29 forty-first run — `ModelIndex`'s
 ## paragraph/run half of DM-REQ-20(c) (the thirty-ninth run's own

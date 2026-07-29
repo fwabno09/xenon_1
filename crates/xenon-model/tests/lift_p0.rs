@@ -23,8 +23,8 @@ use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{
     AlignKind, AnchorKind, AutofitKind, BulletKind, CapsKind, ChildRef, ColorValue, GroupShape,
-    LiftedPart, PctOrPts, Picture, RunKind, Shape, ShapeNode, StrikeKind, TabAlignKind,
-    UnderlineKind, VertKind, WrapKind,
+    LiftedPart, PctOrPts, Picture, PointEmu, RunKind, Shape, ShapeNode, SizeEmu, StrikeKind,
+    TabAlignKind, UnderlineKind, VertKind, WrapKind,
 };
 use xenon_opc::container::OpcLimits;
 use xenon_xml::emit::{emit_children, RawTypedChild, UnknownBag};
@@ -94,7 +94,7 @@ struct Checkpoint<'a> {
 
 fn shape_checkpoints<'a>(node: &'a ShapeNode, out: &mut Vec<Checkpoint<'a>>) {
     match node {
-        ShapeNode::Shape(sp) => {
+        ShapeNode::Shape(sp) | ShapeNode::Connector(sp) => {
             let mut typed: Vec<ChildRef> = Vec::new();
             if let Some(sp_pr) = &sp.sp_pr {
                 typed.push(sp_pr.at);
@@ -621,6 +621,97 @@ fn group_child_space_and_nested_ids() {
     assert_emit_identity(&tree, &lp, "group");
 }
 
+/// `p:cxnSp` lift: built as a [`ShapeNode::Connector`] wrapping a plain
+/// [`Shape`] (SPEC-01 §17's own reference listing), mirroring
+/// [`build_pic`]-style mining (`cNvPr`/`p:ph` out of `p:nvCxnSpPr`, `p:spPr`
+/// typed) rather than [`build_sp`]'s (no `p:txBody` at all — `body` is
+/// always `None`, never a special case for the caller). Fixture shape
+/// (rot/flipH `a:xfrm`, `bentConnector5` `prstGeom`, `a:stCxn`/`a:endCxn`
+/// connection anchors, `p:ph`) mirrors a real found file byte-for-byte
+/// (`lo_oox_connectorConnection.pptx` slide1's own "Connector: Elbow 6",
+/// hand-verified against the fixture's raw bytes; the `p:ph` here is this
+/// test's own addition, not present on that real shape, to also exercise
+/// placeholder mining on a connector).
+#[test]
+fn cxnsp_lifts_as_connector_with_ph_and_own_xfrm() {
+    let xml = slide_xml(concat!(
+        "<p:cxnSp><p:nvCxnSpPr>",
+        "<p:cNvPr id=\"7\" name=\"Connector: Elbow 6\"/>",
+        "<p:cNvCxnSpPr><a:cxnSpLocks/><a:stCxn id=\"8\" idx=\"0\"/>",
+        "<a:endCxn id=\"9\" idx=\"2\"/></p:cNvCxnSpPr>",
+        "<p:nvPr><p:ph type=\"body\" idx=\"3\"/></p:nvPr>",
+        "</p:nvCxnSpPr>",
+        "<p:spPr><a:xfrm rot=\"16200000\" flipH=\"1\">",
+        "<a:off x=\"4788764\" y=\"1292439\"/><a:ext cx=\"2179467\" cy=\"3784849\"/>",
+        "</a:xfrm><a:prstGeom prst=\"bentConnector5\"><a:avLst/></a:prstGeom>",
+        "<a:ln><a:tailEnd type=\"triangle\"/></a:ln></p:spPr>",
+        "<p:style><a:lnRef idx=\"2\"><a:schemeClr val=\"accent1\"/></a:lnRef></p:style>",
+        "</p:cxnSp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert_eq!(
+        lp.tree.shapes.len(),
+        1,
+        "the cxnSp lifts, not left in the bag"
+    );
+    let cxn = match &lp.tree.shapes[0] {
+        ShapeNode::Connector(c) => c,
+        other => panic!("expected Connector, got {other:?}"),
+    };
+    assert_eq!(cxn.cnvpr_id, 7, "authored cNvPr@id verbatim");
+    assert_eq!(cxn.name, "Connector: Elbow 6");
+    assert_eq!(
+        cxn.id,
+        ObjectId::derive_shape("/ppt/slides/slideX.xml", 7),
+        "same B.4 derivation every other shape kind uses"
+    );
+    assert_eq!(
+        cxn.ph.as_ref().map(|p| (p.ph_type.clone(), p.idx)),
+        Some((Some(String::from("body")), Some(3))),
+        "p:ph mines identically to a p:sp's"
+    );
+    assert!(
+        cxn.body.is_none(),
+        "a real CT_Connector has no p:txBody at all -- always None, not just absent-this-fixture"
+    );
+    let xfrm = cxn
+        .sp_pr
+        .as_ref()
+        .and_then(|p| p.xfrm.as_ref())
+        .expect("a:xfrm typed");
+    assert_eq!(xfrm.rot_60kdeg, 16_200_000);
+    assert!(xfrm.flip_h);
+    assert!(!xfrm.flip_v);
+    assert_eq!(
+        xfrm.off_emu(),
+        PointEmu {
+            x: 4_788_764,
+            y: 1_292_439
+        }
+    );
+    assert_eq!(
+        xfrm.ext_emu(),
+        SizeEmu {
+            cx: 2_179_467,
+            cy: 3_784_849
+        }
+    );
+    // a:prstGeom/a:ln/p:style are not in the P0 subset -- they stay in
+    // spPr's own bag, same as for a p:sp.
+    let sp_pr_bag = bag_texts(&cxn.sp_pr.as_ref().unwrap().unknown);
+    assert!(sp_pr_bag.iter().any(|s| s.starts_with("<a:prstGeom")));
+    assert!(sp_pr_bag.iter().any(|s| s.starts_with("<a:ln>")));
+    // p:cNvCxnSpPr's own stCxn/endCxn connection anchors have no typed
+    // representation at all (no SPEC-01 field-table row names them) --
+    // preserved wholesale in the shape's own bag alongside p:style.
+    let bag = bag_texts(&cxn.unknown);
+    assert!(bag.iter().any(|s| s.contains("cNvCxnSpPr")));
+    assert!(bag.iter().any(|s| s.starts_with("<p:style>")));
+    assert_emit_identity(&tree, &lp, "cxnSp");
+}
+
 /// Worked example 3, end to end: duplicate cNvPr ids within one part —
 /// first keeps the id, second gets `:dup1`, `duplicate-id` diagnostic,
 /// both authored ids stay verbatim on the nodes.
@@ -664,10 +755,13 @@ fn duplicate_cnvpr_ids_get_dup_suffix_and_diag() {
     assert_emit_identity(&tree, &lp, "dup ids");
 }
 
-/// Out-of-subset kinds (cxnSp, graphicFrame) and same-local-name elements
-/// from a foreign namespace stay in the spTree bag, byte-verbatim; the
-/// lift types only what it can own (DM-REQ-8: survival never depends on
-/// subset membership).
+/// Out-of-subset kinds (graphicFrame) and same-local-name elements from a
+/// foreign namespace stay in the spTree bag, byte-verbatim; the lift types
+/// only what it can own (DM-REQ-8: survival never depends on subset
+/// membership). `p:cxnSp` is **no longer** one of the out-of-subset kinds
+/// (joined as [`ShapeNode::Connector`]) — this test's own fixture still
+/// carries one specifically to pin that it now lifts alongside the real
+/// `p:sp`, not to assert it stays bagged.
 #[test]
 fn unknown_kinds_and_foreign_namespace_stay_in_bag() {
     let xml = slide_xml(concat!(
@@ -682,9 +776,24 @@ fn unknown_kinds_and_foreign_namespace_stay_in_bag() {
     let tree = parse(&xml);
     let mut diags = Vec::new();
     let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
-    assert_eq!(lp.tree.shapes.len(), 1, "only the p:sp lifts in P0");
+    assert_eq!(
+        lp.tree.shapes.len(),
+        2,
+        "the p:cxnSp and the p:sp both lift in P0; graphicFrame/foreign-ns sp do not"
+    );
+    match &lp.tree.shapes[0] {
+        ShapeNode::Connector(c) => assert_eq!(c.cnvpr_id, 20),
+        other => panic!("expected the cxnSp to lift as a Connector, got {other:?}"),
+    }
+    match &lp.tree.shapes[1] {
+        ShapeNode::Shape(s) => assert_eq!(s.cnvpr_id, 22),
+        other => panic!("expected the plain sp to lift as a Shape, got {other:?}"),
+    }
     let bag = bag_texts(&lp.tree.unknown);
-    assert!(bag.iter().any(|s| s.starts_with("<p:cxnSp>")));
+    assert!(
+        !bag.iter().any(|s| s.starts_with("<p:cxnSp>")),
+        "p:cxnSp is typed now, not bagged: {bag:?}"
+    );
     assert!(bag.iter().any(|s| s.starts_with("<p:graphicFrame>")));
     assert!(
         bag.iter().any(|s| s.starts_with("<x:sp ")),

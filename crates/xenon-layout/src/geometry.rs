@@ -148,7 +148,7 @@ fn off_ext(sp_pr: &Option<SpPr>) -> Option<(i64, i64, i64, i64)> {
 fn walk(nodes: &[ShapeNode], parent: &Transform, out: &mut Vec<ResolvedRect>) {
     for node in nodes {
         match node {
-            ShapeNode::Shape(s) => {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 if let Some((x, y, cx, cy)) = off_ext(&s.sp_pr) {
                     let (dx, dy, dcx, dcy) = parent.apply(x, y, cx, cy);
                     out.push(ResolvedRect {
