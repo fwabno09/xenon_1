@@ -94,12 +94,50 @@
 //! resolve_placeholder_property` exactly as the fill category does.
 //! [`resolve_slide_strokes`] (no chain) is kept unchanged alongside it.
 //!
-//! **Deliberately out of scope**: `clrMapOvr` (a slide/layout override of
-//! the master's `p:clrMap` â€” this module always resolves through the
-//! master's map); gradient/pattern/picture fills (`a:gradFill`/
-//! `a:pattFill`/`a:blipFill` â€” only `a:solidFill` is read; `a:noFill` and
-//! anything else resolve to "no fill", same as absent); `a:ln`'s own
-//! non-color properties (`@w` width, `cap`, `cmpd`, dash pattern, arrow
+//! **`p:clrMapOvr` (SPEC-04 LR-REQ-16), thirty-seventh run**: a slide's or
+//! slideLayout's own color-map override (`<a:overrideClrMapping .../>`,
+//! the same twelve `p:clrMap` attributes) or explicit non-override
+//! (`<a:masterClrMapping/>`) now resolves via [`read_clr_map_ovr`] +
+//! [`effective_clr_map`], wired into [`resolve_slide_background`] only (see
+//! that function's own doc comment for the per-level composition and the
+//! spec-reading judgement call on how a slide's own override interacts
+//! with its layout's). **Not yet wired into the fill/stroke placeholder-
+//! chain categories** ([`resolve_slide_fills_with_chain`]/
+//! [`resolve_slide_strokes_with_chain`] still resolve every level's
+//! `a:schemeClr` through the single master-derived `clr_map` their
+//! signatures already take) â€” doing so needs those two functions to also
+//! receive the slide's and layout's own raw XML (currently they only see
+//! the already-lifted [`ShapeTree`], which does not carry `p:clrMapOvr` at
+//! all), a real signature change touching every call site including this
+//! module's own dozen unit tests, deliberately deferred: **a from-scratch
+//! scan of every one of `Test_Examples/pptx`'s 235 files' actually-
+//! rendered slides (632 slide/layout pairs checked) through the real
+//! `resolve_slide_scene_with_theme` CLI-adjacent entry point found *zero*
+//! cases where `clrMapOvr` changes any currently-or-newly-resolvable
+//! color in this corpus at all** â€” every real `overrideClrMapping` found
+//! (34 file/part hits) is one of: an unused layout no slide actually
+//! references; a slide-level override whose own twelve slots are
+//! byte-identical to its master's default identity mapping (a documented
+//! no-op); or an override on a layout whose only schemeClr-referencing
+//! `p:bg`/placeholder-fill content already fails to resolve for an
+//! unrelated, pre-existing reason (a `p:bgRef` addressing a `blipFill`/
+//! `gradFill` `a:bgFillStyleLst` slot, still out of scope per this same
+//! doc's own fill-kind note below). This module's own hand-built unit
+//! tests are therefore this run's only proof the *mechanism* is correct;
+//! `render_e2e.rs` records the corpus-scan finding and a real-file non-
+//! regression render (byte-identical PNG output on two real files where
+//! `clrMapOvr` is syntactically present but inert) rather than a real
+//! visible-difference proof, honestly, since none exists in this corpus
+//! today. Revisit wiring the fill/stroke categories once either a real
+//! distinguishing file turns up or the signature-change cost is judged
+//! worth paying anyway.
+//!
+//! **Deliberately out of scope, still**: `a:pattFill`/`a:blipFill` shape
+//! fills (only `a:solidFill` is read directly here; `a:gradFill` is
+//! [`resolve_slide_gradient_fills`]'s own separate function, not this
+//! one's; `a:noFill` and anything else resolve to "no fill", same as
+//! absent); `a:ln`'s own non-color properties (`@w` width, `cap`, `cmpd`,
+//! dash pattern, arrow
 //! heads â€” only the stroke *color* is resolved; the raster stroke width
 //! stays the existing hardcoded 1px hairline default regardless); of
 //! LR-A2/App K B.7's
@@ -121,7 +159,7 @@ use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_raster::backend::{DashPattern, LineCap, LineJoin, StrokeStyle};
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::{RawKind, RawTree};
+use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 
 /// One resolved sRGB *base* color, 8 bits per channel, no alpha â€” this is
 /// the theme-scheme/clrMap swatch representation (`a:clrScheme` rows,
@@ -244,15 +282,12 @@ pub fn read_color_scheme(theme_tree: &RawTree) -> Option<ColorScheme> {
     Some(scheme)
 }
 
-/// Read `p:clrMap`'s twelve attributes from a parsed slide master part's
-/// root (`p:sldMaster@clrMap` is actually a `<p:clrMap .../>` child
-/// element per ECMA-376, not attributes on the root â€” read accordingly).
-#[must_use]
-pub fn read_clr_map(master_tree: &RawTree) -> Option<ClrMap> {
-    let clr_map_node = find_first_by_local_name(master_tree, master_tree.root_index(), b"clrMap")?;
-    let RawKind::Element { attrs, .. } = &master_tree.node(clr_map_node).kind else {
-        return None;
-    };
+/// Shared by [`read_clr_map`] (`p:clrMap`'s own twelve attributes) and
+/// [`read_clr_map_ovr`] (`a:overrideClrMapping`'s own twelve attributes,
+/// the identical ECMA attribute set on a different element) -- an
+/// unrecognized or missing attribute's slot simply stays `None`, same
+/// posture both callers already relied on before this was factored out.
+fn clr_map_from_attrs(attrs: &[RawAttr]) -> ClrMap {
     let mut map = ClrMap::default();
     for (i, position) in CLR_MAP_POSITIONS.iter().enumerate() {
         let Some(value) = attrs
@@ -266,7 +301,56 @@ pub fn read_clr_map(master_tree: &RawTree) -> Option<ClrMap> {
         };
         map.target_slot[i] = SCHEME_SLOTS.iter().find(|&&s| s == value_str).copied();
     }
-    Some(map)
+    map
+}
+
+/// Read `p:clrMap`'s twelve attributes from a parsed slide master part's
+/// root (`p:sldMaster@clrMap` is actually a `<p:clrMap .../>` child
+/// element per ECMA-376, not attributes on the root â€” read accordingly).
+#[must_use]
+pub fn read_clr_map(master_tree: &RawTree) -> Option<ClrMap> {
+    let clr_map_node = find_first_by_local_name(master_tree, master_tree.root_index(), b"clrMap")?;
+    let RawKind::Element { attrs, .. } = &master_tree.node(clr_map_node).kind else {
+        return None;
+    };
+    Some(clr_map_from_attrs(attrs))
+}
+
+/// Read a slide's or slideLayout's own `p:clrMapOvr` (SPEC-04 LR-REQ-16):
+/// `None` both when the element is absent *and* when it is present as
+/// `<a:masterClrMapping/>` (ECMA's "no override, the ancestor
+/// slideMaster's own `p:clrMap` applies unchanged" choice) -- both cases
+/// mean the identical thing to every caller here, so this function does
+/// not distinguish them; use [`effective_clr_map`] rather than matching on
+/// `None` yourself. `Some` only for `<a:overrideClrMapping .../>`'s own
+/// twelve attributes, read via the same [`clr_map_from_attrs`]
+/// [`read_clr_map`] itself uses (`p:clrMapOvr`'s override child shares
+/// `p:clrMap`'s exact attribute set per ECMA-376's `CT_ColorMapping`/
+/// `CT_ColorMappingOverride`).
+#[must_use]
+pub fn read_clr_map_ovr(tree: &RawTree) -> Option<ClrMap> {
+    let ovr_node = find_first_by_local_name(tree, tree.root_index(), b"clrMapOvr")?;
+    let override_node = find_first_by_local_name(tree, ovr_node, b"overrideClrMapping")?;
+    let RawKind::Element { attrs, .. } = &tree.node(override_node).kind else {
+        return None;
+    };
+    Some(clr_map_from_attrs(attrs))
+}
+
+/// `tree`'s own effective clrMap for resolving *its own* authored
+/// `a:schemeClr` references: `tree`'s own [`read_clr_map_ovr`] when it
+/// resolves to `Some`, else `master_map` verbatim -- covering both the
+/// "no `p:clrMapOvr` at all" and "explicit `<a:masterClrMapping/>`" cases,
+/// and (best-effort, same degrade posture every other chain lookup in this
+/// module already follows) `tree = None` (an unresolvable part). See
+/// [`read_clr_map_ovr`]'s own doc comment for the "independent per part,
+/// always relative to the master, never chained through another non-
+/// master part's own override" judgement call this function's callers
+/// rely on.
+#[must_use]
+pub fn effective_clr_map(tree: Option<&RawTree>, master_map: &ClrMap) -> ClrMap {
+    tree.and_then(read_clr_map_ovr)
+        .unwrap_or_else(|| master_map.clone())
 }
 
 /// What a shape's own `p:spPr/a:solidFill` (or a style-ref's own color
@@ -1284,6 +1368,22 @@ pub fn resolve_bg_full(
 /// `Rgba8::WHITE`'s own RGB, when no level in the chain resolves),
 /// matching the spec's own explicit default rather than leaving the
 /// background unpainted.
+///
+/// **`p:clrMapOvr`, thirty-seventh run**: `clr_map` is the slideMaster's
+/// own `p:clrMap` (exactly as before); each of the three levels above now
+/// resolves its **own** `a:schemeClr` references (if its own `p:bg`
+/// declares any) against its **own** [`effective_clr_map`] rather than
+/// uniformly against `master_map` -- a slide/layout with no `p:clrMapOvr`
+/// of its own (or an explicit `<a:masterClrMapping/>`) resolves exactly as
+/// before (`effective_clr_map` returns `clr_map` verbatim in both cases),
+/// so this is purely additive: only a real `<a:overrideClrMapping/>`
+/// changes any observable output. The master level is never given its own
+/// override (`p:sldMaster` has no `p:clrMapOvr` choice in ECMA-376 -- its
+/// `p:clrMap` *is* the map, full stop), so it always resolves against
+/// `clr_map` directly, same as before. See [`read_clr_map_ovr`]'s own doc
+/// comment for the "independent per part, always relative to the master"
+/// reading, and this module's own top doc comment for why the fill/stroke
+/// placeholder-chain categories do not yet have this same treatment.
 #[must_use]
 pub fn resolve_slide_background(
     slide_tree: &RawTree,
@@ -1293,11 +1393,16 @@ pub fn resolve_slide_background(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> ResolvedColor {
-    for tree in [Some(slide_tree), layout_tree, master_tree]
-        .into_iter()
-        .flatten()
-    {
-        if let Some(color) = resolve_bg_full(tree, theme_tree, clr_map, scheme) {
+    let clr_map_slide = effective_clr_map(Some(slide_tree), clr_map);
+    let clr_map_layout = effective_clr_map(layout_tree, clr_map);
+    let levels: [(Option<&RawTree>, &ClrMap); 3] = [
+        (Some(slide_tree), &clr_map_slide),
+        (layout_tree, &clr_map_layout),
+        (master_tree, clr_map),
+    ];
+    for (tree, level_map) in levels {
+        let Some(tree) = tree else { continue };
+        if let Some(color) = resolve_bg_full(tree, theme_tree, level_map, scheme) {
             return color;
         }
     }
@@ -4386,6 +4491,128 @@ mod tests {
         assert_eq!(
             (resolved.r, resolved.g, resolved.b, resolved.a),
             (255, 255, 255, 255)
+        );
+    }
+
+    // ---- p:clrMapOvr (SPEC-04 LR-REQ-16) -------------------------------
+
+    #[test]
+    fn read_clr_map_ovr_reads_a_real_override() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:clrMapOvr>
+</p:sldLayout>"#;
+        let tree = parse_bytes(xml);
+        let map = read_clr_map_ovr(&tree).expect("overrideClrMapping present");
+        assert_eq!(map.resolve("bg1"), Some("dk1"));
+        assert_eq!(map.resolve("tx1"), Some("lt1"));
+    }
+
+    #[test]
+    fn read_clr_map_ovr_none_for_master_clr_mapping() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+</p:sldLayout>"#;
+        let tree = parse_bytes(xml);
+        assert!(
+            read_clr_map_ovr(&tree).is_none(),
+            "<a:masterClrMapping/> means \"no override\", same as the element being absent"
+        );
+    }
+
+    #[test]
+    fn read_clr_map_ovr_none_when_absent() {
+        let tree = parse_bytes(&sld_with_bg(""));
+        assert!(read_clr_map_ovr(&tree).is_none());
+    }
+
+    #[test]
+    fn effective_clr_map_falls_back_to_the_master_map_when_no_override_present() {
+        let (_, master_map) = scheme_and_map();
+        let tree = parse_bytes(&sld_with_bg(""));
+        let effective = effective_clr_map(Some(&tree), &master_map);
+        assert_eq!(effective.resolve("bg1"), master_map.resolve("bg1"));
+        assert_eq!(effective.resolve("tx1"), master_map.resolve("tx1"));
+    }
+
+    #[test]
+    fn effective_clr_map_falls_back_to_the_master_map_when_tree_is_none() {
+        let (_, master_map) = scheme_and_map();
+        let effective = effective_clr_map(None, &master_map);
+        assert_eq!(effective.resolve("bg1"), master_map.resolve("bg1"));
+    }
+
+    #[test]
+    fn effective_clr_map_prefers_the_parts_own_override() {
+        let (_, master_map) = scheme_and_map(); // master: bg1 -> lt1
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:clrMapOvr>
+</p:sldLayout>"#;
+        let tree = parse_bytes(xml);
+        let effective = effective_clr_map(Some(&tree), &master_map);
+        assert_eq!(
+            effective.resolve("bg1"),
+            Some("dk1"),
+            "the layout's own override (bg1 -> dk1) must win over the master's own \
+             mapping (bg1 -> lt1)"
+        );
+    }
+
+    /// **Hand-built fixture, honestly**: proves the `resolve_slide_background`
+    /// per-level composition itself works correctly (a layout's own `p:bg`
+    /// resolves its `a:schemeClr` through *that layout's own* effective
+    /// `clrMapOvr`, not the master's plain map) -- `render_e2e.rs`'s own
+    /// `real_world_*` tests record why no found file in
+    /// `Test_Examples/pptx` currently exercises a *visible* difference from
+    /// this (every real `overrideClrMapping` hit is either an unused
+    /// layout, an identity no-op, or blocked by an unrelated blipFill-style-
+    /// ref gap), so this fixture is this run's only proof the mechanism
+    /// itself is correct, same honest posture prior runs' own hand-built-
+    /// fixture-only slices used (e.g. stroke-color/dash placeholder
+    /// inheritance).
+    #[test]
+    fn resolve_slide_background_uses_the_layouts_own_clr_map_override_not_the_masters() {
+        let (scheme, master_map) = scheme_and_map(); // master: bg1 -> lt1 (white)
+        let slide = parse_bytes(&sld_with_bg(""));
+        let layout_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></p:bgPr></p:bg><p:spTree/></p:cSld>
+  <p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:clrMapOvr>
+</p:sldLayout>"#;
+        let layout = parse_bytes(layout_xml);
+        let resolved =
+            resolve_slide_background(&slide, Some(&layout), None, None, &master_map, &scheme);
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (0, 0, 0),
+            "the layout's own bg1 must resolve through its own override (bg1 -> dk1 \
+             -> black), not the master's plain map (bg1 -> lt1 -> white) -- before this \
+             run's fix this incorrectly returned white"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_background_still_uses_the_master_map_when_the_layout_has_no_override() {
+        // Regression guard: the overwhelmingly common real-world case
+        // (no p:clrMapOvr at all, or an explicit <a:masterClrMapping/>) must
+        // resolve exactly as before this run's change.
+        let (scheme, master_map) = scheme_and_map(); // master: bg1 -> lt1 (white)
+        let slide = parse_bytes(&sld_with_bg(""));
+        let layout = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></p:bgPr></p:bg>"#,
+        ));
+        let resolved =
+            resolve_slide_background(&slide, Some(&layout), None, None, &master_map, &scheme);
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (255, 255, 255),
+            "no clrMapOvr anywhere -- must still resolve via the master's own map, \
+             unchanged from before this run"
         );
     }
 

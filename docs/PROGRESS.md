@@ -598,6 +598,43 @@
   other crate's own per-binary count unchanged. `cargo fmt --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` both clean on
   the fully combined tree; `layer_check.rs` reconfirmed green (3/3).
+  **Thirty-seventh run**: `p:clrMapOvr` (SPEC-04 LR-REQ-16) —
+  `crate::theme::{read_clr_map_ovr, effective_clr_map}`, wired into
+  `resolve_slide_background` only (fill/stroke placeholder-chain
+  categories deliberately not touched this run, see `crate::theme`'s own
+  top doc comment and the Done entry below for the full reasoning). A
+  from-scratch scan of every one of `Test_Examples/pptx`'s 235 files'
+  actually-rendered slide/layout pairs (632 checked, via
+  `resolve_slide_scene_with_theme`) found **zero** cases where this
+  changes any visible output in this corpus — recorded honestly, not
+  papered over; see the Done entry below for the three reasons every real
+  `overrideClrMapping` hit (34 file/part occurrences) falls into one of.
+  `cargo test --workspace` — **407 passed / 0 failed** (up from 397, +10:
+  `xenon-core` `lib` **114** (up from 106, +8:
+  `read_clr_map_ovr_reads_a_real_override`,
+  `read_clr_map_ovr_none_for_master_clr_mapping`,
+  `read_clr_map_ovr_none_when_absent`,
+  `effective_clr_map_falls_back_to_the_master_map_when_no_override_present`,
+  `effective_clr_map_falls_back_to_the_master_map_when_tree_is_none`,
+  `effective_clr_map_prefers_the_parts_own_override`,
+  `resolve_slide_background_uses_the_layouts_own_clr_map_override_not_the_masters`,
+  `resolve_slide_background_still_uses_the_master_map_when_the_layout_has_no_override`);
+  `xenon-core`'s `tests/render_e2e.rs` **31** (up from 29, +2:
+  `real_world_read_clr_map_ovr_parses_a_genuine_dark_variant_override`,
+  `real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_to_exercising_it`);
+  every other crate's own per-binary count unchanged — confirmed via two
+  independent counting methods (a `grep -oE "^test result:.*" | awk`
+  sum-pipeline, and a `grep -c` count of individual `... ok`/`... FAILED`
+  lines), both agreeing on 407/0 both times. `cargo fmt --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` both clean on
+  the fully combined tree; `layer_check.rs` reconfirmed green (3/3).
+  Rendered two real files through the actual
+  `render_slide_png_with_theme` CLI entry point both before and after
+  this run's code change (`poi_themes.pptx` slide9,
+  `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide2): byte-
+  identical PNG output both times (SHA-256 verified equal for the first),
+  confirming no regression on real files where `clrMapOvr` is present but
+  — per the corpus scan — inert.
 
 ## In flight
 - **Resolved since the thirty-first run's own snapshot above**: the
@@ -687,6 +724,163 @@
   polled — no bundling, no reconciliation, no adopted-duplicate handling
   needed, the cleanest possible outcome of the failure mode the
   twenty-fifth/thirtieth runs' own notes flagged as still open.
+- **Thirty-seventh run**: `git log --oneline -5`/`git status` matched the
+  thirty-sixth run's own committed state (`83cb971` at HEAD) at the
+  start, mid-run before the corpus scan, and again immediately before
+  committing — no other instance's tracked files were ever dirty at any
+  point this run. The same long-standing non-colliding concurrent
+  instance's own untracked files
+  (`crates/xenon-model/examples/validate_pptx.rs`,
+  `tools/gen_synthetic_pptx.ps1`) are still present, untouched. This
+  run's own scratch corpus-scan examples
+  (`scratch_clrmapovr_scan.rs`/`scratch_pixel_probe.rs`, both under
+  `crates/xenon-core/examples/`) and eight scratch PowerShell-unzipped
+  inspection directories (repo root, never tracked) were written, run,
+  and deleted before finishing, same disposal discipline every prior
+  scratch scan in this file has followed.
+
+## Done (this iteration, 2026-07-29 thirty-seventh run — `p:clrMapOvr`,
+## SPEC-04 LR-REQ-16: a slide's/slideLayout's own color-map override,
+## wired into slide-background resolution; an honest real-235-file corpus
+## scan and its finding of zero currently-visible impact; fill/stroke
+## placeholder-chain wiring deliberately deferred)
+- **Why this item, out of `docs/PROGRESS.md`'s own Next list**: the
+  launch briefing's own candidate list named "wiring the new typed
+  `ColorSpec`/`FontFace` into rendering" first, but investigation showed
+  that is genuinely premature: those fields live on `a:rPr`/`a:pPr` (run-
+  and paragraph-level text properties), and this engine has no text-
+  rendering pipeline at all yet (no shaping, no glyph painting — still an
+  open Next-list item under "Rendering pipeline, continued") — there is
+  no consumer for a resolved run-text color to reach yet, so "unifying"
+  it with `xenon-core::theme`'s raw-XML scan would produce a value
+  nothing downstream uses. `a:pattFill` and `a:path` (radial/rect/shape)
+  gradients were both re-checked against `specs/` and confirmed to have
+  **zero** worked examples or grammar anywhere in this repo's spec suite
+  (a fresh `grep` for `pattFill`/`PatternFill`/`prstPattern` across every
+  `.tex` file returned no hits at all; `RadialGrad` is name-dropped once
+  in spec05.tex's `Paint` enum with no `fillToRect`/`tileRect` semantics,
+  same gap the thirty-fifth run already declined to guess at) — attempting
+  either would mean inventing behavior the spec does not define, contrary
+  to this project's "follow the spec text exactly" rule. `p:clrMapOvr`,
+  by contrast, has a real (if terse) normative sentence
+  (`spec04.tex`'s LR-REQ-16 row) and is already explicitly named
+  "deliberately out of scope" in `xenon-core::theme`'s own module doc
+  comment — a well-bounded, spec-grounded gap with a documented starting
+  point. `p:clrMapOvr`/`p:graphicFrame` table support/`p:cxnSp` were each
+  re-confirmed to require adding a new `ShapeNode` enum variant (breaking
+  every exhaustive match in `xenon-core::theme.rs`, the same collision
+  zone this run's own change touches) or bigger; `clrMapOvr` needed no
+  such variant, the smaller and better-isolated choice this run.
+- **What landed**: `crate::theme::read_clr_map_ovr` (reads a real
+  `<p:clrMapOvr><a:overrideClrMapping .../></p:clrMapOvr>` or
+  `<a:masterClrMapping/>` from a slide's or slideLayout's own raw XML root
+  — the two ECMA `CT_ColorMappingOverride` choices; `None` for both
+  "absent" and the explicit-no-op `masterClrMapping` case, since every
+  caller treats them identically) and `crate::theme::effective_clr_map`
+  (a part's own override if present, else the master's own plain map,
+  handed in — a pure, reusable primitive). `read_clr_map`'s own attribute-
+  reading loop was factored out into a shared `clr_map_from_attrs` helper
+  both functions now call, rather than duplicating the twelve-attribute
+  scan. Wired into `crate::theme::resolve_slide_background` only: each of
+  the three background levels (slide/layout/master) now resolves its own
+  `a:schemeClr` references against its own effective map instead of
+  uniformly against the master's — purely additive (a part with no
+  override resolves byte-identically to before, since `effective_clr_map`
+  returns the master's map verbatim in that case), so every one of the
+  eight pre-existing `resolve_slide_background`/with-chain background
+  tests kept passing unchanged with zero edits.
+- **Recorded spec-reading judgement call** (flagged honestly, not
+  transcribed from anywhere in `specs/`): `spec04.tex`'s own sole
+  normative sentence on this element ("clrMapOvr remaps bg1→dk2 on one
+  slide & that slide's scheme refs use the override scope only") only
+  describes the single-level case and does not say how a slide's own
+  override interacts with its layout's. This run's reading, applied
+  throughout: every part's own effective map is independent, always
+  relative to the slideMaster's own `p:clrMap` directly, never chained
+  through another non-master part's own (possibly also overridden) map —
+  matching both the ECMA-376 schema shape (`p:clrMapOvr` is a per-part
+  present-or-absent choice against one well-defined base, not a delta
+  stacked on another part's choice) and every real `overrideClrMapping`
+  this run's own corpus scan found (each one a complete, from-scratch
+  twelve-slot mapping, never a partial one implying layering).
+- **Deliberately not touched this run, and why**:
+  `resolve_slide_fills_with_chain`/`resolve_slide_strokes_with_chain`
+  (the placeholder-inheritance fill/stroke categories) still resolve
+  every level's `a:schemeClr` through the single master-derived `clr_map`
+  their signatures already take. Wiring `clrMapOvr` in there needs those
+  two functions to also receive the slide's and layout's own raw XML
+  (they currently only see the already-lifted `ShapeTree`, which does not
+  carry `p:clrMapOvr` at all) — a real, breaking signature change
+  touching both call sites in `render.rs` and all twelve of this module's
+  own existing unit tests for those two functions. Given the corpus-scan
+  finding below (zero real files where this would currently produce any
+  visible difference, for *any* color category, not just background),
+  this run judged the risk of that broader signature change not worth
+  paying without a concrete real-file case to prove it against, and
+  deferred it — flagged in `crate::theme`'s own top doc comment and the
+  Next list below, not silently dropped.
+- **The corpus-scan finding, honestly, in full**: a purpose-built scratch
+  scan (`crates/xenon-core/examples/scratch_clrmapovr_scan.rs`, deleted
+  before this commit per this file's scratch-disposal convention) opened
+  every one of `Test_Examples/pptx`'s 235 files, enumerated every actual
+  slide part (632 total across the corpus), followed each one's real
+  `IO-A1` slideLayout rel, and checked whether that layout's own raw XML
+  contains `overrideClrMapping` at all. **Zero** of the 632 real slide/
+  layout pairs currently render any visible difference from this run's
+  change, for one of three reasons, all independently confirmed against
+  real bytes: (1) an `overrideClrMapping` present on a layout **no slide
+  in that same file actually references** (dead XML — e.g. every hit in
+  `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` and
+  `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`'s own `slideLayout9`);
+  (2) a real slide-level override whose own twelve slots are byte-
+  identical to the typical identity mapping (`poi_60810.pptx` slide18,
+  `poi_aptia.pptx` slide7 — both hand-verified against raw bytes, a
+  genuine but inert no-op); (3) a layout-level override on a layout that
+  **is** actually used (`poi_themes.pptx` slideLayout47/slide9,
+  slideLayout6/slide3; `poi_ae.ac.uaeu...GeomLec1.pptx` slideLayout4/
+  slide2+slide3; `poi_ArtisticEffectSample.pptx` slideLayout6/slide2) but
+  whose only schemeClr-referencing `p:bg` (`p:bgRef` addressing a
+  `blipFill` `a:bgFillStyleLst` slot in every one of these five real
+  cases, hand-verified against `poi_themes.pptx`'s own `theme5.xml`) was
+  already unresolved for a separate, pre-existing, unrelated reason (this
+  module's `a:pattFill`/`a:blipFill`-are-out-of-scope note, unchanged by
+  this run). No placeholder shape with a direct schemeClr fill/stroke
+  referencing a `bg1`/`tx1`/`bg2`/`tx2` slot was found on any of these
+  five actually-used layouts either (the fill/stroke-with-chain category
+  would have nothing to show even if it were wired this run). This is
+  recorded in detail so a future run does not have to redo this search
+  before deciding whether the fill/stroke wiring is worth its cost.
+- **Tests**: eight new `xenon-core` `lib` unit tests
+  (`read_clr_map_ovr_reads_a_real_override`,
+  `read_clr_map_ovr_none_for_master_clr_mapping`,
+  `read_clr_map_ovr_none_when_absent`,
+  `effective_clr_map_falls_back_to_the_master_map_when_no_override_present`,
+  `effective_clr_map_falls_back_to_the_master_map_when_tree_is_none`,
+  `effective_clr_map_prefers_the_parts_own_override`, and two
+  differentiating/regression `resolve_slide_background` tests — a hand-
+  built fixture, honestly, per the corpus-scan finding above) plus two new
+  `render_e2e.rs` real-file tests
+  (`real_world_read_clr_map_ovr_parses_a_genuine_dark_variant_override` —
+  parses `poi_themes.pptx`'s actual `slideLayout47.xml` bytes;
+  `real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_
+  to_exercising_it` — renders `poi_themes.pptx` slide9 through the actual
+  `render_slide_png_with_theme` CLI entry point and asserts the honest
+  white-both-ways result, with the reason spelled out in the test's own
+  doc comment). `cargo test --workspace`: **407 passed / 0 failed** (up
+  from 397, +10), independently recounted via two methods (a `grep -oE
+  "^test result:.*" | awk` sum-pipeline and a `grep -c` count of
+  individual `... ok`/`... FAILED` lines, both agreeing, run twice).
+  `cargo fmt --check`/`cargo clippy --workspace --all-targets -- -D
+  warnings` both clean; `layer_check.rs` reconfirmed green (3/3). Real-
+  file CLI evidence: `poi_themes.pptx` slide9 rendered through
+  `render_slide_png_with_theme` before and after this run's code change —
+  byte-identical PNG output (SHA-256
+  `f6ea42c7d184f8cd2896a73e9ef5198648687c42cd9f3f42193e871998a90cad`
+  both times), confirming no regression on a real file where `clrMapOvr`
+  is present but — per the scan above — inert;
+  `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide2 also
+  rendered cleanly through the same entry point post-change.
+- REQ: SPEC-04 LR-REQ-16 (`p:clrMapOvr`).
 
 ## Done (this iteration, 2026-07-29 thirty-sixth run — completing a
 ## prior iteration's network-interrupted `ColorSpec`/`FontFace` typed-
@@ -4613,12 +4807,35 @@
      (spec05.tex names `RadialGrad` in its own Paint-type enum but has no
      worked example or `fillToRect`/`tileRect` semantics anywhere to
      anchor an implementation against — deliberately not attempted this
-     run for exactly that reason); `a:pattFill` pattern fills. Still
-     open otherwise: `p:clrMapOvr` (**confirmed, twenty-ninth
-     run**: this one lives beside `xenon-core::theme.rs`'s existing
-     `read_clr_map`/`read_clr_map_for`, so it collides with this file's
-     own rendering-track collision zone whenever that's live — check
-     `git status` on `xenon-core::theme.rs` before picking it up);
+     run for exactly that reason); `a:pattFill` pattern fills (**re-
+     confirmed, thirty-seventh run**: a fresh `grep` for `pattFill`/
+     `PatternFill`/`prstPattern` across every `.tex` file in `specs/`
+     returned zero hits — no worked example or grammar anywhere in this
+     repo's spec suite to implement against, same "don't invent behavior
+     the spec doesn't define" reasoning as `a:path` gradients above).
+     **Landed, thirty-seventh run**: `p:clrMapOvr` (SPEC-04 LR-REQ-16,
+     `crate::theme::{read_clr_map_ovr, effective_clr_map}`), but **only**
+     for slide-background resolution (`resolve_slide_background`) — the
+     fill/stroke placeholder-chain categories
+     (`resolve_slide_fills_with_chain`/`resolve_slide_strokes_with_chain`)
+     deliberately still do not have it (needs those two functions to also
+     receive the slide's/layout's own raw XML, a real signature change
+     touching both call sites plus a dozen existing unit tests — see that
+     run's own Done entry for the full reasoning). **Important finding,
+     recorded so it isn't rediscovered**: a from-scratch scan of all 235
+     `Test_Examples/pptx` files' actually-rendered slide/layout pairs (632
+     checked) found **zero** cases where `clrMapOvr` changes any visible
+     output in this corpus at all, for background or otherwise — every
+     real `overrideClrMapping` hit (34 file/part occurrences) is either on
+     an unused layout, an identity no-op, or blocked by the pre-existing
+     `blipFill`-style-ref gap above; that run's own Done entry has the
+     full per-file breakdown. This item's committed coverage is therefore
+     hand-built-fixture-only for the mechanism itself, plus a real-file
+     parse test and a real-file CLI non-regression (byte-identical
+     before/after) render — an honestly incomplete but real proof, not a
+     visible-difference one. Revisit the fill/stroke-category wiring if a
+     genuinely distinguishing real file ever turns up, or when the
+     signature-change cost is judged worth paying anyway even without one.
      `p:graphicFrame`/table support (**also confirmed, twenty-ninth
      run**, and worth recording since it isn't obvious on paper: adding a
      `GraphicFrame` variant to `xenon-model::tree::ShapeNode` — the
@@ -4655,12 +4872,22 @@
    much-larger raw-vs-reached gap at the child-tag level traced to
    `p:lstStyle`/`p:txStyles` sharing the same child vocabulary but never
    being visited by this lift, spot-checked to a zero residual for
-   `a:buNone`). Still open: `a:rPr`'s remaining four rows
-   (`a:latin`/`a:ea`/`a:cs@typeface`, `a:solidFill`, `a:highlight`,
-   `a:hlinkClick@r:id`, all needing a typed `ColorSpec`/`RelId` this
-   crate doesn't have yet — reconfirmed still missing as of the
-   thirty-fourth run's own check); `a:pPr`'s `a:buClr` (needs the same
-   `ColorSpec`); `a:bodyPr`'s `a:prstTxWarp` (SPEC-01's own table
+   `a:buNone`). **`a:rPr`'s remaining four rows landed, thirty-sixth
+   run** (`xenon_model::tree::{ColorValue,ColorSpec,FontFace}`,
+   `RunProps::{latin,ea,cs,color,highlight,hlink_rel}`, plus `a:pPr`'s
+   `a:buClr` the same way — closing SPEC-01 §16's `a:rPr`/`a:pPr` tables
+   in full; that run completed a prior iteration's own network-
+   interrupted implementation, see that run's own Done entry) —
+   `xenon-model` only, **no rendering-track wiring**, and (**checked,
+   thirty-seventh run**) none is planned soon: these fields are `a:rPr`/
+   `a:pPr` run/paragraph *text* properties, and this engine has no text-
+   rendering pipeline at all yet (no shaping, no glyph painting — still
+   open under Next item 1's "Text shaping" line) — there is no consumer
+   for a resolved run-text color to reach until that lands, so wiring
+   `xenon-core::theme`'s color-transform pipeline onto these typed fields
+   would produce a value nothing downstream uses; revisit once text
+   rendering itself is underway, not before. `a:bodyPr`'s `a:prstTxWarp`
+   (SPEC-01's own table
    declares this row `U (declared A-row)` — a spec-declared gap, not an
    open slice boundary); cxnSp/graphicFrame typing, and the arena/
    ModelIndex (DM-REQ-20;

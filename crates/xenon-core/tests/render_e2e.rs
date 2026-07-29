@@ -2271,6 +2271,97 @@ fn real_world_bgref_over_1000_resolves_through_the_dedicated_bg_fill_style_lst()
 }
 
 // ---------------------------------------------------------------------
+// p:clrMapOvr (SPEC-04 LR-REQ-16, this run) -- crate::theme::{
+// read_clr_map_ovr, effective_clr_map}, wired into
+// crate::theme::resolve_slide_background only (see that module's own top
+// doc comment for why the fill/stroke placeholder-chain categories don't
+// have this yet, and for the corpus-scan finding below in full).
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_themes.pptx`'s `ppt/slideLayouts/
+/// slideLayout47.xml` (hand-verified against the raw XML): a real,
+/// authored `<p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1"
+/// bg2="dk2" tx2="lt2" accent1="accent1" .../></p:clrMapOvr>` -- a real
+/// "dark variant" layout override (bg/tx slots flipped, accent/hlink
+/// slots left identity). Proves `read_clr_map_ovr` parses a genuine
+/// found-file element, not just a hand-built fixture.
+#[test]
+fn real_world_read_clr_map_ovr_parses_a_genuine_dark_variant_override() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_themes.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let layout = package
+        .part("/ppt/slideLayouts/slideLayout47.xml")
+        .expect("slideLayout47 present");
+    let tree = layout.xml(&XmlLimits::default()).expect("parses");
+    let map = xenon_core::theme::read_clr_map_ovr(tree)
+        .expect("a real <a:overrideClrMapping/> is present on this real layout");
+    assert_eq!(map.resolve("bg1"), Some("dk1"));
+    assert_eq!(map.resolve("tx1"), Some("lt1"));
+    assert_eq!(map.resolve("bg2"), Some("dk2"));
+    assert_eq!(map.resolve("tx2"), Some("lt2"));
+    assert_eq!(
+        map.resolve("accent1"),
+        Some("accent1"),
+        "accent slots are left identity in this real override"
+    );
+}
+
+/// `Test_Examples/pptx/poi_themes.pptx` slide9 (uses `slideLayout47`,
+/// proven above to carry a real, non-identity `p:clrMapOvr`) -- **an
+/// honest non-regression check, not a visible-difference proof**: this
+/// layout's own `p:bg` is `<p:bgRef idx="1003"><a:schemeClr val="bg2"/>
+/// </p:bgRef>`, and `idx=1003` addresses this theme's own
+/// `a:bgFillStyleLst` position 3, which is a `blipFill` (a duotone
+/// picture pattern), not a plain `phClr` `solidFill` -- already out of
+/// scope for an unrelated, pre-existing reason
+/// (`resolve_bg_full`/`bg_style_slot_phclr_ops` only resolve a plain
+/// `phClr` solid style-list entry), so this slide's background resolves
+/// to the same default-white **before and after** this run's
+/// `clrMapOvr` change. A from-scratch scan of all 235 `Test_Examples`
+/// files' actually-rendered slide/layout pairs (632 checked) found
+/// **no** file where `clrMapOvr` currently changes any visible output at
+/// all (see `crate::theme`'s own top doc comment for the full finding
+/// and the three reasons every real hit falls into) -- this test
+/// documents that honestly with the one real file that comes closest
+/// (a real, non-identity, actually-used-layout override) rather than
+/// silently having no real-file coverage at all.
+#[test]
+fn real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_to_exercising_it() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_themes.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide9 = names
+        .iter()
+        .find(|n| n.ends_with("slide9.xml"))
+        .expect("slide9 present");
+    let scene = resolve_slide_scene_with_theme(&bytes, slide9).expect("resolves");
+    assert_eq!(
+        (
+            scene.background.r,
+            scene.background.g,
+            scene.background.b,
+            scene.background.a
+        ),
+        (255, 255, 255, 255),
+        "the layout's own bgRef targets a blipFill style-list slot, still \
+         unresolved for a reason unrelated to clrMapOvr -- default white \
+         both before and after this run's change, honestly proven rather \
+         than assumed"
+    );
+    let png_bytes = render_slide_png_with_theme(&bytes, slide9, SCALE_FX_ONE).expect("renders");
+    let (_w, _h, pixels) = decode_png(&png_bytes);
+    assert_eq!(
+        &pixels[0..4],
+        &[255, 255, 255, 255],
+        "the actual CLI entry point's own top-left corner pixel, real file, real PNG bytes"
+    );
+}
+
+// ---------------------------------------------------------------------
 // CLI-example currency (the "render_slide.rs keeps calling a stale,
 // less-capable render_slide_png_with_* function" regression that has
 // already happened twice: `_with_chain` landed but the example kept
