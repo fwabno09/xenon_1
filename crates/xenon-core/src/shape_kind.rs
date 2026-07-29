@@ -74,7 +74,7 @@ fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
                 }
             }
             ShapeNode::Group(g) => collect_kinds(&g.children, out),
-            ShapeNode::Picture(_) => {}
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }

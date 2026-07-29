@@ -227,7 +227,7 @@ fn walk<'p>(
                 }
             }
             ShapeNode::Group(g) => walk(&g.children, by_id, by_paragraph_id, by_run_id),
-            ShapeNode::Picture(_) => {}
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }

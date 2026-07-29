@@ -240,6 +240,10 @@ version = "0.1.0"
 [[package]]
 name = "xenon-cli"
 version = "0.1.0"
+dependencies = [
+ "png",
+ "xenon-core",
+]
 
 [[package]]
 name = "xenon-core"

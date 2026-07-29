@@ -1,6 +1,7 @@
 //! SPEC-04 geometry resolution — raster v0 slice only: axis-aligned
 //! device-space rectangles for the P0 shape subset (`p:sp`/`p:pic`/
-//! `p:grpSp`), by composing each group's (off, ext, chOff, chExt) affine
+//! `p:grpSp`/`p:cxnSp`/`p:graphicFrame`), by composing each group's
+//! (off, ext, chOff, chExt) affine
 //! per LR-A6 (App K B.6/B.60) down to its children, in integer EMU, with
 //! [`crate::math::round_emu`] at each composition step (the one rounding
 //! site, called once per axis per level — App K B.60's worked example is
@@ -165,6 +166,20 @@ fn walk(nodes: &[ShapeNode], parent: &Transform, out: &mut Vec<ResolvedRect>) {
                     let (dx, dy, dcx, dcy) = parent.apply(x, y, cx, cy);
                     out.push(ResolvedRect {
                         id: p.id,
+                        off_x: dx,
+                        off_y: dy,
+                        ext_cx: dcx,
+                        ext_cy: dcy,
+                    });
+                }
+            }
+            ShapeNode::GraphicFrame(gf) => {
+                if let Some(xfrm) = gf.xfrm.as_ref() {
+                    let o = xfrm.off_emu();
+                    let e = xfrm.ext_emu();
+                    let (dx, dy, dcx, dcy) = parent.apply(o.x, o.y, e.cx, e.cy);
+                    out.push(ResolvedRect {
+                        id: gf.id,
                         off_x: dx,
                         off_y: dy,
                         ext_cx: dcx,

@@ -9,5 +9,20 @@ publish.workspace = true
 name = "xenon"
 path = "src/main.rs"
 
+[dependencies]
+# ARCH-REQ-1 edge set (layer_check.rs): xenon-cli may only see xenon-core.
+# All package-open / slide-selection / scale-parsing composition this
+# crate's `render` subcommand needs lives in
+# `xenon_core::render::render_slide_by_index` for exactly that reason --
+# this crate stays a thin arg-parsing + exit-code wrapper (CLI-INV-1).
+xenon-core = { path = "../xenon-core" }
+
+[dev-dependencies]
+# Integration tests decode the PNGs the actual built binary produces to
+# check dimensions/non-blank-pixel content -- reusing the same intake-003
+# pinned `png` crate `xenon-core`'s own render_e2e.rs already depends on
+# for this exact purpose, not a new decode-capability admission.
+png = { workspace = true }
+
 [lints]
 workspace = true

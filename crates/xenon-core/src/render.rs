@@ -606,3 +606,108 @@ pub fn render_slide_png_with_theme(
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
+
+/// Slide-selection + scale-parsing failure classes for
+/// [`render_slide_by_index`] — the single call `xenon-cli`'s `render`
+/// subcommand needs (SPEC-11 CLI-REQ-1). Kept here rather than in
+/// `xenon-cli` for two reasons: ARCH-REQ-1's edge set
+/// (`crates/xenon-core/tests/layer_check.rs`) only allows `xenon-cli ->
+/// xenon-core`, so the CLI crate cannot reach
+/// `xenon-model`/`xenon-opc`/`xenon-xml`/`xenon-layout` directly to open a
+/// package or parse a scale string itself; and CLI-INV-1 ("no capability
+/// of its own") means this open/select/scale composition — not just the
+/// final render call — belongs in the engine, not the thin wrapper.
+#[derive(Debug)]
+pub enum CliRenderError {
+    /// The `scale` argument failed
+    /// [`xenon_layout::math::parse_scale_fx`]'s grammar (not a decimal
+    /// string in `(0, 16.0]`).
+    InvalidScale(String),
+    /// [`xenon_model::package::Package::open`] failed (container or
+    /// required-structure class).
+    Package(PackageError),
+    /// The package has zero slide-typed parts (App K A14 classification).
+    NoSlideParts,
+    /// The requested 1-based slide index is `0`, or exceeds the deck's
+    /// slide count (`available`).
+    SlideIndexOutOfRange { requested: u32, available: usize },
+    /// [`render_slide_png_with_theme`] itself failed for the selected part.
+    Render(RenderSlideError),
+}
+
+impl core::fmt::Display for CliRenderError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CliRenderError::InvalidScale(s) => write!(
+                f,
+                "invalid scale {s:?}: must be a decimal string in (0, 16.0]"
+            ),
+            CliRenderError::Package(e) => write!(f, "package open failed: {e}"),
+            CliRenderError::NoSlideParts => write!(f, "no slide-typed part found in package"),
+            CliRenderError::SlideIndexOutOfRange {
+                requested,
+                available,
+            } => write!(
+                f,
+                "slide index {requested} out of range (deck has {available} slide(s), 1-based)"
+            ),
+            CliRenderError::Render(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for CliRenderError {}
+
+/// Open `pptx_bytes`, pick its `slide_index_1based`'th slide-typed part in
+/// [`slide_part_names`]'s sorted order (defaulting to `1`, the first
+/// slide, when `None`; `Some(0)` is out of range, not a silent alias for
+/// `1`), parse `scale` with [`xenon_layout::math::parse_scale_fx`]
+/// (defaulting to [`xenon_layout::math::SCALE_FX_ONE`] — "no scaling" —
+/// when `None`), and render it via [`render_slide_png_with_theme`].
+///
+/// This is the one composition `xenon-cli`'s `render` subcommand calls
+/// (SPEC-11's per-command reference for `xenon render`, single-slide mode
+/// only — `--all` batch mode is not implemented yet, see
+/// `crates/xenon-cli/src/main.rs`'s own doc comment). It does not add any
+/// new *rendering* capability — it still calls
+/// [`render_slide_png_with_theme`] unchanged — so it does not need to
+/// extend that function in place; it is a caller-argument-resolution
+/// wrapper (open, select-by-index, parse-scale), not a new render
+/// function. See [`CliRenderError`]'s own doc comment for why this lives
+/// here instead of in `xenon-cli`.
+pub fn render_slide_by_index(
+    pptx_bytes: &[u8],
+    slide_index_1based: Option<u32>,
+    scale: Option<&str>,
+) -> Result<Vec<u8>, CliRenderError> {
+    let scale_fx = match scale {
+        Some(s) => xenon_layout::math::parse_scale_fx(s)
+            .ok_or_else(|| CliRenderError::InvalidScale(s.to_string()))?,
+        None => xenon_layout::math::SCALE_FX_ONE,
+    };
+
+    let package = Package::open(pptx_bytes, &OpcLimits::default(), &XmlLimits::default())
+        .map_err(CliRenderError::Package)?;
+
+    let names = slide_part_names(&package);
+    if names.is_empty() {
+        return Err(CliRenderError::NoSlideParts);
+    }
+
+    let requested = slide_index_1based.unwrap_or(1);
+    if requested == 0 {
+        return Err(CliRenderError::SlideIndexOutOfRange {
+            requested,
+            available: names.len(),
+        });
+    }
+    let part_name =
+        names
+            .get((requested - 1) as usize)
+            .ok_or(CliRenderError::SlideIndexOutOfRange {
+                requested,
+                available: names.len(),
+            })?;
+
+    render_slide_png_with_theme(pptx_bytes, part_name, scale_fx).map_err(CliRenderError::Render)
+}

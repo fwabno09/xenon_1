@@ -10,9 +10,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use xenon_core::render::{
-    render_slide_png, render_slide_png_with_chain, render_slide_png_with_theme,
-    resolve_slide_scene, resolve_slide_scene_with_chain, resolve_slide_scene_with_theme,
-    slide_part_names,
+    render_slide_by_index, render_slide_png, render_slide_png_with_chain,
+    render_slide_png_with_theme, resolve_slide_scene, resolve_slide_scene_with_chain,
+    resolve_slide_scene_with_theme, slide_part_names, CliRenderError,
 };
 use xenon_layout::math::SCALE_FX_ONE;
 use xenon_model::object_id::ObjectId;
@@ -303,18 +303,21 @@ fn ascii_text_resolves_its_one_textbox_at_the_authored_position() {
 // top-level textbox, two top-level "Rounded Rectangle" shapes, and a
 // 2-child group whose chOff/chExt exactly equal its own off/ext -- an
 // identity remap, so the group's picture and textbox children keep their
-// authored off/ext verbatim); **plus, as of `p:cxnSp` joining the P0
-// subset (`ShapeNode::Connector`), an eighth**: "Straight Arrow Connector
-// 14" (`p:cxnSp`, own `a:xfrm` off `(6566520,5974432)` ext
-// `(1101824,0)` -- a real zero-height horizontal connector, hand-verified
-// against the fixture's raw bytes), now resolved exactly like any other
-// xfrm-bearing shape. A table (`p:graphicFrame`) remains outside the P0
-// subset and so stays silently absent from the resolved scene (DM-REQ-8),
-// not a wrong count.
+// authored off/ext verbatim); as of `p:cxnSp` joining the P0 subset
+// (`ShapeNode::Connector`), an eighth: "Straight Arrow Connector 14"
+// (`p:cxnSp`, own `a:xfrm` off `(6566520,5974432)` ext `(1101824,0)` -- a
+// real zero-height horizontal connector, hand-verified against the
+// fixture's raw bytes); **plus, as of `p:graphicFrame` joining the P0
+// subset (`ShapeNode::GraphicFrame`), a ninth**: "Table 15" (own
+// `p:xfrm` off `(467544,4149080)` ext `(4104456,741680)`, `a:graphic/
+// a:graphicData@uri` the DrawingML table URI -- hand-verified against the
+// fixture's raw bytes), now resolved exactly like any other xfrm-bearing
+// node; only its *bounds* participate (`GraphicFrame` has no `p:spPr`, so
+// nothing paints for it -- see that struct's own doc comment).
 // ---------------------------------------------------------------------
 
 #[test]
-fn python_pptx_real_world_fixture_resolves_eight_shapes_at_expected_positions() {
+fn python_pptx_real_world_fixture_resolves_nine_shapes_at_expected_positions() {
     let Some(bytes) = test_examples_pptx_or_skip("python-pptx_test_slides.pptx") else {
         return;
     };
@@ -327,11 +330,11 @@ fn python_pptx_real_world_fixture_resolves_eight_shapes_at_expected_positions() 
     assert_eq!(resolved.slide_h_emu, 6_858_000);
     assert_eq!(
         resolved.shapes.len(),
-        8,
-        "title (no xfrm) skipped; graphicFrame outside the P0 subset; \
-         8 xfrm-bearing sp/pic/cxnSp nodes remain (content placeholder, \
-         top-level picture, top-level textbox, two Rounded Rectangles, the \
-         group's picture+textbox, and the straight-arrow connector)"
+        9,
+        "title (no xfrm) skipped; 9 xfrm-bearing sp/pic/cxnSp/graphicFrame \
+         nodes remain (content placeholder, top-level picture, top-level \
+         textbox, two Rounded Rectangles, the group's picture+textbox, the \
+         straight-arrow connector, and the table graphicFrame)"
     );
 
     let mut aabbs: Vec<(i64, i64, i64, i64)> =
@@ -392,18 +395,23 @@ fn python_pptx_real_world_fixture_resolves_eight_shapes_at_expected_positions() 
         // zero-height horizontal connector, not a degenerate-rule case:
         // both off and ext are directly authored).
         (6_566_520, 5_974_432, 6_566_520 + 1_101_824, 5_974_432),
+        // Table 15 (p:graphicFrame, own p:xfrm -- bounds only, no fill/
+        // stroke exists to paint; see ShapeNode::GraphicFrame's own doc
+        // comment for why).
+        (467_544, 4_149_080, 467_544 + 4_104_456, 4_149_080 + 741_680),
     ];
     expected.sort();
     assert_eq!(aabbs, expected);
 
     // Render for real and sanity-check pixel dimensions + a non-blank
-    // canvas (eight stroked shapes, not zero).
+    // canvas (the eight stroked shapes still paint; the table graphicFrame
+    // contributes bounds only, no pixels).
     let png_bytes = render_slide_png(&bytes, &names[0]).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert_eq!((w, h), (960, 720));
     assert!(
         !all_pixels_white(&pixels),
-        "8 resolved shapes should paint something"
+        "8 stroked shapes should paint something"
     );
 }
 
@@ -414,8 +422,8 @@ fn python_pptx_real_world_fixture_resolves_eight_shapes_at_expected_positions() 
 /// bytes — layout2's title `p:sp` carries a bare `<p:spPr/>`), so the
 /// chain must skip the layout level and inherit from slideMaster1.xml's
 /// title placeholder instead: off `(457200,274638)` ext
-/// `(8229600,1143000)`. That makes 9 resolved shapes where the simple
-/// path above resolves 8 (title newly included).
+/// `(8229600,1143000)`. That makes 10 resolved shapes where the simple
+/// path above resolves 9 (title newly included).
 #[test]
 fn python_pptx_via_the_chain_aware_path_also_resolves_the_title_from_its_master() {
     let Some(bytes) = test_examples_pptx_or_skip("python-pptx_test_slides.pptx") else {
@@ -428,8 +436,8 @@ fn python_pptx_via_the_chain_aware_path_also_resolves_the_title_from_its_master(
     let resolved = resolve_slide_scene_with_chain(&bytes, &names[0]).expect("resolves");
     assert_eq!(
         resolved.shapes.len(),
-        9,
-        "the 8 xfrm-bearing shapes plus the title, now inherited from the master"
+        10,
+        "the 9 xfrm-bearing shapes plus the title, now inherited from the master"
     );
     let title_aabb = (
         457_200i64,
@@ -458,7 +466,7 @@ fn python_pptx_via_the_chain_aware_path_also_resolves_the_title_from_its_master(
     assert_eq!((w, h), (960, 720));
     assert!(
         !all_pixels_white(&pixels),
-        "9 resolved shapes should paint something"
+        "10 resolved shapes should paint something"
     );
     let (bx0, by0, bx1, by1) = non_white_bbox(w, h, &pixels).expect("non-blank canvas");
     // The title's device rect (round_emu(emu, 9525), scale 1.0):
@@ -469,7 +477,7 @@ fn python_pptx_via_the_chain_aware_path_also_resolves_the_title_from_its_master(
     assert!(bx0 as i64 <= 48 + 2, "left edge at/near x=48, got {bx0}");
     assert!(by0 as i64 <= 29 + 2, "top edge at/near y=29, got {by0}");
     // Sanity: the bbox must extend well past the title alone (the other
-    // 8 shapes are still there too).
+    // 9 shapes are still there too).
     assert!(
         bx1 > 500,
         "bbox should extend past the title's own right edge, got {bx1}"
@@ -2578,6 +2586,74 @@ fn real_world_cxnsp_resolves_geometry_and_stroke_through_the_actual_cli_entry_po
 }
 
 // ---------------------------------------------------------------------
+// p:graphicFrame real-world proof, a second/independent fixture from the
+// python-pptx_test_slides.pptx nine-shape test above: this one's whole
+// spTree is a single p:graphicFrame, so it isolates the new capability
+// completely -- there is no other shape whose paint could mask a
+// regression, and no other resolved geometry that could make an empty
+// scene look correct by accident.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/google_slides/gslides_004_table_heavy_3sl.pptx` slide1
+/// (16:9, `12192000x6858000` EMU): a real `p:graphicFrame` ("Table 2",
+/// `cNvPr id="2"`, own `p:xfrm` off `(685800,900000)` ext
+/// `(7772400,4400000)`, `a:graphic/a:graphicData@uri` the DrawingML table
+/// URI) that, before this slice, was entirely invisible to the layout/
+/// render pipeline -- `p:graphicFrame` failed `shape_liftable`'s trial, so
+/// it never even entered `ShapeTree::shapes`. This is the slide's *only*
+/// shape, so it also proves the honest half of the claim: a `GraphicFrame`
+/// has no `p:spPr` at all (see [`xenon_model::tree::ShapeNode::
+/// GraphicFrame`]'s own doc comment), so nothing paints for it -- the
+/// canvas must resolve real geometry yet stay blank, not gain a
+/// fabricated outline just because the shape is now "supported".
+#[test]
+fn real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels() {
+    let Some(bytes) = test_examples_pptx_or_skip("gslides_004_table_heavy_3sl.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 3, "three slides in this deck");
+    let slide1 = &names[0];
+
+    // Same B.4 derivation the cxnSp test above documents, computed here
+    // rather than hardcoded.
+    let table_id = ObjectId::derive_shape(slide1, 2);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let resolved = scene.scene.shapes.iter().find(|s| s.id == table_id).expect(
+        "the table graphicFrame must be part of the resolved scene now -- it could not \
+             have been before this slice, since ShapeNode::GraphicFrame did not exist and \
+             p:graphicFrame failed shape_liftable's trial",
+    );
+    assert_eq!(resolved.local_off, (685_800, 900_000));
+    assert_eq!(resolved.local_ext, (7_772_400, 4_400_000));
+
+    // GraphicFrame has no p:spPr at all, so no fill/stroke collector has
+    // anything to resolve -- honestly absent, not silently defaulted.
+    assert!(
+        !scene.fills.iter().any(|(id, _)| *id == table_id),
+        "a graphicFrame must never fabricate a fill"
+    );
+    assert!(
+        !scene.strokes.iter().any(|(id, _)| *id == table_id),
+        "a graphicFrame must never fabricate a stroke"
+    );
+
+    // Render for real through the actual CLI entry point: geometry
+    // resolves (proven above), but since this slide's only shape paints
+    // nothing, the canvas must stay genuinely blank.
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+    assert!(
+        all_pixels_white(&pixels),
+        "this slide's only shape is a graphicFrame, which paints nothing -- the canvas \
+         must stay blank, not gain a fabricated outline"
+    );
+}
+
+// ---------------------------------------------------------------------
 // CLI-example currency (the "render_slide.rs keeps calling a stale,
 // less-capable render_slide_png_with_* function" regression that has
 // already happened twice: `_with_chain` landed but the example kept
@@ -2616,5 +2692,133 @@ fn cli_example_calls_the_current_richest_render_entry_point() {
          function was just introduced instead of extending this one in place, update \
          both render_slide.rs's call site and CANONICAL_RENDER_ENTRY_POINT above \
          together"
+    );
+}
+
+// ---------------------------------------------------------------------
+// `render_slide_by_index` (SPEC-11 CLI-REQ-1): the one open+select+scale+
+// render composition `xenon-cli`'s `render` subcommand calls, since
+// ARCH-REQ-1's edge set (layer_check.rs) only allows `xenon-cli ->
+// xenon-core` -- this function, not the CLI crate, is where the
+// package-open / slide-index-selection / scale-parsing logic lives. It
+// does not add any new *rendering* capability (still calls
+// `render_slide_png_with_theme` internally), so it does not trip the
+// "extend render_slide_png_with_theme in place" convention above -- it is
+// a caller-argument-resolution wrapper, not a new render function.
+// ---------------------------------------------------------------------
+
+#[test]
+fn render_slide_by_index_default_selects_first_slide() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let package = open_package(&bytes);
+    let first = slide_part_names(&package)
+        .into_iter()
+        .next()
+        .expect("three-slides.pptx has at least one slide part");
+
+    let via_index = render_slide_by_index(&bytes, None, None).expect("renders via index");
+    let via_name =
+        render_slide_png_with_theme(&bytes, &first, SCALE_FX_ONE).expect("renders via name");
+    assert_eq!(
+        via_index, via_name,
+        "no --slide argument must select the same first slide (sorted order) \
+         render_slide_png_with_theme would for that part directly"
+    );
+}
+
+#[test]
+fn render_slide_by_index_selects_the_requested_1_based_slide() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert!(
+        names.len() >= 3,
+        "three-slides.pptx must have >= 3 slide parts for this test to mean anything, got {}",
+        names.len()
+    );
+
+    let via_index = render_slide_by_index(&bytes, Some(2), None).expect("renders slide 2");
+    let via_name =
+        render_slide_png_with_theme(&bytes, &names[1], SCALE_FX_ONE).expect("renders via name");
+    assert_eq!(
+        via_index, via_name,
+        "--slide 2 (1-based) must select names[1] (0-based) in slide_part_names' sorted order"
+    );
+}
+
+#[test]
+fn render_slide_by_index_out_of_range_names_requested_and_available() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let package = open_package(&bytes);
+    let available = slide_part_names(&package).len();
+
+    let err = render_slide_by_index(&bytes, Some(999), None)
+        .expect_err("slide 999 must be out of range for a 3-slide deck");
+    match err {
+        CliRenderError::SlideIndexOutOfRange {
+            requested,
+            available: reported,
+        } => {
+            assert_eq!(requested, 999);
+            assert_eq!(reported, available);
+        }
+        other => panic!("expected SlideIndexOutOfRange, got {other}"),
+    }
+}
+
+#[test]
+fn render_slide_by_index_zero_is_out_of_range_not_silently_slide_one() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let err = render_slide_by_index(&bytes, Some(0), None)
+        .expect_err("a 1-based index of 0 must not silently mean 'first slide'");
+    assert!(
+        matches!(
+            err,
+            CliRenderError::SlideIndexOutOfRange { requested: 0, .. }
+        ),
+        "expected SlideIndexOutOfRange{{requested: 0, ..}}, got {err}"
+    );
+}
+
+#[test]
+fn render_slide_by_index_rejects_invalid_scale_grammar() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let err = render_slide_by_index(&bytes, None, Some("not-a-number"))
+        .expect_err("garbage scale string must be rejected");
+    assert!(
+        matches!(err, CliRenderError::InvalidScale(s) if s == "not-a-number"),
+        "expected InvalidScale(\"not-a-number\")"
+    );
+}
+
+#[test]
+fn render_slide_by_index_accepts_a_valid_scale_string_and_actually_scales() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let base = render_slide_by_index(&bytes, None, None).expect("renders at default scale");
+    let (base_w, base_h, _) = decode_png(&base);
+
+    let scaled = render_slide_by_index(&bytes, None, Some("2.0")).expect("renders at 2x scale");
+    let (scaled_w, scaled_h, _) = decode_png(&scaled);
+
+    assert_eq!(
+        scaled_w,
+        base_w * 2,
+        "2.0 scale must double the pixel width"
+    );
+    assert_eq!(
+        scaled_h,
+        base_h * 2,
+        "2.0 scale must double the pixel height"
+    );
+}
+
+#[test]
+fn render_slide_by_index_rejects_a_corrupt_package() {
+    let garbage = b"this is not a zip/opc container".to_vec();
+    let err = render_slide_by_index(&garbage, None, None)
+        .expect_err("garbage bytes must not open as a package");
+    assert!(
+        matches!(err, CliRenderError::Package(_)),
+        "expected CliRenderError::Package(_), got {err}"
     );
 }

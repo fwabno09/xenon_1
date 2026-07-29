@@ -887,8 +887,114 @@
   binary unchanged. `cargo fmt --check`/`cargo clippy --workspace
   --all-targets -- -D warnings` both clean; `layer_check.rs` reconfirmed
   green (3/3, unchanged — no crate-layering edge crossed).
+  **Forty-third run**: `p:graphicFrame` joins the P0 typed subset — the
+  forty-second run's own note above ("`p:graphicFrame` remains the one
+  out-of-subset P0 shape kind") is now superseded, not edited in place
+  (this file's own convention: past entries stand, new ones update the
+  record). Unlike `Connector`, `GraphicFrame` is its **own dedicated
+  struct** (`xenon_model::tree::GraphicFrame`), not a `Shape` reuse — a
+  real `p:graphicFrame` (`CT_GraphicalObjectFrame`) has no `p:spPr`/
+  `p:txBody` at all, so there is nothing to gain from reusing `Shape`'s
+  shape, and nothing paints for a `GraphicFrame` in this raster slice
+  (only its bounds resolve). SPEC-01's own field table (`GraphicFrame.
+  graphic_ref: GraphicRef`, "URI + rel Id; internals preserved-opaque in
+  v0.1") is followed for the `uri` half only — a new `GraphicRef { uri:
+  String }` doc comment records why "+ rel Id" has no single well-defined
+  extraction across arbitrary graphic-data kinds (chart/table/diagram/OLE
+  each nest a differently-shaped, or absent, relationship) without parsing
+  internals, which "preserved-opaque" rules out — a registry-disciplined
+  spec edit should narrow the type or name the per-kind extraction; until
+  then `a:graphic`'s full subtree, rel-id child included, stays
+  bag-preserved wholesale. `xenon-model::lift::build_graphic_frame` mines
+  `cNvPr`/`p:ph` from `p:nvGraphicFramePr` (mirroring `build_pic`/
+  `build_cxn`) and types the frame's own **direct** `p:xfrm` (not
+  `p:spPr`-nested — `build_xfrm` is namespace-agnostic about its own
+  element, so the `p:`-prefixed wrapper works identically to `p:spPr`'s
+  nested `a:xfrm`). Every real exhaustive `ShapeNode` match this run found
+  by grepping the whole workspace (the same eleven sites the forty-second
+  run's own connector work enumerated, plus one more this run found that
+  run had missed: `xenon-model::lift::check_duplicate_placeholder_idx`,
+  which scans top-level shapes' own `p:ph@idx` for duplicates and had no
+  `GraphicFrame` arm — now added, since a `GraphicFrame` can itself carry
+  a placeholder link) now handles the new variant: the eight `xenon-core::
+  theme` fill/stroke/gradient/width/style collectors and `xenon-core::
+  shape_kind::collect_kinds` all no-op on it (nothing to resolve — no
+  `p:spPr` exists to resolve *from*, an honest absence, not a silent
+  default); `xenon-layout::{geometry,scene}`'s walkers resolve its bounds
+  through the same xfrm-then-placeholder-chain shape every other leaf
+  uses, reading `gf.xfrm` directly instead of through `sp_pr_xfrm`.
+  Proven on two independent real found files, not just unit-level: (1)
+  `python-pptx_test_slides.pptx`'s own already-committed `render_e2e.rs`
+  fixture has a `p:graphicFrame` too ("Table 15"), shifting its pinned
+  eight/nine resolved-shape counts up by exactly one again (now nine/ten
+  — both tests renamed and their AABB lists updated honestly, the same
+  "another real file happens to exercise it" honesty the forty-second
+  run's own connector work hit on this identical fixture); (2) a second,
+  independent fixture, `google_slides/gslides_004_table_heavy_3sl.pptx`,
+  whose entire slide1 spTree is a single `p:graphicFrame` — chosen
+  specifically because it isolates the capability completely (no other
+  shape's paint could mask a regression) and proves the honest half of the
+  claim directly: geometry resolves (`local_off`/`local_ext` match the
+  fixture's own authored `p:xfrm` exactly) yet the rendered canvas stays
+  genuinely blank, since `GraphicFrame` has no fill/stroke to paint.
+  `cargo test --workspace`: **452 passed, 0 failed** (`xenon-model`
+  `tests/lift_p0.rs` **45 -> 45** net-unchanged in count but one existing
+  test — `unknown_kinds_and_foreign_namespace_stay_in_bag` — rewritten
+  since its own fixture's `p:graphicFrame` now lifts instead of staying
+  bagged, shape count 2 -> 3; `xenon-core::tests::render_e2e` gained one
+  new test, `real_world_graphicframe_resolves_geometry_with_no_fabricated_
+  pixels`). `cargo fmt --check`/`cargo clippy --workspace --all-targets --
+  D warnings` both clean; `layer_check.rs` reconfirmed green.
+  **Also landed this run, by a concurrent instance found complete,
+  verified, and uncommitted in the same working tree — bundled into this
+  run's own commit, credited separately, not claimed**: `xenon-cli`'s
+  first real command, `xenon render FILE [--slide N] [--scale S] -o
+  OUT.png` (SPEC-11 CLI-REQ-1, single-slide mode only — no `--all` batch
+  mode, no `--json`/machine-output surface, no `verify`/`inspect`/other
+  commands yet). `xenon_core::render::render_slide_by_index` (new) is the
+  one composition the CLI needs — open the package, select the requested
+  1-based slide (`Some(0)` is out-of-range, not a silent alias for `1`),
+  parse the scale string, call the existing `render_slide_png_with_theme`
+  unchanged — kept in `xenon-core` rather than `xenon-cli` itself since
+  ARCH-REQ-1's edge set only allows `xenon-cli -> xenon-core` and CLI-
+  INV-1 ("no capability of its own") puts open/select/parse composition in
+  the engine, not the wrapper; `xenon-cli`'s own new `Cargo.toml`
+  dependency is that internal path plus the already-intake-003-pinned
+  `png` crate as a dev-dependency for its own PNG-decoding integration
+  tests — no new third-party dependency admitted. The instance's own work
+  also records a new registry-discipline flag (k) below: SPEC-11 states
+  two different exit-code matrices (a "v1.5 retained" three-code
+  paragraph vs. a "v1.9 EXPANSION" five-code matrix that calls itself
+  normative) and a second, separate contradiction on which code a
+  not-found input file gets; `xenon-cli` follows the v1.9 five-code matrix
+  for both, documented in `main.rs`'s own module doc comment. Verified as
+  part of this run's own full-workspace build/test/fmt/clippy pass above
+  (build/clippy were independently re-run clean after `cargo fmt` was
+  applied to pick up this slice's own pre-existing formatting gaps too).
 
 ## In flight
+- **Forty-third run**: `git log --oneline -8`/`git status` at the start
+  showed `fc8ad20` at HEAD (a docs-only commit recording the PDF-to-.pptx
+  scope question as declined, landed by another instance in response to
+  the same user question this run's own transcript also saw) with a clean
+  tracked tree. This run picked `p:graphicFrame` per its own prior
+  handoff's instruction to re-verify the collision claim fresh once
+  `p:cxnSp` landed — confirmed clean via the checks above, then proceeded.
+  Partway through, `git status` showed `Cargo.lock`, `crates/xenon-cli/
+  Cargo.toml`, `crates/xenon-cli/src/main.rs`, and `crates/xenon-core/src/
+  render.rs` newly dirty — a concurrent instance building `xenon-cli`'s
+  first real command, entirely disjoint from this run's own touched files
+  except for one shared file, `crates/xenon-core/tests/render_e2e.rs`
+  (this run's own new/edited tests interleaved with the other instance's
+  own new `render_slide_by_index` tests in the same file, non-overlapping
+  regions). Polled `xenon-cli/src/main.rs`'s own mtime every 15s for a
+  full minute after this run's own work was complete and independently
+  green; it stayed unchanged the whole window (four consecutive stable
+  checks), and `git log` still showed no new commit — the same "wait,
+  don't clobber, bundle if it never lands" protocol this file has followed
+  since the twenty-fifth run. Full combined workspace build/test/fmt/
+  clippy (see `## Status` above) passed clean with both slices together,
+  so both are bundled into this run's own commit, credited separately.
 - **Forty-second run**: `git log --oneline -3`/`git status` at the start
   showed `a83ad55` at HEAD with a clean tree (only the usual long-standing
   non-colliding untracked files: `Test_Examples/`, `crates/xenon-model/
@@ -1141,6 +1247,140 @@
   + `tools/gen_synthetic_pptx.ps1` are still present, untracked, and
   untouched — the same long-standing non-colliding concurrent instance's
   files every prior run's note has tracked.
+
+## Done (this iteration, 2026-07-29 forty-third run — `p:graphicFrame`
+## joins the P0 typed subset as its own dedicated `ShapeNode::
+## GraphicFrame` struct, closing DM-REQ-8's last named out-of-subset P0
+## shape kind; bundles a concurrent instance's own complete, verified
+## `xenon-cli` first-command slice, credited separately)
+
+- **Why this item**: the forty-second run's own handoff named
+  `p:graphicFrame` as a fresh candidate once the `p:cxnSp` collision claim
+  was re-verified (done, see `## In flight` above). SPEC-01's own §17
+  reference listing already names `GraphicFrame(GraphicFrame)` as a
+  `ShapeNode` variant (quoted verbatim in this crate's own `ShapeNode` doc
+  comment since the connector run), and the field table's `GraphicFrame.
+  graphic_ref: GraphicRef` row plus its "GraphicFrame with unknown graphic
+  URI -> framed; internals opaque" edge-case row give a genuinely
+  well-scoped v0.1 shape: identity, placeholder link, own geometry, and a
+  mined `uri` — internals (tables/charts/SmartArt/OLE) stay entirely
+  bag-preserved, matching spec17's own "the GraphicFrame renders as bounds
+  + label" posture for non-table graphic data (labels are out of scope
+  regardless — this engine has no glyph/text rendering anywhere yet,
+  blocked on the rustybuzz dependency intake, so "bounds only" is this
+  slice's honest ceiling for every shape kind, not a graphicFrame-specific
+  gap). `a:pattFill`/`a:blipFill` shape fills were re-checked and still
+  have zero spec grounding anywhere in `specs/*.tex` (grepped fresh this
+  run), so per the standing "only if genuinely new spec content is found"
+  instruction they were skipped again.
+- **The type**: `xenon_model::tree::GraphicFrame` (new, own struct — not a
+  `Shape` reuse, since `CT_GraphicalObjectFrame` has no `p:spPr`/
+  `p:txBody`): `id`, `cnvpr_id`, `name`, `ph: Option<PhRef>`, `xfrm:
+  Option<Xfrm>` (a **direct** field, not `SpPr`-wrapped), `graphic_ref:
+  Option<GraphicRef>`, `unknown_attrs`, `unknown`, `at`. `GraphicRef {
+  uri: String }` mines only `a:graphic/a:graphicData@uri` — see its own
+  doc comment (and the `## Status` entry above) for why the field table's
+  "+ rel Id" half is deliberately not typed yet (no single well-defined
+  extraction across arbitrary graphic-data kinds without parsing
+  internals, which "preserved-opaque in v0.1" rules out; flagged for a
+  future registry-disciplined spec edit, same posture as flags (a)-(j)).
+  `ShapeNode::GraphicFrame(GraphicFrame)` joins the enum; `id()`/`at()`/
+  `unknown_bag()` get their own arm (not merged with `Shape`/`Connector`'s
+  shared arm, since the payload type differs).
+- **The lift**: `xenon_model::lift::build_graphic_frame` (new) — mines
+  `cNvPr`/`p:ph` from `p:nvGraphicFramePr` via the existing generic
+  `mine_cnvpr`/`mine_ph` (no changes needed there), mines the graphic
+  `uri` via a new `mine_graphic_uri` (node-walk navigation through
+  `a:graphic`/`a:graphicData`, the same style as the existing
+  `mine_blip_rels`, not a raw-text scan), and captures only its own direct
+  `p:xfrm` as typed via the existing `build_xfrm` — which turned out to be
+  fully namespace-agnostic about *its own* element already (it only reads
+  standard xfrm attrs plus `a:`-namespaced off/ext/chOff/chExt children),
+  so the `p:`-prefixed wrapper `p:graphicFrame` uses (confirmed against a
+  real file's raw bytes: `<p:xfrm><a:off .../><a:ext .../></p:xfrm>`,
+  unlike every other P0 shape kind's `p:spPr`-nested `a:xfrm`) needed zero
+  changes to that shared helper — only a new capture predicate matching
+  `Family::Pml, b"xfrm"` instead of `Family::Dml`. `p:nvGraphicFramePr`
+  and `a:graphic` in full stay bag-preserved wholesale. `shape_liftable`
+  gained `b"graphicFrame" => b"nvGraphicFramePr"`; `build_shape_node`
+  gained the dispatch arm. A missing/unparseable `a:graphic/
+  a:graphicData@uri` earns an `invalid-value` diagnostic (the lift table
+  marks it required) but the frame still lifts, framed — same posture
+  `build_pic` already takes for a missing `a:blip@r:embed`.
+- **Eleven `ShapeNode` match sites updated** (grepped the whole workspace
+  fresh, not assumed from the connector run's own list, and found one that
+  run's own enumeration had missed): the eight `xenon-core::theme`
+  fill/stroke/gradient/width/style collectors and `xenon-core::
+  shape_kind::collect_kinds` all gained a `ShapeNode::Picture(_) |
+  ShapeNode::GraphicFrame(_) => {}` no-op arm (a `GraphicFrame` has no
+  `p:spPr` at all — nothing to resolve, an honest absence, not a silent
+  default, the same shape `Picture`'s own no-op arm already had);
+  `xenon-model::index::walk` gained the same no-op pairing;
+  `xenon-model::lift::check_duplicate_placeholder_idx` — **not** on the
+  forty-second run's own enumerated list, since it has no `ShapeNode::`
+  prefix visible at a glance in a text search for that exact string
+  pattern in some greps, but is a genuine exhaustive match found this run
+  — gained `ShapeNode::GraphicFrame(gf) => gf.ph.as_ref().and_then(|p|
+  p.idx)`, since a graphicFrame can itself carry a placeholder `idx` the
+  same duplicate-detection scope already covers for `Shape`/`Connector`/
+  `Picture`. `xenon-layout::geometry::walk` and both of `xenon-layout::
+  scene`'s `walk`/`walk_with_chain` gained their own arm reading `gf.xfrm`
+  directly (not through `sp_pr_xfrm`, which expects an `Option<SpPr>`) —
+  `walk_with_chain` additionally falls through to the placeholder xfrm
+  chain via `gf.ph` when `gf.xfrm` is `None`, mirroring `Picture`'s own
+  arm exactly. `xenon-layout::placeholder::placeholder_candidates`'s own
+  catch-all wildcard needed no change (a `GraphicFrame` is never itself a
+  placeholder *candidate* source, same posture `Picture` already has).
+  Two test-file exhaustive matches (`xenon-model::tests::{lift_p0,
+  model_index}`'s own byte-identity-checkpoint and paragraph/run-id
+  re-derivation walkers) gained matching arms too.
+- **Proof, two independent real files, not just unit-level**: (1)
+  `python-pptx_test_slides.pptx`'s already-committed `render_e2e.rs`
+  fixture (the same one the forty-second run's own connector work found a
+  bonus `p:cxnSp` in) turns out to also carry a `p:graphicFrame` ("Table
+  15", own `p:xfrm` off `(467544,4149080)` ext `(4104456,741680)`,
+  hand-verified against the fixture's raw bytes) — both of that fixture's
+  own pinned tests (`..._resolves_eight_shapes...` and the chain-aware
+  sibling) had their shape counts and expected-AABB lists honestly bumped
+  by one again (now nine/ten) and renamed to match, not left stale, the
+  same thing that happened to this identical fixture one run ago for the
+  connector. (2) A second, independent fixture chosen specifically to
+  isolate the capability: `Test_Examples/google_slides/
+  gslides_004_table_heavy_3sl.pptx` slide1's entire spTree is a single
+  `p:graphicFrame` ("Table 2"). The new test `real_world_graphicframe_
+  resolves_geometry_with_no_fabricated_pixels` proves both halves of the
+  claim on this fixture: `resolve_slide_scene_with_theme` finds the shape
+  with `local_off`/`local_ext` matching its authored `p:xfrm` exactly
+  (geometry genuinely resolves — it could not have before this run, since
+  `p:graphicFrame` failed `shape_liftable`'s trial), and neither
+  `scene.fills` nor `scene.strokes` carries an entry for it, and the
+  actual rendered PNG (through `render_slide_png_with_theme`, the current
+  richest CLI-equivalent entry point) stays genuinely all-white — the
+  slide's only shape paints nothing, honestly, not a fabricated outline
+  just because the shape kind is now "supported".
+- **Red-then-green, honestly scoped to what a real file could show**: the
+  two pinned-count assertions in `python-pptx_test_slides.pptx`'s own
+  existing tests were genuinely red before this run's fix (`left: 9,
+  right: 8` and `left: 10, right: 9`, i.e. the implementation really does
+  change the resolved-shape count on a real file) — this is this run's own
+  red-then-green proof, not a hand-built fixture reverted and restored,
+  since the bug-fix-shaped "temporarily disable the guard" pattern earlier
+  runs used doesn't apply to a from-scratch capability with no prior
+  behavior to toggle.
+- **Verification**: `cargo build --workspace --all-targets` clean;
+  `cargo test --workspace`: **431 -> 452** passed, 0 failed (see `##
+  Status` above for the exact per-file breakdown, including the bundled
+  `xenon-cli` slice's own new tests); `cargo fmt --check`/`cargo clippy
+  --workspace --all-targets -- -D warnings` both clean (one `cargo fmt`
+  pass applied first, picking up the bundled slice's own pre-existing
+  formatting gaps as well as one in this run's own new test); `layer_check.
+  rs` reconfirmed green (no crate-layering edge crossed — `GraphicFrame`
+  stays entirely within `xenon-model`/`xenon-layout`/`xenon-core`, the
+  same layers `Connector` already lives in).
+- REQ: SPEC-01 §7/§17 (`GraphicFrame`, DM-REQ-8), App K B.3/B.5 (typed
+  vs. bag-preserved discipline), SPEC-04 (geometry/scene resolution),
+  SPEC-17 §"Charts, SmartArt, GraphicFrames" (bounds-only v0.1 posture).
+  Bundled slice: SPEC-11 CLI-REQ-1/2/6, ARCH-REQ-1, CLI-INV-1.
 
 ## Done (this iteration, 2026-07-29 forty-second run — `p:cxnSp` joins the
 ## P0 typed subset as `ShapeNode::Connector(Shape)`, closing the standing
@@ -6279,7 +6519,27 @@
       spec04's table (or explain the discrepancy if there's a reading
       this run missed) — until then, code follows the verified math, not
       the table, same precedent as flag (h).
-  (a)–(c), (e)–(j) remain open.
+  (k) **SPEC-11 states two disagreeing exit-code matrices, and a second,
+      separate contradiction on which code a not-found input file gets**
+      (2026-07-29, forty-third run, recorded by the concurrent `xenon-cli`
+      instance bundled into this run's own commit — see `## Status`
+      above): CLI-REQ-2's "v1.5 retained" paragraph names only three codes
+      (0 success / 1 diagnostics-at-or-above-threshold / 2 fatal); a later
+      "v1.9 EXPANSION" section's own "Exit-code matrix (normative)" names
+      five (0 clean; 1 findings-at/above-threshold; 2 operation failed; 3
+      usage error; 4 I/O error outside the engine) and explicitly restates
+      itself as *the* normative matrix. Separately, SPEC-11's own "Edge
+      cases" section says a not-found input file is "exit 2, E_INVALID_
+      ARG", while the v1.9 matrix's own category 4 names "file unreadable"
+      as its worked example. `crates/xenon-cli/src/main.rs` follows the
+      v1.9 five-code matrix for both — for the second point, on the
+      reasoning that the matrix's own worked pipeline example frames a
+      file the engine never even opened as an invocation/IO problem (exit
+      4), not an engine-level finding (exit 1/2) or a usage error (exit
+      3). A registry-disciplined spec edit should reconcile both
+      contradictions; until then, code follows the v1.9 matrix, same
+      precedent as flags (h)/(j).
+  (a)–(c), (e)–(k) remain open.
 - **CI has never run** — no runner locally; needs a GitHub remote + first
   push (human action).
 - **libFuzzer targets (fuzz_zip/fuzz_xml) pending sanction**: cargo-fuzz +

@@ -1169,7 +1169,7 @@ fn collect_strokes(
                 }
             }
             ShapeNode::Group(g) => collect_strokes(&g.children, theme_tree, clr_map, scheme, out),
-            ShapeNode::Picture(_) => {}
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -1235,7 +1235,7 @@ fn collect_stroke_widths(
                 out.push((s.id, width));
             }
             ShapeNode::Group(g) => collect_stroke_widths(&g.children, theme_tree, out),
-            ShapeNode::Picture(_) => {}
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -1275,7 +1275,7 @@ fn collect_stroke_styles(
                 }
             }
             ShapeNode::Group(g) => collect_stroke_styles(&g.children, out),
-            ShapeNode::Picture(_) => {}
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -1580,7 +1580,7 @@ fn collect_strokes_with_chain(
                 scheme,
                 out,
             ),
-            ShapeNode::Picture(_) => {}
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -1625,7 +1625,7 @@ fn collect_fills(
                 }
             }
             ShapeNode::Group(g) => collect_fills(&g.children, theme_tree, clr_map, scheme, out),
-            ShapeNode::Picture(_) => {}
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -1937,7 +1937,7 @@ fn collect_gradient_fills(
             ShapeNode::Group(g) => {
                 collect_gradient_fills(&g.children, theme_tree, clr_map, scheme, out);
             }
-            ShapeNode::Picture(_) => {}
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -2044,7 +2044,7 @@ fn collect_gradient_fills_with_chain(
                 scheme,
                 out,
             ),
-            ShapeNode::Picture(_) => {}
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -2165,7 +2165,7 @@ fn collect_fills_with_chain(
                 scheme,
                 out,
             ),
-            ShapeNode::Picture(_) => {}
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }

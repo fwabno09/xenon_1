@@ -1,7 +1,9 @@
 //! P0 typed tree (SPEC-01 §4/§17 reference listing, App K B.3 read-subset
 //! rows; plan W3–4 scope: sp / pic / grpSp, txBody, xfrm — **plus cxnSp**,
 //! joined later as [`ShapeNode::Connector`], reusing [`Shape`] itself per
-//! SPEC-01 §17's own reference listing).
+//! SPEC-01 §17's own reference listing — **plus graphicFrame**, joined
+//! next as its own dedicated [`ShapeNode::GraphicFrame`]/[`GraphicFrame`]
+//! struct, see that type's own doc comment).
 //!
 //! Shape of the data, stated once (the B.5 discipline every struct here
 //! follows): an element is **typed** exactly when some part of it must be
@@ -995,11 +997,78 @@ pub struct GroupShape {
     pub at: ChildRef,
 }
 
+/// `p:graphicFrame`'s `a:graphic/a:graphicData@uri` (SPEC-01's
+/// `GraphicFrame.graphic_ref: GraphicRef`, "URI + rel Id; internals
+/// preserved-opaque in v0.1"). **Only `uri` is typed here** — the field
+/// table's "+ rel Id" half has no single well-defined extraction across
+/// arbitrary graphic-data kinds: a chart nests `<c:chart r:id="…"/>`, a
+/// SmartArt diagram nests `<dgm:relIds r:dm="…" r:lo="…" r:qs="…"
+/// r:cs="…"/>` (four ids, not one), a table (`a:tbl`) has no relationship
+/// at all, and OLE/other vendor extensions vary again — picking "the" rel
+/// id generically, without parsing internals (which "preserved-opaque in
+/// v0.1" rules out), would mean guessing which child's attribute the field
+/// table means. A registry-disciplined spec edit should either narrow the
+/// type to `uri`-only or name the specific per-kind extraction; until then
+/// this struct follows the honest subset, and `a:graphic`'s full subtree —
+/// including whatever rel-id-bearing child it has — stays bag-preserved
+/// wholesale on [`GraphicFrame::unknown`], so no content survives worse
+/// than before this type existed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphicRef {
+    /// `a:graphicData@uri`, verbatim. Mined copy.
+    pub uri: String,
+}
+
+/// `p:graphicFrame` — charts/tables/SmartArt/OLE frames (SPEC-01 §7,
+/// `GraphicFrame.graphic_ref`). Internals stay entirely bag-preserved
+/// (`a:graphic` in full, [`GraphicRef`]'s own doc comment explains why
+/// only `uri` is mined out) — v0.1 types only enough to place the frame:
+/// identity, placeholder link, and its own `p:xfrm`. Unlike every other P0
+/// shape kind, that `p:xfrm` is a **direct child**, not nested in a
+/// `p:spPr` — ECMA's `CT_GraphicalObjectFrame` has no `p:spPr`/fill/line
+/// choice group at all, so there is deliberately no `sp_pr` field here and
+/// nothing paints for a `GraphicFrame` yet; only its bounds participate in
+/// layout (geometry/scene resolution), the same "framed; internals opaque"
+/// posture SPEC-01's own edge-case table names for an unknown graphic URI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphicFrame {
+    /// Derived identity.
+    pub id: ObjectId,
+    /// Authored `cNvPr@id`, verbatim. Mined copy.
+    pub cnvpr_id: u32,
+    /// Authored `cNvPr@name`. Mined copy.
+    pub name: String,
+    /// Placeholder link (`p:nvGraphicFramePr/p:nvPr/p:ph`); `None` = not a
+    /// placeholder. Mined copy — same "look itself up in the layout/master
+    /// `p:sp` placeholder chain, never itself a placeholder candidate"
+    /// posture as [`Picture::ph`] (a layout-side table/chart placeholder
+    /// *prompt* is itself a generic `p:sp`; the real `p:graphicFrame` only
+    /// appears once content is inserted on a slide).
+    pub ph: Option<PhRef>,
+    /// The frame's own 2D transform (typed via the shared [`Xfrm`], not
+    /// wrapped in [`SpPr`] — see this struct's own doc comment for why).
+    /// `None` = absent in source (ECMA marks it required, but this stays
+    /// `Option` like every other xfrm site — never synthesized).
+    pub xfrm: Option<Xfrm>,
+    /// The graphic's own mined `uri` (see [`GraphicRef`]'s own doc
+    /// comment); `None` when `a:graphic/a:graphicData@uri` is absent or
+    /// unparseable (an anomaly worth a diagnostic — the frame still lifts,
+    /// framed).
+    pub graphic_ref: Option<GraphicRef>,
+    /// Unmodeled attributes.
+    pub unknown_attrs: Vec<RawAttr>,
+    /// Unmodeled children (`p:nvGraphicFramePr`, `a:graphic` in full, …),
+    /// anchored.
+    pub unknown: UnknownBag,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
 /// One node of the shape tree (P0 subset: the B.3 rows for `p:sp`,
-/// `p:pic`, `p:grpSp`; **`p:cxnSp` joined this slice** as
-/// [`ShapeNode::Connector`] — `p:graphicFrame` is still preserved unknown
-/// until its own ticket lands — DM-REQ-8: subset membership changes what
-/// can be *said*, never whether content *survives*).
+/// `p:pic`, `p:grpSp`; `p:cxnSp` joined as [`ShapeNode::Connector`], and
+/// `p:graphicFrame` joined as [`ShapeNode::GraphicFrame`] — DM-REQ-8:
+/// subset membership changes what can be *said*, never whether content
+/// *survives*).
 ///
 /// **`Connector` reuses [`Shape`] itself, rather than a dedicated struct**
 /// — a literal transcription of SPEC-01 §17's own core-model reference
@@ -1017,7 +1086,9 @@ pub struct GroupShape {
 /// — those two elements stay bag-preserved wholesale inside [`Shape::
 /// unknown`], mined by nothing, same "not yet named by the spec, so not
 /// yet typed" posture every other out-of-subset child in this crate
-/// follows.
+/// follows. `GraphicFrame`, by contrast, **is** its own dedicated struct
+/// (see its own doc comment) since it has no `p:spPr`/`p:txBody` at all —
+/// nothing to gain from reusing [`Shape`]'s shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShapeNode {
     /// `p:sp`.
@@ -1029,6 +1100,8 @@ pub enum ShapeNode {
     /// `p:cxnSp` — see this enum's own doc comment for why this variant
     /// wraps [`Shape`] rather than a dedicated struct.
     Connector(Shape),
+    /// `p:graphicFrame` — see [`GraphicFrame`]'s own doc comment.
+    GraphicFrame(GraphicFrame),
 }
 
 impl ShapeNode {
@@ -1038,6 +1111,7 @@ impl ShapeNode {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => s.id,
             ShapeNode::Picture(p) => p.id,
             ShapeNode::Group(g) => g.id,
+            ShapeNode::GraphicFrame(gf) => gf.id,
         }
     }
 
@@ -1047,6 +1121,7 @@ impl ShapeNode {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => s.at,
             ShapeNode::Picture(p) => p.at,
             ShapeNode::Group(g) => g.at,
+            ShapeNode::GraphicFrame(gf) => gf.at,
         }
     }
 
@@ -1056,6 +1131,7 @@ impl ShapeNode {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => &s.unknown,
             ShapeNode::Picture(p) => &p.unknown,
             ShapeNode::Group(g) => &g.unknown,
+            ShapeNode::GraphicFrame(gf) => &gf.unknown,
         }
     }
 }

@@ -107,7 +107,7 @@ fn collect_para_and_run_ids(
                 }
             }
             ShapeNode::Group(g) => collect_para_and_run_ids(&g.children, paras, runs),
-            ShapeNode::Picture(_) => {}
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }

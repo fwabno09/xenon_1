@@ -1,10 +1,13 @@
 //! SPEC-04 resolved-scene output (LR-REQ-13/14/15; LR-A6/A7; LR-INV-1/4):
-//! flattens the P0 shape tree (`p:sp`/`p:pic`/`p:grpSp`/`p:cxnSp`, any
-//! nesting depth) into a flat, z-ordered `Vec<ResolvedShape>` — a
-//! `ShapeNode::Connector` resolves its geometry exactly like a
-//! `ShapeNode::Shape` (same match arm, both bind the identical `Shape`
-//! struct — see that variant's own doc comment). Group nesting does not
-//! survive into the resolved scene (LR-A7's reference pseudocode:
+//! flattens the P0 shape tree (`p:sp`/`p:pic`/`p:grpSp`/`p:cxnSp`/
+//! `p:graphicFrame`, any nesting depth) into a flat, z-ordered
+//! `Vec<ResolvedShape>` — a `ShapeNode::Connector` resolves its geometry
+//! exactly like a `ShapeNode::Shape` (same match arm, both bind the
+//! identical `Shape` struct — see that variant's own doc comment);
+//! `ShapeNode::GraphicFrame` gets its own arm (its `xfrm` is a direct
+//! field, not `p:spPr`-nested) but the same xfrm-then-placeholder-chain
+//! resolution shape. Group nesting does not survive into the resolved
+//! scene (LR-A7's reference pseudocode:
 //! `flatten_z(slide.shapes)`), each shape carrying the single composed
 //! [`crate::affine::Affine2Fx`] that maps its own authored `(off, ext)`
 //! frame to absolute slide-EMU space, including every ancestor group's
@@ -248,6 +251,17 @@ fn walk_with_chain(
                     None => notes.push(LayoutNote::MissingTransform { object_id: p.id }),
                 },
             },
+            ShapeNode::GraphicFrame(gf) => match gf.xfrm.as_ref() {
+                Some(xfrm) => resolve_leaf_xfrm(gf.id, xfrm, incoming, out),
+                None => match gf
+                    .ph
+                    .as_ref()
+                    .and_then(|ph| crate::placeholder::resolve_placeholder_xfrm(ph, layout, master))
+                {
+                    Some((inherited, _level)) => resolve_leaf_xfrm(gf.id, inherited, incoming, out),
+                    None => notes.push(LayoutNote::MissingTransform { object_id: gf.id }),
+                },
+            },
             ShapeNode::Group(g) => {
                 let Some(xfrm) = sp_pr_xfrm(&g.grp_sp_pr) else {
                     notes.push(LayoutNote::MissingTransform { object_id: g.id });
@@ -330,6 +344,10 @@ fn walk(
                 resolve_leaf(s.id, &s.sp_pr, incoming, out, notes)
             }
             ShapeNode::Picture(p) => resolve_leaf(p.id, &p.sp_pr, incoming, out, notes),
+            ShapeNode::GraphicFrame(gf) => match gf.xfrm.as_ref() {
+                Some(xfrm) => resolve_leaf_xfrm(gf.id, xfrm, incoming, out),
+                None => notes.push(LayoutNote::MissingTransform { object_id: gf.id }),
+            },
             ShapeNode::Group(g) => {
                 let Some(xfrm) = sp_pr_xfrm(&g.grp_sp_pr) else {
                     notes.push(LayoutNote::MissingTransform { object_id: g.id });

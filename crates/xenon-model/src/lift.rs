@@ -14,12 +14,16 @@
 //! structured children, an `a:xfrm` whose typed attributes do not parse —
 //! stay in their parent's bag byte-verbatim, with an `invalid-value`
 //! diagnostic where the failure is an anomaly. Out-of-subset kinds
-//! (`p:graphicFrame`, foreign-namespace elements) capture silently: not
-//! anomalies, just not-yet-modeled (DM-REQ-8 — subset membership changes
-//! what can be said, never whether content survives). `p:cxnSp` **joined
-//! the typed subset** as [`crate::tree::ShapeNode::Connector`] (built by
-//! [`build_cxn`], reusing [`crate::tree::Shape`] itself — see that
-//! variant's own doc comment for why).
+//! (foreign-namespace elements) capture silently: not anomalies, just
+//! not-yet-modeled (DM-REQ-8 — subset membership changes what can be said,
+//! never whether content survives). `p:cxnSp` **joined the typed subset**
+//! as [`crate::tree::ShapeNode::Connector`] (built by [`build_cxn`],
+//! reusing [`crate::tree::Shape`] itself — see that variant's own doc
+//! comment for why); `p:graphicFrame` **joined next** as
+//! [`crate::tree::ShapeNode::GraphicFrame`] (built by
+//! [`build_graphic_frame`], its own dedicated struct — internals
+//! (`a:graphic` in full) stay bag-preserved, only identity/placeholder-
+//! link/own-`p:xfrm`/graphic-`uri` are typed).
 //!
 //! **Namespaces:** element and attribute names resolve through the
 //! in-scope `xmlns` bindings (prefixes are never trusted); both the ECMA
@@ -53,10 +57,10 @@ use crate::diag::Diagnostic;
 use crate::object_id::ObjectId;
 use crate::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, Bullet, BulletFont, BulletKind,
-    BulletSize, CapsKind, ChildRef, ColorSpec, ColorValue, FontFace, GroupShape, LiftedPart,
-    ParaProps, Paragraph, PctOrPts, PhRef, Picture, PointEl, Run, RunKind, RunProps, Shape,
-    ShapeNode, ShapeTree, SizeEl, SpPr, SpacingSpec, StrikeKind, TabAlignKind, TabList, TabStop,
-    TextBody, UnderlineKind, VertKind, WrapKind, Xfrm,
+    BulletSize, CapsKind, ChildRef, ColorSpec, ColorValue, FontFace, GraphicFrame, GraphicRef,
+    GroupShape, LiftedPart, ParaProps, Paragraph, PctOrPts, PhRef, Picture, PointEl, Run, RunKind,
+    RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SpPr, SpacingSpec, StrikeKind, TabAlignKind,
+    TabList, TabStop, TextBody, UnderlineKind, VertKind, WrapKind, Xfrm,
 };
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 use xenon_xml::text::{attr_value, element_text};
@@ -574,6 +578,7 @@ fn check_duplicate_placeholder_idx(
         let idx = match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => s.ph.as_ref().and_then(|p| p.idx),
             ShapeNode::Picture(p) => p.ph.as_ref().and_then(|p| p.idx),
+            ShapeNode::GraphicFrame(gf) => gf.ph.as_ref().and_then(|p| p.idx),
             ShapeNode::Group(_) => None,
         };
         let Some(idx) = idx else { continue };
@@ -613,6 +618,22 @@ fn mine_blip_rels(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> (Option<String>,
     (embed, link)
 }
 
+/// Mine `p:graphicFrame/a:graphic/a:graphicData@uri` (a plain, non-
+/// namespaced attribute) by navigation, the same node-walk style as
+/// [`mine_blip_rels`] rather than a raw-text scan. `None` covers both "no
+/// `a:graphic`/`a:graphicData`" and "`uri` absent/undecodable" — the
+/// caller turns that into a diagnostic (the lift table marks it
+/// required).
+fn mine_graphic_uri(tree: &RawTree, ctx: &Ctx<'_>, frame: usize) -> Option<String> {
+    let graphic = find_child(tree, &ctx.ns, frame, Family::Dml, b"graphic")?;
+    let graphic_data = find_child(tree, &ctx.ns, graphic, Family::Dml, b"graphicData")?;
+    let (attrs, _) = elem_parts(tree, graphic_data)?;
+    match attr_decoded(attrs, b"uri") {
+        Some(Some(uri)) => Some(uri),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------- trials
 
 /// Cheap shape-candidate trial (no construction, no id allocation): is
@@ -628,6 +649,7 @@ fn shape_liftable(tree: &RawTree, ctx: &mut Ctx<'_>, node: usize, depth: u32) ->
         b"pic" => b"nvPicPr",
         b"grpSp" => b"nvGrpSpPr",
         b"cxnSp" => b"nvCxnSpPr",
+        b"graphicFrame" => b"nvGraphicFramePr",
         _ => return false,
     };
     if depth > MAX_GROUP_DEPTH {
@@ -2049,6 +2071,71 @@ fn build_cxn(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Shape> {
     })
 }
 
+/// `p:graphicFrame` — see [`crate::tree::GraphicFrame`]'s own doc comment
+/// for why this is its own dedicated struct rather than a [`Shape`] reuse
+/// (no `p:spPr`/`p:txBody` at all). Captures only its own direct `p:xfrm`
+/// as typed — [`build_xfrm`] is namespace-agnostic about *its own*
+/// element (it only checks the standard xfrm attrs/children), so the
+/// `p:`-namespaced wrapper here works identically to `p:spPr`'s nested
+/// `a:xfrm` in [`build_sppr`], which this mirrors attr-for-attr.
+/// `p:nvGraphicFramePr` and `a:graphic` both stay bag-preserved wholesale;
+/// [`mine_graphic_uri`] mines the `uri` separately, the same "mined copy,
+/// bag keeps the bytes" posture as [`mine_blip_rels`].
+fn build_graphic_frame(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<GraphicFrame> {
+    let (cnvpr_id, name, nv) = mine_cnvpr(tree, ctx, at.node, b"nvGraphicFramePr")?;
+    let id = ctx.alloc_id(cnvpr_id);
+    let ph = mine_ph(tree, ctx, nv);
+    let graphic_ref = match mine_graphic_uri(tree, ctx, at.node) {
+        Some(uri) => Some(GraphicRef { uri }),
+        None => {
+            ctx.invalid_value(format!(
+                "{}: p:graphicFrame without a parseable a:graphic/a:graphicData@uri \
+                 (required by the lift table)",
+                ctx.part
+            ));
+            None
+        }
+    };
+    let mut claimed = false;
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| {
+            if claimed || !ns.is_elem(t, n, Family::Pml, b"xfrm") {
+                return false;
+            }
+            if xfrm_attr_fields(t, n).is_some() {
+                claimed = true;
+                true
+            } else {
+                false
+            }
+        })
+    };
+    ctx.note_bag(&cap);
+    if !claimed && find_child(tree, &ctx.ns, at.node, Family::Pml, b"xfrm").is_some() {
+        ctx.invalid_value(format!(
+            "{}: p:graphicFrame/p:xfrm with unparseable typed attributes; preserved unknown",
+            ctx.part
+        ));
+    }
+    let mut xfrm = None;
+    for ct in &cap.typed {
+        xfrm = build_xfrm(tree, ctx, child_ref(ct));
+    }
+    let (attrs, _) = elem_parts(tree, at.node)?;
+    Some(GraphicFrame {
+        id,
+        cnvpr_id,
+        name,
+        ph,
+        xfrm,
+        graphic_ref,
+        unknown_attrs: attrs.to_vec(),
+        unknown: cap.bag,
+        at,
+    })
+}
+
 fn build_grp(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef, depth: u32) -> Option<GroupShape> {
     let (cnvpr_id, name, _nv) = mine_cnvpr(tree, ctx, at.node, b"nvGrpSpPr")?;
     let id = ctx.alloc_id(cnvpr_id);
@@ -2102,6 +2189,7 @@ fn build_shape_node(
         b"pic" => build_pic(tree, ctx, at).map(ShapeNode::Picture),
         b"grpSp" => build_grp(tree, ctx, at, depth).map(ShapeNode::Group),
         b"cxnSp" => build_cxn(tree, ctx, at).map(ShapeNode::Connector),
+        b"graphicFrame" => build_graphic_frame(tree, ctx, at).map(ShapeNode::GraphicFrame),
         _ => None,
     }
 }

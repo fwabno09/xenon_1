@@ -218,6 +218,28 @@ fn shape_checkpoints<'a>(node: &'a ShapeNode, out: &mut Vec<Checkpoint<'a>>) {
                 bag: &grp.unknown,
             });
         }
+        ShapeNode::GraphicFrame(gf) => {
+            let mut typed: Vec<ChildRef> = Vec::new();
+            if let Some(xfrm) = &gf.xfrm {
+                typed.push(xfrm.at);
+                let mut leaves: Vec<ChildRef> = Vec::new();
+                leaves.extend(xfrm.off.as_ref().map(|p| p.at));
+                leaves.extend(xfrm.ext.as_ref().map(|s| s.at));
+                leaves.extend(xfrm.ch_off.as_ref().map(|p| p.at));
+                leaves.extend(xfrm.ch_ext.as_ref().map(|s| s.at));
+                leaves.sort_by_key(|c| c.ordinal);
+                out.push(Checkpoint {
+                    element: xfrm.at.node,
+                    typed: leaves,
+                    bag: &xfrm.unknown,
+                });
+            }
+            out.push(Checkpoint {
+                element: gf.at.node,
+                typed,
+                bag: &gf.unknown,
+            });
+        }
     }
 }
 
@@ -755,13 +777,21 @@ fn duplicate_cnvpr_ids_get_dup_suffix_and_diag() {
     assert_emit_identity(&tree, &lp, "dup ids");
 }
 
-/// Out-of-subset kinds (graphicFrame) and same-local-name elements from a
-/// foreign namespace stay in the spTree bag, byte-verbatim; the lift types
-/// only what it can own (DM-REQ-8: survival never depends on subset
-/// membership). `p:cxnSp` is **no longer** one of the out-of-subset kinds
-/// (joined as [`ShapeNode::Connector`]) — this test's own fixture still
-/// carries one specifically to pin that it now lifts alongside the real
-/// `p:sp`, not to assert it stays bagged.
+/// Same-local-name elements from a foreign namespace stay in the spTree
+/// bag, byte-verbatim; the lift types only what it can own (DM-REQ-8:
+/// survival never depends on subset membership). `p:cxnSp` and
+/// `p:graphicFrame` are **not** out-of-subset any more (joined as
+/// [`ShapeNode::Connector`]/[`ShapeNode::GraphicFrame`] respectively) —
+/// this test's own fixture carries one of each specifically to pin that
+/// both now lift alongside the real `p:sp`, not to assert either stays
+/// bagged. This fixture's `p:graphicFrame` has neither its own `p:xfrm`
+/// nor an `a:graphic` at all (an anomalous but not fatal input — ECMA
+/// marks both required) — it still lifts, framed, with `xfrm: None` and
+/// `graphic_ref: None`, an `invalid-value` diagnostic recording the
+/// missing `a:graphic/a:graphicData@uri` (the lift table marks it
+/// required; xfrm gets no diagnostic here since it is *absent*, not
+/// present-but-unparseable — [`build_graphic_frame`]'s own diagnostic only
+/// fires on the latter, mirroring [`build_sppr`]'s identical posture).
 #[test]
 fn unknown_kinds_and_foreign_namespace_stay_in_bag() {
     let xml = slide_xml(concat!(
@@ -778,14 +808,23 @@ fn unknown_kinds_and_foreign_namespace_stay_in_bag() {
     let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
     assert_eq!(
         lp.tree.shapes.len(),
-        2,
-        "the p:cxnSp and the p:sp both lift in P0; graphicFrame/foreign-ns sp do not"
+        3,
+        "the p:cxnSp, the p:graphicFrame, and the p:sp all lift in P0; \
+         only the foreign-ns sp does not"
     );
     match &lp.tree.shapes[0] {
         ShapeNode::Connector(c) => assert_eq!(c.cnvpr_id, 20),
         other => panic!("expected the cxnSp to lift as a Connector, got {other:?}"),
     }
     match &lp.tree.shapes[1] {
+        ShapeNode::GraphicFrame(gf) => {
+            assert_eq!(gf.cnvpr_id, 21);
+            assert!(gf.xfrm.is_none(), "no p:xfrm in this fixture");
+            assert!(gf.graphic_ref.is_none(), "no a:graphic in this fixture");
+        }
+        other => panic!("expected the graphicFrame to lift as a GraphicFrame, got {other:?}"),
+    }
+    match &lp.tree.shapes[2] {
         ShapeNode::Shape(s) => assert_eq!(s.cnvpr_id, 22),
         other => panic!("expected the plain sp to lift as a Shape, got {other:?}"),
     }
@@ -794,10 +833,21 @@ fn unknown_kinds_and_foreign_namespace_stay_in_bag() {
         !bag.iter().any(|s| s.starts_with("<p:cxnSp>")),
         "p:cxnSp is typed now, not bagged: {bag:?}"
     );
-    assert!(bag.iter().any(|s| s.starts_with("<p:graphicFrame>")));
+    assert!(
+        !bag.iter().any(|s| s.starts_with("<p:graphicFrame>")),
+        "p:graphicFrame is typed now, not bagged: {bag:?}"
+    );
     assert!(
         bag.iter().any(|s| s.starts_with("<x:sp ")),
         "foreign-namespace sp is NOT typed: {bag:?}"
+    );
+    assert!(
+        diags.iter().any(|d| matches!(
+            d,
+            Diagnostic::InvalidValue { detail }
+                if detail.contains("graphicFrame without a parseable")
+        )),
+        "missing a:graphic/a:graphicData@uri should be diagnosed: {diags:?}"
     );
     assert_emit_identity(&tree, &lp, "unknown kinds");
 }
