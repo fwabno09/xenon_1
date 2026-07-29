@@ -306,6 +306,90 @@ fn render_out_of_range_slide_is_an_operation_error_exit_2() {
     );
 }
 
+// ---------------------------------------------------------------------
+// `xenon render --all` (SPEC-11 batch mode). The continue-vs-fail-fast
+// per-slide semantic lives in xenon-core::render::render_all_slides and
+// is tested thoroughly there (xenon-core::tests::render_e2e) with a
+// hand-built corrupted-slide fixture -- xenon-cli's own dev-dependencies
+// are ARCH-REQ-1-constrained to xenon-core only, so this crate's own
+// tests exercise the CLI wiring (flag parsing, file naming, exit codes)
+// against real, always-available fixtures instead of duplicating that
+// lower-level fixture-corruption machinery here.
+// ---------------------------------------------------------------------
+
+#[test]
+fn render_all_writes_one_numbered_png_per_slide() {
+    let dir = scratch_dir("render_all_writes_one_numbered_png_per_slide");
+    let out_dir = dir.join("out");
+    let fixture = corpus_fixture("three-slides.pptx");
+
+    let output = run_xenon(&[
+        "render",
+        fixture.to_str().expect("utf8 path"),
+        "--all",
+        "-o",
+        out_dir.to_str().expect("utf8 path"),
+    ]);
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for n in 1..=3 {
+        let png_path = out_dir.join(format!("slide{n:03}.png"));
+        assert!(
+            png_path.exists(),
+            "expected {} to exist after --all",
+            png_path.display()
+        );
+        let (w, h, _pixels) = decode_png_file(&png_path);
+        assert!(
+            w > 0 && h > 0,
+            "slide {n}: a real decoded canvas, got {w}x{h}"
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("3 rendered, 0 failed"),
+        "stdout should summarize the batch, got: {stdout:?}"
+    );
+}
+
+#[test]
+fn render_all_and_slide_together_is_a_usage_error_exit_3() {
+    let dir = scratch_dir("render_all_and_slide_together");
+    let fixture = corpus_fixture("three-slides.pptx");
+
+    let output = run_xenon(&[
+        "render",
+        fixture.to_str().expect("utf8 path"),
+        "--all",
+        "--slide",
+        "1",
+        "-o",
+        dir.join("out").to_str().expect("utf8 path"),
+    ]);
+    assert_eq!(exit_code(&output), 3);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("mutually exclusive"));
+}
+
+#[test]
+fn render_fail_fast_without_all_is_a_usage_error_exit_3() {
+    let dir = scratch_dir("render_fail_fast_without_all");
+    let fixture = corpus_fixture("three-slides.pptx");
+
+    let output = run_xenon(&[
+        "render",
+        fixture.to_str().expect("utf8 path"),
+        "--fail-fast",
+        "-o",
+        dir.join("out.png").to_str().expect("utf8 path"),
+    ]);
+    assert_eq!(exit_code(&output), 3);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--fail-fast"));
+}
+
 #[test]
 fn version_command_prints_the_crate_version_and_exits_0() {
     let output = run_xenon(&["version"]);

@@ -10,7 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use xenon_core::render::{
-    render_slide_by_index, render_slide_png, render_slide_png_with_chain,
+    render_all_slides, render_slide_by_index, render_slide_png, render_slide_png_with_chain,
     render_slide_png_with_theme, resolve_slide_scene, resolve_slide_scene_with_chain,
     resolve_slide_scene_with_theme, slide_part_names, CliRenderError,
 };
@@ -2678,6 +2678,131 @@ fn real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels() {
         "this slide's only shape is a graphicFrame, which paints nothing -- the canvas \
          must stay blank, not gain a fabricated outline"
     );
+}
+
+// ---------------------------------------------------------------------
+// render_all_slides / SPEC-11's `xenon render --all` batch semantics:
+// "continue, report per-slide errors on stderr, exit 1 if any failed;
+// --fail-fast flips it". The happy path is proven on a real multi-slide
+// file below; the continue-vs-fail-fast distinction needs a slide that
+// genuinely fails to render, which no found real-world .pptx has (no
+// real producer emits an unparseable slide part) -- so that half uses a
+// hand-built fixture instead, the same honest fallback this suite uses
+// elsewhere for gaps no found file demonstrates.
+// ---------------------------------------------------------------------
+
+/// Standard IEEE 802.3 CRC-32 (the ZIP polynomial) -- a small, well-known
+/// algorithm, not a new dependency. `xenon_opc`'s own reader carries a
+/// member's declared `crc32` through without validating it against the
+/// bytes on this read path, but a wrong one would still be an avoidable
+/// landmine for a future reader of this test, so this computes a real one.
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// `corpus/00_smoke/three-slides.pptx` (a real, committed, three-slide
+/// fixture), byte-identical except `ppt/slides/slide2.xml`'s member is
+/// replaced with deliberately unparseable XML bytes (Stored method, no
+/// deflate involved) -- still correctly classified as a slide-typed part
+/// ([Content_Types].xml/rels untouched), so [`slide_part_names`] still
+/// lists it, but its own content now fails at the XML-parse stage
+/// ([`xenon_core::render::RenderSlideError::XmlParse`]). Slides 1 and 3
+/// stay genuinely well-formed and render normally.
+fn three_slides_with_slide2_corrupted() -> Vec<u8> {
+    let file = corpus_pptx("three-slides.pptx");
+    let limits = OpcLimits::default();
+    let inventory = xenon_opc::container::read_inventory(&file, &limits)
+        .expect("three-slides.pptx's own container opens");
+    let mut members = Vec::with_capacity(inventory.members.len());
+    for entry in &inventory.members {
+        if entry.name_raw.as_slice() == b"ppt/slides/slide2.xml" {
+            let bogus: &[u8] = b"<p:sld this is not well-formed xml at all &";
+            members.push(xenon_opc::writer::RawMember {
+                name: entry.name_raw.clone(),
+                method: 0, // Stored
+                crc32: crc32_ieee(bogus),
+                compressed: bogus.to_vec(),
+                uncompressed_size: bogus.len() as u64,
+            });
+        } else {
+            let raw = xenon_opc::container::read_member_raw_bytes(&file, entry, &limits)
+                .expect("member reads");
+            members.push(xenon_opc::writer::RawMember {
+                name: entry.name_raw.clone(),
+                method: entry.method,
+                crc32: entry.crc32,
+                compressed: raw.bytes,
+                uncompressed_size: entry.uncompressed_size,
+            });
+        }
+    }
+    xenon_opc::writer::write_zip(&members).expect("reassembles into a valid ZIP/OPC container")
+}
+
+/// Real file, happy path: every slide renders, in 1-based
+/// `slide_part_names` order, none failing.
+#[test]
+fn render_all_slides_renders_every_slide_of_a_real_multi_slide_deck() {
+    let Some(bytes) = test_examples_google_slides_or_skip("gslides_003_shape_gallery_5sl.pptx")
+    else {
+        return;
+    };
+    let outcomes = render_all_slides(&bytes, None, false).expect("opens and has slide-typed parts");
+    assert_eq!(outcomes.len(), 5, "this fixture's own name: 5 slides");
+    for (i, outcome) in outcomes.iter().enumerate() {
+        let expected_index = u32::try_from(i + 1).expect("small index");
+        assert_eq!(outcome.index_1based, expected_index);
+        assert!(
+            outcome.result.is_ok(),
+            "slide {expected_index} should render on a real, well-formed deck: {:?}",
+            outcome.result
+        );
+    }
+}
+
+/// Hand-built fixture: without `--fail-fast`, a failing slide 2 does not
+/// stop slides 1 and 3 from being attempted and rendered.
+#[test]
+fn render_all_slides_continues_past_a_failing_slide_without_fail_fast() {
+    let bytes = three_slides_with_slide2_corrupted();
+    let outcomes = render_all_slides(&bytes, None, false).expect("opens, has slide-typed parts");
+    assert_eq!(outcomes.len(), 3, "all three slides attempted");
+    assert!(
+        outcomes[0].result.is_ok(),
+        "slide 1 is genuinely well-formed"
+    );
+    assert!(
+        outcomes[1].result.is_err(),
+        "slide 2 was deliberately corrupted"
+    );
+    assert!(
+        outcomes[2].result.is_ok(),
+        "slide 3 is genuinely well-formed"
+    );
+}
+
+/// The same hand-built fixture, with `--fail-fast`: iteration stops right
+/// after slide 2's failure -- slide 3 is never attempted at all, not
+/// attempted-and-discarded.
+#[test]
+fn render_all_slides_stops_at_the_first_failure_with_fail_fast() {
+    let bytes = three_slides_with_slide2_corrupted();
+    let outcomes = render_all_slides(&bytes, None, true).expect("opens, has slide-typed parts");
+    assert_eq!(
+        outcomes.len(),
+        2,
+        "fail-fast stops right after the failing slide 2 -- slide 3 never attempted"
+    );
+    assert!(outcomes[0].result.is_ok());
+    assert!(outcomes[1].result.is_err());
 }
 
 // ---------------------------------------------------------------------

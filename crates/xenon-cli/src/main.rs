@@ -1,23 +1,33 @@
 //! xenon-cli: thin scriptable wrapper over xenon-core (SPEC-11).
 //! CLI-INV-1: no capability of its own. CLI-INV-2: --json output byte-deterministic.
 //!
-//! **First real command, landed this iteration** (see `docs/PROGRESS.md`
-//! for status): `xenon render FILE [--slide N] [--scale S] -o OUT.png` --
-//! a thin arg-parsing + exit-code wrapper over
-//! [`xenon_core::render::render_slide_by_index`], itself composing
+//! **First real command** (landed the forty-third run, see
+//! `docs/PROGRESS.md` for status): `xenon render FILE [--slide N | --all]
+//! [--scale S] -o OUT.png|OUTDIR` -- a thin arg-parsing + exit-code
+//! wrapper over [`xenon_core::render::render_slide_by_index`]/
+//! [`xenon_core::render::render_all_slides`], themselves composing
 //! [`xenon_core::render::render_slide_png_with_theme`] (the CLI-current
 //! "richest render entry point", see that function's own doc comment).
-//! This is deliberately a **narrow subset** of SPEC-11's full `xenon
+//! **`--all` batch mode landed the forty-fifth run**: SPEC-11's own
+//! citation (`xenon render FILE [--slide N | --all] [--scale S |
+//! --thumb-edge PX] -o PATH_OR_DIR`) names the exact batch semantics this
+//! implements -- `-o` names an output *directory* in this mode, every
+//! slide-typed part renders to `slideNNN.png` inside it (zero-padded to 3
+//! digits, `slide%03d.png`), a per-slide failure is reported on stderr
+//! and does not stop the remaining slides unless `--fail-fast` is given,
+//! and the process exits 1 if *any* slide failed (0 only if every slide
+//! rendered). This is still a **narrow subset** of SPEC-11's full `xenon
 //! render` reference, not the whole command:
 //!
-//! - **Single-slide mode only.** `--all` batch mode (SPEC-11's
-//!   `slide%03d.png` multi-file output + partial-failure/`--fail-fast`
-//!   semantics) is not implemented -- `-o` here always names one output
-//!   *file*, never a directory.
-//! - **No `--json`/`--dpi`/`--thumb-edge`/`--config`/`XENON_LOG`/NDJSON
-//!   streaming** -- none of CLI-REQ-3/4/7/8/9/10's machine-output surface
-//!   exists yet (no published JSON schemas to emit per CLI-REQ-10; no
-//!   config-file precedence chain).
+//! - **No `--thumb-edge`** (the scale/thumb-edge choice SPEC-11 names as
+//!   mutually exclusive with `--scale` -- only `--scale` exists).
+//! - **No `--json`/`--dpi`/`--config`/`XENON_LOG`/NDJSON streaming** --
+//!   none of CLI-REQ-3/4/7/8/9/10's machine-output surface exists yet (no
+//!   published JSON schemas to emit per CLI-REQ-10; no config-file
+//!   precedence chain; `--all`'s own NDJSON streaming mode, SPEC-11's
+//!   "Streaming commands" paragraph, is `--json`-gated and so is out of
+//!   scope along with the rest of that surface -- this module's `--all`
+//!   is human-output-only).
 //! - **No `verify`/`open`/`inspect`/`edit`/`serialize`/`timeline`/
 //!   `schema` commands** -- only `render` and `version` (CLI-REQ-6) exist;
 //!   the engine itself has no verify/model-view/IR/changeset surface for
@@ -35,10 +45,10 @@
 //! restates itself as *the* normative matrix. This module follows the
 //! five-code v1.9 matrix -- see `docs/PROGRESS.md` flag (k) for the
 //! CLI-REQ-2-vs-matrix reconciliation recorded this run, same registry-
-//! discipline posture as flags (a)-(j). `render` (this iteration's only
-//! engine-touching command) never emits exit 1: that code is reserved for
-//! commands with a findings/threshold concept (`verify`, batch `render
-//! --all`), neither of which exist here yet.
+//! discipline posture as flags (a)-(j). Single-slide `render` never emits
+//! exit 1 (no findings/threshold concept applies to rendering one named
+//! slide); `render --all` is the first command to actually use it, per
+//! SPEC-11's own "exit 1 if any failed" batch-mode citation above.
 //!
 //! Also note a second, separate matrix contradiction spotted while
 //! implementing this: SPEC-11's own "Edge cases" section says a not-found
@@ -57,20 +67,27 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use xenon_core::render::{render_slide_by_index, CliRenderError};
+use xenon_core::render::{render_all_slides, render_slide_by_index, CliRenderError};
 
 const USAGE: &str = "\
 usage:
     xenon render FILE [--slide N] [--scale S] -o OUT.png
+    xenon render FILE --all [--fail-fast] [--scale S] -o OUTDIR
     xenon version
 
-    FILE          path to a .pptx package
-    --slide N     1-based slide index (default: 1, the first slide)
-    --scale S     render-scale k as a decimal string, e.g. \"1.5\" (default: \"1.0\")
-    -o, --out P   output PNG path (required)
+    FILE           path to a .pptx package
+    --slide N      1-based slide index (default: 1, the first slide)
+    --all          render every slide to OUTDIR/slideNNN.png (mutually
+                   exclusive with --slide)
+    --fail-fast    with --all, stop at the first slide that fails to
+                   render instead of continuing past it (ignored without
+                   --all)
+    --scale S      render-scale k as a decimal string, e.g. \"1.5\" (default: \"1.0\")
+    -o, --out P    output PNG path (single-slide mode) or output
+                   directory (--all mode, created if missing); required
 
-Only `render` (single-slide) and `version` exist so far -- see
-crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11 subset
+Only `render` (single-slide or --all batch) and `version` exist so far --
+see crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11 subset
 this covers.";
 
 fn main() -> ExitCode {
@@ -110,6 +127,8 @@ fn run_version() -> ExitCode {
 struct RenderArgs {
     file: String,
     slide: Option<u32>,
+    all: bool,
+    fail_fast: bool,
     scale: Option<String>,
     out: String,
 }
@@ -120,6 +139,8 @@ struct RenderArgs {
 fn parse_render_args(args: &[String]) -> Result<RenderArgs, String> {
     let mut file: Option<String> = None;
     let mut slide: Option<u32> = None;
+    let mut all = false;
+    let mut fail_fast = false;
     let mut scale: Option<String> = None;
     let mut out: Option<String> = None;
 
@@ -135,6 +156,12 @@ fn parse_render_args(args: &[String]) -> Result<RenderArgs, String> {
                     .parse()
                     .map_err(|_| format!("--slide value {v:?} is not a non-negative integer"))?;
                 slide = Some(n);
+            }
+            "--all" => {
+                all = true;
+            }
+            "--fail-fast" => {
+                fail_fast = true;
             }
             "--scale" => {
                 i += 1;
@@ -165,9 +192,17 @@ fn parse_render_args(args: &[String]) -> Result<RenderArgs, String> {
 
     let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
     let out = out.ok_or_else(|| "missing required -o/--out OUT.png".to_string())?;
+    if all && slide.is_some() {
+        return Err("--all and --slide are mutually exclusive".to_string());
+    }
+    if fail_fast && !all {
+        return Err("--fail-fast only applies to --all".to_string());
+    }
     Ok(RenderArgs {
         file,
         slide,
+        all,
+        fail_fast,
         scale,
         out,
     })
@@ -190,20 +225,38 @@ fn run_render(args: &[String]) -> ExitCode {
         }
     };
 
-    let png_bytes = match render_slide_by_index(&bytes, parsed.slide, parsed.scale.as_deref()) {
+    if parsed.all {
+        run_render_all(&parsed, &bytes)
+    } else {
+        run_render_single(&parsed, &bytes)
+    }
+}
+
+/// A [`CliRenderError`] that happens before any per-slide work starts
+/// (invalid `--scale`, package-open failure, zero slide-typed parts) --
+/// shared between single-slide and `--all` mode, since both call this
+/// same classification (see each `CliRenderError` variant's own doc
+/// comment on [`xenon_core::render::CliRenderError`] for why each maps
+/// where it does).
+fn cli_render_error_exit_code(e: &CliRenderError) -> u8 {
+    match e {
+        // A malformed --scale value, caught before any engine work
+        // happens, is a usage error, not an engine finding.
+        CliRenderError::InvalidScale(_) => 3,
+        // Everything else here is the engine looking at real
+        // package/slide-selection content and saying no.
+        CliRenderError::Package(_)
+        | CliRenderError::NoSlideParts
+        | CliRenderError::SlideIndexOutOfRange { .. }
+        | CliRenderError::Render(_) => 2,
+    }
+}
+
+fn run_render_single(parsed: &RenderArgs, bytes: &[u8]) -> ExitCode {
+    let png_bytes = match render_slide_by_index(bytes, parsed.slide, parsed.scale.as_deref()) {
         Ok(bytes) => bytes,
         Err(e) => {
-            let code = match &e {
-                // A malformed --scale value, caught before any engine
-                // work happens, is a usage error, not an engine finding.
-                CliRenderError::InvalidScale(_) => 3,
-                // Everything else here is the engine looking at real
-                // package/slide-selection content and saying no.
-                CliRenderError::Package(_)
-                | CliRenderError::NoSlideParts
-                | CliRenderError::SlideIndexOutOfRange { .. }
-                | CliRenderError::Render(_) => 2,
-            };
+            let code = cli_render_error_exit_code(&e);
             eprintln!("xenon render: {e}");
             return ExitCode::from(code);
         }
@@ -223,5 +276,79 @@ fn run_render(args: &[String]) -> ExitCode {
             eprintln!("xenon render: cannot write {:?}: {e}", parsed.out);
             ExitCode::from(4)
         }
+    }
+}
+
+/// SPEC-11's `xenon render --all` batch mode: every slide-typed part
+/// renders to `OUTDIR/slideNNN.png` (zero-padded to 3 digits, the
+/// `slide%03d.png` citation); a per-slide failure prints to stderr and
+/// (absent `--fail-fast`) does not stop the remaining slides; the process
+/// exits 1 if *any* slide failed, 0 only if every slide rendered. `-o`
+/// names the output *directory* here, not a file -- created via
+/// `create_dir_all` if it does not already exist.
+fn run_render_all(parsed: &RenderArgs, bytes: &[u8]) -> ExitCode {
+    if let Err(e) = fs::create_dir_all(&parsed.out) {
+        eprintln!(
+            "xenon render --all: cannot create output directory {:?}: {e}",
+            parsed.out
+        );
+        return ExitCode::from(4);
+    }
+
+    let outcomes = match render_all_slides(bytes, parsed.scale.as_deref(), parsed.fail_fast) {
+        Ok(outcomes) => outcomes,
+        Err(e) => {
+            let code = cli_render_error_exit_code(&e);
+            eprintln!("xenon render --all: {e}");
+            return ExitCode::from(code);
+        }
+    };
+
+    let mut rendered = 0usize;
+    let mut failed = 0usize;
+    for outcome in &outcomes {
+        let png_bytes = match &outcome.result {
+            Ok(b) => b,
+            Err(e) => {
+                failed += 1;
+                eprintln!("xenon render --all: slide {}: {e}", outcome.index_1based);
+                continue;
+            }
+        };
+        let out_path = format!("{}/slide{:03}.png", parsed.out, outcome.index_1based);
+        match fs::write(&out_path, png_bytes) {
+            Ok(()) => {
+                rendered += 1;
+                println!(
+                    "rendered slide {} -> {out_path} ({} bytes)",
+                    outcome.index_1based,
+                    png_bytes.len()
+                );
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("xenon render --all: cannot write {out_path:?}: {e}");
+            }
+        }
+    }
+
+    if parsed.fail_fast && failed > 0 {
+        // render_all_slides's own fail_fast contract (see its doc
+        // comment) means `outcomes` simply stops after the first
+        // failure -- slides after it were never attempted, so there is
+        // no per-slide record to report for them, only this summary.
+        let last_attempted = outcomes.last().map_or(0, |o| o.index_1based);
+        eprintln!(
+            "xenon render --all: stopped after slide {last_attempted} (--fail-fast); \
+             {rendered} rendered, {failed} failed, remaining slides not attempted"
+        );
+    } else {
+        println!("xenon render --all: {rendered} rendered, {failed} failed");
+    }
+
+    if failed > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }

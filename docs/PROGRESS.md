@@ -995,8 +995,76 @@
   true — recorded here rather than silently edited into the forty-third
   run's own entry above, so a future reader can see both what was claimed
   and what was really the case at the time.
+- **Forty-fifth run**: `xenon render --all` (SPEC-11's own citation:
+  `xenon render FILE [--slide N | --all] [--scale S | --thumb-edge PX] -o
+  PATH_OR_DIR`; `--all` writes `slide%03d.png`; "continue, report
+  per-slide errors on stderr, exit 1 if any failed; `--fail-fast` flips
+  it"). A new `xenon_core::render::render_all_slides` (parallel to the
+  forty-third run's own `render_slide_by_index`, same ARCH-REQ-1/CLI-
+  INV-1 reasoning for living in `xenon-core` not `xenon-cli`) opens the
+  package once, parses `--scale` once, and renders every
+  `slide_part_names` entry in order, returning one `SlideRenderOutcome`
+  per slide (`index_1based` + its own `Result<Vec<u8>, RenderSlideError>`)
+  — `fail_fast: true` breaks the loop right after the first failure, so
+  later slides simply never appear in the returned `Vec` (not attempted,
+  not recorded-as-failed). `xenon-cli`'s own `run_render` now dispatches
+  to a new `run_render_all` when `--all` is given (`-o` becomes an output
+  *directory*, `create_dir_all`'d if missing): each `Ok` outcome writes
+  `slideNNN.png`, each `Err` prints to stderr and increments a failure
+  count, and the process exits 1 iff `failed > 0` — the first real use of
+  exit code 1 in this CLI, exactly the case the forty-third run's own doc
+  comment predicted ("reserved for commands with a findings/threshold
+  concept... batch `render --all`... [which does not] exist here yet").
+  `--all`/`--slide` are mutually exclusive and `--fail-fast` requires
+  `--all`, both enforced as usage errors (exit 3) in `parse_render_args`.
+  Proven on a real 5-slide file (`gslides_003_shape_gallery_5sl.pptx`,
+  chosen because it was already hand-verified by eye earlier this session
+  when a user asked to "render an entire powerpoint slideshow" and the
+  only way to do that at the time was five separate `--slide N`
+  invocations — this run closes that exact gap): `render_all_slides`
+  returns 5 outcomes, 1-based in order, none failing, and the CLI writes
+  `slide001.png` through `slide005.png` with correct PNG dimensions and a
+  `"5 rendered, 0 failed"` summary line. The continue-vs-fail-fast
+  distinction specifically needs a slide that genuinely fails to render,
+  which no found real-world `.pptx` has (no real producer emits an
+  unparseable slide part) — proven instead on a hand-built fixture built
+  with `xenon_opc::writer::{write_zip, RawMember}` and
+  `xenon_opc::container::{read_inventory, read_member_raw_bytes}`: a
+  byte-exact copy of the committed `corpus/00_smoke/three-slides.pptx`
+  except `ppt/slides/slide2.xml`'s member is replaced with deliberately
+  unparseable XML (Stored method, a hand-computed real CRC-32 so nothing
+  about the container itself is malformed, only that one part's content)
+  — still correctly classified as a slide-typed part, so it still appears
+  in `slide_part_names`, but fails at the XML-parse stage. Without
+  `--fail-fast`, slides 1 and 3 render despite slide 2's failure (3
+  outcomes, one `Err`); with `--fail-fast`, only 2 outcomes come back
+  (slide 3 never attempted). Red-then-green on the fail-fast early-break
+  specifically: reverted to `if false && failed && fail_fast` via the
+  Edit tool, confirmed the fail-fast test genuinely failed (`left: 3,
+  right: 2` — without the break, all three slides were attempted despite
+  `--fail-fast`), then restored. `cargo test --workspace`: 452 -> 459 (3
+  new library-level tests in `xenon-core::tests::render_e2e`, 3 new
+  integration tests in `xenon-cli::tests::render_cli` spawning the actual
+  built binary — happy path plus both usage-error flag-validation paths;
+  the deeper per-slide fixture-corruption machinery stays at the
+  `xenon-core` level per ARCH-REQ-1, `xenon-cli`'s own dev-dependencies
+  are constrained to `xenon-core` + `png` only). `cargo fmt --check`/
+  `cargo clippy --workspace --all-targets -- -D warnings` both clean;
+  `layer_check.rs` reconfirmed green.
 
 ## In flight
+- **Forty-fifth run**: `git log --oneline -8`/`git status` at the start
+  showed `25a9f6c` at HEAD with a clean tracked tree — the forty-fourth
+  run's own commit had already landed on its own (found and confirmed via
+  a live `docs/PROGRESS.md` mtime poll: 7s-old at first check, then a
+  fresh `git log` showed the commit had landed between polls, so no
+  reconciliation was this run's own to do). Picked `xenon render --all`
+  from a fresh audit (grepped `specs/*.tex` for `effectLst`/shadow/
+  reflection/glow -- no real field-table/data content, same "not
+  genuinely new spec content" bar `a:pattFill` already failed twice, so
+  skipped) rather than redoing anything already landed. `git status`
+  reconfirmed clean immediately before staging/committing; no concurrent
+  instance's files were dirty at any point this run.
 - **Forty-fourth run**: `git log --oneline -5`/`git status` at the start
   and again immediately before committing both showed `d4aedee` at HEAD
   with a clean tracked tree (only the usual long-standing non-colliding
@@ -1278,6 +1346,110 @@
   + `tools/gen_synthetic_pptx.ps1` are still present, untracked, and
   untouched — the same long-standing non-colliding concurrent instance's
   files every prior run's note has tracked.
+
+## Done (this iteration, 2026-07-29 forty-fifth run — `xenon render --all`
+## batch mode: SPEC-11's own `slide%03d.png` / continue-past-failures /
+## `--fail-fast` / exit-1-if-any-failed citation, the first real use of
+## `xenon-cli`'s own exit code 1)
+
+- **Why this item**: a fresh audit (per this run's own loop instruction)
+  ruled out every other candidate the handoff named — `a:effectLst`
+  (shadow/reflection/glow) has no real field-table/data content anywhere
+  in `specs/*.tex`, just a passing mention in a struct-comment listing
+  (`fillRef/lnRef/effectRef/fontRef`), so it fails the same "genuinely new
+  spec content" bar `a:pattFill` already failed twice; the placeholder-
+  chain/style-ref machinery already covers fill/stroke/gradient/line-
+  width/line-style/graphicFrame with nothing obviously missing. `xenon-cli
+  --all` batch mode, by contrast, has a complete, unambiguous normative
+  citation (SPEC-11 line 58: `xenon render FILE [--slide N | --all]
+  [--scale S | --thumb-edge PX] -o PATH_OR_DIR`. `--all` writes
+  `slide%03d.png`; partial failure policy: continue, report per-slide
+  errors on stderr, exit 1 if any failed; `--fail-fast` flips it) and was
+  explicitly named as unimplemented in the forty-third run's own `xenon
+  render` doc comment. It is also directly useful, not merely spec-
+  complete: earlier this session a user asked to "render an entire
+  powerpoint slideshow," and the only way to do that was five separate
+  `xenon render --slide N` invocations in a shell loop — this run replaces
+  that with one `xenon render --all` call.
+- **The engine composition**: `xenon_core::render::render_all_slides(
+  pptx_bytes, scale: Option<&str>, fail_fast: bool) -> Result<Vec<
+  SlideRenderOutcome>, CliRenderError>` (new) — opens the package and
+  parses `--scale` once (identical grammar/default to the forty-third
+  run's own `render_slide_by_index`), then calls
+  `render_slide_png_with_theme` once per `slide_part_names` entry in
+  order. `SlideRenderOutcome { index_1based: u32, result:
+  Result<Vec<u8>, RenderSlideError> }` carries each slide's own outcome
+  independently — a top-level `Err(CliRenderError)` still covers the
+  "can't even start" class (invalid scale, package won't open, zero
+  slide-typed parts), the same split `render_slide_by_index` already
+  draws, since SPEC-11's "continue past failures" policy is about
+  individual slides within an openable package, not the package itself.
+  `fail_fast: true` breaks the per-slide loop right after the first
+  `Err`, so slides after it are genuinely never attempted, not attempted-
+  and-discarded — a caller inspecting `outcomes.len()` can tell the
+  difference from "attempted and all failed."
+- **The CLI wiring**: `xenon-cli::main::run_render` now reads the file
+  once, then dispatches to a new `run_render_all` when `--all` is set
+  (`run_render_single` is the pre-existing single-slide path, factored
+  out unchanged in behavior — a `cli_render_error_exit_code` helper is
+  shared between both paths so the invalid-scale-is-usage-error-not-
+  engine-finding classification from the forty-third run stays in exactly
+  one place). `run_render_all` `create_dir_all`s `-o` as an output
+  directory, writes each successful outcome to `slideNNN.png` (zero-
+  padded to 3 digits, matching SPEC-11's `slide%03d.png` literally), and
+  prints each failure to stderr with its own slide index and error text
+  without stopping the loop (absent `--fail-fast`). The process exits 1
+  iff at least one slide failed, 0 only if every slide rendered — the
+  first real use of exit code 1 anywhere in this CLI (single-slide
+  `render` has no findings/threshold concept to report; `--all` is
+  SPEC-11's own first case that does). `--all`/`--slide` together and
+  `--fail-fast` without `--all` are both usage errors (exit 3), enforced
+  in `parse_render_args` right after the required-argument checks.
+- **Proof, real file + hand-built fixture, the same honest split every
+  prior run in this file uses when a real file can show one half of a
+  claim but not the other**: `gslides_003_shape_gallery_5sl.pptx` (a real
+  5-slide file, already hand-verified visually earlier this session)
+  proves the happy path end to end through the actual CLI entry point —
+  `render_all_slides` returns 5 outcomes, correctly 1-based and ordered,
+  none failing; the CLI writes `slide001.png` .. `slide005.png`, each a
+  real decoded non-empty canvas, with a `"5 rendered, 0 failed"` summary
+  and exit 0. The continue-vs-fail-fast distinction needs a slide that
+  genuinely fails, which no found real-world `.pptx` has (no real
+  producer emits an unparseable slide part), so that half uses a fixture
+  built from `corpus/00_smoke/three-slides.pptx` (a real, committed,
+  already-well-formed three-slide deck) with `ppt/slides/slide2.xml`'s
+  own member replaced via `xenon_opc::writer::{write_zip, RawMember}` +
+  `xenon_opc::container::{read_inventory, read_member_raw_bytes}` —
+  every other member copied through byte-identical, only slide2's
+  content swapped for deliberately unparseable XML (Stored method, a
+  real computed CRC-32, so nothing about the *container* is malformed,
+  only that one part's own content) — still correctly classified as
+  slide-typed (Content_Types/rels untouched), so it still appears in
+  `slide_part_names`, but fails at the XML-parse stage
+  (`RenderSlideError::XmlParse`). Without `--fail-fast`: 3 outcomes,
+  slides 1 and 3 `Ok`, slide 2 `Err`. With `--fail-fast`: 2 outcomes only
+  — slide 3 never attempted. Red-then-green on the fail-fast early-break
+  specifically (the one piece of genuinely new control flow): reverted to
+  `if false && failed && fail_fast` via the Edit tool, confirmed the
+  fail-fast test failed for the exact expected reason (`left: 3, right:
+  2` — without the guard, `--fail-fast` silently did nothing and all
+  three slides were attempted), then restored and reconfirmed green.
+- **Verification**: `cargo build --workspace --all-targets` clean;
+  `cargo test --workspace`: 452 -> 459 passed, 0 failed (3 new
+  `xenon-core::tests::render_e2e` tests: the real-file happy path, the
+  hand-built-fixture continue case, the hand-built-fixture fail-fast
+  case; 3 new `xenon-cli::tests::render_cli` integration tests spawning
+  the actual built binary: `--all` happy path, `--all`+`--slide` usage
+  error, `--fail-fast`-without-`--all` usage error — the deeper per-slide
+  fixture-corruption machinery stays at the `xenon-core` level since
+  `xenon-cli`'s own dev-dependencies are ARCH-REQ-1-constrained to
+  `xenon-core` + `png` only, so duplicating the corruption helper there
+  would need its own `xenon-opc` dev-dependency exception); `cargo fmt
+  --check`/`cargo clippy --workspace --all-targets -- -D warnings` both
+  clean (one `cargo fmt` pass applied first); `layer_check.rs`
+  reconfirmed green (`xenon-cli` still only depends on `xenon-core`).
+- REQ: SPEC-11 (CLI-REQ-1's own `render`/`--all` citation, CLI-REQ-2/the
+  v1.9 exit-code matrix, ARCH-REQ-1, CLI-INV-1).
 
 ## Done (this iteration, 2026-07-29 forty-fourth run — fixed a confirmed
 ## silent-skip-via-wrong-path test-coverage illusion in `render_e2e.rs`,

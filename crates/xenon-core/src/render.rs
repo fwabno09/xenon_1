@@ -737,3 +737,76 @@ pub fn render_slide_by_index(
 
     render_slide_png_with_theme(pptx_bytes, part_name, scale_fx).map_err(CliRenderError::Render)
 }
+
+/// One slide's outcome within a [`render_all_slides`] batch: its 1-based
+/// index ([`slide_part_names`]'s own sorted order, the same order
+/// single-slide `--slide N` addresses) and either its rendered PNG bytes
+/// or the [`RenderSlideError`] that slide specifically hit.
+#[derive(Debug)]
+pub struct SlideRenderOutcome {
+    /// 1-based position in [`slide_part_names`]'s sorted order.
+    pub index_1based: u32,
+    /// This slide's own render result — independent of every other
+    /// slide's.
+    pub result: Result<Vec<u8>, RenderSlideError>,
+}
+
+/// Open `pptx_bytes`, parse `scale` once (same grammar/default as
+/// [`render_slide_by_index`]), and render **every** slide-typed part in
+/// [`slide_part_names`]'s sorted order — SPEC-11's `xenon render --all`
+/// batch semantics: "continue, report per-slide errors on stderr, exit 1
+/// if any failed; `--fail-fast` flips it" (`crates/xenon-cli/src/
+/// main.rs`'s own module doc comment names the exact citation).
+///
+/// This function implements the "continue vs. fail-fast" half of that
+/// policy directly: `fail_fast: false` (the default) attempts every
+/// slide regardless of earlier failures; `fail_fast: true` stops after
+/// the first per-slide failure, so slides after it simply do not appear
+/// in the returned `Vec` at all (not attempted, not silently recorded as
+/// failed). The per-slide stderr reporting, the `slideNNN.png` file
+/// naming, and the process exit code are `xenon-cli`'s own concern
+/// (SPEC-11's normative exit-code matrix lives in the CLI layer) — this
+/// function only resolves PNG bytes per slide, the same "engine decides
+/// content, CLI decides presentation" split [`render_slide_by_index`]
+/// already draws.
+///
+/// A failure that prevents *any* slide from being attempted at all
+/// (invalid scale, package-open failure, zero slide-typed parts) is still
+/// a top-level `Err(CliRenderError)`, exactly like [`render_slide_by_index`]
+/// — the "continue past failures" policy is about individual slides
+/// within an openable package, not about the package failing to open at
+/// all.
+pub fn render_all_slides(
+    pptx_bytes: &[u8],
+    scale: Option<&str>,
+    fail_fast: bool,
+) -> Result<Vec<SlideRenderOutcome>, CliRenderError> {
+    let scale_fx = match scale {
+        Some(s) => xenon_layout::math::parse_scale_fx(s)
+            .ok_or_else(|| CliRenderError::InvalidScale(s.to_string()))?,
+        None => xenon_layout::math::SCALE_FX_ONE,
+    };
+
+    let package = Package::open(pptx_bytes, &OpcLimits::default(), &XmlLimits::default())
+        .map_err(CliRenderError::Package)?;
+
+    let names = slide_part_names(&package);
+    if names.is_empty() {
+        return Err(CliRenderError::NoSlideParts);
+    }
+
+    let mut outcomes = Vec::with_capacity(names.len());
+    for (i, part_name) in names.iter().enumerate() {
+        let index_1based = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        let result = render_slide_png_with_theme(pptx_bytes, part_name, scale_fx);
+        let failed = result.is_err();
+        outcomes.push(SlideRenderOutcome {
+            index_1based,
+            result,
+        });
+        if failed && fail_fast {
+            break;
+        }
+    }
+    Ok(outcomes)
+}
