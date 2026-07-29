@@ -428,6 +428,7 @@ name = "xenon-core"
 version = "0.1.0"
 dependencies = [
  "png",
+ "sha2",
  "xenon-layout",
  "xenon-model",
  "xenon-opc",

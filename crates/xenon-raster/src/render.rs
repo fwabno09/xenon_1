@@ -1,14 +1,19 @@
 //! End-to-end SPEC-05 driver for this slice: [`xenon_layout::scene::ResolvedScene`]
 //! -> retained scene graph ([`crate::scene`]) -> [`crate::backend::TinySkiaBackend`]
 //! -> pinned PNG bytes (App K B.10; RN-A1's reference pipeline, geometry/
-//! paint halves only — no glyphs/fills/clips exist in this slice's scene
-//! graph, so `RN-A1`'s `match node` only ever takes the `Path` arm).
+//! paint half only — no `Glyph`/`Clip` node kind exists in this slice's
+//! retained scene graph, so `RN-A1`'s `match node` only ever takes the
+//! `Path` arm; [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs`]'s
+//! own `glyph_runs` parameter paints text as a side channel keyed by
+//! shape id, not as a scene-graph node, the same "resolved paint
+//! parameter, not a new node kind" posture `gradients`/`styles` already
+//! established).
 
 use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    LinearGradient, QuadPath, RasterBackend, Rgba8, StrokeStyle, TinySkiaBackend,
+    GlyphRunPaint, LinearGradient, QuadPath, RasterBackend, Rgba8, StrokeStyle, TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -32,6 +37,8 @@ pub fn render_scene_png(resolved: &ResolvedScene) -> Result<Vec<u8>, RasterError
         &[],
         SCALE_FX_ONE,
         Rgba8::WHITE,
+        &[],
+        &[],
         &[],
     )
 }
@@ -57,6 +64,8 @@ pub fn render_scene_png_with_fills(
         SCALE_FX_ONE,
         Rgba8::WHITE,
         &[],
+        &[],
+        &[],
     )
 }
 
@@ -80,6 +89,8 @@ pub fn render_scene_png_with_fills_and_kinds(
         &[],
         SCALE_FX_ONE,
         Rgba8::WHITE,
+        &[],
+        &[],
         &[],
     )
 }
@@ -109,6 +120,8 @@ pub fn render_scene_png_with_fills_kinds_and_strokes(
         &[],
         SCALE_FX_ONE,
         Rgba8::WHITE,
+        &[],
+        &[],
         &[],
     )
 }
@@ -146,6 +159,8 @@ pub fn render_scene_png_with_fills_kinds_strokes_and_scale(
         &[],
         scale_fx,
         Rgba8::WHITE,
+        &[],
+        &[],
         &[],
     )
 }
@@ -187,6 +202,8 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_and_scale(
         scale_fx,
         Rgba8::WHITE,
         &[],
+        &[],
+        &[],
     )
 }
 
@@ -217,6 +234,8 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_scale_and_background(
         &[],
         scale_fx,
         background,
+        &[],
+        &[],
         &[],
     )
 }
@@ -257,6 +276,8 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_backgro
         scale_fx,
         background,
         &[],
+        &[],
+        &[],
     )
 }
 
@@ -286,7 +307,61 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     gradients: &[(ObjectId, LinearGradient)],
 ) -> Result<Vec<u8>, RasterError> {
     render_scene_png_core(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        &[],
+        &[],
+    )
+}
+
+/// Like
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients`],
+/// but shapes whose `ObjectId` appears in `glyph_runs` additionally paint
+/// their own resolved text run (`xenon_core::text::
+/// resolve_slide_text_runs` — SPEC-04 LR-A3's shaping step, SPEC-16
+/// FONT-REQ-1's bundled Carlito font) on top of their fill/stroke,
+/// painted last (RN-REQ-17: within one shape, fill then stroke then
+/// text — z-order across shapes is unaffected). `font_bytes` is the one
+/// bundled engine font every run in `glyph_runs` shapes against
+/// (`xenon_core::fonts::CARLITO_REGULAR` — this crate has no font
+/// asset of its own, ARCH-REQ-1's layering keeps bundled assets in
+/// `xenon-core`, so the caller supplies the bytes).
+///
+/// Positioning is a **documented, narrow-first-slice simplification,
+/// not SPEC-04's full line-box/baseline model**: each run's pen starts
+/// at its own shape's resolved top-left device-px corner (`quad_px[0]`
+/// — no `a:bodyPr` inset, no anchor, no wrapping), with the baseline
+/// placed one resolved em (`sz_centipt`, scaled by `scale_fx`) below
+/// that corner — a common, honest approximation, not a real ascent-
+/// metric-based baseline ([`crate::glyph::font_summary`], this crate's
+/// own font metadata reader, does not yet expose ascent/descent). A
+/// shape absent from `glyph_runs` renders exactly as
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients`]
+/// would, so this is behavior-identical whenever `glyph_runs` is empty.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+) -> Result<Vec<u8>, RasterError> {
+    render_scene_png_core(
         resolved, fills, kinds, strokes, widths, styles, scale_fx, background, gradients,
+        glyph_runs, font_bytes,
     )
 }
 
@@ -301,6 +376,8 @@ fn render_scene_png_core(
     scale_fx: i64,
     background: Rgba8,
     gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
 ) -> Result<Vec<u8>, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -370,9 +447,67 @@ fn render_scene_png_core(
                 backend.stroke_quad_ellipse(&quad, stroke, width_px, style);
             }
         }
+        // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
+        // — within one shape, not across shapes).
+        if let Some((_, run)) = glyph_runs.iter().find(|(id, _)| *id == src.id) {
+            paint_glyph_run(&mut backend, quad_px, run, font_bytes, scale_fx);
+        }
     }
     let buf = backend.end()?;
     encode_png(buf.width, buf.height, &buf.pixels)
+}
+
+/// Paint one shape's own resolved [`GlyphRunPaint`] — see
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs`]'s
+/// own doc comment for the documented pen-origin/baseline
+/// simplification this implements. Every EMU quantity (`sz_centipt` via
+/// the ECMA `1 pt = 12700 EMU` identity, already folded into the same
+/// `* 127` factor `xenon_layout::shape::advance_to_emu`'s own doc
+/// comment names; each glyph's advance/offset) is converted through the
+/// same `scale_fx`-aware `emu_to_px_scaled` every other resolved
+/// quantity in this module already uses. A glyph whose id does not fit
+/// `u16` (never true for a real OpenType/TrueType font, whose glyph
+/// ids are `u16` by the format's own definition — REL-REQ-5 discipline,
+/// not an expected path) is skipped, not fabricated.
+fn paint_glyph_run(
+    backend: &mut TinySkiaBackend,
+    quad_px: &[(i64, i64); 4],
+    run: &GlyphRunPaint,
+    font_bytes: &[u8],
+    scale_fx: i64,
+) {
+    let (Some(origin_x), Some(origin_y)) = (i64_to_f32(quad_px[0].0), i64_to_f32(quad_px[0].1))
+    else {
+        return; // out-of-range origin, same defensive posture as quad_f32
+    };
+    let sz_emu = i64::from(run.sz_centipt) * 127;
+    #[allow(clippy::cast_precision_loss)]
+    let ppem = emu_to_px_scaled(sz_emu, scale_fx) as f32;
+    if ppem <= 0.0 {
+        return;
+    }
+    let baseline_y = origin_y + ppem;
+    let mut pen_x = origin_x;
+    for glyph in &run.glyphs {
+        #[allow(clippy::cast_precision_loss)]
+        let x_offset_px = emu_to_px_scaled(glyph.x_offset, scale_fx) as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let y_offset_px = emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
+        if let Ok(glyph_id) = u16::try_from(glyph.glyph_id) {
+            if let Some(path) = crate::glyph::glyph_path_at(
+                font_bytes,
+                glyph_id,
+                ppem,
+                pen_x + x_offset_px,
+                baseline_y - y_offset_px,
+            ) {
+                backend.fill_glyph_path(&path, run.color);
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let x_advance_px = emu_to_px_scaled(glyph.x_advance, scale_fx) as f32;
+        pen_x += x_advance_px;
+    }
 }
 
 fn px_dimension(emu: i64, scale_fx: i64) -> Option<u32> {
@@ -879,6 +1014,98 @@ mod tests {
         assert!(
             count_dark(&scale_3_png) > count_dark(&scale_1_png) * 2,
             "the default hairline must itself get visibly thicker at a higher render scale"
+        );
+    }
+
+    /// The whole-pipeline discriminating test for glyph runs, mirroring
+    /// [`resolved_gradient_reaches_the_backend_and_paints_a_real_transition`]'s
+    /// own posture for gradients: a resolved [`GlyphRunPaint`] reaches
+    /// the backend, through the real public entry point, and paints
+    /// genuine dark pixels — not a crash, not silently ignored. Uses
+    /// Ahem (`font-test-data`, already this crate's own dev-dependency)
+    /// rather than the real bundled Carlito font, which `xenon-raster`
+    /// cannot depend on (ARCH-REQ-1's layering keeps bundled font
+    /// assets in `xenon-core`, one layer above); glyph 0 (`.notdef`) is
+    /// used since `crate::glyph`'s own tests already prove it resolves
+    /// a real, nonempty outline on Ahem.
+    #[test]
+    fn glyph_run_paints_real_glyph_pixels_through_the_richest_entry_point() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 952_500, // 100px at scale 1.0
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (0, 0), (952_500, 952_500))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run = GlyphRunPaint {
+            sz_centipt,
+            color: Rgba8::BLACK,
+            glyphs: vec![glyph],
+        };
+        let count_dark = |png_bytes: &[u8]| -> usize {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf.chunks_exact(4).filter(|p| p[0] < 255).count()
+        };
+        let without_glyphs_png =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                font_test_data::AHEM,
+            )
+            .expect("renders with no glyph runs");
+        let with_glyphs_png =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run)],
+                font_test_data::AHEM,
+            )
+            .expect("renders with a resolved glyph run");
+        // Every shape in this scene graph still paints its own default
+        // hairline black outline regardless of `glyph_runs` (unrelated
+        // to text) -- so this compares dark-pixel *counts*, the same
+        // "more dark pixels" posture
+        // `resolved_stroke_width_darkens_more_pixels_than_the_default_hairline`
+        // already uses, rather than asserting the empty-glyph_runs
+        // render is blank.
+        assert!(
+            count_dark(&with_glyphs_png) > count_dark(&without_glyphs_png),
+            "a resolved glyph run must paint real dark pixels beyond the shape's own \
+             default hairline outline: without={} with={}",
+            count_dark(&without_glyphs_png),
+            count_dark(&with_glyphs_png)
         );
     }
 }

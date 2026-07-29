@@ -64,10 +64,10 @@ version = "0.10.9"
 checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 license = "MIT OR Apache-2.0"
 kind = "direct"
-used_by = ["xenon-model"]
+used_by = ["xenon-model", "xenon-core"]
 features = ["default"] # default = std; asm/oid/force-soft all off
-concern = "SHA-256 for ObjectId derivation (SPEC-01 §5.1, App K B.1 hashing row / B.4)"
-intake = "docs/decisions/dep-intake-002-sha2.md"
+concern = "SHA-256 for ObjectId derivation (SPEC-01 §5.1, App K B.1 hashing row / B.4); reused directly by xenon-core::fonts to independently recompute the bundled Carlito file's own checksum against specs/assets.lock's pin (font-intake-001)"
+intake = "docs/decisions/dep-intake-002-sha2.md; used_by extended by font-intake-001-carlito.md"
 
 [[dependency]]
 name = "digest"

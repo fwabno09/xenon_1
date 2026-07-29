@@ -55,11 +55,23 @@ status = "pending-intake"
 [[asset]]
 id = "bundled-fonts"
 kind = "font-set"
-description = "Bundled deterministic FontSet (FONT-A1; SPEC-16 fontmap). The file list ITSELF is still pending per F7c -- SPEC-16 states the mapping policy; the concrete font files + licences land with the W3 FontSet ticket"
-upstream = "pending (candidate families named in SPEC-16 fontmap table; nothing downloaded yet)"
+description = "Bundled deterministic FontSet (FONT-A1; SPEC-16 fontmap). The file list ITSELF is still pending per F7c -- SPEC-16 states the mapping policy; the concrete font files + licences land with the W3 FontSet ticket. One entry (Carlito Regular, see the dedicated [[asset]] entry below) landed 2026-07-29 as a deliberately narrow first vendor -- the full fontmap table (Caladea, bold/italic styles, the extended non-Chrome-OS-lineage mapping) remains pending, and the normative FONT-A1 algorithm (fsType checks, cmap union index, SHA-256 FontSet fingerprint, fontmap_version governance) is not yet implemented -- only the one file is vendored and hashed."
+upstream = "pending (candidate families named in SPEC-16 fontmap table; only Carlito Regular downloaded so far, see below)"
 vendored_path = "pending"
 version = "pending"
 sha256 = "pending"          # one [[asset]] entry per font file once the list exists
 licence_spdx = "pending"    # expected OFL-1.1 for Chrome-OS-lineage families; confirm per file
 licence_ref = "pending"
 status = "pending-list"     # F7c: list is a pre-v0.1 repository artifact
+
+[[asset]]
+id = "bundled-font-carlito-regular"
+kind = "font-file"
+description = "Carlito Regular -- SPEC-16 FONT-REQ-1's own 'Carlito/Caladea-class' bundled metric-compatible set, the Calibri substitute half (Chrome-OS-lineage, metric-compatible per FONT-REQ-2's fontmap: Calibri -> Carlito). First concrete file of the still-open bundled-fonts list above -- Caladea (Cambria substitute) and Carlito's own Bold/Italic/BoldItalic styles are still not vendored, and no substitution-table lookup by authored a:latin/a:ea/a:cs typeface name exists yet in code (every run uses this one file regardless of the shape's own authored font name -- a deliberately narrow first slice, documented in docs/decisions/font-intake-001-carlito.md)."
+upstream = "https://github.com/google/fonts/blob/main/ofl/carlito/Carlito-Regular.ttf (the googlefonts/fonts repository's own current main-branch copy, fetched 2026-07-29; upstream project: https://github.com/googlefonts/carlito)"
+vendored_path = "crates/xenon-core/assets/fonts/carlito/Carlito-Regular.ttf"
+version = "as published on googlefonts/fonts main branch, 2026-07-29 (the upstream project does not tag this specific build with its own version string in the binary; the sha256 below is the actual determinism pin, per this file's own honesty rule)"
+sha256 = "f6418f708baede9789daef5d458c0f53d2a888af9820e8062934e504fedc6595"
+licence_spdx = "OFL-1.1"
+licence_ref = "crates/xenon-core/assets/fonts/carlito/OFL.txt (vendored alongside the font, verbatim: 'Copyright 2013 The Carlito Project Authors (https://github.com/googlefonts/carlito), with Reserved Font Name \"Carlito\"')"
+status = "vendored"

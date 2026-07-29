@@ -16,7 +16,9 @@
 //! FFI shape) — that is its own future ticket.
 #![forbid(unsafe_code)]
 
+pub mod fonts;
 pub mod presentation;
 pub mod render;
 pub mod shape_kind;
+pub mod text;
 pub mod theme;

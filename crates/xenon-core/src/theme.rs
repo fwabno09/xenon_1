@@ -2411,7 +2411,10 @@ fn color_element_rgb(tree: &RawTree, node: usize) -> Option<Rgb> {
     parse_hex_rgb(text)
 }
 
-fn parse_hex_rgb(s: &str) -> Option<Rgb> {
+/// `pub(crate)`: reused as-is by [`crate::text`]'s own run-color
+/// resolution (`a:rPr/a:solidFill/a:srgbClr`) — same hex grammar, no
+/// reason for a second parser.
+pub(crate) fn parse_hex_rgb(s: &str) -> Option<Rgb> {
     if s.len() != 6 || !s.is_ascii() {
         return None;
     }
@@ -2831,7 +2834,11 @@ const PRESET_COLORS: &[(&str, Rgb)] = &[
 /// [`PRESET_COLORS`] lookup, exact case-sensitive match on the authored
 /// `ST_PresetColorVal` token (ECMA's enumeration is itself case-
 /// sensitive camelCase, e.g. `skyBlue` not `SkyBlue`/`skyblue`).
-fn preset_color_rgb(name: &str) -> Option<Rgb> {
+///
+/// `pub(crate)`: reused as-is by [`crate::text`]'s own run-color
+/// resolution (`a:rPr/a:solidFill/a:prstClr`) — same table, no reason
+/// for a second copy.
+pub(crate) fn preset_color_rgb(name: &str) -> Option<Rgb> {
     PRESET_COLORS
         .iter()
         .find(|&&(n, _)| n == name)

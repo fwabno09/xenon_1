@@ -14,6 +14,13 @@ xenon-xml = { path = "../xenon-xml" }
 xenon-model = { path = "../xenon-model" }
 xenon-layout = { path = "../xenon-layout" }
 xenon-raster = { path = "../xenon-raster" }
+# intake 002 (docs/decisions/dep-intake-002-sha2.md): already pinned for
+# xenon-model's ObjectId derivation; reused directly here (not just
+# transitively) so fonts.rs's own test can independently recompute the
+# bundled Carlito file's SHA-256 against specs/assets.lock's pin, the
+# same "recompute, don't just trust" posture every intake note in this
+# repo already takes for its own checksums.
+sha2 = { workspace = true }
 
 [dev-dependencies]
 # Tests decode the PNGs this crate's own render path produces to check

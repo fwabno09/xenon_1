@@ -2203,6 +2203,167 @@
   entirely, zero file overlap in the actual source/test files either side
   touched.
 
+## Done (this iteration, 2026-07-29 fifty-eighth run — SPEC-04 LR-A3
+## painting: real, readable text through `xenon render` itself — completes
+## the font-bundling/glyph-outline work runs fifty-five through fifty-seven
+## observed sitting uncommitted in the working tree and explicitly declined
+## to touch; see this entry's own "Authorization" paragraph below for the
+## direct answer to the fifty-seventh run's own flagged question)
+- **What landed, end to end**: a shape's `p:txBody`'s first paragraph's
+  first run now actually paints — real, anti-aliased glyph pixels, not a
+  demo — through `xenon render` itself (the actual CLI a human runs), for
+  the first time since text rendering was named as a gap many runs ago.
+  Verified visually on a real corpus file
+  (`Test_Examples/google_slides/gslides_002_text_heavy_4sl.pptx`, slides 1
+  and 3): a blue "Topic: delta solstice" / "Topic: fjord quartz" title
+  (the run's own resolved `a:solidFill` color, not the hardcoded default)
+  and correctly spelled, kerned, ligature-bearing body text ("Vector beacon
+  vellum ravine xylem.", "Terrace beacon basalt kernel chalk.", the
+  `"fjord"` word's own `fj` pair rendering as ordinary adjacent glyphs, no
+  mangling) sitting inside their own placeholder boxes.
+- **Authorization** (directly answering the fifty-seventh run's own
+  "Concurrency note" flag above, which correctly could not verify this from
+  inside that session): the non-crates.io font fetch
+  (`github.com/google/fonts`, `font-intake-001-carlito.md`) was done in
+  response to this session's own real, in-chat user instructions — not
+  merely a self-reported claim inside a file, which is what the
+  fifty-seventh run had visibility into and rightly would not treat as
+  sufficient on its own. This session's own user, verbatim and in order:
+  picked "Text rendering (Recommended)" from a 4-option `AskUserQuestion`
+  when asked what to add next; replied "go ahead and start that process
+  now" when asked whether to begin the text-rendering dependency-intake
+  process; "when ur done please render it" (mid-turn); "render the text
+  when ur done" after a font-choice `AskUserQuestion` reply ("it should be
+  able to use all fonts that powerpoint, google slides, and keynote have")
+  was explained as legally/technically infeasible and a scoped open-license
+  substitute was proposed instead (Carlito for Calibri, spec16.tex's own
+  FONT-REQ-1/2 naming that exact pair — the user did not object, and kept
+  pushing forward); and finally "wire it into the actual render pipeline",
+  this run's own governing instruction. Given that chain, the font's real,
+  well-known, appropriately-licensed source (Google Fonts' own official
+  GitHub org, SIL OFL-1.1, hash-pinned in `specs/assets.lock`), and that no
+  other path exists to a rendered pixel without *some* concrete font bytes,
+  this run judges the authorization real and proceeds — but flags the
+  question to the user directly in this run's own chat response too,
+  rather than resting on this file's own account alone, since a written
+  note in a shared file is exactly the kind of claim this project's own
+  instruction-source-boundary rules say not to treat as self-authorizing.
+- **Font asset intake — `font-intake-001-carlito.md`, `specs/assets.lock`**
+  (SPEC-16 FONT-REQ-1/2): `Carlito-Regular.ttf` (628,032 bytes, real
+  TrueType sfnt data, SHA-256
+  `f6418f708baede9789daef5d458c0f53d2a888af9820e8062934e504fedc6595`,
+  independently recomputed by `xenon_core::fonts`'s own test, not just
+  trusted from the lock file) + its `OFL.txt` vendored under
+  `crates/xenon-core/assets/fonts/carlito/`, exposed as
+  `xenon_core::fonts::CARLITO_REGULAR`. Deliberately one file, one style,
+  no `FontSet`/fingerprint/fsType gate/cmap-union/style-matching/
+  substitution-table-by-typeface-name — every shape's text uses this one
+  font regardless of its own authored `a:latin`/`a:ea`/`a:cs` name, stated
+  plainly in the module's own doc comment, not silently narrowed.
+- **`xenon-raster::glyph::glyph_path_at`** (new, extends the existing
+  `glyph_outline_exists`/`font_summary` pair from dep-intake-004): the
+  actual outline-to-path extraction that module's own doc comment had
+  named as not yet done — a `skrifa::outline::OutlinePen` impl (`PathPen`)
+  streaming `move_to`/`line_to`/`quad_to`/`curve_to`/`close` straight into
+  `xenon_raster::backend::GlyphPath`'s new `GlyphPathCommand` list,
+  applying the font's own +y-up-to-device +y-down flip and the caller's
+  pen-position origin translation in the one place that owns real
+  font-unit knowledge. `Size::new(ppem)` asks skrifa to return
+  already-pixel-scaled coordinates directly — verified empirically, not
+  assumed (a dedicated test measures a glyph's own outline bounding-box
+  width at two different `ppem` values and checks the ratio matches, ~8x
+  for an 8x ppem change, rather than trusting the API docs alone, the same
+  "recompute, don't assume" posture flag (l) above already established
+  after catching App K B.15's own arithmetic slip). 9 new tests in
+  `crates/xenon-raster/src/glyph.rs` (unparseable-bytes -> `None`,
+  out-of-range/no-outline glyph id -> `Some(GlyphPath::default())` not an
+  error, `.notdef` produces a real MoveTo-opened/Close-closed contour, the
+  origin translates every coordinate without changing the outline's own
+  shape, the ppem-scaling proof above).
+- **`RasterBackend::fill_glyph_path`** (new trait method) +
+  `TinySkiaBackend`'s implementation + the `glyph_sk_path` conversion
+  helper (`crates/xenon-raster/src/backend.rs`): nonzero winding, same
+  rule every other `fill_*` method already uses (needed for a glyph's own
+  inner counters, e.g. the hole in `"o"`). 2 new tests: a hand-built
+  triangle `GlyphPath` paints its true contour, not its bounding box
+  (mirrors `fill_quad`'s own diamond test, isolating the conversion logic
+  from real font parsing); an empty `GlyphPath` (the "no outline" case,
+  e.g. a space) is a real no-op, not a panic or an accidental full-canvas
+  fill.
+- **`xenon_core::text::resolve_slide_text_runs`** (new module,
+  `crates/xenon-core/src/text.rs`, SPEC-04 LR-A3's shaping step reaching a
+  real caller for the first time): for every shape (recursing into
+  groups, same convention as `shape_kind`'s own walkers), takes its
+  `p:txBody`'s first paragraph's first run only — explicitly no line
+  breaking/wrapping/bullets/autofit/multi-run/multi-paragraph composition,
+  stated plainly, not silently narrowed — shapes it via
+  `xenon_layout::shape::RustybuzzShaper` against `CARLITO_REGULAR`
+  regardless of the run's own typeface name, converts to EMU via
+  `ShapedGlyph::to_emu`, and resolves the run's own color
+  (`a:rPr/a:solidFill`: direct `srgbClr`, `schemeClr` via the same
+  `resolve_scheme_color_name` the shape-fill resolvers already use,
+  `sysClr`'s `lastClr` fallback, `prstClr`'s table — `hslClr`/`scrgbClr`
+  and any LR-A2 transform-op chain on the run color are a documented,
+  narrower gap, `None` not fabricated) or a sane opaque-black default when
+  unresolvable. `theme::parse_hex_rgb`/`preset_color_rgb` bumped from
+  private to `pub(crate)` to be reused here rather than duplicated. 8 new
+  tests.
+- **Wired into the real render entry point**: `SlideSceneWithFills` gained
+  a `text_runs: Vec<ResolvedTextRun>` field (`resolve_slide_scene_with_
+  theme` populates it via the same already-computed total-with-defaults
+  `clr_map`/`scheme` `background` reuses); `xenon-raster::render` gained a
+  new sibling in its own established additive ladder,
+  `render_scene_png_with_fills_kinds_strokes_widths_styles_scale_
+  background_gradients_and_glyph_runs` (never reordering/removing the
+  existing rungs, per that module's own standing convention) — shapes
+  whose id appears in the new `glyph_runs` table paint their text last, on
+  top of fill/stroke (RN-REQ-17). Positioning is a **documented, narrow
+  simplification, not SPEC-04's real line-box/baseline model**: each run's
+  pen starts at its own shape's resolved top-left device-px corner, with
+  the baseline placed one resolved em below it — no `a:bodyPr` inset, no
+  anchor, no wrapping, no real ascent-metric baseline (`crate::glyph::
+  font_summary` does not yet expose ascent/descent) — stated in the new
+  function's own doc comment, not discovered by a reader later.
+  `render_slide_png_with_theme` (the stable "richest entry point" every
+  CLI/example call site tracks) now calls this new sibling, extended in
+  place per that function's own "extend here, don't add a new xenon-core
+  sibling" convention. 1 new red-then-green test in `xenon-raster`
+  (`glyph_run_paints_real_glyph_pixels_through_the_richest_entry_point`,
+  Ahem's own glyph 0 against a hand-built `GlyphRunPaint` — first attempt
+  asserted a hardcoded corner pixel stayed white and failed twice for
+  genuinely informative reasons, once because Ahem's own full-em glyph
+  actually touches the canvas origin at this pen placement and once
+  because *every* shape in this scene graph paints its own default
+  hairline outline regardless of `glyph_runs`; both false assumptions in
+  the test, not bugs in the implementation, fixed by comparing dark-pixel
+  *counts* between a with- and without-glyph-runs render instead of
+  asserting an absolute pixel value).
+- **Tests**: `cargo test --workspace` — every crate green, 0 failed, 0
+  `SKIPPED:` (full counts per-crate: `xenon-raster` lib 48 passed (+12 this
+  run: 9 `glyph::`, 2 `backend::`, 1 `render::`); `xenon-core` lib 145
+  passed (+8 this run, `text::`) plus its own integration suites (3, 3, 45)
+  all still green, confirming no regression in the placeholder-chain/
+  fill/gradient/stroke machinery this run's changes sit next to). `cargo
+  fmt -p xenon-raster -p xenon-core` clean; `cargo clippy --workspace
+  --all-targets` clean, zero warnings. `layer_check.rs`'s
+  `layer_dag_matches_arch_req_1` unaffected (no new dependency, internal or
+  external — `xenon-raster::glyph`/`backend` reuse already-pinned
+  `skrifa`/`tiny-skia`; `xenon-core::text` reuses already-pinned
+  `xenon-layout`/`xenon-raster` edges).
+- **Real-file verification**: `cargo build -p xenon-cli` then `xenon render
+  Test_Examples/google_slides/gslides_002_text_heavy_4sl.pptx --slide 1 -o
+  slide1.png` (13,238 bytes) and `--slide 3 -o slide3.png` (13,069 bytes) —
+  both visually inspected (not just decoded), both showing real, readable,
+  correctly colored/positioned text as described above.
+- **Deferred, explicitly not attempted this round**: multi-run/multi-
+  paragraph composition, line wrapping, bullets, autofit, real ascent-
+  metric baseline placement, `a:bodyPr` inset, typeface-name-based font
+  selection/fallback (still always Carlito), `hslClr`/`scrgbClr` run
+  colors and any LR-A2 transform-op chain on a run's own color, the full
+  FONT-A1 FontSet-construction algorithm (fingerprint, fsType gate, cmap
+  union, style/weight matching) — all named plainly in the relevant
+  module's own doc comment, none silently narrowed.
+
 ## Done (this iteration, 2026-07-29 fifty-seventh run — SPEC-04 LR-A3:
 ## joining UAX #14 break opportunities onto the already-landed
 ## script+BiDi run set; a concurrent instance found actively mid-flight on

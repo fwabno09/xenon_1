@@ -10,18 +10,20 @@ use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene};
 use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
 use xenon_opc::container::OpcLimits;
-use xenon_raster::backend::{GradientStop, LinearGradient, Rgba8, StrokeStyle};
+use xenon_raster::backend::{GlyphRunPaint, GradientStop, LinearGradient, Rgba8, StrokeStyle};
 use xenon_raster::render::{
     render_scene_png,
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients,
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs,
 };
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
 
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
+use crate::fonts::CARLITO_REGULAR;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{slide_path_kinds, slide_unpaintable_ids};
+use crate::text::{resolve_slide_text_runs, ResolvedTextRun};
 use crate::theme::{
     read_clr_map, read_color_scheme, resolve_slide_background, resolve_slide_fills_with_chain,
     resolve_slide_gradient_fills_with_chain, resolve_slide_stroke_styles,
@@ -352,6 +354,15 @@ pub struct SlideSceneWithFills {
     /// renderer's own hairline-stroke default (painted for every shape
     /// absent from `strokes`) never fabricates an outline for one.
     pub unpaintable: Vec<ObjectId>,
+    /// Every shape's own resolved first-paragraph-first-run text
+    /// ([`crate::text::resolve_slide_text_runs`], SPEC-04 LR-A3's
+    /// shaping step, SPEC-16 FONT-REQ-1's bundled Carlito font) —
+    /// narrow-first-slice scope: one run per shape, no wrapping/
+    /// bullets/autofit/multi-run/multi-paragraph composition (see that
+    /// function's own module doc comment). A shape with no `p:txBody`,
+    /// or an empty first paragraph, is simply absent — never a
+    /// fabricated empty run.
+    pub text_runs: Vec<ResolvedTextRun>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -531,6 +542,12 @@ pub fn resolve_slide_scene_with_theme(
 
     let unpaintable = slide_unpaintable_ids(&lifted.tree);
 
+    // Reuses the same already-computed total-with-defaults `clr_map`/
+    // `scheme` as `background` above -- an empty ClrMap/ColorScheme
+    // still lets direct (non-schemeClr) run colors resolve, same
+    // best-effort posture.
+    let text_runs = resolve_slide_text_runs(&lifted.tree, &clr_map, &scheme);
+
     Ok(SlideSceneWithFills {
         scene,
         fills,
@@ -541,6 +558,7 @@ pub fn resolve_slide_scene_with_theme(
         background,
         gradients,
         unpaintable,
+        text_runs,
     })
 }
 
@@ -598,6 +616,7 @@ pub fn render_slide_png_with_theme(
         background,
         gradients,
         unpaintable,
+        text_runs,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -625,7 +644,20 @@ pub fn render_slide_png_with_theme(
         .into_iter()
         .map(|(id, c)| (id, to_rgba8(c)))
         .collect();
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients(
+    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> = text_runs
+        .into_iter()
+        .map(|run| {
+            (
+                run.shape_id,
+                GlyphRunPaint {
+                    sz_centipt: run.sz_centipt,
+                    color: to_rgba8(run.color),
+                    glyphs: run.glyphs_emu,
+                },
+            )
+        })
+        .collect();
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
         &scene,
         &fills,
         &kinds,
@@ -635,6 +667,8 @@ pub fn render_slide_png_with_theme(
         scale_fx,
         to_rgba8(background),
         &gradients,
+        &glyph_runs,
+        CARLITO_REGULAR,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }

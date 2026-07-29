@@ -23,6 +23,7 @@ use tiny_skia::{
 };
 
 use xenon_layout::affine::{sincos_60kdeg, FX_ONE};
+use xenon_layout::shape::ShapedGlyphEmu;
 
 use crate::raster::RasterError;
 
@@ -95,6 +96,70 @@ pub struct QuadPath {
     /// The four corners, in order (no closing repeat — the backend
     /// closes the path itself).
     pub corners: [(f32, f32); 4],
+}
+
+/// One glyph outline path segment — a one-to-one mirror of `skrifa::
+/// outline::OutlinePen`'s own five callbacks (`crate::glyph`'s pen impl
+/// streams a skrifa outline straight into a `Vec` of these, no curve
+/// fitting/approximation/re-interpretation at this layer). All
+/// coordinates are already fully resolved device px, same posture as
+/// [`RectPath`]/[`QuadPath`] — this type carries no font/EMU/scale
+/// knowledge, it is purely "draw this path".
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GlyphPathCommand {
+    /// Begin a new subpath at `(x, y)`.
+    MoveTo(f32, f32),
+    /// A straight segment from the current point to `(x, y)`.
+    LineTo(f32, f32),
+    /// A quadratic bezier from the current point, control `(cx, cy)`,
+    /// ending at `(x, y)`.
+    QuadTo(f32, f32, f32, f32),
+    /// A cubic bezier from the current point, controls `(cx0, cy0)`/
+    /// `(cx1, cy1)`, ending at `(x, y)`.
+    CurveTo(f32, f32, f32, f32, f32, f32),
+    /// Close the current subpath.
+    Close,
+}
+
+/// One glyph's full outline (a real `a:t` character's shape, already
+/// scaled to its own render size and translated to its own device-space
+/// paint position — RN-REQ-18 extended to glyphs, same "backend receives
+/// fully-resolved geometry, never font/EMU knowledge" posture as `fill_
+/// quad`). Typically several `MoveTo`/…/`Close` subpaths (each contour of
+/// a multi-contour glyph like `"o"` or `"e"`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GlyphPath {
+    /// In emission order — exactly the order `skrifa`'s own `draw` call
+    /// invoked the pen callbacks.
+    pub commands: Vec<GlyphPathCommand>,
+}
+
+/// One shape's resolved text run, **still in EMU space** (unlike
+/// [`GlyphPath`], which is already device px) — `xenon_core::text::
+/// ResolvedTextRun`'s own posture carried one layer further down: shaped
+/// against the bundled engine font, but not yet placed against a shape's
+/// resolved device-px box or scaled by the caller's own render scale.
+/// `crate::render`'s own glyph-run-aware entry point is what converts
+/// every EMU value here through the same `scale_fx`-aware
+/// `emu_to_px_scaled` every other resolved quantity in this crate
+/// already uses, then calls [`crate::glyph::glyph_path_at`] per glyph —
+/// this type itself is not consumed directly by any [`RasterBackend`]
+/// trait method (unlike [`LinearGradient`]/[`StrokeStyle`], which are),
+/// it is `render.rs`'s own intermediate paint-parameter shape, kept here
+/// alongside its sibling resolved-paint types for the same reason
+/// [`GradientStop`] lives next to [`LinearGradient`] rather than in
+/// `render.rs` itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlyphRunPaint {
+    /// The run's own `a:rPr@sz` (or `xenon_core::text::
+    /// DEFAULT_SZ_CENTIPT` when absent) — the em size every glyph in
+    /// this run shapes/paints at.
+    pub sz_centipt: i32,
+    /// The run's own resolved paint color.
+    pub color: Rgba8,
+    /// Every glyph, in shaped (visual) order, EMU-space advances/offsets
+    /// (`xenon_layout::shape::ShapedGlyph::to_emu`).
+    pub glyphs: Vec<ShapedGlyphEmu>,
 }
 
 /// `a:ln@cap` (App K B.10/`spec05.tex`'s own data table row: `"flat,
@@ -262,6 +327,15 @@ pub trait RasterBackend {
     /// Fill an arbitrary (typically rotated/flipped) quadrilateral —
     /// RN-REQ-16's true device-space corners rather than a bounding box.
     fn fill_quad(&mut self, quad: &QuadPath, paint: Rgba8);
+    /// Fill one glyph outline (nonzero winding, same rule every other
+    /// `fill_*` method already uses — a glyph's own inner counters, e.g.
+    /// the hole in `"o"`, rely on winding direction exactly like ECMA's
+    /// own fill rule expects). `path`'s coordinates are already fully
+    /// resolved device px (`crate::glyph`'s own extraction function does
+    /// the font-unit-to-px scaling and pen-position translation before
+    /// this call, the same "backend never sees font/EMU units" split
+    /// `fill_quad`'s own doc comment states for shape geometry).
+    fn fill_glyph_path(&mut self, path: &GlyphPath, paint: Rgba8);
     /// Stroke a quadrilateral's outline, same hairline-default posture
     /// as [`Self::stroke_path`]. `style` maps `a:ln@cap`/`a:ln`'s join
     /// choice child (`Default::default()` — butt cap, miter join — for
@@ -423,6 +497,27 @@ fn quad_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
+/// [`GlyphPath`] -> `tiny_skia::Path`: a direct, one-to-one command
+/// replay (`MoveTo`/`LineTo`/`QuadTo`/`CurveTo`/`Close` all have an exact
+/// `PathBuilder` counterpart) — `None` on an empty/degenerate path
+/// (e.g. a space character's glyph, which legitimately has zero contours;
+/// `tiny_skia::PathBuilder::finish` itself returns `None` for that case).
+fn glyph_sk_path(path: &GlyphPath) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    for cmd in &path.commands {
+        match *cmd {
+            GlyphPathCommand::MoveTo(x, y) => pb.move_to(x, y),
+            GlyphPathCommand::LineTo(x, y) => pb.line_to(x, y),
+            GlyphPathCommand::QuadTo(cx, cy, x, y) => pb.quad_to(cx, cy, x, y),
+            GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y) => {
+                pb.cubic_to(cx0, cy0, cx1, cy1, x, y);
+            }
+            GlyphPathCommand::Close => pb.close(),
+        }
+    }
+    pb.finish()
+}
+
 /// The affine map from the unit circle's local frame (`[-1,1]^2`, origin
 /// centered) to `quad`'s true device-space parallelogram: local `(-1,-1)
 /// -> corners[0]` (top-left), `(1,-1) -> corners[1]` (top-right), `(-1,1)
@@ -561,6 +656,22 @@ impl RasterBackend for TinySkiaBackend {
         };
         let sk_paint = sk_paint(paint);
         if let Some(sk_path) = quad_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &sk_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_glyph_path(&mut self, path: &GlyphPath, paint: Rgba8) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        if let Some(sk_path) = glyph_sk_path(path) {
             pixmap.fill_path(
                 &sk_path,
                 &sk_paint,
@@ -951,6 +1062,63 @@ mod tests {
             "the bounding box's corner is outside the diamond"
         );
         assert_eq!(px(10, 10), [0, 0, 0, 255], "the diamond's center is filled");
+    }
+
+    #[test]
+    fn fill_glyph_path_paints_the_true_contour_not_its_bounding_box() {
+        // A hand-built triangle, not a real font outline -- this test's
+        // job is to prove `GlyphPath` -> `tiny_skia::Path` conversion
+        // and the nonzero-winding fill itself, the same isolation
+        // `fill_quad`'s own diamond test uses; `xenon_raster::glyph`'s
+        // own tests already cover real font outline extraction.
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        let triangle = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(0.0, 20.0),
+                GlyphPathCommand::LineTo(20.0, 20.0),
+                GlyphPathCommand::LineTo(10.0, 0.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        backend.fill_glyph_path(&triangle, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+        assert_eq!(
+            px(0, 0),
+            [255, 255, 255, 255],
+            "the bounding box's top-left corner is outside the triangle"
+        );
+        assert_eq!(
+            px(10, 15),
+            [0, 0, 0, 255],
+            "a point well inside the triangle's own contour is filled"
+        );
+    }
+
+    #[test]
+    fn fill_glyph_path_with_no_commands_paints_nothing() {
+        // The `glyph::glyph_path_at` "no outline" case (e.g. a space
+        // character) produces an empty `GlyphPath` -- must be a real
+        // no-op, not a panic or an accidental full-canvas fill.
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(4, 4, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_glyph_path(&GlyphPath::default(), Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        assert!(
+            buf.pixels
+                .chunks_exact(4)
+                .all(|p| p == [255, 255, 255, 255]),
+            "an empty glyph path must leave the canvas untouched"
+        );
     }
 
     #[test]
