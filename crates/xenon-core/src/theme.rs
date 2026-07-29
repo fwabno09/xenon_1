@@ -731,6 +731,7 @@ pub fn resolve_shape_fill_full(
     theme_tree: &RawTree,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    parent_group_fill: Option<&ResolvedColor>,
 ) -> Option<ResolvedColor> {
     if let Some(c) = resolve_shape_fill(sp_pr_bag, clr_map, scheme) {
         return Some(c);
@@ -742,7 +743,16 @@ pub fn resolve_shape_fill_full(
         // precedence is "direct properties win", not "the specific
         // *solid*-fill direct property wins", so p:style/a:fillRef must
         // not be consulted at all here, same as if this function's own
-        // solid read had succeeded.
+        // solid read had succeeded. `a:grpFill` is the one direct choice
+        // this function *can* still resolve a color for -- SPEC-01's own
+        // `FillRef::Group` variant ("inherit from group") -- using
+        // whatever the caller already resolved for the immediate parent
+        // group's own direct fill (never further recursion/style-ref on
+        // the group's own side; see `collect_fills`'s own doc comment for
+        // why that stays a deliberately narrow first slice).
+        if shape_has_direct_grp_fill(sp_pr_bag) {
+            return parent_group_fill.copied();
+        }
         return None;
     }
     let style_ref = shape_style_fill_ref(shape_bag)?;
@@ -785,6 +795,21 @@ fn shape_has_any_direct_fill(sp_pr_bag: &UnknownBag) -> bool {
         .entries()
         .iter()
         .any(|e| element_local_name(&e.bytes).is_some_and(|n| FILL_KINDS.contains(&n)))
+}
+
+/// Whether `sp_pr_bag`'s own direct `EG_FillProperties` choice is
+/// specifically `<a:grpFill/>` — SPEC-01's own `FillRef` reference
+/// enumeration names this variant explicitly ("`Group`, // grpFill:
+/// inherit from group"): the shape paints with its **immediate parent
+/// group's own fill**, not a color of its own. `a:grpFill` carries no
+/// attributes/children (an empty marker element per ECMA's own
+/// `CT_GroupFillProperties`), so this is a presence check only, the same
+/// shape as [`shape_has_any_direct_fill`]'s own per-tag lookup.
+fn shape_has_direct_grp_fill(sp_pr_bag: &UnknownBag) -> bool {
+    sp_pr_bag
+        .entries()
+        .iter()
+        .any(|e| element_local_name(&e.bytes) == Some(b"grpFill".as_slice()))
 }
 
 // --------------------------------------------------------------- line color
@@ -1598,15 +1623,26 @@ pub fn resolve_slide_fills(
     scheme: &ColorScheme,
 ) -> Vec<(xenon_model::object_id::ObjectId, ResolvedColor)> {
     let mut out = Vec::new();
-    collect_fills(&tree.shapes, theme_tree, clr_map, scheme, &mut out);
+    collect_fills(&tree.shapes, theme_tree, clr_map, scheme, None, &mut out);
     out
 }
 
+/// `parent_group_fill` is the immediate enclosing [`ShapeNode::Group`]'s
+/// own resolved direct solid fill, if any — threaded down one level at a
+/// time so a child with a direct `<a:grpFill/>` ([`shape_has_direct_
+/// grp_fill`]) can use it (SPEC-01's own `FillRef::Group` variant). A
+/// deliberately narrow first slice: only the *immediate* parent group's
+/// own *direct solid* fill counts — a group whose own fill comes from a
+/// style-ref, or is itself `a:grpFill` (recursing further up nested
+/// groups), or is a gradient, resolves no group fill here (`None`), the
+/// same "not yet, honestly absent" posture every other narrow slice in
+/// this module takes rather than fabricating a deeper chase.
 fn collect_fills(
     nodes: &[ShapeNode],
     theme_tree: &RawTree,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    parent_group_fill: Option<&ResolvedColor>,
     out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedColor)>,
 ) {
     for node in nodes {
@@ -1619,12 +1655,26 @@ fn collect_fills(
                         theme_tree,
                         clr_map,
                         scheme,
+                        parent_group_fill,
                     ) {
                         out.push((s.id, rgb));
                     }
                 }
             }
-            ShapeNode::Group(g) => collect_fills(&g.children, theme_tree, clr_map, scheme, out),
+            ShapeNode::Group(g) => {
+                let own_fill = g
+                    .grp_sp_pr
+                    .as_ref()
+                    .and_then(|pr| resolve_shape_fill(&pr.unknown, clr_map, scheme));
+                collect_fills(
+                    &g.children,
+                    theme_tree,
+                    clr_map,
+                    scheme,
+                    own_fill.as_ref(),
+                    out,
+                );
+            }
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
@@ -2091,11 +2141,26 @@ pub fn resolve_slide_fills_with_chain(
         theme_tree,
         clr_map,
         scheme,
+        None,
         &mut out,
     );
     out
 }
 
+/// `parent_group_fill`: see [`collect_fills`]'s own doc comment for the
+/// exact narrow scope (immediate parent group's own direct solid fill
+/// only). Placeholder candidates reached through the layout/master chain
+/// (the closure below) always pass `None` for it, not as a scope
+/// limitation but because it is structurally correct: `xenon_layout::
+/// placeholder::placeholder_candidates` only ever matches **top-level**
+/// shapes (its own doc comment), so a placeholder candidate is never
+/// itself inside a group in the first place — there is no parent group
+/// fill to have propagated to it, `grpFill` or not.
+#[allow(clippy::too_many_arguments)] // one more than the existing 7 (theme_tree/clr_map/scheme/
+                                     // layout_tree/master_tree/nodes/out) to thread grpFill's
+                                     // own parent-group context through the same recursion;
+                                     // bundling into a context struct is a larger refactor this
+                                     // narrow fix doesn't otherwise need.
 fn collect_fills_with_chain(
     nodes: &[ShapeNode],
     layout_tree: Option<&ShapeTree>,
@@ -2103,6 +2168,7 @@ fn collect_fills_with_chain(
     theme_tree: &RawTree,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    parent_group_fill: Option<&ResolvedColor>,
     out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedColor)>,
 ) {
     let empty_bag = UnknownBag::new();
@@ -2110,7 +2176,14 @@ fn collect_fills_with_chain(
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 let own = s.sp_pr.as_ref().and_then(|sp_pr| {
-                    resolve_shape_fill_full(&s.unknown, &sp_pr.unknown, theme_tree, clr_map, scheme)
+                    resolve_shape_fill_full(
+                        &s.unknown,
+                        &sp_pr.unknown,
+                        theme_tree,
+                        clr_map,
+                        scheme,
+                        parent_group_fill,
+                    )
                 });
                 // A shape with its own direct fill of *any* kind (even
                 // one this function doesn't itself resolve a color from,
@@ -2147,6 +2220,7 @@ fn collect_fills_with_chain(
                                 theme_tree,
                                 clr_map,
                                 scheme,
+                                None,
                             )
                         },
                     )
@@ -2156,15 +2230,22 @@ fn collect_fills_with_chain(
                     out.push((s.id, rgb));
                 }
             }
-            ShapeNode::Group(g) => collect_fills_with_chain(
-                &g.children,
-                layout_tree,
-                master_tree,
-                theme_tree,
-                clr_map,
-                scheme,
-                out,
-            ),
+            ShapeNode::Group(g) => {
+                let own_fill = g
+                    .grp_sp_pr
+                    .as_ref()
+                    .and_then(|pr| resolve_shape_fill(&pr.unknown, clr_map, scheme));
+                collect_fills_with_chain(
+                    &g.children,
+                    layout_tree,
+                    master_tree,
+                    theme_tree,
+                    clr_map,
+                    scheme,
+                    own_fill.as_ref(),
+                    out,
+                );
+            }
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
@@ -3542,7 +3623,7 @@ mod tests {
             .as_bytes(),
         );
         assert_eq!(
-            resolve_shape_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme),
+            resolve_shape_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme, None),
             None,
             "a direct a:gradFill must suppress the style-ref solid entirely"
         );
@@ -3654,7 +3735,7 @@ mod tests {
         );
         let sp_pr_bag = bag_with(br#"<a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>"#);
         assert_eq!(
-            resolve_shape_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme),
+            resolve_shape_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme, None),
             Some(ResolvedColor {
                 r: 0,
                 g: 255,
@@ -3684,7 +3765,7 @@ mod tests {
         );
         let empty_sp_pr = UnknownBag::new();
         assert_eq!(
-            resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme),
+            resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme, None),
             Some(ResolvedColor {
                 r: 0x44,
                 g: 0x72,
@@ -3714,8 +3795,9 @@ mod tests {
             br#"<p:style><a:fillRef idx="1"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:fillRef></p:style>"#,
         );
         let empty_sp_pr = UnknownBag::new();
-        let resolved = resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme)
-            .expect("resolves");
+        let resolved =
+            resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme, None)
+                .expect("resolves");
         // shade 50% on 4472C4 in linear sRGB, per xenon_layout::color.
         let expected =
             apply_color_transforms((0x44, 0x72, 0xC4), &[ColorTransformOp::Shade(50_000)]);
@@ -3736,7 +3818,7 @@ mod tests {
             br#"<p:style><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
         );
         assert_eq!(
-            resolve_shape_fill_full(&gradient_bag, &empty_sp_pr, &theme, &map, &scheme),
+            resolve_shape_fill_full(&gradient_bag, &empty_sp_pr, &theme, &map, &scheme, None),
             None
         );
 
@@ -3745,7 +3827,7 @@ mod tests {
             br#"<p:style><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
         );
         assert_eq!(
-            resolve_shape_fill_full(&no_fill_bag, &empty_sp_pr, &theme, &map, &scheme),
+            resolve_shape_fill_full(&no_fill_bag, &empty_sp_pr, &theme, &map, &scheme, None),
             None
         );
     }
@@ -3777,8 +3859,9 @@ mod tests {
             br#"<p:style><a:fillRef idx="4"><a:schemeClr val="accent1"><a:shade val="30000"/></a:schemeClr></a:fillRef></p:style>"#,
         );
         let empty_sp_pr = UnknownBag::new();
-        let resolved = resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme)
-            .expect("resolves");
+        let resolved =
+            resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme, None)
+                .expect("resolves");
 
         let composed_in_authored_order = apply_color_transforms(
             (0x44, 0x72, 0xC4),
@@ -5140,6 +5223,109 @@ mod tests {
             resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].0, ObjectId::from_key("slide#g#title"));
+    }
+
+    // ---- a:grpFill: SPEC-01's own FillRef::Group ("inherit from group")
+    // variant -- a child shape's direct <a:grpFill/> resolves to its
+    // immediate parent group's own direct solid fill. ----
+
+    /// A plain (non-placeholder) shape whose own `p:spPr` bag is exactly
+    /// `sp_pr_xml` -- the group-child shape [`shape_node_with_ph`] can't
+    /// build (it always sets a `p:ph` link).
+    fn plain_shape_node(key: &str, sp_pr_xml: Option<&[u8]>) -> ShapeNode {
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: sp_pr_xml.map_or_else(UnknownBag::new, bag_with),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        })
+    }
+
+    /// A [`GroupShape`] with `grp_sp_pr` (if `Some`) set to `grp_sp_pr_xml`
+    /// and `children`.
+    fn group_node(key: &str, grp_sp_pr_xml: Option<&[u8]>, children: Vec<ShapeNode>) -> ShapeNode {
+        ShapeNode::Group(GroupShape {
+            id: ObjectId::from_key(key),
+            cnvpr_id: 2,
+            name: String::new(),
+            grp_sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: grp_sp_pr_xml.map_or_else(UnknownBag::new, bag_with),
+                at: cr(),
+            }),
+            children,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        })
+    }
+
+    #[test]
+    fn shape_has_direct_grp_fill_reads_the_marker() {
+        assert!(shape_has_direct_grp_fill(&bag_with(b"<a:grpFill/>")));
+        assert!(!shape_has_direct_grp_fill(&bag_with(
+            br#"<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>"#
+        )));
+        assert!(!shape_has_direct_grp_fill(&UnknownBag::new()));
+    }
+
+    #[test]
+    fn resolve_slide_fills_with_chain_a_direct_grp_fill_child_inherits_the_parent_groups_own_fill()
+    {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4, mapped identity
+        let theme = fmt_scheme_theme_tree();
+
+        let child = plain_shape_node("slide#g#child", Some(b"<a:grpFill/>"));
+        let group = group_node(
+            "slide#g",
+            Some(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
+            vec![child],
+        );
+        let slide = tree_of_shapes(vec![group]);
+
+        let fills = resolve_slide_fills_with_chain(&slide, None, None, &theme, &map, &scheme);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].0, ObjectId::from_key("slide#g#child"));
+        assert_eq!(
+            (fills[0].1.r, fills[0].1.g, fills[0].1.b),
+            (0x44, 0x72, 0xC4)
+        );
+
+        // resolve_slide_fills (the non-chain-aware sibling) must resolve
+        // the identical color through the identical mechanism.
+        let fills_no_chain = resolve_slide_fills(&slide, &theme, &map, &scheme);
+        assert_eq!(fills_no_chain, fills);
+    }
+
+    #[test]
+    fn resolve_slide_fills_with_chain_a_grp_fill_child_resolves_to_nothing_when_the_group_has_no_own_fill(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        // The group itself has no p:grpSpPr fill at all (relies on
+        // whatever its own ancestor/style chain might say -- out of this
+        // slice's own narrow scope, see collect_fills's doc comment).
+        let child = plain_shape_node("slide#g#child", Some(b"<a:grpFill/>"));
+        let group = group_node("slide#g", None, vec![child]);
+        let slide = tree_of_shapes(vec![group]);
+
+        let fills = resolve_slide_fills_with_chain(&slide, None, None, &theme, &map, &scheme);
+        assert!(
+            fills.is_empty(),
+            "no fabricated color when the parent group itself has no resolvable direct fill: {fills:?}"
+        );
     }
 
     // ---- resolve_slide_gradient_fills_with_chain: placeholder gradient

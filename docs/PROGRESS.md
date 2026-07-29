@@ -1221,8 +1221,67 @@
   layering edge crossed — `xenon-layout`'s new dependency is a leaf
   crate from its own perspective, `xenon-raster -> xenon-layout` only,
   same DAG as before).
+- **Fifty-first run**: `a:grpFill` (SPEC-01's own `FillRef::Group`
+  reference-enum variant, "inherit from group") now resolves for real,
+  closing a gap the forty-sixth run's own briefing first named two runs
+  ago and every run since deferred. Confirmed live before writing any
+  code: `shape_has_any_direct_fill` already recognized `grpFill` as "a
+  direct fill choice exists" (correctly suppressing placeholder-chain
+  inheritance for it), but no function anywhere turned it into an actual
+  color — a shape with a direct `<a:grpFill/>` silently painted nothing.
+  `xenon-model`'s own P0 subset needed no new field to fix this:
+  `collect_fills`/`collect_fills_with_chain` already recurse into
+  `ShapeNode::Group(g) => collect_fills(&g.children, ...)`, so the
+  enclosing group's own resolved fill is already live local state at
+  exactly the point its children are visited — threaded down one level
+  at a time as a new `parent_group_fill: Option<&ResolvedColor>`
+  parameter rather than adding a parent-back-reference to the model. A
+  new `shape_has_direct_grp_fill` helper (mirrors `shape_solid_fill`'s
+  own per-tag scan) lets `resolve_shape_fill_full` return
+  `parent_group_fill.copied()` specifically for a direct `grpFill`
+  marker, still returning `None` for every other unsupported direct-fill
+  kind exactly as before. **Deliberately narrow first slice, stated
+  explicitly, not silently assumed**: only the *immediate* parent
+  group's own *direct solid* fill counts — a group whose own fill comes
+  from a style-ref, or is itself `grpFill` (nested groups), or is a
+  gradient, resolves no group fill (honest `None`, not a deeper chase).
+  Placeholder candidates reached through the layout/master chain always
+  pass `None` for this context, which turns out to be structurally
+  correct rather than a limitation: `placeholder_candidates` only
+  matches top-level shapes, so a placeholder is never itself inside a
+  group. A 235-file corpus check (`Test_Examples/{pptx,google_slides}`)
+  found **zero** real files using `a:grpFill` at all — a genuinely rare
+  feature in practice — so verification uses a hand-built fixture, the
+  same honest fallback this project's test suites have used before when
+  a spec-grounded gap has no real-file evidence. Red-then-green via the
+  Edit-tool `if false` revert: confirmed the new test failed for the
+  exact predicted reason (`left: 0, right: 1` — no fill resolved at all
+  without the fix) before restoring. `cargo test --workspace`: 477 -> 480
+  passed (3 new tests: a direct unit check on the new helper, a positive
+  case proving a `grpFill` child inherits its group's own accent1-based
+  color through both `resolve_slide_fills` and `resolve_slide_fills_
+  with_chain`, and a negative case proving no fabricated color when the
+  group itself has no resolvable direct fill), 0 failed. `cargo fmt
+  --check`/`cargo clippy --workspace --all-targets -- -D warnings` both
+  clean (`collect_fills_with_chain` crossed clippy's 7-argument
+  threshold threading the new context through; a documented
+  `#[allow(clippy::too_many_arguments)]` was added rather than a larger
+  context-struct refactor this narrow fix doesn't otherwise need);
+  `layer_check.rs` reconfirmed green (no crate-layering edge crossed,
+  no new dependency).
 
 ## In flight
+- **Fifty-first run**: `git status`/`git log --oneline -8` at the start
+  showed `91b54e9` at HEAD (this session's own font-intake commit) with
+  `crates/xenon-core::{presentation.rs, tests/presentation_order.rs}`
+  live-dirty from a concurrent instance (staged then committed on its
+  own mid-poll, `2dcd29a`, verified green independently before trusting
+  it — see that run's own entry below). Picked `a:grpFill` from the
+  standing briefing's own three-candidate list (the other two, `xenon
+  verify`/`inspect` scope and a general `SlideSceneWithFills` resolver
+  audit, were not investigated this run as a result — `grpFill` panned
+  out first). `git status` reconfirmed clean immediately before staging;
+  no concurrent instance's files were dirty at that point.
 - **Forty-ninth run**: user-directed, not the scheduled loop — the user
   asked directly for text rendering to be added, was told this needs a
   dependency intake first, and confirmed to proceed. `git status`/`git
@@ -1626,6 +1685,105 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-29 fifty-first run — `a:grpFill`
+## resolves for real: a shape with a direct `<a:grpFill/>` now paints
+## its immediate parent group's own direct solid fill, instead of
+## silently nothing; SPEC-01's own `FillRef::Group` variant, closed
+## without any new model field)
+
+- **Why this item**: named as a fresh candidate two runs ago (the
+  forty-sixth run's own briefing) and re-offered every run since,
+  deliberately deferred each time in favor of more concrete follow-ups
+  (`slide_order` wiring, the `Presentation` typed lift). This run
+  confirmed the grounding itself before committing to it, per the
+  standing instruction to verify rather than assume: `specs/spec01.tex`'s
+  own "Enumerations & absent-vs-empty reference" section names `FillRef::
+  Group` explicitly ("grpFill: inherit from group") as a real enum
+  variant in a normative reference listing, not a passing mention (the
+  bar `a:pattFill`/`a:effectLst` both failed twice this session). The
+  other half of the pre-flagged risk — "check whether `xenon-model`'s own
+  P0 subset can even express 'this shape's parent group'" — turned out to
+  be a non-issue: `GroupShape` needs no parent-back-reference at all,
+  since `collect_fills`/`collect_fills_with_chain` already recurse
+  top-down into a group's own children, so the enclosing group's data is
+  already live local state at the exact point its children are visited.
+- **The live gap, confirmed before writing any fix**: `shape_has_any_
+  direct_fill` (the guard `resolve_shape_fill_full`/`collect_fills_with_
+  chain` both already use to decide whether `p:style/a:fillRef`/
+  placeholder inheritance should be consulted at all) already listed
+  `grpFill` among its six recognized direct-fill-choice tags — correctly
+  suppressing inheritance for a shape that has one — but no function
+  anywhere in `xenon-core::theme` turned a direct `grpFill` marker into
+  an actual color. The net effect: a shape with `<a:grpFill/>` rendered
+  with **no fill at all**, silently, both before and after this session's
+  own placeholder-chain-guard fixes (thirty-eighth/forty-first runs) —
+  those fixes correctly stopped it from fabricating an inherited
+  placeholder color, but nothing ever gave it its own, real answer.
+- **The fix**: a new `shape_has_direct_grp_fill(sp_pr_bag) -> bool`
+  (mirrors `shape_solid_fill`'s own single-tag scan, `grpFill` carries no
+  attributes/children per ECMA's `CT_GroupFillProperties` — presence-only
+  check). `resolve_shape_fill_full` gained a new `parent_group_fill:
+  Option<&ResolvedColor>` parameter; inside its existing "has *any* direct
+  fill but not one this function itself resolves a color from" branch, a
+  direct `grpFill` now returns `parent_group_fill.copied()` instead of
+  falling through to `None` — every other direct-fill kind
+  (`gradFill`/`blipFill`/`pattFill`/`noFill`) is unchanged, still `None`,
+  still correctly refusing the style-ref fallback. `collect_fills`/
+  `collect_fills_with_chain` both thread the new parameter one recursion
+  level at a time: on `ShapeNode::Group(g)`, the group's own direct solid
+  fill is resolved once via the existing `resolve_shape_fill(&g.grp_sp_pr
+  .unknown, clr_map, scheme)` (the identical function a plain shape's own
+  direct solid fill already goes through — no new resolution logic, pure
+  reuse) and passed down as the new children's own `parent_group_fill`.
+- **Deliberately narrow scope, stated explicitly**: only the *immediate*
+  parent group's own *direct solid* fill counts. A group whose own fill
+  comes from a style-ref (`p:style/a:fillRef` on the group itself), or is
+  itself `a:grpFill` (recursing further up a nested-group chain), or is a
+  gradient/picture/pattern, resolves no group fill here — an honest
+  `None`, not a deeper chase this slice doesn't attempt, the same posture
+  every other narrow-first-slice fix in this file takes. Placeholder
+  candidates reached through the layout/master inheritance chain always
+  receive `None` for this new context — confirmed this is not a scope
+  compromise but structurally correct: `xenon_layout::placeholder::
+  placeholder_candidates`'s own doc comment already restricts candidates
+  to top-level shapes only, so a placeholder is never itself inside a
+  group in the first place.
+- **Real-file check, honestly reported**: a 235-file scan across
+  `Test_Examples/{pptx,google_slides}` (`grep -c "<a:grpFill"` per file)
+  found **zero** files using `a:grpFill` at all — confirmed genuinely
+  rare in real-world content, not merely unsearched. Verification uses a
+  hand-built fixture instead, the same honest fallback this project's own
+  test suites have used before (runs 17/21/41) when a real spec gap has
+  no real-file evidence to demonstrate it.
+- **Tests** (`crates/xenon-core/src/theme.rs`'s own inline module): a
+  direct unit check on `shape_has_direct_grp_fill` (reads the marker,
+  ignores an unrelated `solidFill`, `false` on an empty bag); a positive
+  case — a group with `p:grpSpPr/a:solidFill` (`accent1` = `4472C4`)
+  containing a plain, non-placeholder child shape with a direct
+  `<a:grpFill/>` — proving the child resolves to the group's own color
+  through **both** `resolve_slide_fills` and `resolve_slide_fills_with_
+  chain` (the same result, proving the non-chain-aware sibling isn't
+  silently broken by the new parameter); a negative case — the identical
+  shape tree but the group's own `p:grpSpPr` has no fill at all — proving
+  an empty result, not a fabricated color. Red-then-green: reverted the
+  new `grpFill` branch to `if false && shape_has_direct_grp_fill(...)`
+  via the Edit tool, reran the positive test, confirmed it failed for the
+  exact predicted reason (`left: 0, right: 1`), restored, reconfirmed
+  green.
+- **Verification**: `cargo build --workspace --all-targets` clean;
+  `cargo test --workspace`: 477 -> 480 passed, 0 failed; `cargo fmt
+  --check`/`cargo clippy --workspace --all-targets -- -D warnings` both
+  clean (`collect_fills_with_chain` crossed clippy's 7-argument default
+  threshold at 8 threading the new context through the same recursion
+  its `layout_tree`/`master_tree`/`theme_tree`/`clr_map`/`scheme`
+  parameters already use — a documented `#[allow(clippy::too_many_
+  arguments)]` was added rather than a context-struct refactor this
+  narrow fix doesn't otherwise need); `layer_check.rs` reconfirmed green
+  (no crate-layering edge crossed, no new dependency — this run touched
+  only `xenon-core::theme.rs`).
+- REQ: SPEC-01 §"Enumerations & absent-vs-empty reference" (`FillRef::
+  Group`), App K B.7 (color pipeline), SPEC-04 (fill resolution).
 
 ## Done (this iteration, 2026-07-29 fiftieth run — wires
 ## `xenon_core::presentation::{slide_size_emu,slide_order}` onto
