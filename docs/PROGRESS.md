@@ -692,6 +692,20 @@
   per-binary count unchanged. `cargo fmt --check` and `cargo clippy
   --workspace --all-targets -- -D warnings` both clean on the fully
   combined tree.
+  **Thirty-ninth run**: a first, deliberately partial slice of the
+  long-open "arena/ModelIndex (DM-REQ-20)" Next-list item —
+  `xenon_model::index::ModelIndex`, id → `ShapeNode` lookup only
+  (component (c), "O(1) id → object lookup"; components (a) reserve-
+  by-estimate and (b) per-slide materialize/release are unaddressed,
+  need genuinely arena-backed tree storage this crate still does not
+  have) — `xenon-model` only, zero rendering-track overlap, picked
+  specifically because the known live collision zone
+  (`xenon-core::{render,theme}`, `xenon-core::tests::render_e2e`) was
+  confirmed still live at this run's start (see `## In flight` below)
+  and landed mid-run as the thirty-eighth run's own commit (`5f94397`),
+  independently re-verified sound (full `cargo test --workspace`/`fmt`/
+  `clippy` re-run against the combined tree, matching that commit's own
+  self-reported 415/0) before this run built anything on top of it.
 
 ## In flight
 - **Resolved since the thirty-first run's own snapshot above**: the
@@ -820,6 +834,166 @@
   here as a concrete reminder that shell fallback chains deserve the
   same scrutiny as the code changes themselves, not because it caused
   any actual data loss.
+- **Thirty-ninth run — the collision zone was genuinely live at the
+  start, confirmed by direct evidence, not by trusting the briefing**:
+  the very first `git status` showed `crates/xenon-core/{src/render.rs,
+  src/theme.rs,tests/render_e2e.rs}` modified (`theme.rs` shown as
+  **deleted** in the long-form `git status` output specifically — 5007
+  lines removed per `git diff --stat`), which on its own could have read
+  as a corrupted/mid-write file. A second, immediate `git status
+  --porcelain=v1` a couple of tool-calls later (no exact elapsed time
+  captured for the first check, but the surrounding file mtimes bound it
+  to roughly one to a few minutes) showed `theme.rs` back to a plain
+  `M` with 440 net *insertions*, and a direct `ls -la --time-style=
+  full-iso`/`wc -l` on the file a few seconds after that showed its
+  mtime 15 seconds in the past and a real, growing line count (5447) —
+  i.e. a live process had the file open and was actively rewriting it
+  between two of this run's own tool calls, the same "don't trust a
+  relayed staleness claim, re-verify firsthand" finding the fifteenth
+  run's own entry above already recorded, reconfirmed independently
+  here. This run therefore did not touch `render.rs`/`theme.rs`/
+  `render_e2e.rs` at all and picked a genuinely disjoint target (see
+  `## Status` above); the other instance finished and committed
+  (`5f94397`) a few minutes later, before this run had written any of
+  its own code, and this run independently re-verified that commit
+  (full workspace build/test/fmt/clippy against the combined tree, see
+  `## Status`) rather than trusting its own self-reported numbers at
+  face value. `crates/xenon-model/examples/validate_pptx.rs` + `tools/
+  gen_synthetic_pptx.ps1` are still present, untracked, and untouched —
+  the same long-standing non-colliding concurrent instance's files every
+  prior run's note has tracked.
+
+## Done (this iteration, 2026-07-29 thirty-ninth run — `ModelIndex`, a
+## first and deliberately partial slice of the standing "arena/
+## ModelIndex (DM-REQ-20)" Next-list item: id → `ShapeNode` lookup only
+## (component (c)); `xenon-model` only, zero rendering-track overlap)
+- **Collision-zone check, done first per this run's own briefing, with
+  direct evidence rather than trusting the briefing at face value**: see
+  the `## In flight` entry above for the full blow-by-blow — the known
+  collision zone (`xenon-core::{render,theme}`,
+  `xenon-core::tests::render_e2e`) was confirmed genuinely live at this
+  run's start (a file shown as fully deleted in one `git status`, back
+  as a growing `M` with a sub-20-second-old mtime moments later), so this
+  run avoided all three files entirely and picked a target from a
+  different area altogether. The other instance committed (`5f94397`)
+  partway through this run's own investigation, before any of this run's
+  own code was written; re-verified independently afterward (full
+  `cargo build`/`test --workspace`/`fmt --check`/`clippy --workspace
+  --all-targets -- -D warnings` against the combined tree — 420/0, see
+  below) rather than trusting that commit's own self-reported 415/0 at
+  face value.
+- **Target selection**: of the briefing's candidates, fill/stroke
+  `clrMapOvr` wiring and both `p:graphicFrame`/`p:cxnSp` typing need a
+  signature change or a new `ShapeNode` variant respectively, both of
+  which touch `xenon-core::theme.rs`'s exhaustive matches — the exact
+  live file this run was told to avoid. Not re-confirmed by a fresh grep
+  this run (the file was live/uneditable throughout, so there was no
+  need to re-derive what the twenty-ninth/thirtieth runs' own entries
+  already put on record, grep-confirmed at the time); relied on that
+  existing record instead of re-running it. Same for `a:pattFill`:
+  taken as still blocked on the thirty-fifth/thirty-seventh runs' own
+  already-recorded "zero hits for `pattFill`/`prstPatt` anywhere in
+  `specs/*.tex`" finding, not independently re-run this time since this
+  run picked a different target either way. That left the DM-REQ-20
+  arena/ModelIndex
+  ticket — read `specs/spec01.tex` in full for every DM-REQ-13/14/16/
+  17-20 mention plus the DM-A1 algorithm's own step 5 ("Register (id →
+  arena slot) in `ModelIndex`", the literal source of the item's name)
+  before scoping anything, rather than guessing at what "arena" meant
+  from the Next-list one-liner alone.
+- **Scope, decided deliberately narrow and stated honestly rather than
+  claiming "DM-REQ-20 landed" wholesale**: DM-REQ-20 has three clauses —
+  (a) reserve-by-estimate from part sizes, (b) per-slide subgraph
+  materialize/release, (c) O(1) id → object lookup. `xenon_model::tree::
+  ShapeTree` is a plain owned `Vec<ShapeNode>` tree, not arena-plus-
+  indices storage (the same finding the twenty-ninth run's own DM-A2
+  step-3 entry already put on record) — genuinely implementing (a)/(b)
+  means rewriting that storage itself, a much larger ticket that would
+  also add a new `ShapeNode`-adjacent type touching the same exhaustive-
+  match collision shape `p:graphicFrame`/`p:cxnSp` typing already ran
+  into. Not attempted; flagged, not papered over. Only (c) is addressed
+  this run: a read-only lookup layered *over* the existing tree, built
+  by walking one `LiftedPart`'s shapes (recursing through
+  `GroupShape::children`, same traversal every other tree consumer
+  already writes) and registering each node's derived id.
+- **`crates/xenon-model/src/index.rs` (new)**: `ModelIndex<'p>`, built
+  via `ModelIndex::build(&'p LiftedPart)`; `get(id) -> Option<&'p
+  ShapeNode>`, `contains(id) -> bool`, `len()`, `is_empty()`. Covers
+  `Shape`/`Picture`/`Group` nodes at every depth (top-level plus nested
+  groups); paragraph/run identities are explicitly out of scope — per
+  SPEC-01 §5.1 they are *computed*
+  (`ObjectId::run_id(parent, para_idx, run_idx)`), never stored on
+  `tree::Paragraph`/`tree::Run` at all, so indexing them needs either a
+  stored id field on those structs or threading paragraph/run position
+  through this same walk — left for a follow-up so this slice's diff
+  stayed focused on the one thing DM-A1 step 5 actually names.
+- **`BTreeMap`, not `HashMap`, decided and documented in `index.rs`'s own
+  doc comment, not silently picked**: `ObjectId` derives `Hash`
+  specifically (its own doc comment: "the only hashable identity",
+  DM-REQ-14), and DM-REQ-14's own text would literally permit a
+  `HashMap` here ("any container iterated on an output-affecting path
+  must be `Vec` or an ordered map…" — a `.get()`-only index, never
+  iterated, is not on an output-affecting path by that test). But the
+  workspace's own `clippy.toml` (`disallowed-types`, ARCH-REQ-18) bans
+  `std::collections::HashMap` outright with no such carve-out, and every
+  existing lookup/membership structure in this crate already follows
+  that blanket rule regardless of whether iteration order could reach
+  output (`xenon_model::rels::build_graph`'s own `BTreeMap<(&str,
+  &str), u32>`, explicitly commented "keys are only a membership
+  device" and still `BTreeMap`). Matched that precedent: this index is
+  **O(log n) per lookup, not the literal O(1) DM-REQ-20(c) states** — a
+  real, deliberate, documented gap against the spec's exact wording
+  (this loop's own "follow the spec text exactly; flag any ambiguity or
+  apparent error honestly" rule), not a silent substitution. Also
+  confirmed clippy is now actually installed on this machine
+  (`cargo clippy --version` → `clippy 0.1.97`) — `clippy.toml`'s own
+  header comment ("the clippy component is not yet installed on this
+  machine… this config is unverified until a real clippy run") is now
+  stale; harmless (clippy has clearly been run and enforced green many
+  times per this file's own history, so the comment was already out of
+  date before this run), not corrected in place since it lives in a
+  file this run had no other reason to touch and correcting stale prose
+  in a file otherwise untouched felt like scope creep for one line —
+  flagged here instead.
+- **Tests** (`crates/xenon-model/tests/model_index.rs`, new file, +5,
+  written and confirmed red first — `xenon_model::index` did not exist,
+  a real `E0432` unresolved-import compile error, not a placeholder
+  assertion): `resolves_every_top_level_shape_by_its_derived_id`,
+  `resolves_nested_group_children_too` (one group nested inside
+  another, four objects total from one top-level shape),
+  `unregistered_id_resolves_to_none`, `empty_shape_tree_yields_an_
+  empty_index`, and `model_index_matches_independent_walk_on_every_
+  00_smoke_part` — a real-file check across all 14 shape-bearing
+  `corpus/00_smoke` parts, cross-verified by two independent counting
+  methods per shape tree (`ModelIndex::build(&lp).len()` vs. a from-
+  scratch recursive walk sharing no code with `ModelIndex` beyond the
+  `ShapeNode::Group` match every consumer already writes), both
+  agreeing on every part, plus every id from the walk resolving back
+  through the index to a node with a matching id.
+- **Verification**: `cargo test --workspace` — **420 passed / 0 failed**
+  (up from 415, +5, exactly the new test file's own count), confirmed
+  via two independent counting methods (a `grep -oE "[0-9]+ passed" |
+  awk` sum-pipeline and a `grep -oE "running [0-9]+ tests" | awk`
+  sum-pipeline over the same run's output, both agreeing on 420/420,
+  re-run again after the concurrent instance's commit landed to confirm
+  the combined tree together, same 420/0 both times); `cargo fmt
+  --check` clean; `cargo clippy -p xenon-model --all-targets -- -D
+  warnings` clean, then `cargo clippy --workspace --all-targets -- -D
+  warnings` clean on the fully combined tree (including the just-landed
+  `5f94397`); `layer_check.rs` reconfirmed green (3/3, part of the same
+  workspace test run — no new dependency was added, so this was never
+  expected to move).
+- **No render/pixel evidence this run, stated honestly rather than
+  manufactured**: this is a `xenon-model`-only lookup structure with no
+  rendering-pipeline consumer yet (same honest posture the thirty-sixth
+  run's own `a:rPr`/`a:pPr` color/typeface fields are already on record
+  with) — nothing in this workspace resolves a `Ref<T>` (SPEC-01 §9's
+  own sketch, not itself implemented in this crate) or a mutation-op
+  target by id today, so there is no downstream behavior for a real-file
+  render comparison to demonstrate. The "real found file" proof for this
+  slice is the corpus-wide cross-check described above instead.
+- REQ: SPEC-01 §5.1 (DM-A1 step 5), §13 (DM-REQ-20(c)), §4.3 (DM-REQ-14,
+  the `BTreeMap`-vs-`HashMap` choice).
 
 ## Done (this iteration, 2026-07-29 thirty-eighth run — gradient
 ## placeholder-chain inheritance (`resolve_slide_gradient_fills_with_
@@ -5096,9 +5270,20 @@
    rendering itself is underway, not before. `a:bodyPr`'s `a:prstTxWarp`
    (SPEC-01's own table
    declares this row `U (declared A-row)` — a spec-declared gap, not an
-   open slice boundary); cxnSp/graphicFrame typing, and the arena/
-   ModelIndex (DM-REQ-20;
-   ObjectId registration currently lives only on the nodes). **DM-A2 post-lift
+   open slice boundary); cxnSp/graphicFrame typing. **Arena/ModelIndex
+   (DM-REQ-20), component (c) landed, thirty-ninth run**:
+   `xenon_model::index::ModelIndex`, id → `ShapeNode` lookup
+   (`BTreeMap<ObjectId, &ShapeNode>` — O(log n), not the spec's literal
+   O(1); see that run's own Done entry for why `HashMap` is not used
+   despite `ObjectId` deriving `Hash` for exactly this). Still open:
+   components (a) (reserve-by-estimate from part sizes) and (b)
+   (per-slide subgraph materialize/release) both need the shape tree
+   itself to be arena-backed storage — `ShapeTree` is still a plain
+   owned `Vec<ShapeNode>`, unchanged by this slice — a genuinely bigger
+   ticket that would also touch the same exhaustive-`ShapeNode`-match
+   collision shape `p:graphicFrame`/`p:cxnSp` typing already flagged;
+   paragraph/run identities are also not indexed yet (computed, not
+   stored, on `Paragraph`/`Run` — see that run's Done entry). **DM-A2 post-lift
    graph validation, partially landed, twenty-ninth run**: step 5
    (`p:ph@idx` duplicate diagnosis across a part's top-level shapes,
    `xenon_model::lift::check_duplicate_placeholder_idx`,

@@ -10,13 +10,20 @@
 //! SPEC-01 §5 / B.4), the sp/pic/grpSp + txBody + xfrm types (`tree`,
 //! SPEC-01 §17 subset), and the capture-driven per-part reader (`lift`,
 //! DM-A1). Still to come: the attribute-lift prop tables (rPr/pPr/
-//! bodyPr), cxnSp/graphicFrame, DM-A2 graph validation, the arena/
-//! ModelIndex, and the writer.
+//! bodyPr), cxnSp/graphicFrame, DM-A2 graph validation (partial: step 5
+//! landed, `lift::check_duplicate_placeholder_idx`), and the writer.
+//! `index` (`ModelIndex`) is a first, deliberately partial slice of the
+//! "arena/ModelIndex" line above: id → [`tree::ShapeNode`] lookup only
+//! (DM-REQ-20(c)) — see that module's own doc comment for what of
+//! DM-REQ-20 still is not attempted ((a) reserve-by-estimate, (b)
+//! per-slide materialize/release, both needing genuinely arena-backed
+//! tree storage this crate still does not have).
 #![forbid(unsafe_code)]
 
 pub mod capture;
 pub mod content_types;
 pub mod diag;
+pub mod index;
 pub mod lift;
 pub mod object_id;
 pub mod package;
