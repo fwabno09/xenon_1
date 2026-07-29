@@ -9,12 +9,14 @@
 //! already-loaded font, left-to-right only. No bidi, no line-breaking, no
 //! multi-run composition, no font fallback/substitution, no complex-script
 //! positioning beyond whatever rustybuzz's own default shaper plan already
-//! produces for the script it auto-detects from the text. Output stays in
-//! the font's own design units (whatever `unitsPerEm` its own `head`
-//! table declares) — mapping those into EMU is a separate, later
-//! resolution step, not this seam's concern (the same "stay in the
-//! source's own unit system until the one designated conversion site"
-//! discipline [`crate::math::round_emu`] enforces for geometry).
+//! produces for the script it auto-detects from the text. `Shaper::shape`
+//! itself leaves output in the font's own design units (whatever
+//! `unitsPerEm` its own `head` table declares) — [`advance_to_emu`] /
+//! [`ShapedGlyph::to_emu`] (SPEC-04 LR-A3 step 3, App K B.8) now provide
+//! that mapping into EMU as a sibling function, still following the same
+//! "stay in the source's own unit system until the one designated
+//! conversion site" discipline [`crate::math::round_emu`] enforces for
+//! geometry.
 //!
 //! **Not wired into any render entry point yet.** This module is proven
 //! at the library level only (see its own test module, using the
@@ -23,7 +25,11 @@
 //! `crate::presentation::slide_order` took before its own follow-up
 //! wiring run. Wiring shaped output into actual pixels needs a real,
 //! bundled production font first — a separate, still-open decision (see
-//! the intake note's own "Consequences" section), not assumed here.
+//! the intake note's own "Consequences" section), not assumed here. Even
+//! with EMU-space advances now available, LR-A3's remaining steps
+//! (itemization/BiDi, line breaking, justification, tab stops, vertical
+//! stacking — steps 1-2 and 4-7) are unimplemented; this module covers
+//! only step 3.
 
 use xenon_model::tree::FontFace;
 
@@ -115,6 +121,89 @@ pub fn resolve_font_bytes_stub(_typeface: &FontFace) -> Option<&'static [u8]> {
     None
 }
 
+/// One shaped glyph's advance/offset data converted from font-design
+/// units into integer EMU (SPEC-04 LR-A3 step 3 / App K B.8's formula) —
+/// the bridge between [`ShapedGlyph`]'s font-unit space and the
+/// EMU-everywhere discipline the rest of this engine holds to
+/// (ARCH-REQ-18; [`crate::math::round_emu`] the one rounding site).
+/// Still glyph-level unit conversion only: no cluster mapping, no line
+/// breaking, no positioning within a paragraph box (LR-A3 steps 4-7 —
+/// separate, larger tickets), and **not wired into any render entry
+/// point yet** — the same "primitive exists, not yet reachable" posture
+/// this module's own doc comment already applies to [`RustybuzzShaper`]
+/// itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapedGlyphEmu {
+    /// Carried through unchanged from the source [`ShapedGlyph`].
+    pub glyph_id: u32,
+    pub x_advance: i64,
+    pub y_advance: i64,
+    pub x_offset: i64,
+    pub y_offset: i64,
+}
+
+/// LR-A3 step 3's own formula: `advance_EMU = round_emu(advance_units *
+/// sz_centipt * 127 / upem)` — the spec's own "exact integer factor 127
+/// = 12700/100" folded straight into the numerator so `round_emu` stays
+/// the single rounding site (no separate `/100` step to round on its
+/// own). Despite the spec naming this specifically for *advances*, the
+/// formula is dimensionless unit conversion (font design units, at a
+/// given point size, into EMU) — this function is applied identically to
+/// [`ShapedGlyph`]'s offset fields too via [`ShapedGlyph::to_emu`], which
+/// live in the same font-unit space.
+///
+/// `sz_centipt` is hundredths of a point (`a:rPr@sz="4400"` -> `4400`,
+/// i.e. 44pt — SPEC-01 §16's own `RunProps::sz_centipt` field, same
+/// name). `upem` is the font's own `unitsPerEm` (from its `head` table,
+/// e.g. `rustybuzz::Face::units_per_em`, or
+/// `xenon_raster::glyph::font_summary`). `upem == 0` is not a valid font
+/// (OpenType requires 16..=16384) but is handled without panicking
+/// regardless (returns 0), the standing "never panic on adversarial/
+/// degenerate input" posture (REL-REQ-5) — `round_emu` itself would
+/// otherwise divide by zero.
+///
+/// **App K B.15's own worked example contains an arithmetic error,
+/// independently hand- and script-verified (recorded here and in
+/// `docs/PROGRESS.md`, flag (l), rather than silently transcribed — same
+/// posture as this crate's own `round_emu`'s documented B.46 deviation):**
+/// the appendix states the advance for glyph "Q" is 1187 units at
+/// `sz="4400"`, `upem=2048`, giving `round_emu(1187 * 4400 * 127 / 2048)
+/// = round_emu(663,258,100 / 2048) = round_emu(323,856.49...) = 323,856
+/// EMU`. The stated *inputs* actually multiply to `1187 * 4400 * 127 =
+/// 663,295,600`, not the appendix's own stated `663,258,100` (verified
+/// two independent ways: manual long multiplication and a standalone
+/// `perl -e` recomputation), and `663,295,600 / 2048 = 323,874.8046875`,
+/// which rounds half-away-from-zero to **323,875**, not 323,856. This
+/// function's own test below pins the arithmetically-correct 323,875
+/// value, not the appendix's stated one; App K's own B.8 recipe section
+/// repeats the same wrong "323856-EMU" figure elsewhere and would need
+/// the identical correction.
+#[must_use]
+pub fn advance_to_emu(advance_units: i64, sz_centipt: i64, upem: u16) -> i64 {
+    if upem == 0 {
+        return 0;
+    }
+    crate::math::round_emu(
+        i128::from(advance_units) * i128::from(sz_centipt) * 127,
+        i128::from(upem),
+    )
+}
+
+impl ShapedGlyph {
+    /// Convert this glyph's font-unit advance/offset fields to EMU via
+    /// [`advance_to_emu`], at the given run size and font `upem`.
+    #[must_use]
+    pub fn to_emu(&self, sz_centipt: i64, upem: u16) -> ShapedGlyphEmu {
+        ShapedGlyphEmu {
+            glyph_id: self.glyph_id,
+            x_advance: advance_to_emu(self.x_advance, sz_centipt, upem),
+            y_advance: advance_to_emu(self.y_advance, sz_centipt, upem),
+            x_offset: advance_to_emu(self.x_offset, sz_centipt, upem),
+            y_offset: advance_to_emu(self.y_offset, sz_centipt, upem),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -200,6 +289,91 @@ mod tests {
             ahem_run.glyphs[0].x_advance, tinos_run.glyphs[0].x_advance,
             "two structurally different real fonts must not shape 'A' to the same advance \
              width by coincidence -- if they do, something is reading only one font"
+        );
+    }
+
+    #[test]
+    fn advance_to_emu_matches_the_arithmetically_correct_b15_worked_example() {
+        // App K B.15's own worked example ("Q" glyph, upem=2048,
+        // sz="4400" i.e. 44pt) states round_emu(1187*4400*127/2048) =
+        // 323,856 EMU, but 1187*4400*127 = 663,295,600, not the
+        // appendix's own stated 663,258,100 -- see advance_to_emu's own
+        // doc comment for the full two-independent-method
+        // recomputation. This test pins the arithmetically correct
+        // value, 323,875, not the appendix's stated 323,856.
+        assert_eq!(advance_to_emu(1187, 4400, 2048), 323_875);
+    }
+
+    #[test]
+    fn advance_to_emu_upem_zero_returns_zero_not_a_panic() {
+        // REL-REQ-5: a degenerate/adversarial upem must never reach
+        // round_emu's own division-by-zero panic path.
+        assert_eq!(advance_to_emu(1000, 1800, 0), 0);
+        assert_eq!(advance_to_emu(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn advance_to_emu_is_symmetric_under_negation_of_the_advance() {
+        assert_eq!(
+            advance_to_emu(-1187, 4400, 2048),
+            -advance_to_emu(1187, 4400, 2048)
+        );
+    }
+
+    #[test]
+    fn advance_to_emu_real_shaped_ahem_glyph_matches_a_from_scratch_algebraic_check() {
+        // Ahem's defining property (already proven by this module's own
+        // shaping tests above): every glyph's x_advance equals the
+        // font's own units_per_em exactly. That makes advance_to_emu's
+        // formula simplify algebraically: round_emu(upem * sz_centipt *
+        // 127, upem) is an *exact* division (upem cancels) = sz_centipt
+        // * 127, with zero remainder -- true for any real upem value,
+        // not just this one. This gives a from-scratch, independent way
+        // to check the real end-to-end shaping -> EMU path without
+        // re-deriving the same round_emu call the function itself makes.
+        let shaper = RustybuzzShaper;
+        let run = shaper
+            .shape(font_test_data::AHEM, "A")
+            .expect("Ahem parses");
+        assert_eq!(run.glyphs.len(), 1);
+        let face = rustybuzz::Face::from_slice(font_test_data::AHEM, 0).expect("parses");
+        let upem = u16::try_from(face.units_per_em()).expect("a real font's upem fits u16");
+        assert_eq!(
+            run.glyphs[0].x_advance,
+            i64::from(upem),
+            "Ahem's own defining property"
+        );
+        let sz_centipt = 1800i64; // 18pt
+        let converted = run.glyphs[0].to_emu(sz_centipt, upem);
+        assert_eq!(
+            converted.x_advance,
+            sz_centipt * 127,
+            "advance_units == upem makes round_emu's own division exact (upem cancels), \
+             independent of round_emu's rounding behavior entirely"
+        );
+        assert_eq!(converted.glyph_id, run.glyphs[0].glyph_id);
+    }
+
+    #[test]
+    fn advance_to_emu_real_shaped_multi_glyph_ahem_run_all_convert_to_the_same_positive_emu() {
+        let shaper = RustybuzzShaper;
+        let run = shaper
+            .shape(font_test_data::AHEM, "AAA")
+            .expect("Ahem parses");
+        assert_eq!(run.glyphs.len(), 3);
+        let face = rustybuzz::Face::from_slice(font_test_data::AHEM, 0).expect("parses");
+        let upem = u16::try_from(face.units_per_em()).expect("a real font's upem fits u16");
+        let sz_centipt = 1800i64;
+        let emus: Vec<i64> = run
+            .glyphs
+            .iter()
+            .map(|g| g.to_emu(sz_centipt, upem).x_advance)
+            .collect();
+        assert!(emus[0] > 0);
+        assert!(
+            emus.iter().all(|&e| e == emus[0]),
+            "Ahem: every glyph is exactly one em wide, so every converted EMU advance \
+             must be identical too: {emus:?}"
         );
     }
 }

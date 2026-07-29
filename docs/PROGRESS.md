@@ -1268,9 +1268,64 @@
   `#[allow(clippy::too_many_arguments)]` was added rather than a larger
   context-struct refactor this narrow fix doesn't otherwise need);
   `layer_check.rs` reconfirmed green (no crate-layering edge crossed,
-  no new dependency).
+  no new dependency). **Fifty-second run**: SPEC-04 LR-A3 step 3 / App K
+  B.8's own font-unit-advance-to-EMU conversion now exists
+  (`xenon_layout::shape::{advance_to_emu, ShapedGlyph::to_emu,
+  ShapedGlyphEmu}`), the first slice of the text-shaping *pipeline*
+  itself built on top of the forty-ninth run's rustybuzz `Shaper` seam —
+  still glyph-level unit conversion only (no itemization, line-breaking,
+  or positioning: LR-A3 steps 1-2/4-7 remain open) and **not wired into
+  any render entry point**, same "primitive exists, not yet reachable"
+  posture the seam itself already carries, deliberately not blocked by
+  the still-open font-bundling decision (proven against `font-test-data`
+  fonts only, same dev-only corpus the shaping seam's own tests use).
+  **A genuine, independently-verified arithmetic error was found in App K
+  B.15's own worked example** (flag (l) below): the appendix's stated
+  `1187 * 4400 * 127 = 663,258,100` is wrong — the correct product is
+  `663,295,600` (verified two ways: manual long multiplication and a
+  standalone `perl -e` recomputation), which changes the worked example's
+  own final answer from the appendix's stated `323,856 EMU` to the
+  arithmetically correct `323,875 EMU`. Code follows the verified math
+  (this run's own test pins `323,875`), not the appendix's stated figure,
+  same precedent as flags (h)/(j)/(k).
 
 ## In flight
+- **Fifty-second run**: this run's own briefing named `crates/xenon-core/
+  src/theme.rs` as a live collision zone (~208/22 lines, independently
+  reconfirmed via a fresh `git diff --stat` at this run's own start,
+  matching the briefing's own approximate figure). Per the briefing's own
+  explicit instruction, this run avoided that file entirely and picked a
+  genuinely disjoint candidate from its own three-candidate list: the
+  text-shaping pipeline itself (`xenon-layout::shape`), building directly
+  on the forty-ninth run's just-landed rustybuzz `Shaper` seam — zero file
+  overlap by construction (a different crate, one file,
+  `crates/xenon-layout/src/shape.rs`, never touched by the collision
+  zone). Confirmed the font-bundling deferral did not block this specific
+  slice before starting: LR-A3 step 3's own EMU-conversion formula is pure
+  integer arithmetic over already-shaped glyph data and a font's own
+  `unitsPerEm`, provable entirely against the `font-test-data` dev corpus
+  the shaping seam's own tests already use, with no production font
+  decision implied. Partway through this run's own work (after its own
+  red-then-green cycle was complete, before it had committed anything),
+  `git status` on `theme.rs` came back clean and `git log` showed a new
+  commit, `9b13d91` ("core: resolve a:grpFill via the immediate parent
+  group's own direct fill") — the collision zone's own live work landing
+  independently, the same "wait, don't clobber, verify independently"
+  protocol this file has followed since the twenty-fifth run. Read it in
+  full and independently re-verified it (`git stash push -u` this run's
+  own single-file diff, `cargo test --workspace` against the bare
+  `9b13d91` tree: 480 passed/0 failed via two independent count methods —
+  the aggregate `test result:` sum and a raw `... ok`-line grep — both
+  matching that commit's own claimed "477 -> 480" exactly; `git stash pop`
+  restored this run's own work immediately after). Zero overlap, zero
+  reconciliation needed beyond that independent re-verification — this
+  run's own file was never touched by the other side, and vice versa; the
+  combined tree (see `## Status` above) was re-verified fresh
+  (build/test/fmt/clippy, 485/0, layer_check green) before this run's own
+  commit. The real CLI was also re-run post-merge as a sanity check
+  (`xenon render Test_Examples/pptx/poi_backgrounds.pptx --slide 4 -o
+  ...png`, 16812 bytes, visually inspected — gradients and shapes still
+  render correctly, no regression from the merged `grpFill` change).
 - **Fifty-first run**: `git status`/`git log --oneline -8` at the start
   showed `91b54e9` at HEAD (this session's own font-intake commit) with
   `crates/xenon-core::{presentation.rs, tests/presentation_order.rs}`
@@ -1685,6 +1740,123 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-29 fifty-second run — SPEC-04 LR-A3
+## step 3 / App K B.8's font-unit-advance-to-EMU conversion, the first
+## slice of the text-shaping *pipeline* itself built on the forty-ninth
+## run's rustybuzz `Shaper` seam; a genuine App K B.15 arithmetic error
+## found and flagged)
+
+- **Why this item**: this session's own briefing named the typed
+  `Presentation`/`Slide` object graph, arena-backed `ShapeTree`,
+  `p:clrMapOvr` fill/stroke wiring, and the text-shaping pipeline itself
+  as candidates, prioritizing collision-avoidance given `xenon-core::
+  theme.rs` was a live collision zone at this run's own start. The
+  `clrMapOvr` wiring item explicitly requires editing `theme.rs`
+  (ruled out for that reason alone); the object-graph/arena items live in
+  `xenon-model` but were judged bigger-than-one-iteration tickets on a
+  fresh look (same conclusion the thirty-ninth/forty-first runs' own
+  entries already recorded for the arena ticket). Text shaping was
+  reachable and disjoint: the forty-ninth run's own `xenon_layout::
+  shape::{Shaper, RustybuzzShaper}` scaffold shapes real glyphs but leaves
+  their advances in font-design units — SPEC-04 LR-A3 step 3 is the very
+  next, well-defined, independently-testable piece, and its own
+  App K B.15 worked example supplies a ready-made test vector (this
+  project's "worked-example arithmetic doubles as unit-test vectors"
+  convention). Confirmed before starting that the font-bundling deferral
+  (dep-intake-004's own explicit "separate, human-facing decision") does
+  not block this specific slice: the conversion formula only needs
+  already-shaped glyph data and a font's own `unitsPerEm`, both obtainable
+  from the `font-test-data` dev corpus the shaping seam's own tests
+  already depend on — no production font, no render-entry-point wiring
+  implied.
+- **What landed** (`crates/xenon-layout/src/shape.rs`, one file): a new
+  `ShapedGlyphEmu` struct (the [`ShapedGlyph`] fields, EMU-space); a new
+  `advance_to_emu(advance_units: i64, sz_centipt: i64, upem: u16) -> i64`
+  free function implementing the spec's own formula, `round_emu(
+  advance_units * sz_centipt * 127, upem)` — the "exact integer factor
+  127 = 12700/100" folded straight into the numerator so `crate::math::
+  round_emu` stays the single rounding site (ARCH-REQ-18); a new
+  `ShapedGlyph::to_emu(&self, sz_centipt, upem) -> ShapedGlyphEmu` method
+  applying the same conversion to all four glyph-metric fields
+  (`x_advance`/`y_advance`/`x_offset`/`y_offset` all live in the same
+  font-unit space, so the spec's advance-specific formula applies
+  identically to offsets too — stated explicitly in the doc comment
+  rather than left implicit). `upem == 0` (not a valid OpenType value,
+  16..=16384 required) returns 0 rather than reaching `round_emu`'s own
+  division-by-zero panic path, the standing REL-REQ-5 "never panic on
+  degenerate input" posture. Still glyph-level unit conversion only: no
+  cluster mapping, no line breaking, no positioning within a paragraph
+  box (LR-A3 steps 1-2 and 4-7 remain entirely open, a separate, much
+  larger ticket), and **not wired into any render entry point** — the
+  same "primitive exists, not yet reachable" posture the shaping seam
+  itself already carries.
+- **A genuine arithmetic error found in App K B.15's own worked example,
+  independently verified two ways, not silently transcribed** (flag (l)
+  below, same posture as this crate's own `round_emu`'s documented B.46
+  deviation and flags (j)/(k)): the appendix states the "Q" glyph's
+  advance is 1187 units at `sz="4400"` (44pt), `upem=2048`, giving
+  `round_emu(1187 * 4400 * 127 / 2048) = round_emu(663,258,100/2048) =
+  round_emu(323,856.49...) = 323,856 EMU`. Recomputing the stated inputs'
+  own product by hand (long multiplication: 1187*4400=5,222,800;
+  5,222,800*127=663,295,600) and independently via a standalone `perl -e`
+  script gave the same result both times: **663,295,600**, not the
+  appendix's own stated `663,258,100` — a genuine transcription slip in
+  the appendix, not a formula misunderstanding (the appendix's own
+  division-and-round *of its stated, wrong numerator* is internally
+  self-consistent: `663,258,100/2048 = 323,856.49...`, which does round to
+  323,856). Using the arithmetically correct numerator instead,
+  `663,295,600/2048 = 323,874.8046875`, which rounds half-away-from-zero
+  to **323,875**, not 323,856 — a 19-EMU difference. This function's own
+  test pins 323,875, the verified-correct value, not the appendix's
+  stated one; App K's own B.8 recipe narrative repeats the identical wrong
+  "323856-EMU" figure elsewhere and would need the same correction.
+  Recorded as flag (l) in `## Blockers / flags for humans` below, a
+  registry-disciplined spec fix, not a code-side improvisation.
+- **Tests** (`crates/xenon-layout/src/shape.rs`'s own inline module, 5
+  new): `advance_to_emu_matches_the_arithmetically_correct_b15_worked_
+  example` pins the corrected 323,875 EMU value directly;
+  `advance_to_emu_upem_zero_returns_zero_not_a_panic`;
+  `advance_to_emu_is_symmetric_under_negation_of_the_advance`; a
+  from-scratch **algebraic** cross-check,
+  `advance_to_emu_real_shaped_ahem_glyph_matches_a_from_scratch_algebraic_
+  check`, exploiting Ahem's own defining property (every glyph's
+  `x_advance` equals the font's `units_per_em` exactly, already proven by
+  this module's own pre-existing shaping tests) — when `advance_units ==
+  upem`, the formula's own division becomes *exact* (`upem` cancels
+  algebraically: `round_emu(upem * sz_centipt * 127, upem) = sz_centipt *
+  127` with zero remainder, true for *any* real `upem` value, not just
+  this one), giving an independent check of the real end-to-end
+  shape-then-convert path without re-deriving the same `round_emu` call
+  the function itself makes; a multi-glyph real-shaping test
+  (`"AAA"` against Ahem) confirming every converted glyph advance is
+  identical and strictly positive. **Red-then-green, genuinely run, not
+  just described**: temporarily dropped the formula's own `* 127` factor
+  (a real, plausible mistake — the kind of thing this exact check exists
+  to catch) via a scripted `sed` edit, reran `cargo test -p xenon-layout
+  --lib shape::` — 2 of 9 tests failed for the exact predicted reason
+  (`left: 2550, right: 323875` and `left: 1800, right: 228600`, both
+  missing the `*127` scale factor exactly), then restored the correct
+  formula and reconfirmed all 9 green.
+- **Verification**: `cargo build --workspace` clean. `cargo test
+  --workspace`: 480 -> **485** passed (5 new tests, all in
+  `xenon-layout`), 0 failed — counted two independent ways (the aggregate
+  `test result: ok. N passed` sum across every test binary, and a raw
+  `grep -c '\.\.\. ok$'` line count), both agreeing exactly; 0 `SKIPPED`
+  lines (the real `Test_Examples/` corpus is present on this machine, so
+  every corpus-gated test genuinely executed rather than skipping).
+  `cargo fmt --check` clean (one real formatting fix applied via `cargo
+  fmt` itself before the final check, not hand-formatted); `cargo clippy
+  --workspace --all-targets -- -D warnings` clean; `layer_check.rs`
+  reconfirmed green (`layer_dag_matches_arch_req_1` passed — no
+  crate-layering edge crossed: `xenon-layout` gained no new dependency,
+  this slice is pure logic added to a file already inside the crate).
+  The real CLI was also re-run post-merge (see the concurrency note
+  above) as a non-regression sanity check on the concurrently-landed
+  `a:grpFill` change, since this run's own change is not itself
+  rendering-affecting (not wired into any entry point yet).
+- REQ: SPEC-04 LR-A3 step 3 / LR-REQ-6 / LR-REQ-15 (amended), App K B.8,
+  App K B.15 (worked example, flag (l)).
 
 ## Done (this iteration, 2026-07-29 fifty-first run — `a:grpFill`
 ## resolves for real: a shape with a direct `<a:grpFill/>` now paints
@@ -8088,7 +8260,26 @@
       3). A registry-disciplined spec edit should reconcile both
       contradictions; until then, code follows the v1.9 matrix, same
       precedent as flags (h)/(j).
-  (a)–(c), (e)–(k) remain open.
+  (l) **App K B.15's own worked example ("Q" glyph advance -> EMU) has an
+      arithmetic error** (2026-07-29, fifty-second run): the appendix
+      states `1187 * 4400 * 127 = 663,258,100`, giving `round_emu(
+      663,258,100/2048) = 323,856 EMU`. Independently verified two ways
+      (manual long multiplication; a standalone `perl -e` recomputation)
+      that the stated inputs actually multiply to `663,295,600`, not
+      `663,258,100` — the appendix's own division-and-round *of its own
+      stated (wrong) numerator* is internally self-consistent
+      (663,258,100/2048 does round to 323,856), so this is a transcription
+      slip in the numerator itself, not a formula misunderstanding or a
+      different intended rounding. The arithmetically correct answer is
+      `663,295,600/2048 = 323,874.8046875`, rounding half-away-from-zero to
+      **323,875 EMU**, not 323,856 (a 19-EMU difference). `crates/
+      xenon-layout/src/shape.rs`'s `advance_to_emu` function and its own
+      test pin the verified-correct 323,875 value; App K's own B.8 recipe
+      narrative repeats the identical wrong "323856-EMU" figure elsewhere
+      and needs the same correction. A registry-disciplined spec edit
+      should correct both occurrences; until then, code follows the
+      verified math, same precedent as flags (h)/(j)/(k).
+  (a)–(c), (e)–(l) remain open.
 - **CI has never run** — no runner locally; needs a GitHub remote + first
   push (human action).
 - **libFuzzer targets (fuzz_zip/fuzz_xml) pending sanction**: cargo-fuzz +
