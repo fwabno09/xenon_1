@@ -467,36 +467,40 @@ pub fn resolve_slide_scene_with_theme(
     let background =
         resolve_slide_background(tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme);
 
-    // Direct properties only, same posture as `styles` -- reuses the
-    // already-computed total-with-defaults `clr_map`/`scheme` above
-    // (an unresolvable theme/master degrades to no gradients resolved,
-    // same as `fills`' own best-effort posture, not an error).
-    let gradients: Vec<(ObjectId, LinearGradient)> =
-        resolve_slide_gradient_fills(&lifted.tree, &clr_map, &scheme)
-            .into_iter()
-            .map(|(id, grad)| {
-                let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
-                let stops = dense
-                    .into_iter()
-                    .map(|s| GradientStop {
-                        pos: s.pos,
-                        color: Rgba8 {
-                            r: s.color.r,
-                            g: s.color.g,
-                            b: s.color.b,
-                            a: s.color.a,
-                        },
-                    })
-                    .collect();
-                (
-                    id,
-                    LinearGradient {
-                        stops,
-                        angle_60000ths: grad.angle_60000ths,
+    // Direct a:gradFill or a p:style/a:fillRef pointing at a gradFill
+    // style-list slot; reuses the already-computed total-with-defaults
+    // `clr_map`/`scheme` above, but genuinely needs a real theme tree for
+    // the style-ref half (unlike `clr_map`/`scheme`, `theme_raw` has no
+    // meaningful empty default to fall back to) -- an unresolvable theme
+    // degrades to no gradients resolved, same as `fills`' own
+    // best-effort posture, not an error.
+    let gradients: Vec<(ObjectId, LinearGradient)> = theme_raw
+        .map(|theme_tree| resolve_slide_gradient_fills(&lifted.tree, theme_tree, &clr_map, &scheme))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, grad)| {
+            let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
+            let stops = dense
+                .into_iter()
+                .map(|s| GradientStop {
+                    pos: s.pos,
+                    color: Rgba8 {
+                        r: s.color.r,
+                        g: s.color.g,
+                        b: s.color.b,
+                        a: s.color.a,
                     },
-                )
-            })
-            .collect();
+                })
+                .collect();
+            (
+                id,
+                LinearGradient {
+                    stops,
+                    angle_60000ths: grad.angle_60000ths,
+                },
+            )
+        })
+        .collect();
 
     Ok(SlideSceneWithFills {
         scene,

@@ -651,12 +651,56 @@ pub fn resolve_shape_fill_full(
     if let Some(c) = resolve_shape_fill(sp_pr_bag, clr_map, scheme) {
         return Some(c);
     }
+    if shape_has_any_direct_fill(sp_pr_bag) {
+        // A direct a:gradFill/a:blipFill/a:pattFill/a:noFill (some kind
+        // this function doesn't itself resolve a color from) is still a
+        // real, authored EG_FillProperties choice -- ECMA's own
+        // precedence is "direct properties win", not "the specific
+        // *solid*-fill direct property wins", so p:style/a:fillRef must
+        // not be consulted at all here, same as if this function's own
+        // solid read had succeeded.
+        return None;
+    }
     let style_ref = shape_style_fill_ref(shape_bag)?;
     let entry_ops = fill_style_slot_phclr_ops(theme_tree, style_ref.idx)?;
     let rgb = resolve_fill_color_ref(&style_ref.fill.base, clr_map, scheme)?;
     let mut ops = style_ref.fill.transforms;
     ops.extend(entry_ops);
     Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops))
+}
+
+/// Whether `sp_pr_bag` has **any** direct `EG_FillProperties` child of
+/// its own (`a:noFill`/`a:solidFill`/`a:gradFill`/`a:blipFill`/
+/// `a:pattFill`/`a:grpFill` -- ECMA's full choice group) -- used by
+/// [`resolve_shape_fill_full`] and [`resolve_shape_gradient_fill_full`]
+/// to decide whether `p:style/a:fillRef` should be consulted at all: per
+/// ECMA's own precedence, the presence of *any* direct fill element,
+/// even one this engine doesn't itself resolve a color from (e.g. a
+/// picture/pattern fill), means the shape's fill is fully determined by
+/// its own direct properties -- the style-matrix reference must not be
+/// consulted, regardless of which specific kind was authored. A real
+/// bug this exact check fixes: a shape with a direct `a:solidFill` *and*
+/// a `p:style/a:fillRef` pointing at a `gradFill` style-list slot
+/// (`poi_54542_cropped_bitmap.pptx` slide1's "Rectangle 5" -- `fillRef
+/// idx="3"` there is a real gradient slot in that file's own theme) must
+/// render its own solid color, not a phantom style-ref gradient; without
+/// this check, [`resolve_shape_gradient_fill_full`]'s own `shape_grad_
+/// fill` probe (which looks specifically for `a:gradFill`, not any
+/// fill kind) would find no *direct gradient* and incorrectly fall
+/// through to the style-ref gradient instead.
+fn shape_has_any_direct_fill(sp_pr_bag: &UnknownBag) -> bool {
+    const FILL_KINDS: [&[u8]; 6] = [
+        b"noFill",
+        b"solidFill",
+        b"gradFill",
+        b"blipFill",
+        b"pattFill",
+        b"grpFill",
+    ];
+    sp_pr_bag
+        .entries()
+        .iter()
+        .any(|e| element_local_name(&e.bytes).is_some_and(|n| FILL_KINDS.contains(&n)))
 }
 
 // --------------------------------------------------------------- line color
@@ -1472,7 +1516,22 @@ pub fn shape_grad_fill(sp_pr_bag: &UnknownBag) -> Option<GradientFill> {
         .find(|e| element_local_name(&e.bytes) == Some(b"gradFill".as_slice()))
         .map(|e| e.bytes.as_slice())?;
     let text = std::str::from_utf8(grad_bytes).ok()?;
+    let (stops, angle_60000ths) = parse_gs_lst_and_lin(text)?;
+    Some(GradientFill {
+        stops,
+        angle_60000ths,
+    })
+}
 
+/// Shared by [`shape_grad_fill`] (a shape's own `p:spPr/a:gradFill` span)
+/// and [`grad_style_entry_stops_and_angle`] (a theme `a:fillStyleLst`
+/// entry's own span) -- both are `<a:gradFill>...<a:gsLst>...</a:gsLst>
+/// <a:lin ang="..."/>...</a:gradFill>`-shaped, so the "walk every `a:gs`
+/// child, then find `a:lin@ang`" scan is identical either way; only
+/// *where* the source span comes from differs. `None` under the same
+/// conditions [`shape_grad_fill`]'s own doc comment states (fewer than
+/// two parseable stops, or `a:path` instead of `a:lin`).
+fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
     let gs_lst_start = find_tag_start(text, "gsLst")?;
     let gs_lst_end = find_tag_close(text, gs_lst_start, "gsLst")?;
     let mut rest = &text[gs_lst_start..gs_lst_end];
@@ -1493,14 +1552,11 @@ pub fn shape_grad_fill(sp_pr_bag: &UnknownBag) -> Option<GradientFill> {
         return None;
     }
 
-    let lin_start = find_tag_start(text, "lin")?; // a:path: out of scope, see doc comment
+    let lin_start = find_tag_start(text, "lin")?; // a:path: out of scope, see doc comments
     let angle_60000ths: i64 = extract_own_attr(text, lin_start, "ang")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    Some(GradientFill {
-        stops,
-        angle_60000ths,
-    })
+    Some((stops, angle_60000ths))
 }
 
 /// Fully resolve a shape's `a:gradFill` ([`shape_grad_fill`]): every
@@ -1550,25 +1606,141 @@ pub struct ResolvedGradient {
     pub angle_60000ths: i64,
 }
 
-/// Every shape's (id, resolved gradient) pair in `tree` that resolves a
-/// direct `p:spPr/a:gradFill` ([`resolve_shape_gradient_fill`]) --
-/// [`resolve_slide_fills`]'s gradient-category sibling, same recursive
+/// [`find_phclr_solid_node_in_list`]'s gradient-category counterpart:
+/// `a:fillStyleLst`'s `one_based_idx`-th entry, but only when that entry
+/// is a `gradFill` (not `solidFill`) -- returns the *entry node itself*
+/// (not one color child, unlike the solid-fill lookup), since
+/// [`grad_style_entry_stops_and_angle`] needs the entry's whole span to
+/// scan its `a:gsLst`. `None` for `idx == 0`, an out-of-range idx, or an
+/// entry that isn't a `gradFill` (a `solidFill`/`blipFill`/`pattFill`/
+/// `noFill` slot referenced by a shape whose own direct fill is absent
+/// stays unresolved by this function -- [`fill_style_slot_phclr_ops`] is
+/// the solid-fill sibling that handles the `solidFill` case).
+fn find_grad_style_entry_node(theme_tree: &RawTree, one_based_idx: u32) -> Option<usize> {
+    if one_based_idx == 0 {
+        return None;
+    }
+    let list_node = find_first_by_local_name(theme_tree, theme_tree.root_index(), b"fillStyleLst")?;
+    let RawKind::Element { children, .. } = &theme_tree.node(list_node).kind else {
+        return None;
+    };
+    let element_children: Vec<usize> = children
+        .iter()
+        .copied()
+        .filter(|&c| matches!(theme_tree.node(c).kind, RawKind::Element { .. }))
+        .collect();
+    let &entry = element_children.get((one_based_idx - 1) as usize)?;
+    let RawKind::Element { name, .. } = &theme_tree.node(entry).kind else {
+        return None;
+    };
+    if local_tag(name) != b"gradFill" {
+        return None;
+    }
+    Some(entry)
+}
+
+/// A theme `a:fillStyleLst` gradient entry's own stop list + axis angle
+/// ([`parse_gs_lst_and_lin`] applied to the entry node's own raw span,
+/// found via [`find_grad_style_entry_node`]). Each stop's color is
+/// typically (but not necessarily -- ECMA's `a:gs` color child is any
+/// `EG_ColorChoice` member) `<a:schemeClr val="phClr"/>`, the
+/// placeholder [`resolve_shape_gradient_fill_full`] substitutes with the
+/// referencing `p:style/a:fillRef`'s own color.
+#[must_use]
+fn grad_style_entry_stops_and_angle(
+    theme_tree: &RawTree,
+    idx: u32,
+) -> Option<(Vec<GradientStop>, i64)> {
+    let entry_node = find_grad_style_entry_node(theme_tree, idx)?;
+    let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(entry_node).span)).ok()?;
+    parse_gs_lst_and_lin(text)
+}
+
+/// Fully resolve a shape's gradient fill: its own direct `p:spPr/
+/// a:gradFill` first ([`resolve_shape_gradient_fill`], direct properties
+/// always win), falling back to `p:style/a:fillRef` when the referenced
+/// style-matrix slot is a `gradFill` entry
+/// ([`grad_style_entry_stops_and_angle`]) -- [`resolve_shape_fill_full`]'s
+/// gradient-category sibling, same composition: for each of the entry's
+/// own stops whose color is the `phClr` placeholder, the `fillRef`'s own
+/// base color + transform ops substitute in, with the entry's own ops on
+/// that stop applied *after* (composed, not replaced) -- a stop whose
+/// own color is **not** `phClr` (a literal/scheme color the entry
+/// authored directly on that one stop, schema-legal though rare in
+/// practice) resolves on its own, the `fillRef`'s color never applying
+/// to it. The style-ref path is skipped entirely (not just "no direct
+/// gradient") when the shape has *any other* direct fill of its own
+/// ([`shape_has_any_direct_fill`] -- a direct `a:solidFill` still fully
+/// determines the shape's fill even though it isn't a gradient). `None`
+/// if neither the direct nor style-ref path resolves, or any stop's base
+/// color fails to resolve.
+#[must_use]
+pub fn resolve_shape_gradient_fill_full(
+    shape_bag: &UnknownBag,
+    sp_pr_bag: &UnknownBag,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
+    if let Some(g) = resolve_shape_gradient_fill(sp_pr_bag, clr_map, scheme) {
+        return Some(g);
+    }
+    if shape_has_any_direct_fill(sp_pr_bag) {
+        // See shape_has_any_direct_fill's own doc comment: a direct
+        // a:solidFill/a:blipFill/a:pattFill/a:noFill still fully
+        // determines this shape's fill -- p:style/a:fillRef must not be
+        // consulted, even though it happens to point at a gradFill slot.
+        return None;
+    }
+    let style_ref = shape_style_fill_ref(shape_bag)?;
+    let (raw_stops, angle_60000ths) = grad_style_entry_stops_and_angle(theme_tree, style_ref.idx)?;
+    let mut stops: Vec<ResolvedGradientStop> = raw_stops
+        .iter()
+        .map(|s| {
+            let is_phclr = matches!(&s.fill.base, FillColorRef::Scheme(name) if name == "phClr");
+            let (base, own_ops) = if is_phclr {
+                (&style_ref.fill.base, style_ref.fill.transforms.as_slice())
+            } else {
+                (&s.fill.base, [].as_slice())
+            };
+            let rgb = resolve_fill_color_ref(base, clr_map, scheme)?;
+            let mut ops = own_ops.to_vec();
+            ops.extend(s.fill.transforms.iter().copied());
+            Some(ResolvedGradientStop {
+                pos: s.pos,
+                color: apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    stops.sort_by_key(|s| s.pos);
+    Some(ResolvedGradient {
+        stops,
+        angle_60000ths,
+    })
+}
+
+/// Every shape's (id, resolved gradient) pair in `tree` that resolves
+/// either a direct `p:spPr/a:gradFill` or a `p:style/a:fillRef` pointing
+/// at a `gradFill` style-list slot ([`resolve_shape_gradient_fill_full`])
+/// -- [`resolve_slide_fills`]'s gradient-category sibling, same recursive
 /// group-descent shape. A shape never appears in both this table and
 /// `resolve_slide_fills`'s own (the `EG_FillProperties` choice group
 /// guarantees at most one fill kind per shape).
 #[must_use]
 pub fn resolve_slide_gradient_fills(
     tree: &ShapeTree,
+    theme_tree: &RawTree,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<(xenon_model::object_id::ObjectId, ResolvedGradient)> {
     let mut out = Vec::new();
-    collect_gradient_fills(&tree.shapes, clr_map, scheme, &mut out);
+    collect_gradient_fills(&tree.shapes, theme_tree, clr_map, scheme, &mut out);
     out
 }
 
 fn collect_gradient_fills(
     nodes: &[ShapeNode],
+    theme_tree: &RawTree,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedGradient)>,
@@ -1577,13 +1749,20 @@ fn collect_gradient_fills(
         match node {
             ShapeNode::Shape(s) => {
                 if let Some(sp_pr) = &s.sp_pr {
-                    if let Some(grad) = resolve_shape_gradient_fill(&sp_pr.unknown, clr_map, scheme)
-                    {
+                    if let Some(grad) = resolve_shape_gradient_fill_full(
+                        &s.unknown,
+                        &sp_pr.unknown,
+                        theme_tree,
+                        clr_map,
+                        scheme,
+                    ) {
                         out.push((s.id, grad));
                     }
                 }
             }
-            ShapeNode::Group(g) => collect_gradient_fills(&g.children, clr_map, scheme, out),
+            ShapeNode::Group(g) => {
+                collect_gradient_fills(&g.children, theme_tree, clr_map, scheme, out);
+            }
             ShapeNode::Picture(_) => {}
         }
     }
@@ -2734,7 +2913,8 @@ mod tests {
         });
         let tree = tree_of_shapes(vec![gradient_shape, solid_shape]);
 
-        let grads = resolve_slide_gradient_fills(&tree, &map, &scheme);
+        let theme = fmt_scheme_theme_tree();
+        let grads = resolve_slide_gradient_fills(&tree, &theme, &map, &scheme);
         assert_eq!(
             grads.len(),
             1,
@@ -2818,6 +2998,254 @@ mod tests {
     </a:fmtScheme>
   </a:themeElements>
 </a:theme>"#;
+
+    /// A theme whose `fillStyleLst` mirrors Office's own real default
+    /// theme structure (hand-verified against `poi_backgrounds.pptx`'s
+    /// actual `theme1.xml`, App K/App G's own style-matrix convention):
+    /// slot 1 solid/phClr, slot 2 a realistic 3-stop gradient (all
+    /// phClr, tint+satMod ops, `ang=16200000`/`scaled="1"`), slot 3 a
+    /// gradient with one stop's own literal (non-`phClr`) color mixed in
+    /// -- the schema-legal-but-rare case
+    /// [`resolve_shape_gradient_fill_full`]'s own doc comment names.
+    fn grad_style_theme_tree() -> RawTree {
+        const GRAD_STYLE_THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fmtScheme name="t">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:gradFill rotWithShape="1"><a:gsLst>
+          <a:gs pos="0"><a:schemeClr val="phClr"><a:tint val="50000"/><a:satMod val="300000"/></a:schemeClr></a:gs>
+          <a:gs pos="35000"><a:schemeClr val="phClr"><a:tint val="37000"/><a:satMod val="300000"/></a:schemeClr></a:gs>
+          <a:gs pos="100000"><a:schemeClr val="phClr"><a:tint val="15000"/><a:satMod val="350000"/></a:schemeClr></a:gs>
+        </a:gsLst><a:lin ang="16200000" scaled="1"/></a:gradFill>
+        <a:gradFill><a:gsLst>
+          <a:gs pos="0"><a:srgbClr val="336699"/></a:gs>
+          <a:gs pos="100000"><a:schemeClr val="phClr"/></a:gs>
+        </a:gsLst><a:lin ang="0"/></a:gradFill>
+      </a:fillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>"#;
+        RawTree::parse(GRAD_STYLE_THEME, &XmlLimits::default()).expect("parses")
+    }
+
+    #[test]
+    fn find_grad_style_entry_node_none_for_a_solid_slot_or_out_of_range() {
+        let theme = grad_style_theme_tree();
+        assert_eq!(find_grad_style_entry_node(&theme, 0), None);
+        assert_eq!(
+            find_grad_style_entry_node(&theme, 1),
+            None,
+            "slot 1 is solidFill"
+        );
+        assert!(
+            find_grad_style_entry_node(&theme, 2).is_some(),
+            "slot 2 is gradFill"
+        );
+        assert_eq!(find_grad_style_entry_node(&theme, 99), None);
+    }
+
+    #[test]
+    fn grad_style_entry_stops_and_angle_reads_a_real_three_stop_office_default_entry() {
+        let theme = grad_style_theme_tree();
+        let (stops, angle) = grad_style_entry_stops_and_angle(&theme, 2).expect("slot 2 resolves");
+        assert_eq!(angle, 16_200_000);
+        assert_eq!(stops.len(), 3);
+        assert_eq!(stops[1].pos, 35_000);
+        assert_eq!(
+            stops[2].fill.transforms,
+            vec![
+                ColorTransformOp::Tint(15_000),
+                ColorTransformOp::SatMod(350_000)
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_shape_gradient_fill_full_substitutes_phclr_and_composes_ops_from_a_style_ref() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4
+        let theme = grad_style_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let grad =
+            resolve_shape_gradient_fill_full(&shape_bag, &UnknownBag::new(), &theme, &map, &scheme)
+                .expect("resolves via the style-ref path (no direct a:gradFill present)");
+        assert_eq!(grad.angle_60000ths, 16_200_000);
+        assert_eq!(grad.stops.len(), 3);
+        // Cross-check the first stop (phClr + tint 50000 + satMod 300000
+        // on accent1/4472C4) against the pure math function directly, the
+        // same "exercised end-to-end through the raw-XML path, pinned
+        // against the pure function" posture other composition tests in
+        // this module already use.
+        let expected = apply_color_transforms(
+            (0x44, 0x72, 0xC4),
+            &[
+                ColorTransformOp::Tint(50_000),
+                ColorTransformOp::SatMod(300_000),
+            ],
+        );
+        assert_eq!(grad.stops[0].color, expected);
+    }
+
+    #[test]
+    fn resolve_shape_gradient_fill_full_prefers_a_direct_gradfill_over_the_style_ref() {
+        let (scheme, map) = scheme_and_map();
+        let theme = grad_style_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let sp_pr_bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        let grad = resolve_shape_gradient_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme)
+            .expect("resolves via the direct path");
+        assert_eq!(
+            grad.stops.len(),
+            2,
+            "the direct 2-stop gradFill, not the style-ref's 3-stop entry"
+        );
+        assert_eq!(
+            (
+                grad.stops[0].color.r,
+                grad.stops[0].color.g,
+                grad.stops[0].color.b
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn resolve_shape_gradient_fill_full_a_non_phclr_stop_ignores_the_fillrefs_own_color() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4
+        let theme = grad_style_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let grad =
+            resolve_shape_gradient_fill_full(&shape_bag, &UnknownBag::new(), &theme, &map, &scheme)
+                .expect("resolves via the style-ref path");
+        // Slot 3's own stop 0 is a literal <a:srgbClr val="336699"/>, not
+        // phClr -- the fillRef's own accent1 must not apply to it.
+        assert_eq!(
+            (
+                grad.stops[0].color.r,
+                grad.stops[0].color.g,
+                grad.stops[0].color.b
+            ),
+            (0x33, 0x66, 0x99)
+        );
+        // Stop 1 IS phClr, so it substitutes accent1 (no ops on either
+        // side).
+        assert_eq!(
+            (
+                grad.stops[1].color.r,
+                grad.stops[1].color.g,
+                grad.stops[1].color.b
+            ),
+            (0x44, 0x72, 0xC4)
+        );
+    }
+
+    #[test]
+    fn resolve_shape_gradient_fill_full_none_when_neither_direct_nor_style_ref_resolves() {
+        let (scheme, map) = scheme_and_map();
+        let theme = grad_style_theme_tree();
+        assert_eq!(
+            resolve_shape_gradient_fill_full(
+                &UnknownBag::new(),
+                &UnknownBag::new(),
+                &theme,
+                &map,
+                &scheme
+            ),
+            None
+        );
+        // fillRef idx=1 points at a solidFill slot, not gradFill.
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        assert_eq!(
+            resolve_shape_gradient_fill_full(&shape_bag, &UnknownBag::new(), &theme, &map, &scheme),
+            None
+        );
+    }
+
+    /// Real-file-caught regression: `poi_54542_cropped_bitmap.pptx`
+    /// slide1's "Rectangle 5" has a direct `<a:solidFill><a:srgbClr
+    /// val="3333CC"/></a:solidFill>` on its own `p:spPr` *and* a
+    /// `<p:style><a:fillRef idx="3">...` whose slot 3, in that file's own
+    /// real theme, is a genuine `a:gradFill` entry. Per ECMA's own
+    /// precedence ("direct properties win"), this shape must render its
+    /// own direct solid, never the style-ref's gradient -- before the
+    /// `shape_has_any_direct_fill` guard, `resolve_shape_gradient_fill_
+    /// full`'s own `shape_grad_fill` probe found no *direct gradient*
+    /// specifically (the shape has a solid, not a gradient) and
+    /// incorrectly fell through to the style-ref path anyway.
+    #[test]
+    fn resolve_shape_gradient_fill_full_none_when_the_shape_has_a_direct_solid_fill_instead() {
+        let (scheme, map) = scheme_and_map();
+        let theme = grad_style_theme_tree(); // slot 2 is a real gradFill entry
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let sp_pr_bag = bag_with(br#"<a:solidFill><a:srgbClr val="3333CC"/></a:solidFill>"#);
+        assert_eq!(
+            resolve_shape_gradient_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme),
+            None,
+            "a direct a:solidFill must suppress the style-ref gradient entirely, not just \
+             the style-ref's own idx==0 case"
+        );
+    }
+
+    /// The symmetric fix on the *solid*-resolution side: a shape with a
+    /// direct `a:gradFill` (not `a:solidFill`) and a `p:style/a:fillRef`
+    /// pointing at a *solid* style-list slot must resolve no solid color
+    /// at all here (its real fill is the gradient,
+    /// `resolve_shape_gradient_fill_full`'s job, not this function's).
+    #[test]
+    fn resolve_shape_fill_full_none_when_the_shape_has_a_direct_gradient_fill_instead() {
+        let (scheme, map) = scheme_and_map();
+        let theme = grad_style_theme_tree(); // slot 1 is solidFill/phClr
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let sp_pr_bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            resolve_shape_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme),
+            None,
+            "a direct a:gradFill must suppress the style-ref solid entirely"
+        );
+    }
 
     #[test]
     fn fill_style_slot_is_phclr_solid_true_for_a_plain_phclr_entry() {

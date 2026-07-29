@@ -235,6 +235,48 @@
   vertical-top-to-bottom worked-example angle), rendered through the
   actual CLI and visually confirmed as a clean, smooth dark-blue-to-white
   transition (three gradient shapes visible on that one slide).
+  **Thirty-fifth run**: a shape's gradient now also resolves through
+  `p:style/a:fillRef` pointing at a `gradFill` `a:fillStyleLst` slot
+  (`crate::theme::resolve_shape_gradient_fill_full`, the gradient
+  category's own `resolve_shape_fill_full` sibling) — the same `phClr`-
+  substitution + per-stop-ops composition shapes' solid fills already use,
+  now extended to a whole *stop list* rather than one color. This closes
+  the "style-ref later" half of the thirty-second run's own deliberately
+  narrow scope, and is real-world-significant: Office's own default theme
+  ships two `gradFill` `fillStyleLst` slots (its built-in "Shape Styles"
+  gallery), so any shape using an out-of-the-box style with no fill
+  customization of its own resolves via exactly this path — a corpus-wide
+  scan went from 6 gradient-shape hits (direct-only) to 52 once style-ref
+  resolution landed. **A real, correctness-affecting bug was found and
+  fixed while building this, not just a new capability added**: the
+  thirty-second run's own `resolve_shape_gradient_fill_full` (and, it
+  turns out, the *pre-existing* `resolve_shape_fill_full` for solid
+  fills) fell through to `p:style/a:fillRef` whenever a shape's *own
+  specific* fill kind wasn't found — checking "no direct gradFill" (for
+  the gradient path) or "no direct solidFill" (for the solid path)
+  instead of "no direct fill *of any EG_FillProperties kind at all*". A
+  shape with a direct `a:solidFill` and a `fillRef` that happens to
+  reference a `gradFill` slot would incorrectly resolve a phantom
+  gradient instead of its own real solid color — caught on a real found
+  file, `poi_54542_cropped_bitmap.pptx` slide1's "Rectangle 5" and five
+  sibling rectangles, each with exactly this direct-solid-plus-gradient-
+  style-ref combination (`fillRef idx="3"`, a real gradient slot in that
+  file's own theme). Fixed with a new `shape_has_any_direct_fill` guard
+  (checks for any of `a:noFill`/`a:solidFill`/`a:gradFill`/`a:blipFill`/
+  `a:pattFill`/`a:grpFill` as a direct `p:spPr` child) applied
+  symmetrically to *both* `resolve_shape_fill_full` and
+  `resolve_shape_gradient_fill_full` — the solid-fill function had
+  carried this latent bug since long before gradients existed, dormant
+  because nothing previously exercised the "direct gradFill + fillRef
+  pointing at a solid slot" combination visibly. Re-rendered
+  `poi_54542_cropped_bitmap.pptx` through the actual CLI before and after
+  the fix: all six rectangles now paint their correct flat `3333CC` blue
+  instead of a style-ref gradient. Proven on a second real found file for
+  the *positive* case: `python-pptx_test_slides.pptx` slide1's "Rounded
+  Rectangle 11"/"12" (no direct fill of any kind, `fillRef idx="3"` ->
+  a real 3-stop `gradFill` slot with `shade`/`satMod` ops on `phClr`,
+  `ang=16200000`), rendered through the CLI and visually confirmed as a
+  clean blue-to-darker-blue gradient.
   **Thirty-third run** (`xenon-model` only, no rendering-track change):
   SPEC-01 §16's `a:pPr` and `a:bodyPr` attribute-lift tables land their
   own scalar-attribute subsets, the natural continuation of the thirty-
@@ -502,7 +544,27 @@
   capture logic; the helper fix (now including each new field's own
   `ChildRef` in the reconstruction) was then restored and reverified
   green. `cargo fmt --check` and `cargo clippy --workspace --all-targets
-  -- -D warnings` both clean on the fully combined tree.
+  -- -D warnings` both clean on the fully combined tree. **Thirty-fifth
+  run**: `cargo test --workspace` — **397 passed / 0 failed** (up from
+  388, +9 — none of this run's own edits touched `xenon-model`, so its
+  own 86 stays unaffected, reconfirmed unchanged), both a `grep "test
+  result:" | Select-String` sum-pipeline and a manual per-binary listing
+  agreeing. `xenon-core` `lib` **106** (up from 98, +8: `find_grad_style_
+  entry_node_none_for_a_solid_slot_or_out_of_range`, `grad_style_entry_
+  stops_and_angle_reads_a_real_three_stop_office_default_entry`,
+  `resolve_shape_gradient_fill_full_substitutes_phclr_and_composes_ops_
+  from_a_style_ref`, `resolve_shape_gradient_fill_full_prefers_a_direct_
+  gradfill_over_the_style_ref`, `resolve_shape_gradient_fill_full_a_non_
+  phclr_stop_ignores_the_fillrefs_own_color`, `resolve_shape_gradient_
+  fill_full_none_when_neither_direct_nor_style_ref_resolves`, plus the
+  two bugfix regression tests `resolve_shape_gradient_fill_full_none_
+  when_the_shape_has_a_direct_solid_fill_instead` and `resolve_shape_
+  fill_full_none_when_the_shape_has_a_direct_gradient_fill_instead`);
+  `xenon-core`'s `tests/render_e2e.rs` **29** (up from 28, +1:
+  `real_world_style_ref_gradient_resolves_through_the_phclr_slot_with_
+  composed_ops`); every other crate's own per-binary count unchanged.
+  `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D
+  warnings` both clean on the fully combined tree.
 
 ## In flight
 - **Resolved since the thirty-first run's own snapshot above**: the
@@ -535,6 +597,163 @@
   (repo root, never tracked) were written, run, and deleted before
   finishing, same disposal discipline the thirty-first/thirty-third
   runs' own scratch scans followed.
+- **Thirty-fifth run**: `git log --oneline -5`/`git status` at the start
+  showed `d65c595` at HEAD (the thirty-fourth run's own `a:bodyPr` commit)
+  with `crates/xenon-model/{src/lift.rs,src/tree.rs,tests/lift_p0.rs}`
+  dirty -- a live concurrent instance continuing the same `xenon-model`
+  W4 attribute-lift track, entirely disjoint from this run's own
+  `xenon-core`/rendering-track files, so no collision handling was
+  needed; this run's own `cargo build`/`test -p xenon-core` transiently
+  hit that instance's own in-progress compile errors twice mid-run
+  (`RunProps`/`ParaProps` missing-fields, `xenon-model` a dependency of
+  `xenon-core`) -- both resolved on their own within roughly a minute of
+  polling, the same "transient red from a live concurrent edit is not a
+  broken tree" pattern this file has documented working correctly many
+  times before. This run's own scratch scan example
+  (`scratch_gradref_scan.rs`) was written, run, and deleted before
+  finishing, same disposal discipline as every prior scratch scan.
+
+## Done (this iteration, 2026-07-29 thirty-fifth run — gradient style-ref
+## resolution (`p:style/a:fillRef` -> a `gradFill` `a:fillStyleLst`
+## slot), the thirty-second run's own deliberately deferred half; plus a
+## real correctness bug found and fixed in both the new gradient
+## style-ref path and the pre-existing solid-fill style-ref path)
+- **Collision-zone check, done first per this run's own briefing**: `git
+  status`/`git log --oneline -8` at the very start showed `d65c595` at
+  HEAD (the thirty-fourth run's own `a:bodyPr` commit) with a clean tree
+  apart from the usual pre-existing, non-colliding `xenon-model/examples/
+  validate_pptx.rs` + `gen_synthetic_pptx.ps1`. No live edit anywhere
+  this run's own target files needed at that moment (a separate
+  `xenon-model` instance's work appeared mid-run, see the concurrency
+  note below, but never touched this run's own `xenon-core` files).
+- **Target selection**: per this run's own prior handoff, the thirty-
+  second run's own gradient-fill work deliberately deferred three items
+  in priority order -- `a:path` radial/rectangular/shape gradients,
+  `p:style/a:fillRef` pointing at a gradient style-list slot, and
+  `a:pattFill` pattern fills. Considered `a:path` first (radial gradients
+  are explicitly named in spec05.tex's own Paint-type table,
+  `Solid | LinearGrad | RadialGrad | Pattern`), but that table entry is
+  the *only* mention of radial gradients anywhere in `specs/*.tex`
+  (confirmed by grep) -- no worked example, no `fillToRect`/`tileRect`
+  semantics, nothing to anchor an honest implementation against, unlike
+  `a:lin`'s own detailed worked example the direct-linear-gradient slice
+  had to build on. Picked the style-ref item instead: well-grounded (App
+  K's style-matrix indirection is already fully implemented and proven
+  for solid fills, `resolve_shape_fill_full`/`fill_style_slot_phclr_ops`
+  -- this is the *same* mechanism extended to a stop list instead of one
+  color) and genuinely high real-world impact, confirmed by inspecting a
+  real theme (`poi_backgrounds.pptx`'s own `theme1.xml`): Office's own
+  built-in default theme ships **two** `gradFill` slots in its
+  `fillStyleLst` (its "Shape Styles" gallery's gradient variants), so any
+  shape using an unmodified gallery style resolves via exactly this path
+  -- a real corpus scan went from 6 gradient-shape hits (direct-only,
+  the thirty-second run's own count) to **52** once style-ref resolution
+  landed.
+- `crates/xenon-core/src/theme.rs`: extracted the shared `<a:gsLst>...
+  <a:lin ang="..."/>` scan out of `shape_grad_fill` into a new private
+  `parse_gs_lst_and_lin(text) -> Option<(Vec<GradientStop>, i64)>`, reused
+  by the new `grad_style_entry_stops_and_angle` -- avoids duplicating the
+  stop-walking loop between "a shape's own `p:spPr/a:gradFill` span" and
+  "a theme `a:fillStyleLst` entry's own span", which are byte-for-byte
+  identically shaped once located. New `find_grad_style_entry_node`
+  (`find_phclr_solid_node_in_list`'s gradient-category counterpart --
+  finds the idx-th `fillStyleLst` entry, but only when it's a `gradFill`,
+  returning the *entry node itself* rather than one color child since the
+  whole entry's own span needs scanning). New `resolve_shape_gradient_
+  fill_full`: direct `a:gradFill` first, then style-ref, composing each
+  `phClr` stop's own ops with the `fillRef`'s substituted color + ops in
+  that order (matching `resolve_shape_fill_full`'s exact composition);
+  a stop whose own color is a literal (non-`phClr`) scheme/srgb color --
+  schema-legal, rare in practice -- resolves on its own, ignoring the
+  `fillRef`'s color entirely. `resolve_slide_gradient_fills`/
+  `collect_gradient_fills` grew a `theme_tree: &RawTree` parameter
+  (direct in-place signature change, not a new sibling -- this is an
+  internal collector, not a public raster-ladder entry point) and now
+  call the `_full` resolver.
+- `crates/xenon-core/src/render.rs`: `resolve_slide_scene_with_theme`'s
+  gradient-building block now threads `theme_raw` (already computed for
+  the background category) through to `resolve_slide_gradient_fills`,
+  gated the same way `fills`/`strokes` are (`Option::map` +
+  `unwrap_or_default` -- no theme found degrades to no style-ref
+  gradients resolved, not an error; direct `a:gradFill` still resolves
+  regardless).
+- **The bug, found while building this, not a pre-planned test case**:
+  scanning real corpus files for a style-ref-gradient proof turned up
+  `poi_54542_cropped_bitmap.pptx` slide1 as a "6 gradient shape(s)" hit
+  -- but hand-reading its raw XML showed every one of those six
+  rectangles has its own **direct** `<a:solidFill><a:srgbClr
+  val="3333CC"/></a:solidFill>`, plus a `<p:style><a:fillRef idx="3">`
+  whose slot 3, in that file's own real theme, genuinely is a `gradFill`
+  entry. Per ECMA's own precedence ("direct properties win"), these
+  shapes must render their own flat `3333CC` blue, never the style-ref's
+  gradient -- but `resolve_shape_gradient_fill_full`'s first draft
+  checked "is there a *direct gradient*" (via `shape_grad_fill`, which
+  specifically looks for an `a:gradFill` element), found none (correct,
+  these shapes have a *solid*, not a gradient), and fell through to the
+  style-ref path anyway, incorrectly resolving a phantom gradient. The
+  fix is a new `shape_has_any_direct_fill` helper (checks for *any* of
+  `a:noFill`/`a:solidFill`/`a:gradFill`/`a:blipFill`/`a:pattFill`/
+  `a:grpFill` as a direct `p:spPr` child, not just the one kind each
+  resolver itself understands) applied as a guard before the style-ref
+  fallback. **Checked for the symmetric bug and found it, already
+  present, in the pre-existing solid-fill resolver**:
+  `resolve_shape_fill_full` (landed many runs ago, long before gradients
+  existed) has the exact same shape -- checks "is there a direct
+  *solid*" via `resolve_shape_fill`, and would fall through to a
+  style-ref solid color even when the shape's own direct fill is
+  actually a gradient (or blip/pattern fill), a case nothing in this
+  codebase's own history ever exercised visibly until gradients existed
+  to make the wrong branch reachable in practice. Fixed with the same
+  `shape_has_any_direct_fill` guard, applied symmetrically to both
+  functions.
+- **Tests** (`xenon-core` `lib`, +8): `find_grad_style_entry_node_none_
+  for_a_solid_slot_or_out_of_range`, `grad_style_entry_stops_and_angle_
+  reads_a_real_three_stop_office_default_entry` (a new `grad_style_
+  theme_tree` fixture, mirroring Office's own real default-theme
+  `fillStyleLst` structure, hand-verified against `poi_backgrounds.
+  pptx`'s actual `theme1.xml`), `resolve_shape_gradient_fill_full_
+  substitutes_phclr_and_composes_ops_from_a_style_ref`,
+  `resolve_shape_gradient_fill_full_prefers_a_direct_gradfill_over_the_
+  style_ref`, `resolve_shape_gradient_fill_full_a_non_phclr_stop_
+  ignores_the_fillrefs_own_color`, `resolve_shape_gradient_fill_full_
+  none_when_neither_direct_nor_style_ref_resolves`, plus the two bugfix
+  regression tests `resolve_shape_gradient_fill_full_none_when_the_
+  shape_has_a_direct_solid_fill_instead` and `resolve_shape_fill_full_
+  none_when_the_shape_has_a_direct_gradient_fill_instead` (the symmetric
+  fix's own pin). `render_e2e.rs` (+1):
+  `real_world_style_ref_gradient_resolves_through_the_phclr_slot_with_
+  composed_ops` (`python-pptx_test_slides.pptx` slide1's "Rounded
+  Rectangle 11" -- no direct fill of any kind, `fillRef idx="3"` -> a
+  real 3-stop `gradFill` slot, composed stop colors pinned against
+  `apply_color_transforms` directly, plus a real-pixel two-point
+  distinctness check through `render_slide_png_with_theme`).
+- **Real-world verification, both directions**: `poi_54542_cropped_
+  bitmap.pptx` slide1 re-rendered through the actual CLI before and
+  after the fix -- all six rectangles now paint flat `3333CC` blue
+  (visually confirmed, not just asserted) instead of the incorrect
+  style-ref gradient. `python-pptx_test_slides.pptx` slide1's two
+  "Rounded Rectangle" shapes (style-ref-only, no direct fill) rendered
+  through the CLI and visually confirmed as a clean blue-to-darker-blue
+  vertical gradient.
+- **Verification**: `cargo test --workspace` — **397 passed / 0 failed**,
+  full breakdown in `## Status` above; `cargo fmt`/`cargo fmt --check`
+  and `cargo clippy --workspace --all-targets -- -D warnings` both clean
+  on the fully combined tree (this run's own work; the concurrent
+  `xenon-model` instance's own files were never staged or committed by
+  this run).
+- **Concurrency, resolved by non-overlapping files**: a separate
+  `xenon-model` instance was live in `src/lift.rs`/`src/tree.rs`/
+  `tests/lift_p0.rs` for part of this run (confirmed via two transient
+  `cargo build`/`test -p xenon-core` failures whose errors were entirely
+  inside `xenon-model`'s own `RunProps`/`ParaProps` construction sites,
+  resolved on their own within about a minute of polling) -- entirely
+  disjoint from this run's own `xenon-core::{theme,render}.rs` and
+  `tests/render_e2e.rs`, so no waiting or bundling was needed; this run's
+  own commit stages and includes only its own three files.
+- REQ: SPEC-04 (App K's style-matrix reference mechanism, `CT_
+  StyleMatrixReference`, already the normative basis for the solid-fill
+  style-ref path this run's own gradient path mirrors); SPEC-05 (App K's
+  gradient worked example, extended to the style-ref case).
 
 ## Done (this iteration, 2026-07-28 thirty-fourth run — SPEC-01 §16's
 ## `a:pPr`/`a:bodyPr` remaining child-element rows (spacing, bullet
@@ -4219,7 +4438,21 @@
      longest-standing item is now *partially* closed: still open are
      `a:path` (radial/rectangular/shape) gradients, `p:style/a:fillRef`
      pointing at a gradient style-list slot, and `a:pattFill` pattern
-     fills — each its own real ticket, not folded into this one. Still
+     fills — each its own real ticket, not folded into this one.
+     **Landed, thirty-fifth run**: `p:style/a:fillRef` pointing at a
+     `gradFill` style-list slot (`crate::theme::resolve_shape_gradient_
+     fill_full`), proven on real found files both directions
+     (`poi_54542_cropped_bitmap.pptx` — direct solid wins over a
+     gradient-slot fillRef; `python-pptx_test_slides.pptx` — style-ref-
+     only resolves a real gradient) — also fixed a real bug this run's
+     own investigation found in the *pre-existing solid-fill* style-ref
+     resolver too (`resolve_shape_fill_full`), see that run's own Done
+     entry for the `shape_has_any_direct_fill` guard both functions now
+     share. Still open: `a:path` (radial/rectangular/shape) gradients
+     (spec05.tex names `RadialGrad` in its own Paint-type enum but has no
+     worked example or `fillToRect`/`tileRect` semantics anywhere to
+     anchor an implementation against — deliberately not attempted this
+     run for exactly that reason); `a:pattFill` pattern fills. Still
      open otherwise: `p:clrMapOvr` (**confirmed, twenty-ninth
      run**: this one lives beside `xenon-core::theme.rs`'s existing
      `read_clr_map`/`read_clr_map_for`, so it collides with this file's

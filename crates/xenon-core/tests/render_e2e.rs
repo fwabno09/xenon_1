@@ -2101,6 +2101,114 @@ fn real_world_shape_gradient_fill_paints_a_genuine_vertical_transition() {
     );
 }
 
+/// `Test_Examples/pptx/python-pptx_test_slides.pptx` slide1's "Rounded
+/// Rectangle 11" (`cNvPr id="12"`, text "Box 1"): its `p:spPr` has **no**
+/// direct fill of any kind (hand-verified against the raw XML -- just
+/// `a:xfrm`/`a:prstGeom`), only `<p:style><a:fillRef idx="3">
+/// <a:schemeClr val="accent1"/></a:fillRef>...`; `idx="3"` in this file's
+/// own real `theme1.xml` `a:fillStyleLst` is a genuine 3-stop `a:gradFill`
+/// (`shade`+`satMod` ops on `phClr`, `ang=16200000`, `scaled="0"`) -- the
+/// style-ref-only path this run's own `resolve_shape_gradient_fill_full`
+/// adds, proven here on a shape with no direct gradFill at all (unlike
+/// the sibling direct-gradFill test above). Composed stop colors
+/// (`phClr` substituted with `accent1`=`4F81BD`, entry's own ops applied
+/// on top) cross-checked directly against `apply_color_transforms`, the
+/// same "pin against the pure function" posture other composition tests
+/// in this suite already use.
+#[test]
+fn real_world_style_ref_gradient_resolves_through_the_phclr_slot_with_composed_ops() {
+    use xenon_layout::color::apply_color_transforms;
+    use xenon_layout::color::ColorTransformOp;
+
+    let Some(bytes) = test_examples_pptx_or_skip("python-pptx_test_slides.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| {
+            s.device_aabb()
+                == (
+                    5_652_120,
+                    5_517_232,
+                    5_652_120 + 914_400,
+                    5_517_232 + 914_400,
+                )
+        })
+        .expect("Rounded Rectangle 11 at its known raw-XML off/ext is geometry-resolved");
+    let (_, grad) = scene
+        .gradients
+        .iter()
+        .find(|(id, _)| *id == shape.id)
+        .expect("resolves via the style-ref path (no direct fill on this shape)");
+    assert_eq!(grad.angle_60000ths, 16_200_000);
+    // Already densified (GRADIENT_LUT_STEPS samples) by the time it
+    // reaches SlideSceneWithFills::gradients -- only the first/last
+    // samples are guaranteed to land exactly on an authored stop
+    // (densify_gradient_stops's own endpoint-exactness guarantee); the
+    // third authored stop (pos=100000, same as the last one here since
+    // this entry's own last gs is also at pos=100000) is not separately
+    // addressable from this densified table.
+    let accent1 = (0x4F, 0x81, 0xBD);
+    let expected_first = apply_color_transforms(
+        accent1,
+        &[
+            ColorTransformOp::Shade(51_000),
+            ColorTransformOp::SatMod(130_000),
+        ],
+    );
+    let expected_last = apply_color_transforms(
+        accent1,
+        &[
+            ColorTransformOp::Shade(94_000),
+            ColorTransformOp::SatMod(135_000),
+        ],
+    );
+    let first = grad.stops.first().expect("non-empty");
+    let last = grad.stops.last().expect("non-empty");
+    assert_eq!(
+        (first.color.r, first.color.g, first.color.b),
+        (expected_first.r, expected_first.g, expected_first.b)
+    );
+    assert_eq!(
+        (last.color.r, last.color.g, last.color.b),
+        (expected_last.r, expected_last.g, expected_last.b)
+    );
+
+    // Real-pixel proof: the shape actually paints a genuine gradient
+    // (two distinct sample points differ), not a flat/blank fill --
+    // through the actual render_slide_png_with_theme entry point.
+    let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+    let x = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
+    let y1 = xenon_layout::math::emu_to_px(min_y + (max_y - min_y) / 10) as u32;
+    let y2 = xenon_layout::math::emu_to_px(max_y - (max_y - min_y) / 10) as u32;
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(
+        x < w && y1 < h && y2 < h,
+        "sampled points inside the canvas"
+    );
+    let px = |px_x: u32, px_y: u32| -> [u8; 4] {
+        let i = ((px_y * w + px_x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    let a = px(x, y1);
+    let b = px(x, y2);
+    assert_ne!(
+        a, b,
+        "two distinct sample points inside a real gradient must differ: {a:?} vs {b:?}"
+    );
+}
+
 // ---------------------------------------------------------------------
 // p:bgRef's "1000-offset bgFillStyleLst" style-matrix indirection
 // (crate::theme::{bg_style_ref,bg_style_slot_phclr_ops,resolve_bg_full},
