@@ -1159,6 +1159,21 @@ pub fn resolve_shape_line_color_full(
 /// simply absent here, never falling back to its layout/master
 /// placeholder's line color; see [`resolve_slide_strokes_with_chain`] for
 /// that.
+///
+/// **Includes [`ShapeNode::Picture`]**, unlike every fill-category
+/// resolver: `p:pic/p:spPr` is the identical `SpPr` type every other P0
+/// shape kind's own `p:spPr` is, and a real, authored border around an
+/// image (`p:pic/p:spPr/a:ln`) is common in real decks (confirmed by a
+/// corpus scan across `Test_Examples/{pptx,google_slides}` before this
+/// slice landed — dozens of files, several with 10+ occurrences). D14's
+/// "never decode image bytes" posture is about the picture's own
+/// *content*, an unrelated concern from this *line/stroke* property â€”
+/// there is nothing for a picture's own pixels to stand in for here the
+/// way they do for fill, so stroke (color, width, and style â€” all four
+/// `collect_*` functions in this category) resolves for pictures exactly
+/// like it does for shapes/connectors. Only *fill* stays Picture-excluded
+/// (unchanged, still correct: an image's own decoded pixels are its
+/// fill, never a solid/gradient color).
 #[must_use]
 pub fn resolve_slide_strokes(
     tree: &ShapeTree,
@@ -1193,8 +1208,23 @@ fn collect_strokes(
                     }
                 }
             }
+            // See resolve_slide_strokes's own doc comment for why
+            // Picture is included here (unlike every fill category).
+            ShapeNode::Picture(p) => {
+                if let Some(sp_pr) = &p.sp_pr {
+                    if let Some(rgb) = resolve_shape_line_color_full(
+                        &p.unknown,
+                        &sp_pr.unknown,
+                        theme_tree,
+                        clr_map,
+                        scheme,
+                    ) {
+                        out.push((p.id, rgb));
+                    }
+                }
+            }
             ShapeNode::Group(g) => collect_strokes(&g.children, theme_tree, clr_map, scheme, out),
-            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+            ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -1259,8 +1289,20 @@ fn collect_stroke_widths(
                 );
                 out.push((s.id, width));
             }
+            // See resolve_slide_strokes's own doc comment for why
+            // Picture is included here (unlike every fill category).
+            ShapeNode::Picture(p) => {
+                let sp_pr_bag = p.sp_pr.as_ref().map(|sp| &sp.unknown);
+                let empty_bag = UnknownBag::new();
+                let width = resolve_shape_line_width_full(
+                    &p.unknown,
+                    sp_pr_bag.unwrap_or(&empty_bag),
+                    theme_tree,
+                );
+                out.push((p.id, width));
+            }
             ShapeNode::Group(g) => collect_stroke_widths(&g.children, theme_tree, out),
-            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+            ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -1299,8 +1341,17 @@ fn collect_stroke_styles(
                     }
                 }
             }
+            // See resolve_slide_strokes's own doc comment for why
+            // Picture is included here (unlike every fill category).
+            ShapeNode::Picture(p) => {
+                if let Some(sp_pr) = &p.sp_pr {
+                    if let Some(style) = shape_ln_style(&sp_pr.unknown) {
+                        out.push((p.id, style));
+                    }
+                }
+            }
             ShapeNode::Group(g) => collect_stroke_styles(&g.children, out),
-            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+            ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -1596,6 +1647,52 @@ fn collect_strokes_with_chain(
                     out.push((s.id, rgb));
                 }
             }
+            // See resolve_slide_strokes's own doc comment for why
+            // Picture is included in this category (unlike fill) --
+            // identical own-then-inherited resolution shape as
+            // Shape/Connector just above, `p.ph` reused the same way
+            // `Picture::ph`'s own doc comment says it exists for.
+            ShapeNode::Picture(p) => {
+                let own = p.sp_pr.as_ref().and_then(|sp_pr| {
+                    resolve_shape_line_color_full(
+                        &p.unknown,
+                        &sp_pr.unknown,
+                        theme_tree,
+                        clr_map,
+                        scheme,
+                    )
+                });
+                let has_own_direct_line_fill = p
+                    .sp_pr
+                    .as_ref()
+                    .is_some_and(|sp_pr| shape_ln_has_any_direct_fill(&sp_pr.unknown));
+                let inherited = own.or_else(|| {
+                    if has_own_direct_line_fill {
+                        return None;
+                    }
+                    let ph = p.ph.as_ref()?;
+                    xenon_layout::placeholder::resolve_placeholder_property(
+                        ph,
+                        layout_tree,
+                        master_tree,
+                        |candidate| {
+                            let sp_pr_bag =
+                                candidate.sp_pr.as_ref().map_or(&empty_bag, |p| &p.unknown);
+                            resolve_shape_line_color_full(
+                                &candidate.unknown,
+                                sp_pr_bag,
+                                theme_tree,
+                                clr_map,
+                                scheme,
+                            )
+                        },
+                    )
+                    .map(|(rgb, _level)| rgb)
+                });
+                if let Some(rgb) = inherited {
+                    out.push((p.id, rgb));
+                }
+            }
             ShapeNode::Group(g) => collect_strokes_with_chain(
                 &g.children,
                 layout_tree,
@@ -1605,7 +1702,7 @@ fn collect_strokes_with_chain(
                 scheme,
                 out,
             ),
-            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+            ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -4524,6 +4621,86 @@ mod tests {
         );
     }
 
+    /// `ShapeNode::Picture` (`p:pic`) resolves stroke color/width/style
+    /// exactly like `ShapeNode::Shape` -- see `resolve_slide_strokes`'s own
+    /// doc comment for why Picture is included in every stroke-category
+    /// collector (unlike fill, which stays Picture-excluded: a picture's
+    /// own decoded pixels are its fill, but its `p:spPr/a:ln` border is the
+    /// identical `SpPr` type every other P0 shape kind's own line lives on).
+    #[test]
+    fn resolve_slide_strokes_treats_a_picture_like_a_shape_for_stroke_but_not_fill() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let mut sp_pr_bag = UnknownBag::new();
+        sp_pr_bag.push(
+            Anchor::AtStart,
+            br#"<a:ln w="19050" cap="rnd"><a:solidFill><a:srgbClr val="112233"/></a:solidFill><a:round/></a:ln>"#.to_vec(),
+        );
+        // A picture's own fill is its decoded image, never a solid color --
+        // this direct solidFill must never surface through the fill
+        // category below, even though it would for a plain Shape.
+        sp_pr_bag.push(
+            Anchor::AtStart,
+            br#"<a:solidFill><a:srgbClr val="445566"/></a:solidFill>"#.to_vec(),
+        );
+        let picture = ShapeNode::Picture(Picture {
+            id: ObjectId::from_key("pic#direct"),
+            cnvpr_id: 9,
+            name: String::from("Picture 1"),
+            ph: None,
+            image_rel: None,
+            image_link: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: sp_pr_bag,
+                at: cr(),
+            }),
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let tree = tree_of_shapes(vec![picture]);
+
+        assert!(
+            resolve_slide_fills(&tree, &theme, &map, &scheme).is_empty(),
+            "a picture's own a:solidFill must never resolve as a fill color"
+        );
+
+        let strokes = resolve_slide_strokes(&tree, &theme, &map, &scheme);
+        assert_eq!(
+            strokes.len(),
+            1,
+            "a picture's own direct a:ln color resolves: {strokes:?}"
+        );
+        assert_eq!(
+            (
+                strokes[0].0,
+                (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b)
+            ),
+            (ObjectId::from_key("pic#direct"), (0x11, 0x22, 0x33))
+        );
+
+        let widths = resolve_slide_stroke_widths(&tree, &theme);
+        assert_eq!(widths.len(), 1, "a picture's own direct a:ln@w resolves");
+        assert_eq!(widths[0], (ObjectId::from_key("pic#direct"), 19050));
+
+        let styles = resolve_slide_stroke_styles(&tree);
+        assert_eq!(
+            styles,
+            vec![(
+                ObjectId::from_key("pic#direct"),
+                StrokeStyle {
+                    cap: LineCap::Round,
+                    join: LineJoin::Round,
+                    dash: DashPattern::Solid,
+                }
+            )],
+            "a picture's own direct a:ln cap/join resolves: {styles:?}"
+        );
+    }
+
     #[test]
     fn resolve_slide_stroke_widths_resolves_every_shape_including_the_hairline_default() {
         let theme = fmt_scheme_theme_tree();
@@ -5013,7 +5190,7 @@ mod tests {
     // ---- resolve_slide_fills_with_chain: placeholder fill inheritance --
 
     use xenon_model::object_id::ObjectId;
-    use xenon_model::tree::{ChildRef, GroupShape, PhRef, Shape, SpPr};
+    use xenon_model::tree::{ChildRef, GroupShape, PhRef, Picture, Shape, SpPr};
 
     fn cr() -> ChildRef {
         ChildRef {
@@ -5043,6 +5220,39 @@ mod tests {
                 at: cr(),
             }),
             body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        })
+    }
+
+    /// [`shape_node_with_ph`]'s exact `ShapeNode::Picture` sibling --
+    /// `p:pic`'s own placeholder link + `p:spPr` line, for the
+    /// stroke-category placeholder-chain tests below (`Picture::ph` is
+    /// resolved through the identical `p:sp`-candidate machinery
+    /// `Shape::ph` uses -- see `Picture::ph`'s own doc comment).
+    fn picture_node_with_ph(
+        key: &str,
+        ph_type: Option<&str>,
+        idx: Option<u32>,
+        sp_pr_line_xml: Option<&[u8]>,
+    ) -> ShapeNode {
+        ShapeNode::Picture(Picture {
+            id: ObjectId::from_key(key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: Some(PhRef {
+                ph_type: ph_type.map(String::from),
+                idx,
+            }),
+            image_rel: None,
+            image_link: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: sp_pr_line_xml.map_or_else(UnknownBag::new, bag_with),
+                at: cr(),
+            }),
             unknown_attrs: vec![],
             unknown: UnknownBag::new(),
             at: cr(),
@@ -5864,6 +6074,78 @@ mod tests {
             strokes.is_empty(),
             "a direct (gradient-stroked, unsupported) a:ln fill must suppress line-color \
              inheritance entirely: {strokes:?}"
+        );
+    }
+
+    /// `ShapeNode::Picture`'s own placeholder-chain line-color inheritance
+    /// -- `resolve_slide_strokes_with_chain`'s `Picture` arm is a
+    /// deliberate structural mirror of the `Shape`/`Connector` arm just
+    /// above (own line wins; absent that, walk layout then master via the
+    /// shared `p:sp`-candidate `resolve_placeholder_property` machinery
+    /// `Picture::ph` reuses -- see that field's own doc comment for why a
+    /// picture placeholder's *candidate* in the layout/master is always a
+    /// `p:sp`, never a `p:pic`).
+    #[test]
+    fn resolve_slide_strokes_with_chain_inherits_a_placeholder_line_color_from_the_layout_for_a_picture(
+    ) {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4, mapped identity
+        let theme = fmt_scheme_theme_tree();
+
+        // Slide: a picture placeholder with no line color of its own.
+        let slide = tree_of_shapes(vec![picture_node_with_ph(
+            "slide#pic",
+            Some("pic"),
+            None,
+            None,
+        )]);
+        // Layout: the matching placeholder (a p:sp prompt, per Picture::ph's
+        // own doc comment), with a direct a:ln solidFill.
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#pic",
+            Some("pic"),
+            None,
+            Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
+        )]);
+
+        let strokes =
+            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert_eq!(
+            strokes.len(),
+            1,
+            "the picture inherits the layout placeholder's line color: {strokes:?}"
+        );
+        assert_eq!(strokes[0].0, ObjectId::from_key("slide#pic"));
+        assert_eq!(
+            (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b),
+            (0x44, 0x72, 0xC4)
+        );
+    }
+
+    #[test]
+    fn resolve_slide_strokes_with_chain_prefers_a_pictures_own_line_color_over_inherited() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        let slide = tree_of_shapes(vec![picture_node_with_ph(
+            "slide#pic",
+            Some("pic"),
+            None,
+            Some(br#"<a:ln><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:ln>"#),
+        )]);
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#pic",
+            Some("pic"),
+            None,
+            Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
+        )]);
+
+        let strokes =
+            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(
+            (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b),
+            (0, 255, 0),
+            "the picture's own a:ln solidFill must win over the inherited placeholder line color"
         );
     }
 }

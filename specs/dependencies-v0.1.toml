@@ -14,6 +14,10 @@
 # Amended by dep-intake-004 (2026-07-29): rustybuzz (xenon-layout Shaper
 # seam) + skrifa/read-fonts (xenon-raster glyph-outline extraction) tree;
 # font-test-data (dev-only, both crates).
+# Amended by dep-intake-005 (2026-07-29): unicode-script promoted from
+# transitive (rustybuzz) to a direct xenon-layout dependency (LR-A3 step 2
+# script itemization). No version/checksum change -- same pin as its
+# existing transitive resolve.
 
 schema = 1
 
@@ -440,11 +444,11 @@ name = "unicode-script"
 version = "0.5.8"
 checksum = "383ad40bb927465ec0ce7720e033cb4ca06912855fc35db31b5755d0de75b1ee"
 license = "MIT OR Apache-2.0"
-kind = "transitive"
-used_by = ["rustybuzz"]
+kind = "direct"
+used_by = ["rustybuzz", "xenon-layout (itemize::itemize_by_script, LR-A3 step 2)"]
 features = []
-concern = "Unicode script-detection lookup table (zero unsafe); rustybuzz's own shaper-plan selection"
-intake = "docs/decisions/dep-intake-004-fonts.md"
+concern = "Unicode script-detection lookup table (zero unsafe); rustybuzz's own shaper-plan selection, and (since intake 005) this engine's own script-run itemizer"
+intake = "docs/decisions/dep-intake-005-unicode-script.md (promoted from transitive; originally audited docs/decisions/dep-intake-004-fonts.md)"
 
 [[dependency]]
 name = "core_maths"

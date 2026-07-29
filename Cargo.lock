@@ -433,6 +433,7 @@ version = "0.1.0"
 dependencies = [
  "font-test-data",
  "rustybuzz",
+ "unicode-script",
  "xenon-model",
 ]
 

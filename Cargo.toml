@@ -55,3 +55,11 @@ png = "=0.18.1" # App K B.10 pinned PNG settings; default features
 rustybuzz = { version = "=0.20.1", default-features = false, features = ["std"] } # xenon-layout Shaper seam
 skrifa = { version = "=0.45.1", default-features = false, features = ["std"] } # xenon-raster glyph outlines
 font-test-data = "=0.8.0" # dev-only: fontations project's own shared test-font corpus (MIT OR Apache-2.0)
+# intake 005 (docs/decisions/dep-intake-005-unicode-script.md): promotes
+# unicode-script from a transitive-only (rustybuzz) dependency, already
+# audited under intake 004, to a direct xenon-layout dependency for
+# LR-A3 step 2's script itemization (App K B.1 "Script, segmentation" row).
+# Same exact version already pinned by intake 004's own transitive resolve
+# -- no version bump, no new transitive surface, just direct usage of an
+# already-vetted crate.
+unicode-script = "=0.5.8" # xenon-layout itemize::itemize_by_script

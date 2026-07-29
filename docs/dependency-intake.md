@@ -29,6 +29,13 @@
 > still-open decision about which font family to bundle and how (a
 > non-crates.io network sanction, distinct from every round's own
 > crates.io-only window).
+>
+> Status note (2026-07-29, round 5 executed): intake 005 promoted
+> unicode-script 0.5.8 from a transitive-only (rustybuzz) dependency to a
+> direct xenon-layout one, for `itemize::itemize_by_script` (SPEC-04 LR-A3
+> step 2's script half, UAX #24); see
+> `docs/decisions/dep-intake-005-unicode-script.md`. No new crate fetch, no
+> version/feature change — same pin already resolved by intake 004.
 
 ## The rule
 

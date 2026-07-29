@@ -1287,9 +1287,92 @@
   own final answer from the appendix's stated `323,856 EMU` to the
   arithmetically correct `323,875 EMU`. Code follows the verified math
   (this run's own test pins `323,875`), not the appendix's stated figure,
-  same precedent as flags (h)/(j)/(k).
+  same precedent as flags (h)/(j)/(k). **Fifty-third run** completed a
+  prior iteration's own API/infrastructure-outage-interrupted work (a
+  genuine "500 Internal server error" mid-response per this run's own
+  briefing, not a bug that run introduced), found uncommitted in the
+  working tree at this run's own start: **two** slices, bundled together,
+  not one. (1) Dependency intake 005 (`docs/decisions/
+  dep-intake-005-unicode-script.md`): `unicode-script` promoted from a
+  transitive-only (rustybuzz) dependency to a direct `xenon-layout` one
+  (same exact `0.5.8` pin/checksum already resolved, zero new fetch),
+  landing `xenon_layout::itemize::itemize_by_script` — SPEC-04 LR-A3 step
+  2's script half (UAX #24 script-run splitting, the standard
+  "Common/Inherited/Unknown extends the surrounding explicit-script run"
+  rule), pure Unicode-table lookup with no font/BiDi dependency, **not
+  wired into any render entry point**, same posture the shaping seam and
+  `advance_to_emu` already carry. This slice was complete on inspection
+  (9 of its own inline tests, a genuinely-run red-then-green cycle
+  documented in its own intake doc, honest scope limits — no UAX #24 §5.1
+  bracket-pairing, no BiDi, no face resolution) and needed nothing added.
+  (2) A **second, unrelated, untested** slice bundled into the same
+  uncommitted diff in `xenon-core::theme.rs`: `ShapeNode::Picture`
+  (`p:pic`) now resolves stroke color/width/style
+  (`resolve_slide_strokes[_with_chain]`/`resolve_slide_stroke_widths`/
+  `resolve_slide_stroke_styles`) exactly like `ShapeNode::Shape`/
+  `Connector` already do — a picture's own `p:spPr/a:ln` border is the
+  identical `SpPr` type every other P0 shape's line lives on, so this
+  extends every stroke-category collector's existing `Shape(s) |
+  Connector(s)` arm with a parallel `Picture(p)` arm (fill stays
+  Picture-excluded, unchanged and correct: a picture's own decoded pixels
+  are its fill, never a solid color). The logic itself was a careful,
+  correct structural mirror of the already-well-tested Shape/Connector
+  arm (confirmed by reading it line for line and by `cargo build`
+  succeeding), but shipped with **zero tests of its own** — a real gap
+  against this loop's own red-then-green discipline, not something to
+  wave through on code-review confidence alone. This run added the
+  missing coverage rather than discarding working logic or leaving it to
+  rot uncommitted: three new tests in `xenon-core::theme.rs`
+  (`resolve_slide_strokes_treats_a_picture_like_a_shape_for_stroke_but_
+  not_fill`, proving color/width/style all resolve for a Picture's own
+  direct `a:ln` while its own direct `a:solidFill` never leaks into the
+  fill category; and two placeholder-chain tests, `..._inherits_a_
+  placeholder_line_color_from_the_layout_for_a_picture`/`..._prefers_a_
+  pictures_own_line_color_over_inherited`, the Picture-category siblings
+  of the existing Shape chain tests) — `cargo test --workspace`: 485
+  (committed baseline) -> 494 (dep-intake-005/itemize, 9 new, matching
+  that work's own intake-doc claim) -> **497** (this run's own 3 new
+  Picture-stroke tests), 0 failed, counted two independent ways (the
+  aggregate `test result:` sum and a raw `grep -c '\.\.\. ok$'`), both
+  agreeing; 0 `SKIPPED` lines (the real `Test_Examples/` corpus is
+  present on this machine, so every corpus-gated test genuinely
+  executed). The render-affecting claim was proven on a real found file
+  through the actual CLI, not just reasoned about: `lo_oox_
+  Scene3d_pureImage.pptx` slide1's "Picture 2" (`p:pic/p:spPr/a:ln/
+  a:solidFill` = `00B050`, no explicit `@w` -> hairline default) — a
+  genuine before/after comparison (temporarily swapping `theme.rs` back
+  to the committed `365b3f2` baseline, rebuilding, re-rendering, then
+  restoring this run's own version and rebuilding again) showed the
+  picture's border painting the fallback hardcoded-black hairline
+  default *before* this fix and the correct green *after*, both PNGs
+  visually inspected. `cargo fmt --check`/`cargo clippy --workspace
+  --all-targets -- -D warnings` both clean; `layer_check.rs` reconfirmed
+  green (no crate-layering edge crossed; `unicode-script` only adds an
+  external-crate edge, never an internal `xenon-*` one).
 
 ## In flight
+- **Fifty-third run**: `git log --oneline -5`/`git status` at the very
+  start showed `365b3f2` at HEAD (the fifty-second run's own commit) with
+  the exact seven-modified/two-untracked-new-file leftover diff this run's
+  own briefing described already dirty, matching that briefing precisely.
+  The prior run that produced this diff had genuinely crashed on an
+  API-side "500 Internal server error" partway through its own work,
+  never reaching its own commit or its own `docs/PROGRESS.md` update —
+  confirmed consistent with a hard crash rather than a still-running
+  process by `git status`/mtimes staying unchanged across two checks a
+  full minute apart at this run's own start. Read every modified/new file
+  in full before touching anything (see `## Status` above for the full
+  account of what was found: two independent slices bundled in the one
+  uncommitted diff, one complete, one missing its own tests) rather than
+  assuming either "all good" or "all suspect" from the file list alone.
+  `git status`/`git log` were reconfirmed unchanged immediately before
+  and after adding the three new Picture-stroke tests, and again
+  immediately before this run's own commit — no concurrent instance's
+  files were ever dirty at any point this run. The same long-standing
+  non-colliding untracked files this file has tracked for many runs now
+  (`Test_Examples/`, `crates/xenon-model/examples/`, `tools/
+  gen_synthetic_pptx.ps1`, the PDF/zip spec archives) are still present,
+  untouched.
 - **Fifty-second run**: this run's own briefing named `crates/xenon-core/
   src/theme.rs` as a live collision zone (~208/22 lines, independently
   reconfirmed via a fresh `git diff --stat` at this run's own start,
@@ -1740,6 +1823,146 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-29 fifty-third run — completed a prior
+## iteration's own API-outage-interrupted work: dependency intake 005
+## (`unicode-script`) + `xenon_layout::itemize::itemize_by_script`,
+## verified complete and landed as-is; plus a second, untested,
+## bundled `ShapeNode::Picture` stroke-resolution slice in
+## `xenon-core::theme.rs`, given the test coverage and real-file CLI
+## proof it was missing before landing)
+
+**REQ**: SPEC-04 LR-A3 step 2 (script itemization, UAX #24) via dep-intake
+005; SPEC-04 LR-A1 step 3 / LR-REQ-20 extended to `ShapeNode::Picture`
+(stroke color/width/style categories).
+
+**What was found**: this run's own briefing described a prior iteration
+that hit a genuine API-side "500 Internal server error" partway through
+its own work, leaving seven modified tracked files (`Cargo.lock`,
+`Cargo.toml`, `crates/xenon-core/src/theme.rs`, `crates/xenon-layout/
+Cargo.toml`, `crates/xenon-layout/src/lib.rs`, `docs/dependency-
+intake.md`, `specs/dependencies-v0.1.toml`) plus two new untracked files
+(`crates/xenon-layout/src/itemize.rs`, `docs/decisions/
+dep-intake-005-unicode-script.md`) uncommitted. Read every one in full
+before touching anything. Two genuinely separate slices, bundled into
+the same uncommitted diff:
+
+1. **Dependency intake 005 + script itemization — complete, needed
+   nothing added.** `unicode-script` promoted from a transitive-only
+   (rustybuzz) dependency to a direct `xenon-layout` one — same exact
+   `0.5.8` pin and checksum already resolved by intake 004 (re-verified:
+   `Cargo.lock`'s own `unicode-script` package entry, checksum
+   `383ad40bb927465ec0ce7720e033cb4ca06912855fc35db31b5755d0de75b1ee`,
+   matches `specs/dependencies-v0.1.toml`'s declared value exactly), zero
+   new transitive surface. Lands `xenon_layout::itemize::
+   itemize_by_script`: UAX #24 script-run splitting (the standard
+   "Common/Inherited/Unknown extends the surrounding explicit-script run"
+   rule), pure Unicode-table lookup, no font/BiDi dependency, **not
+   wired into any render entry point** — same "primitive exists, not yet
+   reachable" posture the shaping seam and `advance_to_emu` already
+   carry. Its own doc comment honestly scopes out UAX #24 §5.1
+   bracket-pairing, BiDi (needs its own `unicode-bidi` intake), and
+   LR-A4 face resolution (needs the still-deferred font-bundling
+   decision) — nothing here overclaims "most of the work already done."
+   9 of its own inline tests (empty input; pure-Latin; pure-Common
+   digits/punctuation; a real Latin/Han split with exact byte ranges;
+   leading/trailing/interior Common attachment; a three-way script
+   switch; a tile-with-no-gap-or-overlap property check over five
+   multi-script strings including Cyrillic/Katakana/Arabic; a UTF-8
+   char-boundary correctness check), plus a genuinely-run red-then-green
+   account in the intake doc itself (forcing `is_neutral` to `false`,
+   confirming 4 of 9 tests failed for the exact predicted reason, then
+   restoring and reconfirming green). Re-ran `cargo test -p xenon-layout
+   --lib itemize::` independently: 9 passed, 0 failed, matching the
+   intake doc's own claim. This slice was accepted and committed exactly
+   as found, with no additional code changes.
+2. **A second, unrelated slice in `xenon-core::theme.rs` — correct logic,
+   zero tests, completed here rather than discarded.** `ShapeNode::
+   Picture` (`p:pic`) now resolves stroke color/width/style
+   (`resolve_slide_strokes`/`resolve_slide_strokes_with_chain`/
+   `resolve_slide_stroke_widths`/`resolve_slide_stroke_styles`) exactly
+   like `ShapeNode::Shape`/`Connector` already do, via a new `Picture(p)`
+   match arm in each of the four collectors, structurally mirroring the
+   existing `Shape(s) | Connector(s)` arm field-for-field (`p.sp_pr`,
+   `p.unknown`, `p.ph`, `p.id`) — read line by line against that arm and
+   confirmed a faithful, correct copy, not a divergent reimplementation.
+   Fill stays Picture-excluded, unchanged: a picture's own decoded pixels
+   are its fill, never a solid color, but its `p:spPr/a:ln` border is the
+   identical `SpPr` type every other P0 shape's line lives on, so the
+   stroke category has no reason to exclude it. `cargo build --workspace`
+   already succeeded on the leftover diff as found, but **no test file
+   anywhere referenced the new `Picture` arms at all** — a real gap
+   against this loop's own red-then-green discipline (rule 1 in this
+   session's own standing instructions), not something to wave through
+   on code-review confidence alone even though the diff read correctly.
+   Added three new tests in `xenon-core::theme.rs`'s existing test
+   modules rather than either discarding working logic or landing it
+   untested: `resolve_slide_strokes_treats_a_picture_like_a_shape_for_
+   stroke_but_not_fill` (a direct `a:ln` with `w="19050" cap="rnd"` +
+   `<a:round/>` resolves color `112233`/width `19050`/`StrokeStyle{cap:
+   Round, join: Round, dash: Solid}`, while a co-present direct
+   `a:solidFill` never leaks into `resolve_slide_fills`); `resolve_slide_
+   strokes_with_chain_inherits_a_placeholder_line_color_from_the_layout_
+   for_a_picture` and `..._prefers_a_pictures_own_line_color_over_
+   inherited` (a new `picture_node_with_ph` helper, the exact `Picture`
+   sibling of the existing `shape_node_with_ph` helper the Shape chain
+   tests already use — a picture placeholder's own *candidate* in the
+   layout/master is always a `p:sp`, per `Picture::ph`'s own doc
+   comment, so `shape_node_with_ph` builds the candidate side of both new
+   tests while `picture_node_with_ph` builds the slide-side `Picture`).
+
+**Real-file CLI proof, not just reasoned about**: a from-scratch model-
+lift corpus scan (a scratch, deleted-after-use `xenon-core` example, not
+a naive XML regex) found 331 real top-level `ShapeNode::Picture` shapes
+across all 235 `Test_Examples/{pptx,google_slides}` files, 246 with their
+own direct `a:ln`. (An earlier regex-only pass over the raw XML had
+falsely suggested 21 hits, including `lo_oox_graphic-stroke.pptx`, whose
+"`p:pic`" turned out to be nested three levels deep inside an `mc:
+AlternateContent`/`mc:Fallback`/`p:oleObj` OLE-object fallback, never
+reached by the real model lift at all — caught by rendering it first and
+finding a fully blank canvas, then re-scanning through the actual lift
+pipeline instead of trusting the regex.) Picked a genuine hit,
+`lo_oox_Scene3d_pureImage.pptx` slide1's "Picture 2"
+(`p:pic/p:spPr/a:ln/a:solidFill` = `a:srgbClr val="00B050"`, no explicit
+`@w` -> hairline default, no cap/join child -> Butt/Miter/Solid
+defaults), and rendered it through the actual CLI (`xenon render
+Test_Examples/pptx/lo_oox_Scene3d_pureImage.pptx --slide 1 -o ...png`)
+twice: once with `theme.rs` temporarily swapped back to the committed
+`365b3f2` baseline (rebuilt, rendered, inspected — the picture's border
+painted the renderer's fallback hardcoded-black hairline default, a
+plain gray/black rectangle outline), and once restored to this run's own
+version (rebuilt, rendered, inspected again — the same rectangle now
+painted the correct `00B050` green). Both PNGs visually confirmed by
+eye; a genuine before/after difference on a real file through the real
+entry point, not a claim resting on code inspection alone.
+
+**Tests**: `cargo test --workspace`: 485 (committed `365b3f2` baseline,
+independently re-confirmed) -> 494 (dep-intake-005/itemize slice, 9 new,
+exactly matching that work's own intake-doc claim) -> **497** (this
+run's own 3 new Picture-stroke tests), 0 failed — counted two
+independent ways (aggregate `test result:` sum via `grep -oP '\d+(?=
+passed)' | awk '{s+=$1}'`, and a raw `grep -c '\.\.\. ok$'` line count),
+both agreeing exactly; 0 `SKIPPED` lines in the full run (the real
+`Test_Examples/` corpus is present on this machine, so nothing
+corpus-gated silently skipped). `cargo fmt --check` clean. `cargo clippy
+--workspace --all-targets -- -D warnings` clean. `layer_check.rs`'s
+`layer_dag_matches_arch_req_1` reconfirmed green (`unicode-script` only
+adds an external-crate edge, never an internal `xenon-*` one; the
+`Picture` stroke arms touch no crate boundary at all).
+
+**Not done / deliberately out of scope this run**: itemization is not
+wired into any render entry point (needs BiDi + LR-A4 face resolution
+first, both separately deferred — see the intake doc's own account);
+UAX #24 §5.1 bracket-pairing; `unicode-segmentation` (the grapheme/word/
+line-boundary half of App K B.1's "Script, segmentation" row) remains on
+the "still pending, needs its own intake" list. No corpus file was found
+combining a `Picture` with an ancestor placeholder that also has its own
+resolvable line color for the chain-inheritance tests to prove against
+(same "no real file, hand-built fixture" honest posture the seventeenth/
+twenty-first runs' own inheritance tests already used for the analogous
+Shape-category gap) — the two new chain tests are hand-built fixtures,
+not real-file coverage; the direct (non-chain) Picture-stroke test *is*
+real-file-proven, via the CLI render above.
 
 ## Done (this iteration, 2026-07-29 fifty-second run — SPEC-04 LR-A3
 ## step 3 / App K B.8's font-unit-advance-to-EMU conversion, the first

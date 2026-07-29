@@ -21,12 +21,16 @@
 //! left-to-right only — see [`shape`]'s own doc comment) landed with
 //! dep-intake-004, proven at the library level, not yet reachable from
 //! any render entry point. Theme *color*/font resolution, autofit, and
-//! the preset-geometry evaluator are not yet implemented.
+//! the preset-geometry evaluator are not yet implemented. Script
+//! itemization (SPEC-04 LR-A3 step 2's script half, UAX #24 — see
+//! [`itemize`]) landed with dep-intake-005; BiDi (UAX #9 direction) and
+//! LR-A4 face-resolution joins into the same run boundaries remain open.
 #![forbid(unsafe_code)]
 
 pub mod affine;
 pub mod color;
 pub mod geometry;
+pub mod itemize;
 pub mod math;
 pub mod placeholder;
 pub mod scene;
