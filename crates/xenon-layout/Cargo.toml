@@ -18,6 +18,9 @@ rustybuzz = { workspace = true }
 # 2 script itemization (already a transitive dependency of rustybuzz,
 # audited under intake 004; this promotes it to direct usage).
 unicode-script = { workspace = true }
+# intake 006 (docs/decisions/dep-intake-006-unicode-bidi.md): SPEC-04 LR-A9
+# step 2, UAX #9 BiDi paragraph-embedding-level resolution.
+unicode-bidi = { workspace = true }
 
 [dev-dependencies]
 # Shared, purpose-built test-font corpus from the same project (fontations)

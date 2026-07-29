@@ -1349,8 +1349,130 @@
   --all-targets -- -D warnings` both clean; `layer_check.rs` reconfirmed
   green (no crate-layering edge crossed; `unicode-script` only adds an
   external-crate edge, never an internal `xenon-*` one).
+- **Fifty-fourth run**: dependency intake 006
+  (`docs/decisions/dep-intake-006-unicode-bidi.md`) adds `unicode-bidi
+  0.3.18` as a genuine new direct `xenon-layout` dependency (zero
+  transitive crates of its own under its default feature set, confirmed
+  via `cargo tree -p xenon-layout` — a real leaf node, unrelated to the
+  already-present transitive `unicode-bidi-mirroring`) and lands
+  `xenon_layout::bidi::itemize_by_bidi_level` — SPEC-04 LR-A9 step 2's own
+  BiDi paragraph-embedding-level resolution (LR-REQ-4/5): a paragraph's own
+  base level from either its explicit `a:pPr@rtl` value or UAX #9 rules
+  P2/P3's first-strong-character heuristic (provenance recorded via a new
+  `ParaLevelSource` enum), then the paragraph's text split into maximal
+  same-embedding-level byte ranges via the crate's own full X1-I2
+  explicit/weak/neutral/implicit resolution (delegated entirely, not
+  reimplemented). A deliberate design choice, verified empirically before
+  writing a single assertion (a scratch, deleted-after-use
+  `crates/xenon-layout/examples/scratch_bidi_probe.rs`), not assumed from
+  the crate's own prose docs: the resolved base level is always forced as
+  `unicode-bidi`'s own `default_para_level` argument to one whole-text
+  `BidiInfo::new` call, rather than letting the crate independently
+  re-derive each of its own internally-detected sub-paragraphs' levels (its
+  `None`-mode default behavior) — otherwise a stray embedded UAX #9
+  class-`B` control character inside a paragraph's assembled run text (not
+  schema-forbidden, even though normal authoring represents soft breaks as
+  separate `a:br` elements instead) would silently fracture one xenon
+  `Paragraph` into several independently-based sub-paragraphs. The
+  heuristic case (`explicit_rtl: None`) specifically uses
+  `unicode_bidi::get_base_direction_full` rather than a naive
+  first-sub-paragraph read, because the latter would default to LTR
+  whenever the *first* Unicode-paragraph alone has no strong character,
+  even when a later part of the same xenon paragraph does (empirically
+  confirmed via the `"123\nשלום"` case — see the intake note's own
+  verification section). **Not wired into any render entry point** — same
+  posture `itemize_by_script`/`advance_to_emu`/the `Shaper` seam already
+  carry — and does **not** touch UAX #9 L1-L4 visual reordering (LR-A3
+  step 4's own later "reorder per line" step) or joining these BiDi runs
+  with script runs/LR-A4 face resolution (both still open, the latter
+  blocked on the still-deferred font-bundling decision).
+  **Tests**: 12 new, all in `xenon_layout::bidi`'s own inline test module,
+  every expected value empirically probed against the real crate first
+  rather than assumed. Genuinely red-then-green: temporarily replaced the
+  forced `Some(para_level)` argument to `BidiInfo::new` with a hardcoded
+  `None` (defeating the whole propagation mechanism described above),
+  reran `cargo test -p xenon-layout --lib bidi::` — exactly the two tests
+  that specifically exercise that propagation
+  (`an_explicit_rtl_override_raises_plain_latin_text_to_a_uniform_level_two_run`,
+  `an_explicit_override_forces_every_internal_sub_paragraph_across_an_embedded_separator_to_the_same_base`)
+  failed for the exact predicted reason (resolved levels stayed at their
+  own independently-auto-detected values instead of reflecting the forced
+  override), while the other ten stayed green throughout; restored the
+  correct call, reconfirmed all 12 green. `cargo test --workspace`:
+  independently re-derived at a bare `8b9ec6e` baseline (this run's own
+  diff `git stash push -u`-ed out first) — **497** passed / 0 failed (two
+  independent counts: the aggregate `test result:` sum and a raw `grep -c
+  '\.\.\. ok$'`, both agreeing, zero `SKIPPED:` lines — the real
+  `Test_Examples/` corpus is present on this machine), exactly matching
+  this file's own committed baseline claim; stash restored, full suite
+  re-run with this run's own changes in place — **509** passed (+12, all
+  in `xenon-layout`) / 0 failed, again both counts agreeing, again zero
+  `SKIPPED:` lines. `cargo fmt --check` clean after one real `cargo fmt`
+  pass (several new multi-line `assert_eq!` calls needed reflowing);
+  `cargo clippy --workspace --all-targets -- -D warnings` clean;
+  `layer_check.rs`'s `layer_dag_matches_arch_req_1` reconfirmed green
+  (only an external-crate edge added, `xenon-layout -> unicode-bidi`,
+  never an internal `xenon-*` one — `unicode-bidi` itself pulls in zero
+  further transitive crates, so no other edge exists to check). The real
+  CLI was re-run as a non-regression sanity check (`xenon render
+  Test_Examples/pptx/lo_oox_Scene3d_pureImage.pptx --slide 1`, 3976-byte
+  PNG, unchanged behavior) — this change does not itself touch any render
+  path, so this is a non-regression check only, not evidence of new
+  rendering capability (there is none yet to show). Still open:
+  `unicode-segmentation` (grapheme/word/line-boundary iteration, needed for
+  LR-REQ-7a's UAX #14 line-breaking with kinsoku) remains on the "still
+  pending, needs its own intake" list; LR-A4 face resolution; joining BiDi
+  runs with script runs/resolved faces into one LR-A3 step-2 run set; LR-A3
+  steps 4-7 (line breaking, justification, tabs, vertical stacking, and the
+  actual L1-L4 visual reordering) entirely unimplemented. Also noted but
+  **not** picked up this run (see this run's own In-flight entry for why):
+  a real, narrow test-coverage gap in `xenon-core::theme.rs`'s
+  `resolve_slide_stroke_styles` — the fifty-third run's own new Picture
+  stroke tests cover color/width/style including `dash: DashPattern::
+  Solid`, but no test anywhere proves a **non-default** `a:prstDash` value
+  (e.g. `"dash"`) resolves through that same function specifically for a
+  `ShapeNode::Picture` (only `ShapeNode::Shape` has one,
+  `resolve_slide_stroke_styles_resolves_a_shapes_own_prst_dash`) — the code
+  path is structurally identical (both arms call the same
+  `shape_ln_style`), so this is very likely a real but low-risk gap, a
+  good small pickup for a future run.
 
 ## In flight
+- **Fifty-fourth run**: `git log --oneline -3`/`git status` at the very
+  start showed `8b9ec6e` at HEAD (the fifty-third run's own commit) with a
+  clean tracked tree — only the usual long-standing non-colliding untracked
+  files (`Test_Examples/`, `crates/xenon-model/examples/`, `tools/
+  gen_synthetic_pptx.ps1`, the PDF/zip spec archives), the same set every
+  recent run's own note has tracked. No concurrent instance's files were
+  ever dirty at any point this run; reconfirmed clean again immediately
+  before this run's own commit. Picked dependency intake 006 (`unicode-
+  bidi`) from this run's own briefing's first-listed candidate — SPEC-04
+  LR-A9 step 2, the text pipeline's natural next step after dep-intake-005's
+  script itemization — over the briefing's other candidates: `unicode-
+  segmentation` line-breaking intake (also legitimate, but BiDi is the more
+  immediately-next algorithm step per LR-A9's own ordering, itemization
+  before line-breaking); the typed `Presentation`/`Slide` object graph and
+  the arena-backed `ShapeTree` (both re-confirmed, many runs running now,
+  too large for one iteration, and the latter would also touch the
+  exhaustively-matched `ShapeNode` collision shape `xenon-core::theme.rs`
+  has repeatedly been the site of concurrent-instance activity on); `p:
+  clrMapOvr` fill/stroke placeholder-chain wiring (also lives in that same
+  `theme.rs` file, needs a real signature change across two existing
+  collector functions plus a dozen existing unit tests per the thirty-
+  seventh run's own scoping notes — a bigger, riskier slice than this run
+  wanted to start cold). Also considered and explicitly **not** picked up:
+  Picture stroke-dash test coverage (this run found, while reading the
+  fifty-third run's own new tests to understand `theme.rs`'s current
+  state, that its own new Picture-stroke tests only ever exercise `dash:
+  DashPattern::Solid` — no test proves a **non-default** `a:prstDash` value
+  resolves through `resolve_slide_stroke_styles` for a `ShapeNode::Picture`
+  specifically, unlike `ShapeNode::Shape`'s own dedicated
+  `resolve_slide_stroke_styles_resolves_a_shapes_own_prst_dash` test) — a
+  real, genuine, low-risk gap, flagged in this run's own `## Status` entry
+  above for a future run rather than silently left unrecorded, but not
+  itself this run's own target once the BiDi intake was already underway
+  (this file's own standing rule is to finish one coherent slice per run,
+  not split effort across two unrelated ones once a target is chosen).
 - **Fifty-third run**: `git log --oneline -5`/`git status` at the very
   start showed `365b3f2` at HEAD (the fifty-second run's own commit) with
   the exact seven-modified/two-untracked-new-file leftover diff this run's
@@ -1823,6 +1945,44 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-29 fifty-fourth run — dependency intake
+## 006: unicode-bidi + `xenon_layout::bidi::itemize_by_bidi_level`
+## (SPEC-04 LR-A9 step 2, UAX #9 paragraph embedding-level resolution,
+## LR-REQ-4/5); a real Picture stroke-dash test-coverage gap found and
+## flagged, deliberately not fixed this run)
+
+See `## Status` and `## In flight` above for the full account (design
+choice, empirical verification method, red-then-green account, test/build/
+fmt/clippy/layer_check numbers, and what was found-but-deferred). Summary:
+
+- `docs/decisions/dep-intake-006-unicode-bidi.md`: `unicode-bidi 0.3.18`
+  accepted as a direct `xenon-layout` dependency (default features;
+  `=0.3.18` pin; checksum
+  `5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5`; zero
+  transitive crates of its own). `docs/dependency-intake.md` and
+  `specs/dependencies-v0.1.toml` both updated in this same commit
+  (ARCH-REQ-18 pin discipline).
+- `crates/xenon-layout/src/bidi.rs` (new module, registered in `lib.rs`):
+  `ParaLevelSource`, `BidiRun`, `BidiItemization`,
+  `itemize_by_bidi_level(text: &str, explicit_rtl: Option<bool>)`.
+- 12 new tests, all in that module's own inline `#[cfg(test)]` block; a
+  scratch, deleted-after-use `crates/xenon-layout/examples/
+  scratch_bidi_probe.rs` was used to empirically probe the real crate's
+  behavior before any assertion was written (Latin/Hebrew/mixed/digit-only/
+  explicit-override/embedded-separator cases), then deleted.
+- `cargo test --workspace`: **497** (independently re-derived at the bare
+  `8b9ec6e` baseline via `git stash push -u`, matching this file's own
+  committed claim exactly) -> **509** (+12, all `xenon-layout::bidi`), 0
+  failed, counted two independent ways both runs, 0 `SKIPPED:` lines either
+  run. `cargo fmt --check`/`cargo clippy --workspace --all-targets -- -D
+  warnings` both clean; `layer_check.rs` green.
+- Found, flagged, **not** fixed this run: `xenon-core::theme.rs`'s
+  `resolve_slide_stroke_styles` has no test proving a non-default
+  `a:prstDash` value resolves for a `ShapeNode::Picture` specifically (only
+  `ShapeNode::Shape` has one) — a real, narrow, low-risk gap for a future
+  run to close; see this run's own `## In flight`/`## Status` entries above
+  for the full reasoning on why it wasn't this run's own pickup.
 
 ## Done (this iteration, 2026-07-29 fifty-third run — completed a prior
 ## iteration's own API-outage-interrupted work: dependency intake 005

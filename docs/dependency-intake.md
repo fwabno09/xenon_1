@@ -36,6 +36,15 @@
 > step 2's script half, UAX #24); see
 > `docs/decisions/dep-intake-005-unicode-script.md`. No new crate fetch, no
 > version/feature change — same pin already resolved by intake 004.
+>
+> Status note (2026-07-29, round 6 executed): intake 006 accepted
+> unicode-bidi 0.3.18 (xenon-layout, direct — a genuine new crates.io fetch,
+> unrelated to the already-present transitive `unicode-bidi-mirroring`) for
+> `bidi::itemize_by_bidi_level` (SPEC-04 LR-A9 step 2, UAX #9 paragraph
+> embedding-level resolution); see
+> `docs/decisions/dep-intake-006-unicode-bidi.md`. Zero new transitive
+> dependencies (`unicode-bidi` is a leaf node under its default feature
+> set).
 
 ## The rule
 

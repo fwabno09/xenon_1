@@ -18,6 +18,9 @@
 # transitive (rustybuzz) to a direct xenon-layout dependency (LR-A3 step 2
 # script itemization). No version/checksum change -- same pin as its
 # existing transitive resolve.
+# Amended by dep-intake-006 (2026-07-29): unicode-bidi, a genuine new
+# crates.io fetch (direct xenon-layout dependency, zero transitive crates of
+# its own), for BiDi paragraph-embedding-level resolution (LR-A9 step 2).
 
 schema = 1
 
@@ -449,6 +452,17 @@ used_by = ["rustybuzz", "xenon-layout (itemize::itemize_by_script, LR-A3 step 2)
 features = []
 concern = "Unicode script-detection lookup table (zero unsafe); rustybuzz's own shaper-plan selection, and (since intake 005) this engine's own script-run itemizer"
 intake = "docs/decisions/dep-intake-005-unicode-script.md (promoted from transitive; originally audited docs/decisions/dep-intake-004-fonts.md)"
+
+[[dependency]]
+name = "unicode-bidi"
+version = "0.3.18"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
+license = "MIT OR Apache-2.0"
+kind = "direct"
+used_by = ["xenon-layout (bidi::itemize_by_bidi_level, LR-A9 step 2)"]
+features = ["default"] # default = hardcoded-data + std; both needed (see intake note)
+concern = "UAX #9 BiDi paragraph-embedding-level resolution (SPEC-04 LR-A9 step 2, LR-REQ-4/5); one unsafe block in the whole crate (Level::from_slice_unchecked, a documented repr(transparent) slice reinterpret, not itself called by this engine's own module); zero transitive dependencies of its own under this feature set"
+intake = "docs/decisions/dep-intake-006-unicode-bidi.md"
 
 [[dependency]]
 name = "core_maths"
