@@ -1051,8 +1051,108 @@
   are constrained to `xenon-core` + `png` only). `cargo fmt --check`/
   `cargo clippy --workspace --all-targets -- -D warnings` both clean;
   `layer_check.rs` reconfirmed green.
+- **Forty-sixth run**: a real, currently-live bug in slide *ordering* —
+  `xenon_core::render::slide_part_names`'s own doc comment already
+  admitted it sorts slide-typed part names lexicographically as a
+  stopgap for true `p:sldIdLst` document order (SPEC-01
+  `Presentation.slide_ids`, INV-6). A fresh 235-file scan across
+  `Test_Examples/{pptx,google_slides,legacy_ppt}` found this is not
+  hypothetical: 15 real files have >=10 slides, where plain string
+  comparison puts `"slide10.xml"` right after `"slide1.xml"` (`'1' <
+  '2'` at the first differing byte) — e.g. a real 100-slide file's
+  lexicographic order runs slide1, slide10, slide100, slide11, slide12,
+  …, completely scrambled from slide 2 onward. New
+  `xenon_core::presentation::slide_order` reads `p:presentation/
+  p:sldIdLst`'s ordered `p:sldId@r:id` sequence from the officeDocument
+  part and resolves each `r:id` through the same part's own rels
+  (`RelGraph::edge`) to a real part name, in true document order — a
+  correctness fix for the *ordering* problem specifically, deliberately
+  narrower than the full typed `Presentation`/`Slide` object graph
+  (`ObjectId`s, `Slide.layout_ref`, the DM-A2 validation pass) SPEC-01
+  actually specifies and `xenon-model` still does not model at all (that
+  remains its own, larger ticket — confirmed too big for one iteration
+  the same way the arena-`ShapeTree` and `p:spPr`-fill-typing candidates
+  already were, see this run's own "why this item" note below). A real
+  namespace-confusion bug caught and fixed *while building this*, not
+  found by luck afterward: `p:sldId` carries **two** `id`-named
+  attributes — the bare `id` (the numeric slide id, e.g. `"256"`) and
+  the namespaced `r:id` (the relationship reference actually needed) —
+  and this module's own established convention (local-name matching,
+  no real namespace resolution, documented in its own top-of-file scope
+  note) would silently match the wrong one; the new
+  `attr_utf8_prefixed_local` helper requires a `:` in the raw attribute
+  name specifically to rule the bare `id` out. Proven red-then-green
+  against the actual bug, not just against the function's own existence:
+  temporarily stubbed `slide_order` to call `slide_part_names` (the old
+  buggy behavior) via the Edit tool, reran the new real-world test, and
+  it failed exactly as expected (`true_order[1] = slide10.xml, expected
+  slide2.xml`); restored, reran, green again. Two new unit tests in
+  `xenon-core::presentation`'s own inline test module (three-slides.pptx
+  and one-title.pptx, two independent real smoke fixtures too small to
+  exhibit the ordering bug themselves — both fixtures' own numbering
+  happens to already agree with lexicographic order — used instead to
+  pin the resolved sequence and part-existence of every entry) plus one
+  new integration test, `xenon-core::tests::presentation_order`
+  (deliberately a **new file**, not added to `render_e2e.rs`, for
+  collision-avoidance — see below), proving the bug and the fix together
+  on a real 100-slide found file
+  (`Test_Examples/google_slides/gslides_026_long_outline_100sl.pptx`),
+  run with `--nocapture` and confirmed to genuinely execute (no
+  `SKIPPED:` line), per this session's own standing process lesson.
+  `cargo test --workspace`: independently recounted two ways (summed
+  `passed;` fields; a raw `... ok` line count) against a
+  contamination-free baseline (`git stash -u`'d this run's own diff,
+  reran against the bare `42a7960` tree: **459**, matching that commit's
+  own claim exactly, not merely trusted) — **459 -> 462** (3 new tests,
+  as above), both counting methods agreeing at every step. `cargo fmt
+  --check`/`cargo clippy --workspace --all-targets -- -D warnings` both
+  clean; `layer_check.rs` reconfirmed green (3/3).
+  **Not wired into any render entry point this run** — `slide_order`'s
+  own doc comment records this explicitly: `render_all_slides`/
+  `slide_part_names` (both in `xenon-core::render.rs`) still use the old
+  lexicographic stopgap, so the CLI's actual `--all` output order is
+  **not yet fixed end to end** — only the correct primitive now exists,
+  proven at the library level. A deliberate scope boundary, not an
+  oversight: see the "why this item" note in this run's own Done entry
+  below for the collision-avoidance reasoning, and see `## Next` for the
+  small, low-risk follow-up this leaves for the next iteration.
 
 ## In flight
+- **Forty-sixth run — the known live collision zone from this run's own
+  briefing had *just* committed, caught mid-transition, not resolved by
+  assumption**: the briefing named `xenon-cli::{src/main.rs,tests/
+  render_cli.rs}` and `xenon-core::{src/render.rs,tests/render_e2e.rs}`
+  as a live collision zone as of its own writing. This run's first `git
+  status` still showed all four dirty (matching the briefing) with file
+  mtimes seconds old — genuinely live, not stale. Rather than assume
+  either "still live, avoid" or "already landed, proceed" from the
+  briefing text alone, this run polled directly: a tight loop (`git
+  rev-parse HEAD` + `git status --porcelain` on the exact four files, 15s
+  apart) caught the transition firsthand — HEAD moved from `25a9f6c` to
+  `42a7960` and the four files went clean between the first and second
+  poll, a few seconds into this run's own session, before any of this
+  run's own edits existed. Read the landed commit
+  (`42a7960`, "core+cli: xenon render --all batch mode") in full and
+  independently re-verified it (see `## Status` above: 459/0 against a
+  bare `42a7960` tree, matching its own commit-message claim). Per the
+  briefing's own explicit instruction for this exact case ("if it has
+  committed since this briefing... continue from wherever Next now
+  points"), this run then picked its own target with an *additional*,
+  self-imposed constraint the briefing also stressed
+  ("prioritizing genuine collision-avoidance"): given this exact four-
+  file zone has now been the site of active, continuous rendering/CLI
+  work across the forty-third, forty-fourth, and forty-fifth runs in a
+  row, this run treated it as "hot" regardless of its momentary clean
+  state and deliberately did not touch any of the four files even though
+  nothing was preventing it in principle — chose `xenon-core::
+  presentation.rs` (existing, but untouched by any of the last several
+  runs' own collision notes) plus one brand-new test file instead. `git
+  status` on the exact four files was reconfirmed clean immediately
+  before every build/test/fmt/clippy pass and again immediately before
+  this run's own commit — no further churn there at any point this run.
+  The same long-standing non-colliding untracked files (`Test_Examples/`,
+  `crates/xenon-model/examples/`, `tools/gen_synthetic_pptx.ps1`, the
+  PDF/zip spec archives) are still present, untouched.
 - **Forty-fifth run**: `git log --oneline -8`/`git status` at the start
   showed `25a9f6c` at HEAD with a clean tracked tree — the forty-fourth
   run's own commit had already landed on its own (found and confirmed via
@@ -1346,6 +1446,139 @@
   + `tools/gen_synthetic_pptx.ps1` are still present, untracked, and
   untouched — the same long-standing non-colliding concurrent instance's
   files every prior run's note has tracked.
+
+## Done (this iteration, 2026-07-29 forty-sixth run — `xenon_core::
+## presentation::slide_order`: real `p:sldIdLst`/rels-resolved slide
+## ordering, fixing a demonstrated real-world bug in the lexicographic-
+## sort stopgap, deliberately not wired into `render.rs` for
+## collision-avoidance)
+- **Why this item, out of the candidates the briefing named**: DM-REQ-
+  20(a)/(b) (arena-backed `ShapeTree`) was re-confirmed unchanged from
+  every prior run's own assessment — still a genuinely bigger rewrite,
+  out of scope for one iteration. `p:clrMapOvr` for fill/stroke chains
+  was skipped again for the same reason the thirty-seventh run's own
+  632-pair corpus scan already gave: real, but a real corpus scan found
+  zero files where it would currently change any rendered color, and it
+  sits in `xenon-core::theme.rs`, historically this whole project's
+  single most collision-prone file — low-leverage and needlessly risky
+  together. Extending the GraphicFrame-no-paint fix to
+  `render_slide_png`/`render_slide_png_with_chain` was the briefing's own
+  "smallest, safest" candidate, but it lives directly inside
+  `xenon-core::render.rs` — one of the four files the briefing itself
+  named as a live collision zone, and (per the concurrency note above)
+  the site of continuous, active rendering/CLI work for three runs
+  running by the time this run started. `p:cxnSp`'s `stCxn`/`endCxn`
+  connection-anchor typing was investigated and set aside for a
+  different reason: SPEC-01 has no field-table row naming these fields
+  at all (confirmed by grepping every `specs/*.tex`/`appendix/*.tex` file
+  for `stCxn`/`endCxn` — the only hit is App K B.63's "endpoints
+  preserved" gloss, which the bag-preservation this engine already does
+  already satisfies) — typing them would mean inventing model fields the
+  spec doesn't define, not implementing something the spec already
+  specifies, which the iron rule "the specs are the contract" rules out
+  without a registry-disciplined spec edit first (a different, slower
+  ticket). Instead, re-reading `docs/PROGRESS.md`'s own `## Next` item 2
+  and the `slide_part_names`/`crate::presentation` doc comments turned up
+  a fourth candidate neither list of candidates named explicitly: a real,
+  demonstrable, currently-live ordering bug, fixable in a file
+  (`xenon-core::presentation.rs`) genuinely untouched by every recent
+  concurrency episode.
+- **The bug, confirmed real before writing any fix**: `slide_part_names`
+  sorts slide-typed part names as plain strings. A 235-file scan of
+  `Test_Examples/{pptx,google_slides,legacy_ppt}` (every `p:sldIdLst`
+  `r:id` sequence resolved through each file's own presentation rels,
+  compared against ascending numeric slide-number order) found zero
+  files where a *reordered* deck's `sldIdLst` disagreed with ascending
+  numeric order — but a separate check (counting `ppt/slides/slideN.xml`
+  members per file) found 15 of those same 235 files have >=10 slides,
+  where lexicographic string sort is wrong regardless: `"slide10.xml"
+  < "slide2.xml"` byte-for-byte (`'1' < '2'` at the first differing
+  position). Directly confirmed on
+  `Test_Examples/google_slides/gslides_026_long_outline_100sl.pptx` (100
+  real slides): `unzip -l | sort` puts `slide1.xml, slide10.xml,
+  slide100.xml, slide11.xml, slide12.xml, …` — every slide but the first
+  in the wrong position.
+- **What landed**: `crates/xenon-core/src/presentation.rs` gained
+  `slide_order(package, limits) -> Option<Vec<String>>` — reads
+  `p:presentation/p:sldIdLst` from the officeDocument part (found via
+  `package.rel_graph().office_document()`, same as `slide_size_emu`
+  already does), walks its `p:sldId` children in document order, and
+  resolves each one's `r:id` through the exact same part's own rels
+  (`RelGraph::edge(office_doc_name, rid)` → `navigable_target()`) to a
+  real part name — SPEC-01's `Presentation.slide_ids`/INV-6 "document
+  order" read as a practical, ready-to-open part-name list rather than
+  the full typed `ObjectId`-based entity graph SPEC-01 actually specifies
+  (ObjectId-per-slide, `Slide.layout_ref`, the DM-A2 validation pass) —
+  `xenon-model` still has no `Presentation`/`Slide` entity at all (this
+  run confirmed that gap is real and confirmed it is too large for one
+  iteration, not merely repeated the prior claim unchecked), so this is
+  a deliberately narrower slice: fix the *ordering* primitive only,
+  documented honestly as partial in the function's own doc comment.
+  A real bug caught and fixed while implementing, not just an added
+  capability: `p:sldId` carries *both* a bare `id` attribute (the
+  numeric slide id, e.g. `"256"`) and a namespaced `r:id` (the
+  relationship reference actually needed) — this module's own
+  established, documented convention (plain local-name matching, no true
+  XML-namespace resolution) would match the bare `id` first and silently
+  resolve nonsense; the new `attr_utf8_prefixed_local` helper requires a
+  `:` in the raw attribute name, ruling the bare `id` out by construction
+  (confirmed necessary by inspecting a real `<p:sldId id="256"
+  r:id="rId2"/>` element from `corpus/00_smoke/three-slides.pptx` before
+  writing the helper, not discovered by a failing test afterward).
+- **Tests** (all new; none pre-existing changed): two unit tests in
+  `presentation.rs`'s own inline `#[cfg(test)]` module —
+  `slide_order_resolves_sldidlst_sequence_on_three_slides_fixture`
+  (`corpus/00_smoke/three-slides.pptx`, pins the exact resolved
+  slide1/2/3.xml sequence and that every entry actually opens as a real
+  part) and `slide_order_resolves_the_single_entry_sldidlst_on_one_title_
+  fixture` (a second, independent one-slide fixture, ruling out an
+  off-by-one that only cancels out at exactly three entries) — plus one
+  new integration-test file,
+  `crates/xenon-core/tests/presentation_order.rs`
+  (`real_world_100_slide_deck_lexicographic_sort_misorders_slides_but_
+  sldidlst_order_is_correct`), a **new file** rather than an addition to
+  `render_e2e.rs` specifically to keep this run's own diff clear of every
+  file in the collision zone. Run with `--nocapture` and confirmed to
+  print no `SKIPPED:` line (i.e. genuinely executed against the real
+  100-slide fixture, not silently degraded) — this session's own
+  standing process lesson, checked explicitly rather than assumed.
+  Red-then-green proven against the *actual claimed bug*, not just the
+  new function's existence: temporarily replaced `slide_order`'s body
+  with `return Some(crate::render::slide_part_names(package));` (the old
+  buggy behavior) via the Edit tool, reran the new integration test, and
+  it failed exactly as predicted
+  (`true_order[1] = /ppt/slides/slide10.xml, expected it to end with
+  slide2.xml`) while the two small-fixture unit tests kept passing
+  unchanged (neither three-slides.pptx nor one-title.pptx has enough
+  slides to expose the bug — confirming those two tests alone would
+  *not* have caught a regression here, which is exactly why the 100-slide
+  real-world test exists); reverted, reran, green again.
+- **Verification**: `cargo test --workspace` recounted two independent
+  ways (summed `passed;` fields across every suite; a raw `^test .* \.\.\.
+  ok$` line count) at every measurement, always agreeing —
+  contamination-free baseline first (`git stash -u` this run's own diff,
+  ran against the bare `42a7960` tree): **459 passed, 0 failed**,
+  matching that commit's own message exactly, independently reconfirmed
+  rather than trusted at face value; `git stash pop` restored this run's
+  own work, reran: **462 passed, 0 failed** (the 3 new tests above,
+  nothing else changed). `cargo fmt --check` (one real formatting pass
+  needed and applied) / `cargo clippy --workspace --all-targets -- -D
+  warnings` both clean; `crates/xenon-core/tests/layer_check.rs`
+  reconfirmed green (3/3, unchanged — no crate-layering edge crossed;
+  `presentation.rs` was already inside `xenon-core`, already permitted to
+  see `xenon-model`/`xenon-opc`/`xenon-xml` directly).
+- **Deliberately not done this run, flagged honestly**: `slide_order` is
+  **not wired into any render entry point**. `xenon-core::render.rs`'s
+  own `slide_part_names` (used by both `render_slide_by_index` and
+  `render_all_slides`) still sorts lexicographically — the CLI's actual
+  `xenon render --all` output order is **unaffected by this run**; only
+  the correct primitive now exists, proven at the library level, not
+  yet reachable from the actual binary. This was a deliberate
+  collision-avoidance choice (see the concurrency note above), not an
+  oversight — flagged plainly in `slide_order`'s own doc comment and
+  here, and named as the natural next step in `## Next` below, so a
+  future run doesn't have to rediscover that the two functions have
+  since diverged.
 
 ## Done (this iteration, 2026-07-29 forty-fifth run — `xenon render --all`
 ## batch mode: SPEC-11's own `slide%03d.png` / continue-past-failures /
@@ -6307,7 +6540,25 @@
      `p:sldIdLst`-order slide
      enumeration (xenon-model doesn't model `p:presentation` yet —
      `xenon-core::presentation`/`slide_part_names` are stopgaps, flagged
-     in-code). **Landed, seventeenth run**: fill/style *inheritance*
+     in-code). **Ordering half landed, forty-sixth run**: `xenon_core::
+     presentation::slide_order` now reads `p:sldIdLst`'s real `r:id`
+     sequence and resolves it through the officeDocument part's own rels
+     — proven against a real 100-slide found file where the old
+     lexicographic stopgap is demonstrably wrong (`gslides_026_long_
+     outline_100sl.pptx`, see that run's own Done entry). **Deliberately
+     not wired into `slide_part_names`/`render_all_slides` yet** (both
+     still in `xenon-core::render.rs`, kept untouched this run for
+     collision-avoidance — see that run's own concurrency note) — the
+     CLI's actual `--all` output order is still the old, occasionally-
+     wrong lexicographic one; wiring the two together (`slide_part_names`
+     falling back to `slide_order` when it resolves, else its current
+     lexicographic sort) is a small, low-risk, next-iteration follow-up,
+     the natural next pick once `render.rs` is confirmed idle. The
+     full typed `Presentation`/`Slide` object graph (`ObjectId`s per
+     slide, `Slide.layout_ref`, DM-A2 validation) `xenon-model` itself
+     still doesn't model remains open, unaffected by this slice — a
+     separate, bigger ticket, re-confirmed too large for one iteration
+     while scoping this one. **Landed, seventeenth run**: fill/style *inheritance*
      through the placeholder chain (geometry inherited since the eighth
      run; fill now does too, `xenon_core::theme::
      resolve_slide_fills_with_chain`) — no real found file was located

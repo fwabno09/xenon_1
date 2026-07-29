@@ -74,6 +74,104 @@ fn attr_i64(tree: &RawTree, node: usize, attr_name: &[u8]) -> Option<i64> {
         .ok()
 }
 
+/// Slide part names in **true presentation order**: `p:presentation/
+/// p:sldIdLst`'s ordered `p:sldId@r:id` sequence, each resolved to a real
+/// part name through the officeDocument part's own relationship edges
+/// (SPEC-01 `Presentation.slide_ids`, INV-6 "document order").
+///
+/// This is the correct-order counterpart to
+/// [`crate::render::slide_part_names`]'s lexicographic-string-sort
+/// stopgap, which that function's own doc comment already flags as wrong
+/// for slide counts >= 10 (string `"slide10.xml"` sorts before
+/// `"slide2.xml"`) and, more generally, for any deck whose *display*
+/// order has ever been changed by dragging slides around in an editor: a
+/// slide part's *file name* reflects when it was first created, never its
+/// current position — `p:sldIdLst` is the only field in the format that
+/// records the latter. (Confirmed while building this: a 235-file scan of
+/// `Test_Examples/{pptx,google_slides,legacy_ppt}` found every sampled
+/// file's `sldIdLst` order already agreeing with plain ascending
+/// slide-number order — no actual *reordering* case turned up in this
+/// corpus — but 15 of those same 235 files have >=10 slides, where the
+/// lexicographic-string-sort bug is directly observable and currently
+/// live regardless.)
+///
+/// Returns `None` if the officeDocument part, `p:sldIdLst`, or the part's
+/// own rels can't be found/parsed at all — callers should fall back to
+/// [`crate::render::slide_part_names`] in that case, the same defensive
+/// posture [`slide_size_emu`] already uses (fall back to the default
+/// slide size). An individual `p:sldId` entry whose `r:id` doesn't
+/// resolve to a real part (SPEC-01's own "slide listed in `sldIdLst` but
+/// part missing" edge case: `broken-reference`, entry *retained*) is
+/// skipped in the returned list here rather than fabricated as a
+/// placeholder — this function returns a practical, ready-to-open
+/// part-name list, not the full typed `Presentation`/`Slide` object graph
+/// (`ObjectId`s, `Slide.layout_ref`, the DM-A2 validation pass) that
+/// `xenon-model` still does not model at all; that remains a separate,
+/// larger ticket (see this module's own top-of-file scope note) than the
+/// ordering fix this function narrowly makes. **Not yet wired into any
+/// render entry point** (`crate::render::{slide_part_names,
+/// render_all_slides}` still use the lexicographic stopgap) — those live
+/// in `crate::render`, this iteration's own collision-avoidance target,
+/// so the wiring is left for the next iteration to do as a small,
+/// low-risk follow-up once that file is confirmed idle.
+#[must_use]
+pub fn slide_order(package: &Package, limits: &XmlLimits) -> Option<Vec<String>> {
+    let office_doc = package.rel_graph().office_document()?;
+    let office_doc_name = office_doc.navigable_target()?.to_string();
+    let part = package.part(&office_doc_name)?;
+    let tree = part.xml(limits).ok()?;
+    let sld_id_lst = find_first_by_local_name(tree, tree.root_index(), b"sldIdLst")?;
+    let RawKind::Element { children, .. } = &tree.node(sld_id_lst).kind else {
+        return None;
+    };
+    let mut names = Vec::new();
+    for &child in children {
+        let is_sld_id = matches!(
+            &tree.node(child).kind,
+            RawKind::Element { name, .. } if local_tag(name) == b"sldId"
+        );
+        if !is_sld_id {
+            continue;
+        }
+        // `p:sldId` carries *two* `id`-named attributes: the bare `id`
+        // (the numeric slide id, irrelevant here) and the namespaced
+        // `r:id` (the relationship reference we need) — matching on local
+        // name alone without requiring a prefix would silently pick up
+        // the wrong one, so `attr_utf8_prefixed_local` requires a `:` in
+        // the raw attribute name.
+        let Some(rid) = attr_utf8_prefixed_local(tree, child, b"id") else {
+            continue;
+        };
+        if let Some(edge) = package.rel_graph().edge(&office_doc_name, &rid) {
+            if let Some(target) = edge.navigable_target() {
+                names.push(target.to_string());
+            }
+        }
+    }
+    Some(names)
+}
+
+/// Like [`attr_i64`]'s attribute lookup, but only matches a *prefixed*
+/// attribute name (contains `:`) whose local part (after the prefix)
+/// equals `local`, decoded as UTF-8 text (not parsed as a number) — the
+/// `r:id` case, where the element also carries an unprefixed `id` that
+/// must not be confused with it. Not a real namespace resolution (this
+/// module's own established, documented simplification — see the
+/// top-of-file scope note); matching *any* prefix is safe in practice
+/// because ECMA-376 always spells this attribute `r:id`.
+fn attr_utf8_prefixed_local(tree: &RawTree, node: usize, local: &[u8]) -> Option<String> {
+    let RawKind::Element { attrs, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    let raw = attrs
+        .iter()
+        .find(|a| match a.name.iter().position(|&b| b == b':') {
+            Some(pos) => &a.name[pos + 1..] == local,
+            None => false,
+        })?;
+    std::str::from_utf8(&raw.value_raw).ok().map(str::to_string)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -97,5 +195,45 @@ mod tests {
             .expect("package opens");
         let (cx, cy) = slide_size_emu(&package, &XmlLimits::default()).expect("sldSz found");
         assert_eq!((cx, cy), (DEFAULT_SLIDE_W_EMU, DEFAULT_SLIDE_H_EMU));
+    }
+
+    #[test]
+    fn slide_order_resolves_sldidlst_sequence_on_three_slides_fixture() {
+        let bytes = fs::read(corpus_path("three-slides.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let order = slide_order(&package, &XmlLimits::default()).expect("sldIdLst resolves");
+        assert_eq!(
+            order.len(),
+            3,
+            "three-slides.pptx has three p:sldId entries"
+        );
+        for name in &order {
+            assert!(
+                package.part(name).is_some(),
+                "resolved part {name} must actually exist in the package"
+            );
+        }
+        // this fixture's own sldIdLst (rId2/rId3/rId4) maps, via its own
+        // rels, to slide1/2/3.xml in that exact sequence -- assert the
+        // real resolved order, not just the count.
+        assert!(order[0].ends_with("slide1.xml"), "order[0] = {}", order[0]);
+        assert!(order[1].ends_with("slide2.xml"), "order[1] = {}", order[1]);
+        assert!(order[2].ends_with("slide3.xml"), "order[2] = {}", order[2]);
+    }
+
+    #[test]
+    fn slide_order_resolves_the_single_entry_sldidlst_on_one_title_fixture() {
+        // A second, independent real fixture (one `p:sldId` entry, not
+        // three) -- catches any coincidence specific to the three-slide
+        // fixture's own numbering that the test above alone couldn't rule
+        // out (e.g. an accidental off-by-one that only cancels out at
+        // exactly three entries).
+        let bytes = fs::read(corpus_path("one-title.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let order = slide_order(&package, &XmlLimits::default()).expect("sldIdLst resolves");
+        assert_eq!(order.len(), 1);
+        assert!(order[0].ends_with("slide1.xml"), "order[0] = {}", order[0]);
     }
 }
