@@ -10,3 +10,13 @@ workspace = true
 
 [dependencies]
 xenon-model = { path = "../xenon-model" }
+# intake 004 (docs/decisions/dep-intake-004-fonts.md): text shaping, behind
+# the Shaper seam (spec02.tex's own xenon-layout row). Feature set is fixed
+# at the workspace.dependencies declaration.
+rustybuzz = { workspace = true }
+
+[dev-dependencies]
+# Shared, purpose-built test-font corpus from the same project (fontations)
+# that owns skrifa/read-fonts -- dev-only, never shipped, no production
+# font-bundling decision implied (that is still open, see the intake note).
+font-test-data = { workspace = true }

@@ -17,9 +17,11 @@
 //! landed side by side. [`scene::resolve_scene_with_chain`] adds
 //! placeholder position/size **inheritance** through a caller-supplied
 //! slideLayout/slideMaster chain (`xenon-core::render` drives the IO-A1
-//! rels navigation to find those parts). Text shaping, theme *color*/font
-//! resolution, autofit, and the preset-geometry evaluator are not yet
-//! implemented.
+//! rels navigation to find those parts). Text *shaping* (single-run,
+//! left-to-right only — see [`shape`]'s own doc comment) landed with
+//! dep-intake-004, proven at the library level, not yet reachable from
+//! any render entry point. Theme *color*/font resolution, autofit, and
+//! the preset-geometry evaluator are not yet implemented.
 #![forbid(unsafe_code)]
 
 pub mod affine;
@@ -28,3 +30,4 @@ pub mod geometry;
 pub mod math;
 pub mod placeholder;
 pub mod scene;
+pub mod shape;

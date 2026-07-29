@@ -1184,8 +1184,60 @@
   restored. `cargo fmt --check`/`cargo clippy --workspace --all-targets
   -- -D warnings` both clean; `layer_check.rs` reconfirmed green (3/3 —
   no new crate dependency, no layering edge crossed).
+- **Forty-ninth run — dependency intake 004, at the user's own direct
+  request** (not a scheduled loop iteration): rustybuzz 0.20.1
+  (`xenon-layout`, text shaping behind a new `shape::Shaper` seam) and
+  skrifa 0.45.1 (`xenon-raster`, font parsing + glyph-outline lookup via
+  a new `glyph` module), both already named in App K B.1's own locked
+  manifest row and `spec02.tex`'s own `xenon-layout` crate reference;
+  `font-test-data 0.8.0` (dev-only, both crates) as the proof corpus —
+  the `fontations` project's own shared test-font set, used specifically
+  so this round's own tests exercise real font-binary parsing without
+  also having to make the production font-bundling decision. Full
+  7-point intake scoring (concern/licence/maintenance/unsafe-surface/
+  determinism/features/pins) in `docs/decisions/dep-intake-004-fonts.md`;
+  `specs/dependencies-v0.1.toml` gained 19 new entries plus `used_by`
+  extensions on three already-pinned transitive crates (`bytemuck`,
+  `log`, `bitflags`) now also pulled in by the font stack. **Deliberately
+  does not land production glyph rendering**: no font-bundling decision
+  has been made (which family, what licence, how embedded — a
+  non-crates.io network sanction distinct from every round's own
+  crates.io-only window), so neither new module has any call site in
+  `xenon-core`'s own render path yet — both are proven at the library
+  level only, the same "primitive exists, not yet wired in" posture
+  `presentation::slide_order` took for two runs before its own follow-up
+  landed. `cargo test --workspace`: 468 -> 477 passed (8 new tests: 4 in
+  `xenon_layout::shape`, 4 in `xenon_raster::glyph`), 0 failed. Two
+  genuine truncation-tolerance surprises found and corrected via direct
+  empirical probing before finalizing assertions, not guessed: rustybuzz
+  and skrifa each tolerate a *different* amount of font-byte truncation
+  before failing (Ahem's own high redundancy means a half-length
+  truncation still parses under rustybuzz; skrifa's `metrics()` is
+  infallible-by-design and reports degenerate `(0, 0)` rather than `None`
+  once the sfnt header alone parses but table content is out of range) —
+  both modules' own tests now assert the real, probed behavior, not an
+  assumption. `cargo fmt --check`/`cargo clippy --workspace --all-targets
+  -- -D warnings` both clean; `layer_check.rs` reconfirmed green (no
+  layering edge crossed — `xenon-layout`'s new dependency is a leaf
+  crate from its own perspective, `xenon-raster -> xenon-layout` only,
+  same DAG as before).
 
 ## In flight
+- **Forty-ninth run**: user-directed, not the scheduled loop — the user
+  asked directly for text rendering to be added, was told this needs a
+  dependency intake first, and confirmed to proceed. `git status`/`git
+  log --oneline -5` at the start showed `7e3cc7a` at HEAD with a clean
+  tracked tree; re-checked again after the crate-level `cargo add` +
+  build/test/clippy/fmt pass (a concurrent instance's own
+  `xenon-core::{presentation.rs, tests/presentation_order.rs}` work was
+  transiently dirty mid-round — 213/47 lines respectively — but had
+  committed on its own by the next check, so no reconciliation was this
+  round's own to do); reconfirmed clean immediately before staging. This
+  round's own files (`Cargo.toml`, `crates/xenon-layout/{Cargo.toml,src/
+  lib.rs,src/shape.rs}`, `crates/xenon-raster/{Cargo.toml,src/lib.rs,
+  src/glyph.rs}`, `docs/decisions/dep-intake-004-fonts.md`, `docs/
+  dependency-intake.md`, `specs/dependencies-v0.1.toml`) never overlapped
+  that instance's own.
 - **Forty-eighth run**: this run's own briefing named `xenon-core::
   {src/render.rs,tests/presentation_order.rs}` as a live collision zone
   as of its own writing, with explicit instructions to avoid those files
@@ -1553,6 +1605,150 @@
   + `tools/gen_synthetic_pptx.ps1` are still present, untracked, and
   untouched — the same long-standing non-colliding concurrent instance's
   files every prior run's note has tracked.
+- **Fiftieth run** (renumbered from this run's own initial "forty-ninth" —
+  see this run's own `## Done` entry below for why: a concurrent instance
+  independently claimed "forty-ninth" for its own, entirely different,
+  rustybuzz/skrifa dependency-intake work in this same file before this
+  run committed): `xenon_core::presentation::{slide_size_emu,
+  slide_order}` now delegate to `xenon_model::lift::lift_presentation`
+  instead of independently re-walking the raw XML tree — the forty-eighth
+  run's own "natural future caller, not yet wired to it" is now wired.
+  Behavior-preserving on the real 235-file `Test_Examples` corpus (a
+  throwaway before/after dump tool, deleted after use, diffed byte-
+  identical), including both real files that exercise the "`p:sldIdLst`
+  structurally absent" edge case (`python-pptx_minimal.pptx`,
+  `python-pptx_no-slides.pptx`); a new committed test locks that edge case
+  in. See this run's own `## Done` entry below for the full account,
+  including a live, still-in-flight concurrent instance (a rustybuzz/
+  skrifa text-shaping dependency intake in `xenon-layout`/`xenon-raster`,
+  the collision zone this session's own briefing named) observed
+  progressing further partway through this run, and its own PROGRESS.md
+  entry appearing in this same shared file mid-edit — routed around
+  entirely, zero file overlap in the actual source/test files either side
+  touched.
+
+## Done (this iteration, 2026-07-29 forty-ninth run — dependency intake
+## 004: rustybuzz (xenon-layout Shaper seam) + skrifa (xenon-raster
+## glyph-outline lookup), user-directed; crates + a minimal proven-at-
+## the-library-level scaffold only, no render-entry-point wiring, no
+## production font decided)
+
+- **Why this item, and why now**: the user directly asked what else to
+  add beyond rendering; text rendering was recommended as the highest-
+  visual-payoff gap (every render this whole session has produced is
+  shapes-only — no shape or placeholder text has ever drawn); the user
+  asked for it; told that it needs a new dependency first (this project's
+  own CLAUDE.md: "nothing outside the sanctioned set lands without a
+  written audit note"); the user said to start that process. Both
+  crates were already named in App K B.1's own locked manifest row and
+  `specs/spec02.tex`'s own `xenon-layout` crate reference ("shaping
+  integration (rustybuzz behind the `Shaper` seam)") — this is not a new
+  architectural direction the engine's own spec didn't anticipate, it is
+  landing a candidate the spec already named and intake 003's own
+  "still pending" list already flagged by name.
+- **The intake**: `docs/decisions/dep-intake-004-fonts.md`, full 7-point
+  scoring per `docs/dependency-intake.md`'s own process for both direct
+  crates plus the dev-only `font-test-data`. Real, verified (not
+  guessed) data throughout: unsafe-construct counts used a precise
+  `\bunsafe\s*(fn|impl|trait|\{)` grep after a naive substring count was
+  caught over-counting rustybuzz's own HarfBuzz-derived `unsafe_to_break`
+  identifier family; rustybuzz's 8 real `wasm-shaper`-gated unsafe impls
+  were confirmed non-compiled into this build (feature not enabled,
+  confirmed via the crate's own `#[cfg(feature = ...)]` gate, not
+  assumed); skrifa's resolved feature set (`std` only — `autohint_
+  shaping` NOT enabled despite being in skrifa's own default set) was
+  confirmed via `cargo metadata`'s actual resolve-node output, not
+  inferred from the `Cargo.toml` line alone, after an earlier draft of
+  the note had it backwards. `specs/dependencies-v0.1.toml` gained 19 new
+  `[[dependency]]` entries (rustybuzz, skrifa, read-fonts, font-types,
+  ttf-parser, font-test-data, smallvec, unicode-{bidi-mirroring,ccc,
+  properties,script}, core_maths, libm, once_cell, bytemuck_derive,
+  proc-macro2, quote, syn, unicode-ident) plus `used_by`/`features`
+  corrections on three already-pinned crates the font stack also now
+  pulls in: `bytemuck` (intake 003's own entry had `features =
+  ["aarch64_simd"]`; the real resolved set, confirmed via `cargo metadata`
+  after `bitflags`/`log` needed the same treatment, is `["aarch64_simd",
+  "bytemuck_derive", "derive", "extern_crate_alloc",
+  "min_const_generics"]` — corrected in place, not silently left stale),
+  `log`, `bitflags` (both gained `rustybuzz` in `used_by`). `docs/
+  dependency-intake.md` gained round-3 and round-4 status notes at the
+  top (round 3, tiny-skia+png, had never gotten one — added retroactively
+  so the note sequence is complete, not just this round's own entry).
+- **A real, recorded transitive-parser duplication, not hidden**: this
+  workspace now carries *two* independent font-binary parsers —
+  `ttf-parser` (via rustybuzz's own shaping implementation) and
+  `read-fonts` (via skrifa) — genuine supply-chain and binary-size cost.
+  Not mergeable this round (rustybuzz's shaping code is written directly
+  against `ttf-parser`'s own types; skrifa/read-fonts is the deliberately
+  chosen glyph-outline extractor); flagged as a future hygiene-pass
+  candidate in the intake note itself, not swept under anything.
+- **What landed in code**: `xenon_layout::shape` (new) — a minimal
+  `Shaper` trait + `RustybuzzShaper` impl, single-run/LTR-only, output in
+  font design units (never EMU — that mapping is a separate, later
+  step). `xenon_raster::glyph` (new) — `glyph_outline_exists`/
+  `font_summary`, thin wrappers over `skrifa::FontRef`/`MetadataProvider`
+  proving real font parsing + glyph-outline lookup. Neither module has
+  any call site anywhere in `xenon-core`'s own render path — both are
+  library-level-only, the same "primitive exists, not yet wired in"
+  posture `presentation::slide_order` held for two full runs before its
+  own follow-up landed (forty-seventh run) — flagged explicitly in both
+  modules' own doc comments so a future run doesn't have to rediscover
+  it. A third function, `xenon_layout::shape::resolve_font_bytes_stub`,
+  exists purely to document *why* `a:latin`/`a:ea`/`a:cs`'s own mined
+  `FontFace.typeface` string (a name like `"Calibri"`) cannot resolve to
+  real font bytes yet — always returns `None`, a deliberate stub, not an
+  unfinished implementation.
+- **Two genuine truncation-tolerance surprises, found by direct
+  empirical probing, not assumed**: an early draft test asserted that a
+  half-length truncation of the Ahem test font must fail to parse under
+  `rustybuzz::Face::from_slice` — it didn't (Ahem's own bytes are highly
+  redundant, near-identical square glyph outlines, so every table the
+  parser needs happens to still fit in the first half); a temporary probe
+  test swept truncation lengths and printed real pass/fail results before
+  the real assertion was rewritten to use a quarter-length truncation
+  instead (confirmed to genuinely fail). Separately, `skrifa::FontRef::
+  new` + `.metrics()` turned out to be *infallible by design*: bytes long
+  enough for the 12-byte sfnt header but too short for real `head`/`maxp`
+  table content still "parse" successfully, reporting a degenerate
+  `Some((0, 0))` rather than `None` — a second probe swept lengths
+  again, and the real test now asserts both regimes honestly (genuinely
+  too-short bytes -> `None`; header-only-but-hollow bytes -> the honest
+  degenerate answer, not a panic and not a fabricated plausible-looking
+  value). Both probe tests were removed before the final commit, kept
+  only as this record of what they found.
+- **Tests**: 4 new in `xenon_layout::shape` (nonempty-glyph-list-with-
+  positive-advance on a real ASCII run, verified against Ahem's own
+  defining "every glyph is exactly one em wide" property read back from
+  the same parsed face rather than hardcoded; empty-string shapes to an
+  empty not-`None` list; the truncation regime above; a second
+  independent font, Tinos, shaping `"A"` to a genuinely different advance
+  than Ahem does, ruling out a hardcoded-single-font coincidence). 4 new
+  in `xenon_raster::glyph` (plausible units-per-em/nonzero glyph-count on
+  a real font; glyph 0 `.notdef` resolves while an out-of-range id
+  legally reports `Some(false)`, not an error; the truncation regime
+  above; the same second-independent-font cross-check). `cargo test
+  --workspace`: 468 -> 477 passed, 0 failed.
+- **Verification**: `cargo build --workspace --all-targets` clean;
+  `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo
+  fmt --check` clean (one `cargo fmt` pass applied first); `layer_check.
+  rs` reconfirmed green (`xenon-layout`'s and `xenon-raster`'s new
+  dependencies are both leaf/external, no ARCH-REQ-1 edge added or
+  crossed — `xenon-raster -> xenon-layout` is unchanged).
+- **Deliberately not done, flagged honestly, not silently assumed**: no
+  glyph is painted anywhere; no `.pptx`-referenced typeface (`a:latin`
+  etc.) resolves to real bytes; no font is bundled with the engine; no
+  line-breaking/bidi/multi-run composition; the SPEC-14 fuzz obligation
+  is only partially discharged (deterministic seeded-truncation coverage
+  in this round's own tests; full libFuzzer targets still pending the
+  same cargo-fuzz+nightly tool sanction intake 001's own targets have
+  been waiting on since 2026-07-24). The real, human-facing next decision
+  — which font family to bundle, under what licence, sourced from where,
+  and how embedded — is named explicitly in the intake note's own
+  "Consequences" section and was raised to the user directly in this
+  same turn, not decided unilaterally.
+- REQ: App K B.1 (`rustybuzz`, `skrifa`/`read-fonts` rows), `spec02.tex`'s
+  own `xenon-layout` crate reference, ARCH-REQ-9/18, REL-REQ-5, B.2
+  (determinism guardrails).
 
 ## Done (this iteration, 2026-07-29 forty-eighth run — `xenon-model`'s
 ## first typed lift of `ppt/presentation.xml` itself
@@ -6919,7 +7115,48 @@
      no rel resolution; `xenon_core::presentation::slide_order` remains
      the only thing that actually resolves an `r:id` to a real part, and
      is a natural future caller of this new type, not yet wired to it).
-     The full typed `Presentation`/`Slide` object graph (`ObjectId`s per
+     **Wired, forty-ninth run**: `xenon_core::presentation::{slide_size_emu,
+     slide_order}` now delegate their raw-XML mining to
+     `xenon_model::lift::lift_presentation` instead of independently
+     re-walking the tree with hand-rolled attribute parsing — the "natural
+     future caller" the forty-eighth run's entry named above. `r:id`
+     matching is now namespace-family-aware (`NsIndex`-driven, inherited
+     from the model's own lift) rather than the old "any prefix before
+     `:id`" heuristic; INV-5 ("the model never resolves") is respected —
+     the actual `r:id` -> part-name resolution over the rel graph still
+     happens here in `xenon-core`, only the mining step moved. One
+     deliberate residual duplication was kept, not folded in: a small
+     presence-only `has_direct_child_named` check so `slide_order` can
+     still tell "`p:sldIdLst` structurally absent" (→ `None`, the
+     documented fallback-to-`slide_part_names` trigger) apart from
+     "present but empty/unresolvable" (→ `Some(vec![])`) —
+     `LiftedPresentation::slide_ids` alone mines both shapes to the same
+     empty `Vec`, so collapsing the distinction would have silently
+     changed the fallback trigger for a hypothetical real-but-malformed
+     file with slide parts on disk but no `sldIdLst` at all. **Proven two
+     ways**: (1) a throwaway before/after regression tool (not committed —
+     deleted after use, per its own header) ran both public functions over
+     all 235 real `Test_Examples/{pptx,google_slides}` files before and
+     after the refactor; `diff` on the two runs' output was empty — byte-
+     identical `slide_size_emu`/`slide_order` results on every file,
+     including the two real files that exercise the "absent `sldIdLst`"
+     edge case this refactor's doc comment worried about
+     (`python-pptx_minimal.pptx`, `python-pptx_no-slides.pptx`, both
+     genuine zero-slide decks with no `p:sldIdLst` element at all,
+     confirmed by direct `unzip`/`grep`) — both still correctly return
+     `None`, not `Some(vec![])`, from `slide_order`. (2) a new committed
+     test, `presentation_order.rs`'s
+     `slide_order_is_none_when_sldidlst_is_structurally_absent_on_a_real_zero_slide_file`,
+     asserts exactly that on `python-pptx_no-slides.pptx`, run with
+     `--nocapture` and confirmed to print no `SKIPPED:` line (i.e. it
+     genuinely executed against the real file on this machine, not
+     silently skipped). The real CLI was also re-run end-to-end afterward
+     (`xenon render --all` on `gslides_033_shape_gallery_11sl.pptx`, the
+     same fixture `render_entry_points_use_true_presentation_order_not_
+     lexicographic` already covers) — 11/11 slides rendered, slide2's PNG
+     visually inspected and confirmed to show the expected yellow-green
+     square (`99CC33`) at position 1, matching that test's own documented
+     expectation. The full typed `Presentation`/`Slide` object graph (`ObjectId`s per
      slide, `Slide.layout_ref`, masters/notes-masters/`theme_by_master`,
      DM-A2 validation) `xenon-model` still doesn't model in full remains
      open, unaffected beyond that one narrow slice — still a separate,

@@ -14,6 +14,21 @@
 > B.4); see `docs/decisions/dep-intake-002-sha2.md`. The round-1 "No
 > `sha2`" consequence below is retired for engine code; fixture-manifest
 > hashing stays in the PowerShell builder until its own ticket.
+>
+> Status note (2026-07-27, round 3 executed): intake 003 accepted
+> tiny-skia 0.12.0 + png 0.18.1 (xenon-raster) for the CPU raster backend
+> and pinned PNG encoder; see `docs/decisions/dep-intake-003-raster.md`.
+>
+> Status note (2026-07-29, round 4 executed): intake 004 accepted
+> rustybuzz 0.20.1 (xenon-layout, text shaping behind the `Shaper` seam)
+> and skrifa 0.45.1 (xenon-raster, font parsing/glyph-outline extraction),
+> plus font-test-data 0.8.0 (dev-only); see
+> `docs/decisions/dep-intake-004-fonts.md`. This round lands the crates and
+> a minimal `Shaper` seam proven against the dev-only test-font corpus —
+> it does **not** land production glyph rendering, which needs a separate,
+> still-open decision about which font family to bundle and how (a
+> non-crates.io network sanction, distinct from every round's own
+> crates.io-only window).
 
 ## The rule
 

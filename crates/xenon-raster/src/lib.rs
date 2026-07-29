@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod glyph;
 pub mod raster;
 pub mod render;
 pub mod scene;

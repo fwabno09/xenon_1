@@ -11,6 +11,9 @@
 # Amended by dep-intake-002 (2026-07-27): sha2 tree for ObjectId (B.4).
 # Amended by dep-intake-003 (2026-07-27): tiny-skia + png tree for the raster
 # backend and pinned PNG encoder (B.1 "Raster" row, B.10).
+# Amended by dep-intake-004 (2026-07-29): rustybuzz (xenon-layout Shaper
+# seam) + skrifa/read-fonts (xenon-raster glyph-outline extraction) tree;
+# font-test-data (dev-only, both crates).
 
 schema = 1
 
@@ -218,10 +221,10 @@ version = "1.25.2"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 license = "Zlib OR Apache-2.0 OR MIT"
 kind = "transitive"
-used_by = ["tiny-skia"]
-features = ["aarch64_simd"]
+used_by = ["tiny-skia", "rustybuzz", "skrifa", "read-fonts", "font-types"]
+features = ["aarch64_simd", "bytemuck_derive", "derive", "extern_crate_alloc", "min_const_generics"] # widened by intake 004 (font-types's own #[derive(Pod, Zeroable)] use); exact set confirmed via `cargo metadata`, not guessed
 concern = "pixel-buffer pod-casting; the tree's largest unsafe count (389 token lines), a widely-audited primitive — recorded in the intake note"
-intake = "docs/decisions/dep-intake-003-raster.md"
+intake = "docs/decisions/dep-intake-003-raster.md; used_by/features extended by dep-intake-004-fonts.md"
 
 [[dependency]]
 name = "strict-num"
@@ -240,10 +243,10 @@ version = "0.4.33"
 checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 license = "MIT OR Apache-2.0"
 kind = "transitive"
-used_by = ["tiny-skia"]
+used_by = ["tiny-skia", "rustybuzz"]
 features = []
-concern = "standard logging facade; no logger installed by xenon-raster, so a no-op dependency at runtime"
-intake = "docs/decisions/dep-intake-003-raster.md"
+concern = "standard logging facade; no logger installed anywhere in this workspace, so a no-op dependency at runtime"
+intake = "docs/decisions/dep-intake-003-raster.md; used_by extended by dep-intake-004-fonts.md"
 
 [[dependency]]
 name = "png"
@@ -262,10 +265,10 @@ version = "2.13.1"
 checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 license = "MIT OR Apache-2.0"
 kind = "transitive"
-used_by = ["png"]
+used_by = ["png", "rustybuzz"]
 features = []
-concern = "png's chunk-flags type (4 unsafe-token lines)"
-intake = "docs/decisions/dep-intake-003-raster.md"
+concern = "png's chunk-flags type / rustybuzz's own internal flag sets (4 unsafe-token lines)"
+intake = "docs/decisions/dep-intake-003-raster.md; used_by extended by dep-intake-004-fonts.md"
 
 [[dependency]]
 name = "crc32fast"
@@ -321,3 +324,212 @@ used_by = ["flate2 (via png)"]
 features = []
 concern = "second, older miniz_oxide line alongside the 0.9.1 direct pin (xenon-opc, intake 001): png -> flate2 floats its own semver-compatible range; recorded duplication, not a determinism or correctness problem (the two copies never share state)"
 intake = "docs/decisions/dep-intake-003-raster.md"
+
+[[dependency]]
+name = "rustybuzz"
+version = "0.20.1"
+checksum = "fd3c7c96f8a08ee34eff8857b11b49b07d71d1c3f4e88f8a88d4c9e9f90b1702"
+license = "MIT"
+kind = "direct"
+used_by = ["xenon-layout"]
+features = ["std"] # default-features = false: wasm-shaper off
+concern = "text shaping (App K B.1 'rustybuzz' row; spec02.tex xenon-layout Shaper seam)"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "skrifa"
+version = "0.45.1"
+checksum = "dd5b090b1690f1c63a8659574ea987c557f1cc571e24dedcba89458f32d0ccb5"
+license = "MIT OR Apache-2.0"
+kind = "direct"
+used_by = ["xenon-raster"]
+features = ["std"] # default-features = false: autohint_shaping/libm/spec_next/traversal all off (confirmed via `cargo metadata`)
+concern = "font parsing + glyph-outline extraction (App K B.1 'skrifa/read-fonts' row; feeds the reserved-but-not-yet-called blit_glyphs raster call)"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "read-fonts"
+version = "0.42.1"
+checksum = "2c69341f5f744623061a258e9d06a0213783a89ec23b6efb88a1c0c4ed285559"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["skrifa"]
+features = ["std"]
+concern = "skrifa's own required font-table-reading layer (forbid(unsafe_code))"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "font-types"
+version = "0.12.2"
+checksum = "0a7299a780854a6d391be2ae1c8521c9368471b559dbfd6a8dbd9f407eaff100"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["read-fonts"]
+features = ["bytemuck"]
+concern = "read-fonts's shared scalar/table-record types (3 unsafe-token lines, bytemuck pod-cast markers)"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "ttf-parser"
+version = "0.25.1"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["rustybuzz"]
+features = []
+concern = "rustybuzz's own font-table reader; a second, independent font-binary parser alongside read-fonts -- recorded duplication, see the intake note's own transitive-tree section"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "font-test-data"
+version = "0.8.0"
+checksum = "e108b5258e08805ec011aaad3ff4bd4b8ea592b6de5a0fb128bf75d23d195448"
+license = "MIT OR Apache-2.0"
+kind = "direct"
+used_by = ["xenon-layout (dev)", "xenon-raster (dev)"]
+features = ["default"]
+concern = "fontations project's own shared test-font corpus; dev-only, never a build/runtime dependency of any shipped artifact"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "smallvec"
+version = "1.15.2"
+checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["rustybuzz"]
+features = []
+concern = "rustybuzz's own internal buffer type (74 real unsafe constructs -- stack/heap hybrid vector internals, same posture as arrayvec/bytemuck in intake 003)"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "unicode-bidi-mirroring"
+version = "0.4.0"
+checksum = "5dfa6e8c60bb66d49db113e0125ee8711b7647b5579dc7f5f19c42357ed039fe"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["rustybuzz"]
+features = []
+concern = "bidi glyph-mirroring lookup table (forbid(unsafe_code)); not yet exercised by this intake's own LTR-only scaffold"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "unicode-ccc"
+version = "0.4.0"
+checksum = "ce61d488bcdc9bc8b5d1772c404828b17fc481c0a582b5581e95fb233aef503e"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["rustybuzz"]
+features = []
+concern = "Unicode canonical-combining-class lookup table (forbid(unsafe_code)); diacritic reordering, not yet exercised"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "unicode-properties"
+version = "0.1.4"
+checksum = "7df058c713841ad818f1dc5d3fd88063241cc61f49f5fbea4b951e8cf5a8d71d"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["rustybuzz"]
+features = []
+concern = "general Unicode character-property lookups (zero unsafe)"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "unicode-script"
+version = "0.5.8"
+checksum = "383ad40bb927465ec0ce7720e033cb4ca06912855fc35db31b5755d0de75b1ee"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["rustybuzz"]
+features = []
+concern = "Unicode script-detection lookup table (zero unsafe); rustybuzz's own shaper-plan selection"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "core_maths"
+version = "0.1.1"
+checksum = "77745e017f5edba1a9c1d854f6f3a52dac8a12dd5af5d2f54aecf61e43d80d30"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["rustybuzz", "ttf-parser"]
+features = []
+concern = "no_std float-math trait shim; on this workspace's std build resolves to std's own intrinsics, not libm's (zero unsafe) -- see intake note's own determinism-note"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "libm"
+version = "0.2.16"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["core_maths (manifest dependency; not the code path this std build actually executes)"]
+features = []
+concern = "pure-Rust float-math fallback (63 real unsafe constructs); present in the resolved tree but not the code path invoked under this workspace's std feature set -- see intake note"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "once_cell"
+version = "1.21.4"
+checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["read-fonts"]
+features = []
+concern = "lazy-initialization helper (zero unsafe)"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "bytemuck_derive"
+version = "1.11.0"
+checksum = "f65693059b6b9c588b9f62fed1cedbf0a8b805631457ea162d68f0de186f3de5"
+license = "Zlib OR Apache-2.0 OR MIT"
+kind = "transitive"
+used_by = ["bytemuck (proc-macro, build-time only)"]
+features = []
+concern = "#[derive(Pod, Zeroable)] macro support; proc-macro, never linked into any artifact"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "proc-macro2"
+version = "1.0.107"
+checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["bytemuck_derive"]
+features = []
+concern = "proc-macro toolchain (build-time only, never linked)"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "quote"
+version = "1.0.47"
+checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["bytemuck_derive"]
+features = []
+concern = "proc-macro toolchain (build-time only, never linked)"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "syn"
+version = "2.0.119"
+checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
+license = "MIT OR Apache-2.0"
+kind = "transitive"
+used_by = ["bytemuck_derive"]
+features = []
+concern = "proc-macro toolchain (build-time only, never linked)"
+intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "unicode-ident"
+version = "1.0.24"
+checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+license = "MIT OR Apache-2.0 AND Unicode-3.0"
+kind = "transitive"
+used_by = ["proc-macro2", "syn"]
+features = []
+concern = "Unicode identifier-validity tables for proc-macro2/syn's own tokenizers (build-time only, never linked)"
+intake = "docs/decisions/dep-intake-004-fonts.md"
