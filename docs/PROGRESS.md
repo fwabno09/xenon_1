@@ -1627,6 +1627,191 @@
   entirely, zero file overlap in the actual source/test files either side
   touched.
 
+## Done (this iteration, 2026-07-29 fiftieth run — wires
+## `xenon_core::presentation::{slide_size_emu,slide_order}` onto
+## `xenon_model::lift::lift_presentation`'s typed mining, closing the
+## forty-eighth run's own "not yet wired to it" note)
+
+- **Run-number note**: this run's own briefing and internal working notes
+  called this the "forty-ninth run" throughout (the next number after the
+  forty-eighth run's own committed entry, `7e3cc7a` at `HEAD` when this
+  run started). Partway through, a concurrent instance's own new `## Done`
+  heading appeared in this same file, in this same shared working tree,
+  independently also labeled "forty-ninth run" (its own, entirely
+  different, rustybuzz/skrifa dependency-intake work — see that entry
+  immediately below this one). Renumbered this run's own entry to
+  "fiftieth" purely to keep the two headings distinct in this file, not
+  because either side's work depends on or collides with the other's —
+  they touch zero common files. Recorded plainly per this session's own
+  "reconcile honestly" standing instruction rather than silently
+  overwriting or picking a number without explanation.
+- **Why this item**: the forty-eighth run's own doc comment on
+  `LiftedPresentation` named `xenon_core::presentation::slide_order` as
+  "a natural future caller of this new type, not yet wired to it";
+  `docs/PROGRESS.md`'s own Next list (this session's briefing) named
+  "continuing the typed Presentation/Slide object graph in xenon-model
+  (wiring `LiftedPresentation`'s `slide_ids` with real rel resolution...)"
+  as a candidate, and this is the disjoint, genuinely-scoped slice of that
+  item that respects INV-5 ("the model never resolves"): the *mining*
+  step moves into the shared typed lift; the *resolution* step (`r:id` ->
+  real part name over the rel graph) stays in `xenon-core`, exactly where
+  it already was.
+- **Collision-zone check, start of run**: `git log`/`git status` showed
+  `7e3cc7a` at HEAD with `Cargo.toml`/`Cargo.lock`/
+  `crates/xenon-layout/Cargo.toml`/`crates/xenon-raster/Cargo.toml` all
+  dirty, plus a new, still-uncommitted `docs/decisions/
+  dep-intake-004-fonts.md` (a `rustybuzz 0.20.1` + `skrifa 0.45.1` +
+  dev-only `font-test-data 0.8.0` text-shaping dependency intake) — the
+  exact live collision zone this session's own briefing named, confirmed
+  live by direct observation, not assumed. Picked `xenon-core::
+  presentation.rs`/`xenon-core::tests::presentation_order.rs` instead:
+  neither `Cargo.toml`/`Cargo.lock` nor `xenon-layout`/`xenon-raster` at
+  all, zero file overlap. **Progressed further during this run**: by the
+  time this run reached its own commit step, `crates/xenon-layout/
+  src/lib.rs` and `crates/xenon-raster/src/lib.rs` had also gone dirty,
+  two new untracked files appeared (`crates/xenon-layout/src/shape.rs`,
+  `crates/xenon-raster/src/glyph.rs`), and that instance's own
+  `docs/PROGRESS.md` edits landed in this same shared file (see the
+  run-number note above) — the same instance visibly still live and
+  moving forward throughout, not stalled. Left entirely untouched; this
+  run's own `git add` at commit time named its own two source/test files
+  plus this doc explicitly (never `git add -A`), specifically so the
+  other instance's uncommitted work could not be swept into this run's
+  commit by accident.
+- **What changed**: `crates/xenon-core/src/presentation.rs` —
+  `slide_size_emu`/`slide_order` no longer hand-walk the raw `RawTree`
+  with their own `find_first_by_local_name`/`attr_i64`/
+  `attr_utf8_prefixed_local` helpers (all three deleted); both now call a
+  new private `office_document_tree` (rel-graph resolve + part lookup +
+  parse, the one shared step) followed by `xenon_model::lift::
+  lift_presentation`, reading `LiftedPresentation::{slide_size,slide_ids}`
+  directly. `slide_ids[].r_id` is now resolved by the model's own
+  namespace-*family*-aware attribute match (`NsIndex`-driven, distinguishing
+  the relationships-namespace `r:id` from a same-local-name `id` in some
+  other namespace) rather than the old "any prefix before `:id`" string
+  heuristic — strictly more correct, not just shorter.
+- **The one deliberate residual duplication, and why**: the old
+  `slide_order` returned `None` — the documented signal callers
+  (`xenon_core::render::ordered_slide_part_names`) use to fall back to
+  `slide_part_names`'s lexicographic stopgap — whenever `p:sldIdLst` was
+  structurally *absent*, but `Some` (possibly empty) whenever it was
+  *present*, even with zero or all-unresolvable `p:sldId` entries.
+  `LiftedPresentation::slide_ids` mines both shapes ("absent" and
+  "present but empty") to the same empty `Vec`, so a naive port would have
+  silently collapsed that distinction — safe for every file in this
+  session's own 235-file corpus (no file has slide parts on disk *and* a
+  missing `sldIdLst`), but not provably safe in general. Kept a small,
+  presence-only `has_direct_child_named` helper (direct children only, no
+  attribute parsing, no recursion — far less than the three deleted
+  helpers together) so `slide_order` can still tell the two cases apart
+  before ever calling `lift_presentation`.
+- **Proof, method 1 — real-corpus regression, both directions**: a
+  throwaway `crates/xenon-core/examples/dump_presentation_order.rs` (never
+  committed — deleted immediately after use, exactly as its own header
+  said it would be) walked all 235 real `.pptx` files under
+  `Test_Examples/{pptx,google_slides}` and printed `slide_size_emu`/
+  `slide_order` for each. Ran once against the pre-refactor code (baseline
+  captured to a scratch file), once against the post-refactor code, and
+  `diff`'d the two — **zero differences, all 235 files**, including the
+  two real files that turned out to exercise the "absent `sldIdLst`" edge
+  case (`python-pptx_minimal.pptx`, `python-pptx_no-slides.pptx`; both
+  confirmed by direct `unzip -p ... ppt/presentation.xml | grep sldIdLst`
+  to have literally zero `p:sldIdLst` elements and zero
+  `ppt/slides/slideN.xml` parts) — both still return `slide_order = None`
+  post-refactor, not `Some(vec![])`.
+- **Proof, method 2 — a new committed test**:
+  `crates/xenon-core/tests/presentation_order.rs`'s new
+  `slide_order_is_none_when_sldidlst_is_structurally_absent_on_a_real_zero_slide_file`
+  asserts exactly the above on `python-pptx_no-slides.pptx`, plus that
+  `slide_size_emu` still resolves `(9_144_000, 6_858_000)` on the same
+  file (proving the shared `office_document_tree` step didn't couple the
+  two functions' success paths). Run with `--nocapture`
+  (`cargo test -p xenon-core --test presentation_order -- --nocapture`):
+  all 3 tests in that file printed no `SKIPPED:` line and passed — this
+  session's own standing "verify no silent skips on any
+  `Test_Examples`-referencing test" rule satisfied directly, not assumed.
+- **Real CLI/pixel evidence**: `cargo run -p xenon-cli -- render
+  Test_Examples/google_slides/gslides_033_shape_gallery_11sl.pptx --all
+  -o <dir>` — `11 rendered, 0 failed`. `slide002.png` (this fixture's own
+  `true_order[1]`, per `presentation_order.rs`'s pre-existing
+  `render_entry_points_use_true_presentation_order_not_lexicographic`
+  test) visually inspected: four rotated squares, the first a yellow-green
+  (`99CC33`) rectangle — matching that test's own documented expectation
+  for this exact slide, confirming the real CLI entry point still
+  addresses slides correctly through this run's refactored `slide_order`
+  end to end, not just at the library level.
+- **Test counts, in two stages (the concurrent instance committed partway
+  through this run — see below)**. *Mid-run*, while that instance was
+  still uncommitted: `cargo test --workspace` on the ambient, jointly-dirty
+  working tree reported 477 — **not** trusted as this run's own number
+  (the same "shared working tree silently contaminated by a second live
+  instance" pitfall the forty-first run's own `## Status` entry already
+  recorded), so this run isolated its own delta instead via
+  `git stash push -- crates/xenon-core/src/presentation.rs
+  crates/xenon-core/tests/presentation_order.rs` (only this run's own two
+  files), re-running `cargo test -p xenon-core`, then `git stash pop` and
+  re-running again: **178 -> 179 passed, 0 failed, +1**, cross-checked
+  both by summing every `test result:` line's own `N passed` and by
+  counting individual `test ... ok` lines. *By the time this run reached
+  its own commit step*, the other instance had actually finished and
+  committed (`91b54e9`, "deps: dependency intake 004") — so the
+  whole-workspace figure could finally be measured cleanly. Fresh
+  `cargo test --workspace` at `91b54e9` with this run's own two files
+  stashed back out: **476 passed, 0 failed** (both counting methods
+  agreeing); with this run's changes restored: **477 passed, 0 failed**
+  (both methods agreeing again) — i.e. **468 (session baseline at
+  `7e3cc7a`) -> 476 (`91b54e9`, +8) -> 477 (this run, +1)**, every step in
+  that chain now independently measured by this run itself, not merely
+  arithmetic. **A discrepancy found and worth recording, not silently
+  corrected in place**: the `91b54e9` commit's own two `## Done`/`##
+  Status` entries both self-report "`468 -> 477` passed (8 new tests)" —
+  but `468 + 8 = 476`, not `477`, and this run's own from-scratch,
+  two-method recount at `91b54e9` alone (this run's files stashed out, as
+  above) independently confirms **476**, matching the arithmetic, not the
+  other instance's self-reported `477`. Almost certainly the same
+  contamination pattern the forty-first run's own entry already
+  catalogued: that instance's own final verification run most likely
+  executed while this run's own uncommitted `+1` test was already sitting
+  in the same shared working tree, silently absorbed into its self-report
+  the same way the forty-first run's episode described happening to *this
+  run's own* work back then. Per this file's own established precedent
+  (twenty-fifth/forty-first runs: correct going forward, don't silently
+  rewrite a past entry) that commit's own text is left as originally
+  written, but should be read as **468 -> 476 (+8)**, not 477, until/unless
+  a human reconciles the entry text itself.
+- **Verification**: `cargo build --workspace` clean;
+  `cargo clippy --workspace --all-targets -- -D warnings` clean (the
+  concurrent instance's own now-committed `91b54e9` work included, not
+  just this run's own files); `cargo fmt --check -p xenon-core` clean (the
+  only files this run touched, both before and after `91b54e9` landed —
+  unaffected either way). *Mid-run*, before `91b54e9` landed, `cargo fmt
+  --check` on the whole workspace did report diffs, but exclusively in
+  the concurrent instance's own two then-in-flight files
+  (`crates/xenon-layout/src/shape.rs`, `crates/xenon-raster/src/glyph.rs`)
+  — correctly left untouched (fixing another live instance's own
+  unfinished files would be the opposite of collision-avoidance).
+  *By this run's own commit step*, `91b54e9` had landed and `cargo fmt
+  --check` on the whole workspace came back clean with no diffs at all —
+  its own files were already properly formatted, confirming this run
+  never needed to intervene. No `Cargo.toml`/`Cargo.lock` change by this
+  run itself, no new crate-layering edge crossed (`xenon-core` already
+  depended on `xenon-model`, ARCH-REQ-1) — `91b54e9`'s own `Cargo.*`/
+  `xenon-layout`/`xenon-raster` changes are that commit's, not this one's.
+- **Commit hygiene**: staged and committed only
+  `crates/xenon-core/src/presentation.rs`,
+  `crates/xenon-core/tests/presentation_order.rs`, and `docs/PROGRESS.md`
+  by explicit path — never `git add -A`/`git add .`. By the time this run
+  actually committed, the concurrent instance had already committed its
+  own `Cargo.*`/`xenon-layout`/`xenon-raster`/`docs/dependency-intake.md`/
+  `specs/dependencies-v0.1.toml` changes as `91b54e9`, so this run's
+  commit sits cleanly on top of that as its new parent — explicit-path
+  staging meant this would have stayed safe even if that commit had
+  landed later instead.
+- REQ: SPEC-01 §4 field table (`Presentation.slide_size`/
+  `Presentation.slide_ids`), INV-5 (references, not values — the
+  resolution step stays imperative, in `xenon-core`), ARCH-REQ-1 (edge set
+  unchanged).
+
 ## Done (this iteration, 2026-07-29 forty-ninth run — dependency intake
 ## 004: rustybuzz (xenon-layout Shaper seam) + skrifa (xenon-raster
 ## glyph-outline lookup), user-directed; crates + a minimal proven-at-
@@ -7115,7 +7300,10 @@
      no rel resolution; `xenon_core::presentation::slide_order` remains
      the only thing that actually resolves an `r:id` to a real part, and
      is a natural future caller of this new type, not yet wired to it).
-     **Wired, forty-ninth run**: `xenon_core::presentation::{slide_size_emu,
+     **Wired, fiftieth run** (renumbered from "forty-ninth" — a concurrent
+     instance's own rustybuzz/skrifa dependency-intake work independently
+     claimed that number first in this same file; see the `## Done` entry
+     for the full account): `xenon_core::presentation::{slide_size_emu,
      slide_order}` now delegate their raw-XML mining to
      `xenon_model::lift::lift_presentation` instead of independently
      re-walking the tree with hand-rolled attribute parsing — the "natural

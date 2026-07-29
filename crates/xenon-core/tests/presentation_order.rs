@@ -16,7 +16,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use xenon_core::presentation::slide_order;
+use xenon_core::presentation::{slide_order, slide_size_emu};
 use xenon_core::render::{
     render_all_slides, render_slide_by_index, render_slide_png_with_theme, slide_part_names,
 };
@@ -192,5 +192,50 @@ fn render_entry_points_use_true_presentation_order_not_lexicographic() {
         second, &expected,
         "render_all_slides's second outcome must also match true_order[1], not \
          lexicographic[1]"
+    );
+}
+
+/// Regression proof for the presentation.rs typed-lift refactor (forty-
+/// ninth run): `slide_order`/`slide_size_emu` moved from an independent
+/// raw-XML walk onto `xenon_model::lift::lift_presentation`, but
+/// `LiftedPresentation::slide_ids` alone can't distinguish "`p:sldIdLst`
+/// structurally absent" from "present but empty" (both mine to an empty
+/// `Vec`) -- `slide_order`'s own doc comment says the *absent* case must
+/// stay `None` (the documented trigger callers use to fall back to
+/// `slide_part_names`'s lexicographic stopgap), not silently become
+/// `Some(vec![])`. This is a real, found file exercising exactly that:
+/// zero `ppt/slides/slideN.xml` parts and no `p:sldIdLst` element
+/// anywhere in `ppt/presentation.xml` at all (`unzip -p
+/// Test_Examples/pptx/python-pptx_no-slides.pptx ppt/presentation.xml |
+/// grep -c sldIdLst` -> `0`, confirmed before writing this assertion).
+#[test]
+fn slide_order_is_none_when_sldidlst_is_structurally_absent_on_a_real_zero_slide_file() {
+    let Some(bytes) = test_examples_file_or_skip("pptx", "python-pptx_no-slides.pptx") else {
+        return;
+    };
+    let package =
+        Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default()).expect("package opens");
+    let limits = XmlLimits::default();
+
+    assert_eq!(
+        slide_part_names(&package).len(),
+        0,
+        "this fixture must genuinely have zero slide-typed parts"
+    );
+    assert_eq!(
+        slide_order(&package, &limits),
+        None,
+        "sldIdLst is structurally absent on this real file -- slide_order must return \
+         None (the documented fallback-to-slide_part_names trigger), not Some(vec![])"
+    );
+
+    // slide_size_emu must still resolve independently -- both functions now
+    // share `office_document_tree`'s rel-graph resolution +
+    // `lift_presentation`, so this also proves that sharing didn't
+    // accidentally couple the two functions' success paths together.
+    assert_eq!(
+        slide_size_emu(&package, &limits),
+        Some((9_144_000, 6_858_000)),
+        "p:sldSz is present on this file even though p:sldIdLst is not"
     );
 }

@@ -1,19 +1,48 @@
-//! Slide-dimension lookup (`p:presentation/p:sldSz@cx/@cy`) via a direct
-//! raw-XML walk of the officeDocument part (usually `/ppt/presentation.xml`,
-//! found via the rel graph, never hardcoded).
+//! Slide-dimension + slide-order lookup for `ppt/presentation.xml`
+//! (usually found at that path, but always resolved via the rel graph's
+//! officeDocument edge, never hardcoded).
 //!
-//! **Recorded scope note:** `xenon-model` does not yet model
-//! `p:presentation` (a `Presentation` struct with `slide_size_emu`, App K
-//! B.3's row) — that is real `xenon-model` scope and this iteration's
-//! authorized surface was dependency intake + `xenon-layout` +
-//! `xenon-raster` only, not new `xenon-model` typed-tree coverage. This
-//! narrow, single-purpose reader lives here (xenon-core, which the
-//! ARCH-REQ-1 edge set already allows to see xenon-opc/xenon-xml/
-//! xenon-model directly) rather than in `xenon-layout` (which must stay a
-//! pure function of already-lifted model types, LR-INV-1) — flagged in
-//! `docs/PROGRESS.md` as a gap for the future Presentation-lift ticket to
-//! properly discharge with a typed, capture-preserving read.
+//! **Now a thin imperative-resolution wrapper around
+//! [`xenon_model::lift::lift_presentation`]** rather than an independent
+//! raw-XML walk: the "future Presentation-lift ticket" this module's own
+//! prior doc comment named to properly discharge `p:sldSz`/`p:sldIdLst`
+//! mining is this run — `xenon-model` gained a typed, single-part lift of
+//! `ppt/presentation.xml` (`LiftedPresentation::{slide_size,slide_ids}`)
+//! in a prior iteration, and this module's own hand-rolled attribute/
+//! child-walk logic (parsing `cx`/`cy`, matching `p:sldId`'s namespaced
+//! `r:id` vs. its bare `id`) duplicated exactly what that lift now does,
+//! more precisely (namespace-family-aware `r:id` matching via `NsIndex`,
+//! not a "any prefix before `:id`" heuristic).
+//!
+//! `xenon-model` itself deliberately never resolves an `r:id` to a real
+//! part (INV-5, "references, not values; the model never resolves") — so
+//! the actual `p:sldId@r:id` -> slide-part-name resolution over the rel
+//! graph, and the `p:sldSz`-absent 16:9 default, both still live here in
+//! `xenon-core` exactly as before this refactor; only the raw-XML mining
+//! step itself is now shared with `xenon-model`'s own typed lift instead
+//! of duplicated. ARCH-REQ-1's edge set already allows `xenon-core` to see
+//! `xenon-model` directly (this module has always used
+//! `xenon_model::package::Package`), so this is not a new dependency edge.
+//!
+//! **One deliberate residual duplication, for behavior parity**: the old
+//! `slide_order` returned `None` (not `Some(vec![])`) whenever `p:sldIdLst`
+//! was structurally *absent* — the documented signal callers use to fall
+//! back to [`crate::render::slide_part_names`]'s lexicographic stopgap —
+//! while returning `Some` (possibly empty) whenever `p:sldIdLst` was
+//! *present*, even with zero or all-unresolvable entries.
+//! `LiftedPresentation::slide_ids` alone can't distinguish "absent" from
+//! "present but empty" (both mine to an empty `Vec`), and collapsing that
+//! distinction would silently change `ordered_slide_part_names`'s fallback
+//! trigger for any real-but-malformed file with slide parts on disk but no
+//! `p:sldIdLst` (an edge case with zero examples in this repo's 235-file
+//! corpus, per the before/after regression run backing this refactor, but
+//! not provably impossible). [`has_direct_child_named`] below is therefore
+//! kept as a small, presence-only check (no attribute parsing, no
+//! recursion) — everything it does NOT need to duplicate (value mining)
+//! has moved to the shared lift.
 
+use xenon_model::diag::Diagnostic;
+use xenon_model::lift::lift_presentation;
 use xenon_model::package::Package;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
@@ -25,35 +54,52 @@ pub const DEFAULT_SLIDE_W_EMU: i64 = 12_192_000;
 /// See [`DEFAULT_SLIDE_W_EMU`].
 pub const DEFAULT_SLIDE_H_EMU: i64 = 6_858_000;
 
+/// Resolve the officeDocument part's own parsed tree, keyed by its real
+/// part name (never hardcoded to `/ppt/presentation.xml`). Shared by both
+/// public functions below so the rel-graph/part-lookup/parse steps live in
+/// exactly one place.
+fn office_document_tree<'p>(
+    package: &'p Package,
+    limits: &XmlLimits,
+) -> Option<(String, &'p RawTree)> {
+    let office_doc = package.rel_graph().office_document()?;
+    let name = office_doc.navigable_target()?.to_string();
+    let part = package.part(&name)?;
+    let tree = part.xml(limits).ok()?;
+    Some((name, tree))
+}
+
 /// Read `(cx, cy)` from the officeDocument part's `p:sldSz`, or `None` if
 /// the officeDocument rel is missing, the part fails to parse, or
 /// `p:sldSz` / its `cx`/`cy` attributes are absent or unparseable.
 #[must_use]
 pub fn slide_size_emu(package: &Package, limits: &XmlLimits) -> Option<(i64, i64)> {
-    let office_doc = package.rel_graph().office_document()?;
-    let name = office_doc.navigable_target()?;
-    let part = package.part(name)?;
-    let tree = part.xml(limits).ok()?;
-    let sld_sz = find_first_by_local_name(tree, tree.root_index(), b"sldSz")?;
-    let cx = attr_i64(tree, sld_sz, b"cx")?;
-    let cy = attr_i64(tree, sld_sz, b"cy")?;
-    Some((cx, cy))
+    let (name, tree) = office_document_tree(package, limits)?;
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let lifted = lift_presentation(tree, &name, &mut diags)?;
+    let size = lifted.slide_size?;
+    Some((size.cx, size.cy))
 }
 
-fn find_first_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
-    let n = tree.node(node);
-    let RawKind::Element { name, children, .. } = &n.kind else {
-        return None;
+/// Does `node` have a *direct* child element whose local name (after any
+/// `prefix:`) is exactly `local`? Presence-only — no attribute parsing, no
+/// recursion into descendants — kept solely so [`slide_order`] can
+/// distinguish "`p:sldIdLst` structurally absent" (→ `None`, the fallback
+/// trigger) from "present but empty/unresolvable" (→ `Some(vec![])`), a
+/// distinction [`xenon_model::tree::LiftedPresentation::slide_ids`] alone
+/// can't make (both mine to an empty `Vec` — see this module's own
+/// top-of-file doc comment for why that residual duplication is kept
+/// rather than folded into the shared lift).
+fn has_direct_child_named(tree: &RawTree, node: usize, local: &[u8]) -> bool {
+    let RawKind::Element { children, .. } = &tree.node(node).kind else {
+        return false;
     };
-    if local_tag(name) == local {
-        return Some(node);
-    }
-    for &child in children {
-        if let Some(found) = find_first_by_local_name(tree, child, local) {
-            return Some(found);
-        }
-    }
-    None
+    children.iter().any(|&child| {
+        matches!(
+            &tree.node(child).kind,
+            RawKind::Element { name, .. } if local_tag(name) == local
+        )
+    })
 }
 
 fn local_tag(name: &[u8]) -> &[u8] {
@@ -61,17 +107,6 @@ fn local_tag(name: &[u8]) -> &[u8] {
         Some(pos) => &name[pos + 1..],
         None => name,
     }
-}
-
-fn attr_i64(tree: &RawTree, node: usize, attr_name: &[u8]) -> Option<i64> {
-    let RawKind::Element { attrs, .. } = &tree.node(node).kind else {
-        return None;
-    };
-    let raw = attrs.iter().find(|a| a.name.as_slice() == attr_name)?;
-    std::str::from_utf8(&raw.value_raw)
-        .ok()?
-        .parse::<i64>()
-        .ok()
 }
 
 /// Slide part names in **true presentation order**: `p:presentation/
@@ -118,77 +153,49 @@ fn attr_i64(tree: &RawTree, node: usize, attr_name: &[u8]) -> Option<i64> {
 /// own rels can't be found/parsed at all — callers should fall back to
 /// [`crate::render::slide_part_names`] in that case, the same defensive
 /// posture [`slide_size_emu`] already uses (fall back to the default
-/// slide size). An individual `p:sldId` entry whose `r:id` doesn't
-/// resolve to a real part (SPEC-01's own "slide listed in `sldIdLst` but
-/// part missing" edge case: `broken-reference`, entry *retained*) is
-/// skipped in the returned list here rather than fabricated as a
-/// placeholder — this function returns a practical, ready-to-open
-/// part-name list, not the full typed `Presentation`/`Slide` object graph
-/// (`ObjectId`s, `Slide.layout_ref`, the DM-A2 validation pass) that
-/// `xenon-model` still does not model at all; that remains a separate,
-/// larger ticket (see this module's own top-of-file scope note) than the
-/// ordering fix this function narrowly makes. **Not yet wired into any
-/// render entry point** (`crate::render::{slide_part_names,
-/// render_all_slides}` still use the lexicographic stopgap) — those live
-/// in `crate::render`, this iteration's own collision-avoidance target,
-/// so the wiring is left for the next iteration to do as a small,
-/// low-risk follow-up once that file is confirmed idle.
+/// slide size). **Also `None` when `p:sldIdLst` itself is structurally
+/// absent** (see this module's own top-of-file doc comment for why that
+/// distinction from "present but empty" is deliberately preserved via
+/// [`has_direct_child_named`], not collapsed now that value-mining
+/// delegates to [`lift_presentation`]). An individual `p:sldId` entry
+/// whose `r:id` doesn't resolve to a real part (SPEC-01's own "slide
+/// listed in `sldIdLst` but part missing" edge case: `broken-reference`,
+/// entry *retained*) is skipped in the returned list here rather than
+/// fabricated as a placeholder — this function returns a practical,
+/// ready-to-open part-name list, not the full typed `Presentation`/`Slide`
+/// object graph (`ObjectId`s, `Slide.layout_ref`, the DM-A2 validation
+/// pass) that `xenon-model` still does not model at all; that remains a
+/// separate, larger ticket (see this module's own top-of-file scope
+/// note) than the ordering fix this function narrowly makes. **Wired into
+/// the render entry points** since the forty-seventh run
+/// (`crate::render::ordered_slide_part_names`, called from both
+/// `render_slide_by_index` and `render_all_slides`).
 #[must_use]
 pub fn slide_order(package: &Package, limits: &XmlLimits) -> Option<Vec<String>> {
-    let office_doc = package.rel_graph().office_document()?;
-    let office_doc_name = office_doc.navigable_target()?.to_string();
-    let part = package.part(&office_doc_name)?;
-    let tree = part.xml(limits).ok()?;
-    let sld_id_lst = find_first_by_local_name(tree, tree.root_index(), b"sldIdLst")?;
-    let RawKind::Element { children, .. } = &tree.node(sld_id_lst).kind else {
+    let (office_doc_name, tree) = office_document_tree(package, limits)?;
+    if !has_direct_child_named(tree, tree.root_index(), b"sldIdLst") {
         return None;
-    };
+    }
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let lifted = lift_presentation(tree, &office_doc_name, &mut diags)?;
     let mut names = Vec::new();
-    for &child in children {
-        let is_sld_id = matches!(
-            &tree.node(child).kind,
-            RawKind::Element { name, .. } if local_tag(name) == b"sldId"
-        );
-        if !is_sld_id {
-            continue;
-        }
+    for entry in &lifted.slide_ids {
         // `p:sldId` carries *two* `id`-named attributes: the bare `id`
         // (the numeric slide id, irrelevant here) and the namespaced
-        // `r:id` (the relationship reference we need) — matching on local
-        // name alone without requiring a prefix would silently pick up
-        // the wrong one, so `attr_utf8_prefixed_local` requires a `:` in
-        // the raw attribute name.
-        let Some(rid) = attr_utf8_prefixed_local(tree, child, b"id") else {
+        // `r:id` (the relationship reference we need) — `lift_presentation`
+        // already resolved this by attribute *namespace family*, not a
+        // literal-prefix heuristic, so `SlideIdRef::r_id` here is always
+        // the right one when present at all.
+        let Some(rid) = entry.r_id.as_deref() else {
             continue;
         };
-        if let Some(edge) = package.rel_graph().edge(&office_doc_name, &rid) {
+        if let Some(edge) = package.rel_graph().edge(&office_doc_name, rid) {
             if let Some(target) = edge.navigable_target() {
                 names.push(target.to_string());
             }
         }
     }
     Some(names)
-}
-
-/// Like [`attr_i64`]'s attribute lookup, but only matches a *prefixed*
-/// attribute name (contains `:`) whose local part (after the prefix)
-/// equals `local`, decoded as UTF-8 text (not parsed as a number) — the
-/// `r:id` case, where the element also carries an unprefixed `id` that
-/// must not be confused with it. Not a real namespace resolution (this
-/// module's own established, documented simplification — see the
-/// top-of-file scope note); matching *any* prefix is safe in practice
-/// because ECMA-376 always spells this attribute `r:id`.
-fn attr_utf8_prefixed_local(tree: &RawTree, node: usize, local: &[u8]) -> Option<String> {
-    let RawKind::Element { attrs, .. } = &tree.node(node).kind else {
-        return None;
-    };
-    let raw = attrs
-        .iter()
-        .find(|a| match a.name.iter().position(|&b| b == b':') {
-            Some(pos) => &a.name[pos + 1..] == local,
-            None => false,
-        })?;
-    std::str::from_utf8(&raw.value_raw).ok().map(str::to_string)
 }
 
 #[cfg(test)]
