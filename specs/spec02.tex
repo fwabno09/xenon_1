@@ -67,9 +67,9 @@ The hardened pull-parser wrapper: ceilings, DTD/entity refusal, empty-element-fo
 The typed tree (SPEC-01 listing), lift code (per-part readers), ObjectId derivation, sidecar plumbing, ChangeSet types, transaction validation + apply + undo. The only crate allowed to construct \texttt{ObjectId}s (constructor privacy enforces the derivation's single home).
 \subsection*{\texttt{xenon-layout}}
 Resolution chains + provenance, itemization, shaping integration (rustybuzz behind the \texttt{Shaper} seam), line breaking, autofit, tabs, color pipeline, geometry evaluator (preset table generated at build from the vendored \texttt{presetShapeDefinitions.xml}; the generator is a build script with golden output --- generated code is diffable). Owns \texttt{round\_emu} (exported to render for the flatten site; the lint asserts exactly two call sites).
-\subsection*{\texttt{xenon-render}}
+\subsection*{\texttt{xenon-raster} \textbf{[amended v1.9 --- naming drift, flag (b)]}}
 Scene build, z-order, clip stack, the \texttt{RasterBackend} trait + tiny-skia impl, glyph cache, PNG encoder. No layout knowledge beyond \texttt{ResolvedSlideLayout} consumption (seam test: a fake layout feeds render in isolation).
-\subsection*{\texttt{xenon-diag}}
+\subsection*{\texttt{xenon-verify} \textbf{[amended v1.9 --- naming drift, flag (b)]}}
 Detector suite, tolerance registry loader, report assembly, diagnostic\_id derivation, oracle-section statuses. Detectors are pure functions of (resolved layout, model, tolerances) --- enforced by signature (no engine handle reaches them).
 \subsection*{\texttt{xenon-anim}}
 Timing lift + IR compiler + deterministic ids. Pure model consumer.
@@ -80,20 +80,23 @@ Bindings per SPEC-07/09/11; each owns only translation, never semantics (parity 
 \subsection*{Dependency rules (machine-checked)}
 \texttt{cargo-deny} bans: new transitive crates without review (allowlist file), yanked versions, duplicate major versions, non-approved licenses. The layering lint (a 40-line build test over \texttt{cargo metadata}) asserts the DAG above --- architecture drift fails CI, not review vigilance (ARCH-REQ-6 mechanism).
 
+\textbf{[amended v1.9 --- internal naming drift, flag (b)]} The two subsections above named \texttt{xenon-render} and \texttt{xenon-diag} in the v1.9 draft. Both this section's own CI touch map (below) and the actual implementation workspace use \texttt{xenon-raster} and \texttt{xenon-verify} for the identical responsibilities; the workspace-layout listing (below) is corrected the same way. This is a transcription drift between two parts of the same v1.9 draft, not a re-architecture --- no crate's responsibilities, dependency edges, or REQ ids change; \texttt{tools/registry.csv} is unaffected (it derives from appendix/appB.tex's REQ enumeration, which never named these crates).
+
 \section{Workspace layout \& feature flags}
 \begin{lstlisting}
 xenon/
   crates/
     xenon-opc/ xenon-xml/ xenon-model/ xenon-layout/
-    xenon-render/ xenon-diag/ xenon-anim/ xenon-core/
+    xenon-raster/ xenon-verify/ xenon-anim/ xenon-core/
     xenon-ffi/ xenon-wasm/ xenon-cli/
   fuzz/           # cargo-fuzz targets (six, SPEC-14)
-  fixtures/       # manifest + families 01..13 + intent records
+  corpus/         # manifest + families 00..14 + intent records
   goldens/        # frames/, reports/, ir/, parts/  (per platform where split)
   tools/          # fixgen, oracle-compare, gen_registry, gen_trig
   specs/          # this document's sources + machine registries
   ci/             # pipeline files, touch-map, budget trends
 \end{lstlisting}
+\textbf{[amended v1.9 --- naming drift, flags (b)/(c)]} The listing above named \texttt{xenon-render}/\texttt{xenon-diag} (corrected per the crate-by-crate reference amendment above) and \texttt{fixtures/} (corrected to \texttt{corpus/}, the directory name both \texttt{CLAUDE.md}/\texttt{DEV-REQ-1} and the actual implementation workspace use --- appendix/appC.tex's own ``Fixture-family index'' enumerates exactly families \texttt{00\_smoke} through \texttt{14\_wild}, 15 families, not the draft's stated ``01..13''). The CI touch map below has the identical \texttt{fixtures/} row corrected the same way.
 Feature flags (workspace-wide, additive-only): \texttt{cli-tools} (fixgen/corpus subcommands), \texttt{hosted-client} (the CLI's job-submission verbs), \texttt{trace} (render trace; on by default, compile-out for embedded profile), \texttt{host-fonts} (discovery code; default on, runtime-gated by options --- the flag exists for auditable minimal builds). Forbidden: any flag that changes output bytes for the same input (determinism: one build family, one behavior; the battery runs the default feature set and the minimal set and asserts equality).
 
 \section{Feature flags (complete v0.1 set)}
@@ -119,7 +122,7 @@ crates/xenon-core & api-*, everything's integration smoke \\
 crates/xenon-ffi & ffi-*, api-lifecycle under sanitizers, header golden \\
 crates/xenon-wasm & wasm-*, bundle size gate \\
 goldens/ & the referencing suites + the re-baseline template check \\
-fixtures/ & corpus-manifest, referencing suites, coverage-scan \\
+corpus/ & corpus-manifest, referencing suites, coverage-scan \\
 specs/ & docs lints, registry-diff, appendix-table freshness \\
 tools/ & the tool's own tests + every projection freshness gate \\
 \bottomrule

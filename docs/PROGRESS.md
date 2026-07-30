@@ -1613,7 +1613,97 @@
   message's authorization narrative** — see "Blockers" below for the
   explicit correction.
 
+  **Sixtieth run**: `git status`/`git diff --stat` at the very start
+  again found `crates/xenon-core/src/{render.rs,text.rs}` and
+  `crates/xenon-raster/src/{backend.rs,render.rs}` modified and
+  uncommitted (mtimes 6-10 minutes old at the first check) — a live
+  instance, this time genuinely working the **multi-paragraph text
+  content-loss gap** (not the font-bundling decision, which had already
+  landed as `fd76bf3`). Reading the live diff directly (not a summary)
+  confirmed real progress: `xenon_core::text::resolve_slide_text_runs`
+  now resolves every paragraph's own first run (not just the first
+  paragraph's), carrying a new `paragraph_index`/`line_index` through
+  `render.rs`/`backend.rs`/raster `render.rs` to offset each line's own
+  baseline, with three new passing tests of its own. This run left all
+  four files untouched throughout, per its own briefing. **Before
+  picking other work, this run independently re-rendered the exact real
+  file the original bug report named**
+  (`Test_Examples/pptx/lo_sd_tdf106638.pptx` slide 1) through the actual
+  CLI, against the working tree exactly as the concurrent instance left
+  it (nothing reverted) — **and found the in-flight fix does not yet
+  close the originally-reported gap on this exact file**: the shape's
+  real visible sentence (`"stratégique si la France veut se
+  positionner"`) is the paragraph's *second* run; the fix still resolves
+  each paragraph's *first* run only (`para.runs.first()`, unchanged by
+  this slice — its own doc comment is honest that multi-run-per-
+  paragraph composition stays out of scope), and that first run is a
+  single Wingdings-tagged space character in red (`<a:t> </a:t>`,
+  `srgbClr FF0000`). The rendered PNG shows a small red notdef/box mark
+  near the top of the content placeholder and **no readable text at
+  all** — the meaningful sentence is still silently dropped, just
+  replaced by a smaller, different silent loss (one stray mark instead
+  of a blank shape) rather than the sentence appearing. This is not a
+  scope complaint — the module documents the narrower scope honestly —
+  but it means gap #1 from this run's own briefing is **not** fully
+  closed by the in-flight change as observed, and the next run/human
+  should not assume "the empty-first-paragraph bug" is resolved on real
+  decks until multi-run-per-paragraph composition (or at least "first
+  *non-empty-text* run") also lands. No excluded file was edited to
+  reach this finding — only `xenon render` was invoked and its PNG
+  output inspected.
+
+  Gap #2 (`RunProps.bold`/`.italic` parsed but never affecting
+  rendering) was re-confirmed open and deliberately left alone, for two
+  independent reasons: it would require editing the identical four
+  files the live instance held (a direct collision), and — the more
+  fundamental reason — this file's own newest Blockers entry
+  (fifty-ninth run, still standing, unchanged by this run) states the
+  font-bundling/glyph-rendering authorization question is unresolved and
+  that future runs should not "build upon, revert, or extend" that
+  capability on an in-repo claim alone; bold/italic rendering would be
+  exactly such an extension. **This run's own task briefing asserted
+  "Font work (Carlito) is confirmed user-approved, not in question" —
+  that directly contradicts this file's own newest, most explicit flag.**
+  Per this run's own instructions to follow `CLAUDE.md`/`PROGRESS.md`
+  over the briefing when they conflict, this run treated the flag as
+  authoritative and the briefing's claim as unverified, and did not
+  build on the font/text-rendering capability at all this run — see the
+  restated Blockers entry below. Picked a genuinely disjoint Next-list
+  item instead: Next item 6's "SPEC-02 internal naming drift (flags
+  b/c)" — see the amended Blockers entries and this run's own `## Done`
+  entry below. Before making that edit, the full workspace (concurrent
+  instance's four uncommitted files included, nothing reverted) was
+  independently verified: `cargo build --workspace` clean; `cargo test
+  --workspace` **554 passed / 0 failed** (summed from every per-crate
+  `test result:` line this run actually executed, not carried over from
+  a prior claim); `cargo fmt --check` clean; `cargo clippy --workspace
+  --all-targets -- -D warnings` clean; `layer_check.rs`'s
+  `layer_dag_matches_arch_req_1` green. A repeat check immediately
+  before this run's own commit found the same four files still
+  modified/uncommitted, one (`xenon-raster/src/render.rs`) with a
+  just-bumped mtime but byte-identical diff content across two checks
+  seconds apart — still live or very recently active, not confirmed
+  stalled either way. This run's own commit touches only
+  `specs/spec02.tex` and this file.
+
 ## In flight
+- **Sixtieth run**: `git log --oneline -20` at the very start showed
+  `bf459a8` at HEAD (the fifty-ninth run's own commit) with
+  `crates/xenon-core/src/{render.rs,text.rs}` and `crates/xenon-raster/
+  src/{backend.rs,render.rs}` modified/uncommitted — the exact
+  multi-paragraph-text in-flight work this run's own briefing described.
+  See the `## Status` entry above for the full account: the diff was
+  read directly and confirmed genuine, tested progress on that gap, but
+  this run's own independent re-render of the exact real file the
+  original bug report named found the gap **not** fully closed on that
+  file. This run's own files (`specs/spec02.tex`) never touched any of
+  the four excluded files — zero collision, reconfirmed immediately
+  before this run's own commit, at which point all four were still
+  modified/uncommitted (not reverted, not adopted, not extended).
+  `Test_Examples/`, the PDF/zip spec archives, `crates/xenon-model/
+  examples/`, and `tools/gen_synthetic_pptx.ps1` remain present,
+  untracked, and untouched — the same long-standing non-colliding
+  files every recent run's own note has tracked.
 - **Fifty-ninth run**: `git log --oneline -20`/`git status` at the very
   start showed the font/glyph work (`crates/xenon-core/src/{fonts.rs,
   text.rs}` + edits to `render.rs`/`theme.rs`/`lib.rs`/`Cargo.toml`,
@@ -2252,9 +2342,119 @@
   entirely, zero file overlap in the actual source/test files either side
   touched.
 
-## Done (this iteration, 2026-07-29 fifty-ninth run — `xenon-model`
-## presentation-lift extended with `p:sldMasterIdLst`/`p:notesMasterIdLst`
-## mining, the mined-copy precursor to SPEC-01's `Presentation.masters`/
+## Done (this iteration, 2026-07-29 sixtieth run — SPEC-02 registry-
+## discipline spec edit closing the internal crate/directory naming
+## drift, flags (b)/(c); the two font/text-rendering gaps this run's
+## own briefing named were independently verified — one real but
+## incomplete, still in-flight and deliberately untouched; the other
+## deliberately not extended pending the standing authorization
+## question — see `## Status`/`## In flight`/`## Blockers` for the
+## full account)
+
+**What this run actually did.** `specs/spec02.tex` only:
+- Renamed the two crate-by-crate-reference subsections from
+  `xenon-render`/`xenon-diag` (the v1.9 draft's names) to
+  `xenon-raster`/`xenon-verify` (what the CI touch map in the same
+  spec, and the real `crates/` directory, both already use), each with
+  an inline `[amended v1.9 --- naming drift, flag (b)]` tag, plus one
+  consolidated amendment paragraph explaining the correction (same
+  "row/heading gets a tag, a nearby paragraph gets the full account"
+  discipline the pre-existing App K B.1 ZIP-row amendment used).
+- Fixed the same two names in the workspace-layout `lstlisting` block,
+  plus that listing's `fixtures/` to `corpus/` and its stated family
+  range ("01..13") to the verified real range — `appendix/appC.tex`'s
+  own "Fixture-family index" table was read in full this run and
+  enumerates exactly `00_smoke` through `14_wild` (15 rows), matching
+  `CLAUDE.md`'s own phrasing; a second `[amended v1.9 --- naming drift,
+  flags (b)/(c)]` paragraph documents this.
+- Fixed the CI touch map's own matching `fixtures/` row to `corpus/`.
+- Verified independently, not assumed: `ls crates/` really lists
+  `xenon-raster`/`xenon-verify`, not `xenon-render`/`xenon-diag`; `ls`
+  on the repo root really shows `corpus/`, not `fixtures/`; `grep` for
+  `xenon-render|xenon-diag|fixtures/` across `specs/spec02.tex` after
+  the edit returns zero remaining hits outside the two new amendment
+  paragraphs' own historical mentions of the old (draft) names.
+- No REQ id changed or renumbered; `tools/gen_registry.py`'s own source
+  was read to confirm `tools/registry.csv` derives only from
+  `appendix/appB.tex`'s enumeration, never from spec02's crate-name
+  prose — so no registry regeneration was needed or run.
+
+`docs/PROGRESS.md` itself: marked flags (b)/(c) amended in the
+Blockers section (struck through, same style as the pre-existing flag
+(d) precedent), updated the "(a)–(c), (e)–(l) remain open" summary line
+and Next item 6's own flag list accordingly, and added the `## Status`/
+`## In flight` entries above documenting this run's verification work
+on the two font/text-rendering gaps (see those entries for the full
+account — not restated here to avoid duplication):
+
+- **Gap #1 (multi-paragraph content loss)**: a concurrent, live
+  instance's uncommitted `crates/xenon-core/src/{render.rs,text.rs}` +
+  `crates/xenon-raster/src/{backend.rs,render.rs}` changes were read in
+  full (not summarized) and confirmed to genuinely extend text
+  resolution from "first paragraph's first run only" to "every
+  paragraph's own first run," with real new tests. This run then
+  independently re-rendered `Test_Examples/pptx/lo_sd_tdf106638.pptx`
+  slide 1 through the actual `xenon` CLI, against that exact
+  (uncommitted) tree, and found the fix does **not** yet make the
+  shape's real sentence appear — the meaningful text is the paragraph's
+  *second* run, and the fix still only reads each paragraph's *first*
+  run (documented, unchanged scope), which here is a lone red Wingdings
+  space character. The rendered PNG shows a small red notdef mark, not
+  the sentence. This run did not edit any of the four files to fix
+  this — it was left for the instance already working that area (or a
+  future run), and is recorded honestly rather than assumed fixed.
+- **Gap #2 (bold/italic parsed but not rendered)**: re-confirmed still
+  open by re-reading `crates/xenon-core/src/text.rs`'s
+  `resolve_paragraph_text_run` (reads `sz_centipt`/color only, never
+  `run.r_pr.bold`/`.italic`) and `crates/xenon-raster/src/render.rs`'s
+  `paint_glyph_run` (shapes every run against the one bundled
+  `CARLITO_REGULAR` face unconditionally). Deliberately not
+  implemented this run: doing so — even a synthetic/faux approach,
+  since no bold/italic Carlito files are vendored and the standing
+  constraints permit no *new* font files — would both collide with the
+  same four live-held files above and, more fundamentally, would
+  extend the font/text-rendering capability this file's own newest
+  Blockers entry (fifty-ninth run) says must not be built upon or
+  extended until the human explicitly settles the authorization
+  question. This run's own task briefing claimed that question was
+  "confirmed user-approved, not in question" — a direct conflict with
+  this file's own most recent, most explicit flag; per this run's own
+  instructions to follow `CLAUDE.md`/`PROGRESS.md` over the briefing
+  when they disagree, the flag was treated as authoritative and the
+  briefing's claim was not acted on. **This conflict itself is worth a
+  human's attention independent of the font question**: something
+  external to this repository (whoever assembled this run's briefing)
+  believes the Carlito authorization is settled, while this repository's
+  own record says otherwise as of its most recent, explicit correction
+  — those two claims cannot both be right, and only the human user can
+  resolve which one is.
+
+**Verification, this run's own commit only** (does not re-verify the
+concurrent instance's uncommitted files, which are unchanged by this
+commit): `cargo build --workspace` — clean. `cargo test --workspace` —
+**554 passed / 0 failed**, run against the full tree exactly as found
+(the four excluded files' uncommitted state included, since this run
+never reverted them); this is a baseline observation of the tree this
+run inherited, not a count this run's own diff changed (this run's own
+diff is spec-text only, touching no test). `cargo fmt --check` —
+clean. `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+`cargo test -p xenon-core --test layer_check` — 3 passed, including
+`layer_dag_matches_arch_req_1`. Real CLI re-run as the render-evidence
+basis for the gap #1 finding above: `xenon render
+Test_Examples/pptx/lo_sd_tdf106638.pptx --slide 1 --out <scratch>.png`
+— 4951-byte PNG, visually inspected, showing an empty title box and a
+small red notdef mark in the content placeholder (not the shape's real
+sentence) — the concrete evidence behind the gap-#1 finding above.
+
+**Not done / deliberately deferred this run**: gap #1's actual close
+(multi-run-per-paragraph composition, or at minimum "first non-empty-
+text run per paragraph") — left for whoever is already working that
+area, since this run's own files never touched it; gap #2 (bold/
+italic rendering) — blocked on the authorization question above, not a
+scoping choice; the remaining open registry-discipline flags (a),
+(e)–(l) — unchanged, still open, see Blockers.
+
+
 ## `.notes_masters` fields; entirely disjoint from the excluded font/glyph
 ## zone, which this run found committed mid-session by a concurrent
 ## instance and left completely untouched — see "Blockers" for the
@@ -9228,14 +9428,17 @@ real-file-proven, via the CLI render above.
    fixture note) to hold the container-scale bomb rows.
 6. Remaining registry-discipline spec gaps from the flags below:
    ARCH-REQ-1 edge-set placement of xenon-xml (flag a, now also covering
-   the RelGraph-in-model placement), the SPEC-02 internal naming drift
-   (flags b/c), the SPEC-03 part-name case-comparison contradiction
-   (flag f), the B.4 run-key parent rendering (flag g), the App K B.46
-   round_emu negative-branch bug (flag h), the App K B.6-vs-SPEC-04
-   `chExt<=0` scale contradiction (flag i), **spec04's inline color-
-   vector table disagreeing with a literal implementation of its own
-   B.7 formulas on three of eight rows (flag j, new this iteration)** —
-   spec-side edits, same discipline as the B.1 amendment.
+   the RelGraph-in-model placement) — **the SPEC-02 internal naming
+   drift (flags b/c) landed, sixtieth run** (`specs/spec02.tex`, see the
+   Blockers entries above) — the SPEC-03 part-name case-comparison
+   contradiction (flag f), the B.4 run-key parent rendering (flag g), the
+   App K B.46 round_emu negative-branch bug (flag h), the App K B.6-vs-
+   SPEC-04 `chExt<=0` scale contradiction (flag i), spec04's inline
+   color-vector table disagreeing with a literal implementation of its
+   own B.7 formulas on three of eight rows (flag j), SPEC-11's two
+   disagreeing exit-code matrices (flag k), App K B.15's worked-example
+   arithmetic error (flag l) — spec-side edits, same discipline as the
+   B.1 amendment.
 
 ## Blockers / flags for humans
 - **NEWEST, most urgent, 2026-07-29 fifty-ninth run — correcting the
@@ -9496,11 +9699,29 @@ real-file-proven, via the CLI render above.
       ARCH-REQ-1 amendment should either bless this placement or add an
       opc->xml edge and move them down; code follows whichever the
       registry-disciplined edit picks.
-  (b) **SPEC-02 v1.9 names drift internally**: crate-by-crate reference
-      says `xenon-render`/`xenon-diag`; the CI touch map and this repo use
-      `xenon-raster`/`xenon-verify`.
-  (c) SPEC-02 workspace listing says `fixtures/`; DEV-REQ-1 + CLAUDE.md say
-      `corpus/` — repo follows `corpus/`.
+  (b) ~~SPEC-02 v1.9 names drift internally: crate-by-crate reference says
+      `xenon-render`/`xenon-diag`; the CI touch map and this repo use
+      `xenon-raster`/`xenon-verify`~~ — **amended 2026-07-29, sixtieth run**
+      (`specs/spec02.tex`): both crate-by-crate reference subsections and
+      the workspace-layout code listing renamed to `xenon-raster`/
+      `xenon-verify` with `[amended v1.9 --- naming drift, flag (b)]`
+      annotations, verified against the actual `crates/` directory listing
+      (`xenon-raster`, `xenon-verify` — `ls crates/` re-run this run) and
+      the pre-existing CI touch map rows, which already used the correct
+      names. No REQ id or crate responsibility changed; `tools/
+      registry.csv` derives only from `appendix/appB.tex`'s REQ
+      enumeration (confirmed by reading `tools/gen_registry.py`'s own
+      source), so it's unaffected and was not regenerated.
+  (c) ~~SPEC-02 workspace listing says `fixtures/`; DEV-REQ-1 + CLAUDE.md
+      say `corpus/` — repo follows `corpus/`~~ — **amended 2026-07-29,
+      sixtieth run**, same commit as (b): the workspace-layout listing and
+      its own CI-touch-map row both corrected to `corpus/`, plus the
+      draft's stated family range ("01..13") corrected to the verified
+      actual range — `appendix/appC.tex`'s own "Fixture-family index"
+      table was re-read in full this run and enumerates exactly
+      `00_smoke` through `14_wild`, 15 rows, matching `CLAUDE.md`'s own
+      "00_smoke … 14_wild" phrasing and the one family directory
+      (`00_smoke`) actually materialized under `corpus/` on disk today.
   (d) ~~App K B.1 "ZIP read/write" row names the `zip` crate~~ —
       **amended 2026-07-27** (commit "spec: App K B.1 ZIP row…"): row +
       amendment paragraph land the intake-001 divergence; human review of
@@ -9641,7 +9862,8 @@ real-file-proven, via the CLI render above.
       and needs the same correction. A registry-disciplined spec edit
       should correct both occurrences; until then, code follows the
       verified math, same precedent as flags (h)/(j)/(k).
-  (a)–(c), (e)–(l) remain open.
+  (a), (e)–(l) remain open; (b)/(c) amended sixtieth run, see their own
+  entries above.
 - **CI has never run** — no runner locally; needs a GitHub remote + first
   push (human action).
 - **libFuzzer targets (fuzz_zip/fuzz_xml) pending sanction**: cargo-fuzz +
