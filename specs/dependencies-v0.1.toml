@@ -275,8 +275,8 @@ license = "MIT OR Apache-2.0"
 kind = "direct"
 used_by = ["xenon-raster"]
 features = ["default"] # benchmarks/unstable/zlib-rs all off already at default
-concern = "pinned PNG encoder (App K B.10: RGBA8, filter None, compression level 6, IHDR/IDAT/IEND only, no ancillary chunks)"
-intake = "docs/decisions/dep-intake-003-raster.md"
+concern = "pinned PNG encoder (App K B.10: RGBA8, filter None, compression level 6, IHDR/IDAT/IEND only, no ancillary chunks); now also PNG *decode* (SPEC-17 MEDIA-REQ-1 raster-image promotion), same dependency, no new crate"
+intake = "docs/decisions/dep-intake-003-raster.md; extended by docs/decisions/media-intake-001-png-raster-decode.md"
 
 [[dependency]]
 name = "bitflags"

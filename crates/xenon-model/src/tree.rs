@@ -942,9 +942,21 @@ pub struct Shape {
     pub at: ChildRef,
 }
 
-/// `p:pic` — picture (B.3 row: blip `r:embed` resolves via part rels;
-/// bytes never decoded, D14). `p:blipFill` stays in the bag; the rel ids
-/// are mined copies.
+/// `p:pic` — picture (B.3 row: blip `r:embed` resolves via part rels).
+/// `p:blipFill` stays in the bag; the rel ids are mined copies. **At
+/// this model layer, bytes are never decoded** — `image_rel`/
+/// `image_link` are mined relationship-id/link strings only, never
+/// resolved to media-part content here (D14's own model/engine split).
+/// This is no longer the *whole engine's* posture, though: SPEC-17
+/// MEDIA-REQ-1's own raster-image row has since been promoted from
+/// "not decoded" to "decoded" for **PNG only**, at the `xenon-core`/
+/// `xenon-raster` layers, at render time
+/// (`docs/decisions/media-intake-001-png-raster-decode.md`) —
+/// `xenon_core::image::resolve_slide_images` resolves this struct's own
+/// `image_rel` to the target media part's raw bytes, and
+/// `xenon_raster::image::decode_png` decodes and paints them. This
+/// struct itself, and this crate as a whole, still carries only the
+/// mined reference, never the decoded pixels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
     /// Derived identity.

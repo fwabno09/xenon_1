@@ -12,6 +12,9 @@ xenon-layout = { path = "../xenon-layout" }
 # (App K B.1 "Raster" row, RN-REQ-13/18); pinned PNG encoder (B.10). Feature
 # sets are fixed at the workspace.dependencies declaration.
 tiny-skia = { workspace = true }
+# Also now used for *decode* (crate::image), not just B.10's pinned
+# encoder -- media-intake-001-png-raster-decode.md, no new crate: the
+# same already-approved, zero-`unsafe`, exact-pinned dependency.
 png = { workspace = true }
 # intake 004 (docs/decisions/dep-intake-004-fonts.md): font parsing +
 # glyph-outline extraction feeding blit_glyphs (App K B.1 "skrifa/

@@ -40,6 +40,7 @@ pub fn render_scene_png(resolved: &ResolvedScene) -> Result<Vec<u8>, RasterError
         &[],
         &[],
         &[],
+        &[],
     )
 }
 
@@ -66,6 +67,7 @@ pub fn render_scene_png_with_fills(
         &[],
         &[],
         &[],
+        &[],
     )
 }
 
@@ -89,6 +91,7 @@ pub fn render_scene_png_with_fills_and_kinds(
         &[],
         SCALE_FX_ONE,
         Rgba8::WHITE,
+        &[],
         &[],
         &[],
         &[],
@@ -120,6 +123,7 @@ pub fn render_scene_png_with_fills_kinds_and_strokes(
         &[],
         SCALE_FX_ONE,
         Rgba8::WHITE,
+        &[],
         &[],
         &[],
         &[],
@@ -159,6 +163,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_and_scale(
         &[],
         scale_fx,
         Rgba8::WHITE,
+        &[],
         &[],
         &[],
         &[],
@@ -204,6 +209,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_and_scale(
         &[],
         &[],
         &[],
+        &[],
     )
 }
 
@@ -234,6 +240,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_scale_and_background(
         &[],
         scale_fx,
         background,
+        &[],
         &[],
         &[],
         &[],
@@ -278,6 +285,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_and_backgro
         &[],
         &[],
         &[],
+        &[],
     )
 }
 
@@ -316,6 +324,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         scale_fx,
         background,
         gradients,
+        &[],
         &[],
         &[],
     )
@@ -368,8 +377,65 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     font_bytes: &[u8],
 ) -> Result<Vec<u8>, RasterError> {
     render_scene_png_core(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        &[],
+    )
+}
+
+/// Like
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs`],
+/// but shapes whose `ObjectId` appears in `images` additionally paint
+/// their own resolved raster image (`p:pic`'s own `a:blipFill`/
+/// `a:blip@r:embed` — SPEC-17 MEDIA-REQ-1's raster-image row, promoted
+/// from "not decoded" to "decoded" for **PNG only** this round,
+/// `docs/decisions/media-intake-001-png-raster-decode.md`) painted
+/// **before** that shape's own fill/stroke/text (RN-REQ-17: a picture's
+/// own image content sits where a shape's `fill` would, with its own
+/// stroke — a border — painted on top, same relative order fill-then-
+/// stroke already established; in practice a `p:pic` never has a `fills`/
+/// `gradients` entry of its own, so this ordering choice rarely has
+/// anything to actually layer against). `images` entries are each shape's
+/// own **raw, still-encoded** bytes (`crate::image::decode_png` decodes
+/// them here, at paint time, per shape — the same "resolve bytes
+/// upstream, decode/paint at this layer" split `glyph_runs`/
+/// `font_bytes` already establish for glyph outlines); a shape's own
+/// entry that fails to decode (not a well-formed PNG, or exceeds
+/// [`crate::image::MAX_DECODED_PIXELS`]) simply paints nothing for that
+/// shape — never a panic, never a fabricated placeholder. Always the
+/// image's own full rectangular source rect mapped onto the shape's own
+/// resolved quad, regardless of `PathKind`/any `a:srcRect` crop — see
+/// [`RasterBackend::fill_quad_image`]'s own doc comment for that scope
+/// note. A shape absent from `images` renders exactly as
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs`]
+/// would, so this is behavior-identical whenever `images` is empty.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>)],
+) -> Result<Vec<u8>, RasterError> {
+    render_scene_png_core(
         resolved, fills, kinds, strokes, widths, styles, scale_fx, background, gradients,
-        glyph_runs, font_bytes,
+        glyph_runs, font_bytes, images,
     )
 }
 
@@ -386,6 +452,7 @@ fn render_scene_png_core(
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>)],
 ) -> Result<Vec<u8>, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -427,6 +494,29 @@ fn render_scene_png_core(
             .iter()
             .find(|(id, _)| *id == src.id)
             .map_or(StrokeStyle::default(), |&(_, s)| s);
+        // Painted before fill/stroke (a picture's own image content sits
+        // where a shape's `fill` would; its own stroke, if any, is still
+        // a border painted on top by the `match kind` block below) —
+        // decoded here, per shape, from the shape's own raw bytes (see
+        // this function's own sibling entry point's doc comment for why
+        // decode happens at this layer, not upstream). `image_painted`
+        // then gates `fill`/`gradient` below out entirely: today a
+        // shape's `images`/`fills`/`gradients` entries never actually
+        // coexist in practice (`xenon-core::theme`'s own fill/gradient
+        // collectors explicitly skip `ShapeNode::Picture`), but that is
+        // an invariant enforced in a *different crate*, not by this
+        // function's own logic — this explicit skip makes "an image, if
+        // resolved, always wins over a fill/gradient for the same
+        // shape" a real property of this code, not merely an accident
+        // of what today's only caller happens to ever supply.
+        let image_painted = images
+            .iter()
+            .find(|(id, _)| *id == src.id)
+            .and_then(|(_, raw_bytes)| crate::image::decode_png(raw_bytes))
+            .is_some_and(|image| {
+                backend.fill_quad_image(&quad, &image);
+                true
+            });
         match kind {
             PathKind::Rect => {
                 // The true (possibly rotated/flipped) quad, not the AABB
@@ -434,7 +524,10 @@ fn render_scene_png_core(
                 // ancestor chain has quad_px == rect_px's four corners,
                 // so this renders identically to the old rect path in
                 // that (common) case and correctly slanted otherwise.
-                if let Some(gradient) = gradient {
+                if image_painted {
+                    // Already painted above; an image always wins over
+                    // a fill/gradient for the same shape.
+                } else if let Some(gradient) = gradient {
                     backend.fill_quad_gradient(&quad, gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad(&quad, fill);
@@ -447,7 +540,13 @@ fn render_scene_png_core(
                 // shape's quad equals its AABB corners, so this renders
                 // identically to the old bounding-box-only ellipse path
                 // in that (common) case and correctly slanted otherwise.
-                if let Some(gradient) = gradient {
+                if image_painted {
+                    // Already painted above (as the full rectangular
+                    // quad, not clipped to the ellipse — see
+                    // `RasterBackend::fill_quad_image`'s own doc
+                    // comment); an image always wins over a fill/
+                    // gradient for the same shape.
+                } else if let Some(gradient) = gradient {
                     backend.fill_quad_ellipse_gradient(&quad, gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_ellipse(&quad, fill);
@@ -1381,6 +1480,311 @@ mod tests {
             render_once(),
             "RN-INV-1: identical input, including a multi-line glyph_runs table, \
              must render byte-identical PNG bytes"
+        );
+    }
+
+    /// The whole-pipeline discriminating test for images, mirroring
+    /// [`resolved_gradient_reaches_the_backend_and_paints_a_real_transition`]'s
+    /// own posture: a resolved image entry reaches the backend, through
+    /// the real public entry point, and paints genuine, correctly
+    /// mapped pixels — not a crash, not silently ignored, and (via
+    /// `images` carrying real *encoded* PNG bytes, not a hand-built
+    /// [`crate::backend::ImagePaint`]) proving the decode step this
+    /// function's own doc comment says happens at this layer actually
+    /// runs.
+    #[test]
+    fn image_reaches_the_backend_through_the_richest_entry_point_and_paints_real_pixels() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 381_000, // 40px
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        // A real, small, encoded PNG (2x2, solid opaque red) -- built
+        // with the same `png::Encoder` this crate's own output path
+        // uses, not a pre-made fixture file.
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("valid header");
+            let red_pixels = [255u8, 0, 0, 255].repeat(4);
+            writer
+                .write_image_data(&red_pixels)
+                .expect("valid image data");
+        }
+        let without_images_png =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .expect("renders with no images");
+        let with_images_png =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[(id, png_bytes)],
+            )
+            .expect("renders with a resolved, real-encoded PNG image");
+        let decode = |bytes: &[u8]| -> Vec<u8> {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf
+        };
+        let without = decode(&without_images_png);
+        let with = decode(&with_images_png);
+        // The shape's own default hairline stroke paints in both
+        // renders (unrelated to images) -- sample well inside the
+        // shape's own interior, away from that border, where only the
+        // image itself could ever paint anything.
+        let idx = ((20 * 40 + 20) * 4) as usize; // (20, 20), center-ish
+        assert_eq!(
+            &without[idx..idx + 4],
+            &[255, 255, 255, 255],
+            "sanity: with no image resolved, the shape's own interior stays \
+             the white background"
+        );
+        assert_eq!(
+            &with[idx..idx + 4],
+            &[255, 0, 0, 255],
+            "a resolved, real-encoded PNG image must actually decode and paint \
+             its own real red pixels, not just be accepted and ignored"
+        );
+    }
+
+    /// RN-REQ-17's own "fill then stroke" paint order, extended to
+    /// images: a picture's own resolved stroke color must still paint
+    /// *on top of* its image content, not be masked by it (the image
+    /// paints where a shape's `fill` normally would; the stroke, a
+    /// border, still needs to remain visible on top). The previous test
+    /// only ever exercised the shape's own *default* hairline black
+    /// stroke, sampled deliberately away from the border -- this test
+    /// uses a genuinely resolved, non-default stroke color and width,
+    /// and samples *inside* the stroke's own band specifically, so a
+    /// future accidental reorder of the image-paint step to run after
+    /// (instead of before) the fill/stroke `match kind` block would
+    /// fail this test even though it would leave every other existing
+    /// test green.
+    #[test]
+    fn image_paints_first_so_a_resolved_stroke_still_shows_on_top_of_it() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 381_000, // 40px
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        // A real, solid opaque BLUE PNG -- chosen to contrast clearly
+        // with the RED stroke below.
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("valid header");
+            let blue_pixels = [0u8, 0, 255, 255].repeat(4);
+            writer
+                .write_image_data(&blue_pixels)
+                .expect("valid image data");
+        }
+        let red = Rgba8 {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        // 8px-wide stroke (76_200 EMU at scale 1.0, the same width this
+        // file's own `resolved_stroke_width_darkens_more_pixels_...`
+        // test already uses) -- wide enough to sample reliably well
+        // inside its own band, clear of antialiasing.
+        let png_bytes_result =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved,
+                &[],
+                &[],
+                &[(id, red)],
+                &[(id, 76_200i64)],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[(id, png_bytes)],
+            )
+            .expect("renders with both a resolved image and a resolved stroke");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes_result.as_slice()));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 40 + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let near_edge = px(2, 20); // well inside the 8px stroke band
+        let center = px(20, 20); // well inside, past the stroke
+        assert!(
+            near_edge[0] > near_edge[2],
+            "the resolved red stroke must paint on top of the image near the \
+             shape's own edge, not be hidden underneath it: {near_edge:?}"
+        );
+        assert!(
+            center[2] > center[0],
+            "the image's own blue must still show through at the shape's own \
+             interior, past the stroke's own band: {center:?}"
+        );
+    }
+
+    /// RN-INV-1 (identical input -> byte-identical PNG) re-verified with
+    /// a genuinely resolved, real-encoded image present — the same
+    /// posture `rendering_twice_with_multiple_glyph_runs_is_byte_identical`
+    /// already established for text: every other determinism test in
+    /// this module renders an image-free scene, so none of them can
+    /// catch nondeterminism introduced by this diff's own new per-pixel
+    /// arithmetic (`crate::image::decode_png`'s integer premultiplication,
+    /// `quad_image_transform`'s affine build, or `tiny_skia::Pattern`
+    /// with `FilterQuality::Bilinear` at the backend).
+    #[test]
+    fn rendering_twice_with_a_resolved_image_is_byte_identical() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 381_000, // 40px
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 3, 3);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("valid header");
+            // 3x3, varied per-pixel colors/alphas -- not a flat fill, so
+            // the bilinear filter and premultiplication both have real,
+            // non-trivial work to do identically on each call.
+            let pixels: Vec<u8> = (0..9)
+                .flat_map(|i| [(i * 25) as u8, (255 - i * 20) as u8, 128, (i * 28) as u8])
+                .collect();
+            writer.write_image_data(&pixels).expect("valid image data");
+        }
+        let entries = [(id, png_bytes)];
+        let render_once = || {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &entries,
+            )
+            .expect("renders")
+        };
+        assert_eq!(
+            render_once(),
+            render_once(),
+            "RN-INV-1: identical input, including a genuinely resolved, \
+             real-encoded image, must render byte-identical PNG bytes"
+        );
+    }
+
+    /// A shape's own `images` entry must win over a `fills` entry
+    /// sharing the same `ObjectId` — not merely because
+    /// `xenon-core::theme` never actually produces both for one shape
+    /// today (a different-crate invariant this function's own logic
+    /// does not itself see), but as a real, directly tested property of
+    /// `render_scene_png_core` itself. Constructs the combination no
+    /// real caller can produce today, the same "prove it at the layer
+    /// that actually enforces it, not just at the layer that happens
+    /// not to violate it" posture
+    /// `multiple_glyph_run_entries_sharing_one_shape_id_all_paint_in_a_single_render_call`
+    /// already established for `glyph_runs`.
+    #[test]
+    fn image_wins_over_a_same_shape_fill_entry_even_though_no_real_caller_supplies_both() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 190_500, // 20px
+            slide_h_emu: 190_500, // 20px
+            shapes: vec![shape("a#1", (0, 0), (190_500, 190_500))],
+            notes: vec![],
+        };
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("valid header");
+            let blue_pixels = [0u8, 0, 255, 255].repeat(4);
+            writer
+                .write_image_data(&blue_pixels)
+                .expect("valid image data");
+        }
+        // A `fills` entry for the identical `ObjectId` -- a combination
+        // `xenon-core::theme` itself never actually produces (Picture
+        // shapes are fill-excluded there), constructed directly here to
+        // test this function's own paint-order logic in isolation.
+        let green = Rgba8 {
+            r: 0,
+            g: 255,
+            b: 0,
+            a: 255,
+        };
+        let png_bytes_result =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved,
+                &[(id, green)],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[(id, png_bytes)],
+            )
+            .expect("renders with both an image and a fill sharing one id");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes_result.as_slice()));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        // Center of the shape, well clear of the default hairline
+        // stroke at the edges.
+        let idx = ((10 * 20 + 10) * 4) as usize;
+        assert_eq!(
+            &buf[idx..idx + 4],
+            &[0, 0, 255, 255],
+            "the image's own blue must win -- the green fill must not paint \
+             over it"
         );
     }
 }

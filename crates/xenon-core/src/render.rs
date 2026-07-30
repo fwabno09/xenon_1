@@ -13,7 +13,7 @@ use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{GlyphRunPaint, GradientStop, LinearGradient, Rgba8, StrokeStyle};
 use xenon_raster::render::{
     render_scene_png,
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs,
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images,
 };
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
@@ -21,6 +21,7 @@ use xenon_xml::guard::XmlLimits;
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
 use crate::fonts::CARLITO_REGULAR;
+use crate::image::resolve_slide_images;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{slide_path_kinds, slide_unpaintable_ids};
 use crate::text::{resolve_slide_text_runs, ResolvedTextRun};
@@ -374,6 +375,22 @@ pub struct SlideSceneWithFills {
     /// runs of its own, contributes no entry for itself — never a
     /// fabricated empty run.
     pub text_runs: Vec<ResolvedTextRun>,
+    /// Every `p:pic` shape's own raw, still-encoded image bytes
+    /// ([`crate::image::resolve_slide_images`], SPEC-17 MEDIA-REQ-1's
+    /// raster-image row, promoted for PNG only —
+    /// `docs/decisions/media-intake-001-png-raster-decode.md`). **Not
+    /// decoded here** — decode happens at the raster layer, at paint
+    /// time, per shape ([`render_slide_png_with_theme`] passes these
+    /// bytes straight through to `xenon_raster::image::decode_png`, the
+    /// same "resolve bytes here, decode/paint at the raster layer" split
+    /// [`Self::text_runs`]/[`GlyphRunPaint`] already establish for glyph
+    /// outlines). A shape with no resolvable `a:blip@r:embed` (absent,
+    /// external-mode, dangling, or a target part the package doesn't
+    /// contain) contributes no entry — never fabricated placeholder
+    /// bytes; a shape whose bytes fail to decode as PNG at the raster
+    /// layer (e.g. a real JPEG — not yet supported, see the intake note)
+    /// simply paints nothing for that shape.
+    pub images: Vec<(ObjectId, Vec<u8>)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -559,6 +576,8 @@ pub fn resolve_slide_scene_with_theme(
     // best-effort posture.
     let text_runs = resolve_slide_text_runs(&lifted.tree, &clr_map, &scheme);
 
+    let images = resolve_slide_images(&lifted.tree, &package, part_name);
+
     Ok(SlideSceneWithFills {
         scene,
         fills,
@@ -570,6 +589,7 @@ pub fn resolve_slide_scene_with_theme(
         gradients,
         unpaintable,
         text_runs,
+        images,
     })
 }
 
@@ -628,6 +648,7 @@ pub fn render_slide_png_with_theme(
         gradients,
         unpaintable,
         text_runs,
+        images,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -651,7 +672,7 @@ pub fn render_slide_png_with_theme(
         .collect();
     let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
         text_runs.into_iter().map(text_run_to_glyph_run).collect();
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
         &scene,
         &fills,
         &kinds,
@@ -663,6 +684,7 @@ pub fn render_slide_png_with_theme(
         &gradients,
         &glyph_runs,
         CARLITO_REGULAR,
+        &images,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }

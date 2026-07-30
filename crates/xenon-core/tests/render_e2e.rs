@@ -896,6 +896,69 @@ fn real_world_deck_renders_at_a_non_default_render_scale() {
     );
 }
 
+/// The positive counterpart the two tests above deliberately don't
+/// attempt: both relocate their own sample points specifically to dodge
+/// "Picture 4"'s device box (see their own comments), proving fill-color
+/// resolution stays correct but never actually looking *inside* the
+/// picture's own region. This test samples inside it, on the real found
+/// file, proving the full core-to-raster wiring for a real embedded
+/// image -- `xenon_core::image::resolve_slide_images`'s own `pic.id` ->
+/// `a:blip@r:embed` -> `package.rel_graph().edge(part_name, rid)` ->
+/// target media part -> `xenon_raster::image::decode_png` -> paint
+/// chain -- actually reaches a real pixel for a real `.pptx` file, not
+/// only the synthetic single-shape fixture
+/// `image_reaches_the_backend_through_the_richest_entry_point_and_paints_real_pixels`
+/// (`xenon-raster`'s own test) already covers.
+///
+/// The real embedded PNG (`ppt/media/image1.png`, 278x119 RGBA) is a
+/// busy, non-flat photo/graphic, not a flat test color, so this doesn't
+/// assert an exact byte value (bilinear-filtered real photo content
+/// isn't hand-reproducible) -- it independently decoded the real source
+/// PNG (via Pillow, outside this repo, not this engine) at the fractional
+/// position the picture's own stretch-fill maps device point `(150, 100)`
+/// to, and found a consistent, non-trivial, blue-dominant/low-green
+/// purple tone across a 5x5 neighborhood around that point (every sampled
+/// neighbor: blue channel > 140, green channel < 90) -- a real,
+/// independently-verified property of the source image's own content at
+/// that location, not a guess.
+#[test]
+fn real_world_picture_4_paints_its_own_real_decoded_pixels_not_background_or_the_old_rect_fill() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_54542_cropped_bitmap.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+    // Device (150, 100): well inside Picture 4's own device box (approx
+    // x:[75,363] y:[61,184]), independently confirmed (via Pillow,
+    // outside this repo) to land in a consistently blue-dominant,
+    // low-green region of the real source image.
+    let (px, py) = (150u32, 100u32);
+    let idx = ((py * w + px) * 4) as usize;
+    let pixel = &pixels[idx..idx + 4];
+    assert_ne!(
+        pixel,
+        [255, 255, 255, 255],
+        "must not be the plain white background -- real image content must \
+         have painted here"
+    );
+    assert_ne!(
+        pixel,
+        [0x33, 0x33, 0xCC, 0xFF],
+        "must not be Rectangle 5's own old flat blue fill leaking through -- \
+         the picture, painted after the rectangle, must be what shows here"
+    );
+    assert!(
+        pixel[2] > 140 && pixel[1] < 90,
+        "must be the real decoded image's own blue-dominant, low-green tone \
+         at this location (independently verified against the source PNG \
+         outside this repo): got {pixel:?}"
+    );
+}
+
 /// `Test_Examples/pptx/poi_backgrounds.pptx`, slide 2's title
 /// placeholder (`cNvPr id="2" name="Title 1"`): `p:spPr/a:solidFill/
 /// a:schemeClr val="accent3"` with a real three-op transform chain

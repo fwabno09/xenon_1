@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod fonts;
+pub mod image;
 pub mod presentation;
 pub mod render;
 pub mod shape_kind;

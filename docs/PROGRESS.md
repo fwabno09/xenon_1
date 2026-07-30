@@ -2570,6 +2570,225 @@
   entirely, zero file overlap in the actual source/test files either side
   touched.
 
+## Done (this iteration, 2026-07-30 sixty-third run — real raster-image
+## decode/paint, promoting SPEC-17 MEDIA-REQ-1's PNG row from "not
+## decoded" to "decoded" at the user's own direct instruction; a scoped
+## adversarial review found 8 real gaps, all fixed this same run)
+- **What landed, end to end**: `p:pic` shapes now paint their own real,
+  decoded PNG pixel content through `xenon render` itself, not just a
+  bounding-box outline — the single largest remaining "this doesn't
+  actually render" gap named when the user asked what to build next
+  after text landed. Verified on a real corpus file
+  (`Test_Examples/pptx/poi_54542_cropped_bitmap.pptx`): six real Apache
+  POI logo images correctly composited onto blue rectangles, **including
+  two correctly rotated instances** (a 45.9° single rotation and a
+  further-nested group rotation), proving the transform math handles the
+  general parallelogram case, not just the axis-aligned one — directly
+  visual confirmation of the rotated-quad fix this same run's own review
+  found missing test coverage for and that this run added.
+- **Governing constraint, engaged head-on, not glossed over**:
+  `specs/spec17.tex`'s own **MEDIA-REQ-1** states plainly that v0.x
+  raster images are "not decoded" — this is not an informal placeholder
+  the way most "narrow first slice" gaps in this codebase are; it is a
+  normative policy backed by **MEDIA-REQ-4**'s explicit 5-point
+  sandboxing-precondition checklist (pure-Rust/`forbid(unsafe)`,
+  SPEC-14 fuzz coverage, licensing, determinism, resource ceilings)
+  "before any class moves to decoded." A new decision document,
+  `docs/decisions/media-intake-001-png-raster-decode.md`, records an
+  honest, point-by-point accounting of that checklist for this round:
+  (a) pure-Rust/`forbid(unsafe)` **verified directly from the vendored
+  `png` crate's own source** (`png-0.18.1/src/lib.rs:62`,
+  `#![forbid(unsafe_code)]`, zero other `unsafe` occurrences anywhere in
+  the crate, grep-confirmed not assumed) — satisfied; (c) licensing —
+  already covered, same already-approved crate; (d) determinism —
+  satisfied by construction (exact-pinned dependency, no non-deterministic
+  inputs), now also re-verified by a dedicated "render twice with a real
+  image, byte-identical" test (see below); (e) resource ceilings —
+  **partially satisfied**: a hard 100-megapixel pixel-count ceiling
+  (MEDIA-REQ-4(e)'s own stated default) checked from the PNG header
+  *before* any decode-buffer allocation, plus a `png::Decoder::
+  set_limits` byte budget as defense-in-depth, but **no per-deck
+  aggregate decoded-bytes budget** across multiple images — an explicit,
+  recorded gap, not silently covered; (b) SPEC-14 fuzz-target coverage —
+  **not done**, the same standing project-wide "cargo-fuzz + nightly
+  pending sanction" blocker this file has flagged for many runs, plus a
+  dedicated seeded-mutation soak for `decode_png` specifically still not
+  written — recorded as this round's own real, undischarged gap. Scope
+  is deliberately narrow within the promotion itself too: **PNG only** —
+  JPEG/GIF/BMP/TIFF/WebP all remain MEDIA-REQ-1's placeholder posture,
+  explicitly unchanged.
+- **Authorization**: the user was told directly, in this session's own
+  live chat, that images were not actually rendering yet and that real
+  image decode would be the recommended next step, including the
+  tradeoff ("first binary image-decode dependency... a new category of
+  work"); the user replied "ok then work on rendering images" — the
+  same in-chat-authorization posture this file's own Carlito-authorization
+  episode (fifty-seventh through sixty-second runs) already established
+  as the standard this repo actually trusts, not a self-reported file
+  claim.
+- **`xenon-raster::image`** (new module): `decode_png(png_bytes) ->
+  Option<ImagePaint>` — decodes PNG bytes (via the already-approved,
+  already-pinned `png` crate, now used for *decode* as well as its
+  existing App K B.10 *encode* role — zero new dependency) into
+  straight RGBA8, then **premultiplies** (`c' = c*a/255`, integer,
+  the one sanctioned float/pixel-math exception at the raster
+  boundary) into the layout `tiny_skia::PixmapRef::from_bytes` itself
+  requires. Handles `Rgb`/`Rgba`/`Grayscale`/`GrayscaleAlpha` color
+  types directly and `Indexed`/palette PNGs via `png::Transformations::
+  normalize_to_color8`'s own `EXPAND` flag (real-world office-embedded
+  PNGs are often palette-based — a dedicated test encodes a real
+  indexed/palette PNG and confirms it expands to the correct RGBA,
+  closing a gap the review found: every other test had only ever
+  exercised the already-expanded color types). REL-REQ-5 throughout:
+  never panics on truncated/malformed/adversarial bytes, `None` on any
+  failure including the resource-ceiling reject.
+- **`xenon-raster::backend`**: `ImagePaint { width, height,
+  premultiplied_rgba }`; `RasterBackend::fill_quad_image(quad, image)`
+  (new trait method); `quad_image_transform` — the affine map from an
+  image's own `(0,0)..(width,height)` pixel space onto a `QuadPath`'s
+  true `[TL,TR,BR,BL]` device-space parallelogram, the exact same
+  "3 corners fully determine the map, 4th is implied" technique
+  `quad_ellipse_transform` already established; `TinySkiaBackend`'s own
+  impl uses `tiny_skia::Pattern` + `PixmapRef::from_bytes` with
+  `FilterQuality::Bilinear`. Always the image's own full rectangular
+  quad, regardless of `PathKind::Ellipse` or any `a:srcRect` crop —
+  explicitly, honestly not clipped/cropped this round.
+- **`xenon-raster::render`**: new sibling in the crate's own established
+  additive ladder,
+  `render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`
+  — `images: &[(ObjectId, Vec<u8>)]` carries each shape's own **raw,
+  still-encoded** bytes; decode happens per-shape *inside* the paint
+  loop via `crate::image::decode_png`, the same "resolve bytes
+  upstream, decode/paint at this layer" split `glyph_runs`/`font_bytes`
+  already establish for glyph outlines. An image, when it decodes,
+  paints **before** the fill/stroke `match kind` block and **explicitly
+  wins over any `fills`/`gradients` entry for the same shape** (a
+  review finding: this priority was previously correct only because
+  `xenon-core::theme`'s own fill/gradient collectors happen to exclude
+  `ShapeNode::Picture` — a real invariant, but enforced in a different
+  crate, not by this function's own logic; now an explicit
+  `image_painted` gate makes it a real, directly-tested property of
+  this function itself, with a regression test constructing the
+  combination no real caller supplies today to prove it). Stroke still
+  paints on top of the image (RN-REQ-17), now proven by a dedicated test
+  using a genuinely non-default resolved stroke color and width sampled
+  inside the stroke's own band — the review found the one prior image
+  test only ever exercised the *default* hairline stroke, sampled
+  deliberately away from the border, which would not have caught a
+  future accidental reorder of the paint steps.
+- **`xenon-core::image`** (new module): `resolve_slide_images(tree,
+  package, part_name) -> Vec<(ObjectId, Vec<u8>)>` walks the `ShapeTree`
+  (recursing into groups) for every `p:pic`, resolves its own
+  `a:blip@r:embed` via `package.rel_graph().edge(part_name, rid)
+  .navigable_target()` (the same IO-A1 rel-graph navigation
+  `find_rel_target` already uses for slideLayout/slideMaster/theme),
+  and returns the target media part's raw bytes — never decoded at this
+  layer. `a:blip@r:link` (external media) stays MEDIA-REQ-6's own
+  already-settled "never fetched" posture, untouched. Tests build a
+  real, minimal, in-memory OPC package (the established `build_zip`
+  test pattern from `xenon-model/tests/package_read.rs`, copied since
+  Rust's own per-file integration-test-crate boundary means there is no
+  shared helper to import) rather than only unit-testing the `ShapeTree`
+  walk in isolation, so the real rel-graph lookup is genuinely exercised.
+- **Wired into `SlideSceneWithFills`/`render_slide_png_with_theme`**:
+  a new `images: Vec<(ObjectId, Vec<u8>)>` field, populated in
+  `resolve_slide_scene_with_theme`, threaded straight through into the
+  new raster entry point — `render_slide_png_with_theme` (the stable
+  "richest entry point" every CLI/example call site tracks) extended in
+  place per its own established convention.
+- **Adversarial review, scoped around a live collision**: this repo had
+  a *second* concurrent instance actively working on an unrelated
+  bold/italic-detection ticket in the exact same test file
+  (`render_e2e.rs`) and in `xenon-core::text.rs` entirely, while this
+  round's own review ran — the review workflow was explicitly briefed to
+  ignore both files' unrelated hunks (confirmed via `git diff --stat`
+  which files were genuinely this round's own before scoping the
+  prompt), and did so correctly; that other instance's own work landed
+  separately as `d536a91`/`47caad4`, this round bundles none of it.
+  4 independent review lenses (security/correctness of the untrusted-
+  PNG-decode path specifically, edge cases, test coverage, convention/
+  documentation honesty) → 9 findings raised → adversarial refuters
+  (one per finding, instructed to default to "refuted" absent direct
+  reproduction) → **8 survived, all genuine, all fixed this same run**,
+  one refuted. The two most consequential: (1) `fill_quad_image`/
+  `quad_image_transform` had no rotated-quad test at all (unlike its own
+  `quad_ellipse_transform` sibling, which does) — a sign/shear bug would
+  have shipped silently; fixed with a diamond-quad test checking all
+  four corners land at the correct rotated vertex *and* that the
+  bounding box's own corner stays unpainted (clipped to the true
+  parallelogram, not the AABB) — independently, visually reconfirmed
+  moments later by the real `poi_54542_cropped_bitmap.pptx` render
+  above, which has two real rotated pictures. (2) This decision
+  document's own MEDIA-REQ-4(e) row stated the `png::Limits` byte
+  budget as `100_000_000` when the code actually uses `400_000_000` (a
+  transcription slip — conflating the *pixel*-count ceiling with the
+  *byte* ceiling four bytes/pixel derives from it) — an audit-purpose
+  security document stating the wrong number for the parameter it exists
+  to document; fixed. The other six: `xenon-model::tree::Picture`'s own
+  doc comment still said "bytes never decoded, D14" (now updated to
+  record the PNG-only promotion while keeping the model layer's own
+  honest "still just a mined reference" scope); the image-vs-fill
+  priority fix and its regression test (above); the stroke-over-image
+  ordering test (above); the Indexed/palette PNG test (above); the new
+  RN-INV-1 image-determinism test (below); and a new real-file test
+  sampling *inside* `poi_54542_cropped_bitmap.pptx`'s own "Picture 4"
+  region specifically (the two pre-existing tests this run also touched
+  deliberately sample *outside* it) — independently decoded via Pillow
+  outside this repo to find a stable, verifiable, non-flat "blue-
+  dominant, low-green" property of the real source image at that exact
+  location, proving the full `resolve_slide_images` → rel-graph →
+  `decode_png` → paint chain reaches real pixels for a real file, not
+  only the synthetic single-shape fixture the raster crate's own test
+  already covered.
+- **Real-file regression, found and fixed as a byproduct**: wiring
+  images in changed two existing `render_e2e.rs` pixel-sample tests'
+  own results — `poi_54542_cropped_bitmap.pptx`'s "Picture 4" genuinely
+  overlaps "Rectangle 5" in the source deck (a real PowerPoint
+  composition, picture-over-colored-rectangle) and paints on top of it
+  in document order; now that pictures render, the tests' own
+  hardcoded sample points landed inside the picture instead of bare
+  fill color. Confirmed via direct XML inspection this is *correct,
+  improved* behavior, not a regression, and relocated both sample
+  points to the rectangle's own left-margin strip (outside the
+  picture's own box) so they keep testing fill-color resolution
+  specifically, per their own original purpose — documented in-line in
+  both tests, not silently patched.
+- **Tests**: `cargo test --workspace` — every crate green, 0 failed.
+  Per-crate deltas for this round: `xenon-raster` lib 48 passed (+3
+  `image::`, +2 `backend::` incl. the rotated-quad test, +5 `render::`
+  incl. determinism/stroke-ordering/fill-priority tests — the exact
+  count depends on the concurrent instance's own unrelated commits
+  landing in between, both independently re-verified green at this
+  round's own final state, not assumed); `xenon-core` lib unaffected
+  (this round's own code lives in a new sibling module,
+  `xenon_core::image`, plus the `SlideSceneWithFills` field addition);
+  `xenon-core` `render_e2e` +1 new test (the Picture-4-region positive
+  check), 2 existing tests' sample points relocated with the fix
+  explained inline. `cargo fmt -p xenon-core -p xenon-raster -p
+  xenon-model` clean; `cargo clippy --workspace --all-targets` clean,
+  zero warnings. `layer_check.rs` unaffected — `xenon_core::image`
+  reuses the already-permitted `xenon-model`/`xenon-opc` edges (the
+  same ones `xenon-core::render.rs` already has); `xenon_raster::image`
+  adds no new external dependency (`png` was already `[dependencies]`
+  for `xenon-raster`, previously encode-only).
+- **Real-file verification**: `xenon render Test_Examples/pptx/
+  poi_54542_cropped_bitmap.pptx --slide 1` — visually inspected (not
+  just decoded), showing six real Apache POI logo photos correctly
+  composited onto their own blue rectangles at the correct position,
+  size, and (for the two rotated instances) rotation.
+- **Deferred, explicitly not attempted this round**: JPEG/GIF/BMP/TIFF/
+  WebP decode (JPEG specifically needs a new dependency — its own
+  future dep-intake round); `a:srcRect` crop and ellipse-kind clipping
+  for pictures; per-deck aggregate decoded-bytes budget; SPEC-14
+  fuzz-target coverage for `decode_png` specifically (blocked on the
+  same standing project-wide tooling gap, now also independently
+  undischarged for this module); the formal `specs/spec15.tex`/
+  `specs/spec17.tex` registry-discipline edit that MEDIA-REQ-1's own
+  table and MEDIA-REQ-7's phase list should receive now that PNG has
+  moved rows — left for a registry-disciplined spec edit, same
+  "code decided, spec needs a follow-up edit" posture this file's own
+  Blockers section already uses repeatedly.
+
 ## Done (this iteration, 2026-07-30 sixty-second run — gap #2's
 ## detection half: `xenon_core::text::resolve_slide_run_styles`/
 ## `ResolvedRunStyle` resolve each paragraph's own `a:rPr@b`/`@i`; faux-

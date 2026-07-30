@@ -18,8 +18,8 @@
 //! about the trait's eventual full shape.
 
 use tiny_skia::{
-    Color, FillRule, Paint, PathBuilder, Pixmap, Point, Rect, Shader, SpreadMode, Stroke,
-    StrokeDash, Transform,
+    Color, FillRule, FilterQuality, Paint, PathBuilder, Pattern, Pixmap, PixmapRef, Point, Rect,
+    Shader, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 use xenon_layout::affine::{sincos_60kdeg, FX_ONE};
@@ -172,6 +172,30 @@ pub struct GlyphRunPaint {
     /// Every glyph, in shaped (visual) order, EMU-space advances/offsets
     /// (`xenon_layout::shape::ShapedGlyph::to_emu`).
     pub glyphs: Vec<ShapedGlyphEmu>,
+}
+
+/// A decoded raster image ready to paint into a shape's own resolved
+/// device-space quad (`p:pic`'s own `a:blipFill`/`a:blip@r:embed` —
+/// SPEC-17 MEDIA-REQ-1's raster-image row, promoted from "not decoded"
+/// to "decoded" for PNG only, `docs/decisions/
+/// media-intake-001-png-raster-decode.md`; `crate::image::decode_png`
+/// is what actually produces one of these, this type is purely the
+/// already-decoded paint-parameter shape, same "resolve/decode
+/// elsewhere, backend just paints" split [`GlyphPath`] already
+/// establishes for glyph outlines).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImagePaint {
+    /// Pixel width.
+    pub width: u32,
+    /// Pixel height.
+    pub height: u32,
+    /// **Premultiplied** RGBA8, row-major top-down, `width * height * 4`
+    /// bytes — `tiny_skia::PixmapRef::from_bytes`'s own required layout
+    /// (straight alpha, [`Rgba8`]'s own posture everywhere else in this
+    /// crate, is converted to premultiplied once, at
+    /// [`crate::image::decode_png`], not carried around straight and
+    /// premultiplied late).
+    pub premultiplied_rgba: Vec<u8>,
 }
 
 /// `a:ln@cap` (App K B.10/`spec05.tex`'s own data table row: `"flat,
@@ -389,6 +413,18 @@ pub trait RasterBackend {
     /// AABB (not the ellipse's own bounds specifically), same scope note
     /// as [`Self::fill_quad_gradient`].
     fn fill_quad_ellipse_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient);
+    /// Paint `image` mapped onto `quad`'s true (possibly rotated/
+    /// flipped) device-space parallelogram — `image`'s own `(0, 0)`..
+    /// `(width, height)` pixel rect maps onto `quad`'s own `[TL, TR, BR,
+    /// BL]` corners via an affine transform (the same "3 corners fully
+    /// determine a parallelogram map" technique [`quad_ellipse_transform`]
+    /// already uses for the inscribed-ellipse case). Always the full
+    /// rectangular quad, regardless of `PathKind` — this method does not
+    /// clip to an ellipse-kind shape or respect any `a:srcRect` crop; a
+    /// picture shape marked `prstGeom="ellipse"` still paints its image
+    /// as the full rectangular quad, a documented, narrower scope than
+    /// shape fills already have (`media-intake-001-png-raster-decode.md`).
+    fn fill_quad_image(&mut self, quad: &QuadPath, image: &ImagePaint);
     /// RN-REQ-19 glyph compositing — no-op (no `GlyphRun` nodes exist).
     fn blit_glyphs(&mut self);
     /// RN-REQ-20 clip-stack push (`true`) / pop (`false`) — no-op (no
@@ -564,6 +600,30 @@ fn quad_ellipse_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
     let mut pb = PathBuilder::new();
     pb.push_oval(Rect::from_xywh(-1.0, -1.0, 2.0, 2.0)?);
     pb.finish()?.transform(quad_ellipse_transform(quad))
+}
+
+/// The affine map from an image's own local pixel-index frame (`(0, 0)`
+/// at its own top-left, `(width, height)` at its own bottom-right, +y
+/// down — ordinary raster/device-space convention, no y-flip needed
+/// unlike [`glyph_sk_path`]'s font-outline case) to `quad`'s true
+/// device-space parallelogram: local `(0, 0) -> corners[0]` (top-left),
+/// `(width, 0) -> corners[1]` (top-right), `(0, height) -> corners[3]`
+/// (bottom-left) — the exact same "3 corners fully determine a
+/// parallelogram map, 4th is implied" technique
+/// [`quad_ellipse_transform`] already uses, just with the image's own
+/// width/height as the unit basis instead of a centered unit circle's
+/// half-extents. `None` when `width`/`height` is zero (a degenerate
+/// image with nothing to map).
+fn quad_image_transform(quad: &QuadPath, width: f32, height: f32) -> Option<Transform> {
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
+    let sx = (trx - tlx) / width;
+    let ky = (try_ - tly) / width;
+    let kx = (blx - tlx) / height;
+    let sy = (bly - tly) / height;
+    Some(Transform::from_row(sx, ky, kx, sy, tlx, tly))
 }
 
 /// Build a `tiny_skia` linear-gradient shader for `gradient`, its axis
@@ -774,6 +834,42 @@ impl RasterBackend for TinySkiaBackend {
         };
         paint.anti_alias = true;
         if let Some(sk_path) = quad_ellipse_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_image(&mut self, quad: &QuadPath, image: &ImagePaint) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(image_ref) =
+            PixmapRef::from_bytes(&image.premultiplied_rgba, image.width, image.height)
+        else {
+            return;
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let Some(transform) = quad_image_transform(quad, image.width as f32, image.height as f32) else {
+            return;
+        };
+        let shader = Pattern::new(
+            image_ref,
+            SpreadMode::Pad,
+            FilterQuality::Bilinear,
+            1.0,
+            transform,
+        );
+        let mut paint = Paint {
+            shader,
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        if let Some(sk_path) = quad_path(quad) {
             pixmap.fill_path(
                 &sk_path,
                 &paint,
@@ -1130,6 +1226,172 @@ mod tests {
                 .chunks_exact(4)
                 .all(|p| p == [255, 255, 255, 255]),
             "an empty glyph path must leave the canvas untouched"
+        );
+    }
+
+    #[test]
+    fn fill_quad_image_maps_the_images_own_corners_onto_the_quads_corners() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        // 2x2, one opaque color per corner: TL red, TR green, BL blue,
+        // BR yellow -- the smallest image that can distinguish all four
+        // corner mappings at once.
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![
+                255, 0, 0, 255, //
+                0, 255, 0, 255, //
+                0, 0, 255, 255, //
+                255, 255, 0, 255, //
+            ],
+        };
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+        };
+        backend.fill_quad_image(&quad, &image);
+        let buf = backend.end().expect("end ok");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+        // Sampled well inside each quadrant (not at the exact texel
+        // center a bilinear filter would need for a byte-exact match) --
+        // a qualitative "which channel dominates" check, the same
+        // posture this file's own stroke-color test already takes for
+        // anti-aliased/filtered paint.
+        let tl = px(2, 2);
+        let tr = px(37, 2);
+        let bl = px(2, 37);
+        let br = px(37, 37);
+        assert!(
+            tl[0] > tl[1] && tl[0] > tl[2],
+            "top-left quadrant must be red-dominant (image's own top-left texel): {tl:?}"
+        );
+        assert!(
+            tr[1] > tr[0] && tr[1] > tr[2],
+            "top-right quadrant must be green-dominant: {tr:?}"
+        );
+        assert!(
+            bl[2] > bl[0] && bl[2] > bl[1],
+            "bottom-left quadrant must be blue-dominant: {bl:?}"
+        );
+        assert!(
+            br[0] > br[2] && br[1] > br[2],
+            "bottom-right quadrant must be yellow (red+green high, blue low): {br:?}"
+        );
+    }
+
+    /// The discriminating property for `fill_quad_image` under rotation
+    /// -- mirroring [`fill_quad_ellipse_uses_the_quads_own_basis_not_its_aabb`]'s
+    /// own posture for the ellipse case: `quad_image_transform` claims to
+    /// map onto a quad's *true* (possibly rotated) parallelogram, not
+    /// just its axis-aligned bounding box, but every other
+    /// `fill_quad_image` test up to this point only ever used
+    /// axis-aligned corners, which cannot distinguish a correct
+    /// general-parallelogram transform from a buggy one that silently
+    /// only handles the axis-aligned case (e.g. a sign error in the
+    /// shear terms that happens to cancel out at 0 degrees). This test
+    /// uses a diamond (a square rotated 45 degrees) and checks two
+    /// independent properties: (1) each of the image's own four corners
+    /// lands at the *correct* rotated vertex, not swapped/mirrored; (2)
+    /// the bounding box's own corner (well outside the diamond) stays
+    /// unpainted, proving the image is clipped to the true rotated
+    /// parallelogram, not painted across its AABB.
+    #[test]
+    fn fill_quad_image_maps_correctly_onto_a_rotated_quad_not_just_its_aabb() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        // Same 2x2 corner-per-color image as the axis-aligned test.
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![
+                255, 0, 0, 255, //
+                0, 255, 0, 255, //
+                0, 0, 255, 255, //
+                255, 255, 0, 255, //
+            ],
+        };
+        // A diamond: corners in [top-vertex, right-vertex, bottom-vertex,
+        // left-vertex] order -- the same [TL, TR, BR, BL] perimeter-order
+        // convention `QuadPath` always uses (confirmed against
+        // `quad_ellipse_transform`'s own destructuring), just applied to
+        // a rotated shape instead of an axis-aligned rectangle. So the
+        // image's own TL(red)/TR(green)/BR(yellow)/BL(blue) corners must
+        // land at the top/right/bottom/left vertices respectively.
+        let diamond = QuadPath {
+            corners: [(10.0, 0.0), (20.0, 10.0), (10.0, 20.0), (0.0, 10.0)],
+        };
+        backend.fill_quad_image(&diamond, &image);
+        let buf = backend.end().expect("end ok");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+        assert_eq!(
+            px(0, 0),
+            [255, 255, 255, 255],
+            "the bounding box's own corner, well outside the diamond, must stay \
+             unpainted -- the image is clipped to the true rotated quad, not \
+             painted across its AABB"
+        );
+        let top = px(10, 2);
+        let right = px(17, 10);
+        let bottom = px(10, 17);
+        let left = px(3, 10);
+        assert!(
+            top[0] > top[1] && top[0] > top[2],
+            "near the top vertex (image's own top-left corner) must be \
+             red-dominant: {top:?}"
+        );
+        assert!(
+            right[1] > right[0] && right[1] > right[2],
+            "near the right vertex (image's own top-right corner) must be \
+             green-dominant: {right:?}"
+        );
+        assert!(
+            bottom[0] > bottom[2] && bottom[1] > bottom[2],
+            "near the bottom vertex (image's own bottom-right corner) must be \
+             yellow: {bottom:?}"
+        );
+        assert!(
+            left[2] > left[0] && left[2] > left[1],
+            "near the left vertex (image's own bottom-left corner) must be \
+             blue-dominant: {left:?}"
+        );
+    }
+
+    #[test]
+    fn fill_quad_image_with_a_zero_sized_image_paints_nothing() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(4, 4, Rgba8::WHITE).expect("alloc ok");
+        let degenerate = ImagePaint {
+            width: 0,
+            height: 0,
+            premultiplied_rgba: vec![],
+        };
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)],
+        };
+        backend.fill_quad_image(&quad, &degenerate);
+        let buf = backend.end().expect("end ok");
+        assert!(
+            buf.pixels
+                .chunks_exact(4)
+                .all(|p| p == [255, 255, 255, 255]),
+            "a degenerate zero-sized image must be a real no-op, not a panic \
+             or a division-by-zero-driven garbage fill"
         );
     }
 
