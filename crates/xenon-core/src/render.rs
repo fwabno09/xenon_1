@@ -129,16 +129,25 @@ pub fn slide_part_names(package: &Package) -> Vec<String> {
     names
 }
 
-/// Open `pptx_bytes` and resolve `part_name`'s geometry (the
-/// `xenon-model` -> `xenon-layout` half of the pipeline, split out from
-/// [`render_slide_png`] so callers — this crate's tests included — can
-/// inspect the resolved scene directly instead of only decoded pixels).
-/// Slide dimensions come from the officeDocument part's `p:sldSz` when
-/// found, else the 16:9 default (see [`crate::presentation`]).
-pub fn resolve_slide_scene(
+/// Shared by [`resolve_slide_scene`] and [`render_slide_png`]: lifts
+/// `part_name` once and hands back both the resolved geometry (still
+/// completely unfiltered — a `GraphicFrame`'s bounds included, same as
+/// [`resolve_slide_scene`]'s own long-tested contract) and the
+/// `GraphicFrame` ids within it that must never be painted
+/// ([`crate::shape_kind::slide_unpaintable_ids`], see [`SlideSceneWithFills::
+/// unpaintable`]'s own doc comment for why). This is the same "resolve
+/// once, return the scene and the unpaintable list side by side, let the
+/// *render* entry point do the filtering right before rasterizing" split
+/// [`resolve_slide_scene_with_theme`]/[`render_slide_png_with_theme`]
+/// already establish for the richer entry point — kept here as a private
+/// helper (rather than growing [`resolve_slide_scene`]'s own public
+/// return type) so `resolve_slide_scene`'s existing callers, this crate's
+/// own tests included, keep seeing a bare [`ResolvedScene`] with every
+/// shape still in it, `GraphicFrame`s included.
+fn resolve_slide_scene_and_unpaintable(
     pptx_bytes: &[u8],
     part_name: &str,
-) -> Result<ResolvedScene, RenderSlideError> {
+) -> Result<(ResolvedScene, Vec<ObjectId>), RenderSlideError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
     let package =
@@ -159,17 +168,42 @@ pub fn resolve_slide_scene(
         .map_err(|e| RenderSlideError::Lift(format!("{e:?}")))?
         .ok_or(RenderSlideError::NotShapeBearing)?;
 
-    Ok(xenon_layout::scene::resolve_scene(
-        &lifted.tree,
-        slide_w,
-        slide_h,
-    ))
+    let scene = xenon_layout::scene::resolve_scene(&lifted.tree, slide_w, slide_h);
+    let unpaintable = slide_unpaintable_ids(&lifted.tree);
+    Ok((scene, unpaintable))
+}
+
+/// Open `pptx_bytes` and resolve `part_name`'s geometry (the
+/// `xenon-model` -> `xenon-layout` half of the pipeline, split out from
+/// [`render_slide_png`] so callers — this crate's tests included — can
+/// inspect the resolved scene directly instead of only decoded pixels).
+/// Slide dimensions come from the officeDocument part's `p:sldSz` when
+/// found, else the 16:9 default (see [`crate::presentation`]). Every
+/// resolved shape stays in the returned scene, `GraphicFrame`s included —
+/// see [`render_slide_png`]'s own doc comment for where the
+/// never-paint-a-`GraphicFrame`-outline filtering actually happens.
+pub fn resolve_slide_scene(
+    pptx_bytes: &[u8],
+    part_name: &str,
+) -> Result<ResolvedScene, RenderSlideError> {
+    resolve_slide_scene_and_unpaintable(pptx_bytes, part_name).map(|(scene, _)| scene)
 }
 
 /// Open `pptx_bytes`, resolve `part_name`'s geometry, and rasterize it to
-/// PNG bytes under App K B.10's pinned encoder settings.
+/// PNG bytes under App K B.10's pinned encoder settings. Filters out any
+/// `GraphicFrame` shape ([`crate::shape_kind::slide_unpaintable_ids`])
+/// before handing the scene to the raster backend — same fix, same
+/// reason, and the same `retain`-based technique as
+/// [`render_slide_png_with_theme`]'s own `unpaintable` filtering: a
+/// `GraphicFrame` has no `p:spPr` of its own, but the raster backend
+/// paints its hairline-stroke default for every shape it is handed
+/// regardless of kind, so an unfiltered `GraphicFrame` would otherwise
+/// gain a fabricated outline that was never authored.
 pub fn render_slide_png(pptx_bytes: &[u8], part_name: &str) -> Result<Vec<u8>, RenderSlideError> {
-    let resolved = resolve_slide_scene(pptx_bytes, part_name)?;
+    let (mut resolved, unpaintable) = resolve_slide_scene_and_unpaintable(pptx_bytes, part_name)?;
+    if !unpaintable.is_empty() {
+        resolved.shapes.retain(|s| !unpaintable.contains(&s.id));
+    }
     render_scene_png(&resolved).map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
 
@@ -207,16 +241,17 @@ fn try_lift_named_part(
         .map(|lifted| lifted.tree)
 }
 
-/// Like [`resolve_slide_scene`], but with placeholder xfrm **inheritance**
-/// through the slide's slideLayout/slideMaster chain (IO-A1 navigation to
-/// find them; [`xenon_layout::scene::resolve_scene_with_chain`] for the
-/// matching/inheritance rule itself). A missing or unresolvable layout/
-/// master degrades gracefully to no inheritance for that link, not an
-/// error — same posture as [`slide_size_emu`]'s fallback default.
-pub fn resolve_slide_scene_with_chain(
+/// Shared by [`resolve_slide_scene_with_chain`] and
+/// [`render_slide_png_with_chain`] — the same "lift once, hand back both
+/// the unfiltered scene and the unpaintable-id list, let the *render*
+/// entry point filter right before rasterizing" split
+/// [`resolve_slide_scene_and_unpaintable`] establishes for the simpler,
+/// non-chain-aware pair, just with the placeholder-chain resolution
+/// [`resolve_slide_scene_with_chain`] itself already documents.
+fn resolve_slide_scene_with_chain_and_unpaintable(
     pptx_bytes: &[u8],
     part_name: &str,
-) -> Result<ResolvedScene, RenderSlideError> {
+) -> Result<(ResolvedScene, Vec<ObjectId>), RenderSlideError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
     let package =
@@ -247,23 +282,47 @@ pub fn resolve_slide_scene_with_chain(
         .as_deref()
         .and_then(|n| try_lift_named_part(&package, n, &xml_limits));
 
-    Ok(resolve_scene_with_chain(
+    let scene = resolve_scene_with_chain(
         &lifted.tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         slide_w,
         slide_h,
-    ))
+    );
+    let unpaintable = slide_unpaintable_ids(&lifted.tree);
+    Ok((scene, unpaintable))
+}
+
+/// Like [`resolve_slide_scene`], but with placeholder xfrm **inheritance**
+/// through the slide's slideLayout/slideMaster chain (IO-A1 navigation to
+/// find them; [`xenon_layout::scene::resolve_scene_with_chain`] for the
+/// matching/inheritance rule itself). A missing or unresolvable layout/
+/// master degrades gracefully to no inheritance for that link, not an
+/// error — same posture as [`slide_size_emu`]'s fallback default. Every
+/// resolved shape stays in the returned scene, `GraphicFrame`s included —
+/// see [`render_slide_png_with_chain`]'s own doc comment for where the
+/// never-paint-a-`GraphicFrame`-outline filtering actually happens.
+pub fn resolve_slide_scene_with_chain(
+    pptx_bytes: &[u8],
+    part_name: &str,
+) -> Result<ResolvedScene, RenderSlideError> {
+    resolve_slide_scene_with_chain_and_unpaintable(pptx_bytes, part_name).map(|(scene, _)| scene)
 }
 
 /// Like [`render_slide_png`], but through [`resolve_slide_scene_with_chain`]
 /// — placeholders inherit position/size from the layout/master chain
-/// instead of being skipped when they carry no own `a:xfrm`.
+/// instead of being skipped when they carry no own `a:xfrm`. Filters out
+/// any `GraphicFrame` shape before rasterizing, same technique and same
+/// reason as [`render_slide_png`]'s own filtering (see its doc comment).
 pub fn render_slide_png_with_chain(
     pptx_bytes: &[u8],
     part_name: &str,
 ) -> Result<Vec<u8>, RenderSlideError> {
-    let resolved = resolve_slide_scene_with_chain(pptx_bytes, part_name)?;
+    let (mut resolved, unpaintable) =
+        resolve_slide_scene_with_chain_and_unpaintable(pptx_bytes, part_name)?;
+    if !unpaintable.is_empty() {
+        resolved.shapes.retain(|s| !unpaintable.contains(&s.id));
+    }
     render_scene_png(&resolved).map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
 

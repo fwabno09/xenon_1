@@ -1894,8 +1894,89 @@
   style resolution remains open, same scope note `sz_centipt`/`color`
   already carry.
 
+  **Sixty-sixth run** (renumbered from this run's own initial "sixty-
+  fifth" — a different concurrent instance independently claimed that
+  number for its own, entirely different, per-run text-style rewrite in
+  this same shared file before this run committed, discovered mid-run
+  and reconciled by renumbering rather than overwriting; same precedent
+  as the fiftieth run's own renumbering note): closed a small,
+  already-flagged gap from this file's own "Next (in order)" list
+  instead — the forty-fourth run's own `GraphicFrame`-outline fix (a
+  `p:graphicFrame` has no `p:spPr` of its own, but `xenon-raster`'s
+  paint loop paints a hairline-stroke default for every shape it is
+  handed regardless of kind, so an unfiltered `GraphicFrame` gains a
+  fabricated outline nothing in the deck actually authored) only ever
+  reached `render_slide_png_with_theme`, the "richest" entry point —
+  `render_slide_png`/`render_slide_png_with_chain`, the two simpler,
+  non-theme-aware paths, still fabricated the outline; confirmed by
+  reading their current code directly, not assumed from the doc note
+  alone. Both now apply the identical `slide_unpaintable_ids`+`retain`
+  technique via two new private helpers
+  (`resolve_slide_scene_and_unpaintable`/
+  `resolve_slide_scene_with_chain_and_unpaintable`) that hand back the
+  unfiltered scene *and* the unpaintable-id list side by side, mirroring
+  the split `resolve_slide_scene_with_theme`/`render_slide_png_with_
+  theme` already established — `resolve_slide_scene`/
+  `resolve_slide_scene_with_chain`'s own long-tested public contracts
+  stay unchanged (every shape still comes back, `GraphicFrame`s
+  included; the existing nine-shape corpus test still passes
+  unmodified), only the two `render_slide_png*` functions themselves
+  filter, right before rasterizing. Proven red then green on a real
+  found file (`Test_Examples/google_slides/gslides_004_table_heavy_
+  3sl.pptx` slide1, whose only shape is a `p:graphicFrame` table): the
+  new committed test rendered a genuinely non-blank canvas (the
+  fabricated outline) through `render_slide_png` before the fix, and an
+  all-white canvas through both fixed entry points after. This run
+  landed entirely inside a live collision in the exact same file
+  (`render.rs`) with a different concurrent instance's own uncommitted
+  per-run text-style rewrite — see `## In flight` below for the full
+  concurrency account, including a verification technique new to this
+  file (a disposable `git worktree` plus a hand-extracted patch of only
+  this run's own hunks) used specifically because the two edits shared
+  one file with genuinely disjoint regions.
+
 ## In flight
-- **Sixty-fourth run (this run) — the sixty-second run's own briefed
+- **Sixty-sixth run (this run) — a live collision in the exact same file
+  this run needed, confirmed genuinely disjoint before touching it, then
+  surgically committed around**: at this run's own start, `git status`/
+  `git diff` showed a different concurrent instance mid-rewrite of
+  per-run text style resolution, spanning `crates/xenon-core/src/
+  {render.rs,text.rs}` and `crates/xenon-raster/src/{backend.rs,
+  render.rs}` — including `render.rs`, the exact file this run's own
+  `GraphicFrame`-outline fix needed. Read the full diff's own hunk
+  headers before writing anything: their edit was confined to roughly
+  lines 357-990 (`SlideSceneWithFills`'s doc comments,
+  `text_run_to_glyph_run`, its own test module); this run's own target
+  functions (`resolve_slide_scene`, `render_slide_png`,
+  `resolve_slide_scene_with_chain`, `render_slide_png_with_chain`) sit
+  at lines ~129-330, untouched and genuinely disjoint — proceeded on
+  that basis. Mid-run, `git status` briefly showed the other instance's
+  own edits vanish from the working tree entirely (reverted to clean,
+  not by any action this run took) and then reappear later, growing to
+  include real, substantial, fully-tested, CLI-verified work, and its
+  own PROGRESS.md entry (independently also claiming "sixty-fifth run")
+  appearing in this same shared file mid-way through this run's own
+  session — consistent with this file's own repeated "caught mid-write
+  between two tool calls, not a broken tree" precedent, not investigated
+  further since it never touched this run's own region. Verified this
+  run's own fix in genuine isolation (a disposable `git worktree`
+  checked out at HEAD (`711607f`) plus a hand-extracted patch of only
+  this run's own hunks — `git diff` -> hand-trimmed patch file -> `git
+  apply` in the worktree) rather than trusting the combined, mixed
+  working tree: ran the *full* workspace suite there (`cargo build`/
+  `test`/`clippy --all-targets -- -D warnings`/`fmt --check`, plus
+  `layer_check.rs`'s own `layer_dag_matches_arch_req_1`) — all clean,
+  all in isolation. Committed by extracting exactly this run's own hunks
+  out of the shared, mixed-diff working tree the same way (`git diff`
+  -> hand-trimmed patch -> `git apply --cached`) rather than staging the
+  whole file — including this doc, whose own PROGRESS.md entry above
+  was built the same way (against a pristine copy of HEAD's own file,
+  diffed back in) rather than editing the live, mixed, shared file in
+  place, so the other instance's own in-progress, not-yet-committed
+  rewrite (source and its own PROGRESS.md entry both) was never swept
+  into this commit — left exactly as found for that instance to finish
+  and commit on its own.
+- **Sixty-fourth run — the sixty-second run's own briefed
   collision zone, caught committing mid-poll, verified sound, then built
   on top of**: this run's own briefing (handed down from the sixty-
   second run's own account directly below) named the exact same PNG-
@@ -2678,6 +2759,84 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-30 sixty-sixth run — closes the
+## `GraphicFrame` fabricated-outline gap for `render_slide_png`/
+## `render_slide_png_with_chain`, the two entry points the forty-fourth
+## run's own fix never reached)
+- Confirmed the gap first, rather than trusting this file's own "Next
+  (in order)" note at face value: `render_slide_png_with_theme` (the
+  "richest" entry point) already filters `ShapeNode::GraphicFrame`
+  shapes out of its resolved scene before rasterizing
+  (`slide_unpaintable_ids` + `Vec::retain`, forty-fourth run) — a
+  `p:graphicFrame` (`CT_GraphicalObjectFrame`) has no `p:spPr` of its
+  own, but `xenon-raster`'s paint loop paints a hairline-stroke default
+  for every shape it is handed regardless of kind, so an unfiltered
+  `GraphicFrame` gains a fabricated rectangular outline nothing in the
+  deck actually authored. `render_slide_png`/`render_slide_png_with_
+  chain` — the two simpler, non-theme-aware paths — never got this
+  filter; read their current code directly to confirm, not assumed
+  from the doc note alone.
+- Two new private helpers, `resolve_slide_scene_and_unpaintable`/
+  `resolve_slide_scene_with_chain_and_unpaintable`, each lift the part
+  once and hand back both the still-completely-unfiltered
+  `ResolvedScene` and `slide_unpaintable_ids(&lifted.tree)` side by
+  side — the identical "resolve once, filter only at the render/
+  rasterize boundary" split `resolve_slide_scene_with_theme`/
+  `render_slide_png_with_theme` already established. `resolve_slide_
+  scene`/`resolve_slide_scene_with_chain` become thin wrappers
+  discarding the id list, so their own long-tested public contract is
+  unchanged — every shape stays in the returned scene, `GraphicFrame`s
+  included (the existing `python_pptx_real_world_fixture_resolves_
+  nine_shapes_at_expected_positions` test, which counts a
+  `GraphicFrame` among its nine, still passes unmodified).
+  `render_slide_png`/`render_slide_png_with_chain` now call the new
+  helpers directly and `retain`-filter right before calling
+  `render_scene_png`, mirroring `render_slide_png_with_theme`'s own
+  technique exactly.
+- Red then green: new test
+  `graphicframe_gets_no_fabricated_outline_through_the_simple_and_
+  chain_entry_points_either` (`crates/xenon-core/tests/render_e2e.rs`,
+  next to the existing `real_world_graphicframe_resolves_geometry_
+  with_no_fabricated_pixels` test) reuses the real, found fixture
+  `Test_Examples/google_slides/gslides_004_table_heavy_3sl.pptx`
+  slide1, whose only shape is a `p:graphicFrame` (a table) — confirmed
+  to render a genuinely non-blank canvas (the fabricated outline)
+  through `render_slide_png` before the fix, and confirmed all-white
+  through both `render_slide_png` and `render_slide_png_with_chain`
+  after.
+- Landed inside a live collision in the exact same file (`render.rs`)
+  this fix needed, shared with a different concurrent instance's own
+  uncommitted per-run text-style rewrite — see `## In flight`/`##
+  Status` above for the full concurrency account: verified the fix in
+  genuine isolation from that other, unfinished work via a disposable
+  `git worktree` at HEAD (`711607f`) plus a hand-extracted patch of
+  only this run's own hunks, ran the *full* workspace suite there
+  (`cargo build`/`test`/`clippy --all-targets -- -D warnings`/`fmt
+  --check`, plus `layer_check.rs`'s own `layer_dag_matches_arch_req_1`)
+  — all clean, all in isolation, not against the combined mixed tree.
+  Committed by extracting exactly this run's own hunks out of the
+  shared working tree (`git diff` -> hand-trimmed patch file -> `git
+  apply --cached`) rather than staging whole files, so the other
+  instance's own in-progress rewrite (source and its own PROGRESS.md
+  entry both) was never swept into this commit.
+- `cargo test --workspace` in the isolated worktree: **all tests pass**
+  (unit + e2e across every crate, including the new test and the
+  pre-existing nine-shape `GraphicFrame`-bounds test unmodified).
+  `cargo fmt --check`/`cargo clippy --workspace --all-targets -- -D
+  warnings` both clean; `layer_dag_matches_arch_req_1` still green.
+- Adversarially reviewed via two independent agents before committing:
+  one confirmed correctness/completeness (both entry points fixed, the
+  filtering point matches the established pattern exactly, no other
+  unaddressed callers of `resolve_scene`/`resolve_scene_with_chain`
+  exist anywhere in the workspace, no stale doc comments left); one
+  confirmed the concurrency/collision account above directly against
+  live `git status`/`git diff` output. Neither found a real defect.
+- This file's own "Next (in order)" list entry for this gap (originally
+  recorded by the forty-fourth run) is now marked landed.
+- REQ: none new — closes a documented gap in the forty-fourth run's own
+  `p:graphicFrame`/RN-REQ-1-adjacent painting fix (SPEC-01 §7/§17,
+  DM-REQ-8, SPEC-17 §"Charts, SmartArt, GraphicFrames").
 
 ## Done (this iteration, 2026-07-30 sixty-fourth run — gap #2's painting
 ## half: faux bold (stroke-then-fill) and faux italic (fixed 12deg
@@ -10186,6 +10345,10 @@ real-file-proven, via the CLI render above.
      flagged there: `render_slide_png`/`render_slide_png_with_chain` (the
      two simpler, non-theme-aware paths) still have the same fabricated-
      outline gap for `GraphicFrame` shapes, untouched by that fix.
+     **Landed, sixty-sixth run**: both remaining entry points now filter
+     `GraphicFrame` shapes the identical way, via two new private
+     `..._and_unpaintable` helpers mirroring `render_slide_png_with_
+     theme`'s own split — see that run's own Done entry.
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16) —
    **`a:rPr`'s scalar-attribute subset landed, thirty-first run**

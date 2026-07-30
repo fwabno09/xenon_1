@@ -2779,6 +2779,52 @@ fn real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels() {
     );
 }
 
+/// Same fixture and same "this slide's only shape is a graphicFrame, so
+/// the canvas must stay genuinely blank" proof as
+/// `real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels`
+/// above, but through the two *simpler*, non-theme-aware entry points --
+/// [`render_slide_png`] and [`render_slide_png_with_chain`] -- which,
+/// unlike [`render_slide_png_with_theme`], do not run their
+/// `ResolvedScene` through an `unpaintable`-id `retain` filter before
+/// handing it to the raster backend (`resolve_slide_scene`/
+/// `resolve_slide_scene_with_chain` return the scene completely
+/// unfiltered). `render_scene_png`'s own doc comment ("every shape is
+/// stroked outline-only... painted as a rectangle") is unconditional --
+/// it has no notion of `GraphicFrame`/`CT_GraphicalObjectFrame` having no
+/// `p:spPr` to ever stroke -- so a `GraphicFrame` reaching it fabricates
+/// exactly the hairline rectangular outline this project's `docs/
+/// PROGRESS.md` "Next (in order)" list already names as a known,
+/// explicitly open gap (search that file for "GraphicFrame").
+#[test]
+fn graphicframe_gets_no_fabricated_outline_through_the_simple_and_chain_entry_points_either() {
+    let Some(bytes) = test_examples_google_slides_or_skip("gslides_004_table_heavy_3sl.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 3, "three slides in this deck");
+    let slide1 = &names[0];
+
+    let png_bytes = render_slide_png(&bytes, slide1).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+    assert!(
+        all_pixels_white(&pixels),
+        "render_slide_png: this slide's only shape is a graphicFrame, which paints \
+         nothing -- the canvas must stay blank, not gain a fabricated outline"
+    );
+
+    let png_bytes = render_slide_png_with_chain(&bytes, slide1).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+    assert!(
+        all_pixels_white(&pixels),
+        "render_slide_png_with_chain: this slide's only shape is a graphicFrame, which \
+         paints nothing -- the canvas must stay blank, not gain a fabricated outline"
+    );
+}
+
 // ---------------------------------------------------------------------
 // render_all_slides / SPEC-11's `xenon render --all` batch semantics:
 // "continue, report per-slide errors on stderr, exit 1 if any failed;
