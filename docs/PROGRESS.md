@@ -1792,9 +1792,105 @@
   side (`crates/xenon-raster/src/render.rs`'s `paint_glyph_run`), and
   would not reopen the settled font-bundling authorization question —
   worth checking directly against `tiny-skia`'s own stroke/transform API
-  before assuming it needs a new dependency.
+  before assuming it needs a new dependency. **Sixty-second run**: gap
+  #2's *detection* half now lands — `xenon_core::text::
+  resolve_slide_run_styles`/`ResolvedRunStyle` resolve each paragraph's
+  own `a:rPr@b`/`@i` (first-run-wins, the same scope
+  `resolve_slide_text_runs` already documents for size/color) — proven
+  on a real found file (`Test_Examples/pptx/lo_sd_tdf114848.pptx`
+  slide1's "Rectangle 3", authored `b="1"`, vs. "Title 1"/"Subtitle 2"'s
+  plain runs with no `b`/`i` at all). **Painting is still not done**: a
+  *second*, different live collision zone was found this run (see `##
+  In flight` below) spanning both `xenon-raster::{backend.rs,render.rs,
+  lib.rs,Cargo.toml}` **and**, unexpectedly, this crate's own `render.rs`/
+  `lib.rs` — an unrelated PNG-image-decode capability
+  (`docs/decisions/media-intake-001-png-raster-decode.md`) actively
+  in flight for this run's entire duration. Extending `ResolvedTextRun`
+  itself (rather than adding the standalone `ResolvedRunStyle`) would
+  have forced an edit onto `render.rs`'s `GlyphRunPaint`-conversion test
+  helper, so bold/italic was kept as a separate, non-wired-through type
+  this run instead. The tractability note above is now independently
+  **verified, not just asserted**: `tiny-skia-path 0.12.0`'s own
+  `Transform::from_skew(kx, ky) -> Self` (`transform.rs`) is a real,
+  already-pinned public function — faux italic is a shear transform
+  applied to a glyph's `Path` before painting, no new dependency; and
+  `tiny_skia::{Pixmap,PixmapMut}::stroke_path(path, paint, stroke,
+  transform, mask)` (`painter.rs`) mirrors `fill_path`'s own signature
+  exactly (the same stroke-a-`Path` primitive `xenon-raster::backend`'s
+  existing `stroke_quad`/`sk_stroke` already use for shape outlines) —
+  faux bold is stroke-then-fill (or fill-then-stroke) of the glyph's own
+  outline at a small resolved width, the same technique, no new
+  dependency either. Once the image-decode collision zone clears, the
+  next run's job is wiring: a bold/italic field on `GlyphRunPaint`,
+  `paint_glyph_run` reading it and calling the newly-verified
+  stroke/skew calls, and `text_run_to_glyph_run`/`render_slide_png_with_
+  theme` threading `ResolvedRunStyle` through by `(shape_id,
+  paragraph_index)` join.
 
 ## In flight
+- **Sixty-second run — a *new*, different live collision zone found at
+  the very start, and it kept growing throughout this run**: this run's
+  own briefing named `crates/xenon-raster/{Cargo.toml,src/lib.rs,
+  src/backend.rs}` + `crates/xenon-raster/src/image.rs` (new) +
+  `docs/decisions/media-intake-001-png-raster-decode.md` (new) +
+  `specs/dependencies-v0.1.toml` as live/uncommitted — a separate
+  instance doing a dependency-intake-extension + real PNG raster-image
+  decoding (SPEC-17 MEDIA-REQ-1), explicitly distinct from this run's own
+  bold/italic target. The very first `git status` matched that list
+  exactly. A `git status`/mtime poll a couple of minutes later found
+  `crates/xenon-raster/src/render.rs` **also** newly dirty — not in the
+  original briefing at all — confirming the zone was actively growing,
+  not stable. Polled mtimes every 15-20s for roughly two minutes; the
+  file set stabilized (~70s, then later ~4 more minutes, unchanged) but
+  never committed. A fuller `git status` a few minutes after that found
+  `crates/xenon-core/src/{lib.rs,render.rs}` and `crates/xenon-core/src/
+  image.rs` (new) **also** dirty — the same instance's work had spread
+  into a second crate this run's own briefing never mentioned at all,
+  confirmed by reading the diff directly (`SlideSceneWithFills::images`,
+  `crate::image::resolve_slide_images`, threaded into
+  `render_slide_png_with_theme`). A direct `Read` of `xenon-core::
+  render.rs` mid-session caught it in a **transiently inconsistent**
+  state (a struct field added but not yet threaded into its own
+  constructor — would not have compiled at that instant), confirmed by a
+  `git diff` moments later showing the missing line land — the same
+  "caught mid-write between two tool calls" pattern this file's own
+  concurrency notes have documented many times before, not a broken
+  tree. Given the explicit standing instruction to avoid the briefed
+  zone entirely if still live, and given it kept expanding into files
+  never briefed at all (`xenon-core::render.rs`/`lib.rs`), this run
+  treated the *entire* observed footprint (both crates, all files named
+  above) as off-limits for the rest of its own duration — no edits, no
+  reverts, no bundling into this run's own commit. This run's own two
+  files (`crates/xenon-core/src/text.rs`, `crates/xenon-core/tests/
+  render_e2e.rs`) were chosen specifically because `text.rs` stayed at
+  the same mtime the entire run (confirmed via `git status`/`Get-Item`
+  immediately before committing) and `render_e2e.rs`'s own concurrent
+  diff (a real, unrelated fix — moving two existing tests' hardcoded
+  sample-pixel coordinates now that images actually paint over part of
+  the sampled shape) landed in a different region of the file (~line
+  820-870) than this run's own addition (the very end of the file, after
+  the last existing test) — verified disjoint by reading the diff
+  directly, not assumed from file name alone. A `cargo build --workspace`
+  taken partway through (to sanity-check this run's own isolation logic)
+  found the *combined* tree — HEAD plus both this run's own and the
+  other instance's uncommitted work together — already fully green
+  (build/test/fmt/clippy all clean, see this run's own `## Done` entry
+  for the exact numbers), a good sign the other instance's own slice is
+  close to finished, but this run did not commit any of it: `git status`
+  immediately before this run's own commit still showed exactly the same
+  eight raster/core files modified plus three untracked new files
+  (`crates/xenon-raster/src/image.rs`, `crates/xenon-core/src/image.rs`,
+  `docs/decisions/media-intake-001-png-raster-decode.md`), unchanged by
+  this run's own commit — left exactly as found, for a human or that
+  instance itself to commit. This run's own before/after test counts
+  (see `## Done` below) were therefore measured via an isolated `git
+  worktree` checkout of bare HEAD (`8e9f2c4`) with only this run's own
+  two files copied in, specifically so the concurrent instance's own
+  uncommitted work could not contaminate this run's own reported
+  numbers the way the forty-first run's own entry warned against. The
+  same long-standing non-colliding untracked files (`Test_Examples/`,
+  the PDF/zip spec archives, `crates/xenon-model/examples/`, `tools/
+  gen_synthetic_pptx.ps1`) are still present, untouched.
 - **Sixty-first run**: this is the run that finally committed the four
   files every one of the fifty-seventh through sixtieth runs' own notes
   tracked as a live/recently-live concurrency episode
@@ -2473,6 +2569,108 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-30 sixty-second run — gap #2's
+## detection half: `xenon_core::text::resolve_slide_run_styles`/
+## `ResolvedRunStyle` resolve each paragraph's own `a:rPr@b`/`@i`; faux-
+## bold/italic *painting* deliberately deferred — a second, different
+## live collision zone (an unrelated PNG-image-decode capability) was
+## found spanning both `xenon-raster` and, unexpectedly, this crate's own
+## `render.rs`/`lib.rs` for this run's entire duration — see `## In
+## flight` above for the full concurrency account)
+
+**What this run actually did.** `crates/xenon-core/src/text.rs` +
+`crates/xenon-core/tests/render_e2e.rs` only — no file in the collision
+zone (either crate) was read for editing purposes, edited, or committed.
+
+1. `ResolvedRunStyle { shape_id, paragraph_index, bold, italic }` — a
+   new, standalone type next to `ResolvedTextRun`, **not** new fields on
+   it (see this type's own doc comment, and `## In flight` above, for
+   why: extending `ResolvedTextRun` would have forced an edit onto
+   `xenon-core::render.rs`'s `glyph_run_conversion_tests::run()` helper,
+   one of the exact files this run was avoiding).
+2. `resolve_slide_run_styles(tree: &ShapeTree) -> Vec<ResolvedRunStyle>`
+   — the identical shape/paragraph traversal `resolve_slide_text_runs`
+   already uses (recurses into groups, skips `Picture`/`GraphicFrame`,
+   keeps each paragraph's true document index across a skipped empty
+   one), reading `RunProps::{bold,italic}` off the paragraph's **first**
+   run only (`None`/`Some(false)` -> `false`) — the same "first run
+   wins" simplification `ResolvedTextRun::sz_centipt`/`::color` already
+   document, applied to bold/italic instead of size/color.
+3. Nine new tests. Eight unit tests in `xenon-core::text` (hand-built
+   fixtures): a lone bold run, a lone italic run, both together, `false`
+   when absent *and* when explicitly `b="0"`/`i="0"`, "first run wins"
+   over a differently-styled second run in the same paragraph, the
+   skipped-empty-paragraph index-parity case, group recursion, and
+   `resolve_slide_run_styles_entries_line_up_with_resolve_slide_text_runs_entries`
+   — a direct assertion that the two functions' `(shape_id,
+   paragraph_index)` pairs match exactly, in the same order, over the
+   same tree (so a future caller can zip/join them by position once
+   painting is wired in). One real-file integration test in
+   `render_e2e.rs`,
+   `real_world_lo_sd_tdf114848_slide1_detects_the_authored_bold_wordart_run_and_not_the_plain_titles`:
+   `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide1's "Rectangle 3"
+   (`cNvPr id="4"`) authors its "Word Art Perspective" paragraph's first
+   run `<a:rPr ... sz="5400" b="1" .../>` (hand-verified directly against
+   the raw XML via a `zipfile`/regex scan, not eyeballed), while "Title
+   1" (`id="2"`) and "Subtitle 2" (`id="3"`) both author plain `<a:rPr
+   lang="de-DE" dirty="0" smtClean="0"/>` runs with no `b`/`i` attribute
+   at all — the test asserts `bold == true`/`false` accordingly for all
+   three shapes. Confirmed genuinely executing (not silently skipped): a
+   `--nocapture` run against the live tree (which has `Test_Examples/`
+   populated) prints no `SKIPPED:` line; the same test against an
+   isolated fresh-checkout-equivalent (`git worktree` at bare HEAD, no
+   `Test_Examples/`) does print `SKIPPED: Test_Examples/pptx/
+   lo_sd_tdf114848.pptx not present …` and still passes — hermetic
+   either way, same posture the twenty-seventh run's fix established.
+4. A real, verified (not just asserted) tractability finding for
+   whoever picks up the painting half next, added to `## Status` above:
+   read `tiny-skia-path 0.12.0`'s and `tiny-skia 0.12.0`'s own vendored
+   source directly (`~/.cargo/registry/src/…/tiny-skia{,-path}-0.12.0/
+   src/{transform.rs,painter.rs}`) and confirmed both needed primitives
+   already exist in the exact pinned version, no new dependency:
+   `Transform::from_skew(kx, ky) -> Self` (faux italic) and
+   `Pixmap`/`PixmapMut::stroke_path(path, paint, stroke, transform,
+   mask)` (faux bold, mirroring `fill_path`'s own signature exactly and
+   the same primitive `xenon-raster::backend`'s existing shape-stroke
+   code already calls).
+
+**Test counts, isolated via `git worktree` at bare HEAD (`8e9f2c4`) —
+not the live tree, which was contaminated by the concurrent instance's
+own uncommitted work for this run's entire duration.** Bare HEAD:
+**564 passed / 0 failed** (`cargo test --workspace`, summed per-crate
+`test result:` lines and a raw `... ok`-line grep agree). Bare HEAD plus
+only this run's own two files (copied into the worktree, not stashed
+out of the live tree, so the other instance's own in-progress files were
+never touched or put at risk): **573 passed / 0 failed** — exactly
++9, matching the nine new tests listed above one-for-one, zero
+regressions. `cargo build --workspace`, `cargo test --workspace`,
+`cargo fmt --check`, and `cargo clippy --workspace --all-targets -- -D
+warnings` were also re-run against the **live** tree (HEAD + this run's
+two files + the concurrent instance's own uncommitted work, all
+together) before committing — all clean — but that combined count
+(**586 passed / 0 failed**) is **not** cited as this run's own number,
+since it includes tests this run did not author or verify in isolation
+(the concurrent instance's own new `xenon-raster::backend.rs` image
+tests, etc.) — see `## In flight` above for why the isolated `git
+worktree` measurement was used instead. `layer_check.rs`'s
+`layer_dag_matches_arch_req_1` still green (checked both ways).
+One real formatting fix needed and applied: `rustfmt` (targeted at only
+this run's own new test file, not a workspace-wide `cargo fmt`, to avoid
+touching the concurrent instance's own in-progress files) reflowed one
+over-long function signature in the new `render_e2e.rs` test; re-checked
+`cargo fmt --check` clean afterward.
+
+**Not done / still open, honestly**: no pixel painting differs yet —
+`GlyphRunPaint` has no bold/italic field, `paint_glyph_run` does not read
+`ResolvedRunStyle` at all, and no shape/paragraph in any rendered PNG
+looks any different for being authored bold or italic. This is the exact
+"detecting-and-flagging which runs need faux styling without yet
+painting it" fallback slice this run's own briefing explicitly
+sanctioned when the fuller implementation doesn't fit cleanly in one
+iteration — here because of the live collision zone, not API friction
+(the tractability finding above shows the API itself is not the
+blocker). REQ: SPEC-01 sec16 `a:rPr` table, SPEC-16 FONT-REQ-1/2.
 
 ## Done (this iteration, 2026-07-30 sixty-first run — the multi-run-
 ## per-paragraph half of gap #1's content-loss bug: `xenon_core::text`
