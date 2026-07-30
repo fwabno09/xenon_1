@@ -132,28 +132,24 @@ pub struct ResolvedTextRun {
 /// `a:rPr@b`/`@i` (SPEC-01 §16's `a:rPr` scalar-attribute table,
 /// `xenon_model::tree::RunProps::{bold,italic}`) instead of size/color.
 ///
-/// **Detection only, deliberately not yet painted this run.** No faux-
-/// bold/faux-italic raster transform reads this yet: wiring it in would
-/// need a new field on [`xenon_raster::backend::GlyphRunPaint`] and a
-/// stroke-and-fill (bold)/shear-before-fill (italic) change in
-/// `xenon-raster`'s own `paint_glyph_run`/`TinySkiaBackend` — but at the
-/// exact time this landed, a live concurrent instance was found actively
-/// rewriting `xenon-raster::backend.rs`/`render.rs` (plus, unexpectedly,
-/// this crate's own `render.rs`/`lib.rs`) for an entirely unrelated
-/// PNG-image-decoding capability (`docs/decisions/
-/// media-intake-001-png-raster-decode.md`), so all of those files were
-/// deliberately left untouched this run rather than risk clobbering
-/// in-flight, uncommitted work — see `docs/PROGRESS.md` for the full
-/// concurrency account. This type, and [`resolve_slide_run_styles`], are
-/// therefore a standalone addition next to [`ResolvedTextRun`] rather
-/// than new fields on it: adding fields to that struct would have forced
-/// an edit onto every one of its struct-literal construction sites,
-/// including `xenon-core::render.rs`'s own test helper — one of the
-/// exact files this run avoided. A caller that wants to actually paint
-/// faux bold/italic joins this on `(shape_id, paragraph_index)` against
-/// [`resolve_slide_text_runs`]'s own output (see this function's own doc
-/// comment for why the two always produce matching pairs over the same
-/// tree).
+/// **Now painted, not just detected** (the sixty-second run's own
+/// detection-only slice, wired the next run once the concurrent PNG-
+/// image-decode instance that briefly occupied the same files had
+/// committed and was verified sound — see `docs/PROGRESS.md`):
+/// `xenon_core::render::text_run_to_glyph_run` joins this on `(shape_id,
+/// paragraph_index)` against [`resolve_slide_text_runs`]'s own output
+/// (see that function's own doc comment for why the two always produce
+/// matching pairs over the same tree) to fill in
+/// [`xenon_raster::backend::GlyphRunPaint::bold`]/[`xenon_raster::
+/// backend::GlyphRunPaint::italic`], which `xenon-raster`'s own
+/// `paint_glyph_run` then turns into a real faux-bold stroke-on-top-of-
+/// fill / faux-italic font-space shear at paint time. This type remains
+/// a standalone addition next to [`ResolvedTextRun`] rather than new
+/// fields on it — seeing the two functions' outputs as separate,
+/// independently testable per-paragraph facts (text/size/color vs bold/
+/// italic) joined by a caller stayed the simpler shape once painting
+/// landed too, not just an artifact of the collision-avoidance that
+/// originally motivated it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedRunStyle {
     /// The owning shape's identity — same identity space as

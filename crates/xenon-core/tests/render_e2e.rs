@@ -20,6 +20,7 @@ use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
+use xenon_raster::backend::GlyphRunPaint;
 use xenon_xml::guard::XmlLimits;
 
 fn repo_root() -> PathBuf {
@@ -3189,6 +3190,433 @@ fn real_world_lo_sd_tdf114848_slide1_detects_the_authored_bold_wordart_run_and_n
         !rectangle_style.italic,
         "no i attribute authored on that same run -- italic must stay false, \
          got {rectangle_style:?}"
+    );
+}
+
+/// Gap #2's **painting** half, wired the run after the sixty-second
+/// run's own detection-only slice (once the concurrent PNG-image-decode
+/// instance that briefly occupied the same files had committed and was
+/// verified sound — see `docs/PROGRESS.md`): proves the real authored
+/// `b="1"` on `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide 1's
+/// "Rectangle 3" (see the sibling detection test above for the exact
+/// hand-verified XML) now actually paints **more ink** than the
+/// identical real shape/text/font/color/position would with that one
+/// flag forced off — real geometry, real Carlito-shaped glyphs, real
+/// resolved color, only `bold` toggled, through the exact same lower-
+/// level raster entry point `render_slide_png_with_theme` itself calls.
+///
+/// This also cross-checks that this test's own hand-assembled "as
+/// authored" render is not an artificial rig: it must be byte-identical
+/// to calling `render_slide_png_with_theme` directly on the same file,
+/// proving the manual `(shape_id, paragraph_index)` join this test
+/// performs matches `xenon_core::render::text_run_to_glyph_run`'s own
+/// (private, so not callable from here) production logic exactly.
+#[test]
+fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_shape_would_unbolded(
+) {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf114848.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let rectangle_id = ObjectId::derive_shape(slide1, 4); // "Rectangle 3", the bold one
+
+    let mut resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    resolved
+        .scene
+        .shapes
+        .retain(|s| !resolved.unpaintable.contains(&s.id));
+    assert!(
+        resolved
+            .run_styles
+            .iter()
+            .any(|s| s.shape_id == rectangle_id && s.bold),
+        "sanity: Rectangle 3 must still resolve bold == true (see the sibling \
+         detection test) -- otherwise this test would trivially pass for the \
+         wrong reason"
+    );
+
+    let fills: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+        .fills
+        .iter()
+        .map(|&(id, c)| {
+            (
+                id,
+                xenon_raster::backend::Rgba8 {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                    a: c.a,
+                },
+            )
+        })
+        .collect();
+    let strokes: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+        .strokes
+        .iter()
+        .map(|&(id, c)| {
+            (
+                id,
+                xenon_raster::backend::Rgba8 {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                    a: c.a,
+                },
+            )
+        })
+        .collect();
+    let background = xenon_raster::backend::Rgba8 {
+        r: resolved.background.r,
+        g: resolved.background.g,
+        b: resolved.background.b,
+        a: resolved.background.a,
+    };
+
+    // The exact same `(shape_id, paragraph_index)` join
+    // `xenon_core::render::text_run_to_glyph_run` performs internally
+    // (that function is private, so this test re-does the small join by
+    // hand rather than calling it) -- `bold_override`, when `Some`,
+    // forces every entry for `rectangle_id` specifically to that bold
+    // value regardless of what `run_styles` itself resolved, leaving
+    // every other shape's own style untouched.
+    let glyph_runs_with = |bold_override: Option<bool>| -> Vec<(ObjectId, GlyphRunPaint)> {
+        resolved
+            .text_runs
+            .iter()
+            .map(|run| {
+                let style = resolved.run_styles.iter().find(|s| {
+                    s.shape_id == run.shape_id && s.paragraph_index == run.paragraph_index
+                });
+                let (mut bold, italic) = style.map_or((false, false), |s| (s.bold, s.italic));
+                if run.shape_id == rectangle_id {
+                    if let Some(forced) = bold_override {
+                        bold = forced;
+                    }
+                }
+                (
+                    run.shape_id,
+                    GlyphRunPaint {
+                        line_index: run.paragraph_index,
+                        sz_centipt: run.sz_centipt,
+                        color: xenon_raster::backend::Rgba8 {
+                            r: run.color.r,
+                            g: run.color.g,
+                            b: run.color.b,
+                            a: run.color.a,
+                        },
+                        bold,
+                        italic,
+                        glyphs: run.glyphs_emu.clone(),
+                    },
+                )
+            })
+            .collect()
+    };
+
+    let render_with = |bold_override: Option<bool>| -> Vec<u8> {
+        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+            &resolved.scene,
+            &fills,
+            &resolved.kinds,
+            &strokes,
+            &resolved.widths,
+            &resolved.styles,
+            SCALE_FX_ONE,
+            background,
+            &resolved.gradients,
+            &glyph_runs_with(bold_override),
+            xenon_core::fonts::CARLITO_REGULAR,
+            &resolved.images,
+        )
+        .expect("renders")
+    };
+
+    let as_authored_png = render_with(None); // real run_styles, Rectangle 3 stays bold
+    let unbolded_png = render_with(Some(false)); // same everything, Rectangle 3 forced non-bold
+
+    // Cross-check: this test's own hand-assembled "as authored" render
+    // must match the real production entry point exactly.
+    let real_entry_point_png =
+        render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    assert_eq!(
+        as_authored_png, real_entry_point_png,
+        "this test's own manual (shape_id, paragraph_index) join must reproduce \
+         render_slide_png_with_theme's own bytes exactly -- otherwise it is not \
+         actually exercising the real production path"
+    );
+
+    // Rectangle 3's own resolved device-px AABB (App K B.52's emu_to_px_
+    // scaled, the exact conversion the raster backend itself uses) --
+    // isolates the ink comparison to this one shape's own region, not
+    // the whole (multi-shape) canvas.
+    let rectangle = resolved
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == rectangle_id)
+        .expect("Rectangle 3 is still in the (unpaintable-filtered) scene");
+    let (emu_min_x, emu_min_y, emu_max_x, emu_max_y) = rectangle.device_aabb();
+    let px = |emu: i64| -> i64 { xenon_layout::math::emu_to_px_scaled(emu, SCALE_FX_ONE) };
+    let (min_x, min_y, max_x, max_y) = (px(emu_min_x), px(emu_min_y), px(emu_max_x), px(emu_max_y));
+
+    let (w, h, as_authored_pixels) = decode_png(&as_authored_png);
+    let (w2, h2, unbolded_pixels) = decode_png(&unbolded_png);
+    assert_eq!(
+        (w, h),
+        (w2, h2),
+        "both renders must be the same canvas size"
+    );
+
+    let count_ink_in_box = |pixels: &[u8]| -> usize {
+        let mut count = 0usize;
+        for y in min_y.max(0)..max_y.min(i64::from(h)) {
+            for x in min_x.max(0)..max_x.min(i64::from(w)) {
+                let i = ((y as u32 * w + x as u32) * 4) as usize;
+                if pixels[i..i + 4] != [255, 255, 255, 255] {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let bold_ink = count_ink_in_box(&as_authored_pixels);
+    let unbolded_ink = count_ink_in_box(&unbolded_pixels);
+    assert!(
+        bold_ink > 0,
+        "sanity: Rectangle 3's own real WordArt text must paint real ink"
+    );
+    assert!(
+        bold_ink > unbolded_ink,
+        "the real authored b=\"1\" must paint strictly more ink within Rectangle \
+         3's own region than the identical real shape/text/font/color/position \
+         would with bold forced off: bold={bold_ink} unbolded={unbolded_ink}"
+    );
+}
+
+/// The faux-italic sibling of the bold test above, against a different
+/// real-world fixture: `Test_Examples/pptx/poi_alterman_security.pptx`
+/// slide 1's "Rectangle 3" (`p:cNvPr id="2051"`, the `subTitle`
+/// placeholder) authors `i="1"` (no `b`) on all three of its own
+/// paragraphs' first (only) run — "Peter Alterman, Ph.D." / "Chair,
+/// U.S. Federal PKI Policy Authority and" / "Assistant CIO/E-
+/// Authentication, NIH", hand-verified against the fixture's raw slide1
+/// XML. Unlike bold's stroke-and-fill (strictly more ink), a shear
+/// redistributes each glyph's own ink sideways per row rather than
+/// adding any — so the meaningful, non-brittle real-file claim here is
+/// "the italic and non-italic renders differ inside this shape's own
+/// region," not "paints more ink," with the same "must still paint some
+/// real ink at all" and "must reproduce the real production entry
+/// point's own bytes exactly" sanity checks the bold test already
+/// established.
+#[test]
+fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_than_the_same_shape_would_unitalicized(
+) {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_alterman_security.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let subtitle_id = ObjectId::derive_shape(slide1, 2051); // "Rectangle 3", the italic subtitle
+
+    let mut resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    resolved
+        .scene
+        .shapes
+        .retain(|s| !resolved.unpaintable.contains(&s.id));
+    let subtitle_styles: Vec<_> = resolved
+        .run_styles
+        .iter()
+        .filter(|s| s.shape_id == subtitle_id)
+        .collect();
+    assert_eq!(
+        subtitle_styles.len(),
+        3,
+        "sanity: the subtitle has three real authored paragraphs, one run each"
+    );
+    assert!(
+        subtitle_styles.iter().all(|s| s.italic && !s.bold),
+        "sanity: every one of the subtitle's three real paragraphs must resolve \
+         italic == true, bold == false -- otherwise this test would trivially \
+         pass for the wrong reason: {subtitle_styles:?}"
+    );
+
+    let fills: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+        .fills
+        .iter()
+        .map(|&(id, c)| {
+            (
+                id,
+                xenon_raster::backend::Rgba8 {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                    a: c.a,
+                },
+            )
+        })
+        .collect();
+    let strokes: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+        .strokes
+        .iter()
+        .map(|&(id, c)| {
+            (
+                id,
+                xenon_raster::backend::Rgba8 {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                    a: c.a,
+                },
+            )
+        })
+        .collect();
+    let background = xenon_raster::backend::Rgba8 {
+        r: resolved.background.r,
+        g: resolved.background.g,
+        b: resolved.background.b,
+        a: resolved.background.a,
+    };
+
+    // Same manual `(shape_id, paragraph_index)` join as the bold test's
+    // own `glyph_runs_with` (`text_run_to_glyph_run` is private to
+    // `xenon_core::render`) -- `italic_override`, when `Some`, forces
+    // every entry for `subtitle_id` specifically to that italic value,
+    // leaving every other shape's own style (including the title's real
+    // bold) untouched.
+    let glyph_runs_with = |italic_override: Option<bool>| -> Vec<(ObjectId, GlyphRunPaint)> {
+        resolved
+            .text_runs
+            .iter()
+            .map(|run| {
+                let style = resolved.run_styles.iter().find(|s| {
+                    s.shape_id == run.shape_id && s.paragraph_index == run.paragraph_index
+                });
+                let (bold, mut italic) = style.map_or((false, false), |s| (s.bold, s.italic));
+                if run.shape_id == subtitle_id {
+                    if let Some(forced) = italic_override {
+                        italic = forced;
+                    }
+                }
+                (
+                    run.shape_id,
+                    GlyphRunPaint {
+                        line_index: run.paragraph_index,
+                        sz_centipt: run.sz_centipt,
+                        color: xenon_raster::backend::Rgba8 {
+                            r: run.color.r,
+                            g: run.color.g,
+                            b: run.color.b,
+                            a: run.color.a,
+                        },
+                        bold,
+                        italic,
+                        glyphs: run.glyphs_emu.clone(),
+                    },
+                )
+            })
+            .collect()
+    };
+
+    let render_with = |italic_override: Option<bool>| -> Vec<u8> {
+        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+            &resolved.scene,
+            &fills,
+            &resolved.kinds,
+            &strokes,
+            &resolved.widths,
+            &resolved.styles,
+            SCALE_FX_ONE,
+            background,
+            &resolved.gradients,
+            &glyph_runs_with(italic_override),
+            xenon_core::fonts::CARLITO_REGULAR,
+            &resolved.images,
+        )
+        .expect("renders")
+    };
+
+    let as_authored_png = render_with(None); // real run_styles, subtitle stays italic
+    let unitalicized_png = render_with(Some(false)); // same everything, subtitle forced upright
+
+    // Cross-check: this test's own hand-assembled "as authored" render
+    // must match the real production entry point exactly -- same "not
+    // an artificial rig" proof the bold test performs.
+    let real_entry_point_png =
+        render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    assert_eq!(
+        as_authored_png, real_entry_point_png,
+        "this test's own manual (shape_id, paragraph_index) join must reproduce \
+         render_slide_png_with_theme's own bytes exactly -- otherwise it is not \
+         actually exercising the real production path"
+    );
+
+    // Rectangle 3's own resolved device-px AABB, isolating the pixel
+    // comparison to this one shape's own region -- the title ("Rectangle
+    // 2", real bold, unaffected by this test's own italic_override) sits
+    // in a disjoint placeholder region and must not leak into either
+    // count.
+    let subtitle = resolved
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == subtitle_id)
+        .expect("Rectangle 3 is still in the (unpaintable-filtered) scene");
+    let (emu_min_x, emu_min_y, emu_max_x, emu_max_y) = subtitle.device_aabb();
+    let px = |emu: i64| -> i64 { xenon_layout::math::emu_to_px_scaled(emu, SCALE_FX_ONE) };
+    let (min_x, min_y, max_x, max_y) = (px(emu_min_x), px(emu_min_y), px(emu_max_x), px(emu_max_y));
+
+    let (w, h, as_authored_pixels) = decode_png(&as_authored_png);
+    let (w2, h2, unitalicized_pixels) = decode_png(&unitalicized_png);
+    assert_eq!(
+        (w, h),
+        (w2, h2),
+        "both renders must be the same canvas size"
+    );
+
+    let ink_in_box = |pixels: &[u8]| -> usize {
+        let mut count = 0usize;
+        for y in min_y.max(0)..max_y.min(i64::from(h)) {
+            for x in min_x.max(0)..max_x.min(i64::from(w)) {
+                let i = ((y as u32 * w + x as u32) * 4) as usize;
+                if pixels[i..i + 4] != [255, 255, 255, 255] {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let differing_pixels_in_box = || -> usize {
+        let mut count = 0usize;
+        for y in min_y.max(0)..max_y.min(i64::from(h)) {
+            for x in min_x.max(0)..max_x.min(i64::from(w)) {
+                let i = ((y as u32 * w + x as u32) * 4) as usize;
+                if as_authored_pixels[i..i + 4] != unitalicized_pixels[i..i + 4] {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+
+    assert!(
+        ink_in_box(&as_authored_pixels) > 0,
+        "sanity: Rectangle 3's own real subtitle text must paint real ink"
+    );
+    assert!(
+        differing_pixels_in_box() > 0,
+        "the real authored i=\"1\" must paint at least some pixels differently \
+         within Rectangle 3's own region than the identical real shape/text/\
+         font/color/position would with italic forced off -- a real shear \
+         moves ink sideways even though it need not add any"
     );
 }
 

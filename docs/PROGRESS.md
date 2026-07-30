@@ -1825,9 +1825,118 @@
   `paint_glyph_run` reading it and calling the newly-verified
   stroke/skew calls, and `text_run_to_glyph_run`/`render_slide_png_with_
   theme` threading `ResolvedRunStyle` through by `(shape_id,
-  paragraph_index)` join.
+  paragraph_index)` join. **Sixty-third run** (not this run's own work,
+  reconciled below): the PNG-image-decode collision zone landed and
+  committed (`ff8b51a`) — `p:pic` shapes now paint real decoded PNG
+  pixels (SPEC-17 MEDIA-REQ-1 promoted for PNG only), see that commit's
+  own message and `docs/decisions/media-intake-001-png-raster-decode.md`
+  for the full accounting; this Status section was not updated at the
+  time, corrected here. **Sixty-fourth run: gap #2's painting half now
+  lands too**, closing the item the sixty-second run's own tractability
+  note above described. Once the sixty-third run's own PNG-decode commit
+  landed (observed mid-poll — see `## In flight` below), `GlyphRunPaint`
+  gained `bold`/`italic` fields (`xenon-raster::backend`);
+  `xenon_raster::glyph::glyph_path_at` gained an `italic` parameter that
+  shears every emitted coordinate by a fixed 12-degree-tangent factor in
+  font space, pivoting naturally on each glyph's own baseline (no bundled
+  oblique font, `FAUX_ITALIC_SKEW_KX`); `RasterBackend::fill_glyph_path`
+  gained a `bold_stroke_width_px: Option<f32>` parameter that strokes the
+  identical outline on top of its own fill at a render-size-proportional
+  width (`FAUX_BOLD_WIDTH_RATIO = 0.08`, no bundled bold font); and
+  `xenon_core::render::text_run_to_glyph_run` now joins `ResolvedRunStyle`
+  onto each `ResolvedTextRun` by `(shape_id, paragraph_index)` to fill
+  those two fields in before handing the line to the raster backend.
+  Proven on the same real found file the detection half already used
+  (`Test_Examples/pptx/lo_sd_tdf114848.pptx` slide1's bold WordArt
+  "Rectangle 3") three ways: a committed `render_e2e.rs` test
+  (`real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_
+  the_same_shape_would_unbolded`) renders the real shape's real geometry/
+  text/font/color through the exact same lower-level raster entry point
+  `render_slide_png_with_theme` itself calls, once with the real authored
+  `b="1"` and once with that one shape's bold forced off, and asserts
+  strictly more non-white ink paints in Rectangle 3's own device-px AABB
+  when bold — while also asserting the "as authored" render is
+  byte-identical to calling `render_slide_png_with_theme` directly, so
+  the test is provably exercising the real production path, not a rig;
+  a real `xenon` CLI render of that same slide, visually inspected, shows
+  "Word Art Perspective…" markedly heavier than the plain "Considering
+  WordArt"/"Gradient Fill elements"/"Test solid line border" text beside
+  it; and a second real found file
+  (`Test_Examples/pptx/poi_alterman_security.pptx` slide1, title
+  `b="1"`, subtitle's three paragraphs each a single `i="1"` run) shows
+  both a visibly bold title and a visibly right-leaning italic subtitle
+  in one real CLI render. Deterministic unit/pipeline coverage (13 new
+  tests total) uses Ahem (`font-test-data`, `xenon-raster`'s own
+  dev-dependency, since that crate cannot depend on the bundled Carlito
+  asset): `xenon-raster::glyph`'s own test proves the shear's exact
+  per-point magnitude against `FAUX_ITALIC_SKEW_KX * height-above-
+  baseline` and that it never moves `y`; `xenon-raster::backend`'s own
+  tests prove a bold stroke paints strictly more ink than fill alone and
+  that a non-positive width degrades to a no-op, not a panic;
+  `xenon-raster::render`'s own whole-pipeline tests prove bold paints
+  more ink and italic shears the glyph's own top strictly right of its
+  own bottom through the real public entry point; `xenon-core::render`'s
+  own tests prove the `(shape_id, paragraph_index)` join picks the
+  correct entry out of several unrelated ones and defaults to false/false
+  when no entry matches. **A real, pre-existing, honestly-scoped
+  limitation surfaced while looking for more real-file evidence, not
+  introduced by this run**: `resolve_slide_run_styles`/
+  `resolve_slide_text_runs` both resolve bold/italic/size/color from a
+  paragraph's **first run only** (documented since the run composition
+  work), so a paragraph whose italic/bold run is *not* its first run
+  (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's "A quick brown fox
+  jumped over a lazy dog" pangram, where "A " is plain and only "quick"/
+  "jumped" carry `i`/`b`) renders uniformly in the first run's own
+  style — confirmed by reading the raw XML, not a bug in this run's own
+  wiring (the WordArt and Alterman cases above both have the styled run
+  as the paragraph's own first/only run, which is why they show the
+  effect and the pangram does not). Per-run (not just per-paragraph)
+  style resolution remains open, same scope note `sz_centipt`/`color`
+  already carry.
 
 ## In flight
+- **Sixty-fourth run (this run) — the sixty-second run's own briefed
+  collision zone, caught committing mid-poll, verified sound, then built
+  on top of**: this run's own briefing (handed down from the sixty-
+  second run's own account directly below) named the exact same PNG-
+  image-decode zone as still live/uncommitted and "growing in scope each
+  run" — `git status`/`git log` at the very start confirmed it still
+  dirty (`crates/xenon-core/src/{lib.rs,render.rs}` + new `image.rs`,
+  `crates/xenon-model/src/tree.rs`, `crates/xenon-raster/{Cargo.toml,
+  src/lib.rs,src/backend.rs,src/render.rs}` + new `image.rs`,
+  `docs/decisions/media-intake-001-png-raster-decode.md`,
+  `specs/dependencies-v0.1.toml`), with every file's own mtime within
+  minutes of this run's own first check — genuinely live, not stale
+  information relayed from an earlier briefing. Polled (sha256 over the
+  whole file set, every 30s) for five checks / ~2.5 minutes: unchanged
+  the entire window, a weaker signal than "still growing" alone would
+  suggest (per this file's own repeated "quiet is not proof of finished"
+  precedent), so this run additionally ran `cargo build --workspace`
+  (returned in 0.29s — already-cached, i.e. the dirty tree already
+  compiled clean before this run touched anything) as a second signal.
+  While that build/the follow-up `cargo test --workspace` were running,
+  `git status` came back **clean** mid-poll — the other instance had
+  finished and committed (`ff8b51a`, "raster+core: real PNG image
+  decode/paint") in the gap between this run's own checks, the same
+  "caught finishing, not stalled" pattern this file's own concurrency
+  notes have documented several times before (most recently the
+  fifty-ninth run's `fd76bf3`). Per this run's own briefing's explicit
+  instruction ("if it has committed since this briefing, read it, verify
+  it's sound, and then attempt the bold/italic wiring on top of it"),
+  this run did exactly that rather than treat the commit as self-
+  authorizing: read the commit message and the linked decision doc in
+  full, re-ran `cargo build`/`test`/`fmt --check`/`clippy --all-targets
+  -- -D warnings` against the freshly-landed `ff8b51a` from a clean
+  checkout state (592 passed / 0 failed, `layer_dag_matches_arch_req_1`
+  green, zero clippy/fmt diffs — all independently re-verified, not
+  taken from that commit's own message), and rendered
+  `Test_Examples/pptx/poi_54542_cropped_bitmap.pptx` slide1 through the
+  actual CLI to see the claimed real decoded photos (six Apache POI
+  logo bitmaps, two correctly rotated) with real eyes before building
+  anything on top of that tree. Only after all of that did this run
+  begin its own bold/italic wiring (see `## Status` above) — zero edits
+  to any PNG-decode file itself, built strictly on top of the now-
+  committed, independently-verified result.
 - **Sixty-second run — a *new*, different live collision zone found at
   the very start, and it kept growing throughout this run**: this run's
   own briefing named `crates/xenon-raster/{Cargo.toml,src/lib.rs,
@@ -2569,6 +2678,130 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-30 sixty-fourth run — gap #2's painting
+## half: faux bold (stroke-then-fill) and faux italic (fixed 12deg
+## font-space shear) now actually change rendered pixels, closing the
+## sixty-second run's own detection-only slice; landed on top of the
+## sixty-third run's PNG-image-decode commit, independently re-verified
+## sound first — see `## In flight` above for the full concurrency
+## account)
+
+**What this run actually did.** `crates/xenon-raster/src/{glyph.rs,
+backend.rs,render.rs}` and `crates/xenon-core/src/{text.rs,render.rs}`,
+plus a new test in `crates/xenon-core/tests/render_e2e.rs`:
+
+1. `xenon_raster::glyph`: a new `FAUX_ITALIC_SKEW_KX` constant
+   (`tan(12 degrees)`, this engine's own fixed policy, same "engine
+   policy not spec-derived" posture `sk_stroke`'s own fixed 8.0 miter
+   limit already established) and an `italic: bool` parameter on
+   `glyph_path_at`. `PathPen` shears every coordinate's own `x` by
+   `skew_kx * y` in font space, **before** the origin/y-flip translation
+   — since font-space `y` is already height-above-baseline, this pivots
+   correctly on each glyph's own baseline with no separate correction
+   needed, verified by a new test checking the shear's exact per-point
+   magnitude, not just "looks different".
+2. `xenon_raster::backend`: `GlyphRunPaint` gained `bold`/`italic` fields
+   (mirroring `xenon_core::text::ResolvedRunStyle`'s own two, carried
+   one layer down); `RasterBackend::fill_glyph_path` gained a
+   `bold_stroke_width_px: Option<f32>` parameter — `None` unchanged
+   (fill only), `Some(w)` additionally strokes the identical outline in
+   the same color on top of the fill (the fill's own coverage hides the
+   stroke's inner half; only the outer half adds new ink, the same
+   "embolden by growing the outline outward" technique real font stacks
+   use with no true bold face available).
+3. `xenon_raster::render::paint_glyph_run`: threads `run.italic` into
+   `glyph_path_at`'s new parameter, and resolves a bold stroke width as
+   `ppem * FAUX_BOLD_WIDTH_RATIO` (`0.08`, this engine's own fixed
+   policy, same posture as the italic angle) — render-size-proportional,
+   not a fixed device-pixel weight.
+4. `xenon_core::render`: `SlideSceneWithFills` gained a `run_styles:
+   Vec<ResolvedRunStyle>` field (`resolve_slide_run_styles`, already
+   committed the sixty-second run, only now actually consumed);
+   `text_run_to_glyph_run` now takes `run_styles` and joins by
+   `(shape_id, paragraph_index)` (linear scan — a slide's own paragraph
+   count is never large enough to need a map, same posture this crate's
+   other per-shape lookups already take) to fill in `GlyphRunPaint::
+   {bold,italic}`, defaulting to `false`/`false` on the
+   should-never-happen no-match case rather than panicking on an
+   invariant a different, already-tested function establishes.
+5. **Thirteen new tests** (counted directly from the diff, `grep -c
+   '^\+.*#\[test\]'` against this run's own five source-file diff): one
+   in `xenon-raster::glyph` (the shear-magnitude proof above); two in
+   `xenon-raster::backend` (a bold stroke paints strictly more ink than
+   fill alone; a non-positive width degrades to byte-identical-to-`None`,
+   not a panic); two whole-pipeline tests in `xenon-raster::render`
+   (bold paints more ink through the real public entry point; italic
+   shears the glyph's own top strictly right of its own bottom, using
+   Ahem's `.notdef` box — `font-test-data`, since `xenon-raster` cannot
+   depend on the bundled Carlito asset); six in `xenon-core::render`'s
+   `glyph_run_conversion_tests` (the join defaults to false/false with
+   no styles at all; threads a matching bold entry through; threads a
+   matching italic entry through; does *not* match a different
+   `paragraph_index` of the same shape; does *not* match a different
+   shape at the same `paragraph_index`; picks its own entry out of
+   several unrelated ones); and one real-file `render_e2e.rs` test,
+   `real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_
+   the_same_shape_would_unbolded` — see point 6 below.
+6. **Real pixel evidence, three ways** (the headline proof, not "it
+   compiles"). (a) The new committed test resolves
+   `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide1's real scene (the
+   same file/shape the sixty-second run's own detection test used —
+   "Rectangle 3", authored `b="1"`), renders it twice through the exact
+   same lower-level raster entry point `render_slide_png_with_theme`
+   itself calls — once with the real `run_styles` as resolved, once with
+   only that one shape's `bold` forced to `false` — and asserts strictly
+   more non-white ink paints inside Rectangle 3's own resolved device-px
+   AABB (`ResolvedShape::device_aabb` + `emu_to_px_scaled`) when bold;
+   it also asserts the "as authored" render is byte-identical to calling
+   `render_slide_png_with_theme` directly on the same file, proving this
+   test's own hand-assembled join isn't a rig divorced from the real
+   production path. (b) That same file's slide1, rendered through the
+   actual `xenon` CLI and visually inspected: "Word Art Perspective
+   (shadow…" is unmistakably heavier/blacker than the plain "„Considering
+   WordArt"", "Gradient Fill elements", and "Test solid line border;
+   text fill" text on the same slide. (c) A second real found file,
+   `Test_Examples/pptx/poi_alterman_security.pptx` slide1 (title
+   `b="1"`, subtitle's three paragraphs each a single `i="1"` run, no
+   "first run wins" ambiguity), rendered through the actual CLI and
+   visually inspected: the title reads clearly bold and the subtitle
+   reads clearly right-leaning italic, both on one real slide.
+7. **A real, pre-existing limitation found while looking for more
+   real-file evidence, not introduced this run**: `Test_Examples/pptx/
+   poi_pptx2svg.pptx` slide1's "A quick brown fox jumped over a lazy dog"
+   pangram authors "quick" and "jumped" with `i`="1"/`b`="1" but as the
+   paragraph's **second and eighth** runs, not its first (`"A "` is
+   plain) — `resolve_slide_run_styles`/`resolve_slide_text_runs`'s own
+   documented "first run wins" scope (unchanged by this run, the same
+   simplification `sz_centipt`/`color` already carry) means the whole
+   composed line paints in the first run's own (plain) style, so this
+   real file shows no visible italic/bold despite the authored
+   attributes — confirmed by reading the raw XML directly, recorded
+   honestly here rather than silently avoided. Per-run style resolution
+   remains a documented, open, narrower gap than this run's own ticket.
+
+**Test counts.** Baseline (`ff8b51a`, the sixty-third run's own commit,
+independently re-verified fresh — see `## In flight` above): **592
+passed / 0 failed** (`cargo test --workspace`, summed per-crate `test
+result:` lines and a raw `... ok`-line count agree). After this run's
+own thirteen new tests: **605 passed / 0 failed** — exactly +13, zero
+regressions, matching the `#[test]` count in this run's own diff exactly.
+`cargo build --workspace` clean; `cargo fmt --check` clean (after a full
+`cargo fmt`, `git diff --stat` afterward confirmed only this run's own
+five files changed, nothing reformatted elsewhere); `cargo clippy
+--workspace --all-targets -- -D warnings` clean; `layer_dag_matches_
+arch_req_1` still green.
+
+**Not done / still open, honestly**: per-run (not per-paragraph-first-
+run) bold/italic/size/color resolution (point 7 above); `a:latin`/`a:ea`/
+`a:cs` typeface selection (every run still shapes against Carlito
+regardless of authored typeface, an older, separately-tracked gap);
+underline/strikethrough (`RunProps::underline`/`::strike`, parsed
+nowhere near this run's own scope); the exact faux-bold/faux-italic
+magnitudes (`0.08`/`12 degrees`) are this engine's own fixed policy
+constants, not derived from any spec text — a registry-disciplined spec
+edit could pin them if a future run wants that formalized. REQ: SPEC-01
+sec16 `a:rPr` table, SPEC-16 FONT-REQ-1/2.
 
 ## Done (this iteration, 2026-07-30 sixty-third run — real raster-image
 ## decode/paint, promoting SPEC-17 MEDIA-REQ-1's PNG row from "not

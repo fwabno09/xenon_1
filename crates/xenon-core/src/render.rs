@@ -24,7 +24,9 @@ use crate::fonts::CARLITO_REGULAR;
 use crate::image::resolve_slide_images;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{slide_path_kinds, slide_unpaintable_ids};
-use crate::text::{resolve_slide_text_runs, ResolvedTextRun};
+use crate::text::{
+    resolve_slide_run_styles, resolve_slide_text_runs, ResolvedRunStyle, ResolvedTextRun,
+};
 use crate::theme::{
     read_clr_map, read_color_scheme, resolve_slide_background, resolve_slide_fills_with_chain,
     resolve_slide_gradient_fills_with_chain, resolve_slide_stroke_styles,
@@ -391,6 +393,16 @@ pub struct SlideSceneWithFills {
     /// layer (e.g. a real JPEG — not yet supported, see the intake note)
     /// simply paints nothing for that shape.
     pub images: Vec<(ObjectId, Vec<u8>)>,
+    /// Every shape's own resolved every-paragraph bold/italic authoring
+    /// ([`crate::text::resolve_slide_run_styles`], `a:rPr@b`/`@i`, SPEC-01
+    /// §16, SPEC-16 FONT-REQ-1/2) — one entry per `(shape_id,
+    /// paragraph_index)` pair, in the same order and over the same tree
+    /// as [`Self::text_runs`] (that function's own doc comment proves the
+    /// two always line up 1:1). [`render_slide_png_with_theme`] joins
+    /// this against `text_runs` by that same pair to fill in
+    /// [`GlyphRunPaint::bold`]/[`GlyphRunPaint::italic`] before handing
+    /// each resolved line to the raster backend.
+    pub run_styles: Vec<ResolvedRunStyle>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -575,6 +587,7 @@ pub fn resolve_slide_scene_with_theme(
     // still lets direct (non-schemeClr) run colors resolve, same
     // best-effort posture.
     let text_runs = resolve_slide_text_runs(&lifted.tree, &clr_map, &scheme);
+    let run_styles = resolve_slide_run_styles(&lifted.tree);
 
     let images = resolve_slide_images(&lifted.tree, &package, part_name);
 
@@ -590,6 +603,7 @@ pub fn resolve_slide_scene_with_theme(
         unpaintable,
         text_runs,
         images,
+        run_styles,
     })
 }
 
@@ -649,6 +663,7 @@ pub fn render_slide_png_with_theme(
         unpaintable,
         text_runs,
         images,
+        run_styles,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -670,8 +685,10 @@ pub fn render_slide_png_with_theme(
         .into_iter()
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
-    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
-        text_runs.into_iter().map(text_run_to_glyph_run).collect();
+    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> = text_runs
+        .into_iter()
+        .map(|run| text_run_to_glyph_run(run, &run_styles))
+        .collect();
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
         &scene,
         &fills,
@@ -710,13 +727,36 @@ fn resolved_color_to_rgba8(rgb: ResolvedColor) -> Rgba8 {
 /// logic this function's own diff added — has a direct unit test below,
 /// not only the indirect, `Package`/XML-parsing-heavy coverage a full
 /// `render_slide_png_with_theme` call would need to exercise it.
-fn text_run_to_glyph_run(run: ResolvedTextRun) -> (ObjectId, GlyphRunPaint) {
+///
+/// **Bold/italic join, gap #2's painting half**: `run_styles` is
+/// [`SlideSceneWithFills::run_styles`]'s full slide-wide list —
+/// [`resolve_slide_run_styles`]'s own doc comment proves it always
+/// carries exactly one entry per `(shape_id, paragraph_index)` pair that
+/// [`resolve_slide_text_runs`] also produces, in the same order over the
+/// same tree — so this looks up `run`'s own pair by linear scan (a
+/// slide's own paragraph count is never large enough for this to matter,
+/// same "small N, clarity over a HashMap" posture the rest of this
+/// crate's per-shape lookups already take, e.g. `fills.iter().find(...)`
+/// in `render_scene_png_core`) and falls back to `false`/`false` on the
+/// (should-never-happen, REL-REQ-5-disciplined) case of no match, rather
+/// than panicking on an invariant a different, already-tested function
+/// establishes.
+fn text_run_to_glyph_run(
+    run: ResolvedTextRun,
+    run_styles: &[ResolvedRunStyle],
+) -> (ObjectId, GlyphRunPaint) {
+    let style = run_styles
+        .iter()
+        .find(|s| s.shape_id == run.shape_id && s.paragraph_index == run.paragraph_index);
+    let (bold, italic) = style.map_or((false, false), |s| (s.bold, s.italic));
     (
         run.shape_id,
         GlyphRunPaint {
             line_index: run.paragraph_index,
             sz_centipt: run.sz_centipt,
             color: resolved_color_to_rgba8(run.color),
+            bold,
+            italic,
             glyphs: run.glyphs_emu,
         },
     )
@@ -743,9 +783,23 @@ mod glyph_run_conversion_tests {
         }
     }
 
+    fn style(
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        bold: bool,
+        italic: bool,
+    ) -> ResolvedRunStyle {
+        ResolvedRunStyle {
+            shape_id,
+            paragraph_index,
+            bold,
+            italic,
+        }
+    }
+
     #[test]
     fn text_run_to_glyph_run_threads_paragraph_index_into_line_index_not_swapped_with_size() {
-        let (id, glyph_run) = text_run_to_glyph_run(run(3, 4400));
+        let (id, glyph_run) = text_run_to_glyph_run(run(3, 4400), &[]);
         assert_eq!(id, ObjectId::from_key("a#1"));
         assert_eq!(
             glyph_run.line_index, 3,
@@ -770,14 +824,90 @@ mod glyph_run_conversion_tests {
 
     #[test]
     fn text_run_to_glyph_run_preserves_distinct_line_indices_across_multiple_paragraphs() {
-        let (_, glyph_run_a) = text_run_to_glyph_run(run(0, 1800));
-        let (_, glyph_run_b) = text_run_to_glyph_run(run(5, 1800));
+        let (_, glyph_run_a) = text_run_to_glyph_run(run(0, 1800), &[]);
+        let (_, glyph_run_b) = text_run_to_glyph_run(run(5, 1800), &[]);
         assert_eq!(glyph_run_a.line_index, 0);
         assert_eq!(glyph_run_b.line_index, 5);
         assert_ne!(
             glyph_run_a.line_index, glyph_run_b.line_index,
             "two distinct paragraphs must not collapse to the same line_index"
         );
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_defaults_bold_and_italic_to_false_with_no_run_styles_at_all() {
+        let (_, glyph_run) = text_run_to_glyph_run(run(0, 1800), &[]);
+        assert!(
+            !glyph_run.bold && !glyph_run.italic,
+            "an empty run_styles table (e.g. a caller that never resolved any) \
+             must degrade to false/false, never fabricate a style"
+        );
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_threads_a_matching_bold_style_through() {
+        let styles = [style(ObjectId::from_key("a#1"), 3, true, false)];
+        let (_, glyph_run) = text_run_to_glyph_run(run(3, 4400), &styles);
+        assert!(
+            glyph_run.bold,
+            "the matching (shape_id, paragraph_index) entry's bold must reach GlyphRunPaint"
+        );
+        assert!(!glyph_run.italic);
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_threads_a_matching_italic_style_through() {
+        let styles = [style(ObjectId::from_key("a#1"), 3, false, true)];
+        let (_, glyph_run) = text_run_to_glyph_run(run(3, 4400), &styles);
+        assert!(!glyph_run.bold);
+        assert!(
+            glyph_run.italic,
+            "the matching entry's italic must reach GlyphRunPaint"
+        );
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_only_matches_the_same_paragraph_index_not_a_different_one() {
+        // A bold entry for a *different* paragraph of the *same* shape
+        // must not leak onto this run -- proves the join keys on the
+        // full `(shape_id, paragraph_index)` pair, not shape_id alone.
+        let styles = [style(ObjectId::from_key("a#1"), 0, true, true)];
+        let (_, glyph_run) = text_run_to_glyph_run(run(3, 4400), &styles);
+        assert!(
+            !glyph_run.bold && !glyph_run.italic,
+            "a style entry for a different paragraph_index of the same shape must \
+             not match -- the join must key on the full (shape_id, paragraph_index) \
+             pair"
+        );
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_only_matches_the_same_shape_not_a_different_one() {
+        // A bold entry for a different shape's *same* paragraph_index
+        // must not leak onto this run -- proves the join keys on
+        // shape_id too, not paragraph_index alone.
+        let styles = [style(ObjectId::from_key("z#9"), 3, true, true)];
+        let (_, glyph_run) = text_run_to_glyph_run(run(3, 4400), &styles);
+        assert!(
+            !glyph_run.bold && !glyph_run.italic,
+            "a style entry for a different shape must not match, even at the same \
+             paragraph_index"
+        );
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_picks_its_own_entry_out_of_several_unrelated_ones() {
+        // A realistic multi-shape, multi-paragraph `run_styles` table --
+        // this run's own entry must be found correctly among the noise.
+        let styles = [
+            style(ObjectId::from_key("z#9"), 0, true, true),
+            style(ObjectId::from_key("a#1"), 0, false, false),
+            style(ObjectId::from_key("a#1"), 3, true, false),
+            style(ObjectId::from_key("a#1"), 7, false, true),
+        ];
+        let (_, glyph_run) = text_run_to_glyph_run(run(3, 4400), &styles);
+        assert!(glyph_run.bold);
+        assert!(!glyph_run.italic);
     }
 }
 

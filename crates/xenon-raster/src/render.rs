@@ -595,6 +595,19 @@ fn render_scene_png_core(
 /// debug/test build and silently wrap to line 0 in release — this way
 /// it instead saturates at the largest representable line number, an
 /// honestly-degenerate-but-never-crashing answer.
+///
+/// **Faux bold/italic** (gap #2 from `docs/PROGRESS.md`'s "sixty-second
+/// run" entry, painting half): [`GlyphRunPaint::italic`] is threaded
+/// straight into [`crate::glyph::glyph_path_at`]'s own `italic`
+/// parameter (the shear happens there, in font space, already correctly
+/// pivoted on each glyph's own baseline — see that function's own doc
+/// comment); [`GlyphRunPaint::bold`] resolves [`FAUX_BOLD_WIDTH_RATIO`]
+/// times this run's own `ppem` into a device-px stroke width passed to
+/// [`RasterBackend::fill_glyph_path`]'s own `bold_stroke_width_px` —
+/// **this run's own resolved size**, matching the exact size every other
+/// per-glyph quantity in this function already scales by, not a fixed
+/// device-pixel weight that would look proportionally wrong at a
+/// different render scale or font size.
 fn paint_glyph_run(
     backend: &mut TinySkiaBackend,
     quad_px: &[(i64, i64); 4],
@@ -612,6 +625,7 @@ fn paint_glyph_run(
     if ppem <= 0.0 {
         return;
     }
+    let bold_stroke_width_px = run.bold.then_some(ppem * FAUX_BOLD_WIDTH_RATIO);
     #[allow(clippy::cast_precision_loss)]
     let line_number = run.line_index.saturating_add(1) as f32;
     let baseline_y = origin_y + line_number * ppem;
@@ -628,8 +642,9 @@ fn paint_glyph_run(
                 ppem,
                 pen_x + x_offset_px,
                 baseline_y - y_offset_px,
+                run.italic,
             ) {
-                backend.fill_glyph_path(&path, run.color);
+                backend.fill_glyph_path(&path, run.color, bold_stroke_width_px);
             }
         }
         #[allow(clippy::cast_precision_loss)]
@@ -637,6 +652,28 @@ fn paint_glyph_run(
         pen_x += x_advance_px;
     }
 }
+
+/// Faux-bold stroke width, as a fraction of the run's own resolved
+/// `ppem` (render-size-proportional, same "multiples of an existing
+/// resolved quantity, never a fixed device-pixel constant" posture
+/// [`crate::backend::DashPattern`]'s own line-width-multiple pattern
+/// lengths already establish). No spec text pins an exact faux-bold
+/// weight (SPEC-16 bundles exactly one, non-bold, engine font —
+/// FONT-REQ-1 — so there is no true bold face's own metrics to match
+/// against); `0.08` is this engine's own fixed policy constant, same
+/// "engine policy, not a per-shape/spec-derived value" posture
+/// `crate::backend::sk_stroke`'s own fixed-at-8.0 miter limit and
+/// `xenon_raster::glyph::FAUX_ITALIC_SKEW_KX`'s own fixed 12-degree
+/// angle already establish for their own faux/fixed-policy numbers.
+/// Since [`RasterBackend::fill_glyph_path`]'s stroke straddles the fill
+/// outline (half inside, already covered by the fill; half outside,
+/// the only part that actually adds new ink), the glyph's own visible
+/// stroke grows by roughly half of this ratio on each edge — chosen to
+/// read as clearly heavier at ordinary text sizes without ballooning
+/// small glyphs into illegible blobs (see `paint_glyph_run`'s own real-
+/// file render evidence, this run's commit message, for a visual check
+/// at a real authored size).
+const FAUX_BOLD_WIDTH_RATIO: f32 = 0.08;
 
 fn px_dimension(emu: i64, scale_fx: i64) -> Option<u32> {
     let px = emu_to_px_scaled(emu, scale_fx);
@@ -1183,6 +1220,8 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
             glyphs: vec![glyph],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -1270,6 +1309,8 @@ mod tests {
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
             glyphs: vec![glyph],
         };
         let render_with_line = |line_index: u32| {
@@ -1355,6 +1396,8 @@ mod tests {
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
             glyphs: vec![glyph],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -1456,6 +1499,8 @@ mod tests {
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
             glyphs: vec![glyph],
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
@@ -1480,6 +1525,205 @@ mod tests {
             render_once(),
             "RN-INV-1: identical input, including a multi-line glyph_runs table, \
              must render byte-identical PNG bytes"
+        );
+    }
+
+    /// The whole-pipeline discriminating test for gap #2's faux-**bold**
+    /// painting (`docs/PROGRESS.md`'s "sixty-second run" detection-only
+    /// entry, now wired): [`GlyphRunPaint::bold`] reaching the real
+    /// public entry point must paint strictly more ink than the
+    /// identical run with `bold: false` -- not merely "doesn't crash",
+    /// the same "more dark pixels" discriminating posture
+    /// `resolved_stroke_width_darkens_more_pixels_than_the_default_hairline`/
+    /// `glyph_run_paints_real_glyph_pixels_through_the_richest_entry_point`
+    /// already establish for their own resolved quantities.
+    #[test]
+    fn glyph_run_bold_paints_strictly_more_ink_than_the_same_run_without_bold() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 952_500, // 100px at scale 1.0
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (0, 0), (952_500, 952_500))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_with = |bold: bool| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold,
+            italic: false,
+            glyphs: vec![glyph],
+        };
+        let count_dark = |png_bytes: &[u8]| -> usize {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf.chunks_exact(4).filter(|p| p[0] < 255).count()
+        };
+        let render_with = |bold: bool| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(bold))],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let plain = count_dark(&render_with(false));
+        let bold = count_dark(&render_with(true));
+        assert!(plain > 0, "sanity: the plain run must paint real ink");
+        assert!(
+            bold > plain,
+            "GlyphRunPaint::bold must paint strictly more ink than the identical \
+             run with bold == false: plain={plain} bold={bold}"
+        );
+    }
+
+    /// The whole-pipeline discriminating test for gap #2's faux-
+    /// **italic** painting: [`GlyphRunPaint::italic`] reaching the real
+    /// public entry point must actually shear the glyph -- proven
+    /// geometrically (the glyph's own top shifted right of its own
+    /// bottom), not just "produces different bytes". Ahem's `.notdef`
+    /// (glyph 0) is a box spanning from the baseline up to its own full
+    /// ascent (`font-test-data`'s own well-known design), so its two
+    /// vertical sides give this test a real "top edge" and "bottom edge"
+    /// x position to compare, the same way
+    /// `glyph_run_line_index_moves_the_baseline_down_not_just_accepted_and_ignored`
+    /// already isolates "topmost interior dark row" from the shape's own
+    /// default hairline border.
+    #[test]
+    fn glyph_run_italic_shears_the_glyphs_own_top_to_the_right_of_its_own_bottom() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px at scale 1.0
+            slide_h_emu: 1_905_000,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 6000i32; // 60pt -- large enough for the 12deg shear to move several px
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_with = |italic: bool| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic,
+            glyphs: vec![glyph],
+        };
+        let render_with = |italic: bool| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(italic))],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        fn decode(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            (info.width, info.height, buf)
+        }
+        // Skips row/column 0 and the last row/column -- the shape's own
+        // default hairline border -- the same "interior" convention
+        // `glyph_run_line_index_moves_the_baseline_down_not_just_accepted_and_ignored`
+        // already established.
+        fn topmost_interior_dark_row(width: u32, height: u32, buf: &[u8]) -> Option<u32> {
+            (1..height.saturating_sub(1)).find(|&y| {
+                (1..width.saturating_sub(1)).any(|x| {
+                    let i = ((y * width + x) * 4) as usize;
+                    buf[i] < 200
+                })
+            })
+        }
+        fn bottommost_interior_dark_row(width: u32, height: u32, buf: &[u8]) -> Option<u32> {
+            (1..height.saturating_sub(1)).rev().find(|&y| {
+                (1..width.saturating_sub(1)).any(|x| {
+                    let i = ((y * width + x) * 4) as usize;
+                    buf[i] < 200
+                })
+            })
+        }
+        fn leftmost_dark_x(width: u32, y: u32, buf: &[u8]) -> Option<u32> {
+            (1..width.saturating_sub(1)).find(|&x| {
+                let i = ((y * width + x) * 4) as usize;
+                buf[i] < 200
+            })
+        }
+
+        let (pw, ph, plain_buf) = decode(&render_with(false));
+        let plain_top = topmost_interior_dark_row(pw, ph, &plain_buf)
+            .expect("the plain glyph must paint something away from the border");
+        let plain_bottom = bottommost_interior_dark_row(pw, ph, &plain_buf)
+            .expect("the plain glyph must paint something away from the border");
+        let plain_top_x = leftmost_dark_x(pw, plain_top, &plain_buf)
+            .expect("the plain glyph's own top row must have ink");
+        let plain_bottom_x = leftmost_dark_x(pw, plain_bottom, &plain_buf)
+            .expect("the plain glyph's own bottom row must have ink");
+        assert!(
+            plain_top_x.abs_diff(plain_bottom_x) <= 1,
+            "sanity: an unsheared glyph's own left edge must stay (near-)vertical \
+             top to bottom, got top_x={plain_top_x} bottom_x={plain_bottom_x}"
+        );
+
+        let (iw, ih, italic_buf) = decode(&render_with(true));
+        let italic_top = topmost_interior_dark_row(iw, ih, &italic_buf)
+            .expect("the italic glyph must paint something away from the border");
+        let italic_bottom = bottommost_interior_dark_row(iw, ih, &italic_buf)
+            .expect("the italic glyph must paint something away from the border");
+        let italic_top_x = leftmost_dark_x(iw, italic_top, &italic_buf)
+            .expect("the italic glyph's own top row must have ink");
+        let italic_bottom_x = leftmost_dark_x(iw, italic_bottom, &italic_buf)
+            .expect("the italic glyph's own bottom row must have ink");
+        assert!(
+            italic_top_x > italic_bottom_x + 2,
+            "GlyphRunPaint::italic must shear the glyph's own top strictly to the \
+             right of its own bottom (a real 12deg-shear discriminating amount, \
+             not an off-by-one from anti-aliasing): top_x={italic_top_x} \
+             bottom_x={italic_bottom_x}"
         );
     }
 

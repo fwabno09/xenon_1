@@ -169,6 +169,27 @@ pub struct GlyphRunPaint {
     pub sz_centipt: i32,
     /// The run's own resolved paint color.
     pub color: Rgba8,
+    /// The paragraph's own resolved `a:rPr@b`
+    /// (`xenon_core::text::ResolvedRunStyle::bold`) — faux-bold, since
+    /// this engine bundles no bold font *file* (SPEC-16 FONT-REQ-1's
+    /// single-bundled-font scope, and this workspace's own standing
+    /// "no new font files" constraint): `false` paints exactly as this
+    /// type always has (fill only); `true` additionally strokes each
+    /// glyph's own outline in the same paint color, at a render-size-
+    /// proportional width (`crate::render::paint_glyph_run`'s own
+    /// `FAUX_BOLD_WIDTH_RATIO`), thickening it — the same "stroke the
+    /// outline to embolden it" technique real font-rendering stacks use
+    /// when no true bold face is available.
+    pub bold: bool,
+    /// The paragraph's own resolved `a:rPr@i`
+    /// (`xenon_core::text::ResolvedRunStyle::italic`) — faux-italic, same
+    /// "no bundled oblique font, shear the one bundled face's own
+    /// outline instead" posture as [`Self::bold`]: `true` applies
+    /// [`crate::glyph::glyph_path_at`]'s own fixed-angle shear
+    /// (`FAUX_ITALIC_SKEW_KX`, that function's own doc comment) to every
+    /// glyph in this run before painting; `false` paints unsheared, byte-
+    /// identical to this type's pre-faux-style behavior.
+    pub italic: bool,
     /// Every glyph, in shaped (visual) order, EMU-space advances/offsets
     /// (`xenon_layout::shape::ShapedGlyph::to_emu`).
     pub glyphs: Vec<ShapedGlyphEmu>,
@@ -370,8 +391,21 @@ pub trait RasterBackend {
     /// resolved device px (`crate::glyph`'s own extraction function does
     /// the font-unit-to-px scaling and pen-position translation before
     /// this call, the same "backend never sees font/EMU units" split
-    /// `fill_quad`'s own doc comment states for shape geometry).
-    fn fill_glyph_path(&mut self, path: &GlyphPath, paint: Rgba8);
+    /// `fill_quad`'s own doc comment states for shape geometry). Faux-
+    /// italic (if any) is already baked into `path` itself
+    /// (`crate::glyph::glyph_path_at`'s own shear) — this method never
+    /// sees a bold/italic flag, only `bold_stroke_width_px`: `None`
+    /// paints exactly as this method always has (fill only); `Some(w)`
+    /// (`w > 0.0`) additionally strokes the identical outline, in the
+    /// same `paint` color, at device-px width `w` — [`GlyphRunPaint::
+    /// bold`]'s own faux-bold technique (`crate::render::
+    /// paint_glyph_run` computes `w` from the run's own resolved size).
+    fn fill_glyph_path(
+        &mut self,
+        path: &GlyphPath,
+        paint: Rgba8,
+        bold_stroke_width_px: Option<f32>,
+    );
     /// Stroke a quadrilateral's outline, same hairline-default posture
     /// as [`Self::stroke_path`]. `style` maps `a:ln@cap`/`a:ln`'s join
     /// choice child (`Default::default()` — butt cap, miter join — for
@@ -738,19 +772,44 @@ impl RasterBackend for TinySkiaBackend {
         }
     }
 
-    fn fill_glyph_path(&mut self, path: &GlyphPath, paint: Rgba8) {
+    fn fill_glyph_path(
+        &mut self,
+        path: &GlyphPath,
+        paint: Rgba8,
+        bold_stroke_width_px: Option<f32>,
+    ) {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
         let sk_paint = sk_paint(paint);
-        if let Some(sk_path) = glyph_sk_path(path) {
-            pixmap.fill_path(
-                &sk_path,
-                &sk_paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+        let Some(sk_path) = glyph_sk_path(path) else {
+            return;
+        };
+        pixmap.fill_path(
+            &sk_path,
+            &sk_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+        // Faux bold: stroke the identical outline on top, in the same
+        // color, at a caller-resolved width -- the fill above already
+        // painted this glyph at its normal weight, so the stroke's own
+        // inner half (which self-overlaps the fill) is invisible and
+        // only its outer half actually thickens the glyph, the same
+        // "embolden by growing the outline outward" technique real font
+        // stacks use when no true bold face is available (this type's
+        // own doc comment). `width_px <= 0.0` is treated the same as
+        // `None` -- a defensive no-op, not a `tiny_skia::Stroke` panic on
+        // a degenerate width.
+        if let Some(width_px) = bold_stroke_width_px {
+            if width_px > 0.0 {
+                let stroke = Stroke {
+                    width: width_px,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
+            }
         }
     }
 
@@ -1189,7 +1248,7 @@ mod tests {
                 GlyphPathCommand::Close,
             ],
         };
-        backend.fill_glyph_path(&triangle, Rgba8::BLACK);
+        backend.fill_glyph_path(&triangle, Rgba8::BLACK, None);
         let buf = backend.end().expect("end ok");
         let px = |x: u32, y: u32| -> [u8; 4] {
             let i = ((y * buf.width + x) * 4) as usize;
@@ -1219,7 +1278,7 @@ mod tests {
         // no-op, not a panic or an accidental full-canvas fill.
         let mut backend = TinySkiaBackend::default();
         backend.begin(4, 4, Rgba8::WHITE).expect("alloc ok");
-        backend.fill_glyph_path(&GlyphPath::default(), Rgba8::BLACK);
+        backend.fill_glyph_path(&GlyphPath::default(), Rgba8::BLACK, None);
         let buf = backend.end().expect("end ok");
         assert!(
             buf.pixels
@@ -1227,6 +1286,69 @@ mod tests {
                 .all(|p| p == [255, 255, 255, 255]),
             "an empty glyph path must leave the canvas untouched"
         );
+    }
+
+    /// [`RasterBackend::fill_glyph_path`]'s own `bold_stroke_width_px`
+    /// parameter -- the faux-bold half of gap #2's painting slice
+    /// (`docs/PROGRESS.md`'s "sixty-second run" detection-only entry):
+    /// stroking the same outline on top of its own fill must paint
+    /// strictly more ink than the fill alone, on the identical path.
+    #[test]
+    fn fill_glyph_path_with_a_bold_stroke_width_paints_strictly_more_ink_than_fill_alone() {
+        let triangle = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(2.0, 18.0),
+                GlyphPathCommand::LineTo(18.0, 18.0),
+                GlyphPathCommand::LineTo(10.0, 2.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let count_ink = |bold_width: Option<f32>| -> usize {
+            let mut backend = TinySkiaBackend::default();
+            backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+            backend.fill_glyph_path(&triangle, Rgba8::BLACK, bold_width);
+            let buf = backend.end().expect("end ok");
+            buf.pixels
+                .chunks_exact(4)
+                .filter(|p| *p != [255, 255, 255, 255])
+                .count()
+        };
+        let plain = count_ink(None);
+        let bold = count_ink(Some(3.0));
+        assert!(
+            plain > 0,
+            "sanity: the fill-only triangle must paint some real ink"
+        );
+        assert!(
+            bold > plain,
+            "a bold stroke width must paint strictly more ink than fill alone: \
+             plain={plain} bold={bold}"
+        );
+    }
+
+    /// `bold_stroke_width_px <= 0.0` (the same defensive posture every
+    /// other `width_px`-taking method in this module already documents)
+    /// must be a no-op stroke, not a `tiny_skia::Stroke` panic on a
+    /// degenerate width -- proven by exact pixel equality against the
+    /// `None` case, not just "didn't panic".
+    #[test]
+    fn fill_glyph_path_with_a_non_positive_bold_width_paints_identically_to_none() {
+        let triangle = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(2.0, 18.0),
+                GlyphPathCommand::LineTo(18.0, 18.0),
+                GlyphPathCommand::LineTo(10.0, 2.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let render = |bold_width: Option<f32>| -> Vec<u8> {
+            let mut backend = TinySkiaBackend::default();
+            backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+            backend.fill_glyph_path(&triangle, Rgba8::BLACK, bold_width);
+            backend.end().expect("end ok").pixels
+        };
+        assert_eq!(render(None), render(Some(0.0)));
+        assert_eq!(render(None), render(Some(-1.0)));
     }
 
     #[test]

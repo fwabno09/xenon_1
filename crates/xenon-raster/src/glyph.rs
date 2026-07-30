@@ -18,6 +18,26 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 
+/// Faux-italic shear factor: `x' = x + FAUX_ITALIC_SKEW_KX * y` in
+/// already-ppem-scaled font space, `y` positive **upward from the
+/// baseline** (this is exactly the raw `y` [`PathPen`]'s own callbacks
+/// receive from `skrifa`, *before* the `origin_y - y` device-space flip
+/// below) -- so shearing here, before the outline is translated to the
+/// caller's own absolute device-space pen position, automatically pivots
+/// each glyph around its own baseline regardless of where that baseline
+/// ends up on the final canvas, with no separate pivot-point correction
+/// needed. No `a:latin`-implied oblique-angle table exists anywhere in
+/// this engine (FONT-REQ-1's single-bundled-font scope has no per-
+/// typeface metadata to read one from even if authored), and neither
+/// SPEC-04 nor SPEC-16 pins a specific faux-italic angle -- 12 degrees
+/// (`tan(12 deg)`, computed once here rather than hand-rounded) is this
+/// engine's own fixed policy constant, the conventional faux-italic
+/// slant many real font-rendering stacks default to, the same "engine
+/// policy, not a per-shape/spec-derived value" posture `spec05.tex`'s own
+/// fixed-at-8.0 miter limit already established for stroke joins
+/// (`crate::backend::sk_stroke`'s own doc comment).
+const FAUX_ITALIC_SKEW_KX: f32 = 0.212_556_75; // tan(12 degrees)
+
 /// Whether `font_bytes` parses as a real font and `glyph_id` resolves to
 /// an outline within it. `None` if `font_bytes` itself doesn't parse at
 /// all (malformed/adversarial input — never a panic, REL-REQ-5); `Some(
@@ -51,44 +71,61 @@ pub fn font_summary(font_bytes: &[u8]) -> Option<(u16, u16)> {
 /// y-flip (font outline coordinates are +y-up; raster/device space is
 /// +y-down) and the pen-position origin translation both happen once,
 /// in the one place that owns real font-unit knowledge, rather than at
-/// every call site.
+/// every call site. `skew_kx` (0.0 unless the caller asked for faux
+/// italic, [`FAUX_ITALIC_SKEW_KX`] when it did) is applied to every
+/// coordinate's own `x` as `x + skew_kx * y` -- **before** the y-flip,
+/// using font space's raw `y` (positive upward from the baseline), so
+/// the shear naturally pivots on the baseline (see
+/// [`FAUX_ITALIC_SKEW_KX`]'s own doc comment). Control points shear
+/// exactly like endpoints: this is a linear map applied uniformly to
+/// every coordinate skrifa's outline callbacks hand over, and an affine
+/// map's image of a Bezier curve is exactly the Bezier curve of the
+/// mapped control points, so the sheared curve stays a faithful quad/
+/// cubic, not an approximation.
 struct PathPen {
     commands: Vec<GlyphPathCommand>,
     origin_x: f32,
     origin_y: f32,
+    skew_kx: f32,
+}
+
+impl PathPen {
+    fn sheared_x(&self, x: f32, y: f32) -> f32 {
+        self.origin_x + x + self.skew_kx * y
+    }
 }
 
 impl OutlinePen for PathPen {
     fn move_to(&mut self, x: f32, y: f32) {
         self.commands.push(GlyphPathCommand::MoveTo(
-            self.origin_x + x,
+            self.sheared_x(x, y),
             self.origin_y - y,
         ));
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
         self.commands.push(GlyphPathCommand::LineTo(
-            self.origin_x + x,
+            self.sheared_x(x, y),
             self.origin_y - y,
         ));
     }
 
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
         self.commands.push(GlyphPathCommand::QuadTo(
-            self.origin_x + cx0,
+            self.sheared_x(cx0, cy0),
             self.origin_y - cy0,
-            self.origin_x + x,
+            self.sheared_x(x, y),
             self.origin_y - y,
         ));
     }
 
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
         self.commands.push(GlyphPathCommand::CurveTo(
-            self.origin_x + cx0,
+            self.sheared_x(cx0, cy0),
             self.origin_y - cy0,
-            self.origin_x + cx1,
+            self.sheared_x(cx1, cy1),
             self.origin_y - cy1,
-            self.origin_x + x,
+            self.sheared_x(x, y),
             self.origin_y - y,
         ));
     }
@@ -105,7 +142,10 @@ impl OutlinePen for PathPen {
 /// themselves for this call's own output, only for shaping's separate
 /// advance/offset values) and translated so `(0, 0)` in font space
 /// lands at device-px `(origin_x, origin_y)` -- the caller's own pen
-/// position/baseline.
+/// position/baseline. `italic` applies [`FAUX_ITALIC_SKEW_KX`]'s faux-
+/// italic shear to the outline (see that constant's own doc comment for
+/// why this needs no separate baseline-pivot handling); `false` produces
+/// byte-identical output to this function's pre-faux-style behavior.
 ///
 /// `None` only for genuinely unparseable font bytes (mirrors
 /// [`glyph_outline_exists`]'s own `None` posture, REL-REQ-5: never
@@ -122,6 +162,7 @@ pub fn glyph_path_at(
     ppem: f32,
     origin_x: f32,
     origin_y: f32,
+    italic: bool,
 ) -> Option<GlyphPath> {
     let font = FontRef::new(font_bytes).ok()?;
     let outlines = font.outline_glyphs();
@@ -132,6 +173,7 @@ pub fn glyph_path_at(
         commands: Vec::new(),
         origin_x,
         origin_y,
+        skew_kx: if italic { FAUX_ITALIC_SKEW_KX } else { 0.0 },
     };
     outline
         .draw(
@@ -238,9 +280,9 @@ mod tests {
 
     #[test]
     fn glyph_path_at_returns_none_for_unparseable_font_bytes() {
-        assert_eq!(glyph_path_at(&[], 0, 16.0, 0.0, 0.0), None);
+        assert_eq!(glyph_path_at(&[], 0, 16.0, 0.0, 0.0, false), None);
         assert_eq!(
-            glyph_path_at(&font_test_data::AHEM[..8], 0, 16.0, 0.0, 0.0),
+            glyph_path_at(&font_test_data::AHEM[..8], 0, 16.0, 0.0, 0.0, false),
             None
         );
     }
@@ -249,7 +291,7 @@ mod tests {
     fn glyph_path_at_returns_an_empty_path_for_an_out_of_range_glyph_id_not_an_error() {
         let (_, glyph_count) = font_summary(font_test_data::AHEM).expect("Ahem parses");
         let out_of_range = glyph_count.saturating_add(1000);
-        let path = glyph_path_at(font_test_data::AHEM, out_of_range, 16.0, 0.0, 0.0)
+        let path = glyph_path_at(font_test_data::AHEM, out_of_range, 16.0, 0.0, 0.0, false)
             .expect("an out-of-range id is a legal empty answer, not None");
         assert!(
             path.commands.is_empty(),
@@ -259,7 +301,7 @@ mod tests {
 
     #[test]
     fn glyph_path_at_extracts_a_real_nonempty_contour_for_notdef() {
-        let path = glyph_path_at(font_test_data::AHEM, 0, 16.0, 0.0, 0.0)
+        let path = glyph_path_at(font_test_data::AHEM, 0, 16.0, 0.0, 0.0, false)
             .expect("Ahem parses and glyph 0 has a real outline");
         assert!(
             !path.commands.is_empty(),
@@ -281,8 +323,10 @@ mod tests {
     fn glyph_path_at_translates_every_coordinate_by_the_given_origin_without_changing_shape() {
         let dx = 100.0_f32;
         let dy = 50.0_f32;
-        let at_zero = glyph_path_at(font_test_data::AHEM, 0, 16.0, 0.0, 0.0).expect("Ahem parses");
-        let at_offset = glyph_path_at(font_test_data::AHEM, 0, 16.0, dx, dy).expect("Ahem parses");
+        let at_zero =
+            glyph_path_at(font_test_data::AHEM, 0, 16.0, 0.0, 0.0, false).expect("Ahem parses");
+        let at_offset =
+            glyph_path_at(font_test_data::AHEM, 0, 16.0, dx, dy, false).expect("Ahem parses");
         assert_eq!(
             at_zero.commands.len(),
             at_offset.commands.len(),
@@ -350,8 +394,10 @@ mod tests {
         // measuring it, the same "recompute, don't assume the API does
         // what the docs say" posture this session's App K worked-example
         // arithmetic bug (found by a concurrent run) was a reminder of.
-        let small = glyph_path_at(font_test_data::AHEM, 0, 8.0, 0.0, 0.0).expect("Ahem parses");
-        let large = glyph_path_at(font_test_data::AHEM, 0, 64.0, 0.0, 0.0).expect("Ahem parses");
+        let small =
+            glyph_path_at(font_test_data::AHEM, 0, 8.0, 0.0, 0.0, false).expect("Ahem parses");
+        let large =
+            glyph_path_at(font_test_data::AHEM, 0, 64.0, 0.0, 0.0, false).expect("Ahem parses");
         let xs_small = all_x_coords(&small);
         let xs_large = all_x_coords(&large);
         let width_small = xs_small.iter().copied().fold(f32::MIN, f32::max)
@@ -366,6 +412,83 @@ mod tests {
         assert!(
             (ratio - 8.0).abs() < 0.5,
             "64ppem outline should be ~8x wider than 8ppem outline, got ratio {ratio}"
+        );
+    }
+
+    /// Every coordinate a command touches, `(x, y)` pairs -- the paired
+    /// sibling of [`all_x_coords`] above, used here since the italic test
+    /// below needs to check both members of each pair together (`y` must
+    /// stay untouched, `x`'s own shift must equal a specific function of
+    /// that same `y`).
+    fn all_points(path: &GlyphPath) -> Vec<(f32, f32)> {
+        path.commands
+            .iter()
+            .flat_map(|c| match *c {
+                GlyphPathCommand::MoveTo(x, y) | GlyphPathCommand::LineTo(x, y) => vec![(x, y)],
+                GlyphPathCommand::QuadTo(cx0, cy0, x, y) => vec![(cx0, cy0), (x, y)],
+                GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y) => {
+                    vec![(cx0, cy0), (cx1, cy1), (x, y)]
+                }
+                GlyphPathCommand::Close => vec![],
+            })
+            .collect()
+    }
+
+    /// The faux-italic tractability finding this project's own
+    /// `docs/PROGRESS.md` (sixty-second run) recorded as verified but not
+    /// yet wired: proves [`FAUX_ITALIC_SKEW_KX`] actually reaches the
+    /// emitted path's own coordinates, with the exact predicted magnitude
+    /// (not just "looks different"), and that it never touches `y`
+    /// (SPEC-16 has no line-metrics-affecting notion of italic -- a real
+    /// bug that also shifted the baseline/advance would corrupt line
+    /// layout, not just glyph shape). With `origin_y == 0.0` here, a
+    /// point's own plain-variant device `y` **is** `-y_font` already (see
+    /// [`FAUX_ITALIC_SKEW_KX`]'s own doc comment for why font-space `y`
+    /// is what the shear is defined against), so this test checks the
+    /// shear's exact magnitude against each point's own already-decoded
+    /// device `y` directly, with no separate font-space bookkeeping.
+    #[test]
+    fn glyph_path_at_with_italic_shears_x_by_kx_times_height_above_baseline_and_never_touches_y() {
+        let plain =
+            glyph_path_at(font_test_data::AHEM, 0, 32.0, 0.0, 0.0, false).expect("Ahem parses");
+        let italic =
+            glyph_path_at(font_test_data::AHEM, 0, 32.0, 0.0, 0.0, true).expect("Ahem parses");
+        assert_eq!(
+            plain.commands.len(),
+            italic.commands.len(),
+            "shearing must only move coordinates, never add/drop commands"
+        );
+
+        let plain_points = all_points(&plain);
+        let italic_points = all_points(&italic);
+        assert_eq!(plain_points.len(), italic_points.len());
+        assert!(
+            !plain_points.is_empty(),
+            "sanity: .notdef must have real coordinates to compare"
+        );
+
+        let mut saw_a_real_shear = false;
+        for ((xp, yp), (xi, yi)) in plain_points.iter().zip(italic_points.iter()) {
+            assert!(
+                (yp - yi).abs() < 0.01,
+                "the faux-italic shear must never move y (would corrupt line \
+                 layout, not just glyph shape): plain y={yp} italic y={yi}"
+            );
+            let expected_dx = FAUX_ITALIC_SKEW_KX * -yp;
+            assert!(
+                (xi - xp - expected_dx).abs() < 0.05,
+                "x shift {} must equal FAUX_ITALIC_SKEW_KX * height-above-baseline \
+                 = {expected_dx} at this point's own y={yp}",
+                xi - xp
+            );
+            if expected_dx.abs() > 0.5 {
+                saw_a_real_shear = true;
+            }
+        }
+        assert!(
+            saw_a_real_shear,
+            "the .notdef box must have at least one point far enough from the \
+             baseline to prove a real, nonzero shear happened, not a no-op"
         );
     }
 }
