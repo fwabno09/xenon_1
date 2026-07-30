@@ -126,6 +126,121 @@ pub struct ResolvedTextRun {
     pub glyphs_emu: Vec<ShapedGlyphEmu>,
 }
 
+/// One paragraph's resolved bold/italic authoring — the same "first run
+/// wins" scope [`ResolvedTextRun::sz_centipt`]/[`ResolvedTextRun::color`]
+/// already document (see this module's own doc comment), applied to
+/// `a:rPr@b`/`@i` (SPEC-01 §16's `a:rPr` scalar-attribute table,
+/// `xenon_model::tree::RunProps::{bold,italic}`) instead of size/color.
+///
+/// **Detection only, deliberately not yet painted this run.** No faux-
+/// bold/faux-italic raster transform reads this yet: wiring it in would
+/// need a new field on [`xenon_raster::backend::GlyphRunPaint`] and a
+/// stroke-and-fill (bold)/shear-before-fill (italic) change in
+/// `xenon-raster`'s own `paint_glyph_run`/`TinySkiaBackend` — but at the
+/// exact time this landed, a live concurrent instance was found actively
+/// rewriting `xenon-raster::backend.rs`/`render.rs` (plus, unexpectedly,
+/// this crate's own `render.rs`/`lib.rs`) for an entirely unrelated
+/// PNG-image-decoding capability (`docs/decisions/
+/// media-intake-001-png-raster-decode.md`), so all of those files were
+/// deliberately left untouched this run rather than risk clobbering
+/// in-flight, uncommitted work — see `docs/PROGRESS.md` for the full
+/// concurrency account. This type, and [`resolve_slide_run_styles`], are
+/// therefore a standalone addition next to [`ResolvedTextRun`] rather
+/// than new fields on it: adding fields to that struct would have forced
+/// an edit onto every one of its struct-literal construction sites,
+/// including `xenon-core::render.rs`'s own test helper — one of the
+/// exact files this run avoided. A caller that wants to actually paint
+/// faux bold/italic joins this on `(shape_id, paragraph_index)` against
+/// [`resolve_slide_text_runs`]'s own output (see this function's own doc
+/// comment for why the two always produce matching pairs over the same
+/// tree).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedRunStyle {
+    /// The owning shape's identity — same identity space as
+    /// [`ResolvedTextRun::shape_id`].
+    pub shape_id: ObjectId,
+    /// This paragraph's own true document index — same "real index, not
+    /// renumbered past a skipped empty paragraph" posture as
+    /// [`ResolvedTextRun::paragraph_index`].
+    pub paragraph_index: u32,
+    /// The paragraph's **first run's own** `a:rPr@b`
+    /// (`RunProps::bold`), collapsed to `false` when absent (`None`) or
+    /// explicitly `Some(false)` — ECMA's own un-set default for this
+    /// boolean attribute. Not resolved per run, nor through any
+    /// paragraph/list-style/placeholder chain (`a:pPr/a:defRPr`,
+    /// `p:lstStyle`, …) — direct run property only, same narrow-slice
+    /// posture every other resolver in this crate takes.
+    pub bold: bool,
+    /// The paragraph's **first run's own** `a:rPr@i` (`RunProps::italic`),
+    /// same `None`/`Some(false)` -> `false` collapse and same scope note
+    /// as [`Self::bold`].
+    pub italic: bool,
+}
+
+/// Resolve every shape's own every-paragraph bold/italic authoring — see
+/// [`ResolvedRunStyle`]'s own doc comment for the exact scope and why this
+/// is a standalone function rather than new fields on
+/// [`resolve_slide_text_runs`]'s own [`ResolvedTextRun`] this run. Same
+/// shape/paragraph traversal and "a paragraph with no runs contributes no
+/// entry for itself" posture as [`resolve_slide_text_runs`] (recurses into
+/// groups, skips `Picture`/`GraphicFrame`, keeps each paragraph's true
+/// document index across a skipped empty one) — every [`ResolvedRunStyle`]
+/// this returns has a matching [`ResolvedTextRun`] for the identical
+/// `(shape_id, paragraph_index)` pair from that function, over the same
+/// tree (proven by
+/// `resolve_slide_run_styles_entries_line_up_with_resolve_slide_text_runs_entries`
+/// below).
+#[must_use]
+pub fn resolve_slide_run_styles(tree: &ShapeTree) -> Vec<ResolvedRunStyle> {
+    let mut out = Vec::new();
+    collect_run_styles(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_run_styles(nodes: &[ShapeNode], out: &mut Vec<ResolvedRunStyle>) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                out.extend(resolve_shape_run_styles(s));
+            }
+            ShapeNode::Group(g) => collect_run_styles(&g.children, out),
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+fn resolve_shape_run_styles(shape: &Shape) -> Vec<ResolvedRunStyle> {
+    let Some(body) = shape.body.as_ref() else {
+        return Vec::new();
+    };
+    body.paragraphs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, para)| {
+            // Same `u32::try_from`-not-`as` REL-REQ-5 discipline as
+            // `resolve_shape_text_runs`'s identical conversion.
+            let paragraph_index = u32::try_from(i).ok()?;
+            let first_run = para.runs.first()?;
+            let bold = first_run
+                .r_pr
+                .as_ref()
+                .and_then(|p| p.bold)
+                .unwrap_or(false);
+            let italic = first_run
+                .r_pr
+                .as_ref()
+                .and_then(|p| p.italic)
+                .unwrap_or(false);
+            Some(ResolvedRunStyle {
+                shape_id: shape.id,
+                paragraph_index,
+                bold,
+                italic,
+            })
+        })
+        .collect()
+}
+
 /// Resolve a run's own `a:rPr/a:solidFill`'s base color. Covers
 /// [`ColorValue::Srgb`] (direct hex), [`ColorValue::Scheme`] (via
 /// `clr_map`/`scheme`, the same [`resolve_scheme_color_name`] the
@@ -364,6 +479,30 @@ mod tests {
             ea: None,
             cs: None,
             color,
+            highlight: None,
+            hlink_rel: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    fn r_pr_with_bold_italic(bold: Option<bool>, italic: Option<bool>) -> RunProps {
+        RunProps {
+            sz_centipt: None,
+            bold,
+            italic,
+            underline: None,
+            strike: None,
+            tracking_centipt: None,
+            baseline_pct1000: None,
+            caps: None,
+            lang: None,
+            alt_lang: None,
+            latin: None,
+            ea: None,
+            cs: None,
+            color: None,
             highlight: None,
             hlink_rel: None,
             unknown_attrs: vec![],
@@ -789,5 +928,214 @@ mod tests {
     fn resolve_run_color_none_when_absent() {
         let (clr_map, scheme) = empty_clr_map_and_scheme();
         assert_eq!(resolve_run_color(None, &clr_map, &scheme), None);
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_detects_a_bold_run() {
+        let r_pr = r_pr_with_bold_italic(Some(true), None);
+        let body = text_body(vec![para_with_runs(vec![run_with("Bold", Some(r_pr))])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].shape_id, ObjectId::from_key("a#1"));
+        assert_eq!(styles[0].paragraph_index, 0);
+        assert!(styles[0].bold, "a:rPr@b=\"1\" must resolve to bold == true");
+        assert!(!styles[0].italic, "no @i authored -> italic == false");
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_detects_an_italic_run() {
+        let r_pr = r_pr_with_bold_italic(None, Some(true));
+        let body = text_body(vec![para_with_runs(vec![run_with("Italic", Some(r_pr))])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 1);
+        assert!(!styles[0].bold, "no @b authored -> bold == false");
+        assert!(
+            styles[0].italic,
+            "a:rPr@i=\"1\" must resolve to italic == true"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_detects_both_bold_and_italic_together() {
+        let r_pr = r_pr_with_bold_italic(Some(true), Some(true));
+        let body = text_body(vec![para_with_runs(vec![run_with(
+            "BoldItalic",
+            Some(r_pr),
+        )])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert!(styles[0].bold && styles[0].italic);
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_defaults_to_false_when_absent_or_explicitly_unset() {
+        let no_r_pr = text_body(vec![para_with_runs(vec![run_with("Plain", None)])]);
+        let explicit_false = text_body(vec![para_with_runs(vec![run_with(
+            "Plain2",
+            Some(r_pr_with_bold_italic(Some(false), Some(false))),
+        )])]);
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_with_body("a#1", Some(no_r_pr)),
+                shape_with_body("a#2", Some(explicit_false)),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 2);
+        for s in &styles {
+            assert!(
+                !s.bold && !s.italic,
+                "no a:rPr at all, and an explicit b=\"0\"/i=\"0\", must both \
+                 resolve to false, got {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_uses_the_first_runs_own_bold_not_a_later_runs() {
+        let body = text_body(vec![para_with_runs(vec![
+            run_with("A", Some(r_pr_with_bold_italic(Some(true), None))),
+            run_with("B", Some(r_pr_with_bold_italic(Some(false), Some(true)))),
+        ])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 1);
+        assert!(
+            styles[0].bold,
+            "documented simplification: the whole paragraph uses the first \
+             run's own bold, not a per-run pipeline"
+        );
+        assert!(
+            !styles[0].italic,
+            "documented simplification: the whole paragraph uses the first \
+             run's own italic (false here), not the second run's true"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_keeps_the_true_paragraph_index_across_a_skipped_empty_paragraph() {
+        let body = text_body(vec![
+            para_with_runs(vec![run_with(
+                "First",
+                Some(r_pr_with_bold_italic(Some(true), None)),
+            )]),
+            para_with_runs(vec![]), // no runs -- contributes no entry
+            para_with_runs(vec![run_with(
+                "Third",
+                Some(r_pr_with_bold_italic(None, Some(true))),
+            )]),
+        ]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 2);
+        assert_eq!(styles[0].paragraph_index, 0);
+        assert!(styles[0].bold);
+        assert_eq!(
+            styles[1].paragraph_index, 2,
+            "the third paragraph keeps its own true document index (2), not \
+             renumbered down to 1"
+        );
+        assert!(styles[1].italic);
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_descends_into_groups() {
+        let body = text_body(vec![para_with_runs(vec![run_with(
+            "nested",
+            Some(r_pr_with_bold_italic(Some(true), None)),
+        )])]);
+        let group = ShapeNode::Group(xenon_model::tree::GroupShape {
+            id: ObjectId::from_key("g#1"),
+            cnvpr_id: 1,
+            name: String::new(),
+            grp_sp_pr: None,
+            children: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        });
+        let tree = ShapeTree {
+            shapes: vec![group],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].shape_id, ObjectId::from_key("a#1"));
+        assert!(styles[0].bold);
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_entries_line_up_with_resolve_slide_text_runs_entries() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let body = text_body(vec![
+            para_with_runs(vec![run_with(
+                "First",
+                Some(r_pr_with_bold_italic(Some(true), None)),
+            )]),
+            para_with_runs(vec![]), // skipped
+            para_with_runs(vec![run_with(
+                "Third",
+                Some(r_pr_with_bold_italic(None, Some(true))),
+            )]),
+        ]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let text_runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(
+            text_runs.len(),
+            styles.len(),
+            "both functions must contribute exactly one entry per (shape, \
+             paragraph-with-a-run) pair over the same tree"
+        );
+        let text_pairs: Vec<(ObjectId, u32)> = text_runs
+            .iter()
+            .map(|r| (r.shape_id, r.paragraph_index))
+            .collect();
+        let style_pairs: Vec<(ObjectId, u32)> = styles
+            .iter()
+            .map(|s| (s.shape_id, s.paragraph_index))
+            .collect();
+        assert_eq!(
+            text_pairs, style_pairs,
+            "the (shape_id, paragraph_index) pairs must match exactly, in \
+             the same order, so a caller can zip/join the two by position"
+        );
     }
 }

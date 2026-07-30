@@ -14,7 +14,9 @@ use xenon_core::render::{
     render_slide_png_with_theme, resolve_slide_scene, resolve_slide_scene_with_chain,
     resolve_slide_scene_with_theme, slide_part_names, CliRenderError,
 };
+use xenon_core::text::resolve_slide_run_styles;
 use xenon_layout::math::SCALE_FX_ONE;
+use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
@@ -89,6 +91,27 @@ fn test_examples_google_slides_or_skip(name: &str) -> Option<Vec<u8>> {
 
 fn open_package(bytes: &[u8]) -> Package {
     Package::open(bytes, &OpcLimits::default(), &XmlLimits::default()).expect("package opens")
+}
+
+/// Lift `part_name` (already known shape-bearing, e.g. from
+/// [`slide_part_names`]) all the way to a bare
+/// [`xenon_model::tree::ShapeTree`] -- the same open/xml/lift_part
+/// sequence `xenon_core::render`'s own private `try_lift_named_part`
+/// uses internally, exposed here as a small test-only helper so a test
+/// can call a `ShapeTree`-level function directly
+/// (`xenon_core::text::resolve_slide_run_styles`) instead of only ever
+/// reaching it indirectly through a full `resolve_slide_scene_with_theme`
+/// call.
+fn lift_part_tree(bytes: &[u8], part_name: &str) -> xenon_model::tree::ShapeTree {
+    let package = open_package(bytes);
+    let xml_limits = XmlLimits::default();
+    let part = package.part(part_name).expect("part exists");
+    let tree = part.xml(&xml_limits).expect("valid xml");
+    let mut diags = Vec::new();
+    lift_part(tree, part_name, &mut diags)
+        .expect("lifts without an internal-invariant error")
+        .expect("shape-bearing part")
+        .tree
 }
 
 /// Decode PNG bytes to `(width, height, rgba8_pixels)` — the harness's
@@ -820,8 +843,18 @@ fn real_world_literal_hex_solid_fill_paints_the_exact_authored_color() {
     assert_eq!((w, h), (960, 720));
     // Rectangle 5's device box is approx x:[63,383] y:[43,200]
     // (round_emu(EMU, 9525)); sample well inside it, clear of the 1px
-    // stroke outline at the edges.
-    let (px, py) = (150u32, 90u32);
+    // stroke outline at the edges -- **and clear of "Picture 4"
+    // (`cNvPr id="5"`, `a:blip r:embed="rId2"`), a real p:pic this same
+    // file overlaps almost the whole rest of Rectangle 5 with (device
+    // box approx x:[75,363] y:[61,184]) and paints on top of it (later
+    // document order): now that images actually render
+    // (media-intake-001-png-raster-decode.md), the original sample
+    // point (150, 90) sits inside that picture, not bare rectangle
+    // fill -- correct, improved behavior, not a regression, but this
+    // test's own job is fill-color resolution specifically, so the
+    // sample point moves to Rectangle 5's own left margin strip, inside
+    // the shape but outside the picture's own left edge.
+    let (px, py) = (68u32, 90u32);
     let idx = ((py * w + px) * 4) as usize;
     assert_eq!(
         &pixels[idx..idx + 4],
@@ -851,8 +884,10 @@ fn real_world_deck_renders_at_a_non_default_render_scale() {
     let png_bytes = render_slide_png_with_theme(&bytes, &names[0], scale_fx).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert_eq!((w, h), (1440, 1080), "960x720 scaled by exactly 1.5x");
-    // The same shape location as the scale-1.0 test, scaled by 1.5x.
-    let (px, py) = (225u32, 135u32);
+    // The same shape location as the scale-1.0 test (its own left-margin
+    // sample point, chosen to stay clear of "Picture 4"'s own overlap --
+    // see that test's own comment), scaled by 1.5x.
+    let (px, py) = (102u32, 135u32);
     let idx = ((py * w + px) * 4) as usize;
     assert_eq!(
         &pixels[idx..idx + 4],
@@ -3027,6 +3062,71 @@ fn real_world_lo_sd_tdf106638_slide1_subtitle_composes_both_runs_of_its_sentence
     let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
     let (w, h, _pixels) = decode_png(&png_bytes);
     assert!(w > 0 && h > 0, "a real decoded canvas, got {w}x{h}");
+}
+
+/// `xenon_core::text::resolve_slide_run_styles` (gap #2's detection-only
+/// slice -- see that function's own doc comment for why painting is
+/// deferred) against a real found file with a genuine authored `b="1"`
+/// alongside plain runs with no `@b`/`@i` at all:
+/// `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide 1's "Rectangle 3"
+/// shape (`p:cNvPr id="4"`) authors its "Word Art Perspective" paragraph
+/// as `<a:rPr ... sz="5400" b="1" .../>` (hand-verified directly against
+/// the raw XML, not eyeballed through a viewer), while "Title 1"
+/// (`id="2"`) and "Subtitle 2" (`id="3"`) both author plain `<a:rPr
+/// lang="de-DE" dirty="0" smtClean="0"/>` runs with no `b`/`i` attribute
+/// at all.
+#[test]
+fn real_world_lo_sd_tdf114848_slide1_detects_the_authored_bold_wordart_run_and_not_the_plain_titles(
+) {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf114848.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let tree = lift_part_tree(&bytes, slide1);
+    let styles = resolve_slide_run_styles(&tree);
+
+    let title_id = ObjectId::derive_shape(slide1, 2); // "Title 1"
+    let subtitle_id = ObjectId::derive_shape(slide1, 3); // "Subtitle 2"
+    let rectangle_id = ObjectId::derive_shape(slide1, 4); // "Rectangle 3"
+
+    let title_style = styles
+        .iter()
+        .find(|s| s.shape_id == title_id)
+        .expect("Title 1's own paragraph resolves an entry");
+    assert!(
+        !title_style.bold && !title_style.italic,
+        "Title 1's real run has no b/i attribute at all -- both must resolve false, got {title_style:?}"
+    );
+
+    let subtitle_style = styles
+        .iter()
+        .find(|s| s.shape_id == subtitle_id)
+        .expect("Subtitle 2's own paragraph resolves an entry");
+    assert!(
+        !subtitle_style.bold && !subtitle_style.italic,
+        "Subtitle 2's real run also has no b/i attribute -- both false, got {subtitle_style:?}"
+    );
+
+    let rectangle_style = styles
+        .iter()
+        .find(|s| s.shape_id == rectangle_id)
+        .expect("Rectangle 3's own paragraph resolves an entry");
+    assert!(
+        rectangle_style.bold,
+        "Rectangle 3's real first run is authored b=\"1\" in the raw XML -- \
+         must resolve bold == true, got {rectangle_style:?}"
+    );
+    assert!(
+        !rectangle_style.italic,
+        "no i attribute authored on that same run -- italic must stay false, \
+         got {rectangle_style:?}"
+    );
 }
 
 #[test]
