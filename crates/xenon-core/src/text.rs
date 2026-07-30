@@ -54,7 +54,10 @@
 use xenon_layout::color::ResolvedColor;
 use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
-use xenon_model::tree::{ColorSpec, ColorValue, Paragraph, Shape, ShapeNode, ShapeTree};
+use xenon_model::tree::{
+    ColorSpec, ColorValue, Paragraph, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
+};
+use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
 
 use crate::fonts::CARLITO_REGULAR;
@@ -193,6 +196,56 @@ pub struct ResolvedRunStyle {
     /// `Some(false)` -> `false` collapse and same scope note as
     /// [`Self::bold`].
     pub italic: bool,
+    /// This run's own `a:rPr@u` (`RunProps::underline`), already collapsed
+    /// from the model's own full-fidelity [`UnderlineKind`] onto the
+    /// raster layer's three-way [`TextDecoration`] (App G's own `a:rPr`
+    /// table row: "single underline class rendered; 17 ECMA styles
+    /// collapse to \{none, single, double\}" — see [`underline_decoration`]
+    /// for the exact collapse). Absent `a:rPr`/`@u` resolves to
+    /// [`TextDecoration::None`], same "no authoring -> no effect" posture
+    /// as [`Self::bold`]/[`Self::italic`].
+    pub underline: TextDecoration,
+    /// This run's own `a:rPr@strike` (`RunProps::strike`), same collapse
+    /// posture as [`Self::underline`] but from [`StrikeKind`]'s own
+    /// three-value ECMA set (`noStrike`/`sngStrike`/`dblStrike` map onto
+    /// `None`/`Single`/`Double` directly — see [`strike_decoration`]).
+    pub strike: TextDecoration,
+    /// This run's own `a:rPr@baseline` (`RunProps::baseline_pct1000`),
+    /// verbatim — ECMA Pct1000 (positive = superscript, negative =
+    /// subscript), `0` when absent. Not resolved through any paragraph/
+    /// list-style/placeholder chain, same direct-properties-only scope
+    /// every other resolver in this crate takes.
+    pub baseline_shift_pct1000: i32,
+}
+
+/// [`UnderlineKind`] -> the raster layer's already-collapsed
+/// [`TextDecoration`] (App G: "17 ECMA styles collapse to \{none, single,
+/// double\}"). [`UnderlineKind::None`] -> [`TextDecoration::None`];
+/// [`UnderlineKind::Double`] -> [`TextDecoration::Double`]; every other
+/// named value (including [`UnderlineKind::Words`], which this engine does
+/// not distinguish from a plain continuous underline — a documented,
+/// narrower scope than ECMA's own "words only, not the spaces between"
+/// semantics) collapses to [`TextDecoration::Single`].
+#[must_use]
+pub fn underline_decoration(kind: UnderlineKind) -> TextDecoration {
+    match kind {
+        UnderlineKind::None => TextDecoration::None,
+        UnderlineKind::Double => TextDecoration::Double,
+        _ => TextDecoration::Single,
+    }
+}
+
+/// [`StrikeKind`] -> [`TextDecoration`] — a direct, lossless mapping
+/// (ECMA's own `ST_TextStrikeType` already has exactly three values, the
+/// same three [`TextDecoration`] models, so no collapse is needed here,
+/// unlike [`underline_decoration`]'s 18-onto-3 reduction).
+#[must_use]
+pub fn strike_decoration(kind: StrikeKind) -> TextDecoration {
+    match kind {
+        StrikeKind::NoStrike => TextDecoration::None,
+        StrikeKind::SingleStrike => TextDecoration::Single,
+        StrikeKind::DoubleStrike => TextDecoration::Double,
+    }
 }
 
 /// Resolve every shape's own every-run bold/italic authoring — see
@@ -248,12 +301,30 @@ fn resolve_shape_run_styles(shape: &Shape) -> Vec<ResolvedRunStyle> {
                     let run_index = u32::try_from(ri).ok()?;
                     let bold = run.r_pr.as_ref().and_then(|p| p.bold).unwrap_or(false);
                     let italic = run.r_pr.as_ref().and_then(|p| p.italic).unwrap_or(false);
+                    let underline = run
+                        .r_pr
+                        .as_ref()
+                        .and_then(|p| p.underline)
+                        .map_or(TextDecoration::None, underline_decoration);
+                    let strike = run
+                        .r_pr
+                        .as_ref()
+                        .and_then(|p| p.strike)
+                        .map_or(TextDecoration::None, strike_decoration);
+                    let baseline_shift_pct1000 = run
+                        .r_pr
+                        .as_ref()
+                        .and_then(|p| p.baseline_pct1000)
+                        .unwrap_or(0);
                     Some(ResolvedRunStyle {
                         shape_id: shape.id,
                         paragraph_index,
                         run_index,
                         bold,
                         italic,
+                        underline,
+                        strike,
+                        baseline_shift_pct1000,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -1207,5 +1278,188 @@ mod tests {
              exactly, in the same order, so a caller can zip/join the two by \
              position"
         );
+    }
+
+    fn r_pr_with_underline_strike_baseline(
+        underline: Option<UnderlineKind>,
+        strike: Option<StrikeKind>,
+        baseline_pct1000: Option<i32>,
+    ) -> RunProps {
+        RunProps {
+            sz_centipt: None,
+            bold: None,
+            italic: None,
+            underline,
+            strike,
+            tracking_centipt: None,
+            baseline_pct1000,
+            caps: None,
+            lang: None,
+            alt_lang: None,
+            latin: None,
+            ea: None,
+            cs: None,
+            color: None,
+            highlight: None,
+            hlink_rel: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    #[test]
+    fn underline_decoration_maps_none_directly_and_double_directly() {
+        assert_eq!(
+            underline_decoration(UnderlineKind::None),
+            TextDecoration::None
+        );
+        assert_eq!(
+            underline_decoration(UnderlineKind::Double),
+            TextDecoration::Double
+        );
+    }
+
+    #[test]
+    fn underline_decoration_collapses_every_other_named_value_to_single() {
+        // App G: "17 ECMA styles collapse to {none, single, double}" --
+        // every named value other than `none`/`dbl` must land on `Single`,
+        // including `Words` (this engine does not distinguish "underline
+        // words only" from a plain continuous underline -- a documented,
+        // narrower scope, see `underline_decoration`'s own doc comment).
+        let collapse_to_single = [
+            UnderlineKind::Words,
+            UnderlineKind::Single,
+            UnderlineKind::Heavy,
+            UnderlineKind::Dotted,
+            UnderlineKind::DottedHeavy,
+            UnderlineKind::Dash,
+            UnderlineKind::DashHeavy,
+            UnderlineKind::DashLong,
+            UnderlineKind::DashLongHeavy,
+            UnderlineKind::DotDash,
+            UnderlineKind::DotDashHeavy,
+            UnderlineKind::DotDotDash,
+            UnderlineKind::DotDotDashHeavy,
+            UnderlineKind::Wavy,
+            UnderlineKind::WavyHeavy,
+            UnderlineKind::WavyDouble,
+        ];
+        for kind in collapse_to_single {
+            assert_eq!(
+                underline_decoration(kind),
+                TextDecoration::Single,
+                "{kind:?} must collapse to TextDecoration::Single"
+            );
+        }
+    }
+
+    #[test]
+    fn strike_decoration_maps_all_three_ecma_values_directly() {
+        assert_eq!(
+            strike_decoration(StrikeKind::NoStrike),
+            TextDecoration::None
+        );
+        assert_eq!(
+            strike_decoration(StrikeKind::SingleStrike),
+            TextDecoration::Single
+        );
+        assert_eq!(
+            strike_decoration(StrikeKind::DoubleStrike),
+            TextDecoration::Double
+        );
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_detects_underline_strike_and_baseline_shift() {
+        let r_pr = r_pr_with_underline_strike_baseline(
+            Some(UnderlineKind::Single),
+            Some(StrikeKind::DoubleStrike),
+            Some(-25_000),
+        );
+        let body = text_body(vec![para_with_runs(vec![run_with("Styled", Some(r_pr))])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(
+            styles[0].underline,
+            TextDecoration::Single,
+            "a:rPr@u=\"sng\" must resolve to TextDecoration::Single"
+        );
+        assert_eq!(
+            styles[0].strike,
+            TextDecoration::Double,
+            "a:rPr@strike=\"dblStrike\" must resolve to TextDecoration::Double"
+        );
+        assert_eq!(
+            styles[0].baseline_shift_pct1000, -25_000,
+            "a:rPr@baseline=\"-25000\" must resolve verbatim"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_defaults_underline_strike_and_baseline_when_absent() {
+        let body = text_body(vec![para_with_runs(vec![run_with("Plain", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].underline, TextDecoration::None);
+        assert_eq!(styles[0].strike, TextDecoration::None);
+        assert_eq!(styles[0].baseline_shift_pct1000, 0);
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_resolves_each_runs_own_underline_strike_and_baseline_not_the_first_runs(
+    ) {
+        let body = text_body(vec![para_with_runs(vec![
+            run_with(
+                "A",
+                Some(r_pr_with_underline_strike_baseline(
+                    Some(UnderlineKind::Single),
+                    None,
+                    Some(30_000),
+                )),
+            ),
+            run_with(
+                "B",
+                Some(r_pr_with_underline_strike_baseline(
+                    None,
+                    Some(StrikeKind::SingleStrike),
+                    Some(-25_000),
+                )),
+            ),
+        ])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 2);
+        assert_eq!(styles[0].underline, TextDecoration::Single);
+        assert_eq!(
+            styles[0].strike,
+            TextDecoration::None,
+            "the first run's own strike must stay None, not the second run's Single"
+        );
+        assert_eq!(styles[0].baseline_shift_pct1000, 30_000);
+        assert_eq!(
+            styles[1].underline,
+            TextDecoration::None,
+            "the second run's own underline must stay None, not the first run's Single"
+        );
+        assert_eq!(styles[1].strike, TextDecoration::Single);
+        assert_eq!(styles[1].baseline_shift_pct1000, -25_000);
     }
 }

@@ -2014,7 +2014,91 @@
   this run's own hunks) used specifically because the two edits shared
   one file with genuinely disjoint regions.
 
+  **Sixty-seventh run**: the exact three-attribute gap the sixty-fifth
+  run's own entry named as still open on the same real `poi_pptx2svg.pptx`
+  pangram paragraph its own evidence used — underline (`a:rPr@u`),
+  strikethrough (`a:rPr@strike`), and superscript/subscript
+  (`a:rPr@baseline`) — now all render. `xenon_model::tree::RunProps`
+  already carried full-fidelity `underline`/`strike`/`baseline_pct1000`
+  fields (thirty-first run); `xenon_core::text::ResolvedRunStyle` gained
+  matching `underline`/`strike`/`baseline_shift_pct1000` fields, collapsing
+  the model's own 18-value `UnderlineKind`/3-value `StrikeKind` onto a new,
+  shared, raster-facing `xenon_raster::backend::TextDecoration{None,
+  Single, Double}` enum per App G's own `a:rPr` table row ("17 ECMA styles
+  collapse to {none, single, double}" for `@u`; "single/double rendered"
+  for `@strike`) — `Words` and every other non-`none`/`dbl` named value
+  collapse to `Single`, a documented, narrower scope than ECMA's own
+  "underline words only, not the spaces between" semantics for that one
+  value. `GlyphRunPaint` gained `underline`/`strike`/
+  `baseline_shift_pct1000` fields; `xenon_raster::render::paint_glyph_run`
+  paints underline/strike as plain rects positioned from the bundled
+  font's own **real** `post`/`OS/2`-table metrics (`crate::glyph::
+  decoration_metrics`, skrifa's own `Metrics::underline`/`::strikeout`,
+  already scaled to each run's own `ppem` the identical way outline scaling
+  already is) — `spec05.tex`'s own normative instruction for this pair
+  ("underline/strike are layout-emitted rects, thickness/position from
+  post tables") honestly noted as read at this crate's one existing
+  font-bytes call site rather than a separate `xenon-layout` stage, since
+  this engine's actual text pipeline already diverges from that spec
+  text's idealized layout/raster split (neither `xenon-layout` nor
+  `xenon-core` touches font bytes anywhere in it today). `TextDecoration::
+  Double` paints a second rect `DOUBLE_DECORATION_OFFSET_MULTIPLE` (fixed
+  at `2.0`) stroke-thicknesses further from the baseline in the same
+  direction the metric's own sign already puts the first line — an
+  engine policy constant, same posture `FAUX_BOLD_WIDTH_RATIO`/the fixed
+  8.0 miter limit/`FAUX_ITALIC_SKEW_KX` already establish, since neither
+  `spec05.tex` nor App G pins exact double-decoration geometry. Baseline
+  shift is `(baseline_pct1000 / 100_000) * this_runs_own_ppem` applied
+  **only** to that run's own glyphs/decorations, never propagated as the
+  next same-line run's own shared baseline (proven by a dedicated test
+  mirroring the sixty-fifth run's own shared-baseline-across-differently-
+  sized-runs test, but for baseline shift instead of size) — a real,
+  honestly-scoped gap left open: no font-size auto-shrink is applied for
+  super/subscript (real PowerPoint's own UI convenience default; neither
+  ECMA's `@baseline` attribute nor any spec text in this repo pins a scale
+  factor, so none is invented here). 21 new tests (10 in `xenon-raster`,
+  including three red-then-green-verified by temporarily reverting the
+  fix in place: the shared-baseline-non-propagation rule, the per-run
+  underline-span-scoping rule, and the double-decoration two-band rule;
+  9 in `xenon-core`'s lib; 2 real-file tests in `render_e2e.rs` against
+  `poi_pptx2svg.pptx`, one asserting the exact resolved attributes,
+  one proving real ink through the actual `render_slide_png_with_theme`
+  entry point) — `cargo test --workspace`: **631 passed / 0 failed**,
+  up from a freshly re-measured **610 passed / 0 failed** baseline at
+  unchanged `HEAD` (`c2171c8`) before any edit (summed from every
+  per-crate `test result:` line, cross-checked against the raw `FAILED`
+  count of zero, both independently re-run twice more after `cargo fmt`
+  normalized four files, still 631/0 both times). `cargo fmt --check`/
+  `cargo clippy --workspace --all-targets -- -D warnings` both clean;
+  `layer_check.rs`'s `layer_dag_matches_arch_req_1` still green. Real CLI
+  pixel evidence, not just synthetic tests: `cargo run -p xenon-cli --
+  render Test_Examples/pptx/poi_pptx2svg.pptx --slide 1 --scale 3.0 -o
+  ...png` produces a PNG where "over" is cleanly underlined (and only
+  "over" — the underline does not bleed into the surrounding spaces or
+  "a lazy "), "a lazy " carries both an underline **and** a strikethrough
+  together, "jumped" sits visibly raised above the line's own baseline,
+  and "dog" sits visibly lower — a throwaway pixel probe (not committed,
+  deleted after use) measured "over"'s own bottommost ink row at device
+  y=967 versus "dog"'s own bottommost ink row at y=998 (31px lower, at
+  scale 3.0 — the same direction and rough order of magnitude the -25%
+  `baseline_pct1000` predicts), confirming the visual read wasn't just
+  eyeballing. No concurrent instance was found this run: `git log`/`git
+  status` showed an unchanged, clean `HEAD` at `c2171c8` both before this
+  run's first edit and again just before its own commit. Still open:
+  JPEG image decode (PNG-only remains SPEC-17 MEDIA-REQ-1's current
+  state), the full typed `Presentation`/`Slide` object graph, and
+  arena-backed `ShapeTree` (DM-REQ-20 components (a)/(b)) — all
+  re-considered as this run's own candidate list and set aside in favor
+  of this smaller, more concretely-scoped real gap; see `## Next` below.
+
 ## In flight
+- **Sixty-seventh run — nothing to report.** `git log`/`git status`
+  before this run's first edit and again immediately before its own
+  commit both showed the identical, unchanged, clean `HEAD` (`c2171c8`,
+  the sixty-fifth run's own commit) — no concurrent instance touched any
+  file this run worked in (`crates/xenon-core/src/{text,render}.rs`,
+  `crates/xenon-core/tests/render_e2e.rs`, `crates/xenon-raster/src/
+  {backend,glyph,render}.rs`) at any point during this run's own session.
 - **Sixty-fifth run — a live collision discovered mid-reconciliation via
   a failed `git stash pop`, polled to stability, verified sound, then
   merged back in with a 3-way `git merge-file`, not a blind revert or a
@@ -2905,6 +2989,150 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-30 sixty-seventh run — underline/
+## strikethrough/superscript-subscript rendering, closing the exact
+## three-attribute gap the sixty-fifth run's own entry named as still
+## open on the same real `poi_pptx2svg.pptx` pangram; zero concurrency
+## this run, HEAD unchanged throughout)
+- **`xenon_raster::backend`** (`crates/xenon-raster/src/backend.rs`): new
+  `TextDecoration{None,Single,Double}` enum (App G's own "17 ECMA styles
+  collapse to {none, single, double}" collapse, shared between underline
+  and strike); `GlyphRunPaint` gained `underline: TextDecoration`,
+  `strike: TextDecoration`, `baseline_shift_pct1000: i32` fields.
+- **`xenon_raster::glyph`** (`crates/xenon-raster/src/glyph.rs`): new
+  `decoration_metrics(font_bytes, ppem) -> Option<TextDecorationMetrics>`,
+  reading skrifa's own `Metrics::underline`/`::strikeout` (real `post`/
+  `OS/2`-table `offset`/`thickness` pairs, already ppem-scaled) — `spec05.
+  tex`'s own "thickness/position from post tables" instruction for this
+  pair, honestly noted as read at this crate's one existing font-bytes
+  call site rather than a separate `xenon-layout` stage (this engine's
+  actual text pipeline already doesn't match that spec text's idealized
+  layout/raster split — see the module's own doc comment). 4 new tests,
+  including one proving linear ppem-scaling by direct re-measurement
+  (`decoration_metrics_scales_linearly_with_ppem`), same "recompute, don't
+  assume the API scales" posture `glyph_path_at_scales_outline_width_
+  proportionally_to_ppem` already established.
+- **`xenon_raster::render`** (`crates/xenon-raster/src/render.rs`):
+  `paint_glyph_run` now (1) computes a per-run `glyph_baseline_y =
+  baseline_y - (baseline_shift_pct1000/100_000)*ppem` and paints that
+  run's own glyphs against it instead of the shared `baseline_y`, while
+  still *returning* the unshifted `baseline_y` so a later same-line run
+  never inherits an earlier run's own superscript/subscript shift; (2)
+  after painting a run's glyphs, paints its own `underline`/`strike` as
+  plain `RectPath` fills (`RasterBackend::fill_path`, this crate's first
+  real caller of that pre-existing-but-previously-unused trait method)
+  spanning exactly that run's own pen range (`run_start_x` to its own
+  final pen position, not the whole line) at `crate::glyph::
+  decoration_metrics`'s real offset/thickness, floor-clamped to
+  `MIN_DECORATION_THICKNESS_PX` (1.0px, a defensive REL-REQ-5 guard, never
+  expected to bind on the real bundled font); `TextDecoration::Double`
+  paints a second identical rect `DOUBLE_DECORATION_OFFSET_MULTIPLE`
+  (fixed at `2.0`) thicknesses further from the baseline in the same
+  direction the metric's own sign already puts the first line — a fixed
+  engine policy constant, neither `spec05.tex` nor App G pinning exact
+  double-decoration geometry. 10 new tests, three independently
+  red-then-green verified by temporarily reverting the fix in place and
+  confirming a real failure before restoring: `glyph_run_baseline_shift_
+  never_becomes_the_next_same_line_runs_shared_baseline` (returning the
+  shifted baseline instead of the real one), `glyph_run_underline_only_
+  spans_this_runs_own_glyphs_not_a_neighboring_run_sharing_the_line`
+  (painting from the shape's own left corner instead of this run's own
+  start), and `glyph_run_double_underline_paints_two_separate_bands_a_
+  single_underline_does_not` (disabling the second rect). The other
+  seven (ink-count/direction discriminating tests for plain underline,
+  strike, and superscript/subscript direction) were not separately
+  reverted — the same "more ink than the identical run without it"/
+  "moves strictly up or down" posture the sixty-fourth/sixty-fifth runs'
+  own bold/italic tests already used without individual reversion.
+- **`xenon_core::text`** (`crates/xenon-core/src/text.rs`):
+  `ResolvedRunStyle` gained `underline`/`strike`/`baseline_shift_pct1000`
+  fields, resolved directly from `RunProps::{underline,strike,
+  baseline_pct1000}` (already fully modeled since the thirty-first run);
+  new `underline_decoration`/`strike_decoration` functions do the
+  model-enum-to-`TextDecoration` collapse (`UnderlineKind::Words` and
+  every other non-`None`/non-`Double` named value collapse to `Single` —
+  a documented, narrower scope than ECMA's own "underline words only, not
+  the spaces between" semantics for `Words` specifically). 9 new tests,
+  including one exhaustively enumerating all 16 non-`None`/non-`Double`
+  `UnderlineKind` variants to prove every one collapses to `Single`, not
+  just a couple of examples.
+- **`xenon_core::render`** (`crates/xenon-core/src/render.rs`):
+  `text_run_to_glyph_run` threads the three new `ResolvedRunStyle` fields
+  onto `GlyphRunPaint` the identical way it already threaded bold/italic
+  (falls back to `TextDecoration::None`/`TextDecoration::None`/`0` on no
+  matching style entry, same REL-REQ-5-disciplined posture). 3 new tests
+  mirroring the pre-existing bold/italic join tests exactly (defaults
+  with no styles at all; a matching entry threads through; a different
+  `run_index` of the same paragraph does not leak its own decoration).
+- **`render_e2e.rs`** (`crates/xenon-core/tests/render_e2e.rs`): two new
+  real-file tests against `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's
+  pangram paragraph (the exact fixture/paragraph the sixty-fifth run's own
+  evidence used) — hand-verified directly against the raw XML: "over"
+  (`u="sng"`, no `strike`), "a lazy " (`b="1" i="1" u="sng"
+  strike="sngStrike"`), "jumped" (`baseline="30000"`, superscript), "dog"
+  (`baseline="-25000"`, subscript), run indices 10/12/8/13 respectively
+  within `paragraph_index` 3 of "Content Placeholder 4" (`p:cNvPr id="5"`).
+  `real_world_poi_pptx2svg_slide1_pangram_detects_underline_strike_and_
+  baseline_shift` asserts `resolve_slide_run_styles`'s exact resolved
+  values for all four; `real_world_poi_pptx2svg_slide1_underline_and_
+  strike_paint_more_ink_than_forced_off` proves real ink through the
+  actual `render_slide_png_with_theme` entry point (same "as-authored vs.
+  forced-off, more ink, byte-identical to the real production path"
+  methodology the bold/italic real-file tests already established) — both
+  ran for real on this machine (no `SKIPPED:` line printed with
+  `--nocapture`), independently red-then-green verified by temporarily
+  forcing `resolve_shape_run_styles`'s underline/strike computation to
+  `TextDecoration::None` in place (both tests failed with the exact
+  expected messages) before restoring.
+- **Real CLI pixel evidence** (not just synthetic/unit tests): `cargo run
+  -p xenon-cli -- render Test_Examples/pptx/poi_pptx2svg.pptx --slide 1
+  --scale 3.0 -o <path>.png`, inspected directly (full-slide view, then
+  progressively tighter crops with a reference gridline overlay via a
+  throwaway .NET/PowerShell crop script, and a throwaway `xenon-raster`
+  example probing exact bottommost-ink rows by column range — neither
+  crop script nor probe example committed, both deleted after use): "over"
+  renders with a single clean underline that starts and stops exactly at
+  its own glyphs (the surrounding spaces and "a lazy " stay un-underlined);
+  "a lazy " renders with both an underline and a strikethrough together;
+  "jumped" renders visibly raised well above the line's own shared
+  baseline; "dog" renders visibly lower than "over"'s own baseline — the
+  probe measured "over"'s own bottommost ink at device row 967 versus
+  "dog"'s own bottommost ink at row 998 (31px lower at render scale 3.0),
+  the same direction and roughly the right order of magnitude the real
+  authored `-25000` (`-25%`) `baseline_pct1000` predicts.
+- `cargo test --workspace`: **631 passed / 0 failed** (summed from every
+  per-crate `test result:` line this run actually executed, cross-checked
+  against a zero `FAILED` count, independently re-run three times —
+  before `cargo fmt`, after `cargo fmt` reformatted four of this run's own
+  files, and once more after a clippy-driven doc-comment rewrap — all
+  three runs agreeing at 631/0), measured against a freshly re-verified
+  **610 passed / 0 failed** baseline at unchanged `HEAD` (`c2171c8`)
+  before this run's first edit. `cargo fmt --check`/`cargo clippy
+  --workspace --all-targets -- -D warnings` both clean; `layer_check.rs`'s
+  `layer_dag_matches_arch_req_1` still green.
+- **Honestly still open**: no font-size auto-shrink for super/subscript
+  (real PowerPoint's own UI convenience default, not part of ECMA's
+  `@baseline` semantics itself and not pinned by any spec text in this
+  repo — not invented here); `TextDecoration::Double`'s exact geometry is
+  this engine's own fixed policy constant, not a spec-pinned value (no
+  real file in the corpus authors `u="dbl"`/`strike="dblStrike"` either —
+  a real scan this run actually ran (all 135 `Test_Examples/pptx` files'
+  every `ppt/slides/slideN.xml` part via a throwaway PowerShell `ZipFile`
+  script; 134 opened as valid ZIP archives, `poi_Divino_Revelado.pptx`
+  failed to open at all and was skipped, not counted as a zero-hit
+  success) found zero occurrences of either — its own committed coverage
+  is therefore the synthetic raster-level test only, same honest posture
+  several earlier gaps in this file used for real-corpus-absent cases);
+  `UnderlineKind::Words`'s "underline words only, not the spaces between"
+  ECMA semantics are not distinguished from a plain continuous underline.
+  JPEG image decode, the full typed `Presentation`/`Slide` object graph,
+  and arena-backed `ShapeTree` were all considered as this run's own
+  candidate list (per this iteration's own briefing) and set aside in
+  favor of this smaller, more concretely-scoped, already-partially-modeled
+  gap — see `## Next` below for how each is left.
+- REQ: SPEC-01 §16 (`a:rPr@u`/`@strike`/`@baseline`), SPEC-04 LR-A3,
+  SPEC-05 (glyph-run text-decoration rects), SPEC-16 FONT-REQ-1/2.
 
 ## Done (this iteration, 2026-07-30 sixty-fifth run — real per-run (not
 ## per-paragraph-first-run) text size/color/bold/italic resolution,
@@ -10635,7 +10863,29 @@ real-file-proven, via the CLI render above.
      via real-file CLI evidence and fixed the same run). Underline/
      strikethrough/superscript-subscript baseline shift remain open, real
      attributes on the same real fixture this run's own evidence used —
-     a natural next slice.
+     a natural next slice. **Landed, sixty-seventh run**: all three now
+     render (`xenon_raster::backend::TextDecoration`, `crate::glyph::
+     decoration_metrics` reading the bundled font's real `post`/`OS/2`
+     metrics, `paint_glyph_run`'s per-run baseline-shift + underline/
+     strike rect painting, `xenon_core::text::{underline_decoration,
+     strike_decoration}`) — proven on the exact same `poi_pptx2svg.pptx`
+     pangram real-file evidence the sixty-fifth run's own entry used, plus
+     21 new committed tests (see that run's own `## Done` entry for the
+     full breakdown). Still open, narrower scope than real PowerPoint's
+     own behavior: no font-size auto-shrink for super/subscript (ECMA's
+     own `@baseline` attribute carries no size-scale semantics, and no
+     spec text in this repo pins one); `TextDecoration::Double`'s exact
+     two-line geometry is this engine's own fixed policy constant, not
+     spec-pinned (App G/spec05.tex only ever say "single/double
+     rendered"), and a fresh corpus scan this run actually ran (all 135
+     `Test_Examples/pptx` files' every `ppt/slides/slideN.xml` part, via a
+     small throwaway PowerShell `ZipFile` scan, not assumed — 134 opened
+     as valid ZIP archives, `poi_Divino_Revelado.pptx` failed with "End of
+     Central Directory record could not be found" and was skipped, not
+     silently counted as a zero-hit success) found **zero** occurrences of
+     `u="dbl"` or `strike="dblStrike"` — so that geometry's only committed
+     coverage is a synthetic `xenon-raster` test, same honest posture
+     several earlier real-corpus-absent gaps in this list used.
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16) —
    **`a:rPr`'s scalar-attribute subset landed, thirty-first run**

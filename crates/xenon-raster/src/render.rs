@@ -13,7 +13,8 @@ use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    GlyphRunPaint, LinearGradient, QuadPath, RasterBackend, Rgba8, StrokeStyle, TinySkiaBackend,
+    GlyphRunPaint, LinearGradient, QuadPath, RasterBackend, RectPath, Rgba8, StrokeStyle,
+    TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -698,6 +699,36 @@ fn render_scene_png_core(
 /// cumulative height tracking" simplification above is therefore now
 /// precisely "each line's own **first run's** em."
 ///
+/// **Superscript/subscript** (`GlyphRunPaint::baseline_shift_pct1000`,
+/// `a:rPr@baseline`, App G: "super/subscript percent offset + documented
+/// scale"): this run's own glyphs (and its own underline/strike rects,
+/// below) paint against `glyph_baseline_y = baseline_y - (pct1000 /
+/// 100_000) * ppem` — a fraction of *this run's own* resolved em, positive
+/// pct1000 (superscript) subtracting to move up (smaller device y),
+/// negative (subscript) adding to move down — **not** against the shared
+/// `baseline_y` directly. Crucially, this function still *returns* the
+/// unshifted `baseline_y`, not `glyph_baseline_y`: the shift is this run's
+/// own private paint offset, never propagated as the next same-line run's
+/// own `shared_baseline_y` — a superscripted footnote marker mid-sentence
+/// must not drag every later run on that same line upward with it. No
+/// font-size scale is applied for super/subscript — ECMA's `@baseline`
+/// attribute itself carries no size-scale semantics, and no spec text in
+/// this repo pins one (unlike real PowerPoint's own UI, which usually also
+/// shrinks the font as a separate, additional convenience default);
+/// documented as this function's own narrower, honest scope.
+///
+/// **Underline/strikethrough** (`GlyphRunPaint::underline`/`::strike`,
+/// `a:rPr@u`/`@strike`): painted as plain rects, positioned/sized from the
+/// bundled font's own real `post`/`OS/2`-table metrics
+/// (`crate::glyph::decoration_metrics`, read once per run at this run's
+/// own `ppem` — `spec05.tex`'s own "thickness/position from post tables"
+/// instruction) spanning exactly this run's own glyphs (`run_start_x` to
+/// this run's own final pen position, not the whole line) at
+/// `glyph_baseline_y` — so a super/subscripted run's decoration rides
+/// along with its shifted glyphs, not the line's own unshifted baseline.
+/// See [`paint_text_decoration`]'s own doc comment for the exact
+/// single/double rect geometry.
+///
 /// Returns `(this run's own final pen position, the baseline_y actually
 /// used)` so a caller can chain both into the next same-line run's own
 /// `start_pen_x`/`shared_baseline_y`.
@@ -734,7 +765,15 @@ fn paint_glyph_run(
         let line_number = run.line_index.saturating_add(1) as f32;
         origin_y + line_number * ppem
     });
-    let mut pen_x = start_pen_x.unwrap_or(origin_x);
+    // This run's own private vertical paint offset (superscript/subscript)
+    // -- applied to glyphs/decorations below, never to the `baseline_y`
+    // this function ultimately returns (see this function's own doc
+    // comment's "Superscript/subscript" section for why).
+    #[allow(clippy::cast_precision_loss)]
+    let baseline_shift_px = (run.baseline_shift_pct1000 as f32 / 100_000.0) * ppem;
+    let glyph_baseline_y = baseline_y - baseline_shift_px;
+    let run_start_x = start_pen_x.unwrap_or(origin_x);
+    let mut pen_x = run_start_x;
     for glyph in &run.glyphs {
         #[allow(clippy::cast_precision_loss)]
         let x_offset_px = emu_to_px_scaled(glyph.x_offset, scale_fx) as f32;
@@ -746,7 +785,7 @@ fn paint_glyph_run(
                 glyph_id,
                 ppem,
                 pen_x + x_offset_px,
-                baseline_y - y_offset_px,
+                glyph_baseline_y - y_offset_px,
                 run.italic,
             ) {
                 backend.fill_glyph_path(&path, run.color, bold_stroke_width_px);
@@ -756,7 +795,112 @@ fn paint_glyph_run(
         let x_advance_px = emu_to_px_scaled(glyph.x_advance, scale_fx) as f32;
         pen_x += x_advance_px;
     }
+    if run.underline != TextDecoration::None || run.strike != TextDecoration::None {
+        if let Some(metrics) = crate::glyph::decoration_metrics(font_bytes, ppem) {
+            paint_text_decoration(
+                backend,
+                run.underline,
+                run_start_x,
+                pen_x,
+                glyph_baseline_y,
+                metrics.underline_offset,
+                metrics.underline_thickness,
+                run.color,
+            );
+            paint_text_decoration(
+                backend,
+                run.strike,
+                run_start_x,
+                pen_x,
+                glyph_baseline_y,
+                metrics.strikeout_offset,
+                metrics.strikeout_thickness,
+                run.color,
+            );
+        }
+    }
     (pen_x, baseline_y)
+}
+
+/// Minimum decoration stroke thickness, device px — guards against a
+/// degenerate/synthetic font whose `post`/`OS/2` tables report `0.0` (or a
+/// sub-pixel value that would anti-alias away to nothing). Every real
+/// bundled font this engine ships (Carlito) reports a real positive
+/// thickness at any ordinary text size, so this floor is a defensive
+/// REL-REQ-5 guard, not a value this engine's own real rendering path is
+/// ever expected to actually hit.
+const MIN_DECORATION_THICKNESS_PX: f32 = 1.0;
+
+/// Fixed engine policy for [`TextDecoration::Double`]'s second line: how
+/// far past the first line's own resolved offset the second line sits, in
+/// multiples of the (floor-clamped) stroke thickness. `2.0` means the two
+/// lines' own top edges sit `2 * thickness` apart — since each line is
+/// itself `thickness` tall, that leaves exactly one more `thickness`-wide
+/// gap between the trailing edge of line 1 and the leading edge of line 2
+/// (a "line, gap, line" pattern where all three bands are the same
+/// width). Neither `spec05.tex` nor App G pins exact double-decoration
+/// geometry (both only ever say "single/double rendered") — this is this
+/// engine's own fixed policy constant, the same "engine policy, not a
+/// per-shape/spec-derived value" posture `FAUX_BOLD_WIDTH_RATIO`/
+/// `crate::backend::sk_stroke`'s fixed miter limit/`crate::glyph::
+/// FAUX_ITALIC_SKEW_KX` already establish for their own fixed numbers.
+const DOUBLE_DECORATION_OFFSET_MULTIPLE: f32 = 2.0;
+
+/// Paint one underline/strikethrough decoration as a plain axis-aligned
+/// rect (`spec05.tex`: "rasterized as ordinary fills — the renderer has no
+/// text decorations of its own") spanning `[x_start, x_end)` at a y
+/// position of `baseline_y` minus `offset` (font convention: positive
+/// `offset` = above the baseline, negative = below — see
+/// [`crate::glyph::TextDecorationMetrics`]'s own doc comment), `thickness`
+/// tall (floor-clamped to [`MIN_DECORATION_THICKNESS_PX`]).
+/// [`TextDecoration::None`] or a degenerate/empty span (`x_end <= x_start`
+/// — an empty-text run, or an out-of-range origin already handled by this
+/// function's only caller) paints nothing. [`TextDecoration::Double`]
+/// additionally paints a second, identically sized rect
+/// [`DOUBLE_DECORATION_OFFSET_MULTIPLE`] thicknesses further from the
+/// baseline **in the same direction the first line's own `offset` sign
+/// already puts it** (underline's offset is conventionally negative, so
+/// the second line sits further *below*; strikeout's is conventionally
+/// positive, so it sits further *above*) — one formula, no
+/// per-decoration-kind branch needed.
+#[allow(clippy::too_many_arguments)]
+fn paint_text_decoration(
+    backend: &mut TinySkiaBackend,
+    style: TextDecoration,
+    x_start: f32,
+    x_end: f32,
+    baseline_y: f32,
+    offset: f32,
+    thickness: f32,
+    color: Rgba8,
+) {
+    if style == TextDecoration::None || x_end <= x_start {
+        return;
+    }
+    let w = x_end - x_start;
+    let h = thickness.max(MIN_DECORATION_THICKNESS_PX);
+    backend.fill_path(
+        &RectPath {
+            x: x_start,
+            y: baseline_y - offset,
+            w,
+            h,
+        },
+        color,
+    );
+    if style == TextDecoration::Double {
+        let sign = if offset >= 0.0 { 1.0 } else { -1.0 };
+        let offset2 = offset + sign * DOUBLE_DECORATION_OFFSET_MULTIPLE * h;
+        backend.fill_path(
+            &RectPath {
+                x: x_start,
+                y: baseline_y - offset2,
+                w,
+                h,
+            },
+            color,
+        );
+    }
 }
 
 /// Faux-bold stroke width, as a fraction of the run's own resolved
@@ -1328,6 +1472,9 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
             glyphs: vec![glyph],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -1417,6 +1564,9 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
             glyphs: vec![glyph],
         };
         let render_with_line = |line_index: u32| {
@@ -1504,6 +1654,9 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
             glyphs: vec![glyph],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -1607,6 +1760,9 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
             glyphs: vec![glyph],
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
@@ -1676,6 +1832,9 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
             glyphs: vec![glyph],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -1766,6 +1925,9 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
             glyphs: vec![glyph],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -1875,6 +2037,9 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
             glyphs: vec![glyph_at(small_sz_centipt)],
         };
         let large_run = GlyphRunPaint {
@@ -1883,6 +2048,9 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
             glyphs: vec![glyph_at(large_sz_centipt)],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -1983,6 +2151,9 @@ mod tests {
             color: Rgba8::BLACK,
             bold,
             italic: false,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
             glyphs: vec![glyph],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -2059,6 +2230,9 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
             glyphs: vec![glyph],
         };
         let render_with = |italic: bool| {
@@ -2141,6 +2315,587 @@ mod tests {
              right of its own bottom (a real 12deg-shear discriminating amount, \
              not an off-by-one from anti-aliasing): top_x={italic_top_x} \
              bottom_x={italic_bottom_x}"
+        );
+    }
+
+    /// The whole-pipeline discriminating test for underline
+    /// (`a:rPr@u`, `docs/PROGRESS.md`'s sixty-fifth-run "not done" note,
+    /// now closed): [`GlyphRunPaint::underline`] reaching the real public
+    /// entry point must paint strictly more ink than the identical run
+    /// with `underline: TextDecoration::None` — the same "more dark
+    /// pixels" discriminating posture
+    /// `glyph_run_bold_paints_strictly_more_ink_than_the_same_run_without_bold`
+    /// already establishes for its own resolved quantity.
+    #[test]
+    fn glyph_run_underline_paints_strictly_more_ink_than_the_same_run_without_it() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px
+            slide_h_emu: 1_905_000, // 200px
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_with = |underline: TextDecoration| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            underline,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            glyphs: vec![glyph],
+        };
+        let count_dark = |png_bytes: &[u8]| -> usize {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf.chunks_exact(4).filter(|p| p[0] < 255).count()
+        };
+        let render_with = |underline: TextDecoration| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(underline))],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let plain = count_dark(&render_with(TextDecoration::None));
+        let underlined = count_dark(&render_with(TextDecoration::Single));
+        assert!(plain > 0, "sanity: the plain run must paint real ink");
+        assert!(
+            underlined > plain,
+            "GlyphRunPaint::underline (Single) must paint strictly more ink than \
+             the identical run with underline == None: plain={plain} \
+             underlined={underlined}"
+        );
+    }
+
+    /// [`GlyphRunPaint::strike`]'s own sibling of the underline test above
+    /// — same discriminating posture, different resolved field.
+    #[test]
+    fn glyph_run_strike_paints_strictly_more_ink_than_the_same_run_without_it() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px
+            slide_h_emu: 1_905_000, // 200px
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_with = |strike: TextDecoration| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            underline: TextDecoration::None,
+            strike,
+            baseline_shift_pct1000: 0,
+            glyphs: vec![glyph],
+        };
+        let count_dark = |png_bytes: &[u8]| -> usize {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf.chunks_exact(4).filter(|p| p[0] < 255).count()
+        };
+        let render_with = |strike: TextDecoration| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(strike))],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let plain = count_dark(&render_with(TextDecoration::None));
+        let struck = count_dark(&render_with(TextDecoration::Single));
+        assert!(plain > 0, "sanity: the plain run must paint real ink");
+        assert!(
+            struck > plain,
+            "GlyphRunPaint::strike (Single) must paint strictly more ink than the \
+             identical run with strike == None: plain={plain} struck={struck}"
+        );
+    }
+
+    /// [`TextDecoration::Double`] must paint genuinely **two** separate
+    /// horizontal bands (with a real light gap row between them), not just
+    /// "a thicker single line" — the one property that actually
+    /// discriminates it from [`TextDecoration::Single`]. Uses a large
+    /// `ppem` (240pt) so the real font-derived gap
+    /// (`DOUBLE_DECORATION_OFFSET_MULTIPLE` times the real, non-trivial
+    /// Ahem underline thickness) spans several whole device px, robust to
+    /// anti-aliasing at each band's own edge.
+    #[test]
+    fn glyph_run_double_underline_paints_two_separate_bands_a_single_underline_does_not() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 4_762_500, // 500px
+            slide_h_emu: 4_286_250, // 450px -- tall enough for the shifted-down bands
+            shapes: vec![shape("a#1", (0, 0), (4_762_500, 4_286_250))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 24_000i32; // 240pt -- ppem == 320px exactly at scale 1.0
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_with = |underline: TextDecoration| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            underline,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            glyphs: vec![glyph],
+        };
+        let render_with = |underline: TextDecoration| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(underline))],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        fn decode(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            (info.width, info.height, buf)
+        }
+        fn row_has_interior_ink(width: u32, y: u32, buf: &[u8]) -> bool {
+            (1..width.saturating_sub(1)).any(|x| {
+                let i = ((y * width + x) * 4) as usize;
+                buf[i] < 200
+            })
+        }
+        fn bottommost_interior_dark_row(width: u32, height: u32, buf: &[u8]) -> Option<u32> {
+            (1..height.saturating_sub(1))
+                .rev()
+                .find(|&y| row_has_interior_ink(width, y, buf))
+        }
+        // Count maximal contiguous runs of `true` in a bool sequence — the
+        // number of visually separate dark bands.
+        fn count_true_bands(rows: &[bool]) -> usize {
+            let mut count = 0;
+            let mut prev = false;
+            for &r in rows {
+                if r && !prev {
+                    count += 1;
+                }
+                prev = r;
+            }
+            count
+        }
+
+        // The glyph-only baseline (no decoration at all) establishes where
+        // the glyph body's own ink ends -- everything strictly below that
+        // row is decoration-only ink, never glyph-body ink.
+        let (gw, gh, glyph_only_buf) = decode(&render_with(TextDecoration::None));
+        let glyph_bottom = bottommost_interior_dark_row(gw, gh, &glyph_only_buf)
+            .expect("the plain glyph must paint something on its own");
+
+        let (sw, sh, single_buf) = decode(&render_with(TextDecoration::Single));
+        let single_rows_below: Vec<bool> = (glyph_bottom + 1..sh.saturating_sub(1))
+            .map(|y| row_has_interior_ink(sw, y, &single_buf))
+            .collect();
+        assert_eq!(
+            count_true_bands(&single_rows_below),
+            1,
+            "a single underline must paint exactly one contiguous band below \
+             the glyph body, got row pattern {single_rows_below:?}"
+        );
+
+        let (dw, dh, double_buf) = decode(&render_with(TextDecoration::Double));
+        let double_rows_below: Vec<bool> = (glyph_bottom + 1..dh.saturating_sub(1))
+            .map(|y| row_has_interior_ink(dw, y, &double_buf))
+            .collect();
+        assert_eq!(
+            count_true_bands(&double_rows_below),
+            2,
+            "a double underline must paint exactly two separate bands (with a \
+             real light gap row between them) below the glyph body, not one \
+             thicker band, got row pattern {double_rows_below:?}"
+        );
+    }
+
+    /// A run's own underline must span **only that run's own glyphs** —
+    /// not bleed into a different run continuing the same
+    /// `line_index`/pen position (real-file fidelity: `Test_Examples/
+    /// pptx/poi_pptx2svg.pptx` slide1's pangram authors `u="sng"` on the
+    /// single word "over", not the whole line). Two runs share one line:
+    /// the first has no underline, the second (continuing the first's own
+    /// ending pen position) does — the underline's own row must have ink
+    /// only under the second run's own columns, never the first's.
+    #[test]
+    fn glyph_run_underline_only_spans_this_runs_own_glyphs_not_a_neighboring_run_sharing_the_line()
+    {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 3_810_000, // 400px
+            slide_h_emu: 1_905_000, // 200px
+            shapes: vec![shape("a#1", (0, 0), (3_810_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_with = |underline: TextDecoration| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            underline,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            glyphs: vec![glyph],
+        };
+        let no_underline = run_with(TextDecoration::None);
+        let underlined = run_with(TextDecoration::Single);
+
+        // Ground truth: the underlined run painted ALONE (at pen start 0)
+        // establishes the underline's own row and its own column span.
+        let alone_png = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[],
+            &[(id, underlined.clone())], font_test_data::AHEM,
+        ).expect("renders");
+        fn decode(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            (info.width, info.height, buf)
+        }
+        fn bottommost_interior_dark_row(width: u32, height: u32, buf: &[u8]) -> Option<u32> {
+            (1..height.saturating_sub(1)).rev().find(|&y| {
+                (1..width.saturating_sub(1)).any(|x| {
+                    let i = ((y * width + x) * 4) as usize;
+                    buf[i] < 200
+                })
+            })
+        }
+        let (aw, ah, alone_buf) = decode(&alone_png);
+        // A row strictly below the glyph body painted alone, without any
+        // decoration, tells us where the glyph body's own ink ends.
+        let (_, _, glyph_only_buf) = decode(
+            &render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[],
+                &[(id, no_underline.clone())], font_test_data::AHEM,
+            ).expect("renders"),
+        );
+        let glyph_bottom = bottommost_interior_dark_row(aw, ah, &glyph_only_buf)
+            .expect("the plain glyph must paint something on its own");
+        let underline_row = bottommost_interior_dark_row(aw, ah, &alone_buf)
+            .expect("the underlined run must paint something below its own glyph");
+        assert!(
+            underline_row > glyph_bottom,
+            "sanity: the underline's own row must sit below the glyph body"
+        );
+
+        // The real subject: run 0 (no underline) then run 1 (underlined),
+        // continuing one pen position on the same line_index.
+        let combined = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[],
+            &[(id, no_underline), (id, underlined)], font_test_data::AHEM,
+        ).expect("renders");
+        let (cw, _, combined_buf) = decode(&combined);
+        let run0_advance_px = emu_to_px_scaled(glyph.x_advance, SCALE_FX_ONE);
+        let run1_start_col = u32::try_from(run0_advance_px).unwrap_or(0);
+
+        let row_has_ink_in = |buf: &[u8], width: u32, y: u32, x_start: u32, x_end: u32| -> bool {
+            (x_start.max(1)..x_end.min(width.saturating_sub(1))).any(|x| {
+                let i = ((y * width + x) * 4) as usize;
+                buf[i] < 200
+            })
+        };
+        assert!(
+            !row_has_ink_in(&combined_buf, cw, underline_row, 0, run1_start_col),
+            "the underline's own row must have NO ink under run 0's own columns \
+             (0..{run1_start_col}) -- run 0 was never underlined"
+        );
+        assert!(
+            row_has_ink_in(&combined_buf, cw, underline_row, run1_start_col, cw),
+            "the underline's own row must still have real ink under run 1's own \
+             columns ({run1_start_col}..{cw}) -- run 1 WAS underlined"
+        );
+    }
+
+    /// [`GlyphRunPaint::baseline_shift_pct1000`] (`a:rPr@baseline`,
+    /// superscript/subscript): a positive value must move the glyph's own
+    /// ink strictly **up** (smaller device y) and a negative value
+    /// strictly **down**, relative to the identical run with no shift —
+    /// the directional half of App G's "super/subscript percent offset"
+    /// row.
+    #[test]
+    fn glyph_run_positive_baseline_shift_moves_the_glyph_up_negative_moves_it_down() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px
+            slide_h_emu: 2_857_500, // 300px -- tall enough for either shift direction
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 2_857_500))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_with = |baseline_shift_pct1000: i32| GlyphRunPaint {
+            line_index: 1, // away from row 0 so a downward (subscript) shift has room too
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000,
+            glyphs: vec![glyph],
+        };
+        let render_with = |baseline_shift_pct1000: i32| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(baseline_shift_pct1000))],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        fn decode(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            (info.width, info.height, buf)
+        }
+        fn topmost_interior_dark_row(width: u32, height: u32, buf: &[u8]) -> Option<u32> {
+            (1..height.saturating_sub(1)).find(|&y| {
+                (1..width.saturating_sub(1)).any(|x| {
+                    let i = ((y * width + x) * 4) as usize;
+                    buf[i] < 200
+                })
+            })
+        }
+        let (pw, ph, plain_buf) = decode(&render_with(0));
+        let plain_top = topmost_interior_dark_row(pw, ph, &plain_buf)
+            .expect("the plain glyph must paint something");
+        let (sw, sh, super_buf) = decode(&render_with(50_000)); // +50%
+        let super_top = topmost_interior_dark_row(sw, sh, &super_buf)
+            .expect("the superscripted glyph must paint something");
+        let (bw, bh, sub_buf) = decode(&render_with(-50_000)); // -50%
+        let sub_top = topmost_interior_dark_row(bw, bh, &sub_buf)
+            .expect("the subscripted glyph must paint something");
+
+        assert!(
+            super_top < plain_top,
+            "a positive baseline shift (superscript) must move the glyph's own \
+             topmost ink strictly up: plain_top={plain_top} super_top={super_top}"
+        );
+        assert!(
+            sub_top > plain_top,
+            "a negative baseline shift (subscript) must move the glyph's own \
+             topmost ink strictly down: plain_top={plain_top} sub_top={sub_top}"
+        );
+    }
+
+    /// The correctness rule [`paint_glyph_run`]'s own doc comment states
+    /// for superscript/subscript: a run's own baseline shift is a private
+    /// paint offset that must **never** become the next same-line run's
+    /// own `shared_baseline_y` — the identical "ground truth vs combined"
+    /// technique
+    /// `a_larger_second_run_sharing_one_line_shares_the_first_runs_own_baseline_not_its_own`
+    /// already establishes, applied to baseline shift instead of size.
+    #[test]
+    fn glyph_run_baseline_shift_never_becomes_the_next_same_line_runs_shared_baseline() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px
+            slide_h_emu: 2_857_500, // 300px
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 2_857_500))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let plain_run = GlyphRunPaint {
+            line_index: 1,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            glyphs: vec![glyph],
+        };
+        let mut superscripted_run = plain_run.clone();
+        superscripted_run.baseline_shift_pct1000 = 50_000; // +50%, a large, unmissable shift
+
+        let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                entries,
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        fn decode(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            (info.width, info.height, buf)
+        }
+        fn bottommost_interior_dark_row_in_columns(
+            width: u32,
+            height: u32,
+            buf: &[u8],
+            x_start: u32,
+            x_end: u32,
+        ) -> Option<u32> {
+            (1..height.saturating_sub(1)).rev().find(|&y| {
+                (x_start.max(1)..x_end.min(width.saturating_sub(1))).any(|x| {
+                    let i = ((y * width + x) * 4) as usize;
+                    buf[i] < 200
+                })
+            })
+        }
+
+        // Ground truth: the plain (unshifted) run painted alone at
+        // line_index 1 -- its own bottommost row.
+        let (pw, ph, plain_alone_buf) = decode(&render_with(&[(id, plain_run.clone())]));
+        let plain_bottom = bottommost_interior_dark_row_in_columns(pw, ph, &plain_alone_buf, 0, pw)
+            .expect("the plain run must paint something on its own");
+
+        // The real subject: the superscripted run first, then the plain
+        // run second, sharing line_index 1 -- the plain run's own column
+        // range sits to the right of the superscripted glyph's own advance.
+        let super_advance_px = emu_to_px_scaled(glyph.x_advance, SCALE_FX_ONE);
+        let plain_column_start = u32::try_from(super_advance_px).unwrap_or(0);
+        let combined = render_with(&[(id, superscripted_run), (id, plain_run)]);
+        let (cw, ch, combined_buf) = decode(&combined);
+        let plain_bottom_in_combined =
+            bottommost_interior_dark_row_in_columns(cw, ch, &combined_buf, plain_column_start, cw)
+                .expect(
+                "the plain run must still paint something to the right of the superscripted run",
+            );
+
+        assert!(
+            plain_bottom_in_combined.abs_diff(plain_bottom) <= 2,
+            "the plain second run must sit on the LINE's own real (unshifted) \
+             baseline, not the first run's own superscript-shifted baseline: \
+             plain_bottom={plain_bottom} plain_bottom_in_combined={plain_bottom_in_combined}"
         );
     }
 

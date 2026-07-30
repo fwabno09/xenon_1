@@ -134,6 +134,37 @@ pub struct GlyphPath {
     pub commands: Vec<GlyphPathCommand>,
 }
 
+/// `a:rPr@u`/`@strike`'s own raster-facing collapse (App G's own
+/// `a:rPr` table row: "single underline class rendered; 17 ECMA styles
+/// collapse to \{none, single, double\} with per-value diagnostic; full
+/// set preserved" for `@u`; `@strike`'s row: "single/double rendered;
+/// noStrike modeled") — this is the *already-collapsed* three-way answer
+/// this crate paints, not the model's own full-fidelity enum
+/// (`xenon_model::tree::{UnderlineKind,StrikeKind}` keep all 18/3 real
+/// values; `xenon_core::text` is what collapses one onto this type, the
+/// same "model keeps fidelity, this crate paints an already-decided small
+/// enum" split [`LineCap`]/[`LineJoin`]/[`DashPattern`] already establish
+/// for their own ECMA choice groups). Shared between underline and
+/// strikethrough (both [`GlyphRunPaint::underline`] and [`GlyphRunPaint::
+/// strike`] use this one type) since both collapse onto the identical
+/// `{none, single, double}` set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextDecoration {
+    /// `u="none"`/`strike="noStrike"`, or the attribute absent — no line
+    /// painted.
+    #[default]
+    None,
+    /// Every non-`none`, non-`dbl`/`dblStrike` ECMA value (`sng`, `words`,
+    /// `heavy`, `dotted`, `wavy`, … for `@u`; `sngStrike` for `@strike`) —
+    /// App G's own "17 ECMA styles collapse to \{none, single, double\}"
+    /// instruction, applied: one line painted.
+    Single,
+    /// `u="dbl"`/`strike="dblStrike"` — two parallel lines painted (see
+    /// `xenon_raster::render::paint_glyph_run`'s own doc comment for the
+    /// exact fixed spacing policy).
+    Double,
+}
+
 /// One shape's resolved text run, **still in EMU space** (unlike
 /// [`GlyphPath`], which is already device px) — `xenon_core::text::
 /// ResolvedTextRun`'s own posture carried one layer further down: shaped
@@ -197,6 +228,37 @@ pub struct GlyphRunPaint {
     /// glyph in this run before painting; `false` paints unsheared, byte-
     /// identical to this type's pre-faux-style behavior.
     pub italic: bool,
+    /// This run's own resolved `a:rPr@u` (`xenon_core::text::
+    /// ResolvedRunStyle::underline`), already collapsed to [`TextDecoration`]'s
+    /// three-way set. `crate::render::paint_glyph_run` paints this as a
+    /// real rect, positioned/sized from the bundled font's own `post`-table
+    /// metrics (`crate::glyph::decoration_metrics`) — spec05.tex's own
+    /// "layout-emitted rects (thickness/position from post tables)"
+    /// instruction, read at this crate's one metrics-reading call site
+    /// (see that function's own doc comment for why this pipeline's real
+    /// crate boundaries already don't match spec05's idealized layout/
+    /// raster split). [`TextDecoration::None`] paints nothing, byte-
+    /// identical to this type's pre-decoration behavior.
+    pub underline: TextDecoration,
+    /// This run's own resolved `a:rPr@strike` (`xenon_core::text::
+    /// ResolvedRunStyle::strike`), same collapse/paint posture as
+    /// [`Self::underline`] but positioned from the font's own strikeout
+    /// metrics (OS/2 `yStrikeoutPosition`/`ySize`) rather than its
+    /// underline metrics.
+    pub strike: TextDecoration,
+    /// This run's own resolved `a:rPr@baseline` (`xenon_core::text::
+    /// ResolvedRunStyle::baseline_shift_pct1000`, ECMA Pct1000: positive =
+    /// superscript, negative = subscript, `0` = no shift). Shifts only
+    /// *this run's own* glyphs (and its own underline/strike rects, which
+    /// ride along with the shifted glyphs) vertically off the line's
+    /// shared baseline — it never becomes the new shared baseline a later
+    /// same-line run continues from (`paint_glyph_run`'s own doc comment
+    /// has the exact rule): a superscripted footnote marker mid-sentence
+    /// must not drag the rest of that sentence upward with it. No font-
+    /// size scale is applied for super/subscript (a documented, narrower
+    /// scope than real PowerPoint's own UI convenience default — see that
+    /// function's own doc comment).
+    pub baseline_shift_pct1000: i32,
     /// Every glyph, in shaped (visual) order, EMU-space advances/offsets
     /// (`xenon_layout::shape::ShapedGlyph::to_emu`).
     pub glyphs: Vec<ShapedGlyphEmu>,

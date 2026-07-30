@@ -791,9 +791,9 @@ fn resolved_color_to_rgba8(rgb: ResolvedColor) -> Rgba8 {
 /// not only the indirect, `Package`/XML-parsing-heavy coverage a full
 /// `render_slide_png_with_theme` call would need to exercise it.
 ///
-/// **Bold/italic join, now per run**: `run_styles` is
-/// [`SlideSceneWithFills::run_styles`]'s full slide-wide list —
-/// [`resolve_slide_run_styles`]'s own doc comment proves it always
+/// **Bold/italic/underline/strike/baseline-shift join, all per run**:
+/// `run_styles` is [`SlideSceneWithFills::run_styles`]'s full slide-wide
+/// list — [`resolve_slide_run_styles`]'s own doc comment proves it always
 /// carries exactly one entry per `(shape_id, paragraph_index, run_index)`
 /// triple that [`resolve_slide_text_runs`] also produces, in the same
 /// order over the same tree — so this looks up `run`'s own triple by
@@ -801,9 +801,10 @@ fn resolved_color_to_rgba8(rgb: ResolvedColor) -> Rgba8 {
 /// matter, same "small N, clarity over a HashMap" posture the rest of
 /// this crate's per-shape lookups already take, e.g. `fills.iter().
 /// find(...)` in `render_scene_png_core`) and falls back to `false`/
-/// `false` on the (should-never-happen, REL-REQ-5-disciplined) case of no
-/// match, rather than panicking on an invariant a different,
-/// already-tested function establishes.
+/// `false`/[`xenon_raster::backend::TextDecoration::None`] (x2)/`0` on the
+/// (should-never-happen, REL-REQ-5-disciplined) case of no match, rather
+/// than panicking on an invariant a different, already-tested function
+/// establishes.
 fn text_run_to_glyph_run(
     run: ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
@@ -813,7 +814,24 @@ fn text_run_to_glyph_run(
             && s.paragraph_index == run.paragraph_index
             && s.run_index == run.run_index
     });
-    let (bold, italic) = style.map_or((false, false), |s| (s.bold, s.italic));
+    let (bold, italic, underline, strike, baseline_shift_pct1000) = style.map_or(
+        (
+            false,
+            false,
+            xenon_raster::backend::TextDecoration::None,
+            xenon_raster::backend::TextDecoration::None,
+            0,
+        ),
+        |s| {
+            (
+                s.bold,
+                s.italic,
+                s.underline,
+                s.strike,
+                s.baseline_shift_pct1000,
+            )
+        },
+    );
     (
         run.shape_id,
         GlyphRunPaint {
@@ -822,6 +840,9 @@ fn text_run_to_glyph_run(
             color: resolved_color_to_rgba8(run.color),
             bold,
             italic,
+            underline,
+            strike,
+            baseline_shift_pct1000,
             glyphs: run.glyphs_emu,
         },
     )
@@ -875,6 +896,9 @@ mod glyph_run_conversion_tests {
             run_index,
             bold,
             italic,
+            underline: xenon_raster::backend::TextDecoration::None,
+            strike: xenon_raster::backend::TextDecoration::None,
+            baseline_shift_pct1000: 0,
         }
     }
 
@@ -1013,6 +1037,98 @@ mod glyph_run_conversion_tests {
             !glyph_run_1.bold && glyph_run_1.italic,
             "run_index 1 must pick its own entry, not run_index 0's"
         );
+    }
+
+    fn style_with_decoration(
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        underline: xenon_raster::backend::TextDecoration,
+        strike: xenon_raster::backend::TextDecoration,
+        baseline_shift_pct1000: i32,
+    ) -> ResolvedRunStyle {
+        ResolvedRunStyle {
+            shape_id,
+            paragraph_index,
+            run_index: 0,
+            bold: false,
+            italic: false,
+            underline,
+            strike,
+            baseline_shift_pct1000,
+        }
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_defaults_underline_strike_and_baseline_shift_with_no_run_styles_at_all(
+    ) {
+        let (_, glyph_run) = text_run_to_glyph_run(run(0, 1800), &[]);
+        assert_eq!(
+            glyph_run.underline,
+            xenon_raster::backend::TextDecoration::None
+        );
+        assert_eq!(
+            glyph_run.strike,
+            xenon_raster::backend::TextDecoration::None
+        );
+        assert_eq!(glyph_run.baseline_shift_pct1000, 0);
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_threads_a_matching_underline_strike_and_baseline_shift_through() {
+        let styles = [style_with_decoration(
+            ObjectId::from_key("a#1"),
+            3,
+            xenon_raster::backend::TextDecoration::Single,
+            xenon_raster::backend::TextDecoration::Double,
+            -25_000,
+        )];
+        let (_, glyph_run) = text_run_to_glyph_run(run(3, 4400), &styles);
+        assert_eq!(
+            glyph_run.underline,
+            xenon_raster::backend::TextDecoration::Single,
+            "the matching entry's underline must reach GlyphRunPaint"
+        );
+        assert_eq!(
+            glyph_run.strike,
+            xenon_raster::backend::TextDecoration::Double,
+            "the matching entry's strike must reach GlyphRunPaint"
+        );
+        assert_eq!(
+            glyph_run.baseline_shift_pct1000, -25_000,
+            "the matching entry's baseline_shift_pct1000 must reach GlyphRunPaint"
+        );
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_only_matches_the_same_run_index_for_underline_strike_and_baseline_shift_too(
+    ) {
+        let styles = [
+            style_with_index(ObjectId::from_key("a#1"), 3, 0, true, false),
+            {
+                let mut s = style_with_index(ObjectId::from_key("a#1"), 3, 1, false, true);
+                s.underline = xenon_raster::backend::TextDecoration::Single;
+                s.strike = xenon_raster::backend::TextDecoration::Double;
+                s.baseline_shift_pct1000 = 30_000;
+                s
+            },
+        ];
+        let (_, glyph_run_0) = text_run_to_glyph_run(run_with_index(3, 0, 4400), &styles);
+        assert_eq!(
+            glyph_run_0.underline,
+            xenon_raster::backend::TextDecoration::None,
+            "run_index 0 must not pick up run_index 1's own underline/strike/baseline"
+        );
+        assert_eq!(glyph_run_0.baseline_shift_pct1000, 0);
+        let (_, glyph_run_1) = text_run_to_glyph_run(run_with_index(3, 1, 4400), &styles);
+        assert_eq!(
+            glyph_run_1.underline,
+            xenon_raster::backend::TextDecoration::Single
+        );
+        assert_eq!(
+            glyph_run_1.strike,
+            xenon_raster::backend::TextDecoration::Double
+        );
+        assert_eq!(glyph_run_1.baseline_shift_pct1000, 30_000);
     }
 }
 

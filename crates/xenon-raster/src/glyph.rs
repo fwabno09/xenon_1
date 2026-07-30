@@ -65,6 +65,66 @@ pub fn font_summary(font_bytes: &[u8]) -> Option<(u16, u16)> {
     Some((metrics.units_per_em, metrics.glyph_count))
 }
 
+/// Underline/strikeout metrics, already scaled to `ppem` device px (see
+/// [`Self`]'s own producer, [`decoration_metrics`], for the exact scale).
+/// `offset` is "distance above the baseline to the top of the stroke"
+/// (skrifa's own `Decoration::offset` convention, itself a straight
+/// pass-through of the `post`/`OS/2` tables' own signed values) — positive
+/// = above the baseline, negative = below; `thickness` is always
+/// non-negative.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextDecorationMetrics {
+    /// Underline's own offset above the baseline, `post.underlinePosition`
+    /// (conventionally negative — real underlines sit *below* the
+    /// baseline).
+    pub underline_offset: f32,
+    /// Underline's own stroke thickness, `post.underlineThickness`.
+    pub underline_thickness: f32,
+    /// Strikeout's own offset above the baseline, OS/2
+    /// `yStrikeoutPosition` (conventionally positive — real strikethrough
+    /// sits *above* the baseline, roughly at x-height).
+    pub strikeout_offset: f32,
+    /// Strikeout's own stroke thickness, OS/2 `yStrikeoutSize`.
+    pub strikeout_thickness: f32,
+}
+
+/// Real underline/strikeout metrics read straight from the bundled font's
+/// own `post`/`OS/2` tables (skrifa's own `Metrics::underline`/
+/// `::strikeout`, scaled to `ppem` by the identical `Size::new(ppem)`
+/// mechanism [`glyph_path_at`]'s own outline scaling already uses) —
+/// `spec05.tex`'s own instruction for this pair of decorations:
+/// "underline/strike are layout-emitted rects (thickness/position from
+/// post tables via layout)". This engine's actual text pipeline already
+/// doesn't match that spec text's idealized layout/raster split (neither
+/// `xenon-layout` nor `xenon-core` touches font bytes anywhere in it —
+/// see `xenon_core::text`'s own module doc comment) — reading the metrics
+/// here, at this crate's one existing font-bytes call site, keeps "one
+/// metrics consumer" true in spirit (the same posture `spec05.tex` pins
+/// for baseline positioning specifically) rather than adding a second,
+/// competing font-bytes reader in a different crate.
+///
+/// `None` only for genuinely unparseable font bytes (mirrors every other
+/// function in this module). A well-formed font missing a `post` or
+/// `OS/2` table entirely (never true for Carlito, or for any real
+/// OpenType/TrueType font in practice — both tables are effectively
+/// mandatory) reports `0.0`/`0.0` for that pair rather than `None` for the
+/// whole call — skrifa's own `Metrics::new` already makes exactly this
+/// choice (`Option<Decoration>` per-table, not a whole-`Metrics` failure),
+/// carried through here unchanged.
+#[must_use]
+pub fn decoration_metrics(font_bytes: &[u8], ppem: f32) -> Option<TextDecorationMetrics> {
+    let font = FontRef::new(font_bytes).ok()?;
+    let metrics = font.metrics(skrifa::instance::Size::new(ppem), LocationRef::default());
+    let underline = metrics.underline.unwrap_or_default();
+    let strikeout = metrics.strikeout.unwrap_or_default();
+    Some(TextDecorationMetrics {
+        underline_offset: underline.offset,
+        underline_thickness: underline.thickness,
+        strikeout_offset: strikeout.offset,
+        strikeout_thickness: strikeout.thickness,
+    })
+}
+
 /// [`OutlinePen`] impl collecting into [`GlyphPathCommand`]s instead of
 /// building a `tiny_skia::Path` directly -- the same callback shape the
 /// standalone proof-of-concept's `SkPen` used, ported here so the
@@ -490,5 +550,84 @@ mod tests {
             "the .notdef box must have at least one point far enough from the \
              baseline to prove a real, nonzero shear happened, not a no-op"
         );
+    }
+
+    #[test]
+    fn decoration_metrics_returns_none_for_unparseable_font_bytes() {
+        assert_eq!(decoration_metrics(&[], 16.0), None);
+        assert_eq!(decoration_metrics(&font_test_data::AHEM[..8], 16.0), None);
+    }
+
+    #[test]
+    fn decoration_metrics_reports_real_positive_underline_and_strikeout_metrics() {
+        let m = decoration_metrics(font_test_data::AHEM, 100.0)
+            .expect("Ahem is a real, well-formed font");
+        // Real values, not this function's own defensive `0.0` fallback --
+        // Ahem, like any well-formed OpenType font, carries real `post`/
+        // `OS/2` decoration metrics.
+        assert!(
+            m.underline_thickness > 0.0,
+            "a real font's own underline thickness must be positive, got {}",
+            m.underline_thickness
+        );
+        assert!(
+            m.strikeout_thickness > 0.0,
+            "a real font's own strikeout thickness must be positive, got {}",
+            m.strikeout_thickness
+        );
+        // Convention (not this module's own invention -- straight from the
+        // `post`/`OS/2` tables via skrifa): underline sits below the
+        // baseline (negative offset), strikeout sits above it (positive).
+        assert!(
+            m.underline_offset < 0.0,
+            "underline_offset must be negative (below the baseline) for a \
+             conventional font, got {}",
+            m.underline_offset
+        );
+        assert!(
+            m.strikeout_offset > 0.0,
+            "strikeout_offset must be positive (above the baseline) for a \
+             conventional font, got {}",
+            m.strikeout_offset
+        );
+    }
+
+    #[test]
+    fn decoration_metrics_scales_linearly_with_ppem() {
+        // Not just trusting that `Size::new(ppem)` scales -- actually
+        // measuring it, the same "recompute, don't assume" posture
+        // `glyph_path_at_scales_outline_width_proportionally_to_ppem`
+        // already establishes for outline scaling.
+        let small = decoration_metrics(font_test_data::AHEM, 50.0).expect("Ahem parses");
+        let large = decoration_metrics(font_test_data::AHEM, 100.0).expect("Ahem parses");
+        assert!(
+            (large.underline_thickness / small.underline_thickness - 2.0).abs() < 0.05,
+            "doubling ppem must double underline_thickness: small={} large={}",
+            small.underline_thickness,
+            large.underline_thickness
+        );
+        assert!(
+            (large.underline_offset / small.underline_offset - 2.0).abs() < 0.05,
+            "doubling ppem must double the magnitude of underline_offset: small={} large={}",
+            small.underline_offset,
+            large.underline_offset
+        );
+    }
+
+    #[test]
+    fn decoration_metrics_defaults_to_zero_not_none_for_a_missing_table_slot() {
+        // Every well-formed real font ships both tables, so this can't be
+        // proven on Ahem/Tinos directly -- but the *implementation*
+        // contract (skrifa's own `Metrics::underline`/`::strikeout` being
+        // `Option`, defaulted here via `unwrap_or_default`) is proven by
+        // construction: `Decoration::default()` is `{offset: 0.0,
+        // thickness: 0.0}`, and this function never propagates a missing
+        // single table as a whole-call `None` the way unparseable *bytes*
+        // do (that path is `decoration_metrics_returns_none_for_
+        // unparseable_font_bytes` above). This test pins that the two
+        // failure modes stay distinguishable: a real, parseable font
+        // always gets `Some`, never `None`, regardless of table content.
+        assert!(decoration_metrics(font_test_data::AHEM, 100.0).is_some());
+        assert!(decoration_metrics(font_test_data::TINOS_SUBSET, 100.0).is_some());
     }
 }

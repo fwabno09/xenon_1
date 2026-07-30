@@ -3353,7 +3353,24 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                         && s.paragraph_index == run.paragraph_index
                         && s.run_index == run.run_index
                 });
-                let (mut bold, italic) = style.map_or((false, false), |s| (s.bold, s.italic));
+                let (mut bold, italic, underline, strike, baseline_shift_pct1000) = style.map_or(
+                    (
+                        false,
+                        false,
+                        xenon_raster::backend::TextDecoration::None,
+                        xenon_raster::backend::TextDecoration::None,
+                        0,
+                    ),
+                    |s| {
+                        (
+                            s.bold,
+                            s.italic,
+                            s.underline,
+                            s.strike,
+                            s.baseline_shift_pct1000,
+                        )
+                    },
+                );
                 if run.shape_id == rectangle_id {
                     if let Some(forced) = bold_override {
                         bold = forced;
@@ -3372,6 +3389,9 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                         },
                         bold,
                         italic,
+                        underline,
+                        strike,
+                        baseline_shift_pct1000,
                         glyphs: run.glyphs_emu.clone(),
                     },
                 )
@@ -3563,7 +3583,24 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                         && s.paragraph_index == run.paragraph_index
                         && s.run_index == run.run_index
                 });
-                let (bold, mut italic) = style.map_or((false, false), |s| (s.bold, s.italic));
+                let (bold, mut italic, underline, strike, baseline_shift_pct1000) = style.map_or(
+                    (
+                        false,
+                        false,
+                        xenon_raster::backend::TextDecoration::None,
+                        xenon_raster::backend::TextDecoration::None,
+                        0,
+                    ),
+                    |s| {
+                        (
+                            s.bold,
+                            s.italic,
+                            s.underline,
+                            s.strike,
+                            s.baseline_shift_pct1000,
+                        )
+                    },
+                );
                 if run.shape_id == subtitle_id {
                     if let Some(forced) = italic_override {
                         italic = forced;
@@ -3582,6 +3619,9 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                         },
                         bold,
                         italic,
+                        underline,
+                        strike,
+                        baseline_shift_pct1000,
                         glyphs: run.glyphs_emu.clone(),
                     },
                 )
@@ -3680,6 +3720,345 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
          within Rectangle 3's own region than the identical real shape/text/\
          font/color/position would with italic forced off -- a real shear \
          moves ink sideways even though it need not add any"
+    );
+}
+
+/// `xenon_core::text::resolve_slide_run_styles` against
+/// `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's pangram paragraph — the
+/// exact real fixture/paragraph the sixty-fifth run's own real-file CLI
+/// evidence used, and whose four real authored attributes that run's own
+/// `docs/PROGRESS.md` entry named as "not done" (hand-verified directly
+/// against the raw XML): "over" (`u="sng"`, no `strike`), "a lazy "
+/// (`b="1" i="1" u="sng" strike="sngStrike"`), "jumped"
+/// (`b="1" i="1" baseline="30000"`, superscript), "dog"
+/// (`baseline="-25000"`, subscript). "Content Placeholder 4" is
+/// `p:cNvPr id="5"`; the pangram is that shape's fourth paragraph
+/// (`paragraph_index` 3); run indices counted directly off the raw XML's
+/// own run sequence ("A" " " "quick" " " "brown" " " "fox" " " "jumped"
+/// " " "over" " " "a lazy " "dog" -> indices 0..=13).
+#[test]
+fn real_world_poi_pptx2svg_slide1_pangram_detects_underline_strike_and_baseline_shift() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_pptx2svg.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let content_id = ObjectId::derive_shape(slide1, 5); // "Content Placeholder 4"
+
+    let tree = lift_part_tree(&bytes, slide1);
+    let text_runs = xenon_core::text::resolve_slide_text_runs(
+        &tree,
+        &xenon_core::theme::ClrMap::default(),
+        &xenon_core::theme::ColorScheme::default(),
+    );
+    let styles = resolve_slide_run_styles(&tree);
+
+    let style_at = |run_index: u32| {
+        styles
+            .iter()
+            .find(|s| {
+                s.shape_id == content_id && s.paragraph_index == 3 && s.run_index == run_index
+            })
+            .unwrap_or_else(|| panic!("no resolved style for run_index {run_index}"))
+    };
+    let text_at = |run_index: u32| {
+        text_runs
+            .iter()
+            .find(|r| {
+                r.shape_id == content_id && r.paragraph_index == 3 && r.run_index == run_index
+            })
+            .unwrap_or_else(|| panic!("no resolved text run for run_index {run_index}"))
+            .text
+            .as_str()
+    };
+
+    assert_eq!(
+        text_at(10),
+        "over",
+        "sanity: run_index 10 must be the word \"over\""
+    );
+    let over_style = style_at(10);
+    assert_eq!(
+        over_style.underline,
+        xenon_raster::backend::TextDecoration::Single,
+        "\"over\"'s real a:rPr@u=\"sng\" must resolve to TextDecoration::Single, \
+         got {over_style:?}"
+    );
+    assert_eq!(
+        over_style.strike,
+        xenon_raster::backend::TextDecoration::None,
+        "\"over\" authors no @strike -- must stay None, got {over_style:?}"
+    );
+
+    assert_eq!(
+        text_at(12),
+        "a lazy ",
+        "sanity: run_index 12 must be \"a lazy \""
+    );
+    let a_lazy_style = style_at(12);
+    assert_eq!(
+        a_lazy_style.underline,
+        xenon_raster::backend::TextDecoration::Single,
+        "\"a lazy \"'s real a:rPr@u=\"sng\" must resolve to Single, got {a_lazy_style:?}"
+    );
+    assert_eq!(
+        a_lazy_style.strike,
+        xenon_raster::backend::TextDecoration::Single,
+        "\"a lazy \"'s real a:rPr@strike=\"sngStrike\" must resolve to Single, \
+         got {a_lazy_style:?}"
+    );
+
+    assert_eq!(
+        text_at(8),
+        "jumped",
+        "sanity: run_index 8 must be \"jumped\""
+    );
+    assert_eq!(
+        style_at(8).baseline_shift_pct1000,
+        30_000,
+        "\"jumped\"'s real a:rPr@baseline=\"30000\" must resolve verbatim"
+    );
+
+    assert_eq!(text_at(13), "dog", "sanity: run_index 13 must be \"dog\"");
+    assert_eq!(
+        style_at(13).baseline_shift_pct1000,
+        -25_000,
+        "\"dog\"'s real a:rPr@baseline=\"-25000\" must resolve verbatim"
+    );
+
+    // A real, unrelated run in the same paragraph (plain "A", run_index 0)
+    // must stay at every default -- sanity that this test's own real-file
+    // indices aren't accidentally matching everything.
+    let plain_style = style_at(0);
+    assert_eq!(
+        plain_style.underline,
+        xenon_raster::backend::TextDecoration::None
+    );
+    assert_eq!(
+        plain_style.strike,
+        xenon_raster::backend::TextDecoration::None
+    );
+    assert_eq!(plain_style.baseline_shift_pct1000, 0);
+}
+
+/// Gap #2's real-file **painting** proof for underline/strikethrough,
+/// against the same `poi_pptx2svg.pptx` pangram the detection test above
+/// verified — the identical "as-authored vs. forced-off, more ink, and
+/// byte-identical to the real production entry point" methodology
+/// `real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_...`
+/// already established for bold, applied to underline/strike here: "over"
+/// (underline only) and "a lazy " (underline **and** strike together)
+/// forced to `TextDecoration::None` must paint strictly less ink within
+/// "Content Placeholder 4"'s own region than the real, as-authored render.
+#[test]
+fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_forced_off() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_pptx2svg.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let content_id = ObjectId::derive_shape(slide1, 5); // "Content Placeholder 4"
+
+    let mut resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    resolved
+        .scene
+        .shapes
+        .retain(|s| !resolved.unpaintable.contains(&s.id));
+    assert!(
+        resolved.run_styles.iter().any(|s| s.shape_id == content_id
+            && s.paragraph_index == 3
+            && s.run_index == 10
+            && s.underline == xenon_raster::backend::TextDecoration::Single),
+        "sanity: \"over\" must still resolve a real Single underline (see the \
+         sibling detection test) -- otherwise this test would trivially pass \
+         for the wrong reason"
+    );
+
+    let fills: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+        .fills
+        .iter()
+        .map(|&(id, c)| {
+            (
+                id,
+                xenon_raster::backend::Rgba8 {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                    a: c.a,
+                },
+            )
+        })
+        .collect();
+    let strokes: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+        .strokes
+        .iter()
+        .map(|&(id, c)| {
+            (
+                id,
+                xenon_raster::backend::Rgba8 {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                    a: c.a,
+                },
+            )
+        })
+        .collect();
+    let background = xenon_raster::backend::Rgba8 {
+        r: resolved.background.r,
+        g: resolved.background.g,
+        b: resolved.background.b,
+        a: resolved.background.a,
+    };
+
+    // Same manual `(shape_id, paragraph_index, run_index)` join as the
+    // bold/italic tests' own `glyph_runs_with` -- `force_decorations_off`,
+    // when true, zeroes underline/strike for run_index 10 ("over") and 12
+    // ("a lazy ") specifically, leaving every other run's own real style
+    // (including "a lazy "'s own real bold/italic) untouched.
+    let glyph_runs_with = |force_decorations_off: bool| -> Vec<(ObjectId, GlyphRunPaint)> {
+        resolved
+            .text_runs
+            .iter()
+            .map(|run| {
+                let style = resolved.run_styles.iter().find(|s| {
+                    s.shape_id == run.shape_id
+                        && s.paragraph_index == run.paragraph_index
+                        && s.run_index == run.run_index
+                });
+                let (bold, italic, mut underline, mut strike, baseline_shift_pct1000) = style
+                    .map_or(
+                        (
+                            false,
+                            false,
+                            xenon_raster::backend::TextDecoration::None,
+                            xenon_raster::backend::TextDecoration::None,
+                            0,
+                        ),
+                        |s| {
+                            (
+                                s.bold,
+                                s.italic,
+                                s.underline,
+                                s.strike,
+                                s.baseline_shift_pct1000,
+                            )
+                        },
+                    );
+                if force_decorations_off
+                    && run.shape_id == content_id
+                    && run.paragraph_index == 3
+                    && (run.run_index == 10 || run.run_index == 12)
+                {
+                    underline = xenon_raster::backend::TextDecoration::None;
+                    strike = xenon_raster::backend::TextDecoration::None;
+                }
+                (
+                    run.shape_id,
+                    GlyphRunPaint {
+                        line_index: run.paragraph_index,
+                        sz_centipt: run.sz_centipt,
+                        color: xenon_raster::backend::Rgba8 {
+                            r: run.color.r,
+                            g: run.color.g,
+                            b: run.color.b,
+                            a: run.color.a,
+                        },
+                        bold,
+                        italic,
+                        underline,
+                        strike,
+                        baseline_shift_pct1000,
+                        glyphs: run.glyphs_emu.clone(),
+                    },
+                )
+            })
+            .collect()
+    };
+
+    let render_with = |force_decorations_off: bool| -> Vec<u8> {
+        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+            &resolved.scene,
+            &fills,
+            &resolved.kinds,
+            &strokes,
+            &resolved.widths,
+            &resolved.styles,
+            SCALE_FX_ONE,
+            background,
+            &resolved.gradients,
+            &glyph_runs_with(force_decorations_off),
+            xenon_core::fonts::CARLITO_REGULAR,
+            &resolved.images,
+        )
+        .expect("renders")
+    };
+
+    let as_authored_png = render_with(false); // real run_styles, "over"/"a lazy " keep their decorations
+    let forced_off_png = render_with(true); // same everything, those two runs' decorations zeroed
+
+    // Cross-check: this test's own hand-assembled "as authored" render
+    // must match the real production entry point exactly -- same "not an
+    // artificial rig" proof the bold/italic tests already require.
+    let real_entry_point_png =
+        render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    assert_eq!(
+        as_authored_png, real_entry_point_png,
+        "this test's own manual (shape_id, paragraph_index, run_index) join must reproduce \
+         render_slide_png_with_theme's own bytes exactly -- otherwise it is not \
+         actually exercising the real production path"
+    );
+
+    let content = resolved
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == content_id)
+        .expect("Content Placeholder 4 is still in the (unpaintable-filtered) scene");
+    let (emu_min_x, emu_min_y, emu_max_x, emu_max_y) = content.device_aabb();
+    let px = |emu: i64| -> i64 { xenon_layout::math::emu_to_px_scaled(emu, SCALE_FX_ONE) };
+    let (min_x, min_y, max_x, max_y) = (px(emu_min_x), px(emu_min_y), px(emu_max_x), px(emu_max_y));
+
+    let (w, h, as_authored_pixels) = decode_png(&as_authored_png);
+    let (w2, h2, forced_off_pixels) = decode_png(&forced_off_png);
+    assert_eq!(
+        (w, h),
+        (w2, h2),
+        "both renders must be the same canvas size"
+    );
+
+    let count_ink_in_box = |pixels: &[u8]| -> usize {
+        let mut count = 0usize;
+        for y in min_y.max(0)..max_y.min(i64::from(h)) {
+            for x in min_x.max(0)..max_x.min(i64::from(w)) {
+                let i = ((y as u32 * w + x as u32) * 4) as usize;
+                if pixels[i..i + 4] != [255, 255, 255, 255] {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let as_authored_ink = count_ink_in_box(&as_authored_pixels);
+    let forced_off_ink = count_ink_in_box(&forced_off_pixels);
+    assert!(
+        as_authored_ink > 0,
+        "sanity: Content Placeholder 4's own real pangram text must paint real ink"
+    );
+    assert!(
+        as_authored_ink > forced_off_ink,
+        "the real authored u=\"sng\"/strike=\"sngStrike\" on \"over\"/\"a lazy \" \
+         must paint strictly more ink within Content Placeholder 4's own region \
+         than the identical real shape/text/font/color/position would with both \
+         decorations forced off: as_authored={as_authored_ink} forced_off={forced_off_ink}"
     );
 }
 
