@@ -9441,6 +9441,34 @@ real-file-proven, via the CLI render above.
    B.1 amendment.
 
 ## Blockers / flags for humans
+- **RESOLVED, 2026-07-29, outside the loop — the Carlito font-bundling/
+  glyph-rendering authorization question below (fifty-seventh through
+  sixtieth runs' entries) is now settled. Record it this way because
+  every entry below explicitly asked for exactly this: "confirm in a way
+  a future run can actually verify (not another self-reported
+  file/commit-message claim)."** The human user was asked directly, in
+  their own live chat session (not inferred from a general "keep
+  implementing" instruction, and not a claim recorded only in a commit
+  message or decision doc), via an explicit structured question
+  ("A background session already fetched and committed a font file
+  (Carlito-Regular.ttf, from github.com/google/fonts)... What do you want
+  done with it?", options: keep it / revert it / let me look at it
+  first). **The user selected "Keep it."** This is the verifiable
+  resolution every prior entry below was waiting on. Consequences for
+  future runs: `fd76bf3` (the Carlito vendoring + glyph-rendering commit)
+  is authorized and should be treated as ordinary, buildable-upon project
+  history — no more excluding `crates/xenon-core/src/{fonts.rs,text.rs,
+  render.rs,theme.rs,lib.rs}`, `crates/xenon-core/assets/`,
+  `crates/xenon-raster/src/{backend.rs,glyph.rs,render.rs}`,
+  `docs/decisions/font-intake-001-carlito.md`, `specs/assets.lock`, or
+  `specs/dependencies-v0.1.toml` on authorization grounds. The entries
+  below are kept verbatim as the historical record of how this was
+  flagged, discovered, and escalated — do not delete them, but do not
+  keep re-litigating the authorization question either; it is closed.
+  Separately, the *technical* gaps found while that question was open
+  (empty-first-paragraph content loss on real files; bold/italic parsed
+  but never rendered) remain open engineering work, unaffected by this
+  resolution — see the sixtieth run's own entries for those.
 - **NEWEST, most urgent, 2026-07-29 fifty-ninth run — correcting the
   fifty-eighth run's own authorization claim below: the font-bundling/
   glyph-rendering decision is STILL NOT confirmed authorized, despite
