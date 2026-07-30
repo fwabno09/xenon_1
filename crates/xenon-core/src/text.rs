@@ -2,13 +2,21 @@
 //! render entry point" half, and SPEC-16 FONT-REQ-1's bundled font
 //! actually put to use).
 //!
-//! **Deliberately narrow first slice**, the same posture every other
-//! first-round resolver in this crate has taken (`crate::shape_kind`'s
-//! rect/ellipse-only `prstGeom` mapping, `crate::theme`'s direct-
-//! properties-only stroke styles, …): for each shape, only its `p:txBody`'s
-//! **first paragraph's first run** is resolved — no line breaking/
-//! wrapping, no bullets, no autofit, no multi-run/multi-paragraph
-//! composition. Every run shapes against the one bundled engine font,
+//! **Deliberately narrow slice**, the same posture every other resolver
+//! in this crate has taken (`crate::shape_kind`'s rect/ellipse-only
+//! `prstGeom` mapping, `crate::theme`'s direct-properties-only stroke
+//! styles, …): for each shape, **every paragraph's own runs, concatenated
+//! into one composed line of text**, are resolved (extended from an
+//! earlier first-paragraph-only, then first-run-only, slice — see
+//! [`ResolvedTextRun::paragraph_index`]'s own doc comment for the line-
+//! positioning consequence, and [`ResolvedTextRun::text`]'s own doc
+//! comment for the composition rule itself) — still no line
+//! breaking/wrapping within a paragraph, no bullets, no autofit, and the
+//! composed line's own size/color are resolved from the paragraph's
+//! **first** run only, not per run (a real paragraph whose later runs
+//! carry a different `a:rPr@sz`/color than its first still paints
+//! uniformly at the first run's own values — see that same doc comment).
+//! Every run shapes against the one bundled engine font,
 //! [`CARLITO_REGULAR`] (SPEC-16 FONT-REQ-1/`docs/decisions/
 //! font-intake-001-carlito.md`), **regardless of its own authored
 //! `a:latin`/`a:ea`/`a:cs` typeface name** — the same still-open gap
@@ -26,7 +34,7 @@
 use xenon_layout::color::ResolvedColor;
 use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
-use xenon_model::tree::{ColorSpec, ColorValue, Shape, ShapeNode, ShapeTree};
+use xenon_model::tree::{ColorSpec, ColorValue, Paragraph, Shape, ShapeNode, ShapeTree};
 use xenon_raster::glyph::font_summary;
 
 use crate::fonts::CARLITO_REGULAR;
@@ -57,24 +65,57 @@ pub const DEFAULT_TEXT_COLOR: ResolvedColor = ResolvedColor {
     a: 255,
 };
 
-/// One shape's resolved first-paragraph-first-run text (see this
-/// module's own doc comment for the exact scope).
+/// One paragraph's resolved, composed (all-runs-concatenated) text
+/// within a shape (see this module's own doc comment for the exact
+/// scope).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedTextRun {
     /// The owning shape's identity.
     pub shape_id: ObjectId,
-    /// The run's own decoded text (`a:t`, refs already resolved,
-    /// [`xenon_model::tree::Run::text`]) — `""` is a legal answer (an
-    /// empty run, or the paragraph's first run being a line break), kept
-    /// rather than filtered out, same "legal, non-error answer" posture
-    /// [`xenon_raster::glyph::glyph_outline_exists`] already takes for
-    /// its own edge cases.
+    /// This run's own paragraph's 0-based index within
+    /// [`xenon_model::tree::TextBody::paragraphs`] — **the real document
+    /// index, not a renumbering after skipping empty paragraphs**: a
+    /// paragraph with no runs of its own contributes no
+    /// [`ResolvedTextRun`] at all (same "absent, never fabricated"
+    /// posture the rest of this module already takes), but a *later*
+    /// paragraph that does have a run keeps its own true index, so the
+    /// vertical line spacing a caller derives from this field (one line
+    /// per index, SPEC-04's own line-box model not yet resolved so this
+    /// is a caller-side heuristic, not this module's concern) still
+    /// lines up with the deck's real paragraph structure rather than
+    /// visually collapsing a skipped blank line.
+    pub paragraph_index: u32,
+    /// This paragraph's own runs' decoded text (`a:t`, refs already
+    /// resolved, [`xenon_model::tree::Run::text`]), **concatenated in
+    /// document order with no separator inserted between runs** (ECMA
+    /// gives runs no implicit whitespace of their own — a paragraph
+    /// authored as two adjacent runs `"foo"`/`"bar"` is one word
+    /// `"foobar"`, not `"foo bar"`). This is the fix for a real,
+    /// demonstrated content-loss bug: a shape's real visible text
+    /// routinely sits in a paragraph's **second or later** run, not its
+    /// first — `Test_Examples/pptx/lo_sd_tdf106638.pptx` slide 1's
+    /// subtitle paragraph splits one sentence into a lone leading-space
+    /// run (`<a:t> </a:t>`) followed by the sentence itself
+    /// (`<a:t>stratégique si la France veut se positionner</a:t>`); an
+    /// earlier slice of this module resolved only `runs.first()` and so
+    /// silently rendered nothing but that leading space. `""` is still a
+    /// legal answer (a paragraph whose only run(s) decode to empty text),
+    /// kept rather than filtered out, same "legal, non-error answer"
+    /// posture [`xenon_raster::glyph::glyph_outline_exists`] already
+    /// takes for its own edge cases.
     pub text: String,
-    /// The run's own `a:rPr@sz`, or [`DEFAULT_SZ_CENTIPT`] when absent.
+    /// The paragraph's **first run's own** `a:rPr@sz`, or
+    /// [`DEFAULT_SZ_CENTIPT`] when absent — applied to the **whole**
+    /// composed [`Self::text`], not resolved per run. A documented
+    /// simplification (see this module's own doc comment): a paragraph
+    /// whose later runs carry a different size than their first still
+    /// paints uniformly at the first run's own size.
     pub sz_centipt: i32,
-    /// The run's own resolved color, or [`DEFAULT_TEXT_COLOR`] when
-    /// unresolvable (see [`resolve_run_color`]'s own doc comment for
-    /// exactly which `ColorValue` variants this module reaches).
+    /// The paragraph's **first run's own** resolved color, or
+    /// [`DEFAULT_TEXT_COLOR`] when unresolvable (see [`resolve_run_color`]'s
+    /// own doc comment for exactly which `ColorValue` variants this module
+    /// reaches), applied to the **whole** composed [`Self::text`] —the
+    /// same first-run-only simplification [`Self::sz_centipt`] documents.
     pub color: ResolvedColor,
     /// Every glyph [`RustybuzzShaper`] produced for [`Self::text`]
     /// against [`CARLITO_REGULAR`] at [`Self::sz_centipt`], already
@@ -120,12 +161,16 @@ pub fn resolve_run_color(
     })
 }
 
-/// Resolve every shape's own first-paragraph-first-run text (recurses
+/// Resolve every shape's own every-paragraph-composed-text (recurses
 /// into groups, same convention as
 /// [`crate::shape_kind::slide_path_kinds`]/[`crate::shape_kind::
-/// slide_unpaintable_ids`]). A shape with no `p:txBody`, an empty
-/// `paragraphs` list, or an empty first paragraph's `runs` list simply
-/// has no entry — never a fabricated empty run.
+/// slide_unpaintable_ids`]). A shape with no `p:txBody` contributes no
+/// entries at all; a paragraph with an empty `runs` list contributes no
+/// entry for itself specifically (see [`ResolvedTextRun::paragraph_index`]
+/// for why its index still isn't reused) — never a fabricated empty run.
+/// A paragraph with one or more runs contributes exactly one entry whose
+/// [`ResolvedTextRun::text`] is every one of those runs' own text,
+/// concatenated in order (see that field's own doc comment).
 #[must_use]
 pub fn resolve_slide_text_runs(
     tree: &ShapeTree,
@@ -151,9 +196,7 @@ fn collect_text_runs(
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
-                if let Some(run) = resolve_shape_text_run(s, clr_map, scheme, upem) {
-                    out.push(run);
-                }
+                out.extend(resolve_shape_text_runs(s, clr_map, scheme, upem));
             }
             ShapeNode::Group(g) => collect_text_runs(&g.children, clr_map, scheme, upem, out),
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
@@ -161,38 +204,75 @@ fn collect_text_runs(
     }
 }
 
-fn resolve_shape_text_run(
+fn resolve_shape_text_runs(
     shape: &Shape,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     upem: u16,
+) -> Vec<ResolvedTextRun> {
+    let Some(body) = shape.body.as_ref() else {
+        return Vec::new();
+    };
+    body.paragraphs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, para)| {
+            // `u32::try_from` rather than `as` -- a pathological
+            // >4-billion-paragraph document is adversarial input, not a
+            // real deck (REL-REQ-5: skip, don't silently wrap/truncate
+            // the index into a misleading smaller value).
+            let paragraph_index = u32::try_from(i).ok()?;
+            resolve_paragraph_text_run(shape.id, paragraph_index, para, clr_map, scheme, upem)
+        })
+        .collect()
+}
+
+fn resolve_paragraph_text_run(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    para: &Paragraph,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    upem: u16,
 ) -> Option<ResolvedTextRun> {
-    let body = shape.body.as_ref()?;
-    let para = body.paragraphs.first()?;
-    let run = para.runs.first()?;
-    let sz_centipt = run
+    // Size/color still come from the paragraph's first run only -- a
+    // documented simplification (see this module's own doc comment and
+    // `ResolvedTextRun::sz_centipt`/`::color`'s own doc comments), kept
+    // narrow and separate from the text-composition fix below.
+    let first_run = para.runs.first()?;
+    let sz_centipt = first_run
         .r_pr
         .as_ref()
         .and_then(|p| p.sz_centipt)
         .unwrap_or(DEFAULT_SZ_CENTIPT);
-    let color = run
+    let color = first_run
         .r_pr
         .as_ref()
         .and_then(|p| resolve_run_color(p.color.as_ref(), clr_map, scheme))
         .unwrap_or(DEFAULT_TEXT_COLOR);
+    // The actual content-loss fix: concatenate *every* run's own text in
+    // this paragraph, not just the first run's (see `ResolvedTextRun::
+    // text`'s own doc comment for the real file that demonstrated why
+    // "first run only" silently drops a shape's real visible sentence).
+    // No separator between runs -- `Run::text` never contains `\n`
+    // (`RunKind::LineBreak` runs always decode to `""`), so this also
+    // correctly, if narrowly, elides mid-paragraph `a:br` line breaks by
+    // simply contributing no characters at that point.
+    let composed_text: String = para.runs.iter().map(|r| r.text.as_str()).collect();
     // Real, bundled font bytes always parse (proven by `crate::fonts`'s
     // own tests) -- `?` here is REL-REQ-5 discipline, not an expected
     // path, the same posture `RustybuzzShaper::shape`'s own doc comment
     // states for its `None` case.
-    let shaped = RustybuzzShaper.shape(CARLITO_REGULAR, &run.text)?;
+    let shaped = RustybuzzShaper.shape(CARLITO_REGULAR, &composed_text)?;
     let glyphs_emu = shaped
         .glyphs
         .iter()
         .map(|g| g.to_emu(i64::from(sz_centipt), upem))
         .collect();
     Some(ResolvedTextRun {
-        shape_id: shape.id,
-        text: run.text.clone(),
+        shape_id,
+        paragraph_index,
+        text: composed_text,
         sz_centipt,
         color,
         glyphs_emu,
@@ -203,7 +283,7 @@ fn resolve_shape_text_run(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use xenon_model::tree::{ChildRef, Paragraph, Run, RunKind, RunProps, SpPr, TextBody};
+    use xenon_model::tree::{ChildRef, Run, RunKind, RunProps, SpPr, TextBody};
     use xenon_xml::emit::UnknownBag;
 
     fn at() -> ChildRef {
@@ -266,6 +346,30 @@ mod tests {
 
     fn empty_clr_map_and_scheme() -> (ClrMap, ColorScheme) {
         (ClrMap::default(), ColorScheme::default())
+    }
+
+    fn r_pr_with_sz_and_color(sz_centipt: Option<i32>, color: Option<ColorSpec>) -> RunProps {
+        RunProps {
+            sz_centipt,
+            bold: None,
+            italic: None,
+            underline: None,
+            strike: None,
+            tracking_centipt: None,
+            baseline_pct1000: None,
+            caps: None,
+            lang: None,
+            alt_lang: None,
+            latin: None,
+            ea: None,
+            cs: None,
+            color,
+            highlight: None,
+            hlink_rel: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
     }
 
     #[test]
@@ -379,6 +483,254 @@ mod tests {
         let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].shape_id, ObjectId::from_key("a#1"));
+    }
+
+    #[test]
+    fn resolve_slide_text_runs_resolves_every_paragraph_not_just_the_first() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let body = text_body(vec![
+            para_with_runs(vec![run_with("First", None)]),
+            para_with_runs(vec![run_with("Second", None)]),
+            para_with_runs(vec![run_with("Third", None)]),
+        ]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 3, "one entry per paragraph, not just the first");
+        let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, vec!["First", "Second", "Third"]);
+        let indices: Vec<u32> = runs.iter().map(|r| r.paragraph_index).collect();
+        assert_eq!(
+            indices,
+            vec![0, 1, 2],
+            "paragraph_index must match each run's own document position, in order"
+        );
+        assert!(
+            runs.iter().all(|r| r.shape_id == ObjectId::from_key("a#1")),
+            "every entry still belongs to the same owning shape"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_text_runs_keeps_the_true_paragraph_index_across_a_skipped_empty_paragraph() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let body = text_body(vec![
+            para_with_runs(vec![run_with("First", None)]),
+            para_with_runs(vec![]), // no runs -- contributes no entry
+            para_with_runs(vec![run_with("Third", None)]),
+        ]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(
+            runs.len(),
+            2,
+            "the empty middle paragraph contributes no entry of its own"
+        );
+        assert_eq!(runs[0].paragraph_index, 0);
+        assert_eq!(runs[0].text, "First");
+        assert_eq!(
+            runs[1].paragraph_index, 2,
+            "the third paragraph keeps its own true document index (2), not \
+             renumbered down to 1 just because the middle one was skipped -- a \
+             caller deriving line position from this index must still see the \
+             blank line's own vertical space"
+        );
+        assert_eq!(runs[1].text, "Third");
+    }
+
+    #[test]
+    fn resolve_slide_text_runs_uses_each_paragraphs_own_size_and_color_not_the_first_ones() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let red = ColorSpec {
+            value: ColorValue::Srgb("FF0000".to_string()),
+            at: at(),
+        };
+        let blue = ColorSpec {
+            value: ColorValue::Srgb("0000FF".to_string()),
+            at: at(),
+        };
+        let body = text_body(vec![
+            para_with_runs(vec![run_with(
+                "First",
+                Some(r_pr_with_sz_and_color(Some(4400), Some(red))),
+            )]),
+            para_with_runs(vec![run_with(
+                "Second",
+                Some(r_pr_with_sz_and_color(Some(1200), Some(blue))),
+            )]),
+        ]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 2);
+        // A bug that hoists the first paragraph's own resolved sz/color
+        // and reuses it for every later entry would make every one of
+        // these four assertions fail on the *second* paragraph while
+        // still passing on the first -- exactly the class of regression
+        // a test that only ever uses `None`/default `r_pr` everywhere
+        // cannot catch.
+        assert_eq!(runs[0].sz_centipt, 4400, "paragraph 0 keeps its own size");
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0xFF,
+                g: 0,
+                b: 0,
+                a: 255
+            },
+            "paragraph 0 keeps its own color"
+        );
+        assert_eq!(
+            runs[1].sz_centipt, 1200,
+            "paragraph 1 keeps its own, different size"
+        );
+        assert_eq!(
+            runs[1].color,
+            ResolvedColor {
+                r: 0,
+                g: 0,
+                b: 0xFF,
+                a: 255
+            },
+            "paragraph 1 keeps its own, different color, not paragraph 0's"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_text_runs_reports_index_1_when_paragraph_0_itself_is_the_skipped_one() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let body = text_body(vec![
+            para_with_runs(vec![]), // paragraph 0: no runs -- skipped
+            para_with_runs(vec![run_with("Second", None)]),
+        ]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].paragraph_index, 1,
+            "the sole resulting entry must report its own true index (1), not 0, \
+             even though the skipped paragraph happened to be the very first one"
+        );
+        assert_eq!(runs[0].text, "Second");
+    }
+
+    #[test]
+    fn resolve_slide_text_runs_composes_every_runs_text_within_one_paragraph() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        // The exact real-world shape that exposed this bug:
+        // `Test_Examples/pptx/lo_sd_tdf106638.pptx` slide 1's subtitle
+        // paragraph 2 splits its one visible sentence into a lone
+        // leading-space run followed by the sentence run itself.
+        let body = text_body(vec![para_with_runs(vec![
+            run_with(" ", None),
+            run_with("stratégique si la France veut se positionner", None),
+        ])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(
+            runs.len(),
+            1,
+            "both runs belong to the same one paragraph -- one entry, not two"
+        );
+        assert_eq!(
+            runs[0].text, " stratégique si la France veut se positionner",
+            "resolving only runs.first() would silently drop everything but \
+             the leading space -- the real content-loss bug this composition \
+             fixes"
+        );
+        assert!(
+            runs[0].glyphs_emu.len() > 10,
+            "the composed text must actually shape into real glyphs for the \
+             whole sentence, not just a single leading space"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_text_runs_composition_skips_a_run_with_no_a_t_the_same_as_a_line_break() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let body = text_body(vec![para_with_runs(vec![
+            run_with("before", None),
+            run_with("", None), // e.g. a line-break run: always "" text
+            run_with("after", None),
+        ])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(
+            runs[0].text, "beforeafter",
+            "a run whose own text is empty contributes zero characters, not \
+             a fabricated separator"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_text_runs_uses_the_first_runs_own_size_and_color_for_the_whole_composed_line()
+    {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let red = ColorSpec {
+            value: ColorValue::Srgb("FF0000".to_string()),
+            at: at(),
+        };
+        let blue = ColorSpec {
+            value: ColorValue::Srgb("0000FF".to_string()),
+            at: at(),
+        };
+        let body = text_body(vec![para_with_runs(vec![
+            run_with("A", Some(r_pr_with_sz_and_color(Some(4400), Some(red)))),
+            run_with("B", Some(r_pr_with_sz_and_color(Some(1200), Some(blue)))),
+        ])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "AB", "text still composes both runs");
+        assert_eq!(
+            runs[0].sz_centipt, 4400,
+            "documented simplification: the whole composed line uses the \
+             paragraph's first run's own size, not a per-run pipeline"
+        );
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0xFF,
+                g: 0,
+                b: 0,
+                a: 255
+            },
+            "documented simplification: the whole composed line uses the \
+             paragraph's first run's own color, not the second run's blue"
+        );
     }
 
     #[test]

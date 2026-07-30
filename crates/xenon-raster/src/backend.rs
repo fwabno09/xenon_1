@@ -151,6 +151,18 @@ pub struct GlyphPath {
 /// `render.rs` itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlyphRunPaint {
+    /// This run's own 0-based line position within its owning shape
+    /// (`xenon_core::text::ResolvedTextRun::paragraph_index`, carried
+    /// through unchanged — this crate has no paragraph concept of its
+    /// own, only "which line down to paint"). `crate::render`'s own
+    /// glyph-run-aware entry point paints **every** `glyph_runs` entry
+    /// for a shape, not just the first, offsetting each one's own
+    /// baseline by its own `line_index` — multiple entries sharing one
+    /// `ObjectId` is expected, not a malformed-input case to special-
+    /// case away (the same reason `glyph_runs` is a `Vec`, not a
+    /// `HashMap` keyed uniquely by id, from this type's very first
+    /// slice).
+    pub line_index: u32,
     /// The run's own `a:rPr@sz` (or `xenon_core::text::
     /// DEFAULT_SZ_CENTIPT` when absent) — the em size every glyph in
     /// this run shapes/paints at.

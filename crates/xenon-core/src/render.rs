@@ -354,13 +354,24 @@ pub struct SlideSceneWithFills {
     /// renderer's own hairline-stroke default (painted for every shape
     /// absent from `strokes`) never fabricates an outline for one.
     pub unpaintable: Vec<ObjectId>,
-    /// Every shape's own resolved first-paragraph-first-run text
+    /// Every shape's own resolved every-paragraph-composed text
     /// ([`crate::text::resolve_slide_text_runs`], SPEC-04 LR-A3's
-    /// shaping step, SPEC-16 FONT-REQ-1's bundled Carlito font) —
-    /// narrow-first-slice scope: one run per shape, no wrapping/
-    /// bullets/autofit/multi-run/multi-paragraph composition (see that
-    /// function's own module doc comment). A shape with no `p:txBody`,
-    /// or an empty first paragraph, is simply absent — never a
+    /// shaping step, SPEC-16 FONT-REQ-1's bundled Carlito font) — **one
+    /// entry per paragraph that has a run** (a shape with three
+    /// paragraphs of real text contributes three entries here, all
+    /// sharing that shape's own [`ResolvedTextRun::shape_id`]), each
+    /// entry's own [`ResolvedTextRun::text`] being **every one of that
+    /// paragraph's own runs, concatenated in order** (see that field's
+    /// own doc comment for the real content-loss bug this composition
+    /// fixes), still narrow-first-slice scope: no line wrapping *within*
+    /// a paragraph, no bullets/autofit, and size/color resolved from the
+    /// paragraph's first run only, not per run (see that function's own
+    /// module doc comment for the exact line). [`ResolvedTextRun::
+    /// paragraph_index`] carries each entry's true document paragraph
+    /// position — [`render_slide_png_with_theme`] threads it straight
+    /// into [`GlyphRunPaint::line_index`], one resolved line further
+    /// down per unit. A shape with no `p:txBody`, or a paragraph with no
+    /// runs of its own, contributes no entry for itself — never a
     /// fabricated empty run.
     pub text_runs: Vec<ResolvedTextRun>,
 }
@@ -630,33 +641,16 @@ pub fn render_slide_png_with_theme(
     if !unpaintable.is_empty() {
         scene.shapes.retain(|s| !unpaintable.contains(&s.id));
     }
-    let to_rgba8 = |rgb: ResolvedColor| -> Rgba8 {
-        Rgba8 {
-            r: rgb.r,
-            g: rgb.g,
-            b: rgb.b,
-            a: rgb.a,
-        }
-    };
-    let fills: Vec<(ObjectId, Rgba8)> =
-        fills.into_iter().map(|(id, c)| (id, to_rgba8(c))).collect();
+    let fills: Vec<(ObjectId, Rgba8)> = fills
+        .into_iter()
+        .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
+        .collect();
     let strokes: Vec<(ObjectId, Rgba8)> = strokes
         .into_iter()
-        .map(|(id, c)| (id, to_rgba8(c)))
+        .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
-    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> = text_runs
-        .into_iter()
-        .map(|run| {
-            (
-                run.shape_id,
-                GlyphRunPaint {
-                    sz_centipt: run.sz_centipt,
-                    color: to_rgba8(run.color),
-                    glyphs: run.glyphs_emu,
-                },
-            )
-        })
-        .collect();
+    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
+        text_runs.into_iter().map(text_run_to_glyph_run).collect();
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
         &scene,
         &fills,
@@ -665,12 +659,104 @@ pub fn render_slide_png_with_theme(
         &widths,
         &styles,
         scale_fx,
-        to_rgba8(background),
+        resolved_color_to_rgba8(background),
         &gradients,
         &glyph_runs,
         CARLITO_REGULAR,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
+}
+
+/// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color
+/// type) -> [`Rgba8`] (the raster backend's own paint-parameter type) —
+/// a plain field copy, factored out to a named function (rather than an
+/// inline closure) purely so [`text_run_to_glyph_run`]'s own doc
+/// comment can name it directly.
+fn resolved_color_to_rgba8(rgb: ResolvedColor) -> Rgba8 {
+    Rgba8 {
+        r: rgb.r,
+        g: rgb.g,
+        b: rgb.b,
+        a: rgb.a,
+    }
+}
+
+/// [`ResolvedTextRun`] -> the raster layer's own [`GlyphRunPaint`] —
+/// factored out as its own pure function (rather than inlined in
+/// [`render_slide_png_with_theme`]) specifically so this exact mapping —
+/// `paragraph_index` -> `line_index`, the one line of genuinely new
+/// logic this function's own diff added — has a direct unit test below,
+/// not only the indirect, `Package`/XML-parsing-heavy coverage a full
+/// `render_slide_png_with_theme` call would need to exercise it.
+fn text_run_to_glyph_run(run: ResolvedTextRun) -> (ObjectId, GlyphRunPaint) {
+    (
+        run.shape_id,
+        GlyphRunPaint {
+            line_index: run.paragraph_index,
+            sz_centipt: run.sz_centipt,
+            color: resolved_color_to_rgba8(run.color),
+            glyphs: run.glyphs_emu,
+        },
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod glyph_run_conversion_tests {
+    use super::*;
+
+    fn run(paragraph_index: u32, sz_centipt: i32) -> ResolvedTextRun {
+        ResolvedTextRun {
+            shape_id: ObjectId::from_key("a#1"),
+            paragraph_index,
+            text: "hello".to_string(),
+            sz_centipt,
+            color: ResolvedColor {
+                r: 10,
+                g: 20,
+                b: 30,
+                a: 255,
+            },
+            glyphs_emu: vec![],
+        }
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_threads_paragraph_index_into_line_index_not_swapped_with_size() {
+        let (id, glyph_run) = text_run_to_glyph_run(run(3, 4400));
+        assert_eq!(id, ObjectId::from_key("a#1"));
+        assert_eq!(
+            glyph_run.line_index, 3,
+            "paragraph_index must reach line_index unchanged -- a field-swap \
+             regression (e.g. with sz_centipt) would fail this assertion"
+        );
+        assert_eq!(
+            glyph_run.sz_centipt, 4400,
+            "sz_centipt must stay sz_centipt, not the paragraph index"
+        );
+        assert_eq!(
+            glyph_run.color,
+            Rgba8 {
+                r: 10,
+                g: 20,
+                b: 30,
+                a: 255
+            },
+            "the run's own resolved color must reach GlyphRunPaint unchanged"
+        );
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_preserves_distinct_line_indices_across_multiple_paragraphs() {
+        let (_, glyph_run_a) = text_run_to_glyph_run(run(0, 1800));
+        let (_, glyph_run_b) = text_run_to_glyph_run(run(5, 1800));
+        assert_eq!(glyph_run_a.line_index, 0);
+        assert_eq!(glyph_run_b.line_index, 5);
+        assert_ne!(
+            glyph_run_a.line_index, glyph_run_b.line_index,
+            "two distinct paragraphs must not collapse to the same line_index"
+        );
+    }
 }
 
 /// Slide-selection + scale-parsing failure classes for

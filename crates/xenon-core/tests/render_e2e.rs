@@ -2964,6 +2964,71 @@ fn render_slide_by_index_accepts_a_valid_scale_string_and_actually_scales() {
     );
 }
 
+// ---------------------------------------------------------------------
+// Real-file-caught content-loss regression: a shape's real visible text
+// sitting in a paragraph's second (not first) run must still be resolved
+// -- the exact gap an adversarial verification pass caught by rendering
+// this file through the actual `xenon` CLI and inspecting the PNG.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_sd_tdf106638.pptx` slide 1's subtitle shape
+/// ("Sous-titre 2", `cNvPr id="3"`, `p:ph type="subTitle" idx="1"`): its
+/// second paragraph (0-based index 1) splits one real, visible sentence
+/// across two runs -- a lone leading run of two characters, a Wingdings
+/// private-use-area glyph (`U+F0E0`) followed by a literal space
+/// (`<a:t>\u{f0e0} </a:t>`, red, tagged `a:sym typeface="Wingdings"`),
+/// followed by the actual sentence run
+/// (`<a:t>stratégique si la France veut se positionner</a:t>`, same
+/// color) -- hand-verified byte-for-byte against the raw slide XML
+/// (`<a:t>` content decoded to codepoints `F0E0 0020`, then the sentence,
+/// via a dedicated hex dump, not eyeballed). Before the fix this test
+/// guards, `xenon_core::text::resolve_slide_text_runs` resolved only
+/// `para.runs.first()` per paragraph, so this shape rendered nothing but
+/// that lone leading run (a stray glyph mark -- Carlito has no glyph for
+/// `U+F0E0`, so it painted as tofu/notdef -- with the real sentence
+/// silently dropped) when run through the actual `xenon` CLI -- proven
+/// directly against the resolved model here, not just a hand-built
+/// fixture.
+#[test]
+fn real_world_lo_sd_tdf106638_slide1_subtitle_composes_both_runs_of_its_sentence_paragraph() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf106638.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1, "this fixture has exactly one slide");
+    let slide1 = &names[0];
+
+    let subtitle_id = ObjectId::derive_shape(slide1, 3);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let sentence_run = scene
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == subtitle_id && r.paragraph_index == 1)
+        .expect("the subtitle's second paragraph (index 1) must resolve one composed entry");
+    assert_eq!(
+        sentence_run.text, "\u{f0e0} stratégique si la France veut se positionner",
+        "the paragraph's two runs (a lone leading Wingdings-PUA-glyph-plus-\
+         space run, then the real sentence) must compose into one string \
+         -- resolving only the first run would silently drop the entire \
+         visible sentence, the real content-loss bug this test guards \
+         against"
+    );
+    assert!(
+        sentence_run.glyphs_emu.len() > 20,
+        "the composed sentence must actually shape into real glyphs, not \
+         just the one leading space"
+    );
+
+    // Render through the actual CLI entry point end to end on this exact
+    // file -- the same real-file-through-the-real-command proof this
+    // file's other real_world_* tests already require.
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, _pixels) = decode_png(&png_bytes);
+    assert!(w > 0 && h > 0, "a real decoded canvas, got {w}x{h}");
+}
+
 #[test]
 fn render_slide_by_index_rejects_a_corrupt_package() {
     let garbage = b"this is not a zip/opc container".to_vec();

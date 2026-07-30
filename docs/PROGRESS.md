@@ -1686,7 +1686,139 @@
   stalled either way. This run's own commit touches only
   `specs/spec02.tex` and this file.
 
+  **Sixty-first run — the multi-run-per-paragraph content-loss half of
+  gap #1 is now closed, real file re-verified.** `git log --oneline -5`/
+  `git status` at the very start showed `6b245a4` at HEAD (a
+  Blockers-resolution doc commit landed after the sixtieth run's own
+  `bf459a8`) with the identical four files
+  (`crates/xenon-core/src/{render.rs,text.rs}`,
+  `crates/xenon-raster/src/{backend.rs,render.rs}`) still modified/
+  uncommitted, matching this run's own briefing precisely. `stat`'s own
+  mtimes on all four were **already ~9h45m stale** relative to this run's
+  own start (`1785382420`-`1785382510` vs. a start time of `1785417495`)
+  — not a "wait a few seconds and recheck" case; a check *interval this
+  large* is itself the freshness evidence, no further polling added
+  anything a ten-hour-old mtime hadn't already shown. Per this run's own
+  briefing's own decision tree (scenario (b): incomplete but sound and
+  genuinely not actively changing), this run read every one of the four
+  files' diffs in full (not a summary) before touching anything and
+  confirmed the sixtieth run's own account verbatim: `xenon_core::text::
+  resolve_shape_text_runs` had been extended to resolve **every
+  paragraph's own first run** (one [`ResolvedTextRun`] per paragraph,
+  `paragraph_index`/`line_index` threaded through `render.rs`/
+  `backend.rs`/raster `render.rs` to offset each line's own baseline,
+  with real tests of its own) — genuine, tested progress, but still
+  `para.runs.first()` only, so a paragraph whose real visible content
+  sits in its second (or later) run still silently dropped it. This run
+  then **independently re-rendered the exact real file the original bug
+  report named** (`Test_Examples/pptx/lo_sd_tdf106638.pptx` slide 1)
+  through the actual CLI against the working tree exactly as found
+  (nothing reverted) *before* making any change, to confirm the sixtieth
+  run's own finding firsthand rather than trust its prose: the rendered
+  PNG showed only a small red notdef/box mark near the top of the
+  content placeholder, no readable sentence — byte-for-byte the same
+  symptom that run described. Extended `xenon_core::text::
+  resolve_paragraph_text_run` in place (built directly on the live diff
+  rather than reverting or duplicating it) so a paragraph's composed
+  [`ResolvedTextRun::text`] is now **every one of that paragraph's own
+  runs' decoded text, concatenated in document order** (no separator —
+  ECMA gives runs no implicit whitespace of their own), while
+  deliberately keeping size/color resolution at the paragraph's **first**
+  run only (a documented, narrower simplification, left as the obvious
+  next slice rather than expanded further this run). Hand-verified the
+  real file's own bytes with a dedicated hex dump (not eyeballed) before
+  writing the regression test: the subtitle shape's ("Sous-titre 2",
+  `cNvPr id="3"`) second paragraph (0-based index 1) really does split
+  its one visible sentence across exactly two runs — a lone leading run
+  of two characters, a Wingdings private-use-area glyph (`U+F0E0`)
+  followed by a literal space, then the sentence run itself. Four new
+  tests added: three unit tests in `crates/xenon-core/src/text.rs`
+  (`resolve_slide_text_runs_composes_every_runs_text_within_one_paragraph`
+  — the exact two-run shape reproduced synthetically;
+  `resolve_slide_text_runs_composition_skips_a_run_with_no_a_t_the_same_as_a_line_break`;
+  `resolve_slide_text_runs_uses_the_first_runs_own_size_and_color_for_the_whole_composed_line`
+  — documents the still-first-run-only sz/color simplification so a
+  future per-run-style extension has a named regression to update, not a
+  silent behavior change) and one **committed** real-file regression test
+  in `crates/xenon-core/tests/render_e2e.rs`
+  (`real_world_lo_sd_tdf106638_slide1_subtitle_composes_both_runs_of_its_sentence_paragraph`)
+  that resolves the real file's own scene directly (not a pixel probe)
+  and asserts the composed text equals
+  `"\u{f0e0} stratégique si la France veut se positionner"` verbatim,
+  plus a `glyphs_emu.len() > 20` sanity check and an actual
+  `render_slide_png_with_theme` call proving the pipeline doesn't
+  panic/error on this exact file end to end. **Re-rendered the same real
+  file through the actual `xenon` CLI one more time after the fix,
+  post-`cargo fmt`, and inspected the PNG by eye**: the shape now shows
+  its real, correct, readable sentence — `stratégique si la France veut
+  se positionner` — in red, preceded by one small notdef/tofu box for the
+  `U+F0E0` Wingdings glyph (an honest, separate, already-documented gap:
+  Carlito has no glyph for that codepoint, and this module already
+  documents shaping every run against Carlito "regardless of its own
+  authored typeface" — not a new regression this run introduced or
+  papered over). `cargo test --workspace` immediately before this run's
+  own changes: **560 passed / 0 failed** (summed from every per-crate
+  `test result:` line actually executed, cross-checked against a raw
+  `... ok`-line count, both agreeing at 560 — this run's own freshly
+  measured baseline, at current `HEAD` (`6b245a4`) plus the same
+  four-file uncommitted diff; not inconsistent with the sixtieth run's
+  own "554", which was measured at an earlier point in the same history,
+  before that run's own `bf459a8` commit — with its own 5 new tests —
+  had landed). After this run's own four new tests: **564 passed / 0
+  failed**, again
+  cross-checked two ways. `cargo fmt --check`/`cargo clippy --workspace
+  --all-targets -- -D warnings` both clean; `layer_check.rs`'s
+  `layer_dag_matches_arch_req_1` still green. `git status` reconfirmed
+  immediately before this run's own commit: only the same five files
+  this run touched (the four extended in place, plus this doc) are
+  staged; the long-standing non-colliding untracked files
+  (`Test_Examples/`, the PDF/zip spec archives, `crates/xenon-model/
+  examples/`, `tools/gen_synthetic_pptx.ps1`) remain present and
+  untouched. **Gap #2 (`RunProps.bold`/`.italic` parsed but never
+  affecting rendering) was re-confirmed still open and deliberately not
+  started this run** — this run's own briefing named it as a candidate
+  only once the concurrent instance's files were confirmed stale, and by
+  the time that was confirmed this run's own coherent slice (finishing
+  the in-flight content-loss fix) was already the chosen target; per this
+  file's own standing "one coherent slice per run" discipline, gap #2 was
+  left for a fresh run rather than splitting effort. A concrete
+  tractability note for whoever picks it up next: true bold/italic
+  *glyph* rendering would need bold/italic font files, which the standing
+  constraints explicitly gate behind a fresh, separate decision (Carlito
+  Regular only, confirmed) — but a **synthetic/faux** bold (e.g. stroke-
+  and-fill or a small multi-offset paint dilation on the existing glyph
+  outline) and faux italic (a shear/skew transform on the glyph outline
+  before painting) need **no new font file at all**, are purely raster-
+  side (`crates/xenon-raster/src/render.rs`'s `paint_glyph_run`), and
+  would not reopen the settled font-bundling authorization question —
+  worth checking directly against `tiny-skia`'s own stroke/transform API
+  before assuming it needs a new dependency.
+
 ## In flight
+- **Sixty-first run**: this is the run that finally committed the four
+  files every one of the fifty-seventh through sixtieth runs' own notes
+  tracked as a live/recently-live concurrency episode
+  (`crates/xenon-core/src/{render.rs,text.rs}`, `crates/xenon-raster/
+  src/{backend.rs,render.rs}`). At this run's own start their mtimes
+  were ~9h45m old relative to the check — no longer a "wait and see"
+  case, so per this run's own briefing's own decision tree this run read
+  the full diff, independently re-confirmed the sixtieth run's own
+  finding against the real file (still broken on
+  `lo_sd_tdf106638.pptx` slide 1 at that point), then extended the same
+  in-flight work in place rather than reverting or duplicating it — see
+  the `## Status` entry above for the complete before/after account,
+  the exact tests added, and the exact real-file re-render evidence.
+  This run's own commit includes all four of those files plus a new
+  test in `crates/xenon-core/tests/render_e2e.rs` and this doc; nothing
+  else in the working tree was touched — the long-standing non-colliding
+  untracked files (`Test_Examples/`, the PDF/zip spec archives,
+  `crates/xenon-model/examples/`, `tools/gen_synthetic_pptx.ps1`) were
+  reconfirmed present and untouched immediately before this run's own
+  commit. Gap #2 (bold/italic) remains open and was not started this
+  run (see the `## Status` entry's own tractability note) — a clean
+  pickup for a fresh run, not a concurrency-avoidance decision this
+  time, since no other instance was found live anywhere this run
+  checked.
 - **Sixtieth run**: `git log --oneline -20` at the very start showed
   `bf459a8` at HEAD (the fifty-ninth run's own commit) with
   `crates/xenon-core/src/{render.rs,text.rs}` and `crates/xenon-raster/
@@ -2341,6 +2473,96 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-30 sixty-first run — the multi-run-
+## per-paragraph half of gap #1's content-loss bug: `xenon_core::text`
+## now concatenates every run's own text within a paragraph, not just
+## the first, closing the exact "silently drops the real sentence" gap
+## the fifty-ninth/sixtieth runs' own real-file re-renders demonstrated;
+## verified by independently re-rendering `Test_Examples/pptx/
+## lo_sd_tdf106638.pptx` slide 1 through the actual `xenon` CLI both
+## before and after. Gap #2 (bold/italic) remains open, deliberately not
+## started this run — see `## Status`/`## In flight` above for the full
+## account, exact test names, and a tractability note for the next run)
+
+**What this run actually did.** `crates/xenon-core/src/{render.rs,
+text.rs}` and `crates/xenon-raster/src/{backend.rs,render.rs}` (found
+live-uncommitted at this run's own start, extended in place — see
+`## In flight` above for the concurrency account) plus a new test in
+`crates/xenon-core/tests/render_e2e.rs`:
+
+1. `xenon_core::text::resolve_paragraph_text_run` now builds each
+   paragraph's own [`ResolvedTextRun::text`] by concatenating **every**
+   run's own decoded text in document order (`para.runs.iter().map(|r|
+   r.text.as_str()).collect()`), instead of reading only
+   `para.runs.first()`. Size/color resolution deliberately still comes
+   from the paragraph's first run only — a documented, narrower
+   remaining simplification, not conflated with the content-loss fix
+   itself.
+2. Doc comments updated throughout (`ResolvedTextRun`'s own struct and
+   field docs, `resolve_slide_text_runs`'s module doc comment,
+   `SlideSceneWithFills::text_runs`'s own doc comment in `render.rs`) to
+   describe the composition rule and cite the real file that
+   demonstrated the bug, rather than silently changing behavior out from
+   under stale prose.
+3. Four new tests: three unit tests in `xenon-core::text`
+   (`resolve_slide_text_runs_composes_every_runs_text_within_one_paragraph`,
+   reproducing the real shape's own two-run structure synthetically;
+   `resolve_slide_text_runs_composition_skips_a_run_with_no_a_t_the_same_as_a_line_break`;
+   `resolve_slide_text_runs_uses_the_first_runs_own_size_and_color_for_the_whole_composed_line`,
+   pinning the still-open sz/color simplification as an explicit,
+   named regression rather than an implicit accident) and one real-file
+   `render_e2e.rs` regression test,
+   `real_world_lo_sd_tdf106638_slide1_subtitle_composes_both_runs_of_its_sentence_paragraph`,
+   that resolves `Test_Examples/pptx/lo_sd_tdf106638.pptx` slide 1's own
+   scene directly and asserts the subtitle shape's second paragraph
+   (`paragraph_index == 1`) composes to
+   `"\u{f0e0} stratégique si la France veut se positionner"` verbatim
+   (the paragraph's real two-run structure, hand-verified with a
+   dedicated hex dump of the raw XML's `<a:t>` contents: codepoints
+   `F0E0 0020`, then the sentence — not eyeballed), plus a real
+   `render_slide_png_with_theme` call proving the pipeline still renders
+   this exact file end to end without erroring.
+4. **Real pixel evidence, both directions.** Rendered
+   `Test_Examples/pptx/lo_sd_tdf106638.pptx --slide 1` through the actual
+   `xenon` CLI *before* touching any code (working tree exactly as the
+   concurrent instance left it): the PNG showed only a small red
+   notdef/box mark near the top of the content placeholder, no readable
+   text — confirming the sixtieth run's own finding firsthand. Rendered
+   the same file again *after* the fix (post-`cargo fmt`, so the final
+   committed code): the subtitle now shows its real, correct sentence —
+   `stratégique si la France veut se positionner` — in red, preceded by
+   one small notdef/tofu mark for the paragraph's own leading `U+F0E0`
+   Wingdings glyph (Carlito has no glyph for that codepoint — an
+   honest, pre-existing, separately-documented gap, not a new
+   regression: this module has always shaped every run against Carlito
+   "regardless of its own authored typeface").
+
+**Test counts** (both by summed per-crate `test result:` lines and by a
+raw `... ok`-line grep, agreeing both times): `cargo test --workspace`
+at this run's own start (current `HEAD` `6b245a4`, plus the same
+four-file uncommitted diff this run found and extended) — **560 passed
+/ 0 failed**. After this run's own four new tests — **564 passed / 0
+failed**. `cargo build --workspace` clean; `cargo fmt --check` clean
+(after running `cargo fmt`, which reformatted only whitespace in the two
+files this run had just edited — no behavior change, re-verified by
+re-rendering the same real file post-fmt and getting byte-identical PNG
+size); `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`layer_check.rs`'s `layer_dag_matches_arch_req_1` still green.
+
+**Not done / still open, honestly**: gap #2 (`RunProps.bold`/`.italic`
+parsed but never affecting rendering) — not touched this run, see
+`## Status` above for a concrete, no-new-font-file tractability note
+(faux bold/italic via raster-side stroke/shear transforms). Size/color
+per-run (not just per-paragraph-first-run) composition remains a
+documented, narrower simplification on top of this run's own fix, named
+explicitly in the new tests and doc comments so it isn't rediscovered
+from scratch. Mid-paragraph `a:br` line breaks still contribute no
+characters at all (unchanged by this run — `Run::text` never contains
+`\n` per the typed model's own invariant, so this is inherited scope,
+not a regression). Bullets/autofit/line-wrapping-within-a-paragraph:
+still entirely unresolved, unchanged by this run. REQ: SPEC-04 LR-A3,
+SPEC-16 FONT-REQ-1/2.
 
 ## Done (this iteration, 2026-07-29 sixtieth run — SPEC-02 registry-
 ## discipline spec edit closing the internal crate/directory naming

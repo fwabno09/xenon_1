@@ -324,25 +324,33 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
 /// Like
 /// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients`],
 /// but shapes whose `ObjectId` appears in `glyph_runs` additionally paint
-/// their own resolved text run (`xenon_core::text::
-/// resolve_slide_text_runs` — SPEC-04 LR-A3's shaping step, SPEC-16
-/// FONT-REQ-1's bundled Carlito font) on top of their fill/stroke,
-/// painted last (RN-REQ-17: within one shape, fill then stroke then
-/// text — z-order across shapes is unaffected). `font_bytes` is the one
-/// bundled engine font every run in `glyph_runs` shapes against
-/// (`xenon_core::fonts::CARLITO_REGULAR` — this crate has no font
-/// asset of its own, ARCH-REQ-1's layering keeps bundled assets in
-/// `xenon-core`, so the caller supplies the bytes).
+/// their own resolved text (`xenon_core::text::resolve_slide_text_runs`
+/// — SPEC-04 LR-A3's shaping step, SPEC-16 FONT-REQ-1's bundled Carlito
+/// font) on top of their fill/stroke, painted last (RN-REQ-17: within
+/// one shape, fill then stroke then text — z-order across shapes is
+/// unaffected). **`glyph_runs` is a plain `Vec`, not a map keyed
+/// uniquely by `ObjectId` — a shape may have more than one entry (one
+/// per resolved text line, [`GlyphRunPaint::line_index`]), and every
+/// matching entry paints**, not just the first (a real multi-paragraph
+/// `p:txBody` routinely produces several entries sharing one shape's
+/// id). `font_bytes` is the one bundled engine font every run in
+/// `glyph_runs` shapes against (`xenon_core::fonts::CARLITO_REGULAR` —
+/// this crate has no font asset of its own, ARCH-REQ-1's layering keeps
+/// bundled assets in `xenon-core`, so the caller supplies the bytes).
 ///
 /// Positioning is a **documented, narrow-first-slice simplification,
 /// not SPEC-04's full line-box/baseline model**: each run's pen starts
 /// at its own shape's resolved top-left device-px corner (`quad_px[0]`
 /// — no `a:bodyPr` inset, no anchor, no wrapping), with the baseline
-/// placed one resolved em (`sz_centipt`, scaled by `scale_fx`) below
-/// that corner — a common, honest approximation, not a real ascent-
-/// metric-based baseline ([`crate::glyph::font_summary`], this crate's
-/// own font metadata reader, does not yet expose ascent/descent). A
-/// shape absent from `glyph_runs` renders exactly as
+/// placed `(line_index + 1)` resolved ems (`sz_centipt`, scaled by
+/// `scale_fx`) below that corner — `line_index` 0 (a shape's first, or
+/// only, line) is exactly one em down, `line_index` 1 two ems down, and
+/// so on; see [`paint_glyph_run`]'s own doc comment for why this is
+/// each line's *own* size, not a running sum across heterogeneous
+/// per-line sizes. A common, honest approximation, not a real
+/// ascent-metric-based baseline ([`crate::glyph::font_summary`], this
+/// crate's own font metadata reader, does not yet expose
+/// ascent/descent). A shape absent from `glyph_runs` renders exactly as
 /// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients`]
 /// would, so this is behavior-identical whenever `glyph_runs` is empty.
 #[allow(clippy::too_many_arguments)]
@@ -448,8 +456,11 @@ fn render_scene_png_core(
             }
         }
         // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
-        // — within one shape, not across shapes).
-        if let Some((_, run)) = glyph_runs.iter().find(|(id, _)| *id == src.id) {
+        // — within one shape, not across shapes). A shape may have
+        // *multiple* `glyph_runs` entries (one per resolved text line,
+        // `GlyphRunPaint::line_index` — see its own doc comment); every
+        // matching entry paints, not just the first.
+        for (_, run) in glyph_runs.iter().filter(|(id, _)| *id == src.id) {
             paint_glyph_run(&mut backend, quad_px, run, font_bytes, scale_fx);
         }
     }
@@ -460,15 +471,31 @@ fn render_scene_png_core(
 /// Paint one shape's own resolved [`GlyphRunPaint`] — see
 /// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs`]'s
 /// own doc comment for the documented pen-origin/baseline
-/// simplification this implements. Every EMU quantity (`sz_centipt` via
-/// the ECMA `1 pt = 12700 EMU` identity, already folded into the same
-/// `* 127` factor `xenon_layout::shape::advance_to_emu`'s own doc
-/// comment names; each glyph's advance/offset) is converted through the
-/// same `scale_fx`-aware `emu_to_px_scaled` every other resolved
-/// quantity in this module already uses. A glyph whose id does not fit
-/// `u16` (never true for a real OpenType/TrueType font, whose glyph
-/// ids are `u16` by the format's own definition — REL-REQ-5 discipline,
-/// not an expected path) is skipped, not fabricated.
+/// simplification this implements. `run.line_index` (0 = the shape's
+/// own first line) pushes the baseline down by that many additional
+/// resolved ems of *this run's own* size — a documented, narrow
+/// simplification, not `a:lnSpc` line-spacing resolution: a paragraph
+/// at a smaller size than an earlier one is *not* positioned as if the
+/// earlier line's own (larger) height had been used, since nothing here
+/// tracks cumulative height across heterogeneous per-line sizes, only
+/// `(line_index + 1) * this_lines_own_em`. Every EMU quantity
+/// (`sz_centipt` via the ECMA `1 pt = 12700 EMU` identity, already
+/// folded into the same `* 127` factor
+/// `xenon_layout::shape::advance_to_emu`'s own doc comment names; each
+/// glyph's advance/offset) is converted through the same
+/// `scale_fx`-aware `emu_to_px_scaled` every other resolved quantity in
+/// this module already uses. A glyph whose id does not fit `u16` (never
+/// true for a real OpenType/TrueType font, whose glyph ids are `u16` by
+/// the format's own definition — REL-REQ-5 discipline, not an expected
+/// path) is skipped, not fabricated. `line_index`'s own `+ 1` uses
+/// `saturating_add` rather than a bare `+` for the identical REL-REQ-5
+/// reason `xenon_core::text::resolve_shape_text_runs` guards its own
+/// paragraph-index conversion with `u32::try_from` rather than `as`: a
+/// `line_index` of `u32::MAX` is never produced by any caller this
+/// engine ships today, but a bare `+ 1` would panic on overflow in a
+/// debug/test build and silently wrap to line 0 in release — this way
+/// it instead saturates at the largest representable line number, an
+/// honestly-degenerate-but-never-crashing answer.
 fn paint_glyph_run(
     backend: &mut TinySkiaBackend,
     quad_px: &[(i64, i64); 4],
@@ -486,7 +513,9 @@ fn paint_glyph_run(
     if ppem <= 0.0 {
         return;
     }
-    let baseline_y = origin_y + ppem;
+    #[allow(clippy::cast_precision_loss)]
+    let line_number = run.line_index.saturating_add(1) as f32;
+    let baseline_y = origin_y + line_number * ppem;
     let mut pen_x = origin_x;
     for glyph in &run.glyphs {
         #[allow(clippy::cast_precision_loss)]
@@ -1052,6 +1081,7 @@ mod tests {
             y_offset: 0,
         };
         let run = GlyphRunPaint {
+            line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
             glyphs: vec![glyph],
@@ -1106,6 +1136,251 @@ mod tests {
              default hairline outline: without={} with={}",
             count_dark(&without_glyphs_png),
             count_dark(&with_glyphs_png)
+        );
+    }
+
+    /// `GlyphRunPaint::line_index` must actually move the baseline down,
+    /// not just be accepted and ignored — proven by comparing two
+    /// separate single-line renders (`line_index` 0 vs 2) rather than
+    /// asserting an exact pixel row (Ahem's own glyph geometry is an
+    /// implementation detail of the font, not this crate's own logic).
+    #[test]
+    fn glyph_run_line_index_moves_the_baseline_down_not_just_accepted_and_ignored() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px at scale 1.0 -- tall enough for 3 lines
+            slide_h_emu: 1_905_000,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 2000i32; // 20pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_at = |line_index: u32| GlyphRunPaint {
+            line_index,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            glyphs: vec![glyph],
+        };
+        let render_with_line = |line_index: u32| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_at(line_index))],
+                font_test_data::AHEM,
+            )
+            .expect("renders with a single glyph run")
+        };
+        // The topmost dark row *strictly inside* the canvas (rows/columns
+        // 1..len-1), skipping the shape's own default hairline outline
+        // painted along the outermost border -- isolating the glyph's
+        // own paint from the unrelated stroke.
+        let topmost_interior_dark_row = |png_bytes: &[u8]| -> Option<u32> {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            let width = info.width;
+            let height = info.height;
+            (1..height.saturating_sub(1)).find(|&y| {
+                (1..width.saturating_sub(1)).any(|x| {
+                    let i = ((y * width + x) * 4) as usize;
+                    buf[i] < 200
+                })
+            })
+        };
+        let png_line0 = render_with_line(0);
+        let png_line2 = render_with_line(2);
+        let top0 = topmost_interior_dark_row(&png_line0)
+            .expect("line_index 0 must paint something away from the border stroke");
+        let top2 = topmost_interior_dark_row(&png_line2)
+            .expect("line_index 2 must paint something away from the border stroke");
+        assert!(
+            top2 > top0,
+            "line_index 2 must paint strictly below line_index 0: top0={top0} top2={top2}"
+        );
+    }
+
+    /// The gap the previous test alone doesn't close: it only ever
+    /// passes **one** `glyph_runs` entry per render call (comparing two
+    /// *separate* renders). If `render_scene_png_core`'s own loop were
+    /// reverted from `.filter(...)` back to a `.find(...)` that only
+    /// paints the first matching entry per shape id, every existing
+    /// test in this file would still pass -- silently reintroducing
+    /// "only a shape's first paragraph ever paints", the exact
+    /// limitation this whole multi-line slice exists to remove. This
+    /// test passes **two** entries sharing one `ObjectId` into a
+    /// **single** render call and requires both to actually paint.
+    #[test]
+    fn multiple_glyph_run_entries_sharing_one_shape_id_all_paint_in_a_single_render_call() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px at scale 1.0 -- tall enough for 3 lines
+            slide_h_emu: 1_905_000,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 2000i32; // 20pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_at = |line_index: u32| GlyphRunPaint {
+            line_index,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            glyphs: vec![glyph],
+        };
+        let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                entries,
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let dark_at_row = |png_bytes: &[u8], y: u32| -> bool {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            let width = info.width;
+            (1..width.saturating_sub(1)).any(|x| {
+                let i = ((y * width + x) * 4) as usize;
+                buf[i] < 200
+            })
+        };
+        let topmost_interior_dark_row = |png_bytes: &[u8]| -> Option<u32> {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            let width = info.width;
+            let height = info.height;
+            (1..height.saturating_sub(1)).find(|&y| {
+                (1..width.saturating_sub(1)).any(|x| {
+                    let i = ((y * width + x) * 4) as usize;
+                    buf[i] < 200
+                })
+            })
+        };
+        // Ground truth: each line's own row, painted in isolation.
+        let top0 = topmost_interior_dark_row(&render_with(&[(id, run_at(0))]))
+            .expect("line 0 paints something in isolation");
+        let top2 = topmost_interior_dark_row(&render_with(&[(id, run_at(2))]))
+            .expect("line 2 paints something in isolation");
+        assert!(
+            top2 > top0,
+            "sanity: distinct rows, same as the sibling test"
+        );
+
+        // The real test: BOTH entries, sharing one `ObjectId`, in ONE call.
+        let combined = render_with(&[(id, run_at(0)), (id, run_at(2))]);
+        assert!(
+            dark_at_row(&combined, top0),
+            "line 0's own row must still paint when a second entry for the same \
+             shape is also present in the same glyph_runs table"
+        );
+        assert!(
+            dark_at_row(&combined, top2),
+            "line 2's own row must ALSO paint -- every matching glyph_runs entry \
+             must paint, not just the first one found for a given shape id"
+        );
+    }
+
+    /// RN-INV-1 (identical input -> byte-identical PNG) re-verified with
+    /// `glyph_runs` genuinely present -- every other determinism test in
+    /// this module (`rendering_twice_is_byte_identical`) renders a
+    /// text-free scene, so it cannot catch nondeterminism introduced by
+    /// this diff's own new `line_index`-driven float arithmetic
+    /// (`paint_glyph_run`'s `(line_index + 1) * ppem`) or by iterating
+    /// multiple `glyph_runs` entries per shape.
+    #[test]
+    fn rendering_twice_with_multiple_glyph_runs_is_byte_identical() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000,
+            slide_h_emu: 1_905_000,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 2000i32;
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_at = |line_index: u32| GlyphRunPaint {
+            line_index,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            glyphs: vec![glyph],
+        };
+        let entries = [(id, run_at(0)), (id, run_at(2))];
+        let render_once = || {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &entries,
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        assert_eq!(
+            render_once(),
+            render_once(),
+            "RN-INV-1: identical input, including a multi-line glyph_runs table, \
+             must render byte-identical PNG bytes"
         );
     }
 }
