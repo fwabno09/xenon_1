@@ -348,18 +348,51 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
 /// bundled assets in `xenon-core`, so the caller supplies the bytes).
 ///
 /// Positioning is a **documented, narrow-first-slice simplification,
-/// not SPEC-04's full line-box/baseline model**: each run's pen starts
-/// at its own shape's resolved top-left device-px corner (`quad_px[0]`
-/// — no `a:bodyPr` inset, no anchor, no wrapping), with the baseline
-/// placed `(line_index + 1)` resolved ems (`sz_centipt`, scaled by
-/// `scale_fx`) below that corner — `line_index` 0 (a shape's first, or
-/// only, line) is exactly one em down, `line_index` 1 two ems down, and
-/// so on; see [`paint_glyph_run`]'s own doc comment for why this is
-/// each line's *own* size, not a running sum across heterogeneous
-/// per-line sizes. A common, honest approximation, not a real
-/// ascent-metric-based baseline ([`crate::glyph::font_summary`], this
-/// crate's own font metadata reader, does not yet expose
-/// ascent/descent). A shape absent from `glyph_runs` renders exactly as
+/// not SPEC-04's full line-box/baseline model**: the *first* `glyph_runs`
+/// entry painted for a given shape/`line_index` starts its pen at that
+/// shape's resolved top-left device-px corner (`quad_px[0]` — no
+/// `a:bodyPr` inset, no anchor, no wrapping), with the baseline placed
+/// `(line_index + 1)` resolved ems (that *first* entry's own `sz_centipt`,
+/// scaled by `scale_fx`) below that corner — `line_index` 0 (a shape's
+/// first, or only, line) is exactly one em down, `line_index` 1 two ems
+/// down, and so on; see [`paint_glyph_run`]'s own doc comment for why
+/// this is each line's own *first run's* size, not a running sum across
+/// heterogeneous per-line sizes. A common, honest approximation, not a
+/// real ascent-metric-based baseline ([`crate::glyph::font_summary`],
+/// this crate's own font metadata reader, does not yet expose
+/// ascent/descent).
+///
+/// **Multiple runs per line, pen continuation + one shared baseline**: a
+/// shape's paragraph with more than one run (`xenon_core::text::
+/// ResolvedTextRun::run_index` — real per-run size/color/bold/italic, not
+/// a paragraph-first-run-only simplification) now produces several
+/// consecutive `glyph_runs` entries sharing one `line_index`. Every
+/// *subsequent* entry sharing the immediately preceding entry's own
+/// `line_index` (a) continues painting from that preceding entry's own
+/// final pen position, rather than resetting to the shape's own left
+/// corner, and (b) reuses that preceding entry's own already-computed
+/// baseline `y`, rather than recomputing one from its own (possibly
+/// different) `sz_centipt` — see [`paint_glyph_run`]'s own doc comment
+/// for the real-file bug this second part fixes (a differently sized run
+/// sharing a line with an earlier one used to land on a visibly different
+/// row, as if it had wrapped, when it had not). Together, several runs
+/// belonging to one paragraph paint as one continuous line of text at one
+/// shared baseline — a larger run's glyphs simply extend further above
+/// that baseline, not several independently left-aligned, vertically
+/// staggered fragments. A new `line_index` (a different paragraph) still
+/// resets both the pen and the baseline computation to the shape's own
+/// left corner / that new line's own first run. This relies on
+/// `glyph_runs` entries for one shape/line_index appearing
+/// **consecutively, in document order** — true for every real caller
+/// today ([`xenon_core`]'s own resolution pipeline preserves
+/// shape-then-paragraph-then-run document order end to end) but not
+/// independently enforced by this function: a caller that interleaved a
+/// different shape's or a different line's entry between two same-line
+/// entries would only see the pen/baseline continue across the two that
+/// ended up immediately adjacent in the given slice, not re-sorted by
+/// `line_index` first.
+///
+/// A shape absent from `glyph_runs` renders exactly as
 /// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients`]
 /// would, so this is behavior-identical whenever `glyph_runs` is empty.
 #[allow(clippy::too_many_arguments)]
@@ -556,11 +589,36 @@ fn render_scene_png_core(
         }
         // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
         // — within one shape, not across shapes). A shape may have
-        // *multiple* `glyph_runs` entries (one per resolved text line,
-        // `GlyphRunPaint::line_index` — see its own doc comment); every
-        // matching entry paints, not just the first.
+        // *multiple* `glyph_runs` entries — one per resolved *run*, not
+        // per line (`GlyphRunPaint::line_index` groups them into lines,
+        // see this function's own sibling entry point's doc comment for
+        // the pen-continuation rule); every matching entry paints, not
+        // just the first. `pen_x`/`baseline_y`/`current_line` track the
+        // previous entry's own ending pen position and this line's own
+        // shared baseline so consecutive entries sharing one `line_index`
+        // continue one continuous line -- same horizontal pen, same
+        // vertical baseline -- instead of each independently resetting to
+        // the shape's own left corner or recomputing its own baseline
+        // from its own (possibly different) size.
+        let mut pen_x: Option<f32> = None;
+        let mut baseline_y: Option<f32> = None;
+        let mut current_line: Option<u32> = None;
         for (_, run) in glyph_runs.iter().filter(|(id, _)| *id == src.id) {
-            paint_glyph_run(&mut backend, quad_px, run, font_bytes, scale_fx);
+            let same_line = current_line == Some(run.line_index);
+            let start_pen_x = if same_line { pen_x } else { None };
+            let shared_baseline_y = if same_line { baseline_y } else { None };
+            let (ending_pen_x, used_baseline_y) = paint_glyph_run(
+                &mut backend,
+                quad_px,
+                run,
+                font_bytes,
+                scale_fx,
+                start_pen_x,
+                shared_baseline_y,
+            );
+            pen_x = Some(ending_pen_x);
+            baseline_y = Some(used_baseline_y);
+            current_line = Some(run.line_index);
         }
     }
     let buf = backend.end()?;
@@ -572,12 +630,14 @@ fn render_scene_png_core(
 /// own doc comment for the documented pen-origin/baseline
 /// simplification this implements. `run.line_index` (0 = the shape's
 /// own first line) pushes the baseline down by that many additional
-/// resolved ems of *this run's own* size — a documented, narrow
-/// simplification, not `a:lnSpc` line-spacing resolution: a paragraph
-/// at a smaller size than an earlier one is *not* positioned as if the
-/// earlier line's own (larger) height had been used, since nothing here
-/// tracks cumulative height across heterogeneous per-line sizes, only
-/// `(line_index + 1) * this_lines_own_em`. Every EMU quantity
+/// resolved ems of *the line's own first run's* size — a documented,
+/// narrow simplification, not `a:lnSpc` line-spacing resolution: a
+/// paragraph at a smaller size than an earlier one is *not* positioned as
+/// if the earlier line's own (larger) height had been used, since
+/// nothing here tracks cumulative height across heterogeneous per-line
+/// sizes, only `(line_index + 1) * this_lines_own_first_runs_em` (see
+/// `shared_baseline_y`'s own doc below for why it is the *first* run's
+/// size specifically, not each run's own). Every EMU quantity
 /// (`sz_centipt` via the ECMA `1 pt = 12700 EMU` identity, already
 /// folded into the same `* 127` factor
 /// `xenon_layout::shape::advance_to_emu`'s own doc comment names; each
@@ -608,28 +668,73 @@ fn render_scene_png_core(
 /// per-glyph quantity in this function already scales by, not a fixed
 /// device-pixel weight that would look proportionally wrong at a
 /// different render scale or font size.
+///
+/// **Pen continuation across runs sharing one line** (see this function's
+/// own caller's, and its sibling entry point's, doc comments for the full
+/// rule): `start_pen_x`, when `Some`, is the previous run's own ending
+/// pen position on the *same* `line_index` — this run's own glyphs then
+/// continue from there instead of starting at the shape's own left
+/// corner. `None` (a shape's first run on a given line, or the shape's
+/// only run) starts at `origin_x` exactly as this function always has.
+///
+/// **One shared baseline per line, not one per run** (a real bug this
+/// crate's own doc comment used to invite: before this fix, every run
+/// independently recomputed `baseline_y` from *its own* `sz_centipt` —
+/// harmless when every run on a line shares one size, but a real found
+/// file (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's pangram
+/// paragraph, `sz="2800"` throughout except one `sz="4700"` run) proved it
+/// visibly wrong: at `line_index` 3, `(line_index + 1) * ppem` scales with
+/// each run's own `ppem`, so the one larger-sized run's baseline landed
+/// dramatically *lower* than its own line's other runs' baseline —
+/// rendering as if it had wrapped to its own separate line entirely,
+/// which it had not). `shared_baseline_y`, when `Some`, is the previous
+/// run's own already-computed baseline on the *same* `line_index` — every
+/// later run on that line reuses it verbatim rather than recomputing from
+/// its own (possibly different) size, so a larger run within a line
+/// extends further *above* the shared baseline (a taller glyph, correctly)
+/// without moving the line itself. `None` (a shape's first run on a given
+/// line) computes the baseline from *that* run's own size, exactly as
+/// this function always has — the documented "each line's own em, no
+/// cumulative height tracking" simplification above is therefore now
+/// precisely "each line's own **first run's** em."
+///
+/// Returns `(this run's own final pen position, the baseline_y actually
+/// used)` so a caller can chain both into the next same-line run's own
+/// `start_pen_x`/`shared_baseline_y`.
 fn paint_glyph_run(
     backend: &mut TinySkiaBackend,
     quad_px: &[(i64, i64); 4],
     run: &GlyphRunPaint,
     font_bytes: &[u8],
     scale_fx: i64,
-) {
+    start_pen_x: Option<f32>,
+    shared_baseline_y: Option<f32>,
+) -> (f32, f32) {
     let (Some(origin_x), Some(origin_y)) = (i64_to_f32(quad_px[0].0), i64_to_f32(quad_px[0].1))
     else {
-        return; // out-of-range origin, same defensive posture as quad_f32
+        // Out-of-range origin, same defensive posture as `quad_f32` --
+        // nothing painted; the pen/baseline positions are meaningless
+        // here too, so just hand back whatever the caller already had
+        // (or 0.0 if this was the line's own first run) rather than
+        // fabricating one.
+        return (start_pen_x.unwrap_or(0.0), shared_baseline_y.unwrap_or(0.0));
     };
     let sz_emu = i64::from(run.sz_centipt) * 127;
     #[allow(clippy::cast_precision_loss)]
     let ppem = emu_to_px_scaled(sz_emu, scale_fx) as f32;
     if ppem <= 0.0 {
-        return;
+        return (
+            start_pen_x.unwrap_or(origin_x),
+            shared_baseline_y.unwrap_or(origin_y),
+        );
     }
     let bold_stroke_width_px = run.bold.then_some(ppem * FAUX_BOLD_WIDTH_RATIO);
-    #[allow(clippy::cast_precision_loss)]
-    let line_number = run.line_index.saturating_add(1) as f32;
-    let baseline_y = origin_y + line_number * ppem;
-    let mut pen_x = origin_x;
+    let baseline_y = shared_baseline_y.unwrap_or_else(|| {
+        #[allow(clippy::cast_precision_loss)]
+        let line_number = run.line_index.saturating_add(1) as f32;
+        origin_y + line_number * ppem
+    });
+    let mut pen_x = start_pen_x.unwrap_or(origin_x);
     for glyph in &run.glyphs {
         #[allow(clippy::cast_precision_loss)]
         let x_offset_px = emu_to_px_scaled(glyph.x_offset, scale_fx) as f32;
@@ -651,6 +756,7 @@ fn paint_glyph_run(
         let x_advance_px = emu_to_px_scaled(glyph.x_advance, scale_fx) as f32;
         pen_x += x_advance_px;
     }
+    (pen_x, baseline_y)
 }
 
 /// Faux-bold stroke width, as a fraction of the run's own resolved
@@ -1525,6 +1631,317 @@ mod tests {
             render_once(),
             "RN-INV-1: identical input, including a multi-line glyph_runs table, \
              must render byte-identical PNG bytes"
+        );
+    }
+
+    /// Multi-run-per-paragraph text (`xenon_core::text::ResolvedTextRun::
+    /// run_index` -- real per-run resolution, not a paragraph-first-run-
+    /// only simplification) produces several consecutive `GlyphRunPaint`
+    /// entries sharing one `line_index`. This proves they paint as one
+    /// continuous line: the second entry's own glyphs must start where
+    /// the first entry's own pen left off, not reset back to the shape's
+    /// own left corner (which would silently repaint on top of the
+    /// first, not extend the line). Ground truth: a single glyph run
+    /// alone establishes "how far right one run's own box reaches"; two
+    /// entries sharing the same `line_index` in one render must reach
+    /// strictly further right than that, proving the second entry's pen
+    /// really did continue.
+    #[test]
+    fn consecutive_glyph_run_entries_sharing_one_line_index_continue_the_pen_position_not_overlapping(
+    ) {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 2_857_500, // 300px at scale 1.0 -- wide enough for two boxes
+            slide_h_emu: 952_500,   // 100px
+            shapes: vec![shape("a#1", (0, 0), (2_857_500, 952_500))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 2000i32; // 20pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0, // .notdef -- a real, full-em-box outline on Ahem
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let one_run = GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            glyphs: vec![glyph],
+        };
+        let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                entries,
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let rightmost_interior_dark_column = |png_bytes: &[u8]| -> Option<u32> {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            let width = info.width;
+            let height = info.height;
+            (1..width.saturating_sub(1)).rev().find(|&x| {
+                (1..height.saturating_sub(1)).any(|y| {
+                    let i = ((y * width + x) * 4) as usize;
+                    buf[i] < 200
+                })
+            })
+        };
+
+        let single_run_png = render_with(&[(id, one_run.clone())]);
+        let right_single = rightmost_interior_dark_column(&single_run_png)
+            .expect("a single glyph run must paint something away from the border stroke");
+
+        let two_runs_png = render_with(&[(id, one_run.clone()), (id, one_run.clone())]);
+        let right_double = rightmost_interior_dark_column(&two_runs_png)
+            .expect("two glyph runs sharing one line must also paint something");
+
+        assert!(
+            right_double > right_single,
+            "a second GlyphRunPaint entry sharing the first's own line_index \
+             must continue painting from the first entry's own final pen \
+             position, extending strictly further right than a single entry \
+             alone: right_single={right_single} right_double={right_double} \
+             (equal would mean the second entry silently repainted on top of \
+             the first at the shape's own left corner instead of continuing)"
+        );
+    }
+
+    /// The sibling case the previous test alone doesn't cover: a
+    /// *different* `line_index` immediately after one or more continued
+    /// runs must still reset the pen to the shape's own left corner, not
+    /// inherit the accumulated pen position from the previous line. Uses
+    /// `line_index` 0 and 2 (not 0 and 1) for the same reason
+    /// `glyph_run_line_index_moves_the_baseline_down_not_just_accepted_and_ignored`
+    /// does: adjacent lines' own full-em glyph boxes can touch at their
+    /// shared row boundary, so a two-line gap keeps the two lines'
+    /// interior dark rows unambiguous.
+    #[test]
+    fn a_new_line_index_resets_the_pen_position_even_after_a_prior_continued_run() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 2_857_500, // 300px
+            slide_h_emu: 1_905_000, // 200px -- tall enough for three lines
+            shapes: vec![shape("a#1", (0, 0), (2_857_500, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 2000i32;
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_at = |line_index: u32| GlyphRunPaint {
+            line_index,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            glyphs: vec![glyph],
+        };
+        let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                entries,
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let topmost_interior_dark_row = |png_bytes: &[u8]| -> Option<u32> {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            let width = info.width;
+            let height = info.height;
+            (1..height.saturating_sub(1)).find(|&y| {
+                (1..width.saturating_sub(1)).any(|x| {
+                    let i = ((y * width + x) * 4) as usize;
+                    buf[i] < 200
+                })
+            })
+        };
+        let leftmost_dark_column_in_row = |png_bytes: &[u8], y: u32| -> Option<u32> {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            let width = info.width;
+            (1..width.saturating_sub(1)).find(|&x| {
+                let i = ((y * width + x) * 4) as usize;
+                buf[i] < 200
+            })
+        };
+
+        // Ground truth: line 2 painted alone -- its own topmost row and
+        // the leftmost dark column on that row.
+        let line2_alone = render_with(&[(id, run_at(2))]);
+        let line2_top = topmost_interior_dark_row(&line2_alone).expect("line 2 paints alone");
+        let line2_left_alone = leftmost_dark_column_in_row(&line2_alone, line2_top)
+            .expect("line 2's own topmost row has real ink when painted alone");
+
+        // The real subject: line 0 painted with TWO runs (so its own pen
+        // ends up far to the right), immediately followed by a single
+        // line-2 entry in the same render call.
+        let combined = render_with(&[(id, run_at(0)), (id, run_at(0)), (id, run_at(2))]);
+        let combined_left = leftmost_dark_column_in_row(&combined, line2_top)
+            .expect("line 2 must still paint in the combined render");
+
+        assert_eq!(
+            combined_left, line2_left_alone,
+            "a new line_index must reset the pen to the shape's own left \
+             corner even immediately after two runs continued a prior line's \
+             own pen far to the right: got {combined_left}, expected \
+             {line2_left_alone}"
+        );
+    }
+
+    /// The real-file bug `paint_glyph_run`'s own doc comment now documents
+    /// in full (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's pangram
+    /// paragraph, `sz="2800"` throughout except one `sz="4700"` run): before
+    /// this fix, a run sharing a line with an earlier, differently sized
+    /// run recomputed its own baseline from its own size, landing on a
+    /// visibly different row -- as if it had wrapped to its own line, which
+    /// it had not. This proves the fix directly with an exaggerated size
+    /// gap (10pt then 60pt) so the two possible outcomes land unambiguously
+    /// far apart: a small run followed by a MUCH larger run, both sharing
+    /// one `line_index`, must paint the larger run's own glyph so its
+    /// bottom sits at the *small* run's own baseline (extending further
+    /// above it, not shifting the whole line down).
+    #[test]
+    fn a_larger_second_run_sharing_one_line_shares_the_first_runs_own_baseline_not_its_own() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px
+            slide_h_emu: 2_857_500, // 300px -- tall enough to show either outcome
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 2_857_500))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let small_sz_centipt = 1000i32; // 10pt
+        let large_sz_centipt = 6000i32; // 60pt -- deliberately much larger
+        let glyph_at = |sz_centipt: i32| xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let small_run = GlyphRunPaint {
+            line_index: 2,
+            sz_centipt: small_sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            glyphs: vec![glyph_at(small_sz_centipt)],
+        };
+        let large_run = GlyphRunPaint {
+            line_index: 2,
+            sz_centipt: large_sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            glyphs: vec![glyph_at(large_sz_centipt)],
+        };
+        let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                entries,
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let bottommost_dark_row_in_columns =
+            |png_bytes: &[u8], x_start: u32, x_end: u32| -> Option<u32> {
+                let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+                let mut reader = decoder.read_info().expect("valid PNG");
+                let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+                let info = reader.next_frame(&mut buf).expect("decode frame");
+                let width = info.width;
+                let height = info.height;
+                (1..height.saturating_sub(1)).rev().find(|&y| {
+                    (x_start.max(1)..x_end.min(width.saturating_sub(1))).any(|x| {
+                        let i = ((y * width + x) * 4) as usize;
+                        buf[i] < 200
+                    })
+                })
+            };
+
+        // Ground truth: the small run painted alone at line_index 2 -- its
+        // own bottommost interior dark row, near its own baseline.
+        let small_alone = render_with(&[(id, small_run.clone())]);
+        let small_bottom = bottommost_dark_row_in_columns(&small_alone, 0, 200)
+            .expect("the small run must paint something on its own");
+
+        // The real subject: the small run then the large run, sharing
+        // line_index 2 in ONE render call -- the large run's own glyph
+        // occupies the column range to the right of the small glyph's own
+        // advance (the same `emu_to_px_scaled` conversion the production
+        // pen-advance code itself uses, not a hand-rolled approximation).
+        let small_advance_px = emu_to_px_scaled(small_run.glyphs[0].x_advance, SCALE_FX_ONE);
+        let large_column_start = u32::try_from(small_advance_px).unwrap_or(0);
+        let combined = render_with(&[(id, small_run.clone()), (id, large_run.clone())]);
+        let large_bottom_in_combined =
+            bottommost_dark_row_in_columns(&combined, large_column_start, 200)
+                .expect("the large run must paint something to the right of the small run");
+
+        assert!(
+            large_bottom_in_combined.abs_diff(small_bottom) <= 2,
+            "the larger second run must share the small run's own baseline \
+             (extending further above it), not recompute its own baseline \
+             from its own much bigger size and land on a completely \
+             different row: small_bottom={small_bottom} \
+             large_bottom_in_combined={large_bottom_in_combined}"
         );
     }
 

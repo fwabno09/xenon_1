@@ -161,7 +161,14 @@ pub struct GlyphRunPaint {
     /// `ObjectId` is expected, not a malformed-input case to special-
     /// case away (the same reason `glyph_runs` is a `Vec`, not a
     /// `HashMap` keyed uniquely by id, from this type's very first
-    /// slice).
+    /// slice). **More than one entry may also share one `line_index`**:
+    /// `xenon_core::text::ResolvedTextRun::run_index` resolves every run
+    /// within a paragraph, not just its first, so a multi-run paragraph
+    /// produces several consecutive `GlyphRunPaint` entries at the same
+    /// `line_index` — `crate::render`'s own paint loop continues one pen
+    /// position across those, painting them as one line, not several
+    /// independently left-aligned fragments (see that module's own doc
+    /// comment for the exact rule).
     pub line_index: u32,
     /// The run's own `a:rPr@sz` (or `xenon_core::text::
     /// DEFAULT_SZ_CENTIPT` when absent) — the em size every glyph in

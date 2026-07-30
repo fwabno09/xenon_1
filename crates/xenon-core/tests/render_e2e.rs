@@ -3126,16 +3126,20 @@ fn render_slide_by_index_accepts_a_valid_scale_string_and_actually_scales() {
 /// (`<a:t>stratégique si la France veut se positionner</a:t>`, same
 /// color) -- hand-verified byte-for-byte against the raw slide XML
 /// (`<a:t>` content decoded to codepoints `F0E0 0020`, then the sentence,
-/// via a dedicated hex dump, not eyeballed). Before the fix this test
-/// guards, `xenon_core::text::resolve_slide_text_runs` resolved only
-/// `para.runs.first()` per paragraph, so this shape rendered nothing but
-/// that lone leading run (a stray glyph mark -- Carlito has no glyph for
-/// `U+F0E0`, so it painted as tofu/notdef -- with the real sentence
-/// silently dropped) when run through the actual `xenon` CLI -- proven
-/// directly against the resolved model here, not just a hand-built
-/// fixture.
+/// via a dedicated hex dump, not eyeballed).
+///
+/// Under the current per-run model (`xenon_core::text::ResolvedTextRun::
+/// run_index`), this paragraph resolves as **two** separate entries, not
+/// one pre-composed string -- this test proves neither run is silently
+/// dropped by collecting every entry for this exact `(shape_id,
+/// paragraph_index)` pair, ordering them by `run_index`, and asserting
+/// their concatenation equals the full real sentence (the original
+/// content-loss bug this test has always guarded against: an earlier,
+/// first-run-only reader rendered nothing but the lone leading run --
+/// Carlito has no glyph for `U+F0E0`, so it painted as tofu/notdef -- with
+/// the real sentence silently dropped).
 #[test]
-fn real_world_lo_sd_tdf106638_slide1_subtitle_composes_both_runs_of_its_sentence_paragraph() {
+fn real_world_lo_sd_tdf106638_slide1_subtitle_resolves_both_runs_of_its_sentence_paragraph() {
     let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf106638.pptx") else {
         return;
     };
@@ -3147,23 +3151,32 @@ fn real_world_lo_sd_tdf106638_slide1_subtitle_composes_both_runs_of_its_sentence
     let subtitle_id = ObjectId::derive_shape(slide1, 3);
 
     let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
-    let sentence_run = scene
+    let mut sentence_runs: Vec<_> = scene
         .text_runs
         .iter()
-        .find(|r| r.shape_id == subtitle_id && r.paragraph_index == 1)
-        .expect("the subtitle's second paragraph (index 1) must resolve one composed entry");
+        .filter(|r| r.shape_id == subtitle_id && r.paragraph_index == 1)
+        .collect();
+    sentence_runs.sort_by_key(|r| r.run_index);
     assert_eq!(
-        sentence_run.text, "\u{f0e0} stratégique si la France veut se positionner",
+        sentence_runs.len(),
+        2,
+        "the subtitle's second paragraph (index 1) must resolve its own two \
+         real runs as two separate entries, not one merged/composed string"
+    );
+    let composed: String = sentence_runs.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(
+        composed, "\u{f0e0} stratégique si la France veut se positionner",
         "the paragraph's two runs (a lone leading Wingdings-PUA-glyph-plus-\
-         space run, then the real sentence) must compose into one string \
-         -- resolving only the first run would silently drop the entire \
+         space run, then the real sentence), concatenated in run_index \
+         order, must equal the full real sentence -- resolving only the \
+         first run (or dropping the second) would silently lose the entire \
          visible sentence, the real content-loss bug this test guards \
          against"
     );
     assert!(
-        sentence_run.glyphs_emu.len() > 20,
-        "the composed sentence must actually shape into real glyphs, not \
-         just the one leading space"
+        sentence_runs[1].glyphs_emu.len() > 20,
+        "the second run's own sentence text must actually shape into real \
+         glyphs, not just the first run's one leading space"
     );
 
     // Render through the actual CLI entry point end to end on this exact
@@ -3254,7 +3267,7 @@ fn real_world_lo_sd_tdf114848_slide1_detects_the_authored_bold_wordart_run_and_n
 /// This also cross-checks that this test's own hand-assembled "as
 /// authored" render is not an artificial rig: it must be byte-identical
 /// to calling `render_slide_png_with_theme` directly on the same file,
-/// proving the manual `(shape_id, paragraph_index)` join this test
+/// proving the manual `(shape_id, paragraph_index, run_index)` join this test
 /// performs matches `xenon_core::render::text_run_to_glyph_run`'s own
 /// (private, so not callable from here) production logic exactly.
 #[test]
@@ -3323,7 +3336,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         a: resolved.background.a,
     };
 
-    // The exact same `(shape_id, paragraph_index)` join
+    // The exact same `(shape_id, paragraph_index, run_index)` join
     // `xenon_core::render::text_run_to_glyph_run` performs internally
     // (that function is private, so this test re-does the small join by
     // hand rather than calling it) -- `bold_override`, when `Some`,
@@ -3336,7 +3349,9 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             .iter()
             .map(|run| {
                 let style = resolved.run_styles.iter().find(|s| {
-                    s.shape_id == run.shape_id && s.paragraph_index == run.paragraph_index
+                    s.shape_id == run.shape_id
+                        && s.paragraph_index == run.paragraph_index
+                        && s.run_index == run.run_index
                 });
                 let (mut bold, italic) = style.map_or((false, false), |s| (s.bold, s.italic));
                 if run.shape_id == rectangle_id {
@@ -3391,7 +3406,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
     assert_eq!(
         as_authored_png, real_entry_point_png,
-        "this test's own manual (shape_id, paragraph_index) join must reproduce \
+        "this test's own manual (shape_id, paragraph_index, run_index) join must reproduce \
          render_slide_png_with_theme's own bytes exactly -- otherwise it is not \
          actually exercising the real production path"
     );
@@ -3532,7 +3547,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
         a: resolved.background.a,
     };
 
-    // Same manual `(shape_id, paragraph_index)` join as the bold test's
+    // Same manual `(shape_id, paragraph_index, run_index)` join as the bold test's
     // own `glyph_runs_with` (`text_run_to_glyph_run` is private to
     // `xenon_core::render`) -- `italic_override`, when `Some`, forces
     // every entry for `subtitle_id` specifically to that italic value,
@@ -3544,7 +3559,9 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             .iter()
             .map(|run| {
                 let style = resolved.run_styles.iter().find(|s| {
-                    s.shape_id == run.shape_id && s.paragraph_index == run.paragraph_index
+                    s.shape_id == run.shape_id
+                        && s.paragraph_index == run.paragraph_index
+                        && s.run_index == run.run_index
                 });
                 let (bold, mut italic) = style.map_or((false, false), |s| (s.bold, s.italic));
                 if run.shape_id == subtitle_id {
@@ -3600,7 +3617,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
         render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
     assert_eq!(
         as_authored_png, real_entry_point_png,
-        "this test's own manual (shape_id, paragraph_index) join must reproduce \
+        "this test's own manual (shape_id, paragraph_index, run_index) join must reproduce \
          render_slide_png_with_theme's own bytes exactly -- otherwise it is not \
          actually exercising the real production path"
     );

@@ -1894,6 +1894,85 @@
   style resolution remains open, same scope note `sz_centipt`/`color`
   already carry.
 
+  **Sixty-fifth run: per-run (not per-paragraph-first-run) text/size/
+  color/bold/italic resolution now lands, closing the exact gap the
+  sixty-fourth run's entry above named.** `xenon_core::text::
+  ResolvedTextRun`/`ResolvedRunStyle` both gained a `run_index: u32`
+  field and now resolve **one entry per actual run**, not one entry per
+  paragraph with size/color/bold/italic hoisted from that paragraph's
+  first run onto every later one — `resolve_slide_text_runs`/
+  `resolve_slide_run_styles` join on the full `(shape_id,
+  paragraph_index, run_index)` triple now (`xenon_core::render::
+  text_run_to_glyph_run` updated to match). A real, honestly-scoped
+  tradeoff this granularity change introduces: each run now shapes
+  **independently** against Carlito (one `RustybuzzShaper::shape` call
+  per run, not one over a whole paragraph's pre-concatenated text) so a
+  per-run size can size that run's own glyphs — a run boundary loses
+  cross-run kerning/ligature formation it would have had as one
+  continuously shaped string; content, ordering, and every other run's
+  own style are unaffected. On the raster side
+  (`xenon_raster::render::paint_glyph_run` and its caller loop in
+  `render_scene_png_core`), multiple `GlyphRunPaint` entries can now
+  share one `line_index` (one per run in a multi-run paragraph) — the
+  pen position now **continues** across consecutive same-line entries
+  instead of each independently resetting to the shape's own left
+  corner. **A second, real bug was found and fixed the same run, only
+  once real-file evidence was actually inspected, not assumed sufficient
+  from synthetic tests alone**: the first implementation let each run
+  independently recompute its own baseline from its own `sz_centipt`
+  (harmless when every run on a line shares one size, which is all the
+  first synthetic raster tests happened to exercise) — a real found file
+  (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's pangram paragraph,
+  `sz="2800"` throughout except one `sz="4700"` "fox" run) rendered
+  through the actual `xenon` CLI proved this visibly wrong: the larger
+  run's baseline landed dramatically lower than the rest of its own
+  line, exactly as if it had wrapped to its own separate line, which it
+  had not. Fixed by sharing **one** baseline per line, computed once from
+  that line's own first run and reused verbatim by every later run
+  sharing that `line_index` (a larger run now correctly extends further
+  *above* the shared baseline instead of moving the line). **Proven three
+  ways**: (1) two new `xenon-raster` unit tests, each independently
+  red-then-green verified by temporarily reverting the fix in place and
+  confirming the exact predicted failure before restoring it —
+  `consecutive_glyph_run_entries_sharing_one_line_index_continue_the_pen_position_not_overlapping`/
+  `a_new_line_index_resets_the_pen_position_even_after_a_prior_continued_run`
+  for the pen-continuation half, and
+  `a_larger_second_run_sharing_one_line_shares_the_first_runs_own_baseline_not_its_own`
+  (10pt vs. 60pt on the same line — failed with `small_bottom=38
+  large_bottom_in_combined=239` before the fix, passed after) for the
+  shared-baseline half; (2) a real `render_e2e.rs` regression
+  (`real_world_lo_sd_tdf106638_slide1_subtitle_resolves_both_runs_of_its_sentence_paragraph`,
+  the sixty-first run's own real-file test renamed and re-asserted
+  against the new per-run shape: collects every entry for that exact
+  paragraph, orders by `run_index`, and asserts the concatenation still
+  equals the full real sentence — the original content-loss guarantee
+  preserved, not just re-stated); (3) the actual `xenon` CLI, run twice
+  on two different real found files and inspected by eye:
+  `poi_pptx2svg.pptx` slide1's pangram now renders as **one continuous
+  line** — "A" plain (scheme-colored), "quick" visibly italic, "brown"
+  visibly bold (colored), "fox" visibly larger while sitting on the same
+  baseline as its neighbors, "jumped" bold+italic, "over"/"a lazy"/"dog"
+  each their own real authored style — where before this run's fix it
+  fractured into two disconnected rows with "fox" stranded far below;
+  `lo_sd_tdf106638.pptx` slide 1 (the sixty-first run's own fixture)
+  re-rendered identically to before, confirming no regression from the
+  architecture change. `cargo test --workspace`: **610 passed / 0
+  failed** (summed from every per-crate `test result:` line this run
+  actually executed, cross-checked against the raw `... ok`-line count
+  both agreeing at 610), up from a freshly re-measured **605** baseline
+  at `HEAD` (`711607f`) obtained by stashing this run's own changes and
+  re-running from a clean checkout — not carried over from any prior
+  run's own claim. `cargo fmt --check`/`cargo clippy --workspace
+  --all-targets -- -D warnings` both clean; `layer_check.rs`'s
+  `layer_dag_matches_arch_req_1` still green. Underline/strikethrough/
+  superscript-subscript baseline shift (all real, present in the same
+  pangram fixture's own `a:rPr@u`/`@strike`/`@baseline`) remain
+  unresolved, out of this run's own scope — a natural next slice, not
+  silently papered over (the CLI render above shows "over" un-underlined
+  and "a lazy" un-struck-through exactly as this gap predicts). See `##
+  In flight` below for the full concurrency account this run's own
+  reconciliation required.
+
   **Sixty-sixth run** (renumbered from this run's own initial "sixty-
   fifth" — a different concurrent instance independently claimed that
   number for its own, entirely different, per-run text-style rewrite in
@@ -1936,6 +2015,73 @@
   one file with genuinely disjoint regions.
 
 ## In flight
+- **Sixty-fifth run — a live collision discovered mid-reconciliation via
+  a failed `git stash pop`, polled to stability, verified sound, then
+  merged back in with a 3-way `git merge-file`, not a blind revert or a
+  whole-file overwrite**: `git log`/`git status` at this run's own start
+  showed `711607f` at HEAD with a clean tracked tree (only the usual
+  long-standing untracked files: `Test_Examples/`, the PDF/zip spec
+  archives, `crates/xenon-model/examples/`,
+  `tools/gen_synthetic_pptx.ps1`) — this run's own briefing accurately
+  described a green baseline, independently re-verified (**605 passed /
+  0 failed**, `cargo build`/`fmt --check`/`clippy` all clean) before any
+  edit. This run's own work (`xenon_core::text`/`xenon_core::render`,
+  `xenon_raster::{backend,render}`, plus one renamed real-file test in
+  `render_e2e.rs`) proceeded to completion first; while cross-checking
+  its own numbers, this run stashed its own five-file diff (`git stash
+  push -u`) to re-measure the exact 605-baseline count from a genuinely
+  clean checkout (App K/this file's own "never trust a carried-over
+  number" discipline). **`git stash pop` then failed**: a *different*
+  concurrent instance had, in the interim, started editing
+  `crates/xenon-core/src/render.rs` and `crates/xenon-core/tests/
+  render_e2e.rs` directly on the now-HEAD-reverted working tree (the
+  sixty-sixth run's own `GraphicFrame`-outline fix, below) — a real,
+  live collision this run did not cause and could not have avoided by
+  stashing earlier, since the other instance's very first edit landed
+  in the exact window this run's own stash was reverted. Polled
+  (sha256 over both files, every 20s): the diff **grew twice** in the
+  first ~45s, then held stable across four consecutive checks (~80s);
+  `cargo build --workspace` on that combined tree (HEAD + the other
+  instance's own uncommitted diff, nothing from this run yet) returned
+  already-cached (0.11s) and `cargo test`/`fmt --check`/`clippy
+  --all-targets -- -D warnings` all came back clean, the same "quiet
+  *and* independently verified sound" two-signal bar this file's own
+  precedent (sixty-fourth run) sets before building on a live-looking
+  tree. Rather than reverting the other instance's work, overwriting it,
+  or leaving this run's own five files stashed and unrecovered, this run
+  reconciled with a genuine three-way text merge: for the two files both
+  sides touched (`render.rs`, `render_e2e.rs`), extracted `HEAD`'s own
+  version (`git show HEAD:<path>`), this run's own stashed version
+  (`git show stash@{0}:<path>`), and the other instance's own current
+  working-tree version, then ran `git merge-file <theirs> <base> <mine>`
+  — a real 3-way merge, not a heuristic — which resolved **both files
+  with zero conflict markers**, confirmed by `grep` before applying
+  either. The other three files (`text.rs`, `xenon-raster::{backend,
+  render}.rs`), untouched by the other instance, were restored directly
+  from the stash (`git checkout stash@{0} -- <path>`). The combined,
+  merged tree then rebuilt and retested clean (**609 passed / 0
+  failed** at that point, before this run's own further work below), and
+  the stash was kept (not dropped) as a safety net until the final
+  commit. **While updating this very doc afterward, the identical
+  pattern repeated one level up**: an `Edit` call warned this file had
+  been modified on disk since last read; `git diff --stat` showed the
+  other instance's own commit-message-quality "Sixty-sixth run" `##
+  Status`/`## In flight`/`## Done`/Next-list entries landing in this
+  same shared file, appended below this run's own newly written "Sixty-
+  fifth run" `## Status` paragraph — genuinely disjoint text regions
+  (this run's own paragraph ends cleanly before theirs begins), so
+  nothing was reverted or rewritten; polled `docs/PROGRESS.md`'s own
+  hash until stable (~80s), then that instance's own commit
+  (`c4146b0`, "core: fix fabricated GraphicFrame outline in the two
+  simpler render paths") landed cleanly on top of `711607f` on its own,
+  confirmed via `git log`. This run's own working-tree diff against the
+  new `c4146b0` HEAD was re-checked immediately afterward: clean (no
+  conflict markers anywhere), containing only this run's own five source
+  files plus this doc's own further additions — the other instance's
+  fix is fully absorbed into `HEAD` and not duplicated in this run's own
+  diff at all. Final numbers (measured against `c4146b0`, this run's own
+  work on top, see `## Status`/`## Done` for the full account): **610
+  passed / 0 failed**, `fmt`/`clippy` both clean, `layer_check.rs` green.
 - **Sixty-sixth run (this run) — a live collision in the exact same file
   this run needed, confirmed genuinely disjoint before touching it, then
   surgically committed around**: at this run's own start, `git status`/
@@ -2759,6 +2905,133 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-30 sixty-fifth run — real per-run (not
+## per-paragraph-first-run) text size/color/bold/italic resolution,
+## closing the exact gap the sixty-fourth run's own entry named; a
+## second real bug (shared vs. per-run baseline) found and fixed via
+## actual-CLI real-file pixel evidence, not assumed sufficient from
+## synthetic tests alone; landed around a live concurrent instance's own
+## `GraphicFrame`-outline fix in the same files, reconciled via a
+## genuine 3-way `git merge-file`, not a revert or overwrite — see `##
+## In flight` above for the full account)
+- **`xenon_core::text`** (`crates/xenon-core/src/text.rs`): `ResolvedTextRun`/
+  `ResolvedRunStyle` both gained `run_index: u32` and now resolve **one
+  entry per run**, not one entry per paragraph — `resolve_paragraph_text_runs`
+  (renamed from the singular `resolve_paragraph_text_run`) iterates every
+  run in a paragraph, resolving that run's own `sz_centipt`/color/text
+  and shaping it independently against Carlito; `resolve_shape_run_styles`
+  does the identical per-run walk for `a:rPr@b`/`@i`. 17 tests
+  rewritten/added, including two proving the actual fix (`..._resolves_
+  every_run_within_one_paragraph_not_just_the_first`, `..._gives_each_run_
+  its_own_size_and_color_not_the_first_runs`,
+  `resolve_slide_run_styles_resolves_each_runs_own_bold_and_italic_not_
+  the_first_runs`) and a strengthened invariant test
+  (`resolve_slide_run_styles_entries_line_up_with_resolve_slide_text_runs_
+  entries`, now exercising a real two-run paragraph, not just one-run-
+  per-paragraph fixtures).
+- **`xenon_core::render`** (`crates/xenon-core/src/render.rs`):
+  `text_run_to_glyph_run`'s join key extended to the full `(shape_id,
+  paragraph_index, run_index)` triple; a new test
+  (`..._only_matches_the_same_run_index_not_a_different_one_of_the_same_
+  paragraph`) proves two runs in one paragraph no longer leak each
+  other's bold/italic.
+- **`xenon_raster::render`** (`crates/xenon-raster/src/render.rs`):
+  `render_scene_png_core`'s glyph-painting loop now tracks the previous
+  `GlyphRunPaint` entry's own ending pen position *and* baseline `y`;
+  consecutive entries sharing one `line_index` continue the pen
+  (`paint_glyph_run` gained a `start_pen_x: Option<f32>` parameter and
+  now returns `(pen_x, baseline_y)` instead of `()`) rather than each
+  independently resetting to the shape's own left corner. Two new tests,
+  each independently red-then-green verified by temporarily reverting
+  the fix in place and re-running just that test before restoring it:
+  `consecutive_glyph_run_entries_sharing_one_line_index_continue_the_pen_
+  position_not_overlapping` (two runs sharing a line paint strictly
+  further right together than either alone) and
+  `a_new_line_index_resets_the_pen_position_even_after_a_prior_continued_
+  run` (a later, different line still resets to the left corner, proven
+  with line_index 0/2 to avoid the adjacent-line box-touching ambiguity
+  `glyph_run_line_index_moves_the_baseline_down_...` already documents).
+- **A second real bug, found only by actually rendering a real file
+  through the actual CLI and looking at it, not by trusting the
+  synthetic tests above**: rendered `Test_Examples/pptx/poi_pptx2svg.pptx`
+  slide1 (its pangram paragraph: `sz="2800"` throughout except one
+  `sz="4700"` "fox" run, plus real `i`/`b`/`b+i` on other runs) via
+  `cargo run -p xenon-cli -- render ... --scale 2.0` and inspected the
+  PNG: "fox" rendered correctly *sized* but on a **completely different
+  row**, far below the rest of its own line, as if it had wrapped —
+  it had not. Root cause: `paint_glyph_run` computed `baseline_y` from
+  *each run's own* `sz_centipt` independently; harmless when every run on
+  a line shares one size (all the synthetic tests above did), wrong the
+  moment sizes differ, since `(line_index + 1) * ppem` scales with each
+  run's own, possibly very different, `ppem`. Fixed by sharing **one**
+  baseline per line: `paint_glyph_run` gained a `shared_baseline_y:
+  Option<f32>` parameter, computed once from a line's first run and
+  reused verbatim (not recomputed) by every later run sharing that
+  `line_index` — a larger run now correctly extends further *above* the
+  shared baseline instead of moving the line. Red then green, with an
+  exaggerated size gap to make the two possible outcomes land
+  unambiguously far apart: new test
+  `a_larger_second_run_sharing_one_line_shares_the_first_runs_own_
+  baseline_not_its_own` (10pt then 60pt, both `line_index` 2) failed with
+  `small_bottom=38 large_bottom_in_combined=239` when the fix was
+  temporarily reverted in place, passed (`<= 2px` apart) once restored.
+  Re-rendered `poi_pptx2svg.pptx` slide1 again after the fix through the
+  actual CLI: the pangram now paints as **one continuous line** — "A"
+  plain (scheme-colored), "quick" visibly italic, "brown" visibly bold
+  (colored), "fox" visibly larger while sitting on the same baseline,
+  "jumped" bold+italic, "over"/"a lazy"/"dog" each their own real
+  authored style. Also re-rendered `Test_Examples/pptx/
+  lo_sd_tdf106638.pptx` slide 1 (the sixty-first run's own real-file
+  fixture) through the CLI to confirm no regression from the
+  architecture change: renders identically to before (Wingdings tofu box
+  + the full French sentence, one line, unchanged).
+- **`render_e2e.rs`**: the sixty-first run's own real-file test
+  (`real_world_lo_sd_tdf106638_slide1_subtitle_composes_both_runs_of_its_
+  sentence_paragraph`) renamed to `..._resolves_both_runs_of_its_
+  sentence_paragraph` and re-asserted against the new per-run shape:
+  collects every `(shape_id, paragraph_index)` entry, sorts by
+  `run_index`, and asserts the concatenation still equals the exact full
+  real sentence — the original content-loss guarantee (no run ever
+  silently dropped) preserved under the new granularity, not just
+  re-stated. The two manual `(shape_id, paragraph_index, run_index)`
+  joins in the existing bold/italic real-file tests
+  (`real_world_lo_sd_tdf114848_slide1_bold_wordart_...`,
+  `real_world_poi_alterman_security_slide1_subtitle_italic_...`) were
+  extended to key on `run_index` too, keeping their own "reproduces the
+  real production join exactly" cross-check accurate under the new
+  triple key (both still pass unmodified in outcome — every real shape
+  either test exercises has exactly one run per relevant paragraph, so
+  the extra key component was a no-op for their own specific fixtures,
+  but the join itself now matches production for the general case).
+- **Cross-run kerning tradeoff, disclosed rather than hidden**: shaping
+  each run independently (needed so a per-run `sz_centipt` sizes that
+  run's own glyphs) means a run boundary that would have kerned/ligated
+  as one continuously shaped string no longer does — documented in
+  `xenon_core::text`'s own module doc comment and `ResolvedTextRun::
+  glyphs_emu`'s own field doc, not silently introduced.
+- **Not done / still open, honestly**: underline (`a:rPr@u`), strikethrough
+  (`@strike`), and superscript/subscript baseline shift (`@baseline`) —
+  all real, authored attributes on the exact same `poi_pptx2svg.pptx`
+  pangram paragraph this run's own real-file evidence came from ("over"
+  authored `u="sng"`, "a lazy" authored `b="1" i="1" u="sng"
+  strike="sngStrike"`, "dog" authored `baseline="-25000"`) — none render
+  yet; the CLI screenshot above shows all three plain, exactly as this
+  gap predicts, not silently faked. A natural next slice.
+- `cargo test --workspace`: **610 passed / 0 failed** (summed from every
+  per-crate `test result:` line this run actually executed, cross-
+  checked against the raw `... ok`-line count, both agreeing at 610),
+  measured against `c4146b0` (HEAD after the sixty-sixth run's own
+  concurrent commit landed and was independently verified — see `## In
+  flight` above) with this run's own five files on top. Freshly
+  re-measured baseline at `HEAD` (`711607f`, before either this run's or
+  the sixty-sixth run's own changes): **605 passed / 0 failed**, obtained
+  by stashing this run's own diff and rerunning from a clean checkout,
+  not carried over from any prior run's own claim. `cargo fmt --check`/
+  `cargo clippy --workspace --all-targets -- -D warnings` both clean;
+  `layer_check.rs`'s `layer_dag_matches_arch_req_1` still green.
+- REQ: SPEC-01 §16 (`a:rPr@sz`/`@b`/`@i`, color), SPEC-04 LR-A3 (shaping/
+  pen advance), SPEC-16 FONT-REQ-1/2.
 
 ## Done (this iteration, 2026-07-30 sixty-sixth run — closes the
 ## `GraphicFrame` fabricated-outline gap for `render_slide_png`/
@@ -10349,6 +10622,20 @@ real-file-proven, via the CLI render above.
      `GraphicFrame` shapes the identical way, via two new private
      `..._and_unpaintable` helpers mirroring `render_slide_png_with_
      theme`'s own split — see that run's own Done entry.
+     **Landed, sixty-fifth run** (different track, same numbered item's
+     own general "text pipeline" home — see `## Status`/`## Done` above
+     for the full account): the `xenon_core::text`/`xenon_core::render`/
+     `xenon_raster::render` gap the sixty-fourth run's own bold/italic-
+     painting entry named — size/color/bold/italic resolved and painted
+     from a paragraph's **first run only** — is closed: `ResolvedTextRun`/
+     `ResolvedRunStyle` now carry a real `run_index` and resolve every run
+     independently, and the raster paint loop shares one pen position
+     *and* one baseline across every run on a line (a second real bug,
+     each run recomputing its own baseline from its own size, was found
+     via real-file CLI evidence and fixed the same run). Underline/
+     strikethrough/superscript-subscript baseline shift remain open, real
+     attributes on the same real fixture this run's own evidence used —
+     a natural next slice.
 2. Remaining W4 model work (independent of the rendering track): the
    attribute-lift prop tables (rPr/pPr/bodyPr per SPEC-01 §16) —
    **`a:rPr`'s scalar-attribute subset landed, thirty-first run**

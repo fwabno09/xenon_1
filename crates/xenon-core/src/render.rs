@@ -416,23 +416,27 @@ pub struct SlideSceneWithFills {
     /// renderer's own hairline-stroke default (painted for every shape
     /// absent from `strokes`) never fabricates an outline for one.
     pub unpaintable: Vec<ObjectId>,
-    /// Every shape's own resolved every-paragraph-composed text
+    /// Every shape's own resolved every-**run** text/size/color
     /// ([`crate::text::resolve_slide_text_runs`], SPEC-04 LR-A3's
     /// shaping step, SPEC-16 FONT-REQ-1's bundled Carlito font) — **one
-    /// entry per paragraph that has a run** (a shape with three
-    /// paragraphs of real text contributes three entries here, all
-    /// sharing that shape's own [`ResolvedTextRun::shape_id`]), each
-    /// entry's own [`ResolvedTextRun::text`] being **every one of that
-    /// paragraph's own runs, concatenated in order** (see that field's
-    /// own doc comment for the real content-loss bug this composition
-    /// fixes), still narrow-first-slice scope: no line wrapping *within*
-    /// a paragraph, no bullets/autofit, and size/color resolved from the
-    /// paragraph's first run only, not per run (see that function's own
-    /// module doc comment for the exact line). [`ResolvedTextRun::
-    /// paragraph_index`] carries each entry's true document paragraph
-    /// position — [`render_slide_png_with_theme`] threads it straight
-    /// into [`GlyphRunPaint::line_index`], one resolved line further
-    /// down per unit. A shape with no `p:txBody`, or a paragraph with no
+    /// entry per run that a paragraph has** (a shape with one paragraph
+    /// of three runs contributes three entries here, all sharing that
+    /// shape's own [`ResolvedTextRun::shape_id`] and [`ResolvedTextRun::
+    /// paragraph_index`], distinguished by [`ResolvedTextRun::
+    /// run_index`]), each entry's own [`ResolvedTextRun::text`]/`sz_centipt`/
+    /// `color` being that **one run's own** authoring — a real per-run
+    /// resolution, not a paragraph-first-run-only simplification anymore
+    /// (see that type's own doc comment for the real-file gap this
+    /// closes). Still narrow-first-slice scope: no line wrapping *within*
+    /// a paragraph, no bullets/autofit, no paragraph/list-style/
+    /// placeholder chain resolution. [`ResolvedTextRun::paragraph_index`]
+    /// carries each entry's true document paragraph position —
+    /// [`render_slide_png_with_theme`] threads it straight into
+    /// [`GlyphRunPaint::line_index`], one resolved line further down per
+    /// unit; multiple entries sharing one `line_index` (multiple runs of
+    /// the same paragraph) paint in document order with a continuing pen
+    /// position, not independently reset (`xenon_raster::render`'s own
+    /// paint loop). A shape with no `p:txBody`, or a paragraph with no
     /// runs of its own, contributes no entry for itself — never a
     /// fabricated empty run.
     pub text_runs: Vec<ResolvedTextRun>,
@@ -452,15 +456,15 @@ pub struct SlideSceneWithFills {
     /// layer (e.g. a real JPEG — not yet supported, see the intake note)
     /// simply paints nothing for that shape.
     pub images: Vec<(ObjectId, Vec<u8>)>,
-    /// Every shape's own resolved every-paragraph bold/italic authoring
+    /// Every shape's own resolved every-**run** bold/italic authoring
     /// ([`crate::text::resolve_slide_run_styles`], `a:rPr@b`/`@i`, SPEC-01
     /// §16, SPEC-16 FONT-REQ-1/2) — one entry per `(shape_id,
-    /// paragraph_index)` pair, in the same order and over the same tree
-    /// as [`Self::text_runs`] (that function's own doc comment proves the
-    /// two always line up 1:1). [`render_slide_png_with_theme`] joins
-    /// this against `text_runs` by that same pair to fill in
+    /// paragraph_index, run_index)` triple, in the same order and over the
+    /// same tree as [`Self::text_runs`] (that function's own doc comment
+    /// proves the two always line up 1:1). [`render_slide_png_with_theme`]
+    /// joins this against `text_runs` by that same triple to fill in
     /// [`GlyphRunPaint::bold`]/[`GlyphRunPaint::italic`] before handing
-    /// each resolved line to the raster backend.
+    /// each resolved run to the raster backend.
     pub run_styles: Vec<ResolvedRunStyle>,
 }
 
@@ -787,26 +791,28 @@ fn resolved_color_to_rgba8(rgb: ResolvedColor) -> Rgba8 {
 /// not only the indirect, `Package`/XML-parsing-heavy coverage a full
 /// `render_slide_png_with_theme` call would need to exercise it.
 ///
-/// **Bold/italic join, gap #2's painting half**: `run_styles` is
+/// **Bold/italic join, now per run**: `run_styles` is
 /// [`SlideSceneWithFills::run_styles`]'s full slide-wide list —
 /// [`resolve_slide_run_styles`]'s own doc comment proves it always
-/// carries exactly one entry per `(shape_id, paragraph_index)` pair that
-/// [`resolve_slide_text_runs`] also produces, in the same order over the
-/// same tree — so this looks up `run`'s own pair by linear scan (a
-/// slide's own paragraph count is never large enough for this to matter,
-/// same "small N, clarity over a HashMap" posture the rest of this
-/// crate's per-shape lookups already take, e.g. `fills.iter().find(...)`
-/// in `render_scene_png_core`) and falls back to `false`/`false` on the
-/// (should-never-happen, REL-REQ-5-disciplined) case of no match, rather
-/// than panicking on an invariant a different, already-tested function
-/// establishes.
+/// carries exactly one entry per `(shape_id, paragraph_index, run_index)`
+/// triple that [`resolve_slide_text_runs`] also produces, in the same
+/// order over the same tree — so this looks up `run`'s own triple by
+/// linear scan (a slide's own run count is never large enough for this to
+/// matter, same "small N, clarity over a HashMap" posture the rest of
+/// this crate's per-shape lookups already take, e.g. `fills.iter().
+/// find(...)` in `render_scene_png_core`) and falls back to `false`/
+/// `false` on the (should-never-happen, REL-REQ-5-disciplined) case of no
+/// match, rather than panicking on an invariant a different,
+/// already-tested function establishes.
 fn text_run_to_glyph_run(
     run: ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
 ) -> (ObjectId, GlyphRunPaint) {
-    let style = run_styles
-        .iter()
-        .find(|s| s.shape_id == run.shape_id && s.paragraph_index == run.paragraph_index);
+    let style = run_styles.iter().find(|s| {
+        s.shape_id == run.shape_id
+            && s.paragraph_index == run.paragraph_index
+            && s.run_index == run.run_index
+    });
     let (bold, italic) = style.map_or((false, false), |s| (s.bold, s.italic));
     (
         run.shape_id,
@@ -827,9 +833,14 @@ mod glyph_run_conversion_tests {
     use super::*;
 
     fn run(paragraph_index: u32, sz_centipt: i32) -> ResolvedTextRun {
+        run_with_index(paragraph_index, 0, sz_centipt)
+    }
+
+    fn run_with_index(paragraph_index: u32, run_index: u32, sz_centipt: i32) -> ResolvedTextRun {
         ResolvedTextRun {
             shape_id: ObjectId::from_key("a#1"),
             paragraph_index,
+            run_index,
             text: "hello".to_string(),
             sz_centipt,
             color: ResolvedColor {
@@ -848,9 +859,20 @@ mod glyph_run_conversion_tests {
         bold: bool,
         italic: bool,
     ) -> ResolvedRunStyle {
+        style_with_index(shape_id, paragraph_index, 0, bold, italic)
+    }
+
+    fn style_with_index(
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+        bold: bool,
+        italic: bool,
+    ) -> ResolvedRunStyle {
         ResolvedRunStyle {
             shape_id,
             paragraph_index,
+            run_index,
             bold,
             italic,
         }
@@ -967,6 +989,30 @@ mod glyph_run_conversion_tests {
         let (_, glyph_run) = text_run_to_glyph_run(run(3, 4400), &styles);
         assert!(glyph_run.bold);
         assert!(!glyph_run.italic);
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_only_matches_the_same_run_index_not_a_different_one_of_the_same_paragraph(
+    ) {
+        // Two runs in the same paragraph (same shape_id, same
+        // paragraph_index) with different styles -- the join must key on
+        // the full `(shape_id, paragraph_index, run_index)` triple, not
+        // just the first two components, or a later run would silently
+        // inherit an earlier run's own bold/italic (or vice versa).
+        let styles = [
+            style_with_index(ObjectId::from_key("a#1"), 3, 0, true, false),
+            style_with_index(ObjectId::from_key("a#1"), 3, 1, false, true),
+        ];
+        let (_, glyph_run_0) = text_run_to_glyph_run(run_with_index(3, 0, 4400), &styles);
+        assert!(
+            glyph_run_0.bold && !glyph_run_0.italic,
+            "run_index 0 must pick its own entry, not run_index 1's"
+        );
+        let (_, glyph_run_1) = text_run_to_glyph_run(run_with_index(3, 1, 4400), &styles);
+        assert!(
+            !glyph_run_1.bold && glyph_run_1.italic,
+            "run_index 1 must pick its own entry, not run_index 0's"
+        );
     }
 }
 
