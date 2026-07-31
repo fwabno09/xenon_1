@@ -6,7 +6,9 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
+use xenon_layout::fill::{greedy_fill_lines, measure_segmentation};
 use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene};
+use xenon_layout::segment::segment_text;
 use xenon_layout::shape::Shaper as _;
 use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
@@ -432,18 +434,27 @@ pub struct SlideSceneWithFills {
     /// the owning shape's own cached `a:normAutofit/@fontScale` applied,
     /// when authored (see that field's own doc comment) — `@lnSpcReduction`
     /// and dynamically computing a shrink factor from real overflow both
-    /// remain out of scope. Still narrow-first-slice scope otherwise: no
-    /// line wrapping *within* a paragraph, no bullets, no paragraph/
-    /// list-style/placeholder chain resolution. [`ResolvedTextRun::paragraph_index`]
-    /// carries each entry's true document paragraph position —
-    /// [`render_slide_png_with_theme`] threads it straight into
-    /// [`GlyphRunPaint::line_index`], one resolved line further down per
-    /// unit; multiple entries sharing one `line_index` (multiple runs of
-    /// the same paragraph) paint in document order with a continuing pen
-    /// position, not independently reset (`xenon_raster::render`'s own
-    /// paint loop). A shape with no `p:txBody`, or a paragraph with no
-    /// runs of its own, contributes no entry for itself — never a
-    /// fabricated empty run.
+    /// remain out of scope. This module (not `resolve_slide_text_runs`
+    /// itself, which still resolves *what* to paint, unplaced) still does
+    /// no bullets and no paragraph/list-style/placeholder chain resolution.
+    /// **Line wrapping within a paragraph is now wired for one narrow
+    /// case**: a single-run, left-aligned paragraph that overflows its own
+    /// shape's resolved width (`build_glyph_runs`/`wrap_single_run_
+    /// paragraph`, LR-A3 steps 5-6's first slice — justification/`a:pPr@algn`
+    /// stays unwired, and a multi-run paragraph is never wrapped, no matter
+    /// how badly it overflows). [`ResolvedTextRun::paragraph_index`] still
+    /// carries each entry's true document paragraph position, but
+    /// [`render_slide_png_with_theme`] no longer threads it straight into
+    /// [`GlyphRunPaint::line_index`] unconditionally — `build_glyph_runs`
+    /// derives a running per-shape `line_index` counter instead, so a
+    /// wrapped paragraph consumes as many consecutive `line_index` values
+    /// as it actually produced, and every later paragraph of that shape
+    /// shifts down accordingly. Multiple entries sharing one `line_index`
+    /// (multiple runs of an untouched, unwrapped paragraph) still paint in
+    /// document order with a continuing pen position, not independently
+    /// reset (`xenon_raster::render`'s own paint loop, unchanged). A shape
+    /// with no `p:txBody`, or a paragraph with no runs of its own,
+    /// contributes no entry for itself — never a fabricated empty run.
     pub text_runs: Vec<ResolvedTextRun>,
     /// Every `p:pic` shape's own raw, still-encoded image bytes
     /// ([`crate::image::resolve_slide_images`], SPEC-17 MEDIA-REQ-1's
@@ -753,10 +764,8 @@ pub fn render_slide_png_with_theme(
         .into_iter()
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
-    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> = text_runs
-        .into_iter()
-        .map(|run| text_run_to_glyph_run(run, &run_styles))
-        .collect();
+    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
+        build_glyph_runs(text_runs, &run_styles, &scene);
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
         &scene,
         &fills,
@@ -786,6 +795,275 @@ fn resolved_color_to_rgba8(rgb: ResolvedColor) -> Rgba8 {
         b: rgb.b,
         a: rgb.a,
     }
+}
+
+/// One run's own resolved bold/italic/underline/strike/baseline-shift,
+/// looked up out of [`SlideSceneWithFills::run_styles`] by the full
+/// `(shape_id, paragraph_index, run_index)` triple — the exact lookup
+/// [`text_run_to_glyph_run`] always performed inline before this run's
+/// own wrapping slice needed the identical lookup a second time (from
+/// [`wrap_single_run_paragraph`], to pick the correct Carlito weight to
+/// measure/re-shape wrapped lines against). Factored out once both call
+/// sites needed it, not duplicated — same linear-scan, same `(false,
+/// false, TextDecoration::None, TextDecoration::None, 0)` should-never-
+/// happen fallback [`text_run_to_glyph_run`]'s own doc comment already
+/// documents, unchanged by this factoring.
+fn resolve_run_style(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+    run_styles: &[ResolvedRunStyle],
+) -> (
+    bool,
+    bool,
+    xenon_raster::backend::TextDecoration,
+    xenon_raster::backend::TextDecoration,
+    i32,
+) {
+    run_styles
+        .iter()
+        .find(|s| {
+            s.shape_id == shape_id
+                && s.paragraph_index == paragraph_index
+                && s.run_index == run_index
+        })
+        .map_or(
+            (
+                false,
+                false,
+                xenon_raster::backend::TextDecoration::None,
+                xenon_raster::backend::TextDecoration::None,
+                0,
+            ),
+            |s| {
+                (
+                    s.bold,
+                    s.italic,
+                    s.underline,
+                    s.strike,
+                    s.baseline_shift_pct1000,
+                )
+            },
+        )
+}
+
+/// Groups `text_runs` by `(shape_id, paragraph_index)` — already in
+/// document order, see [`ResolvedTextRun::paragraph_index`]/[`Self::
+/// run_index`]'s own doc comments — and converts each group into one or
+/// more [`GlyphRunPaint`] entries, wrapping **single-run, left-aligned**
+/// paragraphs that overflow their own shape's resolved width (the first
+/// wired slice of LR-A3 steps 5-6, `crates/xenon-layout/src/fill.rs`).
+///
+/// **Deliberately narrow scope, this run**: a group with more than one
+/// entry (a multi-run paragraph) is untouched — every entry in it still
+/// goes through [`text_run_to_glyph_run`] exactly as before, all sharing
+/// one `line_index`; reconciling wrap boundaries against several
+/// differently-styled runs sharing one line is a separate, harder,
+/// explicitly deferred problem. `a:pPr@algn` justification stays
+/// unwired ([`greedy_fill_lines`] only, never `justify_deltas`). Wrapping
+/// measures against the shape's own full resolved width
+/// ([`xenon_layout::scene::ResolvedShape::local_ext`].0), **not**
+/// width-minus-`a:bodyPr`-insets — paragraph body insets are not resolved
+/// anywhere in this crate yet; this is a documented, honest
+/// simplification, not a silent one.
+///
+/// **One running `line_index` counter per shape**, not `paragraph_index`
+/// directly: every paragraph consumes exactly as many consecutive
+/// `line_index` values as it actually produced — 1 for every case except
+/// a wrapped single-run paragraph, which consumes as many as
+/// [`greedy_fill_lines`] returned. `text_runs`' own document ordering
+/// (every paragraph of one shape contiguous, one shape fully visited
+/// before the next — `resolve_slide_text_runs`'s own tree-DFS traversal)
+/// is what makes a single linear pass with a per-shape reset sufficient;
+/// no sorting is needed here.
+///
+/// A shape whose own width can't be found in `scene.shapes` — should
+/// never happen for a real resolved shape, but never assumed here
+/// (REL-REQ-5) — degrades every paragraph of that shape to the
+/// pre-wrapping single-line path, unchanged; see
+/// [`wrap_single_run_paragraph`]'s own doc comment for the rest of its
+/// own graceful-degradation cases.
+fn build_glyph_runs(
+    text_runs: Vec<ResolvedTextRun>,
+    run_styles: &[ResolvedRunStyle],
+    scene: &ResolvedScene,
+) -> Vec<(ObjectId, GlyphRunPaint)> {
+    let mut out = Vec::new();
+    let mut current_shape: Option<ObjectId> = None;
+    let mut next_line_index: u32 = 0;
+
+    let mut i = 0usize;
+    while i < text_runs.len() {
+        let shape_id = text_runs[i].shape_id;
+        let paragraph_index = text_runs[i].paragraph_index;
+        let mut j = i + 1;
+        while j < text_runs.len()
+            && text_runs[j].shape_id == shape_id
+            && text_runs[j].paragraph_index == paragraph_index
+        {
+            j += 1;
+        }
+
+        if current_shape != Some(shape_id) {
+            current_shape = Some(shape_id);
+            next_line_index = 0;
+        }
+
+        if j - i > 1 {
+            // Multi-run paragraph: every existing test/behavior for this
+            // case stays exactly as it was -- one shared line_index,
+            // `text_run_to_glyph_run` unchanged, no wrap attempted.
+            let line_index = next_line_index;
+            for run in &text_runs[i..j] {
+                let (id, mut glyph_run) = text_run_to_glyph_run(run.clone(), run_styles);
+                glyph_run.line_index = line_index;
+                out.push((id, glyph_run));
+            }
+            next_line_index = next_line_index.saturating_add(1);
+        } else {
+            let run = text_runs[i].clone();
+            match wrap_single_run_paragraph(&run, run_styles, scene) {
+                Some(lines) => {
+                    for (id, mut glyph_run) in lines {
+                        glyph_run.line_index = next_line_index;
+                        next_line_index = next_line_index.saturating_add(1);
+                        out.push((id, glyph_run));
+                    }
+                }
+                None => {
+                    let (id, mut glyph_run) = text_run_to_glyph_run(run, run_styles);
+                    glyph_run.line_index = next_line_index;
+                    next_line_index = next_line_index.saturating_add(1);
+                    out.push((id, glyph_run));
+                }
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+/// Attempt to wrap one single-run paragraph across multiple lines —
+/// `Some(lines)` (always 2 or more entries) only when wrapping actually
+/// happened; `None` for every case that must fall back to
+/// [`text_run_to_glyph_run`]'s existing single-line path unchanged:
+/// the run's own unwrapped width (summed from [`ResolvedTextRun::
+/// glyphs_emu`]'s own already-[`CARLITO_REGULAR`]-shaped advances —
+/// exactly what the pre-wrapping single-line path already paints,
+/// so the *fits* decision uses the same measurement that path would
+/// have used) already fits the shape's own resolved width; the shape's
+/// own width can't be found in `scene.shapes` at all (REL-REQ-5, should
+/// never happen for a real resolved shape); or [`greedy_fill_lines`]
+/// itself only ever produced one line (a degenerate/zero-width box can
+/// still legally do this — see that function's own doc comment).
+///
+/// Each returned entry has `line_index: 0` — the caller
+/// ([`build_glyph_runs`]) always overwrites it with its own running
+/// per-shape counter, so this function's own return value never needs to
+/// know its position among a shape's other paragraphs.
+///
+/// The overflow measurement re-shapes against this run's own **already-
+/// resolved bold/italic weight** ([`resolve_run_style`] + [`carlito_face`])
+/// rather than [`CARLITO_REGULAR`] — matching exactly what
+/// [`text_run_to_glyph_run`] would have painted for this run had it not
+/// wrapped, same "re-shape for the real selected weight" correctness fix
+/// that function's own doc comment already establishes. If re-shaping any
+/// wrapped line fails (REL-REQ-5, should-never-happen for the bundled,
+/// tested Carlito weights — never true in practice), the whole attempt is
+/// discarded (`None`), falling back to the caller's own single-line path,
+/// which itself degrades the identical way on the identical failure —
+/// never a partially-wrapped paragraph missing lines.
+fn wrap_single_run_paragraph(
+    run: &ResolvedTextRun,
+    run_styles: &[ResolvedRunStyle],
+    scene: &ResolvedScene,
+) -> Option<Vec<(ObjectId, GlyphRunPaint)>> {
+    let shape_width_emu = scene
+        .shapes
+        .iter()
+        .find(|s| s.id == run.shape_id)?
+        .local_ext
+        .0;
+
+    // Resolved *before* the fit-check, and used for it: `run.glyphs_emu`
+    // is always shaped against CARLITO_REGULAR regardless of this run's
+    // own resolved bold/italic (`xenon_core::text`'s own per-run
+    // resolution pass doesn't know the style yet) -- a bold/italic run
+    // is measurably wider than its own Regular-shaped glyphs_emu would
+    // suggest, so measuring the fit-check against glyphs_emu directly
+    // could wrongly leave a real, overflowing bold/italic paragraph
+    // unwrapped. Re-measuring the whole run's own text against its real
+    // selected weight, the same way each wrapped token already is below,
+    // is the only correct fit-check.
+    let (bold, italic, underline, strike, baseline_shift_pct1000) =
+        resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
+    let font_bytes = carlito_face(bold, italic);
+    let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
+
+    let unwrapped_width_emu = measure_substring_emu(&run.text, run.sz_centipt, font_bytes, upem);
+    if unwrapped_width_emu <= shape_width_emu {
+        return None;
+    }
+
+    let segmentation = segment_text(&run.text, None);
+    let tokens = measure_segmentation(&run.text, &segmentation, |s| {
+        measure_substring_emu(s, run.sz_centipt, font_bytes, upem)
+    });
+    if tokens.is_empty() {
+        return None;
+    }
+    let lines = greedy_fill_lines(&tokens, shape_width_emu);
+    if lines.len() <= 1 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let start = tokens[line.first].range.start;
+        let end = tokens[line.last].range.end;
+        let glyphs_emu = reshape_glyphs(&run.text[start..end], run.sz_centipt, font_bytes)?;
+        out.push((
+            run.shape_id,
+            GlyphRunPaint {
+                line_index: 0, // overwritten by build_glyph_runs
+                sz_centipt: run.sz_centipt,
+                color: resolved_color_to_rgba8(run.color),
+                bold,
+                italic,
+                font_bytes: Some(font_bytes),
+                underline,
+                strike,
+                baseline_shift_pct1000,
+                glyphs: glyphs_emu,
+            },
+        ));
+    }
+    Some(out)
+}
+
+/// Measure one candidate substring's own total EMU advance by shaping it
+/// fresh against `font_bytes` at `sz_centipt` — the exact "re-shape each
+/// token independently" measurement [`xenon_layout::fill`]'s own module
+/// doc comment names as the accepted cross-token-kerning tradeoff, mirroring
+/// the identical pattern that module's own tests already use
+/// (`measure_with_ahem`). `0` on the REL-REQ-5, should-never-happen case
+/// of `font_bytes` failing to shape at all (never true for the bundled,
+/// tested Carlito weights) — a caller-visible zero-width token rather
+/// than a panic; [`greedy_fill_lines`] itself never divides by a token's
+/// own advance, so a stray zero here cannot corrupt any other token's own
+/// placement, only (in the unreachable failure case) under-measure this
+/// one token.
+fn measure_substring_emu(s: &str, sz_centipt: i32, font_bytes: &[u8], upem: u16) -> i64 {
+    xenon_layout::shape::RustybuzzShaper
+        .shape(font_bytes, s)
+        .map(|shaped| {
+            shaped
+                .glyphs
+                .iter()
+                .map(|g| g.to_emu(i64::from(sz_centipt), upem).x_advance)
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 /// [`ResolvedTextRun`] -> the raster layer's own [`GlyphRunPaint`] —
@@ -855,29 +1133,8 @@ fn text_run_to_glyph_run(
     run: ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
 ) -> (ObjectId, GlyphRunPaint) {
-    let style = run_styles.iter().find(|s| {
-        s.shape_id == run.shape_id
-            && s.paragraph_index == run.paragraph_index
-            && s.run_index == run.run_index
-    });
-    let (bold, italic, underline, strike, baseline_shift_pct1000) = style.map_or(
-        (
-            false,
-            false,
-            xenon_raster::backend::TextDecoration::None,
-            xenon_raster::backend::TextDecoration::None,
-            0,
-        ),
-        |s| {
-            (
-                s.bold,
-                s.italic,
-                s.underline,
-                s.strike,
-                s.baseline_shift_pct1000,
-            )
-        },
-    );
+    let (bold, italic, underline, strike, baseline_shift_pct1000) =
+        resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
     let selected_font_bytes = carlito_face(bold, italic);
     let glyphs_emu = if bold || italic {
         reshape_glyphs(&run.text, run.sz_centipt, selected_font_bytes).unwrap_or(run.glyphs_emu)
@@ -1251,6 +1508,359 @@ mod glyph_run_conversion_tests {
             xenon_raster::backend::TextDecoration::Double
         );
         assert_eq!(glyph_run_1.baseline_shift_pct1000, 30_000);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod build_glyph_runs_wrapping_tests {
+    use super::*;
+    use xenon_layout::affine::Affine2Fx;
+    use xenon_layout::scene::ResolvedShape;
+
+    /// Shape `text` fresh against `font_bytes` at `sz_centipt`, the same
+    /// real `RustybuzzShaper` + `ShapedGlyph::to_emu` pipeline every
+    /// production run in this module already uses — the test-side
+    /// equivalent of the private `reshape_glyphs` this module already
+    /// has, kept separate only because a test helper shouldn't rely on
+    /// `?`-propagating `Option` the way the production helper does.
+    fn shape_glyphs_emu(
+        text: &str,
+        sz_centipt: i32,
+        font_bytes: &[u8],
+    ) -> Vec<xenon_layout::shape::ShapedGlyphEmu> {
+        let (upem, _glyph_count) =
+            xenon_raster::glyph::font_summary(font_bytes).expect("bundled Carlito parses");
+        let shaped = xenon_layout::shape::RustybuzzShaper
+            .shape(font_bytes, text)
+            .expect("plain ASCII text shapes");
+        shaped
+            .glyphs
+            .iter()
+            .map(|g| g.to_emu(i64::from(sz_centipt), upem))
+            .collect()
+    }
+
+    fn run_with_text(
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+        text: &str,
+        sz_centipt: i32,
+    ) -> ResolvedTextRun {
+        ResolvedTextRun {
+            shape_id,
+            paragraph_index,
+            run_index,
+            text: text.to_string(),
+            sz_centipt,
+            color: ResolvedColor {
+                r: 10,
+                g: 20,
+                b: 30,
+                a: 255,
+            },
+            glyphs_emu: shape_glyphs_emu(text, sz_centipt, CARLITO_REGULAR),
+        }
+    }
+
+    /// One shape at `(0, 0)` with `width_emu` width and an arbitrary
+    /// (unused by wrapping) height, wrapped in an otherwise-minimal
+    /// `ResolvedScene` -- the `local_ext.0` lookup [`wrap_single_run_
+    /// paragraph`] performs is the only field these tests care about.
+    fn scene_with_shape_width(shape_id: ObjectId, width_emu: i64) -> ResolvedScene {
+        ResolvedScene {
+            slide_w_emu: 9_144_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![ResolvedShape {
+                id: shape_id,
+                transform: Affine2Fx::IDENTITY,
+                local_off: (0, 0),
+                local_ext: (width_emu, 914_400),
+                rot_60kdeg: 0,
+                flip_h: false,
+                flip_v: false,
+            }],
+            notes: vec![],
+        }
+    }
+
+    fn total_advance(glyphs: &[xenon_layout::shape::ShapedGlyphEmu]) -> i64 {
+        glyphs.iter().map(|g| g.x_advance).sum()
+    }
+
+    #[test]
+    fn build_glyph_runs_leaves_a_fitting_single_run_paragraph_as_one_unwrapped_entry() {
+        let shape_id = ObjectId::from_key("fits#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &scene);
+        assert_eq!(
+            glyph_runs.len(),
+            1,
+            "a paragraph that already fits must not be split: {glyph_runs:?}"
+        );
+        assert_eq!(glyph_runs[0].0, shape_id);
+        assert_eq!(glyph_runs[0].1.line_index, 0);
+        assert_eq!(
+            glyph_runs[0].1.glyphs, run.glyphs_emu,
+            "a fitting paragraph must paint the run's own already-shaped \
+             glyphs unchanged -- no re-shaping, no wrapping"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_wraps_an_overflowing_single_run_paragraph_into_multiple_lines_with_no_content_loss(
+    ) {
+        let shape_id = ObjectId::from_key("wrap#1");
+        let sz_centipt = 1800;
+        let text = "Supercalifragilisticexpialidocious short";
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+
+        // A width that comfortably fits the long first word plus its
+        // trailing space, but not the second word too -- forces exactly
+        // one wrap, at the real word boundary between the two words.
+        let first_word_emu = total_advance(&shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let shape_width_emu = first_word_emu + 10;
+        assert!(
+            full_width_emu > shape_width_emu,
+            "the whole run must actually overflow the chosen shape width \
+             for this test to prove anything"
+        );
+
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &scene);
+
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two GlyphRunPaint entries: {glyph_runs:?}"
+        );
+        assert!(glyph_runs.iter().all(|(id, _)| *id == shape_id));
+        assert_eq!(glyph_runs[0].1.line_index, 0);
+        assert_eq!(
+            glyph_runs[1].1.line_index, 1,
+            "consecutive, distinct line_index values"
+        );
+        for (_, g) in &glyph_runs {
+            assert!(
+                !g.glyphs.is_empty(),
+                "every emitted line must carry real, non-empty glyphs: {g:?}"
+            );
+        }
+
+        // No content lost, duplicated, or reordered: each line's own
+        // glyphs must exactly match independently re-shaping its own
+        // expected substring (full ShapedGlyphEmu equality -- glyph ids
+        // and every advance/offset, not just a length/count proxy).
+        let expected_line0 = shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        );
+        let expected_line1 = shape_glyphs_emu("short", sz_centipt, CARLITO_REGULAR);
+        assert_eq!(
+            glyph_runs[0].1.glyphs, expected_line0,
+            "line 0 must be exactly \"Supercalifragilisticexpialidocious \" \
+             re-shaped, not some other slice of the text"
+        );
+        assert_eq!(
+            glyph_runs[1].1.glyphs, expected_line1,
+            "line 1 must be exactly \"short\" re-shaped, not truncated, \
+             duplicated, or missing"
+        );
+    }
+
+    /// Regression test for a real bug found by adversarial review: the
+    /// fit-check must measure a bold/italic run against its own *real*
+    /// selected weight, not against [`ResolvedTextRun::glyphs_emu`] (which
+    /// is always [`CARLITO_REGULAR`]-shaped, regardless of the run's own
+    /// resolved style -- `xenon_core::text`'s per-run pass doesn't know
+    /// bold/italic yet). A bold run's real advance is measurably wider
+    /// than its own Regular-shaped `glyphs_emu` would suggest, so a shape
+    /// width chosen strictly between the two (fits Regular, overflows
+    /// Bold) must still wrap -- if the fit-check wrongly used
+    /// `glyphs_emu` directly, this exact case would be silently left
+    /// unwrapped, reproducing the overflow bug this whole feature exists
+    /// to fix.
+    #[test]
+    fn build_glyph_runs_wraps_a_bold_run_whose_real_width_overflows_even_though_its_regular_shaped_glyphs_emu_would_fit(
+    ) {
+        let shape_id = ObjectId::from_key("bold_fit_check#1");
+        let sz_centipt = 4000;
+        let text = "Government-University Identity";
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+
+        let regular_width_emu = total_advance(&run.glyphs_emu);
+        let bold_width_emu = total_advance(&shape_glyphs_emu(
+            text,
+            sz_centipt,
+            crate::fonts::CARLITO_BOLD,
+        ));
+        assert!(
+            bold_width_emu > regular_width_emu,
+            "sanity: bold must really be wider than regular for this text, \
+             or this test proves nothing: regular={regular_width_emu} bold={bold_width_emu}"
+        );
+
+        // Strictly between the two -- fits the (wrong) Regular-shaped
+        // measurement, overflows the real Bold width.
+        let shape_width_emu = (regular_width_emu + bold_width_emu) / 2;
+        assert!(shape_width_emu > regular_width_emu);
+        assert!(shape_width_emu < bold_width_emu);
+
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let run_styles = [ResolvedRunStyle {
+            shape_id,
+            paragraph_index: 0,
+            run_index: 0,
+            bold: true,
+            italic: false,
+            underline: xenon_raster::backend::TextDecoration::None,
+            strike: xenon_raster::backend::TextDecoration::None,
+            baseline_shift_pct1000: 0,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &run_styles, &scene);
+
+        assert!(
+            glyph_runs.len() > 1,
+            "a bold run whose real (bold-shaped) width overflows the shape \
+             must wrap, even though its Regular-shaped glyphs_emu alone \
+             would fit: got {} entries: {glyph_runs:?}",
+            glyph_runs.len()
+        );
+        assert!(
+            glyph_runs.iter().all(|(_, g)| g.bold),
+            "every emitted line must still carry the run's own real bold \
+             flag"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_never_wraps_a_multi_run_paragraph_even_when_it_overflows() {
+        let shape_id = ObjectId::from_key("multi#1");
+        let run0 = run_with_text(shape_id, 0, 0, "Supercalifragilisticexpialidocious", 1800);
+        let run1 = run_with_text(
+            shape_id,
+            0,
+            1,
+            " expialidocious even longer text here",
+            1800,
+        );
+        let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run1.glyphs_emu);
+        // Deliberately far narrower than either run alone -- if this
+        // paragraph were (wrongly) treated like a single-run one, it
+        // would wrap; the deferred-scope guarantee is that it must not.
+        let narrow_width_emu = combined_width_emu / 4;
+
+        let scene = scene_with_shape_width(shape_id, narrow_width_emu);
+        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &scene);
+
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "a multi-run paragraph must still emit exactly one entry per \
+             run, never split further, even though it overflows: {glyph_runs:?}"
+        );
+        assert_eq!(
+            glyph_runs[0].1.line_index, 0,
+            "both runs of one untouched multi-run paragraph share one line_index"
+        );
+        assert_eq!(
+            glyph_runs[1].1.line_index, 0,
+            "the second run must NOT get its own new line_index -- that \
+             would mean it was (wrongly) wrapped"
+        );
+        assert_eq!(
+            glyph_runs[0].1.glyphs, run0.glyphs_emu,
+            "run 0's own glyphs are painted unchanged, exactly the \
+             pre-wrapping single-line behavior"
+        );
+        assert_eq!(
+            glyph_runs[1].1.glyphs, run1.glyphs_emu,
+            "run 1's own glyphs are painted unchanged too -- proves this \
+             deferred case is a real regression guard, not just an \
+             absence of a positive wrap test"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_offsets_a_later_paragraphs_line_index_by_the_lines_the_prior_wrapped_paragraph_consumed(
+    ) {
+        let shape_id = ObjectId::from_key("offset#1");
+        let sz_centipt = 1800;
+        let wrapping_run = run_with_text(
+            shape_id,
+            0,
+            0,
+            "Supercalifragilisticexpialidocious short",
+            sz_centipt,
+        );
+        let first_word_emu = total_advance(&shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let shape_width_emu = first_word_emu + 10;
+        let following_run = run_with_text(shape_id, 1, 0, "Next paragraph", sz_centipt);
+
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let glyph_runs = build_glyph_runs(vec![wrapping_run, following_run.clone()], &[], &scene);
+
+        assert_eq!(
+            glyph_runs.len(),
+            3,
+            "two wrapped lines from paragraph 0 plus one unwrapped line \
+             from paragraph 1: {glyph_runs:?}"
+        );
+        assert_eq!(glyph_runs[0].1.line_index, 0);
+        assert_eq!(glyph_runs[1].1.line_index, 1);
+        assert_eq!(
+            glyph_runs[2].1.line_index, 2,
+            "the following paragraph must start at line_index 2, not 1 -- \
+             offset by however many lines (2) the prior paragraph actually \
+             consumed, not by 1 paragraph-per-line"
+        );
+        assert_eq!(glyph_runs[2].0, shape_id);
+        assert_eq!(
+            glyph_runs[2].1.glyphs, following_run.glyphs_emu,
+            "the following paragraph itself fits and stays unwrapped"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_falls_back_to_the_unwrapped_single_line_path_when_the_shapes_width_is_missing_from_the_scene(
+    ) {
+        let shape_id = ObjectId::from_key("missing#1");
+        let run = run_with_text(
+            shape_id,
+            0,
+            0,
+            "Supercalifragilisticexpialidocious short",
+            1800,
+        );
+        let empty_scene = ResolvedScene {
+            slide_w_emu: 1,
+            slide_h_emu: 1,
+            shapes: vec![],
+            notes: vec![],
+        };
+        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &empty_scene);
+        assert_eq!(
+            glyph_runs.len(),
+            1,
+            "REL-REQ-5: no resolvable shape width must degrade to the \
+             single-line path, never panic and never fabricate a width: \
+             {glyph_runs:?}"
+        );
+        assert_eq!(glyph_runs[0].1.line_index, 0);
+        assert_eq!(glyph_runs[0].1.glyphs, run.glyphs_emu);
     }
 }
 

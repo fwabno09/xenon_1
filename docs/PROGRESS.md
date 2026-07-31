@@ -2423,8 +2423,90 @@
   0 failed** (3 new tests over the 664 baseline, all in `presentation
   .rs`'s own `tests` module).
 
+  **Seventy-third run** (the same font-weight/glyph-rendering-area work
+  the seventy-second run above found live and correctly left alone):
+  wires `crates/xenon-layout/src/fill.rs`'s own greedy-fill primitive
+  (landed unwired several runs ago) into rendering, for the narrow
+  slice the user explicitly chose over two larger alternatives (a first
+  write/export capability; JPEG image decode) — **single-run, left-
+  aligned paragraphs that overflow their own shape's width now wrap to
+  multiple lines**; multi-run paragraphs and justification are
+  deliberately, explicitly untouched (reconciling wrap boundaries
+  against multiple differently-styled runs sharing one line is a
+  separate, still-open design problem, not attempted here). Wrapping
+  happens entirely as a post-process in a new `xenon_core::render::
+  build_glyph_runs` (replacing the old direct `text_runs.into_iter().
+  map(text_run_to_glyph_run).collect()`), which groups already-resolved
+  `ResolvedTextRun`s by `(shape_id, paragraph_index)`: a multi-run group
+  passes through the existing, completely unchanged `text_run_to_
+  glyph_run` path; a single-run group whose real (correctly weight-
+  selected, not always-Regular) measured width overflows its own
+  shape's resolved `local_ext.0` gets re-derived via `segment_text` ->
+  `measure_segmentation` -> `greedy_fill_lines`, then each emitted
+  line's own text substring is re-shaped fresh. `xenon-raster`'s own
+  paint loop needed **zero changes** — its existing "reset the pen on a
+  new `line_index`, continue it on a repeated one" mechanism already
+  correctly supported an arbitrary number of lines per shape; the real
+  new logic is entirely `build_glyph_runs`'s own per-shape running
+  `line_index` counter, no longer a direct `paragraph_index` copy.
+  `xenon_core::text.rs` itself is completely unchanged — it has no
+  access to a shape's own resolved layout width (that lives in
+  `xenon_layout::scene`, a different resolution pass), so wrapping could
+  only happen downstream, once both a shape's text and its geometry are
+  available together. **A real correctness bug was found by adversarial
+  review and fixed before landing**: the fit-check originally measured
+  a paragraph's own [pre-resolved-per-run] `glyphs_emu` directly — but
+  that field is *always* shaped against `CARLITO_REGULAR` regardless of
+  the run's own real bold/italic weight (a consequence of `text.rs`'s
+  own per-run pass not knowing the style yet), so a bold/italic run
+  whose *Regular*-shaped width happened to fit could be wrongly left
+  unwrapped even though its *real* (measurably wider) weight genuinely
+  overflowed — reproducing the exact bug this feature exists to fix, for
+  exactly the styled text most likely to overflow in practice. Fixed by
+  resolving the run's real selected weight *before* the fit-check and
+  measuring against that, the same re-shape-and-measure technique
+  already used for each wrapped line; a new regression test
+  (constructing a real width strictly between a real string's own
+  Carlito-Regular- and Carlito-Bold-measured advances) pins this exactly.
+  Proven on a real found file (`Test_Examples/pptx/
+  poi_alterman_security.pptx` slide1's own bold title, "Government-
+  University Identity Management Opportunities" — previously ran off
+  the shape's own right edge and past the slide canvas entirely,
+  invisible; now correctly wraps to two lines within its own bounds),
+  via the same disposable-`git worktree`-before/after-pixel-diff
+  technique this file's own recent runs have repeatedly used, cleaned
+  up afterward. A pre-existing byte-exact cross-check test
+  (`real_world_poi_alterman_security_slide1_subtitle_italic_paints_
+  differently...`) needed its own hand-reconstruction of production's
+  glyph-run assembly updated to match the new grouping/wrapping logic —
+  the same "test hand-mirrors production, keep it honest" maintenance
+  this file's own `reshape_glyphs_for_test` precedent already
+  established, not a new pattern. Adversarially reviewed by two
+  independent agents (correctness — found and reported the bold/italic
+  fit-check bug above; visual/scope discipline — confirmed by real CLI
+  render, confirmed a multi-run real fixture still renders as one
+  unwrapped line, confirmed `xenon-raster`'s paint loop and `text.rs`
+  are both genuinely untouched, and separately caught one stale doc
+  comment in `text.rs` still claiming no wrapping exists at all, fixed
+  before landing). `cargo test --workspace`/`clippy --all-targets -- -D
+  warnings`/`fmt --check` all clean.
+
 ## In flight
-- **Seventy-second run (this run) — a new, live, actively-growing
+- **Seventy-third run (this run) — the font-weight-area work the
+  seventy-second run above found live and correctly left alone, now
+  finished**: wired `xenon-layout::fill`'s greedy-fill primitive into
+  rendering for single-run, left-aligned overflowing paragraphs — see
+  `## Status` above for the full technical account, including a real
+  bold/italic fit-check bug found by adversarial review and fixed
+  before landing. Landed alongside two other concurrent instances' own
+  work in the same general text-rendering area at different times
+  during this run's own session (the seventy-second run's own DM-A2/
+  presentation-graph work, and a separate, still-active instance
+  building the engine's first-ever write/mutation capability in
+  `xenon-model`/`xenon-opc` — completely disjoint files, zero overlap,
+  confirmed via `git status`/`git diff --stat` immediately before
+  staging and committing this run's own two files only.
+- **Seventy-second run — a new, live, actively-growing
   concurrent instance discovered mid-session in `xenon_core::render.rs`/
   `tests/render_e2e.rs`, watched and deliberately left untouched for its
   entire remaining duration**: this run's own briefing named the
@@ -3464,6 +3546,114 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-31 seventy-third run — greedy-fill
+## line wrapping wired into rendering for single-run, left-aligned
+## overflowing paragraphs, SPEC-04 LR-A3 steps 5-6, LR-REQ-7b/8)
+- User was offered three concrete, code-verified next-feature options
+  (a narrow line-wrap first slice; a first write/export capability;
+  JPEG image decode) and chose the line-wrap slice, deliberately
+  narrowed to single-run, left-aligned paragraphs only — a paragraph
+  with more than one run, or any authored justification, is untouched
+  by this run, both by explicit user choice and because reconciling
+  wrap boundaries against multiple differently-styled runs sharing one
+  line is a separate, genuinely open design problem this run does not
+  attempt to solve.
+- `crates/xenon-layout/src/fill.rs` (landed several runs ago,
+  completely unwired until now) is wired into
+  `xenon_core::render::build_glyph_runs`, a new function replacing the
+  old direct `text_runs.into_iter().map(text_run_to_glyph_run).
+  collect()`. Groups already-resolved `ResolvedTextRun`s by
+  `(shape_id, paragraph_index)`: a multi-run group takes the existing,
+  completely unmodified `text_run_to_glyph_run` path; a single-run
+  group whose real (weight-selected, not always-Regular) measured
+  width overflows its own shape's resolved `local_ext.0` width gets
+  `segment_text` -> `measure_segmentation` -> `greedy_fill_lines`,
+  then each resulting line's own text substring is re-shaped fresh via
+  the already-existing `reshape_glyphs`. `xenon_core::text.rs` is
+  completely unchanged — it has no access to a shape's own resolved
+  layout width (a different resolution pass, `xenon_layout::scene`),
+  so wrapping could only ever happen downstream, once both a shape's
+  resolved text and its resolved geometry exist together.
+  `xenon-raster`'s own paint loop needed zero changes: its existing
+  "reset the pen on a new `line_index`, continue it on a repeated one"
+  mechanism already correctly supports an arbitrary number of lines
+  per shape — the real new logic is entirely `build_glyph_runs`'s own
+  per-shape running `line_index` counter, no longer a direct
+  `paragraph_index` copy.
+- **A real correctness bug found by adversarial review and fixed
+  before landing**: the fit-check originally measured a paragraph's
+  own `glyphs_emu` directly — but that field is *always* shaped
+  against `CARLITO_REGULAR` regardless of the run's own real resolved
+  bold/italic weight (`xenon_core::text`'s per-run pass doesn't know
+  the style yet), so a bold/italic run whose *Regular*-shaped width
+  happened to fit could be wrongly left unwrapped even though its
+  *real* (measurably wider) weight genuinely overflowed — silently
+  reproducing the exact overflow bug this feature exists to fix, for
+  exactly the styled text most likely to overflow in real decks. Fixed
+  by resolving the run's real selected weight *before* the fit-check
+  and measuring against that (the same re-shape-and-measure technique
+  already used for each wrapped line), with a new regression test
+  (`build_glyph_runs_wraps_a_bold_run_whose_real_width_overflows_
+  even_though_its_regular_shaped_glyphs_emu_would_fit`) pinning a real
+  case: a shape width chosen strictly between a real string's own
+  Carlito-Regular- and Carlito-Bold-measured advances.
+- Proven on a real found file
+  (`Test_Examples/pptx/poi_alterman_security.pptx` slide1's own bold
+  title, "Government-University Identity Management Opportunities"):
+  before this run, the title painted on one line, running off the
+  shape's own right edge and past the slide canvas entirely,
+  invisible; after, it correctly wraps to two lines within its own
+  shape bounds. Verified via the same disposable-`git worktree`-
+  before/after-pixel-diff technique this file's own recent runs have
+  repeatedly used, cleaned up afterward — the unrelated italic
+  subtitle in the same slide (whose three paragraphs individually fit)
+  renders pixel-identical, confirming no regression to the untouched
+  case.
+- A pre-existing byte-exact production cross-check test
+  (`real_world_poi_alterman_security_slide1_subtitle_italic_paints_
+  differently_than_the_same_shape_would_unitalicized`) hand-
+  reconstructs production's own glyph-run assembly and needed that
+  reconstruction updated to match the new grouping/wrapping logic —
+  the same "test hand-mirrors production, keep both in sync" posture
+  this file's own `reshape_glyphs_for_test` precedent already
+  established, not a new pattern; the test's own actual subject
+  (italic vs. non-italic ink) is unaffected.
+- Doc comments corrected: `SlideSceneWithFills::text_runs`
+  (`xenon-core/render.rs`) and the `xenon_core::text` module doc
+  comment (which still claimed "no line breaking/wrapping within a
+  paragraph" at all — caught by adversarial review, not the
+  implementer's own pass) both now accurately describe the new narrow
+  wrapping scope, including what's still deliberately not done
+  (multi-run paragraphs, justification, bullets).
+- `cargo test --workspace`: all green (`xenon-core` alone: 260+
+  passing including 6 new wrapping tests — 5 from the initial
+  implementation plus the regression test for the bold/italic
+  fit-check bug). `cargo build --workspace`/`clippy --workspace
+  --all-targets -- -D warnings`/`fmt --check` all clean.
+- Adversarially reviewed by two independent agents before landing: one
+  on correctness (independently re-derived the real-file overflow
+  numbers, confirmed multi-run non-regression against a real fixture,
+  traced the `line_index` bookkeeping and style-join logic by hand —
+  and found the bold/italic fit-check bug above, with a concrete
+  reproduction using real Carlito Regular/Bold measurements); one on
+  visual/scope discipline (independently rendered both the wrapped
+  real fixture and an unrelated multi-run real fixture by eye,
+  confirmed `xenon-raster`/`text.rs` are genuinely untouched, caught
+  the stale `text.rs` doc comment). Both findings were fixed before
+  this run's own commit.
+- Landed cleanly alongside two other concurrent instances' own work in
+  the same general text-rendering area at different points during this
+  run's own session (the seventy-second run's own DM-A2/presentation-
+  graph work; a separate, still-active instance building the engine's
+  first-ever write/mutation capability in `xenon-model`/`xenon-opc`) —
+  completely disjoint files in both cases, confirmed via `git status`/
+  `git diff --stat` immediately before staging this run's own two
+  files only.
+- REQ: SPEC-04 LR-A3 steps 5-6 (LR-REQ-7b greedy fill, LR-REQ-8
+  justification — justification itself still not consumed), SPEC-16
+  FONT-REQ-1/2 (the bundled Carlito weights this wrapping measures
+  against).
 
 ## Done (this iteration, 2026-07-31 seventy-second run — verified the
 ## font-weight work already self-resolved and landed; DM-A2 step 1

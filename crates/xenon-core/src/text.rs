@@ -17,10 +17,20 @@
 //! the first run's own (plain) style; every run's own authoring now
 //! resolves and paints independently.
 //!
-//! Still no line breaking/wrapping *within* a paragraph, no bullets, and
-//! still no paragraph/list-style/placeholder `a:pPr/a:defRPr`/
-//! `p:lstStyle` chain resolution — direct run properties only, the same
-//! narrow-first-slice posture every other resolver in this crate takes.
+//! Still no bullets, no justification, and still no paragraph/list-style/
+//! placeholder `a:pPr/a:defRPr`/`p:lstStyle` chain resolution — direct run
+//! properties only, the same narrow-first-slice posture every other
+//! resolver in this crate takes. Line breaking/wrapping *within* a
+//! paragraph now happens, but not here: this module still resolves each
+//! run's own full, unwrapped text/glyphs exactly as before (it has no
+//! access to a shape's own resolved layout width — that lives in
+//! `xenon_layout::scene`, not the model tree this module walks); wrapping
+//! itself is a post-process in `xenon_core::render::build_glyph_runs`,
+//! once both this module's own output and the resolved scene are
+//! available, and only for single-run paragraphs (a paragraph with more
+//! than one run keeps rendering exactly as before — reconciling wrap
+//! boundaries against multiple differently-styled runs sharing one line
+//! is a separate, still-open problem).
 //! `a:normAutofit`'s own cached `@fontScale` **is** applied to each run's
 //! own resolved [`ResolvedTextRun::sz_centipt`] now (see
 //! [`resolve_shape_text_runs`]'s own doc comment) — a shape's last-
