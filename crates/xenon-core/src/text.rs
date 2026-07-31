@@ -17,11 +17,22 @@
 //! the first run's own (plain) style; every run's own authoring now
 //! resolves and paints independently.
 //!
-//! Still no line breaking/wrapping *within* a paragraph, no bullets, no
-//! autofit, and still no paragraph/list-style/placeholder `a:pPr/
-//! a:defRPr`/`p:lstStyle` chain resolution — direct run properties only,
-//! the same narrow-first-slice posture every other resolver in this crate
-//! takes. Every run shapes against the one bundled engine font,
+//! Still no line breaking/wrapping *within* a paragraph, no bullets, and
+//! still no paragraph/list-style/placeholder `a:pPr/a:defRPr`/
+//! `p:lstStyle` chain resolution — direct run properties only, the same
+//! narrow-first-slice posture every other resolver in this crate takes.
+//! `a:normAutofit`'s own cached `@fontScale` **is** applied to each run's
+//! own resolved [`ResolvedTextRun::sz_centipt`] now (see
+//! [`resolve_shape_text_runs`]'s own doc comment) — a shape's last-
+//! computed shrink factor, baked back into the authored XML by
+//! PowerPoint itself, not a shrink factor this module computes from real
+//! overflow. `@lnSpcReduction` (no line-height/leading concept exists in
+//! this render pipeline yet) and dynamically computing a shrink factor
+//! from real box-overflow detection (needs paragraph line-wrapping,
+//! which does not exist either) both remain out of scope, as does
+//! `a:spAutoFit` (resizes the *shape* to fit its text, the opposite
+//! direction from `a:normAutofit`). Every run shapes against the one
+//! bundled engine font,
 //! [`CARLITO_REGULAR`] (SPEC-16 FONT-REQ-1/`docs/decisions/
 //! font-intake-001-carlito.md`), **regardless of its own authored
 //! `a:latin`/`a:ea`/`a:cs` typeface name** — the same still-open gap
@@ -52,10 +63,12 @@
 //! raster layer).
 
 use xenon_layout::color::ResolvedColor;
+use xenon_layout::math::round_emu;
 use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
-    ColorSpec, ColorValue, Paragraph, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
+    Autofit, AutofitKind, ColorSpec, ColorValue, Paragraph, Shape, ShapeNode, ShapeTree,
+    StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
@@ -141,7 +154,13 @@ pub struct ResolvedTextRun {
     pub text: String,
     /// This run's own `a:rPr@sz`, or [`DEFAULT_SZ_CENTIPT`] when absent —
     /// resolved **per run** now, not hoisted from the paragraph's first
-    /// run onto every later one.
+    /// run onto every later one. When the owning shape's own `a:bodyPr`
+    /// carries `a:normAutofit` with a real `@fontScale`, that shape-level
+    /// scale has **already** been applied here (see
+    /// [`resolve_shape_text_runs`]'s own doc comment) — this is the
+    /// final, already-scaled size a caller should paint at, the same
+    /// "resolve once, hand the caller the resolved value" posture
+    /// [`Self::color`] already takes.
     pub sz_centipt: i32,
     /// This run's own resolved color, or [`DEFAULT_TEXT_COLOR`] when
     /// unresolvable ([`resolve_run_color`]'s own doc comment names exactly
@@ -420,6 +439,23 @@ fn resolve_shape_text_runs(
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
     };
+    // The shape's own cached `a:normAutofit/@fontScale` (Pct1000), when
+    // present -- PowerPoint bakes its own last-computed shrink factor
+    // back into the authored XML, so this is a real, usable value, not
+    // one this module computes from overflow (which needs paragraph
+    // line-wrapping, not yet implemented). `None` for no `a:bodyPr`, no
+    // autofit child, `a:noAutofit`, and `a:spAutoFit` alike -- all four
+    // mean "don't scale", deliberately kept indistinguishable in effect
+    // here (see `ResolvedTextRun::sz_centipt`'s own doc comment).
+    let font_scale_pct1000 = body.body_pr.as_ref().and_then(|b| match b.autofit {
+        Some(Autofit {
+            kind: AutofitKind::Normal {
+                font_scale_pct1000, ..
+            },
+            ..
+        }) => Some(font_scale_pct1000),
+        _ => None,
+    });
     body.paragraphs
         .iter()
         .enumerate()
@@ -431,7 +467,15 @@ fn resolve_shape_text_runs(
             let Ok(paragraph_index) = u32::try_from(i) else {
                 return Vec::new();
             };
-            resolve_paragraph_text_runs(shape.id, paragraph_index, para, clr_map, scheme, upem)
+            resolve_paragraph_text_runs(
+                shape.id,
+                paragraph_index,
+                para,
+                clr_map,
+                scheme,
+                upem,
+                font_scale_pct1000,
+            )
         })
         .collect()
 }
@@ -443,6 +487,7 @@ fn resolve_paragraph_text_runs(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     upem: u16,
+    font_scale_pct1000: Option<i32>,
 ) -> Vec<ResolvedTextRun> {
     para.runs
         .iter()
@@ -459,6 +504,20 @@ fn resolve_paragraph_text_runs(
                 .as_ref()
                 .and_then(|p| p.sz_centipt)
                 .unwrap_or(DEFAULT_SZ_CENTIPT);
+            // Apply the shape's own cached autofit fontScale, if any --
+            // same `round_emu`-as-the-one-rounding-site discipline
+            // `xenon-layout::color` already uses for every other Pct1000
+            // scale (B.2/B.46). REL-REQ-5: `i32::try_from`'s `unwrap_or`
+            // degrades to the unscaled size on a pathological overflow,
+            // never panics.
+            let sz_centipt = match font_scale_pct1000 {
+                Some(scale) => i32::try_from(round_emu(
+                    i128::from(sz_centipt) * i128::from(scale),
+                    100_000,
+                ))
+                .unwrap_or(sz_centipt),
+                None => sz_centipt,
+            };
             let color = run
                 .r_pr
                 .as_ref()
@@ -495,7 +554,7 @@ fn resolve_paragraph_text_runs(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use xenon_model::tree::{ChildRef, Run, RunKind, RunProps, SpPr, TextBody};
+    use xenon_model::tree::{BodyPr, ChildRef, Run, RunKind, RunProps, SpPr, TextBody};
     use xenon_xml::emit::UnknownBag;
 
     fn at() -> ChildRef {
@@ -554,6 +613,39 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         }
+    }
+
+    fn text_body_with_body_pr(paragraphs: Vec<Paragraph>, body_pr: Option<BodyPr>) -> TextBody {
+        TextBody {
+            body_pr: body_pr.map(Box::new),
+            paragraphs,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    fn body_pr_with_autofit(autofit: Option<Autofit>) -> BodyPr {
+        BodyPr {
+            inset_l: None,
+            inset_t: None,
+            inset_r: None,
+            inset_b: None,
+            anchor: None,
+            anchor_ctr: None,
+            wrap: None,
+            vert: None,
+            num_col: None,
+            spc_col: None,
+            autofit,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    fn autofit(kind: AutofitKind) -> Autofit {
+        Autofit { kind, at: at() }
     }
 
     fn empty_clr_map_and_scheme() -> (ClrMap, ColorScheme) {
@@ -695,6 +787,116 @@ mod tests {
         };
         let small_runs = resolve_slide_text_runs(&small_tree, &clr_map, &scheme);
         assert!(runs[0].glyphs_emu[0].x_advance > small_runs[0].glyphs_emu[0].x_advance);
+    }
+
+    #[test]
+    fn resolve_slide_text_runs_applies_normautofit_font_scale_to_every_runs_sz_centipt() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let scaled_body_pr = body_pr_with_autofit(Some(autofit(AutofitKind::Normal {
+            font_scale_pct1000: 50_000,
+            ln_spc_reduction_pct1000: 0,
+        })));
+        let scaled_body = text_body_with_body_pr(
+            vec![para_with_runs(vec![run_with("Hello", None)])],
+            Some(scaled_body_pr),
+        );
+        let unscaled_body = text_body(vec![para_with_runs(vec![run_with("Hello", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_with_body("a#1", Some(scaled_body)),
+                shape_with_body("a#2", Some(unscaled_body)),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(
+            runs[1].sz_centipt, DEFAULT_SZ_CENTIPT,
+            "the shape with no autofit keeps the unscaled default size"
+        );
+        assert_eq!(
+            runs[0].sz_centipt,
+            DEFAULT_SZ_CENTIPT / 2,
+            "a shape-level a:normAutofit fontScale of 50% must resolve the \
+             run's sz_centipt to exactly half of what the identical run \
+             resolves to with no autofit at all"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_text_runs_leaves_sz_centipt_unscaled_for_every_non_normautofit_case() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        // Four distinct "don't scale" shapes: no BodyPr at all, a BodyPr
+        // whose autofit field is None, an authored a:noAutofit, and an
+        // authored a:spAutoFit -- all four must leave sz_centipt
+        // completely unscaled, indistinguishable from each other in
+        // effect (only a:normAutofit's own fontScale ever scales).
+        let no_body_pr = text_body(vec![para_with_runs(vec![run_with("A", None)])]);
+        let autofit_field_none = text_body_with_body_pr(
+            vec![para_with_runs(vec![run_with("B", None)])],
+            Some(body_pr_with_autofit(None)),
+        );
+        let no_autofit_kind = text_body_with_body_pr(
+            vec![para_with_runs(vec![run_with("C", None)])],
+            Some(body_pr_with_autofit(Some(autofit(AutofitKind::None)))),
+        );
+        let shape_autofit_kind = text_body_with_body_pr(
+            vec![para_with_runs(vec![run_with("D", None)])],
+            Some(body_pr_with_autofit(Some(autofit(AutofitKind::Shape)))),
+        );
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_with_body("a#1", Some(no_body_pr)),
+                shape_with_body("a#2", Some(autofit_field_none)),
+                shape_with_body("a#3", Some(no_autofit_kind)),
+                shape_with_body("a#4", Some(shape_autofit_kind)),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 4);
+        for r in &runs {
+            assert_eq!(
+                r.sz_centipt, DEFAULT_SZ_CENTIPT,
+                "no BodyPr, BodyPr::autofit == None, a:noAutofit, and \
+                 a:spAutoFit must all leave sz_centipt unscaled and \
+                 indistinguishable from each other, got {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_slide_text_runs_rounds_font_scale_half_away_from_zero() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        // 1801 * 50% = 900.5 exactly -- the boundary case for round_emu's
+        // own half-away-from-zero behavior, the same rounding site every
+        // other Pct1000 scale in this codebase already uses
+        // (xenon-layout::color).
+        let r_pr = r_pr_with_sz_and_color(Some(1801), None);
+        let body_pr = body_pr_with_autofit(Some(autofit(AutofitKind::Normal {
+            font_scale_pct1000: 50_000,
+            ln_spc_reduction_pct1000: 0,
+        })));
+        let body = text_body_with_body_pr(
+            vec![para_with_runs(vec![run_with("A", Some(r_pr))])],
+            Some(body_pr),
+        );
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].sz_centipt, 901,
+            "1801 * 50% = 900.5 must round half-away-from-zero to 901"
+        );
     }
 
     #[test]

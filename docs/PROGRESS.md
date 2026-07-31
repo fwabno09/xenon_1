@@ -2205,6 +2205,40 @@
   descent/lineGap metrics) and step 7 tab stops — natural continuations
   of `xenon_layout::fill` once it is wired into the render path.
 
+  **Sixty-ninth run: `a:normAutofit`'s cached `@fontScale` now shrinks
+  oversized run text**, closing the small half of the autofit gap the
+  user explicitly chose over three larger alternatives (more `prstGeom`
+  presets, blocked on the pending preset-geometry vendoring; a real
+  write/export path, no mutation API exists yet). `BodyPr::autofit`
+  (`xenon-model`, fully parsed since an earlier run) was completely
+  unconsumed downstream until this run: `xenon_core::text::
+  resolve_shape_text_runs` now extracts a shape's own `AutofitKind::
+  Normal { font_scale_pct1000, .. }` (when present; `AutofitKind::None`/
+  `::Shape`/no `BodyPr` at all all correctly leave text unscaled) and
+  `resolve_paragraph_text_runs` applies it to each run's own resolved
+  `sz_centipt` via `round_emu(i128::from(sz) * i128::from(scale),
+  100_000)` — the exact Pct1000-scaling idiom `xenon-layout::color`
+  already established for tint/shade/satMod, not a new rounding scheme.
+  Explicitly out of scope, same discipline every other slice in this
+  file takes: `@lnSpcReduction` (no line-height concept exists in the
+  render pipeline yet) and computing a shrink factor dynamically from
+  real box overflow (needs paragraph line-wrapping — coincidentally
+  landed as its own separate track this same run, see below, but not
+  consumed by this one). Proven on a real found file
+  (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's "Content Placeholder
+  4", authored `fontScale="85000"`): a new `render_e2e.rs` test asserts
+  the pangram's own `sz="2800"` run resolves to `2380` and a sibling
+  `sz="2000"` run in the same shape resolves to `1700`, while the
+  slide's own un-autofit "Title 3" stays unscaled, both directly against
+  `resolve_slide_scene_with_theme`'s real output and end-to-end through
+  `render_slide_png_with_theme` without panicking; a real CLI render
+  shows the shape's own two body paragraphs visibly smaller than the
+  pangram line beneath them. `cargo test --workspace`/`clippy --all-
+  targets -- -D warnings`/`fmt --check` all clean; adversarially
+  reviewed by two independent agents (correctness/rounding; scope
+  discipline against `@lnSpcReduction`/dynamic-overflow creep) before
+  landing, neither found a real defect.
+
 ## In flight
 - **Sixty-eighth run — a live, non-colliding concurrent instance
   discovered late, right before this run's own commit, still actively
@@ -3127,6 +3161,78 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-31 sixty-ninth run — a:normAutofit's
+## cached @fontScale now shrinks oversized run text, SPEC-04 LR-A3,
+## SPEC-16 FONT-REQ-1/2)
+- User was offered three concrete, code-verified next-feature options
+  (autofit shrink-to-fit; more `prstGeom` presets; a first write/export
+  capability) via multiple-choice question, each with an honest scope
+  estimate from a fresh code-verification pass; autofit was chosen as
+  the smallest, fastest-payoff option.
+- `xenon_core::text::resolve_shape_text_runs` extracts a shape's own
+  `body.body_pr.autofit`'s `AutofitKind::Normal { font_scale_pct1000,
+  .. }` when present (`None` for no `BodyPr`, `autofit: None`,
+  `AutofitKind::None`, or `AutofitKind::Shape` — all four correctly
+  indistinguishable, no scaling applied) and threads it into
+  `resolve_paragraph_text_runs`, which applies it to each run's own
+  already-resolved `sz_centipt` (author value or `DEFAULT_SZ_CENTIPT`)
+  via `round_emu(i128::from(sz_centipt) * i128::from(scale), 100_000)`
+  — the identical Pct1000-percentage-scaling idiom already established
+  in `xenon-layout::color` (tint/shade/satMod/hueMod), not a new
+  rounding scheme. The scaled value is what `ResolvedTextRun::
+  sz_centipt` stores and what reaches `xenon_raster::backend::
+  GlyphRunPaint::sz_centipt` — the same "resolve once, pass the
+  resolved value" split every other resolved property in this crate
+  already follows.
+- Explicitly out of scope, matching the option's own stated boundary:
+  `ln_spc_reduction_pct1000` (no line-height/leading concept exists
+  anywhere in the render pipeline yet — a real, separate, larger
+  ticket) and computing a shrink factor dynamically from actual box
+  overflow (needs paragraph line-wrapping, which — coincidentally —
+  landed as its own separate, also-unwired `xenon-layout` primitive
+  this same run via a different concurrent instance, see the sixty-
+  eighth run's own entry above; not consumed by this run's work).
+- Red then green: three new unit tests in `xenon-core::text`
+  (`resolve_slide_text_runs_applies_normautofit_font_scale_to_every_
+  runs_sz_centipt`, `..._leaves_sz_centipt_unscaled_for_every_non_
+  normautofit_case`, `..._rounds_font_scale_half_away_from_zero` —
+  the last pinning `round_emu`'s half-away-from-zero behavior on a
+  non-clean-divisor scale, 1801 x 50% = 900.5 -> 901, distinguishing
+  correct rounding from naive truncation).
+- Real-file verification: a corpus scan across all 235 `Test_Examples/
+  pptx` files found 46 non-100% `fontScale` occurrences across 12 real
+  decks. `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's "Content
+  Placeholder 4" (already this file's own anchor fixture for the
+  pangram/per-run tests) authors `fontScale="85000"` — a new
+  `render_e2e.rs` test
+  (`real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_
+  content_placeholder_not_the_title`) asserts the shape's `sz="2800"`
+  run resolves to `2380` and its own `sz="2000"` run resolves to
+  `1700`, both against the real production `resolve_slide_scene_with_
+  theme` path and end-to-end through `render_slide_png_with_theme`
+  without panicking, while the slide's sibling "Title 3" (no autofit)
+  stays at `DEFAULT_SZ_CENTIPT`. A real `xenon` CLI render of the same
+  slide, inspected by eye, shows the shape's own two body paragraphs
+  visibly smaller than the pangram line beneath them in the same
+  shape's own txBody.
+- `cargo test --workspace`: all green (185 xenon-core lib tests + 54
+  e2e tests, no failures anywhere in the workspace). `cargo fmt
+  --check`/`cargo clippy --workspace --all-targets -- -D warnings`
+  both clean.
+- Adversarially reviewed by two independent agents before landing: one
+  on correctness (hand-verified the Pct1000 arithmetic against
+  `xenon-layout::color`'s own established idiom, confirmed every
+  non-scaling case truly leaves `sz_centipt` untouched, checked panic
+  risk on the `i128` multiply and the `i32::try_from` fallback,
+  independently unzipped the real fixture to confirm the authored
+  `fontScale="85000"` value rather than trusting the implementer's own
+  report); one on scope discipline (confirmed no `ln_spc_reduction`/
+  line-wrapping/overflow-detection creep, confirmed the three touched
+  files are exactly and only what this ticket needed). Neither found a
+  real defect.
+- REQ: SPEC-04 LR-A3 (text-run resolution), SPEC-16 FONT-REQ-1/2 (the
+  bundled Carlito family this scaling now applies to).
 
 ## Done (this iteration, 2026-07-31 sixty-eighth run — SPEC-04 LR-A3
 ## steps 5-6, greedy first-fit line-fill + justification, as a new,

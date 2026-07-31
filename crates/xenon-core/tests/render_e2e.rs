@@ -4062,6 +4062,107 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     );
 }
 
+/// `xenon_core::text::resolve_slide_text_runs`'s new `a:normAutofit`
+/// `@fontScale` application, against a real corpus file that genuinely
+/// authors a non-100% fontScale (found by scanning every `.pptx` in the
+/// local `Test_Examples/pptx/` corpus for a raw `fontScale="..."` value
+/// other than `"100000"` -- 46 such occurrences across 12 files; this is
+/// the same shape/file the pangram tests above already anchor on):
+/// `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's "Content Placeholder 4"
+/// (`p:cNvPr id="5"`) carries a real
+/// `<a:normAutofit fontScale="85000" lnSpcReduction="10000"/>` on its own
+/// `a:bodyPr` -- PowerPoint's own last-computed 85% shrink, baked back
+/// into the authored XML, hand-verified directly against the raw XML.
+/// `lnSpcReduction="10000"` is present too but stays out of scope (no
+/// line-height concept in this render pipeline yet, see
+/// `xenon_core::text`'s own module doc comment).
+#[test]
+fn real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_placeholder_not_the_title(
+) {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_pptx2svg.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let content_id = ObjectId::derive_shape(slide1, 5); // "Content Placeholder 4"
+    let title_id = ObjectId::derive_shape(slide1, 4); // "Title 3"
+
+    let tree = lift_part_tree(&bytes, slide1);
+    let text_runs = xenon_core::text::resolve_slide_text_runs(
+        &tree,
+        &xenon_core::theme::ClrMap::default(),
+        &xenon_core::theme::ColorScheme::default(),
+    );
+
+    // Pangram paragraph (paragraph_index 3), run_index 0 is the plain "A"
+    // run, authored sz="2800" -- the same paragraph/shape the pangram
+    // tests above already anchor on.
+    let a_run = text_runs
+        .iter()
+        .find(|r| r.shape_id == content_id && r.paragraph_index == 3 && r.run_index == 0)
+        .expect("the pangram's plain \"A\" run resolves");
+    assert_eq!(
+        a_run.text, "A",
+        "sanity: paragraph_index 3 / run_index 0 must be the plain \"A\" run"
+    );
+    assert_eq!(
+        a_run.sz_centipt, 2380,
+        "sz=\"2800\" scaled by the shape's own real authored fontScale=\"85000\" \
+         must resolve to exactly 2800 * 0.85 = 2380, not the unscaled 2800"
+    );
+
+    // A run in a different (non-pangram) paragraph of the *same* shape,
+    // with a different authored size, confirms the scale applies to
+    // every paragraph the shape has, not just the one paragraph that
+    // happens to visually overflow.
+    let body_run = text_runs
+        .iter()
+        .find(|r| r.shape_id == content_id && r.paragraph_index == 0 && r.run_index == 0)
+        .expect("the first body paragraph's first run resolves");
+    assert_eq!(
+        body_run.sz_centipt, 1700,
+        "sz=\"2000\" in the same autofit shape's paragraph 0 must also scale \
+         by 85%, to exactly 1700"
+    );
+
+    // "Title 3" is a sibling shape on the same slide authoring no
+    // a:normAutofit at all -- it must resolve at its own unscaled
+    // default size, proving the scale is applied per-shape, not leaked
+    // across the whole slide.
+    let title_run = text_runs
+        .iter()
+        .find(|r| r.shape_id == title_id)
+        .expect("the title's run resolves");
+    assert_eq!(
+        title_run.sz_centipt,
+        xenon_core::text::DEFAULT_SZ_CENTIPT,
+        "the sibling \"Title 3\" shape authors no autofit at all and must \
+         stay at its own unscaled default size, got {title_run:?}"
+    );
+
+    // Full production entry point: the already-scaled value must survive
+    // all the way to SlideSceneWithFills::text_runs (not just the
+    // isolated resolver function), and the autofit-bearing slide must
+    // still render end to end without panicking (REL-REQ-5).
+    let resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let resolved_a_run = resolved
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == content_id && r.paragraph_index == 3 && r.run_index == 0)
+        .expect("the same run resolves through the full production entry point too");
+    assert_eq!(
+        resolved_a_run.sz_centipt, 2380,
+        "the full resolve_slide_scene_with_theme production path must carry \
+         the same already-scaled size through to SlideSceneWithFills::text_runs"
+    );
+    let _png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE)
+        .expect("the autofit-bearing slide still renders without panicking end to end");
+}
+
 #[test]
 fn render_slide_by_index_rejects_a_corrupt_package() {
     let garbage = b"this is not a zip/opc container".to_vec();

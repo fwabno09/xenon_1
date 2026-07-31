@@ -427,9 +427,13 @@ pub struct SlideSceneWithFills {
     /// `color` being that **one run's own** authoring — a real per-run
     /// resolution, not a paragraph-first-run-only simplification anymore
     /// (see that type's own doc comment for the real-file gap this
-    /// closes). Still narrow-first-slice scope: no line wrapping *within*
-    /// a paragraph, no bullets/autofit, no paragraph/list-style/
-    /// placeholder chain resolution. [`ResolvedTextRun::paragraph_index`]
+    /// closes). Each entry's [`ResolvedTextRun::sz_centipt`] already has
+    /// the owning shape's own cached `a:normAutofit/@fontScale` applied,
+    /// when authored (see that field's own doc comment) — `@lnSpcReduction`
+    /// and dynamically computing a shrink factor from real overflow both
+    /// remain out of scope. Still narrow-first-slice scope otherwise: no
+    /// line wrapping *within* a paragraph, no bullets, no paragraph/
+    /// list-style/placeholder chain resolution. [`ResolvedTextRun::paragraph_index`]
     /// carries each entry's true document paragraph position —
     /// [`render_slide_png_with_theme`] threads it straight into
     /// [`GlyphRunPaint::line_index`], one resolved line further down per
