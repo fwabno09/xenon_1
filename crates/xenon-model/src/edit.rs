@@ -1,14 +1,18 @@
 //! **First-slice proof of the "mutate a value, then re-save a valid
 //! .pptx" primitive** — not SPEC-07's real transactional writer.
 //!
-//! [`set_run_color_and_reserialize`] is a standalone function scoped to
-//! exactly one operation (one text run's color, set to an arbitrary RGB
-//! value), deliberately **not** wired into the frozen `Engine::
-//! apply_transaction` op set (`set_run_text` / `set_shape_transform` /
-//! `reset_all` — CLAUDE.md's own frozen-surfaces list). Turning this into
-//! that real API still needs, at minimum:
+//! [`set_run_style_and_reserialize`] is a standalone function scoped to
+//! exactly one run's own direct properties — color, bold, italic,
+//! underline, any subset of the four combinable in one call/one re-save
+//! (not four separate open-edit-save round trips) — deliberately **not**
+//! wired into the frozen `Engine::apply_transaction` op set (`set_run_text`
+//! / `set_shape_transform` / `reset_all` — CLAUDE.md's own frozen-surfaces
+//! list). [`set_run_color_and_reserialize`] is its original, still-shipped
+//! single-property entry point (commit c01b897): a thin wrapper now, so
+//! the splice logic behind both lives in exactly one place. Turning either
+//! into that real API still needs, at minimum:
 //!
-//! - a spec-registry amendment adding a color op to SPEC-07's op set
+//! - a spec-registry amendment adding these ops to SPEC-07's op set
 //!   (this function invents no new op id / error code — it sits entirely
 //!   outside that catalog);
 //! - engine **handles** (this function takes and returns whole `.pptx`
@@ -38,12 +42,13 @@ use xenon_opc::writer::{compress_member, write_zip, RawMember, WriteError};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawTree, XmlError};
 
-use crate::emit::emit_edited_part;
+use crate::emit::{emit_edited_part, ColorEdit};
 use crate::lift::{lift_part, LiftError};
 use crate::object_id::ObjectId;
-use crate::tree::{Shape, ShapeNode, ShapeTree};
+use crate::tree::{RunProps, Shape, ShapeNode, ShapeTree};
 
-/// Failures from [`set_run_color_and_reserialize`]. Distinct from every
+/// Failures from [`set_run_style_and_reserialize`]/
+/// [`set_run_color_and_reserialize`]. Distinct from every
 /// other `*Error` enum in this crate (own small catalog, not the frozen
 /// SPEC-07 16-code catalog — this function sits outside it, see the
 /// module doc comment) since a first-slice standalone function is not the
@@ -82,6 +87,18 @@ pub enum EditError {
     },
     /// The target run has no `a:rPr` at all (out of scope, module doc).
     RunHasNoProperties {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+    },
+    /// [`RunStyleEdit`] passed to [`set_run_style_and_reserialize`] had
+    /// every field `None` — no actual change requested. REL-REQ-5's
+    /// "degrade gracefully" posture is read here as "report a real, named
+    /// condition", not "silently do nothing and return `Ok`": calling an
+    /// *edit* function is itself evidence the caller intended some change,
+    /// so an edit that would touch zero bytes is treated as a caller
+    /// error to surface, not a no-op success to swallow.
+    NoStyleChangeRequested {
         shape_id: ObjectId,
         paragraph_index: u32,
         run_index: u32,
@@ -138,6 +155,16 @@ impl core::fmt::Display for EditError {
                 "shape {}: paragraph {paragraph_index}, run {run_index} has no a:rPr",
                 shape_id.to_hex()
             ),
+            EditError::NoStyleChangeRequested {
+                shape_id,
+                paragraph_index,
+                run_index,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index}, run {run_index}: RunStyleEdit had no \
+                 fields set -- nothing to do",
+                shape_id.to_hex()
+            ),
             EditError::Internal { detail } => write!(f, "E_INTERNAL: {detail}"),
             EditError::Write(e) => write!(f, "{e}"),
         }
@@ -183,7 +210,7 @@ fn locate_run_props_mut(
     shape_id: ObjectId,
     paragraph_index: u32,
     run_index: u32,
-) -> Result<&mut crate::tree::RunProps, EditError> {
+) -> Result<&mut RunProps, EditError> {
     let shape =
         find_shape_mut(&mut tree.shapes, shape_id).ok_or(EditError::ShapeNotFound { shape_id })?;
     let body = shape
@@ -211,31 +238,90 @@ fn locate_run_props_mut(
     })
 }
 
+/// One run's stylistic edit request: any subset of these four fields, all
+/// combinable in a single [`set_run_style_and_reserialize`] call/one
+/// re-save — the user-facing shape this module's own doc comment
+/// describes ("simultaneously or just alone"). `Default` gives the
+/// all-`None` "nothing selected" starting point, which
+/// [`set_run_style_and_reserialize`] itself treats as
+/// [`EditError::NoStyleChangeRequested`], not a silent no-op success —
+/// see that variant's own doc comment for the REL-REQ-5 reasoning.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunStyleEdit {
+    /// New RGB color ([`crate::tree::RunProps::set_solid_fill_rgb`]'s own
+    /// `(r, g, b)` channel shape); `None` leaves color untouched.
+    pub color_rgb: Option<(u8, u8, u8)>,
+    /// New bold state ([`crate::tree::RunProps::set_bold`]); `None` leaves
+    /// bold untouched.
+    pub bold: Option<bool>,
+    /// New italic state ([`crate::tree::RunProps::set_italic`]); `None`
+    /// leaves italic untouched.
+    pub italic: Option<bool>,
+    /// New underline on/off state
+    /// ([`crate::tree::RunProps::set_underline`]'s own simple boolean
+    /// convenience shape — [`crate::tree::UnderlineKind`]'s full 18-value
+    /// vocabulary is not exposed at this orchestrator layer, same posture `bold`/
+    /// `italic`'s own plain booleans already take); `None` leaves
+    /// underline untouched.
+    pub underline: Option<bool>,
+}
+
+impl RunStyleEdit {
+    /// True when every field is `None` — no actual change requested.
+    fn is_empty(&self) -> bool {
+        self.color_rgb.is_none()
+            && self.bold.is_none()
+            && self.italic.is_none()
+            && self.underline.is_none()
+    }
+}
+
 /// **First-slice proof-of-primitive** — see this module's own doc comment
-/// for the full scope/limits statement.
+/// for the full scope/limits statement. The general orchestrator behind
+/// both this function and [`set_run_color_and_reserialize`] (its original,
+/// single-property, still-shipped entry point — a thin wrapper over this
+/// one as of this slice, so the splice logic exists in exactly one place).
 ///
 /// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
 /// the named part, walks its shape tree to the run identified by
-/// `(shape_id, paragraph_index, run_index)`, sets that run's color to
-/// `rgb` via [`crate::tree::RunProps::set_solid_fill_rgb`], re-emits that
-/// one part's bytes via [`emit_edited_part`] (every byte outside the
-/// touched `a:rPr` unchanged from the original — [`crate::emit`]'s own
-/// contract), and reassembles the whole package: the edited part
-/// freshly Deflate-6-compressed ([`compress_member`]), every other part
+/// `(shape_id, paragraph_index, run_index)`, applies whichever fields of
+/// `edit` are `Some` (any subset of the four, including all four, in one
+/// call — [`RunProps::set_solid_fill_rgb`]/[`RunProps::set_bold`]/
+/// [`RunProps::set_italic`]/[`RunProps::set_underline`]), re-emits that one
+/// part's bytes via [`emit_edited_part`] (every byte outside the touched
+/// `a:rPr` unchanged from the original — [`crate::emit`]'s own contract),
+/// and reassembles the whole package: the edited part freshly
+/// Deflate-6-compressed ([`compress_member`]), every other part
 /// **raw-copied at the ZIP-member level** (original compressed bytes,
 /// method, and CRC32 untouched — [`read_member_raw_bytes`], the same
 /// IO-REQ-7 clean-part rule `xenon_opc::writer::reserialize_unedited`
 /// already follows), in the original member order
 /// ([`xenon_opc::container::read_inventory`]'s own central-directory
 /// order, IO-INV-5).
-pub fn set_run_color_and_reserialize(
+///
+/// `edit.is_empty()` (every field `None`) is
+/// [`EditError::NoStyleChangeRequested`] rather than a quiet `Ok` no-op —
+/// see that variant's own doc comment. Every other identity-resolution
+/// failure (`part_name`/`shape_id`/`paragraph_index`/`run_index`) is
+/// checked and reported *before* any field of `edit` is applied — an
+/// invalid identity fails the whole call, never a partial apply of some
+/// fields and not others.
+pub fn set_run_style_and_reserialize(
     pptx_bytes: &[u8],
     part_name: &str,
     shape_id: ObjectId,
     paragraph_index: u32,
     run_index: u32,
-    rgb: (u8, u8, u8),
+    edit: RunStyleEdit,
 ) -> Result<Vec<u8>, EditError> {
+    if edit.is_empty() {
+        return Err(EditError::NoStyleChangeRequested {
+            shape_id,
+            paragraph_index,
+            run_index,
+        });
+    }
+
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
 
@@ -256,12 +342,31 @@ pub fn set_run_color_and_reserialize(
             name: part_name.to_string(),
         })?;
 
-    let existing_color_ordinal = {
+    let color_edit = {
         let run_props =
             locate_run_props_mut(&mut lifted.tree, shape_id, paragraph_index, run_index)?;
-        let existing = run_props.color.as_ref().map(|c| c.at.ordinal);
-        run_props.set_solid_fill_rgb(rgb.0, rgb.1, rgb.2);
-        existing
+
+        let color_edit = match edit.color_rgb {
+            Some(rgb) => {
+                let existing = run_props.color.as_ref().map(|c| c.at.ordinal);
+                run_props.set_solid_fill_rgb(rgb.0, rgb.1, rgb.2);
+                match existing {
+                    Some(ordinal) => ColorEdit::Replaced { ordinal },
+                    None => ColorEdit::Inserted,
+                }
+            }
+            None => ColorEdit::Untouched,
+        };
+        if let Some(bold) = edit.bold {
+            run_props.set_bold(bold);
+        }
+        if let Some(italic) = edit.italic {
+            run_props.set_italic(italic);
+        }
+        if let Some(underline) = edit.underline {
+            run_props.set_underline(underline);
+        }
+        color_edit
     };
 
     let new_part_bytes = emit_edited_part(
@@ -270,7 +375,7 @@ pub fn set_run_color_and_reserialize(
         shape_id,
         paragraph_index,
         run_index,
-        existing_color_ordinal,
+        color_edit,
     )
     .ok_or_else(|| EditError::Internal {
         detail: format!(
@@ -294,4 +399,30 @@ pub fn set_run_color_and_reserialize(
         }
     }
     Ok(write_zip(&members)?)
+}
+
+/// Original, single-property entry point (commit c01b897) — kept with its
+/// public signature completely unchanged; now a thin wrapper over
+/// [`set_run_style_and_reserialize`] with only `color_rgb` set, so the
+/// splice logic exists in exactly one place, not duplicated. See that
+/// function's own doc comment for the real scope/behavior statement.
+pub fn set_run_color_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+    rgb: (u8, u8, u8),
+) -> Result<Vec<u8>, EditError> {
+    set_run_style_and_reserialize(
+        pptx_bytes,
+        part_name,
+        shape_id,
+        paragraph_index,
+        run_index,
+        RunStyleEdit {
+            color_rgb: Some(rgb),
+            ..RunStyleEdit::default()
+        },
+    )
 }

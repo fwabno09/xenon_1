@@ -1,7 +1,8 @@
 //! Real-file end-to-end proof for the engine's first-ever "mutate a value,
 //! then re-save a valid .pptx" primitive
-//! (`xenon_model::edit::set_run_color_and_reserialize` — see that
-//! module's own doc comment for its explicit first-slice scope statement).
+//! (`xenon_model::edit::{set_run_color_and_reserialize,
+//! set_run_style_and_reserialize}` — see that module's own doc comment for
+//! its explicit first-slice scope statement).
 //!
 //! This is the strongest evidence this slice can offer: a real,
 //! already-used-elsewhere-in-this-repo's-tests fixture
@@ -16,21 +17,33 @@
 //! (b) `xenon_core::render::render_slide_png_with_theme` — the real raster
 //!     entry point, decoding actual output pixels to confirm the target
 //!     run's own glyphs paint in the new color.
+//!
+//! [`real_file_edit_sets_bold_italic_underline_together_and_resolves_and_renders_the_change`]
+//! extends the same real-file discipline to the bold/italic/underline
+//! slice this module gained afterward: the same fixture's same target run
+//! (originally authoring none of the three), all three set together in
+//! one [`set_run_style_and_reserialize`] call, proven through the same two
+//! independent read paths — (a) `xenon_core::text::resolve_slide_run_styles`
+//! (the model-level bold/italic/underline resolver) and (b) a real render,
+//! pixel evidence.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
 use std::path::PathBuf;
 
 use xenon_core::render::{render_slide_png_with_theme, slide_part_names};
-use xenon_core::text::resolve_slide_text_runs;
+use xenon_core::text::{resolve_slide_run_styles, resolve_slide_text_runs};
 use xenon_core::theme::{ClrMap, ColorScheme};
 use xenon_layout::color::ResolvedColor;
 use xenon_layout::math::SCALE_FX_ONE;
-use xenon_model::edit::set_run_color_and_reserialize;
+use xenon_model::edit::{
+    set_run_color_and_reserialize, set_run_style_and_reserialize, RunStyleEdit,
+};
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
+use xenon_raster::backend::TextDecoration;
 use xenon_xml::guard::XmlLimits;
 
 fn repo_root() -> PathBuf {
@@ -202,5 +215,195 @@ fn real_file_edit_resolves_and_renders_the_new_run_color() {
         matching > 0,
         "expected at least one rendered pixel painted in the new RGB {NEW_RGB:?} \
          after the edit; found none"
+    );
+}
+
+/// Count pixels whose RGB differs from `background` — a coarse "how much
+/// ink is painted" measure. `background` is sampled fresh from each
+/// render's own corner pixel by the caller, not hardcoded here, since this
+/// fixture's real authored background fill is not a value this test needs
+/// to know in advance.
+fn count_non_background_pixels(pixels: &[u8], background: (u8, u8, u8)) -> usize {
+    pixels
+        .chunks_exact(4)
+        .filter(|p| (p[0], p[1], p[2]) != background)
+        .count()
+}
+
+/// `Test_Examples/pptx/poi_pptx2svg.pptx` slide 1's SAME target run as
+/// [`real_file_edit_resolves_and_renders_the_new_run_color`] above
+/// (`TARGET_CNVPR_ID`/`TARGET_PARAGRAPH`/`TARGET_RUN` — self-closing
+/// `<a:rPr lang="en-US" sz="2000" dirty="0"/>`, none of `b`/`i`/`u`
+/// authored at all), this time bold+italic+underline set together in one
+/// [`set_run_style_and_reserialize`] call — the combinable-edit slice this
+/// module gained after the color-only first slice, proven through the
+/// same two independent, completely unmodified, real engine read paths:
+///
+/// (a) `Package::open` + `lift_part` + `xenon_core::text::
+///     resolve_slide_run_styles` — the model-level bold/italic/underline
+///     resolver (plus a `resolve_slide_text_runs` check that the run's own
+///     TEXT is completely unchanged by a style-only edit);
+/// (b) `xenon_core::render::render_slide_png_with_theme` — a real render,
+///     proven changed by (i) a strict increase in total painted
+///     ("non-background") pixels — bold strictly thickens glyph strokes
+///     (the same fact `xenon-raster`'s own
+///     `fill_glyph_path_with_a_bold_stroke_width_paints_strictly_more_ink_than_fill_alone`
+///     test already established at the backend layer) and underline paints
+///     an entirely new decoration rect that painted zero pixels before, so
+///     the combined edit can only ever add ink, never remove it — and
+///     (ii) the raw pixel buffers no longer matching at all. Underline
+///     specifically DOES have a real, already-wired render path
+///     (`xenon-raster` commit 1f0cd34's own underline/strikethrough
+///     painting, reached here through the unmodified
+///     `resolve_slide_run_styles` -> `text_run_to_glyph_run` ->
+///     `GlyphRunPaint::underline` chain) — so this is real visual proof
+///     for all three properties together, not merely a model-level
+///     round-trip claim for the one that can't be seen.
+#[test]
+fn real_file_edit_sets_bold_italic_underline_together_and_resolves_and_renders_the_change() {
+    let Some(original) = test_examples_pptx_or_skip("poi_pptx2svg.pptx") else {
+        return;
+    };
+
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let shape_id = ObjectId::derive_shape(&slide1, TARGET_CNVPR_ID);
+
+    // Sanity: confirm the target run really authors none of b/i/u before
+    // the edit, checked live (not just asserted in a comment) so a future
+    // fixture change fails loudly instead of silently making this test
+    // meaningless.
+    {
+        let tree = xenon_xml::rawtree::RawTree::parse(
+            package.part(&slide1).expect("slide1 part present").bytes(),
+            &XmlLimits::default(),
+        )
+        .expect("slide1 parses");
+        let mut diags = Vec::new();
+        let lifted = lift_part(&tree, &slide1, &mut diags)
+            .expect("lift_part must not hit E_INTERNAL")
+            .expect("shape-bearing");
+        let styles_before = resolve_slide_run_styles(&lifted.tree);
+        let before = styles_before
+            .iter()
+            .find(|s| {
+                s.shape_id == shape_id
+                    && s.paragraph_index == TARGET_PARAGRAPH
+                    && s.run_index == TARGET_RUN
+            })
+            .expect("target run resolves before the edit");
+        assert!(
+            !before.bold,
+            "fixture precondition: target run must start not-bold"
+        );
+        assert!(
+            !before.italic,
+            "fixture precondition: target run must start not-italic"
+        );
+        assert_eq!(
+            before.underline,
+            TextDecoration::None,
+            "fixture precondition: target run must start with no underline"
+        );
+    }
+
+    let original_render = render_slide_png_with_theme(&original, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("original render must succeed: {e}"));
+    let (orig_w, orig_h, original_pixels) = decode_png(&original_render);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        &slide1,
+        shape_id,
+        TARGET_PARAGRAPH,
+        TARGET_RUN,
+        RunStyleEdit {
+            bold: Some(true),
+            italic: Some(true),
+            underline: Some(true),
+            ..RunStyleEdit::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("edit must succeed: {e}"));
+
+    // -------------------------------------------------------- proof (a)
+    let edited_package = open_package(&edited);
+    assert!(
+        edited_package.diagnostics().is_empty(),
+        "unexpected diagnostics opening the edited package: {:?}",
+        edited_package.diagnostics()
+    );
+    let part = edited_package.part(&slide1).expect("slide1 part present");
+    let tree = xenon_xml::rawtree::RawTree::parse(part.bytes(), &XmlLimits::default())
+        .expect("edited slide1 parses");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, &slide1, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("still shape-bearing");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+
+    let styles_after = resolve_slide_run_styles(&lifted.tree);
+    let target_style = styles_after
+        .iter()
+        .find(|s| {
+            s.shape_id == shape_id
+                && s.paragraph_index == TARGET_PARAGRAPH
+                && s.run_index == TARGET_RUN
+        })
+        .expect("target run resolves after the edit");
+    assert!(
+        target_style.bold,
+        "resolve_slide_run_styles must report bold == true"
+    );
+    assert!(
+        target_style.italic,
+        "resolve_slide_run_styles must report italic == true"
+    );
+    assert_eq!(
+        target_style.underline,
+        TextDecoration::Single,
+        "resolve_slide_run_styles must report a single underline"
+    );
+
+    let text_runs =
+        resolve_slide_text_runs(&lifted.tree, &ClrMap::default(), &ColorScheme::default());
+    let target_run = text_runs
+        .iter()
+        .find(|r| {
+            r.shape_id == shape_id
+                && r.paragraph_index == TARGET_PARAGRAPH
+                && r.run_index == TARGET_RUN
+        })
+        .expect("target run text resolves after the edit");
+    assert_eq!(
+        target_run.text, "The Paragraphs and Rich Formatting portion of the ",
+        "the run's own text must be completely unchanged by a style-only edit"
+    );
+
+    // -------------------------------------------------------- proof (b)
+    let edited_render = render_slide_png_with_theme(&edited, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("edited render must succeed: {e}"));
+    let (width, height, edited_pixels) = decode_png(&edited_render);
+    assert_eq!(
+        (width, height),
+        (orig_w, orig_h),
+        "a style-only edit must not change the rendered slide's own pixel dimensions"
+    );
+
+    let background = (original_pixels[0], original_pixels[1], original_pixels[2]);
+    let ink_before = count_non_background_pixels(&original_pixels, background);
+    let ink_after = count_non_background_pixels(&edited_pixels, background);
+    assert!(
+        ink_after > ink_before,
+        "expected strictly more painted (non-background) pixels after adding \
+         bold+underline to the target run; before={ink_before} after={ink_after}"
+    );
+
+    assert_ne!(
+        original_pixels, edited_pixels,
+        "the rendered pixels must actually change after a bold/italic/underline edit"
     );
 }

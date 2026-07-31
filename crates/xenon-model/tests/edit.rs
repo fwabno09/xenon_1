@@ -1,16 +1,22 @@
 //! Unit + synthetic round-trip tests for the engine's first-ever
 //! "mutate a value, then re-save a valid .pptx" primitive:
-//! `xenon_model::tree::RunProps::set_solid_fill_rgb` (the setter, in
-//! isolation) and `xenon_model::edit::set_run_color_and_reserialize` (the
-//! standalone first-slice orchestrator — see that module's own doc
-//! comment for its explicit, narrow scope statement).
+//! `xenon_model::tree::RunProps::{set_solid_fill_rgb, set_bold, set_italic,
+//! set_underline, set_underline_kind}` (the setters, in isolation) and
+//! `xenon_model::edit::{set_run_color_and_reserialize,
+//! set_run_style_and_reserialize}` (the standalone first-slice
+//! orchestrators — see that module's own doc comment for its explicit,
+//! narrow scope statement).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use xenon_model::edit::set_run_color_and_reserialize;
+use xenon_model::edit::{
+    set_run_color_and_reserialize, set_run_style_and_reserialize, EditError, RunStyleEdit,
+};
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
-use xenon_model::tree::{ChildRef, ColorSpec, ColorValue, RunProps, ShapeNode, UnknownBag};
+use xenon_model::tree::{
+    ChildRef, ColorSpec, ColorValue, RunProps, ShapeNode, UnderlineKind, UnknownBag,
+};
 use xenon_opc::container::{read_inventory, read_member_raw_bytes, OpcLimits};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
@@ -105,6 +111,69 @@ fn set_solid_fill_rgb_hex_is_uppercase_and_zero_padded_per_channel() {
         mixed.color.unwrap().value,
         ColorValue::Srgb("010AFF".to_string()),
         "single-digit channels must still be two hex digits (01, 0A)"
+    );
+}
+
+#[test]
+fn set_bold_sets_some_true_and_some_false() {
+    let mut props = bare_run_props(7);
+    assert!(props.bold.is_none(), "fixture precondition");
+
+    props.set_bold(true);
+    assert_eq!(props.bold, Some(true));
+
+    props.set_bold(false);
+    assert_eq!(
+        props.bold,
+        Some(false),
+        "set_bold(false) must be an explicit Some(false), not None"
+    );
+}
+
+#[test]
+fn set_italic_sets_some_true_and_some_false() {
+    let mut props = bare_run_props(7);
+    assert!(props.italic.is_none(), "fixture precondition");
+
+    props.set_italic(true);
+    assert_eq!(props.italic, Some(true));
+
+    props.set_italic(false);
+    assert_eq!(
+        props.italic,
+        Some(false),
+        "set_italic(false) must be an explicit Some(false), not None"
+    );
+}
+
+#[test]
+fn set_underline_kind_sets_the_exact_variant_given() {
+    let mut props = bare_run_props(7);
+    props.set_underline_kind(UnderlineKind::WavyDouble);
+    assert_eq!(props.underline, Some(UnderlineKind::WavyDouble));
+    props.set_underline_kind(UnderlineKind::DotDashHeavy);
+    assert_eq!(props.underline, Some(UnderlineKind::DotDashHeavy));
+}
+
+#[test]
+fn set_underline_true_maps_to_single_false_maps_to_explicit_none_kind() {
+    let mut props = bare_run_props(7);
+    assert!(props.underline.is_none(), "fixture precondition");
+
+    props.set_underline(true);
+    assert_eq!(
+        props.underline,
+        Some(UnderlineKind::Single),
+        "the simple on/off convenience form's \"on\" case must be UnderlineKind::Single"
+    );
+
+    props.set_underline(false);
+    assert_eq!(
+        props.underline,
+        Some(UnderlineKind::None),
+        "set_underline(false) must be an explicit Some(UnderlineKind::None) (@u=\"none\"), \
+         not simply clearing the field back to None/absent -- consistent with set_bold(false)/\
+         set_italic(false) both writing an explicit Some(false) rather than clearing"
     );
 }
 
@@ -442,4 +511,372 @@ fn out_of_range_run_index_is_a_clean_error() {
     let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
     let result = set_run_color_and_reserialize(&original, SLIDE_PART, shape_id, 0, 99, (1, 2, 3));
     assert!(result.is_err(), "an out-of-range run_index must error");
+}
+
+// ------------------------------------------- combined-style round trip tests
+
+/// A slide with several one-run shapes, each set up to exercise one
+/// distinct combinable-style scenario: `id="2"` bold from an `a:rPr` with
+/// no `b` attribute at all (fresh-attribute insert); `id="3"` bold from an
+/// already-authored `b="0"` (flip existing value, in place); `id="4"`
+/// italic-alone from a bare self-closing `a:rPr`; `id="5"` underline-alone,
+/// same shape; `id="6"` all three (bold+italic+underline) in one call,
+/// same shape; `id="7"` an already-authored color (`a:solidFill val=
+/// "112233"`) alongside bold+italic in one call (color + b/i splice
+/// together); `id="8"` an already-authored `b="1"` toggled back to
+/// `false`.
+const SLIDE_STYLE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="BoldFresh"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>BoldFresh</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="BoldFlip"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" b="0" dirty="0"/><a:t>BoldFlip</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="Italic"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Italic</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="Underline"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Underline</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="AllThree"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>AllThree</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="ColorBoldItalic"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:rPr><a:t>ColorBoldItalic</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="8" name="ToggleOff"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" b="1" dirty="0"/><a:t>ToggleOff</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_style_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_STYLE_XML),
+    ])
+}
+
+/// Re-open `pptx_bytes` through the engine's own real read path
+/// (`Package::open` + `lift_part`, same oracle
+/// [`resolve_run_color_via_engine`] already uses) and return the target
+/// run's own complete, freshly-lifted [`RunProps`] -- so a test can check
+/// any combination of `.color`/`.bold`/`.italic`/`.underline` against one
+/// real re-lift, not a special-cased check of this writer's own output.
+fn resolve_run_props_via_engine(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: usize,
+    run_index: usize,
+) -> RunProps {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected package-open diagnostics: {:?}",
+        package.diagnostics()
+    );
+    let part = package.part(part_name).expect("part present");
+    let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, part_name, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("part must still be shape-bearing after the edit");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    let shape = lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(|n| match n {
+            ShapeNode::Shape(s) if s.id == shape_id => Some(s),
+            _ => None,
+        })
+        .expect("target shape still present after the edit");
+    shape
+        .body
+        .as_ref()
+        .expect("shape still has a text body")
+        .paragraphs[paragraph_index]
+        .runs[run_index]
+        .r_pr
+        .clone()
+        .expect("run still has rPr")
+}
+
+#[test]
+fn round_trip_sets_bold_on_a_run_with_no_b_attribute_at_all() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            bold: Some(true),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let r_pr = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(r_pr.bold, Some(true));
+    assert_eq!(r_pr.italic, None, "italic must stay untouched (None)");
+    assert_eq!(r_pr.underline, None, "underline must stay untouched (None)");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_flips_an_already_authored_b_zero_to_true_in_place() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            bold: Some(true),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let r_pr = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(r_pr.bold, Some(true));
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_sets_italic_alone() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 4);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            italic: Some(true),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let r_pr = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(r_pr.italic, Some(true));
+    assert_eq!(r_pr.bold, None, "bold must stay untouched (None)");
+    assert_eq!(r_pr.underline, None, "underline must stay untouched (None)");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_sets_underline_alone() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 5);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            underline: Some(true),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let r_pr = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(r_pr.underline, Some(UnderlineKind::Single));
+    assert_eq!(r_pr.bold, None, "bold must stay untouched (None)");
+    assert_eq!(r_pr.italic, None, "italic must stay untouched (None)");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_sets_bold_italic_underline_simultaneously_in_one_call() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 6);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            bold: Some(true),
+            italic: Some(true),
+            underline: Some(true),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let r_pr = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(r_pr.bold, Some(true));
+    assert_eq!(r_pr.italic, Some(true));
+    assert_eq!(r_pr.underline, Some(UnderlineKind::Single));
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_combines_color_bold_and_italic_in_one_call() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 7);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            color_rgb: Some((0x00, 0xAA, 0xBB)),
+            bold: Some(true),
+            italic: Some(true),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let r_pr = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(
+        r_pr.color.map(|c| c.value),
+        Some(ColorValue::Srgb("00AABB".to_string())),
+        "the already-authored color (112233) must be replaced by the new one"
+    );
+    assert_eq!(r_pr.bold, Some(true));
+    assert_eq!(r_pr.italic, Some(true));
+    assert_eq!(
+        r_pr.underline, None,
+        "underline was never part of this edit -- must stay untouched (None)"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_toggles_an_already_true_bold_back_to_false() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 8);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            bold: Some(false),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let r_pr = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(
+        r_pr.bold,
+        Some(false),
+        "toggling an already-true b back off must resolve to an explicit \
+         Some(false) (b=\"0\"), not None (attribute removed) -- consistent \
+         with RunProps::set_bold's own documented design choice"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+/// Editing one shape's run must not perturb any OTHER shape's own run on
+/// the SAME edited part -- [`assert_only_named_part_changed`] only proves
+/// every part *other than* the edited one is untouched; this proves the
+/// splice is precisely scoped *within* the edited part too, the same
+/// sibling-shape check `round_trip_inserts_a_fresh_color_converting_the_self_closing_rpr`
+/// already established for the color-only feature.
+#[test]
+fn round_trip_style_edit_leaves_sibling_shapes_on_the_same_part_untouched() {
+    let original = tiny_pkg_with_style_slide();
+    let target_id = ObjectId::derive_shape(SLIDE_PART, 6);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target_id,
+        0,
+        0,
+        RunStyleEdit {
+            bold: Some(true),
+            italic: Some(true),
+            underline: Some(true),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    for sibling_cnvpr_id in [2u32, 3, 4, 5, 7, 8] {
+        let sibling_id = ObjectId::derive_shape(SLIDE_PART, sibling_cnvpr_id);
+        let before = resolve_run_props_via_engine(&original, SLIDE_PART, sibling_id, 0, 0);
+        let after = resolve_run_props_via_engine(&edited, SLIDE_PART, sibling_id, 0, 0);
+        assert_eq!(
+            before, after,
+            "sibling shape (cNvPr id {sibling_cnvpr_id}) must resolve identically \
+             before and after an edit targeting a completely different shape"
+        );
+    }
+}
+
+#[test]
+fn round_trip_style_edit_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 6);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            bold: Some(true),
+            italic: Some(true),
+            underline: Some(true),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_STYLE_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_STYLE_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML \
+         declaration, byte for byte -- got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+#[test]
+fn set_run_style_and_reserialize_with_no_fields_set_is_a_named_error_not_a_silent_noop() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit::default(),
+    );
+    assert_eq!(
+        result,
+        Err(EditError::NoStyleChangeRequested {
+            shape_id,
+            paragraph_index: 0,
+            run_index: 0,
+        }),
+        "an all-None RunStyleEdit must be a named error, not a quiet Ok no-op"
+    );
 }

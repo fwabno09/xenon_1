@@ -569,6 +569,55 @@ impl RunProps {
             at,
         });
     }
+
+    /// Sets this run's `a:rPr@b` (bold). Simpler than
+    /// [`RunProps::set_solid_fill_rgb`]: `@b` is one of `a:rPr`'s own
+    /// *attributes*, not a child element, so there is no [`ChildRef`]/
+    /// position bookkeeping to do here at all — XML attributes are
+    /// unordered (unlike `a:rPr`'s schema-ordered typed children), so the
+    /// emit side is free to rebuild the attribute list without any of the
+    /// placement care [`RunProps::set_solid_fill_rgb`] needs. See
+    /// [`crate::emit::build_run_props_start_tag`] for where this field
+    /// actually reaches the output bytes.
+    pub fn set_bold(&mut self, bold: bool) {
+        self.bold = Some(bold);
+    }
+
+    /// Sets this run's `a:rPr@i` (italic). See [`RunProps::set_bold`]'s own
+    /// doc comment — identical shape, no position bookkeeping needed.
+    pub fn set_italic(&mut self, italic: bool) {
+        self.italic = Some(italic);
+    }
+
+    /// Sets this run's `a:rPr@u` to the given full [`UnderlineKind`]. The
+    /// fuller primitive underlying [`RunProps::set_underline`]'s simple
+    /// on/off convenience form — same "no position bookkeeping" shape as
+    /// [`RunProps::set_bold`]/[`RunProps::set_italic`].
+    pub fn set_underline_kind(&mut self, kind: UnderlineKind) {
+        self.underline = Some(kind);
+    }
+
+    /// Sets this run's underline on/off in the same simple boolean shape
+    /// [`RunProps::set_bold`]/[`RunProps::set_italic`] already take:
+    /// `true` -> [`UnderlineKind::Single`] (the standard "turn underline
+    /// on" case); `false` -> [`UnderlineKind::None`], an *explicit* "no
+    /// underline" (`@u="none"` at emit time), not simply clearing the
+    /// field back to `None`/absent. This is a deliberate choice, kept
+    /// consistent with `set_bold false` / `set_italic false`: those two
+    /// also write an explicit `Some(false)` (emitted as `@b="0"`/`@i="0"`)
+    /// rather than removing the attribute, so a caller turning a style
+    /// *off* always gets an explicit, authored "off" in the output, not a
+    /// silently-absent attribute that would instead inherit through the
+    /// paragraph/list-style/placeholder chain (SPEC-01 §16 posture this
+    /// struct's own doc comment already discusses). Delegates to
+    /// [`RunProps::set_underline_kind`].
+    pub fn set_underline(&mut self, underline: bool) {
+        self.set_underline_kind(if underline {
+            UnderlineKind::Single
+        } else {
+            UnderlineKind::None
+        });
+    }
 }
 
 /// One run (`a:r` / `a:br` / `a:fld`). Run properties (`a:rPr`) are

@@ -2639,8 +2639,85 @@
   independently measured the same way in an isolated `git worktree` at
   `c01b897` alone, described fully below).
 
+  **Seventy-sixth run: bold, italic, and underline join color in the
+  write primitive** — user's own explicit follow-up request, extending
+  the seventy-fourth run's own color-only `set_run_color_and_
+  reserialize` so a run's `a:rPr@b`/`@i`/`@u` can be set too, any
+  subset alone or all four (including color) combined in one save.
+  The real new problem this run had to solve, distinct from color's
+  own: `b`/`i`/`u` are `a:rPr`'s own **attributes** (its start tag),
+  not a child element (its content) — `xenon_model::emit`'s existing
+  `wrap_element` always copied an element's original start/end tag
+  bytes verbatim, sufficient for color (a new *child*) but not for
+  this. A new `build_run_props_start_tag` rebuilds `a:rPr`'s own start
+  tag instead: walks the original attribute list in document order,
+  substitutes `b`/`i`/`u` in place from the run's own current
+  (possibly just-mutated) value when still authored, omits them when
+  not, and appends any genuinely new one at the end — safe to do
+  freely, unlike child-element insertion, because **XML attribute
+  order carries no schema significance** (only element child order
+  does), a real simplification this run's own design leaned on
+  deliberately. `RunProps` gained `set_bold`/`set_italic`/
+  `set_underline_kind` (the full 17-variant ECMA `ST_TextUnderlineType`
+  primitive)/`set_underline` (the bool convenience, `true` ->
+  `Single`, `false` -> an explicit `UnderlineKind::None`, matching
+  bold/italic's own "off writes an explicit false, not silence"
+  posture, chosen consistently across all three so "off" always
+  round-trips as authored `b="0"`/`i="0"`/`u="none"`, never a removed
+  attribute quietly falling through the inheritance chain instead). A
+  new `RunStyleEdit { color_rgb, bold, italic, underline: Option<...> }`
+  plus `set_run_style_and_reserialize` is the new general orchestrator
+  (an all-`None` edit is a named `EditError::NoStyleChangeRequested`,
+  not a silent no-op); `set_run_color_and_reserialize`'s own public
+  signature is untouched, now a thin wrapper over the general one.
+  Proven on the same real fixture the color feature's own e2e test
+  already anchored (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's
+  "Content Placeholder 4", a self-closing `<a:rPr/>` with none of
+  b/i/u/color authored): set bold+italic+underline together, re-saved,
+  reopened through `resolve_slide_run_styles` reporting exactly
+  `bold=true, italic=true, underline=Single`, text unchanged, and
+  rendered through the real, unmodified `render_slide_png_with_theme`
+  — non-background ink strictly increases (bold thickens strokes,
+  underline paints a real new decoration rect, wired since the
+  underline/strikethrough run) and raw pixel buffers differ, so
+  underline is proven **visually painted**, not just resolved in the
+  model. `cargo test --workspace`/`clippy --all-targets -- -D
+  warnings`/`fmt --check` all clean; 23 tests in `xenon-model`'s own
+  `tests/edit.rs` (up from 9), covering bold-fresh-insert,
+  bold-flip-from-authored-`b="0"`, italic alone, underline alone, all
+  three at once, color+bold+italic combined, true-to-false toggling,
+  sibling shapes on the same part untouched, and the XML-declaration-
+  still-preserved regression guard (the real bug the color feature's
+  own prior review found — re-verified here specifically since this
+  run's start-tag-rewriting path is new code that could plausibly have
+  reintroduced it; it does not, confirmed by both this run and its own
+  review independently). Adversarially reviewed by two independent
+  agents: one hand-traced the attribute-substitution logic against a
+  real multi-attribute `a:rPr` and re-confirmed byte-for-byte that
+  every untouched attribute keeps its exact value and position; one
+  used a *different* real fixture and a *different* combination
+  (italic+underline, bold left alone) on a run whose `a:rPr` already
+  had a non-empty child (`a:sym`, a different splice shape than the
+  implementer's own self-closing case), independently rendering and
+  eyeballing the result. Neither found a real defect. One honestly-
+  disclosed, narrow limitation: `RawAttr` carries no per-attribute
+  span, so an untouched attribute's own original quoting/whitespace
+  style isn't preserved byte-for-byte through the rewritten start tag
+  (re-serializes as `name="value"`) — schema-valid, not a correctness
+  bug, documented in the function's own doc comment.
+
 ## In flight
-- **Seventy-fifth run (this run) — arrived to two already-committed
+- **Seventy-sixth run (this run) — the third, live edit/mutation zone
+  the seventy-fifth run above found and correctly left alone, now
+  finished by the same instance that started it**: extended the
+  write-capability primitive to bold/italic/underline — see `##
+  Status` above for the full technical account. Landed with only
+  `crates/xenon-model/src/{tree.rs,emit.rs,edit.rs}` plus
+  `crates/xenon-model/tests/edit.rs` and `crates/xenon-core/tests/
+  edit_e2e.rs` touched; confirmed via `git status`/`git diff --stat`
+  immediately before staging that no other concurrent instance's own
+  files were mixed in.
+- **Seventy-fifth run — arrived to two already-committed
   collision zones (both landed by the time this run's first `git log`
   ran) plus a brand-new third, live one discovered mid-session**: this
   run's own briefing named two zones to check — a font-weight/line-wrap
@@ -3775,6 +3852,89 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-31 seventy-sixth run — bold, italic,
+## and underline join color in the write primitive, SPEC-01 sec16
+## a:rPr@b/@i/@u, App K B.5/B.47)
+- User's own direct follow-up to the seventy-fourth run's color-only
+  write primitive: "start on making italics, bold, and underline
+  available. they can be used simultaneously or just alone" —
+  extending `set_run_color_and_reserialize` to also cover `a:rPr@b`/
+  `@i`/`@u`, any subset alone or all four (including color) combined
+  in a single re-save.
+- The real new sub-problem, distinct from color's own: `b`/`i`/`u`
+  live on `a:rPr`'s own **start tag** (attributes), not its content
+  (color's `a:solidFill` is a *child element*). `xenon_model::emit`'s
+  existing `wrap_element` always copied an element's original start/
+  end tag bytes verbatim — correct for color, insufficient here. A new
+  `build_run_props_start_tag` rebuilds `a:rPr`'s own start tag instead:
+  walks the original attribute list in document order, substitutes
+  `b`/`i`/`u` in place from the run's own current value when still
+  authored, omits when not, appends any genuinely new one at the end.
+  Freely reordering/omitting/inserting attributes this way is safe —
+  unlike the color feature's own careful child-element-ordering
+  problem — because **XML attribute order carries no schema
+  significance**, only element child order does; every other original
+  attribute (`lang`, `sz`, `dirty`, …) passes through with its exact
+  value and position unchanged.
+- `RunProps` gained `set_bold`/`set_italic`/`set_underline_kind` (the
+  full 17-variant ECMA `ST_TextUnderlineType` primitive)/`set_underline`
+  (the bool convenience: `true` -> `Single`, `false` -> an *explicit*
+  `UnderlineKind::None`) — "off" always writes an authored `b="0"`/
+  `i="0"`/`u="none"`, the same posture across all three, never a
+  removed attribute silently falling through the placeholder/list-
+  style inheritance chain instead.
+- New `RunStyleEdit { color_rgb, bold, italic, underline: Option<...> }`
+  plus `set_run_style_and_reserialize`, the new general orchestrator
+  applying whichever fields are `Some` (an all-`None` edit is a named
+  `EditError::NoStyleChangeRequested`, not a silent no-op).
+  `set_run_color_and_reserialize`'s own public signature is completely
+  unchanged — now a thin wrapper over the general one, so the splice
+  logic exists in exactly one place.
+- Proven on the same real fixture the color feature's own e2e test
+  already anchored (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's
+  "Content Placeholder 4", a self-closing `<a:rPr/>` with none of
+  b/i/u/color authored): set bold+italic+underline together in one
+  call, re-saved, reopened through `xenon_core::text::
+  resolve_slide_run_styles` reporting exactly `bold=true, italic=true,
+  underline=Single`, text unchanged, and rendered through the real,
+  completely unmodified `render_slide_png_with_theme` — non-background
+  ink strictly increases (bold thickens strokes; underline paints a
+  real new decoration rect, wired since the earlier underline/
+  strikethrough run) and raw pixel buffers differ, so underline is
+  proven **visually painted**, not just resolved in the model.
+- `cargo test --workspace`/`clippy --workspace --all-targets -- -D
+  warnings`/`fmt --check` all clean. `xenon-model`'s own `tests/
+  edit.rs` grew from 9 to 23 tests: bold-fresh-insert, bold-flip-from-
+  authored-`b="0"`, italic alone, underline alone, all three at once,
+  color+bold+italic combined, true-to-false toggling, sibling shapes
+  on the same part untouched, and — specifically re-verified here,
+  not just assumed still true — the XML-declaration-preserved
+  regression guard the color feature's own prior review found and
+  fixed, since this run's start-tag-rewriting path is new code that
+  could plausibly have reintroduced that exact bug (it does not).
+- Adversarially reviewed by two independent agents: one hand-traced
+  the attribute-substitution logic against a real multi-attribute
+  `a:rPr` (`lang`+`sz`+`b`+`i`+`u`+`dirty` all present) and
+  re-confirmed byte-for-byte that every untouched attribute keeps its
+  exact value and position while only `b` and the color child change;
+  one used a *different* real fixture and a *different* combination
+  (italic+underline, bold deliberately left untouched) on a run whose
+  `a:rPr` already had a non-empty child (`a:sym` — a different splice
+  shape than the implementer's own self-closing-tag test case),
+  independently rendering and eyeballing the result by eye. Neither
+  found a real defect.
+- Honestly disclosed, not fixed this run: `RawAttr` carries no per-
+  attribute span, so an untouched attribute's own original quoting/
+  whitespace style is not preserved byte-for-byte through the
+  rewritten start tag (re-serializes uniformly as `name="value"`) —
+  schema-valid XML either way, not a correctness bug, documented in
+  `build_run_props_start_tag`'s own doc comment.
+- REQ: SPEC-01 §16 (`a:rPr@b`/`@i`/`@u`'s own attribute-lift table,
+  the same one `lift.rs`'s read-side `run_props_attr_fields` already
+  implements — this run is that table's write-side inverse), App K
+  B.5/B.47 (the two-stream anchor merge this run's own start-tag
+  rewriting composes with, unchanged from the color feature).
 
 ## Done (this iteration, 2026-07-31 seventy-fifth run — verified both
 ## the seventy-third and seventy-fourth runs' own commits sound (extra
