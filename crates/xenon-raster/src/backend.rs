@@ -208,26 +208,64 @@ pub struct GlyphRunPaint {
     /// The run's own resolved paint color.
     pub color: Rgba8,
     /// The paragraph's own resolved `a:rPr@b`
-    /// (`xenon_core::text::ResolvedRunStyle::bold`) — faux-bold, since
-    /// this engine bundles no bold font *file* (SPEC-16 FONT-REQ-1's
-    /// single-bundled-font scope, and this workspace's own standing
-    /// "no new font files" constraint): `false` paints exactly as this
-    /// type always has (fill only); `true` additionally strokes each
-    /// glyph's own outline in the same paint color, at a render-size-
-    /// proportional width (`crate::render::paint_glyph_run`'s own
-    /// `FAUX_BOLD_WIDTH_RATIO`), thickening it — the same "stroke the
-    /// outline to embolden it" technique real font-rendering stacks use
-    /// when no true bold face is available.
+    /// (`xenon_core::text::ResolvedRunStyle::bold`) — triggers **either**
+    /// real bold-weight selection **or** a faux-bold fallback, depending on
+    /// [`Self::font_bytes`] (`font-intake-002-carlito-weights.md`'s own
+    /// wiring): when a caller populates [`Self::font_bytes`] with a real
+    /// matching weight (`xenon_core::render::text_run_to_glyph_run` always
+    /// does, via `xenon_core::fonts::carlito_face`), `true` here is already
+    /// baked into *which file* was selected — the selected weight's own
+    /// real outline is bold, so no additional transform is applied.
+    /// **Only** when [`Self::font_bytes`] is `None` (a caller — typically a
+    /// raw `xenon-raster`-level test — that never ran a run through
+    /// `xenon-core`'s own weight-selection step) does `true` fall back to
+    /// the original faux-bold technique: stroking each glyph's own outline
+    /// in the same paint color, at a render-size-proportional width
+    /// (`crate::render::paint_glyph_run`'s own `FAUX_BOLD_WIDTH_RATIO`),
+    /// thickening it — the same "stroke the outline to embolden it"
+    /// technique real font-rendering stacks use when no true bold face is
+    /// available. `false` paints exactly as this type always has (fill
+    /// only) in either case.
     pub bold: bool,
     /// The paragraph's own resolved `a:rPr@i`
-    /// (`xenon_core::text::ResolvedRunStyle::italic`) — faux-italic, same
-    /// "no bundled oblique font, shear the one bundled face's own
-    /// outline instead" posture as [`Self::bold`]: `true` applies
-    /// [`crate::glyph::glyph_path_at`]'s own fixed-angle shear
-    /// (`FAUX_ITALIC_SKEW_KX`, that function's own doc comment) to every
-    /// glyph in this run before painting; `false` paints unsheared, byte-
-    /// identical to this type's pre-faux-style behavior.
+    /// (`xenon_core::text::ResolvedRunStyle::italic`) — same "real
+    /// weight file wins, faux transform is only the [`Self::font_bytes`]
+    /// `None` fallback" posture as [`Self::bold`], applied to shear
+    /// instead of stroke: when [`Self::font_bytes`] is `Some`, `true` is
+    /// already baked into the selected weight's own real oblique outline,
+    /// so no shear is applied; only when [`Self::font_bytes`] is `None`
+    /// does `true` fall back to [`crate::glyph::glyph_path_at`]'s own
+    /// fixed-angle shear (`FAUX_ITALIC_SKEW_KX`, that function's own doc
+    /// comment) applied to every glyph in this run before painting.
+    /// `false` paints unsheared in either case, byte-identical to this
+    /// type's pre-faux-style behavior.
     pub italic: bool,
+    /// This run's own real font bytes override (`font-intake-002-
+    /// carlito-weights.md`'s own wiring), or `None` to fall back to
+    /// whatever `font_bytes` the caller passed to the top-level
+    /// `render_scene_png_with_*_and_images` entry point (the shared
+    /// parameter every such entry point already threads through — see
+    /// that parameter's own doc comment). `Some(bytes)` uses `bytes`
+    /// for **this run specifically** — shaping/painting against a real
+    /// concrete weight file (`xenon_core::fonts::carlito_face`'s own
+    /// bold/italic 2x2 selection, which every real production call site
+    /// now resolves via `xenon_core::render::text_run_to_glyph_run`)
+    /// rather than the shared default. This is what makes [`Self::bold`]/
+    /// [`Self::italic`] trigger real weight selection instead of a faux
+    /// transform in practice: [`crate::render::paint_glyph_run`] only
+    /// applies the faux-bold stroke/faux-italic shear when this field is
+    /// `None` — applying either faux transform *on top of* an already-
+    /// correct selected weight would double-strengthen the effect (an
+    /// over-slanted italic-on-italic, an over-thickened bold-on-bold),
+    /// which is visibly wrong, not merely redundant. Kept `Option`, not
+    /// made unconditionally required, for genuine backward-compatibility/
+    /// future-font-without-full-weight-coverage reasons (see
+    /// `xenon_core::fonts`'s own module doc comment) — a caller for a
+    /// hypothetical future bundled family that ships no bold file at all
+    /// would still want the faux-bold fallback to fire, which requires
+    /// `None` to remain a real, reachable case, not just a type-level
+    /// formality.
+    pub font_bytes: Option<&'static [u8]>,
     /// This run's own resolved `a:rPr@u` (`xenon_core::text::
     /// ResolvedRunStyle::underline`), already collapsed to [`TextDecoration`]'s
     /// three-way set. `crate::render::paint_glyph_run` paints this as a

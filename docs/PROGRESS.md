@@ -2281,7 +2281,88 @@
   discipline against `@lnSpcReduction`/dynamic-overflow creep) before
   landing, neither found a real defect.
 
+  **Seventy-first run** (renumbered — the seventieth run above found this
+  work still live/incomplete mid-session and correctly left it alone;
+  now finished and landed): Carlito's own Bold/Italic/BoldItalic weights
+  are vendored (`docs/decisions/font-intake-002-carlito-weights.md`,
+  same OFL-1.1-licensed upstream as Regular) and wired into the render
+  pipeline — a bold or italic run now shapes and paints against the
+  *real* matching weight file (`xenon_core::fonts::carlito_face(bold,
+  italic)`) instead of Regular plus a faux stroke-dilation/shear
+  approximation. `xenon_raster::backend::GlyphRunPaint` gained
+  `font_bytes: Option<&'static [u8]>` — `Some` (what every real
+  production call site now always supplies for Carlito) selects the
+  real weight and suppresses both faux transforms entirely (double-
+  application would visibly over-strengthen the effect); `None` — only
+  reachable from a caller that doesn't go through `xenon_core`'s own
+  selection step — preserves the exact prior faux-transform behavior
+  unchanged, kept deliberately as the correct fallback for any future
+  bundled family without full weight coverage, not deleted. **A real,
+  previously-latent bug was found and fixed by the real-file pixel
+  verification this run's own testing plan required, not anticipated in
+  the original design**: every run is shaped once, upstream, against
+  `CARLITO_REGULAR` regardless of its own resolved bold/italic (that
+  pass doesn't know the style yet) — painting those Regular-shaped
+  glyph ids/advances against a *different* weight's outline data
+  produced visibly garbled, overlapping text, since glyph ids/advances
+  are only meaningful relative to the specific font they were shaped
+  against, and Carlito's four weights don't share one mapping. Fixed
+  entirely within `xenon_core::render.rs` (no `text.rs` change): a run
+  is now re-shaped against its own selected weight whenever
+  `bold || italic`, falling back to the original shaping only on the
+  REL-REQ-5 unparseable-bytes case; the common plain-text path is
+  unaffected (`carlito_face(false, false) == CARLITO_REGULAR`, so it
+  reuses the already-shaped glyphs). Proven on the same two real found
+  files earlier bold/italic work already anchored
+  (`poi_alterman_security.pptx`, `lo_sd_tdf114848.pptx`): a disposable
+  `git worktree` at the pre-change commit versus the new tree, diffed
+  pixel-by-pixel, shows exactly the bold/italic shapes' own regions
+  changed (4.79% and 3.05% of the canvas respectively, tightly bounded
+  to those shapes) and nothing else; visual inspection (by two
+  independent reviewing agents and, separately, this run's own CLI
+  render) confirms genuine bold/italic *design* — even stroke weight
+  and proper counters on the bold title, real cursive-construction
+  italic letterforms on the subtitle — not a stroked/sheared
+  approximation. New tests prove the override reaches `glyph_path_at`
+  with real, measurably different outline geometry (two genuinely
+  different test fonts, not just a length/crash check), that a real
+  override fully suppresses both faux transforms (pixel-identical to
+  the same override with bold/italic forced false), and that
+  `text_run_to_glyph_run` selects the exact matching weight for all
+  four bold/italic combinations; every one of the 16+3 pre-existing
+  `GlyphRunPaint` test literals across both crates gained an explicit
+  `font_bytes: None` and their own faux-transform assertions still pass
+  completely unmodified — the fallback path is provably untouched by
+  this change, not just assumed so. `cargo test --workspace`/`clippy
+  --all-targets -- -D warnings`/`fmt --check` all clean (one clippy/fmt
+  issue found and fixed belonged to this run's own earlier `fonts.rs`
+  doc comment, not the weight-selection wiring itself). Adversarially
+  reviewed by two independent agents (correctness of the gating logic
+  and the reshape fix; visual/perceptual sanity plus scope discipline
+  against touching the separate, still-open `a:latin`/`a:ea`/`a:cs`
+  family-substitution problem) before landing — both independently
+  re-ran the real-file pixel comparison and the test suite rather than
+  trusting the implementer's own report; one flagged a real, separate
+  issue (three stray `git worktree`s + ~4 GiB of build artifacts left
+  behind by the implementer's own real-file comparison step, despite a
+  claim they'd been removed) — confirmed and cleaned up before landing.
+
 ## In flight
+- **Seventy-first run (this run) — the font-weight slice the seventieth
+  run above found live and correctly left alone, now finished by the
+  same instance that started it**: vendored Carlito's own Bold/Italic/
+  BoldItalic (fetched from the same `github.com/google/fonts` source
+  already sanctioned for Regular, at the user's own explicit multiple-
+  choice-question authorization), added `xenon_core::fonts::
+  carlito_face`, then wired real weight selection into the render
+  pipeline via a `GlyphRunPaint::font_bytes` override — see `## Status`
+  above for the full technical account, including the real re-shaping
+  bug the real-file verification step surfaced and fixed. Landed as one
+  git worktree comparison confirmed correct in isolation from every
+  other concurrent instance's own work at the time; the seventieth
+  run's own account of this slice's mid-session state (partial staging,
+  a transiently build-broken `font_bytes` field addition) matches this
+  run's own memory of that same window and is not disputed here.
 - **Seventieth run — a live, actively-growing concurrent instance in the
   font-weight/glyph-rendering area, watched and deliberately left
   untouched for its entire duration, not merely assumed idle**: this
@@ -3271,6 +3352,113 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-31 seventy-first run — Carlito's
+## remaining three static weights vendored and wired into the render
+## pipeline, real bold/italic glyph designs replace the faux-transform
+## approximation, SPEC-16 FONT-REQ-1/2)
+- User was offered a multiple-choice scope question for extending font
+  support (Carlito's own remaining weights; Caladea; the full Noto
+  coverage set; all of the above) and explicitly authorized the
+  narrowest option, including the `github.com/google/fonts` network
+  fetch it requires — the same non-crates.io source, same licence
+  family, already sanctioned for Regular (`font-intake-001`).
+- `Carlito-{Bold,Italic,BoldItalic}.ttf` fetched, verified as genuine
+  correctly-named TrueType files from the same upstream project (not
+  assumed from the URL alone), vendored at `crates/xenon-core/assets/
+  fonts/carlito/`, SHA-256-pinned in three new `specs/assets.lock`
+  entries, documented in a new `docs/decisions/
+  font-intake-002-carlito-weights.md` (the same OFL.txt already vendored
+  for Regular covers the whole family, confirmed by reading the licence
+  file itself). `xenon_core::fonts` gained `CARLITO_BOLD`/
+  `CARLITO_ITALIC`/`CARLITO_BOLD_ITALIC` constants and
+  `carlito_face(bold, italic) -> &'static [u8]`, a plain 2x2 match
+  selecting the matching weight — always `Some` in effect, no
+  faux-transform fallback needed for this family anymore, since all
+  four combinations now have a real file.
+- Wired into the render pipeline: `xenon_raster::backend::
+  GlyphRunPaint` gained `font_bytes: Option<&'static [u8]>`;
+  `xenon_core::render::text_run_to_glyph_run` sets it to
+  `Some(carlito_face(bold, italic))` for every real production call
+  site; `xenon_raster::render::paint_glyph_run` uses the override (not
+  the shared `font_bytes` parameter) for shaping/painting/decoration-
+  metrics when present, and — critically — suppresses *both* the
+  faux-bold stroke and faux-italic shear whenever an override is
+  present, regardless of `run.bold`/`run.italic`, since applying a
+  faux transform on top of an already-correct real weight would
+  visibly over-strengthen the effect. The faux-transform code itself
+  (`FAUX_ITALIC_SKEW_KX`, `FAUX_BOLD_WIDTH_RATIO`) is deliberately not
+  deleted — it remains the correct fallback for any future bundled
+  font family without full weight coverage, and every one of the 16+3
+  pre-existing `GlyphRunPaint` test literals across `xenon-raster` and
+  `xenon-core` now carries an explicit `font_bytes: None`, with their
+  own faux-transform assertions passing completely unmodified —
+  proving the fallback path is provably untouched, not just assumed.
+- **A real, previously-latent bug found and fixed by the real-file
+  pixel-verification step itself, not anticipated in the original
+  design**: `xenon_core::text`'s own per-run resolution pass shapes
+  every run once, upstream, against `CARLITO_REGULAR` unconditionally
+  (bold/italic isn't resolved at that pass at all). Painting those
+  Regular-shaped glyph ids/advances against a *different* selected
+  weight's own outline data produced visibly garbled, overlapping
+  text on the first real-file "after" render — glyph ids/advances are
+  only meaningful relative to the exact font they were shaped against,
+  and Carlito's four weight files don't share one consistent mapping.
+  Fixed entirely inside `xenon_core::render.rs` (no `text.rs` change,
+  staying inside this run's own assigned scope): a run is now
+  re-shaped against its own selected weight whenever `bold || italic`,
+  falling back to the original shaping only on the REL-REQ-5
+  unparseable-bytes case; the common plain-text path is untouched
+  (`carlito_face(false, false) == CARLITO_REGULAR`, reusing the
+  already-shaped glyphs).
+- Real-file verification, the same two fixtures earlier bold/italic
+  work already anchored (`Test_Examples/pptx/poi_alterman_security.pptx`,
+  `lo_sd_tdf114848.pptx`): a disposable `git worktree` at the
+  pre-change commit versus the new tree, rendered and diffed pixel-by-
+  pixel, shows exactly the bold/italic shapes' own regions changed
+  (4.79% and 3.05% of the canvas respectively) and nothing else. Visual
+  inspection (two independent reviewing agents, plus this run's own CLI
+  render) confirms genuine bold/italic type design — even stroke
+  weight and well-formed counters on the bold title, real cursive-
+  construction italic letterforms (flowing entry/exit strokes,
+  connected ligature-like shapes) on the subtitle — clearly
+  distinguishable from the prior stroke-dilated/mechanically-sheared
+  approximation, not just "looks a bit different."
+- New tests prove: the override actually reaches `glyph_path_at` with
+  real, measurably different outline geometry (two genuinely different
+  test fonts — AHEM vs. TINOS_SUBSET — not a length/crash check); a
+  real override renders pixel-identical whether `bold`/`italic` are
+  true or false (proving the faux transforms genuinely don't fire
+  twice); `text_run_to_glyph_run` selects the exact matching weight
+  for all four bold/italic combinations.
+- `cargo test --workspace`: all green (xenon-raster 85/85, xenon-core
+  253/253, zero failures anywhere else). `cargo clippy --workspace
+  --all-targets -- -D warnings`/`cargo fmt --check` both clean — one
+  real issue found and fixed belonged to this run's own earlier
+  `fonts.rs` doc comment (a line starting with `+ Noto coverage set`
+  parsed by the doc-lint as an accidental unindented markdown list
+  continuation), not the weight-selection wiring itself.
+- Landed around a live concurrent instance's own font-weight-slice
+  verification pass (the seventieth run above, which correctly found
+  this same work live/incomplete mid-session and left it alone,
+  routing around it to unrelated `xenon_core::presentation` work
+  instead — see that run's own account for the full record; not
+  disputed here). Adversarially reviewed by two independent agents
+  (correctness of the gating logic and the reshape fix, each
+  independently re-running the real-file pixel comparison and the full
+  test suite rather than trusting the implementation report;
+  visual/perceptual sanity plus scope discipline confirming
+  `xenon_layout::shape::resolve_font_bytes_stub` — the separate,
+  still-open `a:latin`/`a:ea`/`a:cs` family-substitution problem — was
+  not touched) before landing. One real, separate finding surfaced
+  during review: three stray `git worktree`s plus ~4 GiB of build
+  artifacts left behind by the implementation's own real-file
+  comparison step despite a claim they'd been removed — confirmed and
+  cleaned up (`git worktree remove` x3 plus the parent directory)
+  before landing.
+- REQ: SPEC-16 FONT-REQ-1/2 (bundled family, fontmap policy), SPEC-01
+  §16 `a:rPr@b`/`@i` (the resolved flags driving selection), SPEC-21
+  (vendored-asset licence records + SHA-256 pins).
 
 ## Done (this iteration, 2026-07-31 seventieth run — font-weight
 ## concurrency verification/reconciliation, then a first typed-

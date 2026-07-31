@@ -343,10 +343,18 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
 /// per resolved text line, [`GlyphRunPaint::line_index`]), and every
 /// matching entry paints**, not just the first (a real multi-paragraph
 /// `p:txBody` routinely produces several entries sharing one shape's
-/// id). `font_bytes` is the one bundled engine font every run in
-/// `glyph_runs` shapes against (`xenon_core::fonts::CARLITO_REGULAR` —
-/// this crate has no font asset of its own, ARCH-REQ-1's layering keeps
-/// bundled assets in `xenon-core`, so the caller supplies the bytes).
+/// id). `font_bytes` is this call's own shared/default bundled engine font
+/// (`xenon_core::fonts::CARLITO_REGULAR` — this crate has no font asset of
+/// its own, ARCH-REQ-1's layering keeps bundled assets in `xenon-core`, so
+/// the caller supplies the bytes) — used only for a `glyph_runs` entry
+/// whose own [`GlyphRunPaint::font_bytes`] is `None`. Every real entry
+/// `xenon_core::render::text_run_to_glyph_run` produces instead populates
+/// its own `font_bytes` with the real matching Carlito weight
+/// (`font-intake-002-carlito-weights.md`), so this shared parameter is, in
+/// practice, only ever this crate's own tests' fallback, not what a real
+/// production render actually shapes/paints against — see
+/// [`paint_glyph_run`]'s own doc comment for the exact per-run resolution
+/// rule.
 ///
 /// Positioning is a **documented, narrow-first-slice simplification,
 /// not SPEC-04's full line-box/baseline model**: the *first* `glyph_runs`
@@ -657,18 +665,40 @@ fn render_scene_png_core(
 /// it instead saturates at the largest representable line number, an
 /// honestly-degenerate-but-never-crashing answer.
 ///
-/// **Faux bold/italic** (gap #2 from `docs/PROGRESS.md`'s "sixty-second
-/// run" entry, painting half): [`GlyphRunPaint::italic`] is threaded
-/// straight into [`crate::glyph::glyph_path_at`]'s own `italic`
-/// parameter (the shear happens there, in font space, already correctly
+/// **Real weight selection vs. faux bold/italic** (gap #2 from
+/// `docs/PROGRESS.md`'s "sixty-second run" entry, originally painting-
+/// only; now font-intake-002-carlito-weights.md's own real-weight-file
+/// wiring supersedes it whenever a caller supplies one):
+/// [`GlyphRunPaint::font_bytes`], when `Some`, names this run's own real
+/// matching weight file (`xenon_core::render::text_run_to_glyph_run`
+/// always populates it via `xenon_core::fonts::carlito_face`) —
+/// `resolved_font_bytes` below is `run.font_bytes.unwrap_or(font_bytes)`,
+/// **this**, not the shared `font_bytes` parameter directly, is what
+/// reaches [`crate::glyph::glyph_path_at`]/[`crate::glyph::
+/// decoration_metrics`] for this run. Whether the faux transforms apply
+/// is gated on `run.font_bytes.is_none()` (`has_font_override` below),
+/// **not** on `run.bold`/`run.italic` alone: a real selected weight's own
+/// outline already carries the correct bold/italic design, so applying a
+/// faux transform on top of it would double-strengthen the effect (an
+/// over-slanted italic-on-italic, an over-thickened bold-on-bold) —
+/// visibly wrong, not merely redundant. Concretely: [`GlyphRunPaint::
+/// italic`] only reaches [`crate::glyph::glyph_path_at`]'s own `italic`
+/// shear parameter (`apply_faux_italic` below) when `font_bytes` is
+/// `None` (the shear happens there, in font space, already correctly
 /// pivoted on each glyph's own baseline — see that function's own doc
-/// comment); [`GlyphRunPaint::bold`] resolves [`FAUX_BOLD_WIDTH_RATIO`]
-/// times this run's own `ppem` into a device-px stroke width passed to
-/// [`RasterBackend::fill_glyph_path`]'s own `bold_stroke_width_px` —
-/// **this run's own resolved size**, matching the exact size every other
-/// per-glyph quantity in this function already scales by, not a fixed
-/// device-pixel weight that would look proportionally wrong at a
-/// different render scale or font size.
+/// comment); [`GlyphRunPaint::bold`] only resolves [`FAUX_BOLD_WIDTH_RATIO`]
+/// times this run's own `ppem` into a device-px stroke width
+/// (`bold_stroke_width_px` below, passed to [`RasterBackend::
+/// fill_glyph_path`]'s own `bold_stroke_width_px` parameter) under that
+/// same `font_bytes.is_none()` condition — **this run's own resolved
+/// size**, matching the exact size every other per-glyph quantity in this
+/// function already scales by, not a fixed device-pixel weight that would
+/// look proportionally wrong at a different render scale or font size.
+/// When `font_bytes` is `Some` (the normal case for every real Carlito-
+/// authored run today), `apply_faux_italic` is `false` and
+/// `bold_stroke_width_px` is `None` regardless of `run.bold`/`run.italic`
+/// — the selected real weight's own outline is painted exactly as its own
+/// design intends, no transform layered on top.
 ///
 /// **Pen continuation across runs sharing one line** (see this function's
 /// own caller's, and its sibling entry point's, doc comments for the full
@@ -759,7 +789,19 @@ fn paint_glyph_run(
             shared_baseline_y.unwrap_or(origin_y),
         );
     }
-    let bold_stroke_width_px = run.bold.then_some(ppem * FAUX_BOLD_WIDTH_RATIO);
+    // Real weight file wins over the faux transforms -- see this
+    // function's own "Faux bold/italic" doc section and
+    // `GlyphRunPaint::font_bytes`'s own doc comment for why applying a
+    // faux transform on top of an already-selected real matching weight
+    // would double-strengthen the effect. `resolved_font_bytes` is what
+    // actually reaches `glyph_path_at` below; `bold_stroke_width_px`/the
+    // `italic` flag passed to `glyph_path_at` are only ever computed from
+    // `run.bold`/`run.italic` in the `font_bytes.is_none()` fallback case.
+    let has_font_override = run.font_bytes.is_some();
+    let resolved_font_bytes = run.font_bytes.unwrap_or(font_bytes);
+    let bold_stroke_width_px =
+        (!has_font_override && run.bold).then_some(ppem * FAUX_BOLD_WIDTH_RATIO);
+    let apply_faux_italic = !has_font_override && run.italic;
     let baseline_y = shared_baseline_y.unwrap_or_else(|| {
         #[allow(clippy::cast_precision_loss)]
         let line_number = run.line_index.saturating_add(1) as f32;
@@ -781,12 +823,12 @@ fn paint_glyph_run(
         let y_offset_px = emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
         if let Ok(glyph_id) = u16::try_from(glyph.glyph_id) {
             if let Some(path) = crate::glyph::glyph_path_at(
-                font_bytes,
+                resolved_font_bytes,
                 glyph_id,
                 ppem,
                 pen_x + x_offset_px,
                 glyph_baseline_y - y_offset_px,
-                run.italic,
+                apply_faux_italic,
             ) {
                 backend.fill_glyph_path(&path, run.color, bold_stroke_width_px);
             }
@@ -796,7 +838,7 @@ fn paint_glyph_run(
         pen_x += x_advance_px;
     }
     if run.underline != TextDecoration::None || run.strike != TextDecoration::None {
-        if let Some(metrics) = crate::glyph::decoration_metrics(font_bytes, ppem) {
+        if let Some(metrics) = crate::glyph::decoration_metrics(resolved_font_bytes, ppem) {
             paint_text_decoration(
                 backend,
                 run.underline,
@@ -1472,6 +1514,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -1564,6 +1607,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -1654,6 +1698,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -1760,6 +1805,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -1832,6 +1878,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -1925,6 +1972,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -2037,6 +2085,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -2048,6 +2097,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -2151,6 +2201,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -2230,6 +2281,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -2318,6 +2370,237 @@ mod tests {
         );
     }
 
+    /// `font-intake-002-carlito-weights.md`'s own real-weight-selection
+    /// wiring, proven at this crate's lowest level (not through
+    /// `xenon-core`'s own `text_run_to_glyph_run`, which this crate
+    /// cannot see): [`GlyphRunPaint::font_bytes`], when `Some`, must
+    /// actually reach [`crate::glyph::glyph_path_at`] as the font used for
+    /// shaping/painting — proven the same way `glyph.rs`'s own
+    /// `a_second_independent_font_reports_different_metadata_than_ahem`
+    /// isolates "two real fonts differ" from "doesn't crash": the *same*
+    /// glyph id (4 — both `font_test_data::AHEM` and `TINOS_SUBSET` report
+    /// a real, non-empty outline at this id; id 0, `.notdef`, is real for
+    /// AHEM but an empty contour for TINOS_SUBSET, verified empirically —
+    /// probing, not assuming, matches this project's own "recompute,
+    /// don't trust the doc comment" posture `glyph_path_at_scales_outline_
+    /// width_proportionally_to_ppem`'s own doc comment already states)
+    /// painted through the *same* `GlyphRunPaint` except for `font_bytes`
+    /// must produce measurably different outline geometry (a different
+    /// painted bounding box) depending on which of two genuinely different
+    /// real fonts (`font_test_data::AHEM`/`TINOS_SUBSET`, already this
+    /// crate's own dev-dependency, per `glyph.rs`'s own test module)
+    /// `font_bytes` names — not just "renders without panicking".
+    #[test]
+    fn glyph_run_font_bytes_override_actually_reaches_glyph_path_at_for_shaping_and_painting() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px at scale 1.0
+            slide_h_emu: 1_905_000,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+        };
+        let sz_centipt = 6000i32; // 60pt -- large enough for a real geometry difference
+        const GLYPH_ID: u32 = 4; // real, non-empty outline in both AHEM and TINOS_SUBSET
+                                 // Both fonts' own glyph 4 is used, at each font's own `x_advance`
+                                 // for this size -- the two fonts' own real, different
+                                 // `units_per_em`/outline data is exactly the "measurably different
+                                 // outline geometry" this test needs, not a hand-tuned rig.
+        let glyph_for = |font_bytes: &[u8]| {
+            let (upem, _) = crate::glyph::font_summary(font_bytes).expect("font parses");
+            xenon_layout::shape::ShapedGlyphEmu {
+                glyph_id: GLYPH_ID,
+                x_advance: xenon_layout::shape::advance_to_emu(
+                    i64::from(upem),
+                    i64::from(sz_centipt),
+                    upem,
+                ),
+                y_advance: 0,
+                x_offset: 0,
+                y_offset: 0,
+            }
+        };
+        let run_with = |font_bytes: Option<&'static [u8]>| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            glyphs: vec![glyph_for(font_bytes.unwrap_or(font_test_data::AHEM))],
+        };
+        // The shared `font_bytes` parameter is deliberately AHEM in both
+        // calls -- only the per-run `GlyphRunPaint::font_bytes` override
+        // differs, isolating this test to "does the per-run override
+        // reach glyph_path_at", not "does the shared fallback work" (a
+        // different, already-covered property).
+        let render_with = |font_bytes_override: &'static [u8]| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(Some(font_bytes_override)))],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        fn decode(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            (info.width, info.height, buf)
+        }
+        fn dark_bbox(width: u32, height: u32, buf: &[u8]) -> (u32, u32, u32, u32) {
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (width, height, 0u32, 0u32);
+            for y in 1..height.saturating_sub(1) {
+                for x in 1..width.saturating_sub(1) {
+                    let i = ((y * width + x) * 4) as usize;
+                    if buf[i] < 200 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            (min_x, min_y, max_x, max_y)
+        }
+        let (aw, ah, ahem_buf) = decode(&render_with(font_test_data::AHEM));
+        let (tw, th, tinos_buf) = decode(&render_with(font_test_data::TINOS_SUBSET));
+        assert_eq!(
+            (aw, ah),
+            (tw, th),
+            "both renders must be the same canvas size"
+        );
+        let ahem_bbox = dark_bbox(aw, ah, &ahem_buf);
+        let tinos_bbox = dark_bbox(tw, th, &tinos_buf);
+        assert_ne!(
+            ahem_bbox,
+            (aw, ah, 0, 0),
+            "sanity: the AHEM-overridden render must paint real ink"
+        );
+        assert_ne!(
+            tinos_bbox,
+            (tw, th, 0, 0),
+            "sanity: the TINOS_SUBSET-overridden render must paint real ink"
+        );
+        assert_ne!(
+            ahem_bbox, tinos_bbox,
+            "GlyphRunPaint::font_bytes must actually reach glyph_path_at as the \
+             font used for shaping/painting -- the same glyph id through two \
+             genuinely different real fonts must not paint an identical bounding \
+             box: ahem_bbox={ahem_bbox:?} tinos_bbox={tinos_bbox:?}"
+        );
+    }
+
+    /// `font-intake-002-carlito-weights.md`'s own double-strengthening
+    /// guard: a [`GlyphRunPaint`] with a real `font_bytes` override and
+    /// `bold`/`italic` both `true` must paint **pixel-identical** to the
+    /// same override with `bold`/`italic` both `false` -- proving the
+    /// faux-bold stroke/faux-italic shear do not fire on top of an
+    /// already-selected real weight file. Isolates "does the faux
+    /// transform still fire" from "does font selection itself work" by
+    /// using the *same* override in both renders (so any pixel difference
+    /// can only come from the faux transforms, not from a font swap).
+    #[test]
+    fn glyph_run_with_a_font_bytes_override_ignores_bold_and_italic_flags_entirely() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px at scale 1.0
+            slide_h_emu: 1_905_000,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::TINOS_SUBSET).expect("Tinos parses");
+        let sz_centipt = 6000i32; // 60pt
+                                  // Glyph 4, not 0 -- `.notdef` (id 0) is a real outline in AHEM but
+                                  // an empty contour in TINOS_SUBSET (verified empirically, see
+                                  // `glyph_run_font_bytes_override_actually_reaches_glyph_path_at_
+                                  // for_shaping_and_painting`'s own doc comment); id 4 is real in
+                                  // both, so this test's own sanity check below ("must paint real
+                                  // ink") is a genuine assertion, not a vacuous one.
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 4,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_with = |bold: bool, italic: bool| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold,
+            italic,
+            // A real override present in both renders -- the property
+            // under test is "the faux transforms don't fire when this is
+            // Some", not "font selection itself works" (a different test,
+            // above).
+            font_bytes: Some(font_test_data::TINOS_SUBSET),
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            glyphs: vec![glyph],
+        };
+        let render_with = |bold: bool, italic: bool| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(bold, italic))],
+                // The shared fallback font_bytes deliberately differs from
+                // the per-run override (AHEM vs. Tinos) -- if the override
+                // were somehow *not* reaching glyph_path_at, this render
+                // would silently fall back to AHEM and this test would
+                // give a false pass on the wrong font entirely.
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let plain = render_with(false, false);
+        let bold_and_italic = render_with(true, true);
+        let count_dark = |png_bytes: &[u8]| -> usize {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf.chunks_exact(4).filter(|p| p[0] < 255).count()
+        };
+        assert!(
+            count_dark(&plain) > 0,
+            "sanity: the plain render must paint real ink, not a blank canvas \
+             (otherwise the pixel-identical assertion below would be vacuous)"
+        );
+        assert_eq!(
+            plain, bold_and_italic,
+            "GlyphRunPaint::bold/::italic must not apply the faux stroke/shear \
+             when font_bytes is Some -- the real selected weight's own outline \
+             already carries the correct design, so bold/italic true vs. false \
+             must paint pixel-identical output when the override is the same in \
+             both renders"
+        );
+    }
+
     /// The whole-pipeline discriminating test for underline
     /// (`a:rPr@u`, `docs/PROGRESS.md`'s sixty-fifth-run "not done" note,
     /// now closed): [`GlyphRunPaint::underline`] reaching the real public
@@ -2355,6 +2638,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -2425,6 +2709,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike,
             baseline_shift_pct1000: 0,
@@ -2500,6 +2785,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -2622,6 +2908,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
@@ -2732,6 +3019,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000,
@@ -2826,6 +3114,7 @@ mod tests {
             color: Rgba8::BLACK,
             bold: false,
             italic: false,
+            font_bytes: None,
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,

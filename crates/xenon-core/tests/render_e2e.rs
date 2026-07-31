@@ -160,6 +160,36 @@ fn non_white_bbox(width: u32, height: u32, pixels: &[u8]) -> Option<(u32, u32, u
     found.then_some((min_x, min_y, max_x, max_y))
 }
 
+/// Mirrors `xenon_core::render::reshape_glyphs`'s own real production
+/// logic exactly (that function is private, so this test file's own
+/// manual `(shape_id, paragraph_index, run_index)` joins below re-derive
+/// it by hand, same as every other field they reconstruct) --
+/// `text_run_to_glyph_run`'s own doc comment has the full "why": a real
+/// bold/italic run's `ResolvedTextRun::glyphs_emu` is shaped against
+/// `CARLITO_REGULAR` unconditionally (bold/italic isn't even resolved yet
+/// at that pass), so production re-shapes `run.text` against the run's
+/// own selected weight whenever `bold || italic`. Without this, a manual
+/// reconstruction that reused `run.glyphs_emu.clone()` unconditionally
+/// would diverge from the real production bytes for every bold/italic
+/// run -- exactly the "reproduces render_slide_png_with_theme's own bytes
+/// exactly" cross-check every real-file test below depends on.
+fn reshape_glyphs_for_test(
+    text: &str,
+    sz_centipt: i32,
+    font_bytes: &[u8],
+) -> Option<Vec<xenon_layout::shape::ShapedGlyphEmu>> {
+    use xenon_layout::shape::Shaper;
+    let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
+    let shaped = xenon_layout::shape::RustybuzzShaper.shape(font_bytes, text)?;
+    Some(
+        shaped
+            .glyphs
+            .iter()
+            .map(|g| g.to_emu(i64::from(sz_centipt), upem))
+            .collect(),
+    )
+}
+
 // ---------------------------------------------------------------------
 // Dimension sanity across every 00_smoke fixture (item 4: "actually run
 // it, actually look at whether the output PNG's dimensions ... match
@@ -3376,6 +3406,24 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                         bold = forced;
                     }
                 }
+                // Mirrors `xenon_core::render::text_run_to_glyph_run`'s own
+                // real production logic exactly (that function is private,
+                // so this test's own manual join re-derives it by hand,
+                // same as every other field here) -- without this, the
+                // "reproduces render_slide_png_with_theme's own bytes
+                // exactly" cross-check below would fail, since production
+                // now always resolves a real Carlito weight file (and
+                // re-shapes bold/italic runs against it, see
+                // `reshape_glyphs_for_test`'s own doc comment) instead of
+                // leaving `font_bytes` `None` and `glyphs` shaped against
+                // `CARLITO_REGULAR` unconditionally.
+                let selected_font_bytes = xenon_core::fonts::carlito_face(bold, italic);
+                let glyphs_emu = if bold || italic {
+                    reshape_glyphs_for_test(&run.text, run.sz_centipt, selected_font_bytes)
+                        .unwrap_or_else(|| run.glyphs_emu.clone())
+                } else {
+                    run.glyphs_emu.clone()
+                };
                 (
                     run.shape_id,
                     GlyphRunPaint {
@@ -3389,10 +3437,11 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                         },
                         bold,
                         italic,
+                        font_bytes: Some(selected_font_bytes),
                         underline,
                         strike,
                         baseline_shift_pct1000,
-                        glyphs: run.glyphs_emu.clone(),
+                        glyphs: glyphs_emu,
                     },
                 )
             })
@@ -3606,6 +3655,24 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                         italic = forced;
                     }
                 }
+                // Mirrors `xenon_core::render::text_run_to_glyph_run`'s own
+                // real production logic exactly (that function is private,
+                // so this test's own manual join re-derives it by hand,
+                // same as every other field here) -- without this, the
+                // "reproduces render_slide_png_with_theme's own bytes
+                // exactly" cross-check below would fail, since production
+                // now always resolves a real Carlito weight file (and
+                // re-shapes bold/italic runs against it, see
+                // `reshape_glyphs_for_test`'s own doc comment) instead of
+                // leaving `font_bytes` `None` and `glyphs` shaped against
+                // `CARLITO_REGULAR` unconditionally.
+                let selected_font_bytes = xenon_core::fonts::carlito_face(bold, italic);
+                let glyphs_emu = if bold || italic {
+                    reshape_glyphs_for_test(&run.text, run.sz_centipt, selected_font_bytes)
+                        .unwrap_or_else(|| run.glyphs_emu.clone())
+                } else {
+                    run.glyphs_emu.clone()
+                };
                 (
                     run.shape_id,
                     GlyphRunPaint {
@@ -3619,10 +3686,11 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                         },
                         bold,
                         italic,
+                        font_bytes: Some(selected_font_bytes),
                         underline,
                         strike,
                         baseline_shift_pct1000,
-                        glyphs: run.glyphs_emu.clone(),
+                        glyphs: glyphs_emu,
                     },
                 )
             })
@@ -3961,6 +4029,24 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                     underline = xenon_raster::backend::TextDecoration::None;
                     strike = xenon_raster::backend::TextDecoration::None;
                 }
+                // Mirrors `xenon_core::render::text_run_to_glyph_run`'s own
+                // real production logic exactly (that function is private,
+                // so this test's own manual join re-derives it by hand,
+                // same as every other field here) -- without this, the
+                // "reproduces render_slide_png_with_theme's own bytes
+                // exactly" cross-check below would fail, since production
+                // now always resolves a real Carlito weight file (and
+                // re-shapes bold/italic runs against it, see
+                // `reshape_glyphs_for_test`'s own doc comment) instead of
+                // leaving `font_bytes` `None` and `glyphs` shaped against
+                // `CARLITO_REGULAR` unconditionally.
+                let selected_font_bytes = xenon_core::fonts::carlito_face(bold, italic);
+                let glyphs_emu = if bold || italic {
+                    reshape_glyphs_for_test(&run.text, run.sz_centipt, selected_font_bytes)
+                        .unwrap_or_else(|| run.glyphs_emu.clone())
+                } else {
+                    run.glyphs_emu.clone()
+                };
                 (
                     run.shape_id,
                     GlyphRunPaint {
@@ -3974,10 +4060,11 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                         },
                         bold,
                         italic,
+                        font_bytes: Some(selected_font_bytes),
                         underline,
                         strike,
                         baseline_shift_pct1000,
-                        glyphs: run.glyphs_emu.clone(),
+                        glyphs: glyphs_emu,
                     },
                 )
             })

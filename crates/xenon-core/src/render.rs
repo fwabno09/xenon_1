@@ -7,6 +7,7 @@
 //! iteration's corpus tests have one real, tested call site to share.
 
 use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene};
+use xenon_layout::shape::Shaper as _;
 use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
 use xenon_opc::container::OpcLimits;
@@ -20,7 +21,7 @@ use xenon_xml::guard::XmlLimits;
 
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
-use crate::fonts::CARLITO_REGULAR;
+use crate::fonts::{carlito_face, CARLITO_REGULAR};
 use crate::image::resolve_slide_images;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{slide_path_kinds, slide_unpaintable_ids};
@@ -809,6 +810,47 @@ fn resolved_color_to_rgba8(rgb: ResolvedColor) -> Rgba8 {
 /// (should-never-happen, REL-REQ-5-disciplined) case of no match, rather
 /// than panicking on an invariant a different, already-tested function
 /// establishes.
+///
+/// **Real weight selection, `font-intake-002-carlito-weights.md`**: the
+/// resolved `bold`/`italic` pair also selects [`GlyphRunPaint::font_bytes`]
+/// via [`carlito_face`] — `Some(carlito_face(bold, italic))`, always, for
+/// every run this function produces (never `None`, since Carlito's own
+/// four bundled weights cover every `bold`/`italic` combination). This is
+/// what makes every real production call site paint against a real
+/// matching Carlito weight file instead of [`CARLITO_REGULAR`] plus a
+/// faux-bold stroke/faux-italic shear (`xenon_raster::render::
+/// paint_glyph_run`'s own doc comment has the gating rule this enables).
+///
+/// **Re-shaping for bold/italic runs — a real-file-caught correctness
+/// fix, not an optional nicety**: [`ResolvedTextRun::glyphs_emu`] is
+/// *always* shaped against [`CARLITO_REGULAR`]
+/// ([`resolve_slide_text_runs`]'s own doc comment/implementation — the
+/// bold/italic *style* isn't even visible yet at that pass's own point in
+/// the pipeline, it is resolved separately, later, by
+/// [`resolve_slide_run_styles`]). A glyph id and its advance width are
+/// only meaningful **relative to the specific font file they were shaped
+/// against** — `cmap`-to-glyph-id assignment and `hmtx` advances are not
+/// guaranteed to line up across a family's own weight files (confirmed
+/// empirically against the real bundled Carlito weights, not assumed:
+/// painting `CARLITO_REGULAR`-shaped glyph ids/advances against `CARLITO_
+/// ITALIC`'s/`CARLITO_BOLD`'s own outlines produced visibly wrong glyphs
+/// and overlapping text on real fixtures, e.g. `Test_Examples/pptx/
+/// poi_alterman_security.pptx` slide1's italic subtitle — garbled
+/// characters, not merely a slightly-off metric). So whenever `bold ||
+/// italic` selects a *different* weight than the one `glyphs_emu` was
+/// already shaped against, this function re-shapes `run.text` from
+/// scratch against that selected weight (`reshape_glyphs`, the same
+/// `RustybuzzShaper::shape` + `ShapedGlyph::to_emu` pipeline
+/// `resolve_paragraph_text_runs` itself uses, just against a different
+/// font) — real, font-correct glyph ids/advances for the font actually
+/// being painted, not a mismatched reuse. The common `bold == false &&
+/// italic == false` case is untouched (`carlito_face(false, false) ==
+/// CARLITO_REGULAR`, byte-identical to what `glyphs_emu` was already
+/// shaped against, so reusing it verbatim is both correct and avoids
+/// needlessly re-shaping every plain run). `reshape_glyphs`'s own
+/// REL-REQ-5, should-never-happen `None` case (unparseable font bytes —
+/// never true for the bundled, tested Carlito weights) falls back to the
+/// original `glyphs_emu` rather than losing the run's text.
 fn text_run_to_glyph_run(
     run: ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
@@ -836,6 +878,12 @@ fn text_run_to_glyph_run(
             )
         },
     );
+    let selected_font_bytes = carlito_face(bold, italic);
+    let glyphs_emu = if bold || italic {
+        reshape_glyphs(&run.text, run.sz_centipt, selected_font_bytes).unwrap_or(run.glyphs_emu)
+    } else {
+        run.glyphs_emu
+    };
     (
         run.shape_id,
         GlyphRunPaint {
@@ -844,11 +892,54 @@ fn text_run_to_glyph_run(
             color: resolved_color_to_rgba8(run.color),
             bold,
             italic,
+            // font-intake-002-carlito-weights.md's own real-weight-file
+            // wiring: always Some, never falls through to
+            // xenon_raster::render::paint_glyph_run's own `font_bytes ==
+            // None` faux-transform fallback in practice, since
+            // `carlito_face` covers all four bold/italic combinations —
+            // see that function's own doc comment for why the type stays
+            // `Option` regardless (a genuine future-font-without-full-
+            // coverage axis, not dead code today).
+            font_bytes: Some(selected_font_bytes),
             underline,
             strike,
             baseline_shift_pct1000,
-            glyphs: run.glyphs_emu,
+            glyphs: glyphs_emu,
         },
+    )
+}
+
+/// Re-shape `text` against `font_bytes` at `sz_centipt` — the exact same
+/// `RustybuzzShaper::shape` + `ShapedGlyph::to_emu` pipeline
+/// `xenon_core::text::resolve_paragraph_text_runs` uses to build
+/// [`ResolvedTextRun::glyphs_emu`] in the first place (that function is
+/// private, so this is a small, deliberate duplication rather than a
+/// shared call — see [`text_run_to_glyph_run`]'s own doc comment for why
+/// this needs to exist at all: `glyphs_emu` is always shaped against
+/// [`CARLITO_REGULAR`], never against a run's own resolved bold/italic
+/// weight). Reads `font_bytes`'s own `unitsPerEm` fresh
+/// (`xenon_raster::glyph::font_summary`), not the caller's cached value
+/// for a *different* font — Carlito's own four weights happen to share one
+/// `unitsPerEm` today, but this function does not assume that; each weight
+/// is its own real font with its own real header. `None` only on the
+/// REL-REQ-5, should-never-happen case of unparseable font bytes (never
+/// true for the bundled, tested Carlito weights — `crate::fonts`'s own
+/// tests prove all four parse) or a shape failure — the caller falls back
+/// to the run's own already-shaped `glyphs_emu` rather than losing the
+/// run's text entirely.
+fn reshape_glyphs(
+    text: &str,
+    sz_centipt: i32,
+    font_bytes: &[u8],
+) -> Option<Vec<xenon_layout::shape::ShapedGlyphEmu>> {
+    let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
+    let shaped = xenon_layout::shape::RustybuzzShaper.shape(font_bytes, text)?;
+    Some(
+        shaped
+            .glyphs
+            .iter()
+            .map(|g| g.to_emu(i64::from(sz_centipt), upem))
+            .collect(),
     )
 }
 
@@ -973,6 +1064,33 @@ mod glyph_run_conversion_tests {
             glyph_run.italic,
             "the matching entry's italic must reach GlyphRunPaint"
         );
+    }
+
+    /// `font-intake-002-carlito-weights.md`'s own wiring: every resolved
+    /// `(bold, italic)` combination must select the exact matching Carlito
+    /// weight (`crate::fonts::carlito_face`'s own 2x2 match), reaching
+    /// `GlyphRunPaint::font_bytes` as `Some`, never `None` -- this is what
+    /// makes every real production run paint against a real weight file
+    /// instead of falling through to `xenon_raster::render::
+    /// paint_glyph_run`'s own faux-transform fallback.
+    #[test]
+    fn text_run_to_glyph_run_selects_the_matching_carlito_weight_via_font_bytes() {
+        let cases = [
+            (false, false, crate::fonts::CARLITO_REGULAR),
+            (true, false, crate::fonts::CARLITO_BOLD),
+            (false, true, crate::fonts::CARLITO_ITALIC),
+            (true, true, crate::fonts::CARLITO_BOLD_ITALIC),
+        ];
+        for (bold, italic, expected) in cases {
+            let styles = [style(ObjectId::from_key("a#1"), 3, bold, italic)];
+            let (_, glyph_run) = text_run_to_glyph_run(run(3, 4400), &styles);
+            assert_eq!(
+                glyph_run.font_bytes,
+                Some(expected),
+                "bold={bold} italic={italic} must select its own exact matching \
+                 Carlito weight file, not Regular or a different weight"
+            );
+        }
     }
 
     #[test]
