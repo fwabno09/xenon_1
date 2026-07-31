@@ -2204,16 +2204,29 @@
   warnings` both clean in the isolated worktree.
 
 ## Next (in order)
-- **Wire `xenon_layout::fill` into the real render pipeline** (this
-  run's own direct follow-up): thread the shape's own resolved
-  content-box width (already computed once per shape via `ResolvedScene`
-  in `resolve_slide_scene_with_theme`) down into `xenon_core::text`'s
-  resolution functions, then restructure `GlyphRunPaint`/
-  `text_run_to_glyph_run` so one run's own glyphs can split across
-  multiple `line_index` values via `xenon_layout::fill::
-  greedy_fill_lines` instead of one run always mapping to exactly one
-  line — real multi-line wrapping is the single biggest remaining "text
-  renders as one overflowing line" gap this engine has left.
+- **Multi-run/justified line-wrapping** — the seventy-third run
+  (`eee46d3`) wired `xenon_layout::fill`'s greedy-fill into the real
+  render pipeline (`xenon_core::render::build_glyph_runs`), but
+  deliberately only for **single-run, left-aligned** paragraphs; a
+  paragraph with more than one differently-styled run sharing a line,
+  or any authored justification, still renders unwrapped. Reconciling
+  wrap boundaries against multiple runs sharing one line is the next
+  natural slice, and a still-open design problem (that run's own Status
+  entry flags it explicitly, not silently deferred).
+- **The engine's first-ever write/mutation capability** — the
+  seventy-fourth run (`c01b897`) landed a standalone, narrowly-scoped
+  `xenon_model::edit::set_run_color_and_reserialize` (one run's color,
+  set and persisted to a re-saved `.pptx`), deliberately kept outside
+  SPEC-07's frozen `Engine`/`apply_transaction` op set — see that run's
+  own Status entry for exactly what a real transactional write API
+  still needs beyond this (handles, the frozen op set, atomicity/undo,
+  the loss detector). **A live instance was found, seventy-fifth run,
+  already extending this** with `RunProps::set_bold`/`set_italic`/
+  `set_underline_kind`/`set_underline` in `xenon_model::tree.rs` (and
+  wiring them into `xenon_model::emit.rs`) — not yet committed as of
+  this run's own end; worth a look once it lands, same "verify before
+  building on it" posture this file has applied to the color primitive
+  itself.
 - JPEG image decode (SPEC-17 MEDIA-REQ-1's next raster-image row after
   PNG) — needs a *new* crates.io dependency (this workspace has no JPEG
   decoder today), its own dep-intake round; see `docs/decisions/
@@ -2229,16 +2242,18 @@
   `NotesMasterId` object-graph *entities*, no `theme_by_master` map.
   **Seventy-second run** landed DM-A2 step 1 specifically (slide-id
   uniqueness + resolvability, `xenon_core::presentation::
-  validate_slide_ids`, see this run's own Status entry) — DM-A2 steps
-  2 and 4 (layout/master resolvability per slide; `UnknownBag` owner
-  existence) still need the same typed graph this bullet's first
+  validate_slide_ids`, see this run's own Status entry) — **seventy-
+  fifth run** landed step 2 too (layout/master resolvability per slide,
+  `xenon_core::presentation::validate_slide_layout_master_refs`, see
+  that run's own Status entry). DM-A2 step 4 (`UnknownBag` owner
+  existence) still needs the same typed graph this bullet's first
   sentence says doesn't exist yet, step 3 (acyclic shape tree) is moot
   given the current owned-`Vec<ShapeNode>` representation (no back-edges
   to ever cycle through — `xenon_model::lift`'s own doc comment), and
   step 5 (duplicate placeholder idx) already landed independently, long
-  before either of these two slices (`Diagnostic::DuplicatePlaceholder`).
-  The larger ticket this bullet names remains open; these are narrow
-  slices of it, not the whole thing.
+  before any of these three slices (`Diagnostic::DuplicatePlaceholder`).
+  The larger typed-object-graph ticket this bullet names remains open;
+  these are narrow slices of it, not the whole thing.
 - Arena-backed `ShapeTree` (DM-REQ-20 components (a)/(b) — `ModelIndex`'s
   id-lookup (component (c)) and its own paragraph/run extension already
   landed; the arena/slotmap storage itself has not).
@@ -2570,7 +2585,126 @@
   debug artifacts). Both real findings were fixed before this run's own
   commit.
 
+  **Seventy-fifth run**: independently re-verified both the seventy-third
+  (`eee46d3`, greedy-fill wrapping) and seventy-fourth (`c01b897`,
+  mutate-then-resave) commits above from a fresh `git worktree` each,
+  given this run's own briefing's explicit instruction to give the
+  edit/mutation capability real scrutiny before trusting it — see `##
+  In flight` below for the full account, including two independent
+  external-tool checks (`unzip -t`, Python's own `zipfile`) this run ran
+  itself rather than only re-reading the seventy-fourth run's own
+  already-reported ones. With both verified sound, this run picked the
+  Next list's own DM-A2 continuation: SPEC-01 Algorithm DM-A2 step 2
+  ("For each slide: verify `layout_ref` and layout's `master_ref`
+  resolvability") lands as `xenon_core::presentation::
+  validate_slide_layout_master_refs`, the direct sibling of the
+  seventy-second run's own step-1 `validate_slide_ids` — same scope
+  posture (no typed `Slide`/`SlideLayout` entity exists yet, so
+  "resolves" means the same rel-graph edge walk `crate::render`'s own
+  placeholder-chain lookup already performs at render time, not a typed
+  field read), same "diagnose, don't drop" contract. Two rel-graph
+  lookups per slide, chained (the slide's own `slideLayout` edge, then
+  the *resolved* layout's own `slideMaster` edge), each failing two
+  distinct ways given two distinct diagnostic shapes, a judgment call
+  flagged plainly in the function's own doc comment: no edge of the
+  required type at all (nothing to name an id/target for) gets
+  `Diagnostic::InvalidStructure`, the same variant `validate_slide_ids`
+  already uses for its own "no `r:id` at all" case; an edge that exists
+  but doesn't resolve (dangling/self-loop/external) gets
+  `Diagnostic::BrokenReference`, naming the real relationship id and
+  authored target string. A layout referenced by more than one slide has
+  its own master edge checked once, not once per referencing slide
+  (`checked_layouts` dedup) — a dedicated test
+  (`validate_slide_layout_master_refs_dedupes_master_check_across_
+  slides_sharing_one_layout`) proves this doesn't double-report. Proven
+  on two real, clean corpus fixtures (`three-slides.pptx`,
+  `minimal.pptx` — empty) and one hand-built synthetic package
+  exercising all four anomaly shapes at once (clean chain; dangling
+  layout edge; no layout edge at all; dangling master edge), each
+  independently attributable, plus the dedup case above — four new
+  tests total, `xenon-core` only, zero rendering-track overlap. **A
+  third, new, live concurrent instance was found partway through this
+  run**, extending `RunProps` with `set_bold`/`set_italic`/
+  `set_underline_kind`/`set_underline` in `xenon_model::tree.rs` (and,
+  moments later, wiring them into `xenon_model::emit.rs` too) — the
+  natural next slice after the seventy-fourth run's own color-only
+  primitive. Left completely untouched (see `## In flight` below);
+  this run's own file (`xenon_core::presentation.rs`) never overlaps it.
+  `cargo build --workspace`/`fmt --check`/`clippy --workspace
+  --all-targets -- -D warnings` all clean on the combined tree (this
+  run's own diff plus the third instance's own still-uncommitted,
+  building-cleanly-so-far `tree.rs`/`emit.rs` changes); `cargo test
+  --workspace` **692 passed / 0 failed** (this repo's own full
+  `Test_Examples/` populated, 4 new tests over a 688-passed baseline
+  independently measured the same way in an isolated `git worktree` at
+  `c01b897` alone, described fully below).
+
 ## In flight
+- **Seventy-fifth run (this run) — arrived to two already-committed
+  collision zones (both landed by the time this run's first `git log`
+  ran) plus a brand-new third, live one discovered mid-session**: this
+  run's own briefing named two zones to check — a font-weight/line-wrap
+  render-pipeline slice and a higher-risk edit/mutation slice needing
+  real scrutiny. Both had already committed by this run's own first
+  check (`eee46d3`, the seventy-third run's greedy-fill wiring above;
+  `c01b897`, the seventy-fourth run's mutate-then-resave capability
+  above) — this run never edited either commit's own files, only
+  independently re-verified them, with extra care on `c01b897` per its
+  own briefing's explicit instruction. **`eee46d3` verification**: a
+  fresh `git worktree` at that commit alone, `cargo build`/`fmt --check`/
+  `clippy --workspace --all-targets -- -D warnings` all clean, `cargo
+  test --workspace` **673 passed / 0 failed** (no `Test_Examples/`
+  present in that worktree, so every real-file test degrades to its own
+  documented `SKIPPED:` line rather than failing). **`c01b897`
+  verification, with the extra scrutiny its own edit/mutation nature
+  calls for**: a second fresh worktree at that commit alone (this time
+  with `Test_Examples/pptx/poi_pptx2svg.pptx` copied in, so the real
+  end-to-end edit test actually runs rather than skipping) — `cargo
+  build`/`fmt --check`/`clippy` all clean, `cargo test --workspace`
+  **688 passed / 0 failed** including
+  `real_file_edit_resolves_and_renders_the_new_run_color` genuinely
+  running and passing (not skipped). Beyond re-running the existing
+  suite, this run independently reproduced the two external-tool checks
+  the seventy-fourth run's own account reports, rather than trusting
+  that account at face value: a throwaway example script (never
+  committed) ran the real `set_run_color_and_reserialize` against the
+  same real fixture, and the resulting file was independently checked
+  with `unzip -t` (zero errors) and a from-scratch Python `zipfile`
+  script (both archives' own `testzip()` clean; all 39 members' name
+  sets equal; exactly 38/39 members byte-identical, the one difference
+  being `ppt/slides/slide1.xml` itself, which decodes with the XML
+  declaration intact and the new `2595DD` color present, `2595DD`
+  absent from the original) — an independent confirmation of the exact
+  byte-identity and declaration-preservation claims the seventy-fourth
+  run's own commit message makes, not a re-statement of them. With both
+  zones verified sound, this run picked the Next list's own DM-A2 step 2
+  continuation (`xenon_core::presentation::
+  validate_slide_layout_master_refs`, see `## Status` above) —
+  `xenon_core::presentation.rs` only, never touched by either verified
+  commit or by anything else this run observed. **A third, new, live
+  concurrent instance appeared partway through this run's own DM-A2
+  step 2 work**, in `xenon_model::tree.rs` (then, minutes later,
+  `xenon_model::emit.rs` too) — `RunProps::set_bold`/`set_italic`/
+  `set_underline_kind`/`set_underline`, the natural continuation of the
+  seventy-fourth run's own color-only primitive to the other `a:rPr`
+  scalar attributes. Confirmed live (not stale) by `sha256sum` polling
+  before starting this run's own final verification pass; left
+  completely untouched — this run's own file
+  (`xenon_core::presentation.rs`) never overlaps `tree.rs`/`emit.rs`, so
+  no reconciliation was needed. Not yet committed as of this run's own
+  end, so not yet independently verified end-to-end by anyone — worth a
+  look once it lands, same posture this file has applied to every other
+  live-instance sighting. Final combined-tree check before this run's
+  own commit (this run's own `presentation.rs` diff, on top of the
+  then-current working tree, which included the third instance's own
+  still-uncommitted `tree.rs`/`emit.rs` changes): `cargo build
+  --workspace`/`fmt --check`/`clippy --workspace --all-targets -- -D
+  warnings` all clean, `cargo test --workspace` **692 passed / 0
+  failed** (4 new tests over the 688-passed `c01b897`-alone baseline
+  above, all in `presentation.rs`'s own `tests` module). This run's own
+  commit includes only `xenon_core::presentation.rs` and this file —
+  `tree.rs`/`emit.rs`'s own in-flight diff was left exactly as found,
+  uncommitted, for its own author to finish and commit.
 - **Seventy-fourth run (this run) — the engine's first-ever write
   capability, landed alongside two other independent, unrelated
   in-flight instances the whole time**: see `## Status` above for the
@@ -3641,6 +3775,103 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-31 seventy-fifth run — verified both
+## the seventy-third and seventy-fourth runs' own commits sound (extra
+## scrutiny + independent unzip-t/zipfile checks on the edit/mutation
+## one), then SPEC-01 Algorithm DM-A2 step 2: layout/master
+## resolvability per slide)
+- This run's own briefing named two collision zones to check first: a
+  font-weight/line-wrap render-pipeline slice, and a higher-risk
+  edit/mutation slice explicitly calling for real scrutiny (round-trip
+  byte-identity, a real edit-then-reserialize test, mutation-transaction
+  discipline). Both had already committed by this run's own first
+  `git log` (`eee46d3`, `c01b897`) — see `## In flight` above for the
+  full verification account (independent `git worktree` rebuilds, test
+  counts, and, for `c01b897`, an independent `unzip -t` + from-scratch
+  Python `zipfile` re-check of the exact byte-identity/declaration-
+  preservation claims its own commit message makes, not just a re-read
+  of that account). Neither commit's own files were edited by this run.
+- With both verified, this run picked the Next list's own DM-A2
+  continuation: `xenon_core::presentation::
+  validate_slide_layout_master_refs` (SPEC-01 §"Algorithm DM-A2 —
+  object-graph validation" step 2, "For each slide: verify `layout_ref`
+  and layout's `master_ref` resolvability (diagnose, retain)"), the
+  direct sibling of the seventy-second run's own step-1
+  `validate_slide_ids`. Same scope posture: no typed `Slide`/
+  `SlideLayout` object-graph entity exists yet, so "resolves" means the
+  same rel-graph edge walk `crate::render`'s own placeholder-chain
+  lookup (`find_rel_target`) already performs at render time, not a
+  typed field read — this function instead surfaces every anomaly as a
+  `Diagnostic`, the same "diagnose, don't silently drop" contract step 1
+  already established.
+- Two rel-graph lookups per slide, chained: the slide part's own
+  `slideLayout`-typed edge, then (if it resolves) the *resolved* layout
+  part's own `slideMaster`-typed edge. Each lookup can fail two distinct
+  ways, given two distinct diagnostic shapes — a judgment call, flagged
+  plainly in the function's own doc comment, not asserted as the only
+  defensible reading: no edge of the required relationship type exists
+  at all (nothing to name an id/target for) reuses
+  `Diagnostic::InvalidStructure`, the same variant `validate_slide_ids`
+  already uses for its own "no `r:id` at all" anomaly; an edge that
+  exists but whose target doesn't resolve (dangling/self-loop/external)
+  gets `Diagnostic::BrokenReference`, naming the real relationship id
+  and authored target string — that variant's own documented meaning
+  exactly. A layout referenced by more than one slide has its own master
+  edge checked once, not once per referencing slide (`checked_layouts`
+  dedup, since the master edge lives on the layout part, not the slide —
+  re-checking it per slide would only repeat an identical verdict); the
+  layout *edge* itself, which does live on each slide's own rels, is
+  still checked once per slide, never deduplicated, since two slides
+  could each author their own independently broken or healthy layout
+  edge even when both happen to name the same target.
+- `find_rel_edge` (a small local helper returning the whole `RelEdge`,
+  not just its resolved target name) is a deliberate near-duplicate of
+  `crate::render::find_rel_target`'s own "first edge whose type URI ends
+  in this suffix" recipe, kept local rather than imported: that function
+  is private to `render.rs` and discards exactly the two fields
+  (`id`/`target_raw`) this module's diagnostics need to name. The two
+  relationship-suffix constants are likewise duplicated locally (`render
+  .rs` was a live, actively-growing concurrent instance's own file for
+  most of this run's session — see the seventy-second/seventy-third
+  runs' own entries above — and this function deliberately touches
+  nothing in it), the same "small helper duplicated per call site"
+  precedent this file's own `build_zip` test helper (independently
+  duplicated in both `xenon-model` and here) already sets.
+- Proven on two real, clean corpus fixtures (`three-slides.pptx`,
+  `minimal.pptx` — both resolve with an empty diagnostic list) and one
+  hand-built synthetic package exercising all four anomaly shapes at
+  once (`validate_slide_layout_master_refs_reports_all_four_anomaly_
+  shapes`: a clean slide1->layout1->master1 chain; slide2's own dangling
+  `slideLayout` edge; slide3 with no `slideLayout` edge at all; slide4's
+  own clean layout edge pointing at layout2, whose own `slideMaster`
+  edge is dangling), each anomaly independently attributable and the
+  clean entries confirmed absent, plus a dedicated dedup test
+  (`validate_slide_layout_master_refs_dedupes_master_check_across_
+  slides_sharing_one_layout`: two slides sharing one broken-master
+  layout produce exactly one diagnostic, not two). Four new tests,
+  `xenon-core` only, zero rendering-track overlap; `layer_check.rs`
+  (ARCH-REQ-1 crate-layering enforcement) still green — this slice adds
+  no new dependency edges.
+- **A third, new, live concurrent instance was found mid-session**,
+  extending `RunProps` with `set_bold`/`set_italic`/
+  `set_underline_kind`/`set_underline` in `xenon_model::tree.rs` and
+  (moments later) wiring them into `xenon_model::emit.rs` — see `## In
+  flight` above for the full account. Confirmed genuinely live by
+  `sha256sum` polling, left completely untouched (file-disjoint from
+  this run's own `presentation.rs`); not yet committed as of this run's
+  own end.
+- `cargo build --workspace`/`cargo fmt --check`/`cargo clippy --workspace
+  --all-targets -- -D warnings` all clean on the full combined working
+  tree (this run's own `presentation.rs` diff plus the third instance's
+  own still-uncommitted `tree.rs`/`emit.rs` changes, left in place, not
+  reverted). `cargo test --workspace`: **692 passed / 0 failed**, against
+  an independently-measured **688 passed / 0 failed** baseline at
+  `c01b897` alone (isolated `git worktree`, `Test_Examples/pptx/
+  poi_pptx2svg.pptx` populated so the real edit end-to-end test actually
+  runs rather than skipping) — exactly the 4 new tests this run's own
+  slice adds, both counts from this run's own actual `cargo test`
+  invocations, not carried over from an earlier run's report.
 
 ## Done (this iteration, 2026-07-31 seventy-fourth run — the engine's
 ## first-ever "mutate then re-save" capability: set one text run's

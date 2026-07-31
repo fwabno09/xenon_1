@@ -337,6 +337,138 @@ pub fn validate_slide_ids(package: &Package, limits: &XmlLimits) -> Vec<Diagnost
     diags
 }
 
+/// Relationship-type URI suffixes IO-A1's edges use to find a slide's
+/// layout and a layout's master — the exact same strings
+/// `crate::render::{SLIDE_LAYOUT_REL_SUFFIX,SLIDE_MASTER_REL_SUFFIX}` use,
+/// duplicated here (both `const`s are private to that module, and this
+/// crate's own established pattern — see this module's `build_zip` test
+/// helper vs. `xenon-model`'s identical one — already accepts small,
+/// genuinely-shared-in-spirit-only helpers being duplicated per call site
+/// rather than threading a new shared-utility module through for two
+/// string literals) rather than made `pub(crate)` and imported, since
+/// `render.rs` was a live, actively-growing concurrent instance's own file
+/// at the time this function was written (see `docs/PROGRESS.md`'s own
+/// concurrency note) and this function deliberately touches nothing in it.
+const SLIDE_LAYOUT_REL_SUFFIX: &str = "/slideLayout";
+const SLIDE_MASTER_REL_SUFFIX: &str = "/slideMaster";
+
+/// First edge from `source` whose relationship type ends in `suffix`
+/// (Transitional/Strict URI bases share this leaf segment) — the same
+/// "first matching edge, not necessarily the only one" recipe
+/// `crate::render::find_rel_target` already uses, kept here instead of
+/// imported (that function is private and returns only the resolved
+/// target *name*, discarding the edge's own `id`/`target_raw` — this
+/// module's diagnostics need those two fields too, to name exactly which
+/// relationship id and which authored target string a `BrokenReference`
+/// is about).
+fn find_rel_edge<'p>(
+    package: &'p Package,
+    source: &str,
+    suffix: &str,
+) -> Option<&'p xenon_model::rels::RelEdge> {
+    package
+        .rel_graph()
+        .edges_from(source)
+        .into_iter()
+        .find(|e| e.type_uri.ends_with(suffix))
+}
+
+/// SPEC-01 Algorithm DM-A2 step 2: "For each slide: verify `layout_ref`
+/// and layout's `master_ref` resolvability (diagnose, retain)." Same scope
+/// posture [`validate_slide_ids`] already documents for step 1 (this crate
+/// has no typed `Slide`/`SlideLayout` object-graph entity yet — "resolves"
+/// here means the same rel-graph edge resolution [`crate::render`]'s own
+/// placeholder-chain lookup already performs at render time, not a typed
+/// `Ref<SlideLayout>` field read).
+///
+/// Two rel-graph lookups per slide, chained: `source` = the slide part's
+/// own name for the layout check; `source` = the *resolved* layout part's
+/// own name for the master check. Each of the two lookups can fail two
+/// distinct ways, deliberately given two distinct diagnostic shapes (a
+/// judgment call, not asserted as the only defensible reading, following
+/// the same "pick the closest field-shape fit" precedent
+/// [`Diagnostic::DuplicateSlideReference`]'s own doc comment already
+/// states for a different DM-A2 anomaly):
+///
+/// - **no edge of the required relationship type exists at all** on the
+///   source part's own rels — there is no relationship id or authored
+///   target string to name, so this reuses [`validate_slide_ids`]'s own
+///   "nothing to point at" precedent ([`Diagnostic::InvalidStructure`],
+///   the same variant that case's own missing-`r:id` anomaly uses);
+/// - **the edge exists but its target does not resolve** (dangling,
+///   self-loop, or external) — [`Diagnostic::BrokenReference`]'s own
+///   documented meaning exactly ("internal target absent or
+///   unresolvable... the edge is retained and round-trips"), naming the
+///   real relationship id and authored target string.
+///
+/// A layout referenced by more than one slide has its own master-edge
+/// checked only once (deduplicated by resolved layout part name) — the
+/// master edge lives on the layout part, not the slide, so re-checking it
+/// per slide would only ever repeat the identical verdict; the layout
+/// *edge* itself (which does live on each slide's own rels) is still
+/// checked once per slide, never deduplicated, since two slides could
+/// each author their own, independently broken or healthy, layout edge
+/// even when both happen to name the same target.
+///
+/// Returns an empty `Vec` when [`slide_order`] itself returns `None`
+/// (nothing to check — the same "IO-level anomaly, not this pass's
+/// concern" posture [`validate_slide_ids`] already takes).
+#[must_use]
+pub fn validate_slide_layout_master_refs(package: &Package, limits: &XmlLimits) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let Some(slides) = slide_order(package, limits) else {
+        return diags;
+    };
+
+    let mut checked_layouts: Vec<String> = Vec::new();
+    for slide in &slides {
+        let layout_name = match find_rel_edge(package, slide, SLIDE_LAYOUT_REL_SUFFIX) {
+            None => {
+                diags.push(Diagnostic::InvalidStructure {
+                    detail: format!("{slide}: no p:sldLayout relationship found (DM-A2 step 2)"),
+                });
+                continue;
+            }
+            Some(edge) => match edge.navigable_target() {
+                Some(name) => name.to_string(),
+                None => {
+                    diags.push(Diagnostic::BrokenReference {
+                        source: slide.clone(),
+                        id: edge.id.clone(),
+                        target: edge.target_raw.clone(),
+                    });
+                    continue;
+                }
+            },
+        };
+
+        if checked_layouts.contains(&layout_name) {
+            continue;
+        }
+        checked_layouts.push(layout_name.clone());
+
+        match find_rel_edge(package, &layout_name, SLIDE_MASTER_REL_SUFFIX) {
+            None => {
+                diags.push(Diagnostic::InvalidStructure {
+                    detail: format!(
+                        "{layout_name}: no p:sldMaster relationship found (DM-A2 step 2)"
+                    ),
+                });
+            }
+            Some(edge) => {
+                if edge.navigable_target().is_none() {
+                    diags.push(Diagnostic::BrokenReference {
+                        source: layout_name.clone(),
+                        id: edge.id.clone(),
+                        target: edge.target_raw.clone(),
+                    });
+                }
+            }
+        }
+    }
+    diags
+}
+
 /// The presentation's single optional notes-master part name, resolved
 /// through the officeDocument part's own rels — the same [`slide_order`]/
 /// [`master_order`] recipe, singular: ECMA's `CT_NotesMasterIdList` allows
@@ -659,5 +791,236 @@ mod tests {
             3,
             "exactly the three anomalous entries: {diags:?}"
         );
+    }
+
+    // ------------------------- DM-A2 step 2 (validate_slide_layout_master_refs)
+
+    #[test]
+    fn validate_slide_layout_master_refs_is_empty_on_clean_three_slides_fixture() {
+        let bytes = fs::read(corpus_path("three-slides.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        assert_eq!(
+            validate_slide_layout_master_refs(&package, &XmlLimits::default()),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn validate_slide_layout_master_refs_is_empty_on_minimal_single_slide_fixture() {
+        // Second, independent clean fixture -- same "don't trust a single
+        // fixture's own numbering" discipline this file's other pairs of
+        // real-fixture tests already follow.
+        let bytes = fs::read(corpus_path("minimal.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        assert_eq!(
+            validate_slide_layout_master_refs(&package, &XmlLimits::default()),
+            vec![]
+        );
+    }
+
+    const PRESENTATION_XML_4_SLIDES: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId2"/>
+    <p:sldId id="257" r:id="rId3"/>
+    <p:sldId id="258" r:id="rId4"/>
+    <p:sldId id="259" r:id="rId5"/>
+  </p:sldIdLst>
+  <p:sldSz cx="12192000" cy="6858000"/>
+</p:presentation>"#;
+
+    const PRESENTATION_RELS_4_SLIDES: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide3.xml"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide4.xml"/>
+</Relationships>"#;
+
+    const BARE_SLIDE_XML: &[u8] =
+        br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#;
+    const BARE_LAYOUT_XML: &[u8] =
+        br#"<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#;
+    const BARE_MASTER_XML: &[u8] =
+        br#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#;
+
+    /// slide1: a clean, fully-resolving `slideLayout` edge.
+    const SLIDE1_RELS_CLEAN: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+    /// slide2: a `slideLayout` edge whose target is never a package member
+    /// (dangling).
+    const SLIDE2_RELS_DANGLING_LAYOUT: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayoutMissing.xml"/>
+</Relationships>"#;
+
+    /// slide3: rels part present, but with no `slideLayout`-typed
+    /// relationship at all.
+    const SLIDE3_RELS_NO_LAYOUT: &[u8] =
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+
+    /// slide4: a clean `slideLayout` edge pointing at `slideLayout2.xml`
+    /// (whose own `slideMaster` edge is the one under test below).
+    const SLIDE4_RELS_CLEAN: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout2.xml"/>
+</Relationships>"#;
+
+    /// layout1: a clean, fully-resolving `slideMaster` edge.
+    const LAYOUT1_RELS_CLEAN: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+
+    /// layout2: a `slideMaster` edge whose target is never a package member
+    /// (dangling).
+    const LAYOUT2_RELS_DANGLING_MASTER: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMasterMissing.xml"/>
+</Relationships>"#;
+
+    /// One synthetic package exercising all four anomaly shapes at once
+    /// (mirroring `validate_slide_ids_reports_duplicate_dangling_and_no_edge_entries`'s
+    /// own "one package, every case, independently attributable" style):
+    /// slide1 (clean) -> layout1 (clean) -> master1 (exists); slide2's own
+    /// layout edge is dangling; slide3 has no layout edge at all; slide4's
+    /// own layout edge resolves cleanly to layout2, whose own master edge
+    /// is dangling.
+    #[test]
+    fn validate_slide_layout_master_refs_reports_all_four_anomaly_shapes() {
+        let zip = build_zip(&[
+            ("[Content_Types].xml", CT_XML),
+            ("_rels/.rels", PKG_RELS),
+            ("ppt/presentation.xml", PRESENTATION_XML_4_SLIDES),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                PRESENTATION_RELS_4_SLIDES,
+            ),
+            ("ppt/slides/slide1.xml", BARE_SLIDE_XML),
+            ("ppt/slides/_rels/slide1.xml.rels", SLIDE1_RELS_CLEAN),
+            ("ppt/slides/slide2.xml", BARE_SLIDE_XML),
+            (
+                "ppt/slides/_rels/slide2.xml.rels",
+                SLIDE2_RELS_DANGLING_LAYOUT,
+            ),
+            ("ppt/slides/slide3.xml", BARE_SLIDE_XML),
+            ("ppt/slides/_rels/slide3.xml.rels", SLIDE3_RELS_NO_LAYOUT),
+            ("ppt/slides/slide4.xml", BARE_SLIDE_XML),
+            ("ppt/slides/_rels/slide4.xml.rels", SLIDE4_RELS_CLEAN),
+            ("ppt/slideLayouts/slideLayout1.xml", BARE_LAYOUT_XML),
+            (
+                "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                LAYOUT1_RELS_CLEAN,
+            ),
+            ("ppt/slideLayouts/slideLayout2.xml", BARE_LAYOUT_XML),
+            (
+                "ppt/slideLayouts/_rels/slideLayout2.xml.rels",
+                LAYOUT2_RELS_DANGLING_MASTER,
+            ),
+            ("ppt/slideMasters/slideMaster1.xml", BARE_MASTER_XML),
+        ]);
+        let package = Package::open(&zip, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let diags = validate_slide_layout_master_refs(&package, &XmlLimits::default());
+
+        assert!(
+            diags.iter().any(|d| matches!(
+                d,
+                Diagnostic::BrokenReference { source, id, target }
+                    if source.ends_with("slides/slide2.xml")
+                        && id == "rId1"
+                        && target == "../slideLayouts/slideLayoutMissing.xml"
+            )),
+            "slide2's own dangling slideLayout edge must be reported: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| matches!(
+                d,
+                Diagnostic::InvalidStructure { detail }
+                    if detail.contains("slide3.xml") && detail.contains("sldLayout")
+            )),
+            "slide3 has no slideLayout relationship at all: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| matches!(
+                d,
+                Diagnostic::BrokenReference { source, id, target }
+                    if source.ends_with("slideLayouts/slideLayout2.xml")
+                        && id == "rId1"
+                        && target == "../slideMasters/slideMasterMissing.xml"
+            )),
+            "slideLayout2's own dangling slideMaster edge must be reported: {diags:?}"
+        );
+        // slide1 (clean layout1/master1) and slide4's own clean layout
+        // edge contribute nothing -- only the three anomalies above.
+        assert_eq!(
+            diags.len(),
+            3,
+            "exactly the three anomalous entries: {diags:?}"
+        );
+    }
+
+    const PRESENTATION_XML_2_SLIDES: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId2"/>
+    <p:sldId id="257" r:id="rId3"/>
+  </p:sldIdLst>
+  <p:sldSz cx="12192000" cy="6858000"/>
+</p:presentation>"#;
+
+    const PRESENTATION_RELS_2_SLIDES: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+</Relationships>"#;
+
+    /// Both slides point at the *same* `slideLayout2.xml`, whose own
+    /// `slideMaster` edge is dangling ([`LAYOUT2_RELS_DANGLING_MASTER`]) --
+    /// the layout-dedup case: that one broken master edge must be
+    /// reported exactly once, not once per referencing slide.
+    #[test]
+    fn validate_slide_layout_master_refs_dedupes_master_check_across_slides_sharing_one_layout() {
+        let zip = build_zip(&[
+            ("[Content_Types].xml", CT_XML),
+            ("_rels/.rels", PKG_RELS),
+            ("ppt/presentation.xml", PRESENTATION_XML_2_SLIDES),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                PRESENTATION_RELS_2_SLIDES,
+            ),
+            ("ppt/slides/slide1.xml", BARE_SLIDE_XML),
+            ("ppt/slides/_rels/slide1.xml.rels", SLIDE4_RELS_CLEAN),
+            ("ppt/slides/slide2.xml", BARE_SLIDE_XML),
+            ("ppt/slides/_rels/slide2.xml.rels", SLIDE4_RELS_CLEAN),
+            ("ppt/slideLayouts/slideLayout2.xml", BARE_LAYOUT_XML),
+            (
+                "ppt/slideLayouts/_rels/slideLayout2.xml.rels",
+                LAYOUT2_RELS_DANGLING_MASTER,
+            ),
+        ]);
+        let package = Package::open(&zip, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let diags = validate_slide_layout_master_refs(&package, &XmlLimits::default());
+
+        assert_eq!(
+            diags.len(),
+            1,
+            "the shared layout's own dangling master edge must be reported once, \
+             not once per referencing slide: {diags:?}"
+        );
+        assert!(matches!(
+            &diags[0],
+            Diagnostic::BrokenReference { source, id, target }
+                if source.ends_with("slideLayouts/slideLayout2.xml")
+                    && id == "rId1"
+                    && target == "../slideMasters/slideMasterMissing.xml"
+        ));
     }
 }
