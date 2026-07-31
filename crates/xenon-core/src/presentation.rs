@@ -254,6 +254,89 @@ pub fn master_order(package: &Package, limits: &XmlLimits) -> Option<Vec<String>
     Some(names)
 }
 
+/// SPEC-01 Algorithm DM-A2 step 1 (post-lift object-graph validation):
+/// "Verify `Presentation.slide_ids` entries are unique and each resolves
+/// to a `Slide` (else `broken-reference` error-severity; entry
+/// retained)." This crate has no typed `Slide` object-graph entity yet
+/// (see this module's own top-of-file scope note, and
+/// `xenon_model::lift::check_duplicate_placeholder_idx`'s own doc
+/// comment on why steps 1-2 of this same algorithm need a graph this
+/// crate doesn't model) — so "resolves to a Slide" here means exactly
+/// what [`slide_order`] already checks (`r:id` -> a real, openable slide
+/// part through the officeDocument part's own rels), and "unique" means
+/// no two `p:sldId` entries resolve to the *same* slide part.
+///
+/// Unlike [`slide_order`], which silently skips whatever it cannot
+/// resolve to stay a practical, ready-to-open render list ("entry
+/// retained" in the model sense, per the spec text, is not this crate's
+/// job to enforce structurally — there is no typed list to retain an
+/// entry *in* yet), this function's whole purpose is to surface every
+/// anomaly DM-A2 step 1 names, one [`Diagnostic`] per bad entry, in
+/// document order. Calling this does not change what
+/// [`slide_order`]/`crate::render` actually renders.
+///
+/// Returns an empty `Vec` when `p:sldIdLst` is structurally absent (the
+/// same "nothing to check" case [`slide_order`] signals with `None`) or
+/// the officeDocument part/rels cannot be resolved at all — those are
+/// IO-level anomalies with their own diagnostics elsewhere (`xenon_model
+/// ::rels`), not this pass's concern.
+#[must_use]
+pub fn validate_slide_ids(package: &Package, limits: &XmlLimits) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let Some((office_doc_name, tree)) = office_document_tree(package, limits) else {
+        return diags;
+    };
+    if !has_direct_child_named(tree, tree.root_index(), b"sldIdLst") {
+        return diags;
+    }
+    let mut lift_diags: Vec<Diagnostic> = Vec::new();
+    let Some(lifted) = lift_presentation(tree, &office_doc_name, &mut lift_diags) else {
+        return diags;
+    };
+
+    let mut seen_parts: Vec<String> = Vec::new();
+    for entry in &lifted.slide_ids {
+        let Some(rid) = entry.r_id.as_deref() else {
+            // No `r:id` at all -- an authoring anomaly ECMA forbids, and
+            // there is no relationship id to name in either diagnostic
+            // shape above, so this is its own, plainly-worded structural
+            // complaint rather than a forced fit into one of them.
+            diags.push(Diagnostic::InvalidStructure {
+                detail: format!("{office_doc_name}: p:sldId missing r:id (DM-A2 step 1)"),
+            });
+            continue;
+        };
+        let target = package
+            .rel_graph()
+            .edge(&office_doc_name, rid)
+            .and_then(|edge| edge.navigable_target());
+        match target {
+            None => {
+                diags.push(Diagnostic::BrokenReference {
+                    source: office_doc_name.clone(),
+                    id: rid.to_string(),
+                    target: package
+                        .rel_graph()
+                        .edge(&office_doc_name, rid)
+                        .map(|edge| edge.target_raw.clone())
+                        .unwrap_or_default(),
+                });
+            }
+            Some(part_name) => {
+                if seen_parts.iter().any(|p| p == part_name) {
+                    diags.push(Diagnostic::DuplicateSlideReference {
+                        office_document: office_doc_name.clone(),
+                        part: part_name.to_string(),
+                    });
+                } else {
+                    seen_parts.push(part_name.to_string());
+                }
+            }
+        }
+    }
+    diags
+}
+
 /// The presentation's single optional notes-master part name, resolved
 /// through the officeDocument part's own rels — the same [`slide_order`]/
 /// [`master_order`] recipe, singular: ECMA's `CT_NotesMasterIdList` allows
@@ -403,5 +486,178 @@ mod tests {
         let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
             .expect("package opens");
         assert_eq!(notes_master_part(&package, &XmlLimits::default()), None);
+    }
+
+    // ---------------------------------------- DM-A2 step 1 (validate_slide_ids)
+
+    #[test]
+    fn validate_slide_ids_is_empty_on_clean_three_slides_fixture() {
+        // Three unique, all-resolvable p:sldId entries -- DM-A2 step 1 has
+        // nothing to report.
+        let bytes = fs::read(corpus_path("three-slides.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        assert_eq!(validate_slide_ids(&package, &XmlLimits::default()), vec![]);
+    }
+
+    #[test]
+    fn validate_slide_ids_is_empty_on_minimal_single_slide_fixture() {
+        // A second, independent clean fixture (one entry, not three) --
+        // same "don't trust a single fixture's own numbering" discipline
+        // `slide_order`'s own two tests already follow.
+        let bytes = fs::read(corpus_path("minimal.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        assert_eq!(validate_slide_ids(&package, &XmlLimits::default()), vec![]);
+    }
+
+    /// Stored-only ZIP builder — same shape as `xenon-model`'s own
+    /// `tests/rel_graph.rs::build_zip` (duplicated rather than shared: a
+    /// private per-crate test helper, not a library type, and the two
+    /// crates' test binaries can't share source without a `tests/common`
+    /// refactor neither needs for anything else).
+    fn build_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in members {
+            let lho = u32::try_from(out.len()).expect("small archive");
+            let size = u32::try_from(data.len()).expect("small member");
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x0021u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0x0021u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lho.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = u32::try_from(out.len()).expect("small archive");
+        let cd_size = u32::try_from(cd.len()).expect("small archive");
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    /// One real, resolvable slide (`rId2`); one duplicate of it (`rId3`,
+    /// same target); one dangling entry whose rel row exists but whose
+    /// target part is never a package member at all (`rId4`); one entry
+    /// whose own `r:id` has no matching relationship row whatsoever
+    /// (`rIdGhost`) -- the four DM-A2-step-1-relevant cases this test
+    /// exercises together, each independently attributable in the
+    /// resulting diagnostic list.
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId2"/>
+    <p:sldId id="257" r:id="rId3"/>
+    <p:sldId id="258" r:id="rId4"/>
+    <p:sldId id="259" r:id="rIdGhost"/>
+  </p:sldIdLst>
+  <p:sldSz cx="12192000" cy="6858000"/>
+</p:presentation>"#;
+
+    const PRESENTATION_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slideMissing.xml"/>
+</Relationships>"#;
+
+    const SLIDE1_XML: &[u8] =
+        br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#;
+
+    #[test]
+    fn validate_slide_ids_reports_duplicate_dangling_and_no_edge_entries() {
+        let zip = build_zip(&[
+            ("[Content_Types].xml", CT_XML),
+            ("_rels/.rels", PKG_RELS),
+            ("ppt/presentation.xml", PRESENTATION_XML),
+            ("ppt/_rels/presentation.xml.rels", PRESENTATION_RELS),
+            ("ppt/slides/slide1.xml", SLIDE1_XML),
+        ]);
+        let package = Package::open(&zip, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let diags = validate_slide_ids(&package, &XmlLimits::default());
+
+        assert!(
+            diags.iter().any(|d| matches!(
+                d,
+                Diagnostic::DuplicateSlideReference { part, .. }
+                    if part.ends_with("slides/slide1.xml")
+            )),
+            "rId3 duplicates rId2's own slide1.xml target: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| matches!(
+                d,
+                Diagnostic::BrokenReference { id, .. } if id == "rId4"
+            )),
+            "rId4's own rel row points at a part that is never a package member \
+             (dangling): {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| matches!(
+                d,
+                Diagnostic::BrokenReference { id, .. } if id == "rIdGhost"
+            )),
+            "rIdGhost has no matching relationship row at all: {diags:?}"
+        );
+        // rId2 itself (the first, winning occurrence) must NOT be
+        // reported as broken or duplicate -- only the anomalies are
+        // diagnosed, never the one entry that resolved cleanly first.
+        assert!(
+            !diags.iter().any(|d| matches!(
+                d,
+                Diagnostic::BrokenReference { id, .. } if id == "rId2"
+            )),
+            "rId2 is the first, clean occurrence and must not be flagged: {diags:?}"
+        );
+        assert_eq!(
+            diags.len(),
+            3,
+            "exactly the three anomalous entries: {diags:?}"
+        );
     }
 }

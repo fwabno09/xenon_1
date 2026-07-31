@@ -2226,9 +2226,19 @@
   `r:id` -> real-part-name *resolution* half for masters/notes-masters
   (`xenon_core::presentation::{master_order,notes_master_part}`, see this
   run's own Status entry) — still no `ObjectId`s, no `Slide`/`MasterId`/
-  `NotesMasterId` object-graph *entities*, no `theme_by_master` map, no
-  DM-A2 validation pass; the larger ticket this bullet names remains
-  open, this was one narrow slice of it.
+  `NotesMasterId` object-graph *entities*, no `theme_by_master` map.
+  **Seventy-second run** landed DM-A2 step 1 specifically (slide-id
+  uniqueness + resolvability, `xenon_core::presentation::
+  validate_slide_ids`, see this run's own Status entry) — DM-A2 steps
+  2 and 4 (layout/master resolvability per slide; `UnknownBag` owner
+  existence) still need the same typed graph this bullet's first
+  sentence says doesn't exist yet, step 3 (acyclic shape tree) is moot
+  given the current owned-`Vec<ShapeNode>` representation (no back-edges
+  to ever cycle through — `xenon_model::lift`'s own doc comment), and
+  step 5 (duplicate placeholder idx) already landed independently, long
+  before either of these two slices (`Diagnostic::DuplicatePlaceholder`).
+  The larger ticket this bullet names remains open; these are narrow
+  slices of it, not the whole thing.
 - Arena-backed `ShapeTree` (DM-REQ-20 components (a)/(b) — `ModelIndex`'s
   id-lookup (component (c)) and its own paragraph/run extension already
   landed; the arena/slotmap storage itself has not).
@@ -2347,7 +2357,109 @@
   behind by the implementer's own real-file comparison step, despite a
   claim they'd been removed) — confirmed and cleaned up before landing.
 
+  **Seventy-second run** (this run's briefing named the font-weight slice
+  above as its primary task, with a specific fallback instruction: fix a
+  `fmt`/clippy pair of issues an earlier verification pass had found,
+  then commit; the very first re-check this run performed found both
+  already clean — the seventy-first run's own commit, above, had already
+  fixed them before this run touched anything. Independently
+  re-confirmed rather than taken on faith: `cargo fmt --check`/`cargo
+  clippy --workspace --all-targets -- -D warnings` both clean against
+  the actual committed `3f59121`; `cargo test --workspace` **664 passed
+  / 0 failed** directly against that commit, against a freshly
+  independently re-verified **658 passed / 0 failed** at its parent
+  `2247d9b` (a disposable `git worktree`, not a carried-over number).
+  Real pixel evidence, independent of the seventy-first run's own: `xenon
+  render`'d `poi_alterman_security.pptx` slide 1 (title `b="1"`,
+  subtitle `i="1"`) at both `2247d9b` and `3f59121` — the *before* render
+  shows the old faux-bold stroke-dilation's own tell (tighter, more
+  crowded letterforms, tangibly heavier strokes with smaller counters);
+  the *after* render shows genuine Carlito Bold's own open, correctly-
+  proportioned type design. With nothing left to fix on that ticket, this
+  run picked up the Next list's own third-listed item instead — the typed
+  `Presentation` object-graph ticket's next incremental slice, continuing
+  the seventieth run's `master_order`/`notes_master_part` work): SPEC-01
+  Algorithm DM-A2 step 1 ("verify `Presentation.slide_ids` entries are
+  unique and each resolves to a `Slide`, else `broken-reference`
+  error-severity") lands as `xenon_core::presentation::validate_slide_ids`
+  — this crate still has no typed `Slide` entity (same scope boundary
+  `xenon_model::lift`'s own DM-A2-step-5 comment already documents for
+  steps 1-2), so "resolves to a Slide" here means the same `r:id` ->
+  real-slide-part resolution `slide_order` already performs, and this
+  function's whole job is to surface every anomaly as a
+  `xenon_model::diag::Diagnostic` rather than silently skip it the way
+  `slide_order` deliberately does to stay a practical render-ready list.
+  Two failure shapes: an `r:id` that doesn't resolve at all (no matching
+  rel row, or a rel row whose own target isn't a real package member)
+  reuses the existing `Diagnostic::BrokenReference` variant, an exact
+  field-shape fit; two `p:sldId` entries resolving to the *same* slide
+  part gets a new `Diagnostic::DuplicateSlideReference` variant instead
+  of reusing `BrokenReference` for that case too — DM-A2's own step-1
+  text bundles both failure modes under one "broken-reference
+  error-severity" outcome, but a duplicate's second entry has no
+  unresolvable "target as authored" to report, so forcing it into
+  `BrokenReference`'s own documented field shape would be a worse fit
+  than a small dedicated variant, the same `DuplicateId`/
+  `DuplicatePlaceholder` precedent already set for other DM-A1/DM-A2
+  anomalies (flagged here plainly as a judgment call, not asserted as
+  the only defensible reading). Proven both on two real, clean corpus
+  fixtures (`three-slides.pptx`, `minimal.pptx` — `validate_slide_ids`
+  returns empty) and a hand-built synthetic package (same in-test
+  ZIP-builder pattern `xenon-model`'s own `tests/rel_graph.rs` already
+  established for these edge cases, duplicated rather than shared across
+  crates) exercising all three anomaly shapes at once — a duplicate
+  target, a dangling rel row, and an `r:id` with no matching rel row at
+  all — each independently asserted present, with the first, cleanly-
+  resolving entry asserted *absent* from the diagnostic list. **Live
+  concurrency this run** (a new, genuinely disjoint instance from the
+  seventy-first run above): see `## In flight` below for the full
+  account — `xenon_core::render.rs`/`tests/render_e2e.rs` were found,
+  and stayed, actively growing for this run's entire duration; this
+  run's own two files (`xenon_model::diag.rs`, `xenon_core::
+  presentation.rs`) never overlap with them, verified in an isolated
+  `git worktree` at `HEAD` (`3f59121`) plus only this run's own diff
+  applied: `cargo fmt --check`/`clippy --workspace --all-targets -- -D
+  warnings` both clean, `cargo build --workspace` clean, **667 passed /
+  0 failed** (3 new tests over the 664 baseline, all in `presentation
+  .rs`'s own `tests` module).
+
 ## In flight
+- **Seventy-second run (this run) — a new, live, actively-growing
+  concurrent instance discovered mid-session in `xenon_core::render.rs`/
+  `tests/render_e2e.rs`, watched and deliberately left untouched for its
+  entire remaining duration**: this run's own briefing named the
+  font-weight fmt/clippy fixup as its primary task; the very first
+  `git log`/`git status` check found that work already committed
+  (`3f59121`, the seventy-first run's own commit above) with both named
+  issues already resolved — nothing left to fix there (see `## Status`
+  above for the independent re-verification this run did anyway rather
+  than taking that on faith). While re-running the full verification
+  suite and real-CLI pixel comparison for that already-committed work,
+  `git status` showed `crates/xenon-core/src/render.rs` newly modified —
+  a different instance, live, actively wiring `xenon_layout::fill` into
+  the real render pipeline (this file's own Next list's top item: greedy
+  first-fit line-wrapping for single-run paragraphs, `build_glyph_runs`/
+  `wrap_single_run_paragraph`/`resolve_run_style` in `render.rs`, plus a
+  matching `tests/render_e2e.rs` diff and a since-renamed/removed
+  untracked `tests/wrap_diag.rs` scratch file). Confirmed genuinely live
+  by repeated `sha256sum`/mtime polling over several minutes of this
+  run's own remaining work (both files' hashes changed across every
+  re-check, never stable for more than a couple of minutes at a stretch)
+  — not investigated further, not merged with, not built on: this run's
+  own work (`xenon_model::diag.rs`, `xenon_core::presentation.rs`, this
+  file) is entirely file-disjoint from both `render.rs` and
+  `render_e2e.rs`, so no reconciliation was needed, the same "leave a
+  genuinely disjoint live instance alone" precedent the sixty-sixth/
+  sixty-eighth/seventieth runs' own entries already established. A
+  second worktree this run did not create, `C:/Code/xenon-before-wrap`
+  (detached at `3f59121`), was found alongside the repo — almost
+  certainly that same live instance's own before/after comparison
+  artifact (mirroring the seventy-first run's own three-stray-worktree
+  finding above) — left exactly as found, not removed, since it isn't
+  this run's own resource to clean up. Not yet committed as of this
+  run's own end, so not yet independently verified end-to-end by
+  anyone; worth a look once it lands — should close out the Next list's
+  own long-standing "text renders as one overflowing line" gap.
 - **Seventy-first run (this run) — the font-weight slice the seventieth
   run above found live and correctly left alone, now finished by the
   same instance that started it**: vendored Carlito's own Bold/Italic/
@@ -3352,6 +3464,74 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-31 seventy-second run — verified the
+## font-weight work already self-resolved and landed; DM-A2 step 1
+## slide-id uniqueness/resolvability validation, SPEC-01 §"Algorithm
+## DM-A2")
+- This run's own briefing named a specific fallback task: fix a known
+  `cargo fmt --check` whitespace issue and a `clippy::doc_lazy_
+  continuation` lint in `fonts.rs`, then commit the font-weight work.
+  The first `git log`/`git status` check found `3f59121` already
+  committed (the seventy-first run's own commit, above) with both
+  issues already fixed — confirmed, not assumed: `cargo fmt --check`
+  and `cargo clippy --workspace --all-targets -- -D warnings` both ran
+  clean directly against that commit before this run changed anything.
+  Re-verified the commit's own claims independently rather than trusting
+  the message: `cargo test --workspace` **664 passed / 0 failed**
+  against `3f59121` itself (measured before any other concurrent edit
+  appeared in the working tree); a *fresh* disposable `git worktree` at
+  the parent commit `2247d9b` (not the number carried over from any
+  prior run's own report) gave **658 passed / 0 failed**, matching this
+  run's own briefing. Rendered `poi_alterman_security.pptx` slide 1
+  through the actual `xenon` CLI at both commits and visually compared:
+  the pre-change render shows the old faux-bold stroke-dilation's own
+  tell (denser, more crowded letterforms — e.g. "University Identity"
+  in the title nearly touching letter-to-letter — and a slightly
+  mechanical uniform slant on the italic subtitle); the post-change
+  render shows genuine Carlito Bold's own correctly-proportioned,
+  open-countered letterforms and real cursive-construction italic. With
+  nothing left to fix on that ticket, moved to the Next list's third
+  item instead (the render-pipeline `xenon_layout::fill` wiring — top of
+  Next — was found live under a different concurrent instance partway
+  through this run; see `## In flight` above).
+- **DM-A2 step 1** ("verify `Presentation.slide_ids` entries are unique
+  and each resolves to a `Slide`, else `broken-reference`
+  error-severity"): `xenon_core::presentation::validate_slide_ids`
+  (`crates/xenon-core/src/presentation.rs`) resolves every `p:sldIdLst/
+  p:sldId@r:id` through the officeDocument part's own rels (the same
+  step `slide_order` already takes) and reports every anomaly instead of
+  silently skipping it: an unresolvable `r:id` (no matching rel row, or a
+  rel row whose target isn't a real package member) reuses the existing
+  `xenon_model::diag::Diagnostic::BrokenReference` variant; two `p:sldId`
+  entries resolving to the *same* slide part get a new
+  `Diagnostic::DuplicateSlideReference` variant — DM-A2's own text
+  bundles both failure modes under one outcome, but `BrokenReference`'s
+  own documented `target` field ("verbatim as authored") has no honest
+  value to hold for an already-*resolved* duplicate, so a small dedicated
+  variant follows the `DuplicateId`/`DuplicatePlaceholder` precedent
+  instead — a flagged judgment call, not the only defensible reading.
+  Proven on two real, clean corpus fixtures (`three-slides.pptx`,
+  `minimal.pptx` — empty result) and one hand-built synthetic package
+  exercising all three anomaly shapes together (a duplicate target, a
+  dangling rel row, an `r:id` with no matching rel row at all), using the
+  same in-test ZIP-builder pattern `xenon-model`'s own `tests/
+  rel_graph.rs` already established for exactly these edge cases
+  (duplicated locally rather than shared across crates, same posture
+  `presentation_e2e.rs`'s own doc comment already explains for its own
+  helper duplication). Verified in an isolated `git worktree` at `HEAD`
+  (`3f59121`) plus only this run's own two-file diff applied (a live,
+  disjoint concurrent instance held `render.rs`/`render_e2e.rs` for this
+  run's entire remaining duration — see `## In flight`): `cargo fmt
+  --check`/`clippy --workspace --all-targets -- -D warnings` both clean,
+  `cargo build --workspace` clean, **667 passed / 0 failed** (664 + 3 new
+  tests, all in `presentation.rs`'s own `tests` module — no existing test
+  touched or renumbered).
+- Committed only this run's own two files (`crates/xenon-model/src/
+  diag.rs`, `crates/xenon-core/src/presentation.rs`) plus this doc —
+  `render.rs`/`render_e2e.rs`/the untracked scratch test file the other
+  instance was growing were left exactly as found in the shared working
+  tree, uncommitted, for that instance to finish on its own.
 
 ## Done (this iteration, 2026-07-31 seventy-first run — Carlito's
 ## remaining three static weights vendored and wired into the render

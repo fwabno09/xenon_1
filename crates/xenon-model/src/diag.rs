@@ -111,4 +111,29 @@ pub enum Diagnostic {
         /// The repeated `p:ph@idx` value, verbatim.
         idx: u32,
     },
+    /// SPEC-01 §"Algorithm DM-A2 — object-graph validation (post-lift)"
+    /// step 1: two (or more) `p:sldIdLst/p:sldId` entries resolve to the
+    /// *same* slide part — "entries are unique" is one half of that
+    /// step's compound check, and its own text bundles a failure of
+    /// either half under one "broken-reference error-severity" outcome.
+    /// A dedicated variant (not the existing [`Diagnostic::BrokenReference`])
+    /// is used here anyway, following the same precedent
+    /// [`Diagnostic::DuplicateId`]/[`Diagnostic::DuplicatePlaceholder`]
+    /// already set for other DM-A1/DM-A2 anomalies: this case is fully
+    /// *resolvable* (unlike `BrokenReference`'s dangling/unresolvable
+    /// shape, whose `target` field is documented as "the target string,
+    /// verbatim as authored" — a duplicate's second entry has no such
+    /// unauthored-target story to tell), so reusing that variant's field
+    /// shape for a different meaning would be a worse fit than a small
+    /// new one. First occurrence keeps no diagnostic (it is the one
+    /// that "won"); every later entry sharing its resolved part gets one.
+    DuplicateSlideReference {
+        /// The officeDocument part whose own `p:sldIdLst` carries the
+        /// duplicate (almost always `/ppt/presentation.xml`, but never
+        /// hardcoded — resolved via the rel graph like every other part
+        /// name in this crate).
+        office_document: String,
+        /// The slide part name more than one `p:sldId` entry resolves to.
+        part: String,
+    },
 }
