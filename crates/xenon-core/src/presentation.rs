@@ -186,16 +186,99 @@ pub fn slide_order(package: &Package, limits: &XmlLimits) -> Option<Vec<String>>
         // already resolved this by attribute *namespace family*, not a
         // literal-prefix heuristic, so `SlideIdRef::r_id` here is always
         // the right one when present at all.
-        let Some(rid) = entry.r_id.as_deref() else {
-            continue;
-        };
-        if let Some(edge) = package.rel_graph().edge(&office_doc_name, rid) {
-            if let Some(target) = edge.navigable_target() {
-                names.push(target.to_string());
-            }
+        if let Some(name) = entry
+            .r_id
+            .as_deref()
+            .and_then(|rid| resolve_rid_to_part_name(package, &office_doc_name, rid))
+        {
+            names.push(name);
         }
     }
     Some(names)
+}
+
+/// `r:id` -> real part name, over `office_doc_name`'s own relationship
+/// edges — the one resolution step [`slide_order`]/[`master_order`]/
+/// [`notes_master_part`] all share (INV-5: `xenon-model` mines the bare
+/// `r:id` reference and stops there; this is the imperative resolution
+/// step that lives in `xenon-core` instead, per this module's own
+/// top-of-file doc comment). `None` for an unresolvable, dangling,
+/// self-loop, or external edge — [`xenon_model::rels::RelEdge::
+/// navigable_target`]'s own doc comment names exactly which classes those
+/// are — as well as for an `r:id` with no matching edge at all.
+fn resolve_rid_to_part_name(package: &Package, office_doc_name: &str, rid: &str) -> Option<String> {
+    package
+        .rel_graph()
+        .edge(office_doc_name, rid)
+        .and_then(|edge| edge.navigable_target())
+        .map(str::to_string)
+}
+
+/// Slide **master** part names in `p:sldMasterIdLst` document order, each
+/// resolved to a real part name through the officeDocument part's own
+/// relationship edges — the exact [`slide_order`] recipe, applied to the
+/// master-id list instead of the slide-id list (SPEC-01
+/// `Presentation.masters`; `LiftedPresentation::master_ids` is the
+/// mined-copy precursor this function's own doc comment already named as
+/// "not yet wired to either" — this is that wiring, for masters).
+///
+/// Returns `None` under the same conditions [`slide_order`] does: the
+/// officeDocument part/rels can't be resolved, or `p:sldMasterIdLst` is
+/// structurally absent. An individual `p:sldMasterId` whose `r:id`
+/// doesn't resolve to a real part is skipped, not fabricated as a
+/// placeholder — same posture as [`slide_order`]'s own unresolvable-entry
+/// handling. Real ECMA decks author exactly one entry here in the
+/// overwhelming common case, but `p:sldMasterIdLst` structurally allows
+/// more than one (multi-master decks), so this returns every resolved
+/// entry in document order rather than assuming a singleton the way
+/// [`notes_master_part`] correctly does for its own, structurally
+/// single-entry list.
+#[must_use]
+pub fn master_order(package: &Package, limits: &XmlLimits) -> Option<Vec<String>> {
+    let (office_doc_name, tree) = office_document_tree(package, limits)?;
+    if !has_direct_child_named(tree, tree.root_index(), b"sldMasterIdLst") {
+        return None;
+    }
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let lifted = lift_presentation(tree, &office_doc_name, &mut diags)?;
+    let mut names = Vec::new();
+    for entry in &lifted.master_ids {
+        if let Some(name) = entry
+            .r_id
+            .as_deref()
+            .and_then(|rid| resolve_rid_to_part_name(package, &office_doc_name, rid))
+        {
+            names.push(name);
+        }
+    }
+    Some(names)
+}
+
+/// The presentation's single optional notes-master part name, resolved
+/// through the officeDocument part's own rels — the same [`slide_order`]/
+/// [`master_order`] recipe, singular: ECMA's `CT_NotesMasterIdList` allows
+/// at most one `p:notesMasterId` child, which is exactly why
+/// [`xenon_model::tree::LiftedPresentation::notes_master_id`] is an
+/// `Option<NotesMasterIdRef>` rather than a `Vec`, unlike `slide_ids`/
+/// `master_ids`.
+///
+/// `None` when the officeDocument part/rels can't be resolved,
+/// `p:notesMasterIdLst` is structurally absent, the list is present but
+/// empty (ECMA allows zero children), or the one child's `r:id` is
+/// missing/unresolvable — all four collapse to the same "no notes master"
+/// answer here, the same "don't fabricate, don't distinguish absence
+/// reasons a caller has no use for" posture [`slide_order`]'s own
+/// unresolvable-entry handling already takes.
+#[must_use]
+pub fn notes_master_part(package: &Package, limits: &XmlLimits) -> Option<String> {
+    let (office_doc_name, tree) = office_document_tree(package, limits)?;
+    if !has_direct_child_named(tree, tree.root_index(), b"notesMasterIdLst") {
+        return None;
+    }
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let lifted = lift_presentation(tree, &office_doc_name, &mut diags)?;
+    let rid = lifted.notes_master_id?.r_id?;
+    resolve_rid_to_part_name(package, &office_doc_name, &rid)
 }
 
 #[cfg(test)]
@@ -261,5 +344,64 @@ mod tests {
         let order = slide_order(&package, &XmlLimits::default()).expect("sldIdLst resolves");
         assert_eq!(order.len(), 1);
         assert!(order[0].ends_with("slide1.xml"), "order[0] = {}", order[0]);
+    }
+
+    #[test]
+    fn master_order_resolves_the_single_sldmasterid_on_three_slides_fixture() {
+        let bytes = fs::read(corpus_path("three-slides.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let masters =
+            master_order(&package, &XmlLimits::default()).expect("sldMasterIdLst resolves");
+        assert_eq!(
+            masters.len(),
+            1,
+            "three-slides.pptx has exactly one p:sldMasterId entry"
+        );
+        assert!(
+            masters[0].ends_with("slideMaster1.xml"),
+            "masters[0] = {}",
+            masters[0]
+        );
+        assert!(
+            package.part(&masters[0]).is_some(),
+            "resolved master part {} must actually exist in the package",
+            masters[0]
+        );
+    }
+
+    #[test]
+    fn master_order_resolves_on_a_second_independent_fixture_too() {
+        // Same "don't trust a single fixture's own numbering" discipline
+        // `slide_order`'s own two tests already follow.
+        let bytes = fs::read(corpus_path("minimal.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let masters =
+            master_order(&package, &XmlLimits::default()).expect("sldMasterIdLst resolves");
+        assert_eq!(masters.len(), 1);
+        assert!(
+            masters[0].ends_with("slideMaster1.xml"),
+            "masters[0] = {}",
+            masters[0]
+        );
+    }
+
+    #[test]
+    fn notes_master_part_is_none_when_notesmasteridlst_is_structurally_absent() {
+        // None of this repo's own `corpus/00_smoke` fixtures author a
+        // `p:notesMasterIdLst` at all (confirmed by inspecting each
+        // fixture's own `ppt/presentation.xml` while building this) --
+        // the real presence case is proven separately, on a real found
+        // file, by `crates/xenon-core/tests/presentation_e2e.rs` (kept in
+        // its own integration-test file, deliberately not appended to the
+        // pre-existing `render_e2e.rs`, to stay file-disjoint from a live
+        // concurrent instance's own in-flight edits to that file at the
+        // time this test was written -- see `docs/PROGRESS.md`'s own
+        // concurrency note).
+        let bytes = fs::read(corpus_path("three-slides.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        assert_eq!(notes_master_part(&package, &XmlLimits::default()), None);
     }
 }

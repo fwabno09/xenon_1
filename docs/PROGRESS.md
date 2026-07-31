@@ -2169,7 +2169,39 @@
   past the shape's own right edge — confirming this addition changed
   zero rendering behavior, exactly as expected for a genuinely unwired
   primitive, not silently assumed. See `## Next` below for the concrete
-  wiring shape a future run should pick up.
+  wiring shape a future run should pick up. **Seventieth run**: the
+  `master_ids`/`notes_master_id` half of `xenon_core::presentation` this
+  file's own doc comments named as "not yet wired to either" is now
+  wired — `master_order`/`notes_master_part` (the exact `slide_order`
+  `r:id` -> real-part-name resolution recipe, refactored through one
+  shared `resolve_rid_to_part_name` helper all three now call), proven on
+  the tracked `corpus/00_smoke` fixtures (all four author exactly one
+  `p:sldMasterId`, none author `p:notesMasterIdLst` at all — confirmed by
+  inspecting each fixture's own `ppt/presentation.xml` directly) and, for
+  the notes-master presence case no smoke fixture exercises, on a real
+  found file: `Test_Examples/pptx/lo_sd_cshapes.pptx`
+  (`crates/xenon-core/tests/presentation_e2e.rs`, a **new, separate**
+  integration-test file — see this run's own concurrency note below for
+  why it was not appended to the pre-existing `render_e2e.rs`), hand-
+  verified against the raw XML/rels before writing the test
+  (`rId1` -> `ppt/slideMasters/slideMaster1.xml`, `rId3` ->
+  `ppt/notesMasters/notesMaster1.xml`, both real parts). This is a first,
+  narrow slice of the "typed `Presentation`/`Slide` object graph"
+  Next-list item — real cross-reference *resolution*, still no
+  `ObjectId`s/`Slide` entities/DM-A2 validation pass; that larger ticket
+  remains open. Built and verified in an **isolated `git worktree`**
+  checked out at this run's own starting `HEAD` (`7ad0b9f`), not the
+  shared main working tree — see the concurrency note below for why —
+  then ported (two files only: `presentation.rs`,
+  `tests/presentation_e2e.rs`) and committed from the main tree.
+  `cargo test -p xenon-core`/`cargo test --workspace` (both run inside
+  that isolated worktree): **658 passed / 0 failed**, up from an
+  independently re-verified **654 passed / 0 failed** baseline at
+  unchanged `HEAD` (`7ad0b9f`, itself independently confirmed via a
+  *separate*, already-removed baseline worktree — see the concurrency
+  note) — 4 new tests (3 unit tests in `presentation.rs`'s own `tests`
+  module, 1 real-file integration test). `fmt`/`clippy --all-targets -D
+  warnings` both clean in the isolated worktree.
 
 ## Next (in order)
 - **Wire `xenon_layout::fill` into the real render pipeline** (this
@@ -2190,7 +2222,13 @@
 - The typed `Presentation`/`Slide` object graph in `xenon-model` —
   today's `LiftedPresentation` mines only `sldSz`/`sldIdLst`/
   `sldMasterIdLst`/`notesMasterIdLst`; no typed slide/layout/master
-  cross-reference graph exists yet.
+  cross-reference graph exists yet. **Seventieth run** landed the
+  `r:id` -> real-part-name *resolution* half for masters/notes-masters
+  (`xenon_core::presentation::{master_order,notes_master_part}`, see this
+  run's own Status entry) — still no `ObjectId`s, no `Slide`/`MasterId`/
+  `NotesMasterId` object-graph *entities*, no `theme_by_master` map, no
+  DM-A2 validation pass; the larger ticket this bullet names remains
+  open, this was one narrow slice of it.
 - Arena-backed `ShapeTree` (DM-REQ-20 components (a)/(b) — `ModelIndex`'s
   id-lookup (component (c)) and its own paragraph/run extension already
   landed; the arena/slotmap storage itself has not).
@@ -2199,7 +2237,11 @@
   typeface name (`xenon_layout::shape::resolve_font_bytes_stub` is still
   a stub, unconditionally `None`); the Carlito authorization settled
   *bundling one font*, not arbitrary typeface resolution/substitution
-  ranking (LR-REQ-28/29), which remains open.
+  ranking (LR-REQ-28/29), which remains open. **A live concurrent
+  instance was found actively working on the closely-related "which
+  weight of the one bundled family" axis at the start of the seventieth
+  run** — see that run's own concurrency note; this bullet's own "which
+  font *family*" axis is a distinct, still fully open question.
 - BiDi visual reordering per line + vertical stacking/line-height
   (LR-A3 step 5's own remaining clauses, needs real font ascent/
   descent/lineGap metrics) and step 7 tab stops — natural continuations
@@ -2240,6 +2282,74 @@
   landing, neither found a real defect.
 
 ## In flight
+- **Seventieth run — a live, actively-growing concurrent instance in the
+  font-weight/glyph-rendering area, watched and deliberately left
+  untouched for its entire duration, not merely assumed idle**: this
+  run's own briefing named a specific, already-uncommitted state to
+  verify (new `crates/xenon-core/assets/fonts/carlito/{Bold,BoldItalic,
+  Italic}.ttf` + edits to `fonts.rs`/`render.rs`/`text.rs`/
+  `tests/render_e2e.rs`). At this run's own first `git status`, that
+  state was real but **partially staged inconsistently** (some files
+  staged, some not — a `git add` clearly interrupted mid-sequence) and
+  contained a genuine, concrete defect: `xenon_core::fonts::carlito_face`
+  (the new bold/italic weight-selector, with its own passing unit tests)
+  was `grep`-confirmed **unused everywhere else in the workspace** — no
+  caller in `render.rs`/`text.rs`/`xenon-raster` selected a real weight
+  file; every run still shaped/painted against `CARLITO_REGULAR` alone
+  with the pre-existing faux-bold/italic transforms unconditionally
+  applied, directly contradicting that function's own doc comment
+  ("callers... no longer need to... for Carlito text"). Its own cited
+  `docs/decisions/font-intake-002-carlito-weights.md` also did not exist
+  yet. This matched neither of this run's own two checklist branches
+  ("committed" or "verified-sound") — while still deciding how to treat
+  it, **the working tree changed again, live, mid-session**: a second
+  `git status` (run to size the fix) showed the earlier-staged
+  `text.rs`/`render.rs` (normAutofit — a genuinely separate feature,
+  already fully described in this file's own Status entry above as
+  "sixty-ninth run" despite never having been committed) had themselves
+  disappeared from the diff, and `crates/xenon-raster/src/{backend,
+  render}.rs` had newly appeared, **mid-edit and transiently
+  build-broken** (`cargo test --workspace` failed with 16
+  `missing field 'font_bytes' in initializer of 'GlyphRunPaint'` errors —
+  a `font_bytes` field clearly mid-introduction). Re-checking moments
+  later: `git log` showed a **new commit, `7ad0b9f`** ("core: apply
+  a:normAutofit's cached fontScale to shrink oversized text") had landed
+  — the concurrent instance had committed the normAutofit work already
+  described in this file and moved on to actually wiring
+  `carlito_face`/`font_bytes` into the real raster pipeline, closing
+  exactly the gap this run's own verification had just found. File
+  mtimes (`crates/xenon-raster/src/render.rs` modified at the same wall-
+  clock second as a `date` check run immediately after) confirmed this
+  was genuinely live, not a stale leftover, without needing the
+  sixty-eighth run's own hash-polling method. **Per this run's own
+  briefing's explicit instruction ("if this work is still live/growing,
+  leave it alone and pick something else") and the sixty-eighth/sixty-
+  fifth runs' own precedent for a genuinely disjoint live instance**:
+  `fonts.rs`, `render.rs`/`text.rs` (`xenon-core`), `backend.rs`/
+  `render.rs` (`xenon-raster`), `specs/assets.lock`, the three new
+  `.ttf` files, and the new `font-intake-002-carlito-weights.md` were
+  left **exactly as found**, uncommitted, for that instance to finish
+  and commit on its own — this run staged and committed only its own,
+  file-disjoint work (`crates/xenon-core/src/presentation.rs`,
+  `crates/xenon-core/tests/presentation_e2e.rs`, this file). Two
+  isolated `git worktree`s (`git worktree add <path> HEAD`, removed with
+  `git worktree remove` when done) were used instead of `git stash`
+  (blocked by this session's own tool-permission classifier on every
+  attempted invocation, message-content-independent) to (a) get a clean,
+  independently-verified **654 passed / 0 failed** baseline at `HEAD`
+  (`7ad0b9f`) unaffected by the live instance's mid-edit breakage in the
+  shared working tree, and (b) develop/build/test this run's own
+  `presentation.rs` slice in isolation, immune to that same transient
+  breakage, before porting only the two finished files back into the
+  main tree and committing normally there. **A human should still be
+  told, briefly**: real `Carlito-Bold.ttf`/`Carlito-Italic.ttf`/
+  `Carlito-BoldItalic.ttf` files now exist on disk (same OFL-1.1
+  source/family as the already-approved Regular weight — this reads as
+  a font-family-completion, not a new font-authorization event) and a
+  live instance appears to be actively wiring real per-weight rendering
+  around them; not yet committed as of this run's own end, so not yet
+  independently verified end-to-end by anyone — worth a quick look once
+  it lands.
 - **Sixty-eighth run — a live, non-colliding concurrent instance
   discovered late, right before this run's own commit, still actively
   growing at the moment this run committed around it**: `git log`/
@@ -3161,6 +3271,97 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-31 seventieth run — font-weight
+## concurrency verification/reconciliation, then a first typed-
+## Presentation-graph slice: xenon_core::presentation::{master_order,
+## notes_master_part}, SPEC-01 Presentation.masters/.notes_masters)
+- **Primary task: verify a briefed-as-uncommitted concurrent font-weight
+  slice before treating it as settled.** Found it genuinely incomplete
+  and, separately, genuinely still live/growing mid-session — see this
+  run's own `## In flight` entry above for the full account (partial
+  `git add` staging found at start; `carlito_face` confirmed unused via
+  `grep` anywhere outside `fonts.rs`'s own tests; its cited
+  `font-intake-002-carlito-weights.md` didn't exist yet; the working tree
+  then visibly changed live, a new commit (`7ad0b9f`, the normAutofit
+  work) appeared mid-session, and `xenon-raster`'s `backend.rs`/
+  `render.rs` began a transiently build-broken `font_bytes`-field
+  addition). Per the briefing's own explicit instruction, left every
+  file of that slice exactly as found, uncommitted, for that instance to
+  finish. **Nothing about the font files/weight-selection code is
+  committed by this run** — no new commit hash to cite for that part;
+  see the `## Blockers`/`## In flight` entries above for what a future
+  run or human should check once it lands.
+- **Follow-up work, done in a `git worktree` isolated from that live
+  instance's shared-tree breakage** (`git stash` was attempted first and
+  blocked by this session's own tool-permission classifier on every
+  invocation tried, message-content-independent — worktrees were the
+  working non-destructive alternative): `xenon_core::presentation` gains
+  `master_order`/`notes_master_part`, resolving `p:sldMasterIdLst`/
+  `p:notesMasterIdLst`'s own `r:id` references to real part names through
+  the officeDocument part's rel graph — the exact `slide_order` recipe
+  this module's own doc comment already named as owed to "`master_ids`/
+  `notes_master_id` too, not yet wired to either", now factored through
+  one shared `resolve_rid_to_part_name` helper all three functions call
+  (a small, safe refactor of `slide_order` itself along the way, not just
+  additive new code). `LiftedPresentation`'s own INV-5 posture ("the
+  model never resolves") is respected exactly as `slide_order` already
+  established: the resolution step lives here in `xenon-core`, not
+  pushed down into `xenon-model`.
+- Unit tests (`crates/xenon-core/src/presentation.rs`'s own `tests`
+  module) against the tracked, always-available `corpus/00_smoke`
+  fixtures: all four smoke fixtures author exactly one `p:sldMasterId`
+  and *none* author `p:notesMasterIdLst` at all (confirmed by directly
+  inspecting each fixture's raw `ppt/presentation.xml` via `unzip -p`
+  before writing any assertion) — `master_order_resolves_the_single_
+  sldmasterid_on_three_slides_fixture`, `..._on_a_second_independent_
+  fixture_too` (three-slides.pptx and minimal.pptx, both resolving to
+  `slideMaster1.xml`, package-membership-checked, not just string-
+  matched), and `notes_master_part_is_none_when_notesmasteridlst_is_
+  structurally_absent`.
+- Real-file coverage for the notes-master **presence** case (no smoke
+  fixture has one): a **new**, separate integration-test file,
+  `crates/xenon-core/tests/presentation_e2e.rs` — deliberately not
+  appended to the pre-existing `render_e2e.rs`, which the live concurrent
+  instance held an in-flight diff to at the time this was written (see
+  this run's own `## In flight` entry); same hermetic `Test_Examples`-
+  absent skip posture `render_e2e.rs` itself established (twenty-seventh
+  run), reimplemented locally in the new file rather than shared, since
+  two independent Cargo integration-test binaries can't share source
+  without a `tests/common/mod.rs` touching the file being avoided.
+  `Test_Examples/pptx/lo_sd_cshapes.pptx` (a real LibreOffice-produced
+  deck) authors both lists; hand-verified directly against its raw
+  `ppt/presentation.xml`/`ppt/_rels/presentation.xml.rels` before writing
+  the test: `rId1` -> `ppt/slideMasters/slideMaster1.xml`, `rId3` ->
+  `ppt/notesMasters/notesMaster1.xml`, both real parts confirmed present
+  in the package by the test itself
+  (`real_world_lo_sd_cshapes_resolves_both_master_and_notes_master_parts`),
+  independently re-run with the fixture copied into the isolated
+  worktree to confirm it actually exercises the real-file path (no
+  `SKIPPED: ...` line printed) rather than silently passing via skip.
+- **Baseline, independently re-verified, method stated**: a `git
+  worktree add <path> HEAD` clean checkout at this run's own starting
+  `HEAD` (`7ad0b9f`) — unaffected by the live instance's own uncommitted,
+  transiently-broken edits sitting in the shared main working tree —
+  gave **654 passed / 0 failed** (`cargo build`/`fmt --check`/`clippy
+  --all-targets -D warnings` all clean too), matching the standing
+  context's own carried-over "650 passed/0 failed at 359e783" plus the
+  4 tests `7ad0b9f`'s own normAutofit work added (3 unit + 1 e2e) exactly
+  — removed via `git worktree remove` once measured.
+- **After this run's own two-file addition, in a second isolated
+  worktree**: `cargo test --workspace` = **658 passed / 0 failed** (4 new
+  tests: 3 `presentation.rs` unit tests + 1 `presentation_e2e.rs`
+  integration test) — `cargo fmt --check`/`cargo clippy --workspace
+  --all-targets -- -D warnings` both clean in that same worktree. The two
+  finished files (`crates/xenon-core/src/presentation.rs`,
+  `crates/xenon-core/tests/presentation_e2e.rs`) were then copied into
+  the main tree and committed there via plain `git add <the two paths>`
+  (not `-A`/`-a`), leaving every file of the live instance's own
+  font-weight slice completely untouched.
+- REQ: SPEC-01 §4 `Presentation.masters`/`Presentation.notes_masters`
+  (the mined-reference precursor `LiftedPresentation::master_ids`/
+  `::notes_master_id` already covered; this run resolves them), INV-5
+  (resolution stays in `xenon-core`, not pushed into `xenon-model`).
 
 ## Done (this iteration, 2026-07-31 sixty-ninth run — a:normAutofit's
 ## cached @fontScale now shrinks oversized run text, SPEC-04 LR-A3,
@@ -11353,6 +11554,23 @@ real-file-proven, via the CLI render above.
    B.1 amendment.
 
 ## Blockers / flags for humans
+- **NEWEST, 2026-07-31 seventieth run — informational, not blocking:
+  three new real font files exist on disk, not yet committed as of this
+  run's own end.** `crates/xenon-core/assets/fonts/carlito/{Carlito-
+  Bold.ttf,Carlito-Italic.ttf,Carlito-BoldItalic.ttf}` — the other three
+  static weights of the Carlito family whose Regular weight the entry
+  below already resolved authorization for. Read as a font-family-
+  *completion* (same family, same OFL-1.1 source, same already-settled
+  authorization) rather than a new font-authorization event, so this run
+  did not re-block on it or re-ask the authorization question — but a
+  human has not yet looked at these three specific files, so flagging
+  briefly per this loop's own standing disclosure norm. A live concurrent
+  instance appears to be actively wiring real per-weight bold/italic
+  rendering around them (`xenon_core::fonts::carlito_face`, a new
+  `docs/decisions/font-intake-002-carlito-weights.md`); none of it was
+  committed as of this run's own end (see this run's own `## In flight`
+  entry above for the full account), so there is nothing yet to review
+  end-to-end — worth a quick look once a commit lands.
 - **RESOLVED, 2026-07-29, outside the loop — the Carlito font-bundling/
   glyph-rendering authorization question below (fifty-seventh through
   sixtieth runs' entries) is now settled. Record it this way because
