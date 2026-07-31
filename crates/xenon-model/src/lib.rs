@@ -18,11 +18,21 @@
 //! DM-REQ-20 still is not attempted ((a) reserve-by-estimate, (b)
 //! per-slide materialize/release, both needing genuinely arena-backed
 //! tree storage this crate still does not have).
+//!
+//! `emit` + `edit` are the engine's first-ever write path: `emit` is the
+//! path-splice re-emit primitive (one run's `a:rPr` rebuilt, every other
+//! byte of the part unchanged); `edit::set_run_color_and_reserialize` is
+//! the standalone, explicitly-first-slice function that proves the whole
+//! "mutate a value, then re-save a valid .pptx" loop against real bytes —
+//! see that module's own doc comment for exactly how narrow this is and
+//! what SPEC-07's real transactional writer still needs beyond it.
 #![forbid(unsafe_code)]
 
 pub mod capture;
 pub mod content_types;
 pub mod diag;
+pub mod edit;
+pub mod emit;
 pub mod index;
 pub mod lift;
 pub mod object_id;

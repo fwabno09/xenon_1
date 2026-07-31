@@ -533,6 +533,44 @@ pub struct RunProps {
     pub at: ChildRef,
 }
 
+impl RunProps {
+    /// **First-slice mutation primitive** (not part of SPEC-07's frozen
+    /// `apply_transaction` op set — see [`crate::edit::set_run_color_and_reserialize`]'s
+    /// own doc comment for the full scope statement of the standalone
+    /// "mutate a value, then re-save" proof this method exists to serve).
+    ///
+    /// Sets this run's `a:solidFill/a:srgbClr@val` to the given RGB
+    /// triple. Deliberately takes real `r`/`g`/`b: u8` channels rather
+    /// than a pre-formatted hex string: every one of the 16.7M possible
+    /// `(r, g, b)` combinations is representable this way, and there is
+    /// no separate "is this valid hex" validation step to get wrong or
+    /// accidentally skip — invalid input is unrepresentable by
+    /// construction, the disciplined shape REL-REQ-5 asks for.
+    ///
+    /// When this run already had a color ([`RunProps::color`] was
+    /// `Some`), that [`ColorSpec::at`] provenance is reused — the new
+    /// value re-emits at the exact same position among `a:rPr`'s typed
+    /// children. When it was `None`, `at` is filled with this
+    /// `RunProps`'s own [`ChildRef`] purely so the field has a
+    /// well-defined value: it is **not** meaningful placement provenance
+    /// for a child that was never actually captured at any position (it
+    /// didn't exist to be captured). Callers doing real re-emission
+    /// (like [`crate::edit::set_run_color_and_reserialize`]) must record
+    /// "did this run have a color before calling this method" themselves,
+    /// separately, before calling it — that fact is what decides where a
+    /// freshly-inserted `a:solidFill` belongs among `a:rPr`'s other typed
+    /// children, and this method has no way to hand it back out after
+    /// the fact.
+    pub fn set_solid_fill_rgb(&mut self, r: u8, g: u8, b: u8) {
+        let hex = format!("{r:02X}{g:02X}{b:02X}");
+        let at = self.color.as_ref().map_or(self.at, |c| c.at);
+        self.color = Some(ColorSpec {
+            value: ColorValue::Srgb(hex),
+            at,
+        });
+    }
+}
+
 /// One run (`a:r` / `a:br` / `a:fld`). Run properties (`a:rPr`) are
 /// typed for their scalar-attribute subset ([`RunProps`], SPEC-01 §16);
 /// `a:rPr`'s font-family/color/hyperlink children stay in `RunProps`'s

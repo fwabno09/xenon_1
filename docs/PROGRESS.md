@@ -2491,8 +2491,103 @@
   before landing). `cargo test --workspace`/`clippy --all-targets -- -D
   warnings`/`fmt --check` all clean.
 
+  **Seventy-fourth run: the engine's first-ever "mutate a value, then
+  re-save a valid `.pptx`" capability lands** — user explicitly chose
+  this, the biggest of three offered options, over a narrower RGB-
+  rendering-completeness check, specifically asking to be able to
+  change a text run's color to any RGB value and have it actually
+  persist to the saved file, not just render. Scoped narrowly and
+  deliberately kept OUTSIDE SPEC-07's frozen `Engine`/`apply_
+  transaction` surface (that op set has no color op yet, and adding one
+  there needs a spec-registry amendment plus `ChangeSet`/loss-detector
+  updates — out of scope for proving the primitive itself works):
+  `xenon_model::tree::RunProps::set_solid_fill_rgb(r, g, b)` (real
+  `u8` RGB ergonomics — every one of the 16.7M values 0-255-per-channel
+  is valid by construction, no separate hex-validation logic needed)
+  plus a new `xenon_model::edit::set_run_color_and_reserialize(pptx_
+  bytes, part_name, shape_id, paragraph_index, run_index, rgb) ->
+  Result<Vec<u8>, EditError>`, a standalone orchestrator whose own doc
+  comment names exactly what SPEC-07's real transactional API still
+  needs beyond this (handles, the frozen op set, atomicity/undo, the
+  loss detector) — honestly scoped, not overclaimed as "the write API."
+  Built as a **surgical single-path byte splice**, not a generic
+  recursive writer for every model type (which would have meant
+  building a full serializer for `ShapeTree`/`SpPr`/`TextBody`/
+  `Paragraph`/… before touching even one color) — a new `xenon_model::
+  emit` module walks only the one ancestor path from a part's own root
+  down to the edited run's `a:rPr`/`a:solidFill`, reusing the already-
+  shipped `xenon_xml::emit::RawTypedChild` (verbatim original bytes,
+  re-using each level's own already-captured `ChildRef`/`UnknownBag`
+  from `lift_part` rather than re-deriving them) for every sibling at
+  every level that isn't on that path — every other part in the
+  package is raw-copied unchanged at the ZIP-member level (untouched
+  compressed bytes/method/CRC32, not decompress-then-recompress).
+  `xenon_opc::writer` gained its first Deflate-compression
+  (`miniz_oxide::deflate::compress_to_vec`, level 6) and its first
+  production CRC-32/IEEE implementation (independently verified against
+  the textbook `"123456789" -> 0xCBF43926` vector), so the one dirty
+  part can be freshly compressed while everything else streams through
+  unchanged. **Real end-to-end proof, not just "the bytes parse"**: a
+  real found file (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's
+  "Content Placeholder 4", a self-closing `<a:rPr .../>` with no color
+  authored at all) had one run's color set to RGB `(37, 149, 221)`,
+  re-saved, and the result independently proven two ways — reopened
+  through the engine's own real read path (`Package::open` + `lift_
+  part`) resolving exactly that RGB value, and rendered through the
+  real, completely unmodified `render_slide_png_with_theme` (the raster
+  entry point itself has zero special-casing for edited files) with
+  decoded pixels matching the new color present where none existed
+  before. **A real, high-severity bug was found by adversarial review
+  and fixed before landing**: every edit unconditionally dropped the
+  part's own XML declaration (`<?xml version="1.0" encoding="UTF-8"
+  standalone="yes"?>`) — `RawTree::top_level` tracks the declaration as
+  a document-level sibling of the root element, never captured into
+  `LiftedPart` at all (capture only walks the root *element's* own
+  children), so it silently vanished on every re-emit; confirmed by the
+  reviewer via direct byte extraction/comparison on the real fixture
+  above, and a real SPEC-03 IO-REQ-7 ("declaration as read") conformance
+  violation, not a cosmetic one — no earlier test caught it because a
+  declaration-less part still parses fine. Fixed by slicing the
+  original part's own bytes around the root element's own span (prolog
+  before, any epilog after) rather than rebuilding purely from the root
+  outward; two new regression tests pin it directly (byte-for-byte
+  declaration comparison on the real fixture and a synthetic one) and a
+  second, separately-flagged test-coverage gap (inserting a fresh
+  `a:solidFill` correctly ordered before a run's own pre-existing
+  `a:latin`/`a:cs` siblings, not just into a bare `a:rPr`) also got a
+  new, real test. `cargo test --workspace`/`clippy --all-targets -- -D
+  warnings`/`fmt --check` all clean. Adversarially reviewed by two
+  independent agents given the stakes (this sets the pattern every
+  future edit feature follows): one on byte-exact fidelity (found the
+  XML-declaration bug with real evidence, confirmed CRC32/Deflate
+  correctness against an independent reference implementation and a
+  real `unzip -t` pass, confirmed lossless RGB round-tripping); one on
+  independent end-to-end proof (used a *different* real fixture and a
+  *different* color/edit path than the implementer's own test, verified
+  the saved output with `unzip -t` *and* Python's own unrelated
+  `zipfile` module confirming 67/68 members byte-identical, confirmed
+  the enforced crate-layering rules still pass, confirmed no dead code/
+  debug artifacts). Both real findings were fixed before this run's own
+  commit.
+
 ## In flight
-- **Seventy-third run (this run) — the font-weight-area work the
+- **Seventy-fourth run (this run) — the engine's first-ever write
+  capability, landed alongside two other independent, unrelated
+  in-flight instances the whole time**: see `## Status` above for the
+  full technical account. This run's own files
+  (`xenon-model/src/{edit.rs,emit.rs,tree.rs,lib.rs}`,
+  `xenon-opc/src/writer.rs`, three new test files) never overlapped
+  either of the two other concurrently-active instances observed
+  during this run's own session — one doing DM-A2 presentation-graph
+  work in `xenon_core::presentation.rs`/`xenon_model::diag.rs`, the
+  other independently landing the greedy-fill line-wrapping feature
+  directly above in `xenon_core::render.rs`/`text.rs` (which grew to
+  600+ diff lines and gained `render_slide_png_with_theme` mid-session
+  — the exact function this run's own real-file test depends on, still
+  zero actual conflict since neither run ever wrote to the other's
+  files) — confirmed repeatedly via `git status`/`git diff --stat`
+  throughout, not just checked once at the start.
+- **Seventy-third run — the font-weight-area work the
   seventy-second run above found live and correctly left alone, now
   finished**: wired `xenon-layout::fill`'s greedy-fill primitive into
   rendering for single-run, left-aligned overflowing paragraphs — see
@@ -3546,6 +3641,145 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-31 seventy-fourth run — the engine's
+## first-ever "mutate then re-save" capability: set one text run's
+## color to any RGB value and persist it to the saved .pptx, SPEC-03
+## IO-REQ-6/7, App K B.5/B.47)
+- User was offered a scope-clarifying question (RGB rendering-
+  completeness check vs. a real first write capability) and explicitly
+  chose the bigger, architecturally novel option — the engine's first
+  ever departure from pure read/render, deliberately treated with more
+  design care up front than a typical feature (a dedicated research
+  pass reading every relevant write-side primitive — `emit_children`/
+  `TypedChild`/`RawTypedChild`, `capture_children`, `Package`/`Part`,
+  `write_zip`/`RawMember`, and SPEC-07's own frozen-surface direction —
+  before any code was written, specifically to avoid painting the
+  first edit feature into an architectural corner).
+- Key design decision, made deliberately rather than defaulted into: a
+  **surgical single-path byte splice** (real new logic only along the
+  one ancestor path from a part's own root to the edited element,
+  `RawTypedChild`-wrapped verbatim original bytes for every sibling at
+  every other level) instead of a generic recursive writer for every
+  typed struct in `xenon-model::tree` (`ShapeTree`/`SpPr`/`TextBody`/
+  `Paragraph`/…, which IO-REQ-7's literal "re-emitted in full" wording
+  might suggest is needed) — the surgical approach is fully sanctioned
+  by `RawTypedChild`'s own already-documented purpose, requires far
+  less new code, and doesn't invent a new abstraction the first slice
+  would have to guess the right shape of.
+- Kept deliberately OUTSIDE SPEC-07's frozen `Engine`/`apply_
+  transaction` surface — that op set (`set_run_text`/
+  `set_shape_transform`/`reset_all`) has no color op yet, and adding
+  one there needs a spec-registry amendment plus `ChangeSet`/loss-
+  detector updates neither necessary nor sufficient to prove the
+  underlying primitive works. A standalone `xenon_model::edit::
+  set_run_color_and_reserialize` instead, whose own doc comment
+  explicitly names everything SPEC-07's real API still needs beyond
+  this (handles, the frozen op set, atomicity/undo, the loss detector).
+- New: `RunProps::set_solid_fill_rgb(r: u8, g: u8, b: u8)` (real RGB
+  ergonomics — invalid input is unrepresentable by construction, no
+  separate validation needed); `xenon_model::emit::emit_edited_part`
+  (the path-splice module, reusing each level's already-captured
+  `ChildRef`/`UnknownBag` from `lift_part` itself rather than
+  re-deriving them, a deliberate simplification over the original
+  research's own suggested "re-run `capture_children`" approach);
+  `xenon_opc::writer::compress_member` (the writer's first Deflate
+  compression, `miniz_oxide::deflate::compress_to_vec` level 6, and
+  first production CRC-32/IEEE implementation, independently verified
+  against the textbook `"123456789" -> 0xCBF43926` vector). Every part
+  other than the one being edited streams through as a true ZIP-member
+  raw copy (untouched compressed bytes/method/CRC32 via `xenon_opc::
+  container::read_member_raw_bytes`) — not decompress-then-recompress,
+  which the original plan's own wording could have been misread to
+  mean, and which would have risked non-identical bytes even for
+  untouched content, violating this project's own IO-REQ-6/7 "clean
+  parts stream back raw bytes" rule.
+- **Real end-to-end proof, the strongest available**: a real found file
+  (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's "Content Placeholder
+  4", a self-closing `<a:rPr .../>` with no color at all authored) had
+  one run's color set to RGB `(37, 149, 221)`, re-saved, then proven
+  two ways — reopened through the engine's own real read path
+  (`Package::open` + `lift_part`) resolving exactly that RGB value with
+  the run's own text unchanged, and rendered through the real,
+  completely unmodified `render_slide_png_with_theme` (zero special-
+  casing for edited input) with decoded pixels matching the new color
+  present exactly where none existed before.
+- **A real, high-severity bug found by adversarial review and fixed
+  before landing**: every edit unconditionally dropped the part's own
+  XML declaration (`<?xml version="1.0" encoding="UTF-8"
+  standalone="yes"?>`) — `RawTree::top_level` tracks the declaration as
+  a document-level sibling of the root element, never captured into
+  `LiftedPart` at all (capture only walks the root *element's* own
+  children, not its document-level siblings), so it silently vanished
+  on every re-emit. Confirmed directly by the reviewer via byte
+  extraction/comparison on the real fixture above — a genuine SPEC-03
+  IO-REQ-7 ("declaration as read") conformance violation, not
+  cosmetic, and one no earlier test caught because a declaration-less
+  part still parses fine (the bug hid in plain sight from every
+  "does it still open/render correctly" check). Fixed by slicing the
+  original part's own bytes around the root element's own span (real
+  prolog bytes prepended, any real epilog appended) rather than
+  rebuilding purely from the root element outward; two new regression
+  tests pin this directly, one against the real fixture itself
+  (`round_trip_preserves_the_parts_own_xml_declaration_byte_for_byte`
+  in `xenon-core`, plus a synthetic sibling in `xenon-model`'s own
+  `tests/edit.rs`).
+- A second, separately-flagged real test-coverage gap also got a new
+  test before landing: inserting a fresh `a:solidFill` when a run's own
+  `a:rPr` already has *other* typed siblings (`a:latin`/`a:cs`) —
+  exactly the schema-ordering-sensitive case `emit_run_props`'s own doc
+  comment singles out, previously only exercised against a bare/self-
+  closing `a:rPr` — now proven correct via the engine's own real read
+  path, confirming both the new color and the untouched typeface names
+  survive the splice.
+- `cargo test -p xenon-model` (114+ passed, incl. 9 in the dedicated
+  `tests/edit.rs`, 2 of them the new regression tests above),
+  `-p xenon-opc` (35+ passed, incl. 5 new `compress_member` tests
+  cross-checked against an independent CRC32 reference implementation
+  and a real inflate round-trip), `-p xenon-core` (all green, incl. the
+  real-file `edit_e2e.rs` test). `cargo test --workspace`/`clippy
+  --workspace --all-targets -- -D warnings`/`fmt --check` all clean.
+  Independent structural validation beyond Xenon's own reader: `unzip
+  -t` reports zero errors on the saved output, and Python's own
+  unrelated `zipfile` module confirms 67 of 68 real-file members
+  byte-identical (only the one edited part differs, same compression
+  method, different CRC/size as expected).
+- Adversarially reviewed by two independent agents, deliberately more
+  thoroughly than a typical feature given the stakes (this sets the
+  pattern every future edit feature follows): one on byte-exact
+  fidelity — found and reported the XML-declaration bug with real
+  extracted-byte evidence, independently re-verified CRC32/Deflate
+  correctness, traced the ancestor-path splice logic by hand against
+  `emit_children`'s own ordinal-assignment rule, confirmed lossless
+  `u8 -> hex -> ColorValue::Srgb -> pixel` round-tripping; one on
+  independent end-to-end proof and architecture fit — used a
+  *different* real fixture (`lo_sd_group.pptx`) and a *different*
+  edit (replacing an already-authored color, not inserting a fresh
+  one) than the implementer's own test, independently rendered and
+  pixel-diffed the result (3,070 of 691,200 pixels changed, tightly
+  bounded to the one edited line), confirmed the enforced crate-
+  layering rules (`layer_check.rs`) still pass, confirmed the new
+  code's own doc comments honestly scope this as a first-slice proof
+  rather than overclaiming it as SPEC-07's real API, and found no dead
+  code or debug artifacts. Both real findings (the XML-declaration bug;
+  the missing typed-siblings test) were fixed before this run's own
+  commit.
+- Honestly documented, not fixed this run: shape lookup is scoped to
+  top-level shapes only (no `p:grpSp` recursion — a run inside a
+  group returns a clean `EditError::ShapeNotFound`, not a silent wrong
+  answer); a run with no `a:rPr` at all (not just no color) is out of
+  scope (`EditError::RunHasNoProperties`); a freshly-inserted
+  `a:solidFill` is guaranteed correctly ordered only relative to
+  `a:rPr`'s other *typed* siblings, not against untyped bag content
+  (e.g. an `AtStart`-anchored `a:effectLst`) whose true schema position
+  might be later — a structural property of `emit_children`'s own
+  anchor model, disclosed in `emit.rs`'s own module doc, not
+  encountered by any shipped test.
+- REQ: SPEC-03 IO-REQ-6/7 (part-granularity dirty/clean, declaration-
+  as-read canonical form), App K B.5/B.47 (the two-stream anchor merge
+  this run's own splice module builds directly on), SPEC-07 (the real
+  transactional API this proves the primitive for, explicitly not
+  built here).
 
 ## Done (this iteration, 2026-07-31 seventy-third run — greedy-fill
 ## line wrapping wired into rendering for single-run, left-aligned

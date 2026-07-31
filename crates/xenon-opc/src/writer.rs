@@ -93,6 +93,50 @@ const LOCAL_HEADER_SIG: [u8; 4] = [b'P', b'K', 0x03, 0x04];
 const CD_ENTRY_SIG: [u8; 4] = [b'P', b'K', 0x01, 0x02];
 const EOCD_SIG: [u8; 4] = [b'P', b'K', 0x05, 0x06];
 const METHOD_STORED: u16 = 0;
+const METHOD_DEFLATE: u16 = 8;
+/// IO-REQ-24 "deflate level fixed at 6" convention, already used for
+/// read-side verification elsewhere in this workspace.
+const DEFLATE_LEVEL: u8 = 6;
+
+/// The standard CRC-32/IEEE-802.3 (zlib/PNG/ZIP) checksum, bit-by-bit.
+/// Independently reimplemented here rather than reused across the
+/// xenon-raster crate boundary (`xenon-opc` cannot depend on
+/// `xenon-raster` — wrong layer, ARCH-REQ-1) even though a test-only copy
+/// of the identical well-known algorithm already lives there
+/// (`xenon_raster::image` test module). Verified below against the same
+/// textbook `"123456789"` -> `0xCBF43926` vector that copy already pins,
+/// rather than trusted on sight for being "the same small algorithm".
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Deflate-compress (level 6, IO-REQ-24) and CRC32 `bytes`, producing a
+/// ready-to-write [`RawMember`] with `method: 8` (Deflate). The dirty-part
+/// write path (App K B.5): `bytes` is freshly re-emitted content (e.g.
+/// [`crate`]'s own re-emit primitives, or `xenon-model`'s `emit_children`
+/// merge one layer up), never a raw member copy — callers with an
+/// untouched part keep using its original compressed bytes/method
+/// directly ([`reserialize_unedited`]'s own raw-copy path), never route
+/// clean parts through this function (IO-REQ-6/7: never decompress then
+/// recompress an unedited part).
+pub fn compress_member(name: Vec<u8>, bytes: &[u8]) -> RawMember {
+    let compressed = miniz_oxide::deflate::compress_to_vec(bytes, DEFLATE_LEVEL);
+    RawMember {
+        name,
+        method: METHOD_DEFLATE,
+        crc32: crc32_ieee(bytes),
+        compressed,
+        uncompressed_size: bytes.len() as u64,
+    }
+}
 
 /// DOS date for 1980-01-01: year-since-1980=0, month=1, day=1, packed
 /// `(year << 9) | (month << 5) | day`.
