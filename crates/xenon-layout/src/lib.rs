@@ -41,14 +41,20 @@
 //! trailing break opportunities) — LR-A4 face-resolution joins into the
 //! run boundaries remain open (needs the still-deferred font-bundling
 //! decision); so does actual BiDi visual reordering (UAX #9 L1-L4 — LR-A3
-//! step 4's own later "reorder per line" step, which needs real line boxes
-//! to reorder within) and LR-A3 steps 5-7 (greedy fill, justification,
-//! tabs, vertical stacking) in general, all still entirely unimplemented.
+//! step 4's own later "reorder per line" step). [`fill::greedy_fill_lines`]
+//! now lands LR-A3 step 5's own greedy first-fit fill (LR-REQ-7b) and
+//! [`fill::justify_deltas`] step 6's justification (LR-REQ-8), both over
+//! [`fill::measure_segmentation`]'s own flattening of a
+//! [`segment::TextSegmentation`] into measured tokens — vertical stacking
+//! (`lnSpc`, needs real font metrics), BiDi reorder-per-line, and step 7
+//! (tabs) remain open. Still entirely unimplemented: theme color/font
+//! resolution, autofit, the preset-geometry evaluator.
 #![forbid(unsafe_code)]
 
 pub mod affine;
 pub mod bidi;
 pub mod color;
+pub mod fill;
 pub mod geometry;
 pub mod itemize;
 pub mod linebreak;

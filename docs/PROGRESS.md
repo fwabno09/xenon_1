@@ -2091,7 +2091,145 @@
   re-considered as this run's own candidate list and set aside in favor
   of this smaller, more concretely-scoped real gap; see `## Next` below.
 
+  **Sixty-eighth run**: SPEC-04 LR-A3 steps 5-6 — greedy first-fit
+  line-fill (LR-REQ-7b) and justification (LR-REQ-8) — land as a new
+  `xenon-layout` module, `crates/xenon-layout/src/fill.rs`, the direct
+  "next piece" [`crate::segment`]'s own doc comment named ("LR-A3 steps
+  5-7 themselves … that *consumes* this join"). `measure_segmentation`
+  flattens a [`crate::segment::TextSegmentation`] into an ordered
+  `MeasuredToken` list via a caller-supplied advance-measuring closure
+  (a run with zero break opportunities of its own — the pre-existing
+  `segment.rs` "middle run" case — surfaces as one glued,
+  `break_after: None` token rather than being silently dropped or
+  merged early); `greedy_fill_lines` packs those tokens into
+  `FilledLine`s honoring LR-REQ-7b's four rules verbatim: accumulate
+  integer-EMU advances; break at the *last* opportunity that still
+  fits; a mandatory break always closes its own line regardless of
+  remaining budget; an unbreakable over-wide token (or unbreakable
+  *stretch* of glued tokens — a generalization LR-REQ-7b.4's own text
+  only states for a single token) overflows its own line with
+  `FilledLine::overflow` recorded, never force-split and never a panic
+  even at `max_width_emu <= 0`. `justify_deltas` implements LR-REQ-8's
+  own "largest-remainder rounding, one pass" deficit distribution across
+  a line's stretchable gaps — proven, over a swept range of gap
+  counts/deficits, to always sum to *exactly* the input deficit and
+  never let any two gaps differ by more than one EMU, the property a
+  naive per-gap float share could silently violate under independent
+  rounding. Two of this module's own tests run real text through the
+  **full** `segment_text -> measure_segmentation -> greedy_fill_lines`
+  chain against a real font (Ahem, via the already-proven
+  `RustybuzzShaper`/`advance_to_emu` seam this crate's own `shape.rs`
+  established) rather than only synthetic token fixtures — one confirms
+  a real "Hello world" wraps at the actual word boundary, not mid-word;
+  the other runs the five-run script+BiDi mixed-text fixture
+  (`crate::segment`'s own "Hello שלום 123 world") end to end at a
+  generous width and confirms the reconstructed text still matches the
+  original exactly, nothing dropped or reordered by the fill pass.
+  **Same posture every prior text-pipeline primitive in this crate has
+  carried** (script itemization, BiDi, the run join, break-opportunity
+  enumeration, `segment_text` all landed unwired first too): **not
+  wired into any render entry point**. `xenon_core::text.rs`'s real
+  render path still assigns exactly one raster line per paragraph
+  (`GlyphRunPaint::line_index == paragraph_index`, unconditionally,
+  `xenon_core::render::text_run_to_glyph_run`) regardless of the
+  shape's own content-box width — confirmed unchanged by direct reading
+  before claiming so, not assumed — so this run makes **no CLI-visible
+  rendering change**, honestly verified (see below), not merely
+  asserted. Wiring `fill.rs` into that real path needs two things this
+  run deliberately did not attempt: the shape's own resolved
+  content-box width in EMU threaded down to `crate::text`'s resolution
+  functions (the width is already computed once, earlier in the same
+  `resolve_slide_scene_with_theme` call, via `ResolvedScene` — it is
+  simply never passed to `resolve_slide_text_runs` today), and a
+  `GlyphRunPaint` restructure so one run's own glyphs can be split
+  across more than one `line_index` (today a run always maps to exactly
+  one `GlyphRunPaint` entry) — a real, larger follow-up ticket, see
+  `## Next` below. Also still open, same as before this run: BiDi visual
+  reordering per line and vertical stacking/line-height (both need real
+  font ascent/descent/lineGap metrics this module has no access to), and
+  step 7 (tab stops). `cargo test --workspace`: **650 passed / 0
+  failed**, up from an independently re-verified **631 passed / 0
+  failed** baseline at unchanged `HEAD` (`1f0cd34`) — obtained by
+  `git stash push -u` on this run's own two touched files
+  (`crates/xenon-layout/src/{lib.rs,fill.rs}`) and re-running
+  `cargo test --workspace` against the bare commit before restoring them,
+  not carried over from any prior run's own claim; the 19-test delta is
+  entirely new `xenon-layout` tests, cross-checked by summing every
+  per-crate `test result:` line both before and after. `cargo fmt
+  --check`/`cargo clippy --workspace --all-targets -- -D warnings` both
+  clean; `layer_check.rs`'s `layer_dag_matches_arch_req_1` still green
+  (re-run directly, not assumed from the workspace suite alone). **Real-
+  CLI regression check** (not a rendering-*behavior* claim — this slice
+  is unwired, so there is no new rendering behavior to demonstrate):
+  `cargo run -p xenon-cli -- render Test_Examples/pptx/poi_pptx2svg.pptx
+  --slide 1 --scale 2.0 -o …png`, inspected by eye, re-rendered
+  identically to the sixty-seventh run's own pixel evidence — the same
+  pangram, the same per-run bold/italic/underline/strikethrough/
+  baseline-shift styling, and the same still-unwrapped text overflowing
+  past the shape's own right edge — confirming this addition changed
+  zero rendering behavior, exactly as expected for a genuinely unwired
+  primitive, not silently assumed. See `## Next` below for the concrete
+  wiring shape a future run should pick up.
+
+## Next (in order)
+- **Wire `xenon_layout::fill` into the real render pipeline** (this
+  run's own direct follow-up): thread the shape's own resolved
+  content-box width (already computed once per shape via `ResolvedScene`
+  in `resolve_slide_scene_with_theme`) down into `xenon_core::text`'s
+  resolution functions, then restructure `GlyphRunPaint`/
+  `text_run_to_glyph_run` so one run's own glyphs can split across
+  multiple `line_index` values via `xenon_layout::fill::
+  greedy_fill_lines` instead of one run always mapping to exactly one
+  line — real multi-line wrapping is the single biggest remaining "text
+  renders as one overflowing line" gap this engine has left.
+- JPEG image decode (SPEC-17 MEDIA-REQ-1's next raster-image row after
+  PNG) — needs a *new* crates.io dependency (this workspace has no JPEG
+  decoder today), its own dep-intake round; see `docs/decisions/
+  media-intake-001-png-raster-decode.md`'s own "Not adopted this round,
+  explicitly deferred" list for the exact scope boundary.
+- The typed `Presentation`/`Slide` object graph in `xenon-model` —
+  today's `LiftedPresentation` mines only `sldSz`/`sldIdLst`/
+  `sldMasterIdLst`/`notesMasterIdLst`; no typed slide/layout/master
+  cross-reference graph exists yet.
+- Arena-backed `ShapeTree` (DM-REQ-20 components (a)/(b) — `ModelIndex`'s
+  id-lookup (component (c)) and its own paragraph/run extension already
+  landed; the arena/slotmap storage itself has not).
+- `a:latin`/`a:ea`/`a:cs`-aware font selection — every run still shapes
+  against the one bundled Carlito font regardless of its own authored
+  typeface name (`xenon_layout::shape::resolve_font_bytes_stub` is still
+  a stub, unconditionally `None`); the Carlito authorization settled
+  *bundling one font*, not arbitrary typeface resolution/substitution
+  ranking (LR-REQ-28/29), which remains open.
+- BiDi visual reordering per line + vertical stacking/line-height
+  (LR-A3 step 5's own remaining clauses, needs real font ascent/
+  descent/lineGap metrics) and step 7 tab stops — natural continuations
+  of `xenon_layout::fill` once it is wired into the render path.
+
 ## In flight
+- **Sixty-eighth run — a live, non-colliding concurrent instance
+  discovered late, right before this run's own commit, still actively
+  growing at the moment this run committed around it**: `git log`/
+  `git status` at this run's own start, and for the entire duration of
+  this run's own `fill.rs` work, showed unchanged, clean `HEAD`
+  (`1f0cd34`) with only the usual long-standing untracked files present
+  — no sign of another instance. Only when staging this run's own
+  finished work (`git add crates/xenon-layout/src/{lib.rs,fill.rs}
+  docs/PROGRESS.md`) did `git status` first show `crates/xenon-core/
+  src/{text.rs,render.rs}` modified — a different instance's own
+  `a:normAutofit/@fontScale` wiring into `ResolvedTextRun::sz_centipt`
+  (SPEC-04 LR-A5's "fidelity rule first: honor the stored fontScale
+  verbatim" clause), genuinely disjoint from this run's own
+  `xenon-layout` files. Polled four times over 80 seconds
+  (`sha256sum` over both files): the hash changed on **every** check,
+  confirming a live, still-actively-writing process, not a stalled or
+  abandoned edit. Since this run's own two files (`fill.rs`, `lib.rs`)
+  and the concurrent instance's own two files (`text.rs`, `render.rs`)
+  never overlap at all, no merge/patch surgery was needed: this run
+  staged and committed only its own files, leaving the other instance's
+  in-progress, uncommitted `text.rs`/`render.rs` diff exactly as found
+  in the working tree for it to finish and commit on its own — the same
+  "leave a genuinely disjoint live instance alone" precedent the sixty-
+  sixth run's own entry already established, not a new judgment call.
 - **Sixty-seventh run — nothing to report.** `git log`/`git status`
   before this run's first edit and again immediately before its own
   commit both showed the identical, unchanged, clean `HEAD` (`c2171c8`,
@@ -2989,6 +3127,102 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-31 sixty-eighth run — SPEC-04 LR-A3
+## steps 5-6, greedy first-fit line-fill + justification, as a new,
+## real-tested, but still-unwired xenon-layout primitive continuing the
+## script/BiDi/break-opportunity/segment_text chain; a live, non-
+## colliding concurrent instance discovered late, right before this
+## run's own commit — see `## In flight` above for the full account)
+
+**What landed**: `crates/xenon-layout/src/fill.rs` (new, ~340 lines incl.
+19 tests) — see `## Status`/`## In flight` above for the full narrative;
+summarized here for the record:
+- `MeasuredToken` + `measure_segmentation`: flattens a
+  `crate::segment::TextSegmentation` into an ordered token list via a
+  caller-supplied `measure: impl Fn(&str) -> i64` closure, one token per
+  break-delimited span, plus a `break_after: None` "glued" token for any
+  run whose own break list never reaches its `range.end` (the zero-
+  break-opportunity case `segment.rs`'s own tests already document).
+- `FilledLine` + `greedy_fill_lines`: LR-REQ-7b's greedy first-fit
+  packing (accumulate; break at the last opportunity that still fits;
+  mandatory breaks always close their own line; unbreakable over-wide
+  content overflows its own line, `FilledLine::overflow` recorded,
+  never force-split, never a panic even at `max_width_emu <= 0`).
+- `justify_deltas`: LR-REQ-8's "distribute deficit at spaces only,
+  largest-remainder rounding, one pass" — returns exactly `gap_count`
+  deltas summing to *exactly* the input deficit, swept-tested across
+  gap counts 1..=11 and five deficit magnitudes.
+- `crates/xenon-layout/src/lib.rs`: module registration + crate-doc-
+  comment update recording the new landed piece and what of LR-A3 steps
+  5-7 remains open (BiDi reorder-per-line, vertical stacking/line-
+  height, tab stops).
+
+**Why this slice**: the task's own candidate list named "line-wrapping/
+justification (LR-A3 steps 5-7, using the already-landed segment_text
+join)" directly; `crate::segment`'s own doc comment had already named
+exactly this as the next piece ("LR-A3 steps 5-7 themselves … that
+*consumes* this join"), and every earlier piece of this same pipeline
+(script itemization, BiDi, the run join, break-opportunity enumeration,
+`segment_text` itself) landed as a real, tested-but-unwired primitive
+first, wiring deferred to a later run — this slice continues that exact,
+already-established posture rather than attempting a much larger, riskier
+single-run change (real wiring needs content-box-width plumbing into
+`xenon_core::text` plus a `GlyphRunPaint` restructure — see `## Next`).
+
+**Red-then-green / test evidence**: every new function has direct unit
+coverage (synthetic token fixtures hand-traced against LR-REQ-7b's own
+four rules: exact-fit, last-break-wins, mandatory-forces-a-break, single-
+token overflow, multi-token *glued* overflow, degenerate zero/negative
+width, a full index-coverage property test) plus two tests that shape
+real text against a real font (Ahem, via the pre-existing
+`RustybuzzShaper`/`advance_to_emu` seam) through the complete
+`segment_text -> measure_segmentation -> greedy_fill_lines` chain,
+confirming a real "Hello world" wraps at the true word boundary and a
+real mixed-script/BiDi paragraph tiles losslessly end to end.
+
+**Statistics, independently verified, not carried over**:
+`cargo test --workspace` baseline at unchanged `HEAD` (`1f0cd34`),
+re-measured this run by `git stash push -u` on this run's own two touched
+files and re-running from the bare commit: **631 passed / 0 failed**
+(summed from every per-crate `test result:` line, cross-checked against
+zero `FAILED` occurrences). With this run's own two files restored:
+**650 passed / 0 failed** (19 new, all in `xenon-layout`, `cargo test -p
+xenon-layout` independently confirms 137 passed, up from a freshly
+re-measured 118 on the same bare-`HEAD` stash). `cargo fmt --check`
+(after one `cargo fmt` pass to normalize this run's own new file) and
+`cargo clippy --workspace --all-targets -- -D warnings` both clean;
+`cargo test -p xenon-core --test layer_check` re-run directly:
+`layer_dag_matches_arch_req_1` still green.
+
+**Real CLI check (regression only, no new rendering-behavior claim)**:
+`cargo run -p xenon-cli -- render Test_Examples/pptx/poi_pptx2svg.pptx
+--slide 1 --scale 2.0 -o …png`, inspected by eye — pixel-for-pixel
+consistent with the sixty-seventh run's own evidence (the same pangram,
+the same per-run bold/italic/underline/strikethrough/baseline-shift
+rendering, the same pre-existing unwrapped text overflowing the shape's
+right edge) — confirms this run changed zero rendering behavior, exactly
+as expected for a genuinely unwired primitive.
+
+**Not done / deliberately deferred this run**: wiring `fill.rs` into any
+render entry point (needs content-box-width plumbing + a `GlyphRunPaint`
+restructure, a real follow-up ticket, not attempted here); BiDi visual
+reordering per line and vertical stacking/line-height (need real font
+metrics this module has no access to); step 7 tab stops; JPEG decode;
+the typed `Presentation`/`Slide` object graph; arena-backed `ShapeTree`.
+See `## Next` above for the concrete shape of each.
+
+**Concurrency**: `git log`/`git status` showed unchanged, clean `HEAD`
+(`1f0cd34`) for this run's entire own work on `fill.rs`; only while
+staging the finished result did a live, still-actively-growing
+concurrent instance appear in `crates/xenon-core/src/{text.rs,
+render.rs}` (an unrelated `a:normAutofit/@fontScale` slice) — genuinely
+disjoint from this run's own two files, confirmed by direct diff
+inspection and a four-check, 80-second hash poll before proceeding. This
+run's own commit stages and includes only `crates/xenon-layout/src/
+{lib.rs,fill.rs}` and this doc; the other instance's own uncommitted
+diff is untouched, left for it to finish and commit on its own. See
+`## In flight` above for the full account.
 
 ## Done (this iteration, 2026-07-30 sixty-seventh run — underline/
 ## strikethrough/superscript-subscript rendering, closing the exact
