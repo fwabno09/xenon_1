@@ -270,6 +270,163 @@ fn wrap_single_run_paragraph_for_test(
     Some(out)
 }
 
+/// One resolved run's own already-resolved style/text/color bundle,
+/// bundled for [`wrap_multi_run_paragraph_for_test`] below -- the several
+/// per-run fields that function's own production sibling reads off
+/// `ResolvedTextRun`/`ResolvedRunStyle` directly, gathered here since this
+/// test file's own manual join already computed them per run before this
+/// struct existed.
+struct MultiRunTestInput {
+    text: String,
+    sz_centipt: i32,
+    bold: bool,
+    italic: bool,
+    underline: xenon_raster::backend::TextDecoration,
+    strike: xenon_raster::backend::TextDecoration,
+    baseline_shift_pct1000: i32,
+    color: xenon_raster::backend::Rgba8,
+    /// `ResolvedTextRun::glyphs_emu` (always `CARLITO_REGULAR`-shaped) --
+    /// kept so the `None` (no wrap) fallback can reuse it exactly the way
+    /// `text_run_to_glyph_run` itself does for a non-bold/italic run.
+    glyphs_emu: Vec<xenon_layout::shape::ShapedGlyphEmu>,
+}
+
+/// Mirrors `xenon_core::render::wrap_multi_run_paragraph` (private to that
+/// crate, LR-A3 steps 5-6 extended to multi-run paragraphs) -- same
+/// "re-derive a private production algorithm by hand because there is no
+/// public seam for it" posture [`wrap_single_run_paragraph_for_test`]
+/// above already established, extended to the multi-run case. `None` on
+/// every fallback case the private original documents (already fits; no
+/// tokens; the fill pass only ever produced one line; a selected weight
+/// fails to parse); `Some(lines)` (2 or more, each a `Vec` of one or more
+/// entries sharing one line, `line_index: 0` -- the caller owns the
+/// running per-shape counter) only when wrapping actually happened.
+fn wrap_multi_run_paragraph_for_test(
+    shape_id: ObjectId,
+    runs: &[MultiRunTestInput],
+    scene: &xenon_layout::scene::ResolvedScene,
+) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
+    use xenon_layout::shape::Shaper;
+    let shape_width_emu = scene.shapes.iter().find(|s| s.id == shape_id)?.local_ext.0;
+
+    let mut font_bytes_upem = Vec::with_capacity(runs.len());
+    for r in runs {
+        let font_bytes = xenon_core::fonts::carlito_face(r.bold, r.italic);
+        let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
+        font_bytes_upem.push((font_bytes, upem));
+    }
+
+    let measure_one = |text: &str, sz_centipt: i32, font_bytes: &[u8], upem: u16| -> i64 {
+        xenon_layout::shape::RustybuzzShaper
+            .shape(font_bytes, text)
+            .map(|shaped| {
+                shaped
+                    .glyphs
+                    .iter()
+                    .map(|g| g.to_emu(i64::from(sz_centipt), upem).x_advance)
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+
+    let unwrapped_width_emu: i64 = runs
+        .iter()
+        .zip(&font_bytes_upem)
+        .map(|(r, &(font_bytes, upem))| measure_one(&r.text, r.sz_centipt, font_bytes, upem))
+        .sum();
+    if unwrapped_width_emu <= shape_width_emu {
+        return None;
+    }
+
+    let mut run_bounds = Vec::with_capacity(runs.len());
+    let mut para_text = String::new();
+    for r in runs {
+        let start = para_text.len();
+        para_text.push_str(&r.text);
+        run_bounds.push(start..para_text.len());
+    }
+
+    let segmentation = xenon_layout::segment::segment_text(&para_text, None);
+    let measure_range = |range: std::ops::Range<usize>| -> i64 {
+        let mut total = 0i64;
+        for (k, bounds) in run_bounds.iter().enumerate() {
+            let start = range.start.max(bounds.start);
+            let end = range.end.min(bounds.end);
+            if start < end {
+                let (font_bytes, upem) = font_bytes_upem[k];
+                total += measure_one(&para_text[start..end], runs[k].sz_centipt, font_bytes, upem);
+            }
+        }
+        total
+    };
+    let mut tokens = Vec::new();
+    for run_breaks in &segmentation.runs {
+        let mut start = run_breaks.run.range.start;
+        for b in &run_breaks.breaks {
+            let range = start..b.offset;
+            tokens.push(xenon_layout::fill::MeasuredToken {
+                advance_emu: measure_range(range.clone()),
+                range,
+                script: run_breaks.run.script,
+                level: run_breaks.run.level,
+                break_after: Some(b.kind),
+            });
+            start = b.offset;
+        }
+        if start < run_breaks.run.range.end {
+            let range = start..run_breaks.run.range.end;
+            tokens.push(xenon_layout::fill::MeasuredToken {
+                advance_emu: measure_range(range.clone()),
+                range,
+                script: run_breaks.run.script,
+                level: run_breaks.run.level,
+                break_after: None,
+            });
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let lines = xenon_layout::fill::greedy_fill_lines(&tokens, shape_width_emu);
+    if lines.len() <= 1 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let line_start = tokens[line.first].range.start;
+        let line_end = tokens[line.last].range.end;
+        let mut entries = Vec::new();
+        for (k, bounds) in run_bounds.iter().enumerate() {
+            let start = line_start.max(bounds.start);
+            let end = line_end.min(bounds.end);
+            if start >= end {
+                continue;
+            }
+            let r = &runs[k];
+            let (font_bytes, _) = font_bytes_upem[k];
+            let glyphs = reshape_glyphs_for_test(&para_text[start..end], r.sz_centipt, font_bytes)?;
+            entries.push((
+                shape_id,
+                GlyphRunPaint {
+                    line_index: 0, // overwritten by every caller
+                    sz_centipt: r.sz_centipt,
+                    color: r.color,
+                    bold: r.bold,
+                    italic: r.italic,
+                    font_bytes: Some(font_bytes),
+                    underline: r.underline,
+                    strike: r.strike,
+                    baseline_shift_pct1000: r.baseline_shift_pct1000,
+                    glyphs,
+                },
+            ));
+        }
+        out.push(entries);
+    }
+    Some(out)
+}
+
 // ---------------------------------------------------------------------
 // Dimension sanity across every 00_smoke fixture (item 4: "actually run
 // it, actually look at whether the output PNG's dimensions ... match
@@ -3446,86 +3603,175 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         a: resolved.background.a,
     };
 
-    // The exact same `(shape_id, paragraph_index, run_index)` join
-    // `xenon_core::render::text_run_to_glyph_run` performs internally
-    // (that function is private, so this test re-does the small join by
-    // hand rather than calling it) -- `bold_override`, when `Some`,
-    // forces every entry for `rectangle_id` specifically to that bold
-    // value regardless of what `run_styles` itself resolved, leaving
-    // every other shape's own style untouched.
+    // The exact same `(shape_id, paragraph_index)` grouping + per-group
+    // wrap decision `xenon_core::render::build_glyph_runs` performs
+    // internally (that function, and the single-/multi-run wrap helpers it
+    // calls, are all private, so this test re-derives the same decisions by
+    // hand rather than calling them) -- `bold_override`, when `Some`,
+    // forces every entry for `rectangle_id` specifically to that bold value
+    // regardless of what `run_styles` itself resolved, leaving every other
+    // shape's own style untouched. **Must reproduce wrapping, not just the
+    // flat per-run mapping**: Rectangle 3's own two-run WordArt paragraph
+    // (54pt bold, "Word Art Perspective" + "(shadow)") overflows its own
+    // shape width and now wraps (`wrap_multi_run_paragraph`) -- a flat,
+    // never-wraps reconstruction would diverge from
+    // `render_slide_png_with_theme`'s real bytes, failing the cross-check
+    // below.
+    let resolve_input = |run: &xenon_core::text::ResolvedTextRun,
+                         bold_override: Option<bool>|
+     -> MultiRunTestInput {
+        let style = resolved.run_styles.iter().find(|s| {
+            s.shape_id == run.shape_id
+                && s.paragraph_index == run.paragraph_index
+                && s.run_index == run.run_index
+        });
+        let (mut bold, italic, underline, strike, baseline_shift_pct1000) = style.map_or(
+            (
+                false,
+                false,
+                xenon_raster::backend::TextDecoration::None,
+                xenon_raster::backend::TextDecoration::None,
+                0,
+            ),
+            |s| {
+                (
+                    s.bold,
+                    s.italic,
+                    s.underline,
+                    s.strike,
+                    s.baseline_shift_pct1000,
+                )
+            },
+        );
+        if run.shape_id == rectangle_id {
+            if let Some(forced) = bold_override {
+                bold = forced;
+            }
+        }
+        MultiRunTestInput {
+            text: run.text.clone(),
+            sz_centipt: run.sz_centipt,
+            bold,
+            italic,
+            underline,
+            strike,
+            baseline_shift_pct1000,
+            color: xenon_raster::backend::Rgba8 {
+                r: run.color.r,
+                g: run.color.g,
+                b: run.color.b,
+                a: run.color.a,
+            },
+            glyphs_emu: run.glyphs_emu.clone(),
+        }
+    };
+    // Mirrors `xenon_core::render::text_run_to_glyph_run`'s own real
+    // production logic exactly (see `reshape_glyphs_for_test`'s own doc
+    // comment): production always resolves a real Carlito weight file and
+    // re-shapes bold/italic runs against it instead of leaving `font_bytes`
+    // `None` and `glyphs` shaped against `CARLITO_REGULAR` unconditionally.
+    let unwrapped_paint_for = |input: &MultiRunTestInput| -> GlyphRunPaint {
+        let selected_font_bytes = xenon_core::fonts::carlito_face(input.bold, input.italic);
+        let glyphs_emu = if input.bold || input.italic {
+            reshape_glyphs_for_test(&input.text, input.sz_centipt, selected_font_bytes)
+                .unwrap_or_else(|| input.glyphs_emu.clone())
+        } else {
+            input.glyphs_emu.clone()
+        };
+        GlyphRunPaint {
+            line_index: 0, // every call site below overwrites this
+            sz_centipt: input.sz_centipt,
+            color: input.color,
+            bold: input.bold,
+            italic: input.italic,
+            font_bytes: Some(selected_font_bytes),
+            underline: input.underline,
+            strike: input.strike,
+            baseline_shift_pct1000: input.baseline_shift_pct1000,
+            glyphs: glyphs_emu,
+        }
+    };
     let glyph_runs_with = |bold_override: Option<bool>| -> Vec<(ObjectId, GlyphRunPaint)> {
-        resolved
-            .text_runs
-            .iter()
-            .map(|run| {
-                let style = resolved.run_styles.iter().find(|s| {
-                    s.shape_id == run.shape_id
-                        && s.paragraph_index == run.paragraph_index
-                        && s.run_index == run.run_index
-                });
-                let (mut bold, italic, underline, strike, baseline_shift_pct1000) = style.map_or(
-                    (
-                        false,
-                        false,
-                        xenon_raster::backend::TextDecoration::None,
-                        xenon_raster::backend::TextDecoration::None,
-                        0,
-                    ),
-                    |s| {
-                        (
-                            s.bold,
-                            s.italic,
-                            s.underline,
-                            s.strike,
-                            s.baseline_shift_pct1000,
-                        )
-                    },
-                );
-                if run.shape_id == rectangle_id {
-                    if let Some(forced) = bold_override {
-                        bold = forced;
+        let mut out = Vec::new();
+        let mut current_shape: Option<ObjectId> = None;
+        let mut next_line_index: u32 = 0;
+        let runs = &resolved.text_runs;
+        let mut i = 0usize;
+        while i < runs.len() {
+            let shape_id = runs[i].shape_id;
+            let paragraph_index = runs[i].paragraph_index;
+            let mut j = i + 1;
+            while j < runs.len()
+                && runs[j].shape_id == shape_id
+                && runs[j].paragraph_index == paragraph_index
+            {
+                j += 1;
+            }
+            if current_shape != Some(shape_id) {
+                current_shape = Some(shape_id);
+                next_line_index = 0;
+            }
+
+            if j - i > 1 {
+                let group: Vec<MultiRunTestInput> = runs[i..j]
+                    .iter()
+                    .map(|run| resolve_input(run, bold_override))
+                    .collect();
+                match wrap_multi_run_paragraph_for_test(shape_id, &group, &resolved.scene) {
+                    Some(lines) => {
+                        for line_entries in lines {
+                            let line_index = next_line_index;
+                            for (id, mut paint) in line_entries {
+                                paint.line_index = line_index;
+                                out.push((id, paint));
+                            }
+                            next_line_index += 1;
+                        }
+                    }
+                    None => {
+                        let line_index = next_line_index;
+                        for input in &group {
+                            let mut paint = unwrapped_paint_for(input);
+                            paint.line_index = line_index;
+                            out.push((shape_id, paint));
+                        }
+                        next_line_index += 1;
                     }
                 }
-                // Mirrors `xenon_core::render::text_run_to_glyph_run`'s own
-                // real production logic exactly (that function is private,
-                // so this test's own manual join re-derives it by hand,
-                // same as every other field here) -- without this, the
-                // "reproduces render_slide_png_with_theme's own bytes
-                // exactly" cross-check below would fail, since production
-                // now always resolves a real Carlito weight file (and
-                // re-shapes bold/italic runs against it, see
-                // `reshape_glyphs_for_test`'s own doc comment) instead of
-                // leaving `font_bytes` `None` and `glyphs` shaped against
-                // `CARLITO_REGULAR` unconditionally.
-                let selected_font_bytes = xenon_core::fonts::carlito_face(bold, italic);
-                let glyphs_emu = if bold || italic {
-                    reshape_glyphs_for_test(&run.text, run.sz_centipt, selected_font_bytes)
-                        .unwrap_or_else(|| run.glyphs_emu.clone())
-                } else {
-                    run.glyphs_emu.clone()
-                };
-                (
-                    run.shape_id,
-                    GlyphRunPaint {
-                        line_index: run.paragraph_index,
-                        sz_centipt: run.sz_centipt,
-                        color: xenon_raster::backend::Rgba8 {
-                            r: run.color.r,
-                            g: run.color.g,
-                            b: run.color.b,
-                            a: run.color.a,
-                        },
-                        bold,
-                        italic,
-                        font_bytes: Some(selected_font_bytes),
-                        underline,
-                        strike,
-                        baseline_shift_pct1000,
-                        glyphs: glyphs_emu,
-                    },
-                )
-            })
-            .collect()
+            } else {
+                let input = resolve_input(&runs[i], bold_override);
+                let wrapped = wrap_single_run_paragraph_for_test(
+                    shape_id,
+                    &input.text,
+                    input.sz_centipt,
+                    &input.glyphs_emu,
+                    input.bold,
+                    input.italic,
+                    input.underline,
+                    input.strike,
+                    input.baseline_shift_pct1000,
+                    input.color,
+                    &resolved.scene,
+                );
+                match wrapped {
+                    Some(lines) => {
+                        for (id, mut paint) in lines {
+                            paint.line_index = next_line_index;
+                            next_line_index += 1;
+                            out.push((id, paint));
+                        }
+                    }
+                    None => {
+                        let mut paint = unwrapped_paint_for(&input);
+                        paint.line_index = next_line_index;
+                        next_line_index += 1;
+                        out.push((shape_id, paint));
+                    }
+                }
+            }
+            i = j;
+        }
+        out
     };
 
     let render_with = |bold_override: Option<bool>| -> Vec<u8> {
@@ -3820,18 +4066,66 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             };
 
             if j - i > 1 {
-                // Multi-run paragraph: never wrapped, exactly the
-                // pre-wrapping behavior -- one shared line_index.
-                let line_index = next_line_index;
-                for run in &runs[i..j] {
-                    let (bold, italic, underline, strike, baseline_shift_pct1000) =
-                        style_with_override(run.run_index);
-                    let mut paint =
-                        paint_for(run, bold, italic, underline, strike, baseline_shift_pct1000);
-                    paint.line_index = line_index;
-                    out.push((shape_id, paint));
+                // Multi-run paragraph: also reproduces production's now-
+                // real multi-run wrap (`wrap_multi_run_paragraph`, private,
+                // see `wrap_multi_run_paragraph_for_test`'s own doc
+                // comment) -- this fixture's own multi-run paragraphs never
+                // overflow their own shape width (hand-verified, same as
+                // the subtitle's single-run ones above), so this always
+                // falls through to the `None` branch below in practice
+                // here, but the wrap attempt is real, not skipped, so this
+                // test stays honest about what production actually does.
+                let group: Vec<MultiRunTestInput> = runs[i..j]
+                    .iter()
+                    .map(|run| {
+                        let (bold, italic, underline, strike, baseline_shift_pct1000) =
+                            style_with_override(run.run_index);
+                        MultiRunTestInput {
+                            text: run.text.clone(),
+                            sz_centipt: run.sz_centipt,
+                            bold,
+                            italic,
+                            underline,
+                            strike,
+                            baseline_shift_pct1000,
+                            color: xenon_raster::backend::Rgba8 {
+                                r: run.color.r,
+                                g: run.color.g,
+                                b: run.color.b,
+                                a: run.color.a,
+                            },
+                            glyphs_emu: run.glyphs_emu.clone(),
+                        }
+                    })
+                    .collect();
+                match wrap_multi_run_paragraph_for_test(shape_id, &group, &resolved.scene) {
+                    Some(lines) => {
+                        for line_entries in lines {
+                            let line_index = next_line_index;
+                            for (id, mut paint) in line_entries {
+                                paint.line_index = line_index;
+                                out.push((id, paint));
+                            }
+                            next_line_index += 1;
+                        }
+                    }
+                    None => {
+                        let line_index = next_line_index;
+                        for (run, input) in runs[i..j].iter().zip(&group) {
+                            let mut paint = paint_for(
+                                run,
+                                input.bold,
+                                input.italic,
+                                input.underline,
+                                input.strike,
+                                input.baseline_shift_pct1000,
+                            );
+                            paint.line_index = line_index;
+                            out.push((shape_id, paint));
+                        }
+                        next_line_index += 1;
+                    }
                 }
-                next_line_index += 1;
             } else {
                 let run = &runs[i];
                 let (bold, italic, underline, strike, baseline_shift_pct1000) =
@@ -4167,88 +4461,173 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         a: resolved.background.a,
     };
 
-    // Same manual `(shape_id, paragraph_index, run_index)` join as the
-    // bold/italic tests' own `glyph_runs_with` -- `force_decorations_off`,
-    // when true, zeroes underline/strike for run_index 10 ("over") and 12
-    // ("a lazy ") specifically, leaving every other run's own real style
-    // (including "a lazy "'s own real bold/italic) untouched.
-    let glyph_runs_with = |force_decorations_off: bool| -> Vec<(ObjectId, GlyphRunPaint)> {
-        resolved
-            .text_runs
-            .iter()
-            .map(|run| {
-                let style = resolved.run_styles.iter().find(|s| {
-                    s.shape_id == run.shape_id
-                        && s.paragraph_index == run.paragraph_index
-                        && s.run_index == run.run_index
-                });
-                let (bold, italic, mut underline, mut strike, baseline_shift_pct1000) = style
-                    .map_or(
-                        (
-                            false,
-                            false,
-                            xenon_raster::backend::TextDecoration::None,
-                            xenon_raster::backend::TextDecoration::None,
-                            0,
-                        ),
-                        |s| {
-                            (
-                                s.bold,
-                                s.italic,
-                                s.underline,
-                                s.strike,
-                                s.baseline_shift_pct1000,
-                            )
-                        },
-                    );
-                if force_decorations_off
-                    && run.shape_id == content_id
-                    && run.paragraph_index == 3
-                    && (run.run_index == 10 || run.run_index == 12)
-                {
-                    underline = xenon_raster::backend::TextDecoration::None;
-                    strike = xenon_raster::backend::TextDecoration::None;
-                }
-                // Mirrors `xenon_core::render::text_run_to_glyph_run`'s own
-                // real production logic exactly (that function is private,
-                // so this test's own manual join re-derives it by hand,
-                // same as every other field here) -- without this, the
-                // "reproduces render_slide_png_with_theme's own bytes
-                // exactly" cross-check below would fail, since production
-                // now always resolves a real Carlito weight file (and
-                // re-shapes bold/italic runs against it, see
-                // `reshape_glyphs_for_test`'s own doc comment) instead of
-                // leaving `font_bytes` `None` and `glyphs` shaped against
-                // `CARLITO_REGULAR` unconditionally.
-                let selected_font_bytes = xenon_core::fonts::carlito_face(bold, italic);
-                let glyphs_emu = if bold || italic {
-                    reshape_glyphs_for_test(&run.text, run.sz_centipt, selected_font_bytes)
-                        .unwrap_or_else(|| run.glyphs_emu.clone())
-                } else {
-                    run.glyphs_emu.clone()
-                };
+    // Same `(shape_id, paragraph_index)` grouping + per-group wrap decision
+    // as the bold/italic tests' own `glyph_runs_with` (see the bold test's
+    // own comment for why a flat, never-wraps reconstruction is no longer
+    // sufficient) -- `force_decorations_off`, when true, zeroes underline/
+    // strike for run_index 10 ("over") and 12 ("a lazy ") specifically,
+    // leaving every other run's own real style (including "a lazy "'s own
+    // real bold/italic) untouched. This paragraph (index 3, the pangram) is
+    // itself multi-run and, at its real `normAutofit`-shrunk size, still
+    // overflows "Content Placeholder 4"'s own width and wraps.
+    let resolve_input = |run: &xenon_core::text::ResolvedTextRun,
+                         force_decorations_off: bool|
+     -> MultiRunTestInput {
+        let style = resolved.run_styles.iter().find(|s| {
+            s.shape_id == run.shape_id
+                && s.paragraph_index == run.paragraph_index
+                && s.run_index == run.run_index
+        });
+        let (bold, italic, mut underline, mut strike, baseline_shift_pct1000) = style.map_or(
+            (
+                false,
+                false,
+                xenon_raster::backend::TextDecoration::None,
+                xenon_raster::backend::TextDecoration::None,
+                0,
+            ),
+            |s| {
                 (
-                    run.shape_id,
-                    GlyphRunPaint {
-                        line_index: run.paragraph_index,
-                        sz_centipt: run.sz_centipt,
-                        color: xenon_raster::backend::Rgba8 {
-                            r: run.color.r,
-                            g: run.color.g,
-                            b: run.color.b,
-                            a: run.color.a,
-                        },
-                        bold,
-                        italic,
-                        font_bytes: Some(selected_font_bytes),
-                        underline,
-                        strike,
-                        baseline_shift_pct1000,
-                        glyphs: glyphs_emu,
-                    },
+                    s.bold,
+                    s.italic,
+                    s.underline,
+                    s.strike,
+                    s.baseline_shift_pct1000,
                 )
-            })
-            .collect()
+            },
+        );
+        if force_decorations_off
+            && run.shape_id == content_id
+            && run.paragraph_index == 3
+            && (run.run_index == 10 || run.run_index == 12)
+        {
+            underline = xenon_raster::backend::TextDecoration::None;
+            strike = xenon_raster::backend::TextDecoration::None;
+        }
+        MultiRunTestInput {
+            text: run.text.clone(),
+            sz_centipt: run.sz_centipt,
+            bold,
+            italic,
+            underline,
+            strike,
+            baseline_shift_pct1000,
+            color: xenon_raster::backend::Rgba8 {
+                r: run.color.r,
+                g: run.color.g,
+                b: run.color.b,
+                a: run.color.a,
+            },
+            glyphs_emu: run.glyphs_emu.clone(),
+        }
+    };
+    // Mirrors `xenon_core::render::text_run_to_glyph_run`'s own real
+    // production logic exactly (see `reshape_glyphs_for_test`'s own doc
+    // comment): production always resolves a real Carlito weight file and
+    // re-shapes bold/italic runs against it instead of leaving `font_bytes`
+    // `None` and `glyphs` shaped against `CARLITO_REGULAR` unconditionally.
+    let unwrapped_paint_for = |input: &MultiRunTestInput| -> GlyphRunPaint {
+        let selected_font_bytes = xenon_core::fonts::carlito_face(input.bold, input.italic);
+        let glyphs_emu = if input.bold || input.italic {
+            reshape_glyphs_for_test(&input.text, input.sz_centipt, selected_font_bytes)
+                .unwrap_or_else(|| input.glyphs_emu.clone())
+        } else {
+            input.glyphs_emu.clone()
+        };
+        GlyphRunPaint {
+            line_index: 0, // every call site below overwrites this
+            sz_centipt: input.sz_centipt,
+            color: input.color,
+            bold: input.bold,
+            italic: input.italic,
+            font_bytes: Some(selected_font_bytes),
+            underline: input.underline,
+            strike: input.strike,
+            baseline_shift_pct1000: input.baseline_shift_pct1000,
+            glyphs: glyphs_emu,
+        }
+    };
+    let glyph_runs_with = |force_decorations_off: bool| -> Vec<(ObjectId, GlyphRunPaint)> {
+        let mut out = Vec::new();
+        let mut current_shape: Option<ObjectId> = None;
+        let mut next_line_index: u32 = 0;
+        let runs = &resolved.text_runs;
+        let mut i = 0usize;
+        while i < runs.len() {
+            let shape_id = runs[i].shape_id;
+            let paragraph_index = runs[i].paragraph_index;
+            let mut j = i + 1;
+            while j < runs.len()
+                && runs[j].shape_id == shape_id
+                && runs[j].paragraph_index == paragraph_index
+            {
+                j += 1;
+            }
+            if current_shape != Some(shape_id) {
+                current_shape = Some(shape_id);
+                next_line_index = 0;
+            }
+
+            if j - i > 1 {
+                let group: Vec<MultiRunTestInput> = runs[i..j]
+                    .iter()
+                    .map(|run| resolve_input(run, force_decorations_off))
+                    .collect();
+                match wrap_multi_run_paragraph_for_test(shape_id, &group, &resolved.scene) {
+                    Some(lines) => {
+                        for line_entries in lines {
+                            let line_index = next_line_index;
+                            for (id, mut paint) in line_entries {
+                                paint.line_index = line_index;
+                                out.push((id, paint));
+                            }
+                            next_line_index += 1;
+                        }
+                    }
+                    None => {
+                        let line_index = next_line_index;
+                        for input in &group {
+                            let mut paint = unwrapped_paint_for(input);
+                            paint.line_index = line_index;
+                            out.push((shape_id, paint));
+                        }
+                        next_line_index += 1;
+                    }
+                }
+            } else {
+                let input = resolve_input(&runs[i], force_decorations_off);
+                let wrapped = wrap_single_run_paragraph_for_test(
+                    shape_id,
+                    &input.text,
+                    input.sz_centipt,
+                    &input.glyphs_emu,
+                    input.bold,
+                    input.italic,
+                    input.underline,
+                    input.strike,
+                    input.baseline_shift_pct1000,
+                    input.color,
+                    &resolved.scene,
+                );
+                match wrapped {
+                    Some(lines) => {
+                        for (id, mut paint) in lines {
+                            paint.line_index = next_line_index;
+                            next_line_index += 1;
+                            out.push((id, paint));
+                        }
+                    }
+                    None => {
+                        let mut paint = unwrapped_paint_for(&input);
+                        paint.line_index = next_line_index;
+                        next_line_index += 1;
+                        out.push((shape_id, paint));
+                    }
+                }
+            }
+            i = j;
+        }
+        out
     };
 
     let render_with = |force_decorations_off: bool| -> Vec<u8> {

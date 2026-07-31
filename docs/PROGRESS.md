@@ -2203,16 +2203,40 @@
   module, 1 real-file integration test). `fmt`/`clippy --all-targets -D
   warnings` both clean in the isolated worktree.
 
+  **Seventy-seventh run**: line-wrapping now also covers **multi-run**
+  paragraphs, not just single-run ones (the seventy-third run's own
+  narrower scope) — `xenon_core::render::wrap_multi_run_paragraph`,
+  wired into the same `build_glyph_runs` dispatcher, splits an
+  overflowing multi-run paragraph into multiple lines with each
+  contributing run keeping its own real style, proven on two real found
+  files (`poi_60810.pptx` slide5's "not"-bolded sentence; `lo_sd_
+  tdf114848.pptx`'s bold WordArt title) rendered through the actual CLI
+  both before (visibly truncated/overflowing) and after (correctly
+  wrapped) this change. `a:pPr@algn` justification, and paragraph
+  alignment generally, remain fully unresolved — see this run's own `##
+  Done` entry below for the full technical account (including a real
+  correctness bug caught and fixed before landing: per-run-independent
+  segmentation would have fabricated a bogus line break at every run
+  boundary) and `## Next` below for the precise remaining scope.
+
 ## Next (in order)
-- **Multi-run/justified line-wrapping** — the seventy-third run
-  (`eee46d3`) wired `xenon_layout::fill`'s greedy-fill into the real
-  render pipeline (`xenon_core::render::build_glyph_runs`), but
-  deliberately only for **single-run, left-aligned** paragraphs; a
-  paragraph with more than one differently-styled run sharing a line,
-  or any authored justification, still renders unwrapped. Reconciling
-  wrap boundaries against multiple runs sharing one line is the next
-  natural slice, and a still-open design problem (that run's own Status
-  entry flags it explicitly, not silently deferred).
+- **Justified line-wrapping** — the seventy-third run (`eee46d3`) wired
+  `xenon_layout::fill`'s greedy-fill into the real render pipeline for
+  single-run paragraphs only; the **seventy-seventh run** extended
+  wrapping to **multi-run** paragraphs too (`xenon_core::render::
+  wrap_multi_run_paragraph`, see this run's own Status entry) — closing
+  the first half of this bullet. `a:pPr@algn` justification
+  (`just`/`justLow`/`dist`/`thaiDist`) remains completely unwired
+  (`greedy_fill_lines` only, never `xenon_layout::fill::justify_deltas`),
+  and — a larger, still-fully-open prerequisite the seventy-seventh run's
+  own Status entry flags plainly — **no paragraph alignment of any kind
+  is resolved anywhere in this crate yet**: every line, wrapped or not,
+  paints from the shape's own left edge regardless of its authored
+  `a:pPr@algn`, so center/right/justify are all silently rendered as
+  left today. Wiring justification for real needs that alignment
+  resolution built first (a new per-paragraph field somewhere in
+  `xenon_core::text`'s resolution chain, most likely), not just calling
+  `justify_deltas` on top of the existing left-anchored paint loop.
 - **The engine's first-ever write/mutation capability** — the
   seventy-fourth run (`c01b897`) landed a standalone, narrowly-scoped
   `xenon_model::edit::set_run_color_and_reserialize` (one run's color,
@@ -2220,13 +2244,23 @@
   SPEC-07's frozen `Engine`/`apply_transaction` op set — see that run's
   own Status entry for exactly what a real transactional write API
   still needs beyond this (handles, the frozen op set, atomicity/undo,
-  the loss detector). **A live instance was found, seventy-fifth run,
-  already extending this** with `RunProps::set_bold`/`set_italic`/
-  `set_underline_kind`/`set_underline` in `xenon_model::tree.rs` (and
-  wiring them into `xenon_model::emit.rs`) — not yet committed as of
-  this run's own end; worth a look once it lands, same "verify before
-  building on it" posture this file has applied to the color primitive
-  itself.
+  the loss detector). The **seventy-sixth run** (`e01fe94`) extended it
+  to bold/italic/underline (`RunProps::set_bold`/`set_italic`/
+  `set_underline_kind`/`set_underline`, `RunStyleEdit`/
+  `set_run_style_and_reserialize`, see that run's own Status entry). **A
+  live instance was found again, seventy-seventh run, already extending
+  this further** — `crates/xenon-model/src/{edit.rs,emit.rs,tree.rs}`
+  and `tests/edit.rs`/`xenon-core/tests/edit_e2e.rs` all mid-edit for the
+  entire duration of this run, evidence pointing at run **size**
+  (`sz_centipt`) joining the settable-property set (a throwaway,
+  never-committed `xenon-core/tests/zz_probe_size.rs` probe script,
+  referencing a not-yet-landed `RunStyleEdit::size_centipt` field, was
+  observed then cleaned up by that same instance before this run's own
+  commit) — not yet committed as of this run's own end; worth a look
+  once it lands, same "verify before building on it" posture this file
+  has applied to the write primitive every time it has grown before
+  (and see this run's own concurrency note below for how it verified
+  the combined tree stayed green in the meantime).
 - JPEG image decode (SPEC-17 MEDIA-REQ-1's next raster-image row after
   PNG) — needs a *new* crates.io dependency (this workspace has no JPEG
   decoder today), its own dep-intake round; see `docs/decisions/
@@ -2707,7 +2741,38 @@
   bug, documented in the function's own doc comment.
 
 ## In flight
-- **Seventy-sixth run (this run) — the third, live edit/mutation zone
+- **Seventy-seventh run (this run) — another non-colliding concurrency
+  episode, a fourth live edit/mutation-zone instance found and again
+  correctly left alone**: this run's own briefing named the multi-run/
+  justified
+  line-wrapping Next-list item; `git status` at the very first check
+  already showed `crates/xenon-model/src/{edit.rs,emit.rs,tree.rs}` and
+  `crates/xenon-model/tests/edit.rs` modified, plus a new untracked
+  `crates/xenon-core/tests/zz_probe_size.rs` referencing a
+  `RunStyleEdit::size_centipt` field that does not exist in any commit
+  yet — a fourth live instance extending the write primitive again
+  (see `## Next` above), never touched by this run. Re-checked
+  periodically across this run's own multi-hour session (a
+  `cargo build` transiently hit "Blocking waiting for file lock on
+  build directory" once, resolved on its own the next check, and a
+  `cargo test -p xenon-core --test render_e2e` linker step transiently
+  failed once with "Permission denied" on the shared `.exe` output path,
+  succeeding on retry a few seconds later — both consistent with a
+  concurrent `cargo` process, not a real break, same pattern this file's
+  own thirteenth/sixteenth-seventeenth/thirtieth-run entries already
+  document): the probe script was gone (cleaned up by that instance) by
+  this run's own final check, `crates/xenon-core/tests/edit_e2e.rs`
+  joined the modified set partway through, and `cargo test --workspace`
+  against the full combined tree (this run's own two files plus their
+  four still-uncommitted ones) passed clean at **721 passed / 0 failed**
+  with `fmt --check`/`clippy --workspace --all-targets -- -D warnings`
+  both clean too, confirming zero collision without this run touching
+  any of their files. This run's own commit stages only
+  `crates/xenon-core/src/render.rs` and `crates/xenon-core/tests/
+  render_e2e.rs` (plus this file) — `git status`/`git diff --stat`
+  checked immediately before staging to confirm no other instance's
+  files were swept in.
+- **Seventy-sixth run — the third, live edit/mutation zone
   the seventy-fifth run above found and correctly left alone, now
   finished by the same instance that started it**: extended the
   write-capability primitive to bold/italic/underline — see `##
@@ -3852,6 +3917,157 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-31 seventy-seventh run — multi-run
+## paragraph line-wrapping, SPEC-04 LR-A3/LR-REQ-7b, xenon_core::render
+## wrap_multi_run_paragraph)
+- Picked up the `## Next` list's own first-listed item, "Multi-run/
+  justified line-wrapping": the seventy-third run (`eee46d3`) wired
+  `xenon_layout::fill`'s greedy-fill line-fill into the real render
+  pipeline, but deliberately only for **single-run** paragraphs — a
+  paragraph with more than one differently-styled run sharing a line
+  still rendered as one long, unwrapped line regardless of overflow.
+  This run closes that gap: `xenon_core::render::
+  wrap_multi_run_paragraph` (new, alongside the existing
+  `wrap_single_run_paragraph`, both called from the same
+  `build_glyph_runs` dispatcher) now wraps an overflowing multi-run
+  paragraph too, each emitted line carrying one [`GlyphRunPaint`] entry
+  per contributing run (in left-to-right document order, each keeping
+  its own resolved bold/italic/underline/strike/color), painted through
+  `xenon-raster`'s own pre-existing "continue one pen position across
+  every entry sharing a `line_index`" mechanism — **zero raster-side
+  changes needed**, the same "wire a new capability into the existing
+  paint loop, not a new one" posture the single-run wrap slice already
+  established. `a:pPr@algn` justification remains completely unwired
+  (out of scope, see `## Next` above for exactly why: no paragraph
+  alignment of any kind is resolved anywhere in this crate yet, a larger
+  prerequisite than just calling `xenon_layout::fill::justify_deltas`).
+- **A real correctness bug in this run's own first design was found and
+  fixed before landing, not just a capability added**: the first working
+  draft segmented each model-run's own text *independently*
+  (`segment_text(&run.text, ...)` called once per run, then concatenating
+  the resulting token lists) — this is wrong, not just a simplification,
+  because `crate::linebreak`'s own documented contract is that
+  `segment_text` always ends a non-empty input with a `Mandatory` break
+  at its own end-of-text (LB3, "always break at the end of text"). Doing
+  this per run means *every* non-final run in a multi-run paragraph gets
+  a bogus paragraph-ending Mandatory break stamped on its own trailing
+  edge, forcing a fabricated line break at every run boundary regardless
+  of what character actually follows — caught before landing by manually
+  tracing the token stream for a two-run "Hel"+"lo" mid-word-split case
+  and finding it would wrongly always break between the two runs, not
+  just for the LibreOffice WordArt fixture this run's own real-file
+  evidence later confirmed the bug would have mis-rendered too. Fixed by
+  concatenating every run's own text into one `para_text` *first* and
+  segmenting *that* once (`measure_paragraph_tokens`, a new function
+  duplicating `measure_segmentation`'s own small token-building loop
+  rather than changing that function's public `impl Fn(&str) -> i64`
+  closure signature, which cannot recover a substring's own absolute
+  offset back into `para_text` — needed here because a single token can
+  legitimately span a run boundary, e.g. a word split mid-run with no
+  break opportunity between the two halves at all, and measuring it
+  correctly means summing each of its own per-run sub-pieces against
+  that run's own font/size). Painting mirrors this: a filled line's own
+  absolute byte span is split by *run* boundary, not *token* boundary,
+  into contiguous per-run pieces, each independently re-shaped — so a
+  token spanning two runs still paints as two differently-styled glyph
+  entries, not one glyph run in the wrong (or a blended) style.
+- Proven on a real found file, not just constructed fixtures:
+  `Test_Examples/pptx/poi_60810.pptx` slide 5's "Content Placeholder 2"
+  has a real three-run paragraph — "Talent Reviews are " (regular) +
+  "**not**" (bold, underlined) + " a calibration of employees' current
+  year performance. Rather, they are an assessment of capability and
+  potential where year-on-year performance will be an important input. "
+  (regular), `sz="1400"`, shape width 8,378,046 EMU — rendered through
+  the actual CLI (`cargo run -p xenon-cli -- render poi_60810.pptx
+  --slide 5 --scale 2.0`) both before and after this run's change: before,
+  this one paragraph ran off the shape's own right edge and past the
+  slide canvas entirely, visibly truncated after "capability" (every
+  other, single-run paragraph on the same slide already wrapped
+  correctly, highlighting the exact gap); after, it wraps cleanly to two
+  lines within the shape's own box, "not" still bold+underlined exactly
+  where authored, mid-sentence. A second real file,
+  `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide 1's "Rectangle 3" (a
+  54pt bold two-run WordArt paragraph, "Word Art Perspective" + an
+  `<a:br>` + "(shadow)" — the `<a:br>` itself is not modeled as a line
+  break anywhere in this pipeline, a pre-existing, separate, undocumented
+  gap not touched by this run, so the two runs are treated as one
+  continuous unbroken text exactly as they already were before this
+  change) previously overflowed unwrapped; after this run's change it
+  wraps to "Word Art" / "Perspective(shadow)", both visually confirmed via
+  the actual CLI render, not merely asserted.
+- **Two pre-existing, hand-mirroring `render_e2e.rs` tests broke as a
+  direct, expected consequence of this real behavior change and needed
+  updating, not reverting**: `real_world_lo_sd_tdf114848_slide1_bold_
+  wordart_paints_more_ink_than_the_same_shape_would_unbolded` and
+  `real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_
+  than_forced_off` each hand-reconstruct `xenon_core::render`'s private
+  glyph-run assembly by hand (that module has no public seam for it) to
+  cross-check against the real `render_slide_png_with_theme` entry
+  point's own bytes exactly — both fixtures turned out to have a
+  multi-run paragraph that genuinely overflows and now wraps, so each
+  test's own flat, never-wraps reconstruction started diverging from
+  real production output. Fixed by teaching both tests' own
+  `glyph_runs_with` closures to group runs by `(shape_id,
+  paragraph_index)` and attempt the same wrap decision production does,
+  via a new shared test-only mirror, `wrap_multi_run_paragraph_for_test`
+  (the direct sibling of the pre-existing `wrap_single_run_paragraph_
+  for_test` a prior run already established) — the same "test
+  hand-mirrors production, keep it honest" maintenance discipline this
+  file's own prior runs have already documented needing more than once,
+  not a new pattern. A third, currently-passing test in the same file
+  (`real_world_poi_alterman_security_slide1_subtitle_italic_...`) had its
+  own multi-run branch's stale "never wrapped, exactly the pre-wrapping
+  behavior" comment and logic updated to call the same new mirror too,
+  even though its own fixture's multi-run paragraphs don't actually
+  overflow (hand-verified) and so never take that branch in practice —
+  fixed for honesty (the comment no longer matched real production
+  behavior) rather than left as a latent trap for a future corpus change.
+- 15 new/rewritten tests in `xenon-core`'s own `render.rs` lib module
+  (`build_glyph_runs_wrapping_tests`): the old `build_glyph_runs_never_
+  wraps_a_multi_run_paragraph_even_when_it_overflows` regression guard
+  (now an outdated claim) was replaced by five new tests covering the
+  cases that guard used to conflate — a fitting multi-run paragraph
+  staying unwrapped; a genuinely unbreakable multi-run stretch (two
+  space-free words) correctly falling back to unwrapped rather than a
+  bogus forced split; the REL-REQ-5 missing-shape-width degrade case; a
+  paragraph wrapping exactly at a token that spans the run boundary
+  itself (a bold word glued to the next run's own leading space); and a
+  paragraph wrapping strictly *inside* its own first run, with a
+  differently-styled second run correctly riding along on the following
+  line — each hand-computed via the exact same `greedy_fill_lines`
+  reasoning the single-run tests already use, and every one passed on
+  first execution once the implementation was correct (no assertions
+  adjusted to match unexpected output). `cargo test -p xenon-core --lib`:
+  **209 passed / 0 failed** (up from 205 at unchanged `HEAD`, `e01fe94`,
+  independently re-verified in an isolated `git worktree`, not carried
+  over from a prior run's claim); `cargo test -p xenon-core --lib --test
+  render_e2e`: **263 passed / 0 failed** (209 + 54, both suites
+  unchanged in count for `render_e2e.rs` itself — those two tests were
+  fixed, not added to). `cargo test --workspace` in that same isolated
+  worktree (built fresh, no cache, `Test_Examples/` copied in so real-file
+  tests run rather than skip): **711 passed / 0 failed**, against an
+  independently re-measured **707 passed / 0 failed** baseline at bare
+  `e01fe94` in the identical worktree (`git stash`/`git stash pop` around
+  the same build, not a separate checkout) — both totals summed
+  programmatically from every per-crate `test result:` line, not by hand
+  (a first by-hand addition this run did on its own initial fresh-tree
+  check turned out to be arithmetically wrong, 703 instead of 707;
+  caught and corrected before this entry was written by re-summing with
+  `awk` instead of eyeballing a column of numbers). `cargo fmt --check`/
+  `cargo clippy --workspace --all-targets -- -D warnings` both clean
+  (workspace-wide, including a live concurrent instance's own
+  in-progress `xenon-model` changes at the time — see `## In flight`
+  below); `layer_check.rs`'s `layer_dag_matches_arch_req_1` re-run
+  directly, still green.
+- Real CLI regression check beyond the two motivating fixtures above:
+  `poi_pptx2svg.pptx` slide 1 (the pangram paragraph the sixty-seventh/
+  sixty-eighth/sixty-ninth runs' own evidence anchored) re-rendered
+  through the actual CLI and visually inspected — still wraps/paints
+  identically to those runs' own prior evidence in every particular this
+  run did not intend to change (underline/strike/baseline-shift/
+  normAutofit scaling all still exactly as documented), confirming this
+  slice's own scope discipline held.
 
 ## Done (this iteration, 2026-07-31 seventy-sixth run — bold, italic,
 ## and underline join color in the write primitive, SPEC-01 sec16
