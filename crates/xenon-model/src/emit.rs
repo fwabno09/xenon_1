@@ -202,44 +202,49 @@ fn push_attr(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     out.push(b'"');
 }
 
-/// Rebuild `a:rPr`'s own START-TAG bytes around mutated `b`/`i`/`u`
+/// Rebuild `a:rPr`'s own START-TAG bytes around mutated `sz`/`b`/`i`/`u`
 /// attributes — the attribute counterpart to [`wrap_element`]'s
 /// content-only, verbatim-start-tag posture (this module's own doc
 /// comment: `wrap_element` sufficed for the color feature because
 /// `a:solidFill` is a *child element*, not one of `a:rPr`'s own
-/// attributes; `b`/`i`/`u` need this parallel mechanism instead).
+/// attributes; `sz`/`b`/`i`/`u` need this parallel mechanism instead).
 ///
 /// XML attributes are unordered (unlike `a:rPr`'s schema-ordered typed
 /// CHILDREN, which is what forces [`emit_run_props`]'s own careful "does
 /// a fresh a:solidFill belong before latin/ea/cs" reasoning) — so this
 /// function is free to rebuild the attribute list without any placement
 /// care. It walks the ORIGINAL `a:rPr` element's own attrs in document
-/// order and, for each one named `b`/`i`/`u` specifically, substitutes
+/// order and, for each one named `sz`/`b`/`i`/`u` specifically, substitutes
 /// `props`'s CURRENT value (formatted per the exact ECMA string
-/// conventions the read side already established: `b`/`i` as `"1"`/`"0"`
-/// per [`crate::lift`]'s own `parse_bool` acceptance set, `u` per
-/// [`underline_kind_str`]) if still `Some`, or omits that attribute
-/// entirely if now `None`; every other original attribute name/value
-/// passes through unchanged, in its original position. After that pass,
-/// any of `b`/`i`/`u` that is `Some` in `props` but was **not** found
-/// among the original attrs at all (a genuinely new attribute) is
-/// appended at the end.
+/// conventions the read side already established: `sz` as its plain
+/// decimal centipoint integer per [`crate::lift`]'s own `parse_num::<i32>`
+/// acceptance set, `b`/`i` as `"1"`/`"0"` per that module's own
+/// `parse_bool` acceptance set, `u` per [`underline_kind_str`]) if still
+/// `Some`, or omits that attribute entirely if now `None`; every other
+/// original attribute name/value passes through unchanged, in its
+/// original position. After that pass, any of `sz`/`b`/`i`/`u` that is
+/// `Some` in `props` but was **not** found among the original attrs at
+/// all (a genuinely new attribute) is appended at the end.
 ///
-/// Deliberately unconditional: this always re-derives `b`/`i`/`u` from
+/// Deliberately unconditional: this always re-derives `sz`/`b`/`i`/`u` from
 /// `props`'s CURRENT value, whether or not *this specific edit* actually
 /// touched that one field — a field the caller never touched still reads
 /// back out as whatever [`crate::lift`] originally parsed it as, so
-/// substituting it back in is a no-op in the common case. It is not a
-/// byte-for-byte no-op in one narrow case, flagged honestly: an
-/// originally-authored non-canonical boolean spelling (`b="true"` rather
-/// than `b="1"`) is reformatted to this function's own canonical `"1"`/
-/// `"0"` spelling even when that attribute itself was not part of this
-/// edit. This is a deliberate, narrow simplification (the alternative —
-/// tracking "was b/i/u individually touched by *this* call" all the way
-/// down from [`crate::edit::RunStyleEdit`] just to preserve an
-/// untouched attribute's original textual spelling — was judged not
-/// worth the added plumbing for a real-world corpus that overwhelmingly
-/// already authors `"1"`/`"0"`), not a silent one.
+/// substituting it back in is a no-op in the common case (`sz`
+/// specifically: its formatting is a plain `i32` decimal via
+/// [`i32::to_string`], the same textual shape [`crate::lift`]'s own
+/// `parse_num::<i32>` accepts back, so an untouched, canonically-authored
+/// `sz` round-trips byte-for-byte). It is not a byte-for-byte no-op in one
+/// narrow case, flagged honestly: an originally-authored non-canonical
+/// boolean spelling (`b="true"` rather than `b="1"`) is reformatted to
+/// this function's own canonical `"1"`/`"0"` spelling even when that
+/// attribute itself was not part of this edit. This is a deliberate,
+/// narrow simplification (the alternative — tracking "was sz/b/i/u
+/// individually touched by *this* call" all the way down from
+/// [`crate::edit::RunStyleEdit`] just to preserve an untouched attribute's
+/// original textual spelling — was judged not worth the added plumbing for
+/// a real-world corpus that overwhelmingly already authors `"1"`/`"0"`
+/// and plain decimal `sz` values), not a silent one.
 ///
 /// **Honest limitation**: `RawAttr` carries no per-attribute span (only
 /// name + raw value bytes — "no per-attribute span" per its own doc
@@ -264,6 +269,7 @@ fn build_run_props_start_tag(tree: &RawTree, elem_node: usize, props: &RunProps)
         return Vec::new();
     };
 
+    let mut seen_sz = false;
     let mut seen_b = false;
     let mut seen_i = false;
     let mut seen_u = false;
@@ -272,6 +278,12 @@ fn build_run_props_start_tag(tree: &RawTree, elem_node: usize, props: &RunProps)
     out.extend_from_slice(name);
     for attr in attrs {
         match attr.name.as_slice() {
+            b"sz" => {
+                seen_sz = true;
+                if let Some(sz) = props.sz_centipt {
+                    push_attr(&mut out, b"sz", sz.to_string().as_bytes());
+                }
+            }
             b"b" => {
                 seen_b = true;
                 if let Some(b) = props.bold {
@@ -291,6 +303,11 @@ fn build_run_props_start_tag(tree: &RawTree, elem_node: usize, props: &RunProps)
                 }
             }
             _ => push_attr(&mut out, &attr.name, &attr.value_raw),
+        }
+    }
+    if !seen_sz {
+        if let Some(sz) = props.sz_centipt {
+            push_attr(&mut out, b"sz", sz.to_string().as_bytes());
         }
     }
     if !seen_b {

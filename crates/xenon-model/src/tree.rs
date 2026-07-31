@@ -618,6 +618,63 @@ impl RunProps {
             UnderlineKind::None
         });
     }
+
+    /// Sets this run's `a:rPr@sz` (font size, centipoints). Same "no
+    /// position bookkeeping" shape as [`RunProps::set_bold`]/
+    /// [`RunProps::set_italic`]/[`RunProps::set_underline_kind`] — `@sz` is
+    /// another one of `a:rPr`'s own plain *attributes*, not a child
+    /// element, so [`crate::emit::build_run_props_start_tag`] rebuilds it
+    /// the identical substitute-in-place-or-omit-or-append way it already
+    /// does for `b`/`i`/`u` (see that function's own doc comment).
+    ///
+    /// **Unlike** `set_bold`/`set_italic`/`set_underline_kind`, this one is
+    /// fallible: `bold: bool` and `UnderlineKind`'s 18 named variants are
+    /// both types whose entire value space is already legal ECMA input (no
+    /// validation step to get wrong or skip, the same "unrepresentable by
+    /// construction" shape [`RunProps::set_solid_fill_rgb`]'s own doc
+    /// comment already establishes for its `u8` RGB channels) — `centipt:
+    /// i32` has no such luck: SPEC-01's own field table (the
+    /// `CharacterProps.*` row, transcribing ECMA `ST_TextFontSize`) gives
+    /// this attribute a real, narrower legal range, `100..=400_000`
+    /// centipoints (1pt through 4000pt), that plain `i32` does not enforce
+    /// on its own. REL-REQ-5 asks for "reject a nonsensical value cleanly
+    /// rather than writing malformed XML" — a value outside that range
+    /// would round-trip as syntactically well-formed but ECMA-nonconformant
+    /// XML if written anyway, so this method validates at the one point a
+    /// fresh value actually enters the model (a caller-supplied edit, not
+    /// an already-authored value being read back — [`crate::lift`]'s own
+    /// read side deliberately does **not** range-check `sz_centipt`,
+    /// "preserve authored value beats a lossy guess"/"type the lexical
+    /// space, don't range-validate at lift" — this setter's stricter
+    /// posture is for *new* values a caller is about to write, not for
+    /// values already sitting in a file this crate is just carrying
+    /// through).
+    ///
+    /// Returns `true` and sets [`RunProps::sz_centipt`] to `Some(centipt)`
+    /// when `centipt` is in range; returns `false` and leaves
+    /// [`RunProps::sz_centipt`] completely untouched otherwise — never
+    /// clamps or otherwise fabricates a substitute value (REL-REQ-5:
+    /// degrade gracefully, never fabricate). Callers that want a named,
+    /// reportable error instead of a bare `bool` (e.g.
+    /// [`crate::edit::set_run_style_and_reserialize`]) check this return
+    /// value themselves and translate a `false` into their own error type.
+    #[must_use = "a false return means the value was rejected and RunProps::sz_centipt was left \
+                  unchanged -- ignoring it silently drops the edit"]
+    pub fn set_size_centipt(&mut self, centipt: i32) -> bool {
+        if !Self::SZ_CENTIPT_RANGE.contains(&centipt) {
+            return false;
+        }
+        self.sz_centipt = Some(centipt);
+        true
+    }
+
+    /// `a:rPr@sz`'s ECMA-legal range, `ST_TextFontSize`: SPEC-01's own
+    /// `CharacterProps.*` field-table row states it plainly — "size in
+    /// centipoints u32, valid 100..=400000" — 1pt through 4000pt.
+    /// [`RunProps::set_size_centipt`]'s own range check, named so the bound
+    /// is stated in exactly one place rather than repeated as a magic
+    /// literal at every call/test site that needs it.
+    pub const SZ_CENTIPT_RANGE: core::ops::RangeInclusive<i32> = 100..=400_000;
 }
 
 /// One run (`a:r` / `a:br` / `a:fld`). Run properties (`a:rPr`) are

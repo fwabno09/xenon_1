@@ -26,16 +26,38 @@
 //! independent read paths — (a) `xenon_core::text::resolve_slide_run_styles`
 //! (the model-level bold/italic/underline resolver) and (b) a real render,
 //! pixel evidence.
+//!
+//! [`real_file_edit_sets_font_size_and_resolves_and_renders_the_change`]
+//! extends the same real-file discipline again, this time to the font-size
+//! slice (`RunProps::set_size_centipt`/`RunStyleEdit::size_centipt`): the
+//! same fixture's same target run, its *already-authored* `sz="2000"`
+//! flipped first much larger then much smaller, each proven through the
+//! same two independent read paths —
+//!
+//! (a) `xenon_core::text::resolve_slide_text_runs`'s own
+//!     `ResolvedTextRun::sz_centipt` (the field that actually carries a
+//!     run's resolved size, confirmed scaled by this shape's own authored
+//!     `a:normAutofit` factor exactly like every other run on it — not a
+//!     special case this edit introduces);
+//! (b) a real render, pixel evidence scoped to the target run's own owning
+//!     shape (not the whole image): the shape's own resolved device-space
+//!     box, read via the real, unmodified `xenon_core::render::
+//!     resolve_slide_scene_with_theme` + `xenon_layout::math::
+//!     emu_to_px_scaled` (the exact conversion the renderer itself uses,
+//!     not a reimplemented one), crops the ink count to the one shape the
+//!     edited run lives in.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
 use std::path::PathBuf;
 
-use xenon_core::render::{render_slide_png_with_theme, slide_part_names};
+use xenon_core::render::{
+    render_slide_png_with_theme, resolve_slide_scene_with_theme, slide_part_names,
+};
 use xenon_core::text::{resolve_slide_run_styles, resolve_slide_text_runs};
 use xenon_core::theme::{ClrMap, ColorScheme};
 use xenon_layout::color::ResolvedColor;
-use xenon_layout::math::SCALE_FX_ONE;
+use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_model::edit::{
     set_run_color_and_reserialize, set_run_style_and_reserialize, RunStyleEdit,
 };
@@ -405,5 +427,308 @@ fn real_file_edit_sets_bold_italic_underline_together_and_resolves_and_renders_t
     assert_ne!(
         original_pixels, edited_pixels,
         "the rendered pixels must actually change after a bold/italic/underline edit"
+    );
+}
+
+/// The target run's own owning shape's resolved device-space pixel box
+/// `(x_min, y_min, x_max, y_max)` — the real, unmodified
+/// `resolve_slide_scene_with_theme` (production geometry resolution,
+/// placeholder-chain-aware, the same function `render_slide_png_with_theme`
+/// itself calls internally) plus `emu_to_px_scaled` (the exact EMU-to-px
+/// conversion `xenon-raster`'s own renderer uses for every resolved
+/// quantity it paints, `crates/xenon-raster/src/render.rs`'s own
+/// `px_dimension`/quad-building call sites) — never a reimplemented or
+/// guessed layout, so this crop always matches whatever the renderer
+/// actually painted for this exact shape.
+fn shape_px_aabb(pptx_bytes: &[u8], part_name: &str, shape_id: ObjectId) -> (u32, u32, u32, u32) {
+    let scene_info = resolve_slide_scene_with_theme(pptx_bytes, part_name)
+        .unwrap_or_else(|e| panic!("resolve_slide_scene_with_theme must succeed: {e}"));
+    let shape = scene_info
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == shape_id)
+        .expect("target shape resolves in the scene");
+    let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+    (
+        emu_to_px_scaled(min_x, SCALE_FX_ONE).max(0) as u32,
+        emu_to_px_scaled(min_y, SCALE_FX_ONE).max(0) as u32,
+        emu_to_px_scaled(max_x, SCALE_FX_ONE).max(0) as u32,
+        emu_to_px_scaled(max_y, SCALE_FX_ONE).max(0) as u32,
+    )
+}
+
+/// Count pixels whose RGB differs from `background`, restricted to the
+/// axis-aligned box `(x_min, y_min, x_max, y_max)` (pixel coordinates,
+/// `x_max`/`y_max` exclusive) — the same "how much ink is painted" measure
+/// [`count_non_background_pixels`] already uses, scoped to one shape's own
+/// resolved region instead of the whole image, so a change to one run's
+/// font size is measured against the one shape that run actually lives in,
+/// not diluted by (or confused with) every other shape on the slide.
+fn count_non_background_pixels_in_box(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    background: (u8, u8, u8),
+    (x_min, y_min, x_max, y_max): (u32, u32, u32, u32),
+) -> u64 {
+    let mut count = 0u64;
+    for y in y_min..y_max.min(height) {
+        for x in x_min..x_max.min(width) {
+            let idx = ((y * width + x) * 4) as usize;
+            let p = (pixels[idx], pixels[idx + 1], pixels[idx + 2]);
+            if p != background {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// `Test_Examples/pptx/poi_pptx2svg.pptx` slide 1's SAME target run as
+/// [`real_file_edit_resolves_and_renders_the_new_run_color`] above
+/// (`TARGET_CNVPR_ID`/`TARGET_PARAGRAPH`/`TARGET_RUN` — self-closing
+/// `<a:rPr lang="en-US" sz="2000" dirty="0"/>`, an *already-authored*
+/// `sz="2000"` this time, the "flip an existing value" case
+/// `crates/xenon-model/tests/edit.rs`'s own
+/// `round_trip_flips_an_already_authored_sz_value_in_place` covers
+/// synthetically), this time its font size changed — first much larger,
+/// then, from the same original bytes, much smaller — via
+/// [`set_run_style_and_reserialize`]'s `size_centipt` field, proven through
+/// the same two independent, completely unmodified, real engine read paths
+/// every other test in this module uses:
+///
+/// (a) `Package::open` + `lift_part` + `xenon_core::text::
+///     resolve_slide_text_runs` — the model-level resolver, whose
+///     `ResolvedTextRun::sz_centipt` is the field that actually carries a
+///     run's resolved size (not `resolve_slide_run_styles`, which only
+///     carries bold/italic/underline/strike/baseline-shift). This shape
+///     authors a real `a:normAutofit` shrink (confirmed live below: the
+///     original authored `sz="2000"` resolves to `1700`, a 0.85 factor),
+///     so the edited authored value is expected to resolve through that
+///     *same* factor, not a bare pass-through — proving the edit reaches
+///     the model through the engine's own real resolution chain, not just
+///     a byte-level XML check;
+/// (b) `xenon_core::render::render_slide_png_with_theme` — a real render,
+///     proven changed by a strict increase (growing the run to `sz="6000"`)
+///     or strict decrease (shrinking it to `sz="300"`) in total painted
+///     ("non-background") pixels *within the edited run's own owning
+///     shape's resolved box* ([`shape_px_aabb`]/
+///     [`count_non_background_pixels_in_box`] — real production geometry
+///     resolution, not a guessed crop), against that exact same original
+///     count from the same starting bytes: a materially larger glyph
+///     paints strictly more ink, a materially smaller one strictly less —
+///     real, measured, size-direction-correct pixel evidence, not merely
+///     "the rendered bytes differ somewhere."
+#[test]
+fn real_file_edit_sets_font_size_and_resolves_and_renders_the_change() {
+    let Some(original) = test_examples_pptx_or_skip("poi_pptx2svg.pptx") else {
+        return;
+    };
+
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let shape_id = ObjectId::derive_shape(&slide1, TARGET_CNVPR_ID);
+
+    // Fixture precondition, checked live: the target run really does
+    // already author sz="2000" and resolve (through this shape's own
+    // authored a:normAutofit shrink) to sz_centipt 1700, not the bare 2000
+    // -- so this test's own later "flip to 6000/300" assertions compare
+    // against a real, measured baseline, not an assumed one.
+    let original_resolved_sz = {
+        let tree = xenon_xml::rawtree::RawTree::parse(
+            package.part(&slide1).expect("slide1 part present").bytes(),
+            &XmlLimits::default(),
+        )
+        .expect("slide1 parses");
+        let mut diags = Vec::new();
+        let lifted = lift_part(&tree, &slide1, &mut diags)
+            .expect("lift_part must not hit E_INTERNAL")
+            .expect("shape-bearing");
+        let text_runs =
+            resolve_slide_text_runs(&lifted.tree, &ClrMap::default(), &ColorScheme::default());
+        let before = text_runs
+            .iter()
+            .find(|r| {
+                r.shape_id == shape_id
+                    && r.paragraph_index == TARGET_PARAGRAPH
+                    && r.run_index == TARGET_RUN
+            })
+            .expect("target run resolves before the edit");
+        before.sz_centipt
+    };
+    assert_eq!(
+        original_resolved_sz, 1700,
+        "fixture precondition: the target run's authored sz=\"2000\" must resolve to 1700 \
+         (this shape's own real a:normAutofit fontScale, 85%) before this test's own edits"
+    );
+
+    let original_render = render_slide_png_with_theme(&original, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("original render must succeed: {e}"));
+    let (orig_w, orig_h, original_pixels) = decode_png(&original_render);
+    let background = (original_pixels[0], original_pixels[1], original_pixels[2]);
+    let shape_box = shape_px_aabb(&original, &slide1, shape_id);
+    let original_ink_in_shape =
+        count_non_background_pixels_in_box(&original_pixels, orig_w, orig_h, background, shape_box);
+
+    // ---------------------------------------------------------- GROW case
+    let grown = set_run_style_and_reserialize(
+        &original,
+        &slide1,
+        shape_id,
+        TARGET_PARAGRAPH,
+        TARGET_RUN,
+        RunStyleEdit {
+            size_centipt: Some(6000),
+            ..RunStyleEdit::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("grow edit must succeed: {e}"));
+
+    // -------------------------------------------------------- proof (a)
+    let grown_package = open_package(&grown);
+    assert!(
+        grown_package.diagnostics().is_empty(),
+        "unexpected diagnostics opening the grown package: {:?}",
+        grown_package.diagnostics()
+    );
+    let grown_part = grown_package.part(&slide1).expect("slide1 part present");
+    let grown_tree = xenon_xml::rawtree::RawTree::parse(grown_part.bytes(), &XmlLimits::default())
+        .expect("grown slide1 parses");
+    let mut grown_diags = Vec::new();
+    let grown_lifted = lift_part(&grown_tree, &slide1, &mut grown_diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("still shape-bearing");
+    assert!(
+        grown_diags.is_empty(),
+        "unexpected lift diagnostics: {grown_diags:?}"
+    );
+    let grown_text_runs = resolve_slide_text_runs(
+        &grown_lifted.tree,
+        &ClrMap::default(),
+        &ColorScheme::default(),
+    );
+    let grown_run = grown_text_runs
+        .iter()
+        .find(|r| {
+            r.shape_id == shape_id
+                && r.paragraph_index == TARGET_PARAGRAPH
+                && r.run_index == TARGET_RUN
+        })
+        .expect("target run resolves after the grow edit");
+    assert_eq!(
+        grown_run.sz_centipt, 5100,
+        "resolve_slide_text_runs must report sz_centipt scaled through this shape's own \
+         85% normAutofit factor (6000 authored -> 5100 resolved), not the bare authored value"
+    );
+    assert_eq!(
+        grown_run.text, "The Paragraphs and Rich Formatting portion of the ",
+        "the run's own text must be completely unchanged by a size-only edit"
+    );
+
+    // -------------------------------------------------------- proof (b)
+    let grown_render = render_slide_png_with_theme(&grown, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("grown render must succeed: {e}"));
+    let (grown_w, grown_h, grown_pixels) = decode_png(&grown_render);
+    assert_eq!(
+        (grown_w, grown_h),
+        (orig_w, orig_h),
+        "a size-only edit must not change the rendered slide's own pixel dimensions"
+    );
+    let grown_ink_in_shape =
+        count_non_background_pixels_in_box(&grown_pixels, grown_w, grown_h, background, shape_box);
+    assert!(
+        grown_ink_in_shape > original_ink_in_shape,
+        "expected strictly more painted (non-background) pixels within the target run's \
+         own owning shape after growing it from sz=2000 to sz=6000; \
+         before={original_ink_in_shape} after={grown_ink_in_shape}"
+    );
+
+    // -------------------------------------------------------- SHRINK case
+    // From the SAME original bytes (not the grown ones) -- an independent
+    // edit, proving the direction of the pixel-count change tracks the
+    // direction of the size change, not just "any edit adds ink."
+    let shrunk = set_run_style_and_reserialize(
+        &original,
+        &slide1,
+        shape_id,
+        TARGET_PARAGRAPH,
+        TARGET_RUN,
+        RunStyleEdit {
+            size_centipt: Some(300),
+            ..RunStyleEdit::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("shrink edit must succeed: {e}"));
+
+    let shrunk_package = open_package(&shrunk);
+    assert!(
+        shrunk_package.diagnostics().is_empty(),
+        "unexpected diagnostics opening the shrunk package: {:?}",
+        shrunk_package.diagnostics()
+    );
+    let shrunk_part = shrunk_package.part(&slide1).expect("slide1 part present");
+    let shrunk_tree =
+        xenon_xml::rawtree::RawTree::parse(shrunk_part.bytes(), &XmlLimits::default())
+            .expect("shrunk slide1 parses");
+    let mut shrunk_diags = Vec::new();
+    let shrunk_lifted = lift_part(&shrunk_tree, &slide1, &mut shrunk_diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("still shape-bearing");
+    assert!(
+        shrunk_diags.is_empty(),
+        "unexpected lift diagnostics: {shrunk_diags:?}"
+    );
+    let shrunk_text_runs = resolve_slide_text_runs(
+        &shrunk_lifted.tree,
+        &ClrMap::default(),
+        &ColorScheme::default(),
+    );
+    let shrunk_run = shrunk_text_runs
+        .iter()
+        .find(|r| {
+            r.shape_id == shape_id
+                && r.paragraph_index == TARGET_PARAGRAPH
+                && r.run_index == TARGET_RUN
+        })
+        .expect("target run resolves after the shrink edit");
+    assert_eq!(
+        shrunk_run.sz_centipt, 255,
+        "resolve_slide_text_runs must report sz_centipt scaled through this shape's own \
+         85% normAutofit factor (300 authored -> 255 resolved)"
+    );
+
+    let shrunk_render = render_slide_png_with_theme(&shrunk, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("shrunk render must succeed: {e}"));
+    let (shrunk_w, shrunk_h, shrunk_pixels) = decode_png(&shrunk_render);
+    assert_eq!(
+        (shrunk_w, shrunk_h),
+        (orig_w, orig_h),
+        "a size-only edit must not change the rendered slide's own pixel dimensions"
+    );
+    let shrunk_ink_in_shape = count_non_background_pixels_in_box(
+        &shrunk_pixels,
+        shrunk_w,
+        shrunk_h,
+        background,
+        shape_box,
+    );
+    assert!(
+        shrunk_ink_in_shape < original_ink_in_shape,
+        "expected strictly fewer painted (non-background) pixels within the target run's \
+         own owning shape after shrinking it from sz=2000 to sz=300; \
+         before={original_ink_in_shape} after={shrunk_ink_in_shape}"
+    );
+
+    assert_ne!(
+        original_pixels, grown_pixels,
+        "the rendered pixels must actually change after growing the run's font size"
+    );
+    assert_ne!(
+        original_pixels, shrunk_pixels,
+        "the rendered pixels must actually change after shrinking the run's font size"
     );
 }

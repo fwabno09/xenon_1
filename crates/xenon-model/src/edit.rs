@@ -3,8 +3,8 @@
 //!
 //! [`set_run_style_and_reserialize`] is a standalone function scoped to
 //! exactly one run's own direct properties — color, bold, italic,
-//! underline, any subset of the four combinable in one call/one re-save
-//! (not four separate open-edit-save round trips) — deliberately **not**
+//! underline, font size, any subset of the five combinable in one call/one
+//! re-save (not five separate open-edit-save round trips) — deliberately **not**
 //! wired into the frozen `Engine::apply_transaction` op set (`set_run_text`
 //! / `set_shape_transform` / `reset_all` — CLAUDE.md's own frozen-surfaces
 //! list). [`set_run_color_and_reserialize`] is its original, still-shipped
@@ -91,6 +91,23 @@ pub enum EditError {
         paragraph_index: u32,
         run_index: u32,
     },
+    /// `edit.size_centipt` was `Some` but outside
+    /// [`crate::tree::RunProps::SZ_CENTIPT_RANGE`] (ECMA `ST_TextFontSize`,
+    /// SPEC-01's `CharacterProps.*` field-table row: `100..=400_000`
+    /// centipoints, 1pt through 4000pt) —
+    /// [`crate::tree::RunProps::set_size_centipt`] returned `false`,
+    /// reported here as a named error rather than silently ignored or
+    /// clamped (REL-REQ-5: reject a nonsensical value cleanly, never
+    /// fabricate a substitute). Checked *before* any field of `edit` is
+    /// applied, the same "an invalid identity/value fails the whole call,
+    /// never a partial apply" posture every other validation in this
+    /// function follows.
+    InvalidFontSize {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+        centipt: i32,
+    },
     /// [`RunStyleEdit`] passed to [`set_run_style_and_reserialize`] had
     /// every field `None` — no actual change requested. REL-REQ-5's
     /// "degrade gracefully" posture is read here as "report a real, named
@@ -154,6 +171,18 @@ impl core::fmt::Display for EditError {
                 f,
                 "shape {}: paragraph {paragraph_index}, run {run_index} has no a:rPr",
                 shape_id.to_hex()
+            ),
+            EditError::InvalidFontSize {
+                shape_id,
+                paragraph_index,
+                run_index,
+                centipt,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index}, run {run_index}: font size {centipt} \
+                 centipt out of range ({:?})",
+                shape_id.to_hex(),
+                crate::tree::RunProps::SZ_CENTIPT_RANGE
             ),
             EditError::NoStyleChangeRequested {
                 shape_id,
@@ -264,6 +293,16 @@ pub struct RunStyleEdit {
     /// `italic`'s own plain booleans already take); `None` leaves
     /// underline untouched.
     pub underline: Option<bool>,
+    /// New font size in centipoints
+    /// ([`crate::tree::RunProps::set_size_centipt`]); `None` leaves size
+    /// untouched. A value outside
+    /// [`crate::tree::RunProps::SZ_CENTIPT_RANGE`] fails the whole call
+    /// with [`EditError::InvalidFontSize`], the same "invalid value fails
+    /// the whole call" posture every other field of this orchestrator
+    /// already follows for invalid *identity* (unlike `bold`/`italic`/
+    /// `underline`, whose `bool`/simple-on-off shapes have no invalid
+    /// value to reject in the first place).
+    pub size_centipt: Option<i32>,
 }
 
 impl RunStyleEdit {
@@ -273,6 +312,7 @@ impl RunStyleEdit {
             && self.bold.is_none()
             && self.italic.is_none()
             && self.underline.is_none()
+            && self.size_centipt.is_none()
     }
 }
 
@@ -285,27 +325,30 @@ impl RunStyleEdit {
 /// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
 /// the named part, walks its shape tree to the run identified by
 /// `(shape_id, paragraph_index, run_index)`, applies whichever fields of
-/// `edit` are `Some` (any subset of the four, including all four, in one
+/// `edit` are `Some` (any subset of the five, including all five, in one
 /// call — [`RunProps::set_solid_fill_rgb`]/[`RunProps::set_bold`]/
-/// [`RunProps::set_italic`]/[`RunProps::set_underline`]), re-emits that one
-/// part's bytes via [`emit_edited_part`] (every byte outside the touched
-/// `a:rPr` unchanged from the original — [`crate::emit`]'s own contract),
-/// and reassembles the whole package: the edited part freshly
-/// Deflate-6-compressed ([`compress_member`]), every other part
-/// **raw-copied at the ZIP-member level** (original compressed bytes,
-/// method, and CRC32 untouched — [`read_member_raw_bytes`], the same
-/// IO-REQ-7 clean-part rule `xenon_opc::writer::reserialize_unedited`
-/// already follows), in the original member order
-/// ([`xenon_opc::container::read_inventory`]'s own central-directory
-/// order, IO-INV-5).
+/// [`RunProps::set_italic`]/[`RunProps::set_underline`]/
+/// [`RunProps::set_size_centipt`]), re-emits that one part's bytes via
+/// [`emit_edited_part`] (every byte outside the touched `a:rPr` unchanged
+/// from the original — [`crate::emit`]'s own contract), and reassembles
+/// the whole package: the edited part freshly Deflate-6-compressed
+/// ([`compress_member`]), every other part **raw-copied at the ZIP-member
+/// level** (original compressed bytes, method, and CRC32 untouched —
+/// [`read_member_raw_bytes`], the same IO-REQ-7 clean-part rule
+/// `xenon_opc::writer::reserialize_unedited` already follows), in the
+/// original member order ([`xenon_opc::container::read_inventory`]'s own
+/// central-directory order, IO-INV-5).
 ///
 /// `edit.is_empty()` (every field `None`) is
 /// [`EditError::NoStyleChangeRequested`] rather than a quiet `Ok` no-op —
 /// see that variant's own doc comment. Every other identity-resolution
 /// failure (`part_name`/`shape_id`/`paragraph_index`/`run_index`) is
-/// checked and reported *before* any field of `edit` is applied — an
-/// invalid identity fails the whole call, never a partial apply of some
-/// fields and not others.
+/// checked and reported *before* any field of `edit` is applied to the
+/// returned bytes — an invalid identity, or an out-of-range
+/// `edit.size_centipt` ([`EditError::InvalidFontSize`]), fails the whole
+/// call: the function only ever returns a freshly re-serialized whole
+/// package on `Ok`, never a partial apply of some fields and not others on
+/// the bytes a caller actually receives.
 pub fn set_run_style_and_reserialize(
     pptx_bytes: &[u8],
     part_name: &str,
@@ -365,6 +408,16 @@ pub fn set_run_style_and_reserialize(
         }
         if let Some(underline) = edit.underline {
             run_props.set_underline(underline);
+        }
+        if let Some(centipt) = edit.size_centipt {
+            if !run_props.set_size_centipt(centipt) {
+                return Err(EditError::InvalidFontSize {
+                    shape_id,
+                    paragraph_index,
+                    run_index,
+                    centipt,
+                });
+            }
         }
         color_edit
     };

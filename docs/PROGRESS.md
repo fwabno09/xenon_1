@@ -2740,8 +2740,75 @@
   (re-serializes as `name="value"`) — schema-valid, not a correctness
   bug, documented in the function's own doc comment.
 
+  **Seventy-eighth run: font size (`a:rPr@sz`) joins color/bold/
+  italic/underline in the write primitive** — user's own direct
+  follow-up ("now do different font sizes"). The smallest of the four
+  write-primitive extensions so far: `sz` is *also* just an `a:rPr`
+  attribute, so it slots directly into the exact `build_run_props_
+  start_tag` substitute-in-place-or-omit-or-append mechanism the
+  seventy-sixth run's own bold/italic/underline work already
+  established, with one genuinely new wrinkle the other three
+  didn't have — `sz_centipt: i32` has a real ECMA range narrower than
+  `i32`'s own (`ST_TextFontSize`, 100..=400_000 centipoints, i.e.
+  1pt to 4000pt, cited directly from `specs/spec01.tex`), so
+  `RunProps::set_size_centipt` is the write primitive's first
+  *fallible* setter — `#[must_use] fn(&mut self, centipt: i32) -> bool`,
+  rejecting an out-of-range value outright (field left untouched, no
+  malformed XML ever written) rather than clamping or silently
+  accepting it, REL-REQ-5's own "never fabricate a plausible-but-wrong
+  answer" posture applied to a numeric bound for the first time in
+  this family of features. `RunStyleEdit` gained `size_centipt:
+  Option<i32>`; `set_run_style_and_reserialize` turns a `false` from
+  the setter into a new named `EditError::InvalidFontSize` before any
+  bytes are ever returned. Proven on the same real fixture every prior
+  write-primitive run has anchored (`Test_Examples/pptx/
+  poi_pptx2svg.pptx` slide1's "Content Placeholder 4", `sz="2000"`,
+  itself already shrunk to `1700` by its own real, authored
+  `a:normAutofit` 85% factor — confirmed still correctly applied
+  *after* the edit too, not bypassed): grown to `sz="6000"` and,
+  separately, shrunk to `sz="300"`, each independently re-opened
+  through `resolve_slide_text_runs` and re-rendered through the real,
+  unmodified `render_slide_png_with_theme`, with non-background ink
+  strictly *increasing* for the grow case (39,476 -> 51,990 px) and
+  strictly *decreasing* for the shrink case (39,476 -> 32,483 px) —
+  measured within the edited run's own real device-space shape box
+  (via the same `resolve_slide_scene_with_theme`/`emu_to_px_scaled`
+  conversion the renderer itself uses, not a guessed crop), each bound
+  empirically measured before being hard-coded into the assertion, not
+  assumed. `cargo test --workspace`/`clippy --all-targets -- -D
+  warnings`/`fmt --check` all clean; `xenon-model`'s own `tests/
+  edit.rs` gained 9 new tests (3 setter unit tests incl. both range
+  endpoints and four rejection cases; 6 round-trip tests — fresh
+  insert, flip an existing value, a genuine five-way combine with
+  color+bold+italic+underline all in one call, sibling-shape
+  isolation, the XML-declaration-preservation regression guard
+  re-verified once more since this is new code in the shared
+  start-tag rewriter, and the reject-before-writing-anything case).
+  Adversarially reviewed by one independent agent (this extension's
+  own smaller surface — reusing an already-twice-reviewed mechanism
+  for one more attribute — didn't call for the full two-reviewer
+  treatment the color and bold/italic/underline runs each got): hand-
+  traced the substitute/append logic against real output bytes for
+  both the already-authored and newly-inserted cases, independently
+  confirmed the range check's exact citation and behavior, re-verified
+  the XML declaration and the combined-edit case, and reran the full
+  test suite independently rather than trusting the report. Found no
+  real defect. Landed cleanly alongside a second concurrent instance's
+  own unrelated multi-run-paragraph line-wrapping work (`xenon_core::
+  render.rs`/`tests/render_e2e.rs`, its own commit below) — zero file
+  overlap, confirmed via `git status`/`git diff --stat` both before
+  starting and immediately before staging.
+
 ## In flight
-- **Seventy-seventh run (this run) — another non-colliding concurrency
+- **Seventy-eighth run (this run) — the fourth live edit/mutation-zone
+  instance the seventy-seventh run above found and correctly left
+  alone, now finished by the same instance that started it**: font
+  size joins the write primitive — see `## Status` above for the full
+  account. Zero file overlap with the seventy-seventh run's own
+  multi-run line-wrapping work the whole time, confirmed via `git
+  status`/`git diff --stat` both before starting and immediately
+  before staging this run's own five files.
+- **Seventy-seventh run — another non-colliding concurrency
   episode, a fourth live edit/mutation-zone instance found and again
   correctly left alone**: this run's own briefing named the multi-run/
   justified
@@ -3917,6 +3984,77 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-07-31 seventy-eighth run — font size
+## joins the write primitive, SPEC-01 sec16 a:rPr@sz, App K B.5/B.47)
+- User's own direct follow-up to the bold/italic/underline write
+  extension: "now do different font sizes" — `a:rPr@sz` joins
+  color/bold/italic/underline in `RunStyleEdit`, any subset alone or
+  combined with the rest in one save.
+- The smallest of the four write-primitive extensions landed so far:
+  `sz` is *also* just an `a:rPr` attribute, so it slots directly into
+  the exact `build_run_props_start_tag` mechanism the seventy-sixth
+  run's own bold/italic/underline work already built (substitute in
+  place when already authored, omit when unset, append when newly
+  added) — one new `sz` arm, the shared machinery itself untouched.
+- One genuinely new wrinkle the other three didn't have: `sz_centipt:
+  i32` has a real ECMA range narrower than `i32`'s own
+  (`ST_TextFontSize`, `100..=400_000` centipoints, 1pt to 4000pt,
+  cited directly from `specs/spec01.tex`), so `RunProps::
+  set_size_centipt` is the write primitive's first **fallible** setter
+  — `#[must_use] fn(&mut self, centipt: i32) -> bool`, rejecting an
+  out-of-range value outright (field left untouched, no malformed XML
+  ever written) rather than clamping or silently accepting it —
+  REL-REQ-5's "never fabricate a plausible-but-wrong answer" posture
+  applied to a numeric bound for the first time in this feature
+  family. `set_run_style_and_reserialize` turns a `false` from the
+  setter into a new named `EditError::InvalidFontSize` before any
+  bytes are ever returned to the caller.
+- Proven on the same real fixture every write-primitive run so far has
+  anchored (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's "Content
+  Placeholder 4", authored `sz="2000"`, itself already shrunk to
+  `1700` by its own real, authored `a:normAutofit` 85% factor —
+  confirmed the autofit scale still correctly applies *after* the
+  edit too, not bypassed): grown to `sz="6000"` and, separately from
+  the same original bytes, shrunk to `sz="300"`, each independently
+  reopened through `resolve_slide_text_runs` and re-rendered through
+  the real, unmodified `render_slide_png_with_theme`, with
+  non-background ink strictly *increasing* for the grow case (39,476
+  -> 51,990 px) and strictly *decreasing* for the shrink case (39,476
+  -> 32,483 px) — measured within the edited run's own real
+  device-space shape box (the same `resolve_slide_scene_with_theme`/
+  `emu_to_px_scaled` conversion the renderer itself uses, not a
+  guessed crop), each bound empirically measured before being
+  hard-coded into the assertion.
+- `cargo test --workspace`/`clippy --workspace --all-targets -- -D
+  warnings`/`fmt --check` all clean. `xenon-model`'s own `tests/
+  edit.rs` gained 9 new tests: 3 setter unit tests (both range
+  endpoints, four rejection cases including negative/zero/just-over/
+  just-under) and 6 round-trip tests (fresh insert, flip an existing
+  value, a genuine five-way combine with color+bold+italic+underline
+  all in one call, sibling-shape isolation, the XML-declaration-
+  preservation regression guard re-verified once more since this run
+  touches new code inside the shared start-tag rewriter, and
+  reject-before-writing-anything).
+- Adversarially reviewed by one independent agent (this extension's
+  own smaller surface — reusing an already-twice-reviewed mechanism
+  for one more attribute — didn't call for the two-reviewer treatment
+  the color and bold/italic/underline runs each got): hand-traced the
+  substitute/append logic against real output bytes for both the
+  already-authored and newly-inserted cases, independently confirmed
+  the range check's exact citation and behavior, re-verified the XML
+  declaration and the five-way combined-edit case, reran the full test
+  suite independently. Found no real defect.
+- Landed cleanly alongside a second, unrelated concurrent instance's
+  own multi-run-paragraph line-wrapping work (the seventy-seventh
+  run's own commit, directly above) — zero file overlap the entire
+  time, confirmed via `git status`/`git diff --stat` both before
+  starting and immediately before staging this run's own five files.
+- REQ: SPEC-01 §16 (`a:rPr@sz`'s own attribute-lift table, the same
+  one `lift.rs`'s read-side `run_props_attr_fields` already
+  implements — this run is that table's write-side inverse for `sz`,
+  same posture the seventy-sixth run already established for `b`/`i`/
+  `u`), App K B.5/B.47 (unchanged, reused as-is).
 
 ## Done (this iteration, 2026-07-31 seventy-seventh run — multi-run
 ## paragraph line-wrapping, SPEC-04 LR-A3/LR-REQ-7b, xenon_core::render

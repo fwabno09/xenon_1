@@ -156,6 +156,70 @@ fn set_underline_kind_sets_the_exact_variant_given() {
 }
 
 #[test]
+fn set_size_centipt_sets_some_value_when_in_range() {
+    let mut props = bare_run_props(7);
+    assert!(props.sz_centipt.is_none(), "fixture precondition");
+
+    let ok = props.set_size_centipt(4400);
+    assert!(ok, "4400 (44pt) is well inside the legal range");
+    assert_eq!(props.sz_centipt, Some(4400));
+}
+
+#[test]
+fn set_size_centipt_accepts_both_range_endpoints() {
+    let mut low = bare_run_props(7);
+    assert!(
+        low.set_size_centipt(100),
+        "100 centipt (1pt) is the ECMA ST_TextFontSize lower bound, must be accepted"
+    );
+    assert_eq!(low.sz_centipt, Some(100));
+
+    let mut high = bare_run_props(7);
+    assert!(
+        high.set_size_centipt(400_000),
+        "400_000 centipt (4000pt) is the ECMA ST_TextFontSize upper bound, must be accepted"
+    );
+    assert_eq!(high.sz_centipt, Some(400_000));
+}
+
+#[test]
+fn set_size_centipt_rejects_out_of_range_values_and_leaves_the_field_untouched() {
+    let mut too_low = bare_run_props(7);
+    too_low.sz_centipt = Some(1800);
+    assert!(
+        !too_low.set_size_centipt(99),
+        "99 centipt is just below the 100 lower bound, must be rejected"
+    );
+    assert_eq!(
+        too_low.sz_centipt,
+        Some(1800),
+        "a rejected value must leave sz_centipt exactly as it was, not cleared or clamped"
+    );
+
+    let mut too_high = bare_run_props(7);
+    too_high.sz_centipt = Some(1800);
+    assert!(
+        !too_high.set_size_centipt(400_001),
+        "400_001 centipt is just above the 400_000 upper bound, must be rejected"
+    );
+    assert_eq!(too_high.sz_centipt, Some(1800));
+
+    let mut negative = bare_run_props(7);
+    assert!(
+        !negative.set_size_centipt(-100),
+        "a negative size is nonsensical and must be rejected, not written as malformed XML"
+    );
+    assert_eq!(negative.sz_centipt, None);
+
+    let mut zero = bare_run_props(7);
+    assert!(
+        !zero.set_size_centipt(0),
+        "zero is below the 100 lower bound"
+    );
+    assert_eq!(zero.sz_centipt, None);
+}
+
+#[test]
 fn set_underline_true_maps_to_single_false_maps_to_explicit_none_kind() {
     let mut props = bare_run_props(7);
     assert!(props.underline.is_none(), "fixture precondition");
@@ -524,9 +588,16 @@ fn out_of_range_run_index_is_a_clean_error() {
 /// same shape; `id="7"` an already-authored color (`a:solidFill val=
 /// "112233"`) alongside bold+italic in one call (color + b/i splice
 /// together); `id="8"` an already-authored `b="1"` toggled back to
-/// `false`.
+/// `false`; `id="9"` size-alone from a bare self-closing `a:rPr` with no
+/// `sz` attribute at all (fresh-attribute insert, the size counterpart of
+/// `id="2"`'s bold case); `id="10"` size-alone from an already-authored
+/// `sz="1200"` (flip existing value in place, the size counterpart of
+/// `id="3"`'s bold case); `id="11"` an already-authored color (`a:solidFill
+/// val="445566"`) alongside size+bold+italic+underline all in one call (the
+/// size counterpart of `id="7"`'s color+bold+italic case, now with every
+/// combinable field set at once).
 const SLIDE_STYLE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="BoldFresh"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>BoldFresh</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="BoldFlip"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" b="0" dirty="0"/><a:t>BoldFlip</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="Italic"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Italic</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="Underline"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Underline</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="AllThree"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>AllThree</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="ColorBoldItalic"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:rPr><a:t>ColorBoldItalic</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="8" name="ToggleOff"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" b="1" dirty="0"/><a:t>ToggleOff</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="BoldFresh"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>BoldFresh</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="BoldFlip"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" b="0" dirty="0"/><a:t>BoldFlip</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="Italic"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Italic</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="Underline"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Underline</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="AllThree"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>AllThree</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="ColorBoldItalic"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:rPr><a:t>ColorBoldItalic</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="8" name="ToggleOff"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" b="1" dirty="0"/><a:t>ToggleOff</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="9" name="SizeFresh"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>SizeFresh</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="10" name="SizeFlip"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" sz="1200" dirty="0"/><a:t>SizeFlip</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="11" name="AllFive"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"><a:solidFill><a:srgbClr val="445566"/></a:solidFill></a:rPr><a:t>AllFive</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
 
 fn tiny_pkg_with_style_slide() -> Vec<u8> {
     build_zip(&[
@@ -855,6 +926,208 @@ fn round_trip_style_edit_preserves_the_parts_own_xml_declaration_byte_for_byte()
          declaration, byte for byte -- got: {:?}",
         String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
     );
+}
+
+// ---------------------------------------------- size-specific round trip tests
+
+#[test]
+fn round_trip_sets_size_on_a_run_with_no_sz_attribute_at_all() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 9);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            size_centipt: Some(3600),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let r_pr = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(r_pr.sz_centipt, Some(3600));
+    assert_eq!(r_pr.bold, None, "bold must stay untouched (None)");
+    assert_eq!(r_pr.italic, None, "italic must stay untouched (None)");
+    assert_eq!(r_pr.underline, None, "underline must stay untouched (None)");
+    assert_eq!(r_pr.color, None, "color must stay untouched (None)");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_flips_an_already_authored_sz_value_in_place() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 10);
+
+    // Fixture precondition: this shape's run really does already author
+    // sz="1200" before the edit (checked live, not just asserted in a
+    // comment -- same discipline `real_file_edit_sets_bold_italic_
+    // underline_together_and_resolves_and_renders_the_change` uses).
+    let before = resolve_run_props_via_engine(&original, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(before.sz_centipt, Some(1200), "fixture precondition");
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            size_centipt: Some(5400),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let r_pr = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(
+        r_pr.sz_centipt,
+        Some(5400),
+        "an already-authored sz must be flipped in place to the new value"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_combines_size_color_bold_italic_and_underline_in_one_call() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 11);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            color_rgb: Some((0x77, 0x88, 0x99)),
+            bold: Some(true),
+            italic: Some(true),
+            underline: Some(true),
+            size_centipt: Some(6600),
+        },
+    )
+    .expect("edit must succeed");
+
+    let r_pr = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(r_pr.sz_centipt, Some(6600));
+    assert_eq!(
+        r_pr.color.map(|c| c.value),
+        Some(ColorValue::Srgb("778899".to_string())),
+        "the already-authored color (445566) must be replaced by the new one"
+    );
+    assert_eq!(r_pr.bold, Some(true));
+    assert_eq!(r_pr.italic, Some(true));
+    assert_eq!(r_pr.underline, Some(UnderlineKind::Single));
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_size_edit_leaves_sibling_shapes_on_the_same_part_untouched() {
+    let original = tiny_pkg_with_style_slide();
+    let target_id = ObjectId::derive_shape(SLIDE_PART, 11);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target_id,
+        0,
+        0,
+        RunStyleEdit {
+            color_rgb: Some((0x77, 0x88, 0x99)),
+            bold: Some(true),
+            italic: Some(true),
+            underline: Some(true),
+            size_centipt: Some(6600),
+        },
+    )
+    .expect("edit must succeed");
+
+    for sibling_cnvpr_id in [2u32, 3, 4, 5, 6, 7, 8, 9, 10] {
+        let sibling_id = ObjectId::derive_shape(SLIDE_PART, sibling_cnvpr_id);
+        let before = resolve_run_props_via_engine(&original, SLIDE_PART, sibling_id, 0, 0);
+        let after = resolve_run_props_via_engine(&edited, SLIDE_PART, sibling_id, 0, 0);
+        assert_eq!(
+            before, after,
+            "sibling shape (cNvPr id {sibling_cnvpr_id}) must resolve identically \
+             before and after a size edit targeting a completely different shape"
+        );
+    }
+}
+
+#[test]
+fn round_trip_size_edit_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 9);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            size_centipt: Some(3600),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_STYLE_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_STYLE_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML \
+         declaration, byte for byte -- got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+#[test]
+fn set_run_style_and_reserialize_rejects_an_out_of_range_size_as_a_named_error_before_writing_anything(
+) {
+    let original = tiny_pkg_with_style_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 9);
+
+    let result = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            size_centipt: Some(400_001),
+            ..RunStyleEdit::default()
+        },
+    );
+    assert_eq!(
+        result,
+        Err(EditError::InvalidFontSize {
+            shape_id,
+            paragraph_index: 0,
+            run_index: 0,
+            centipt: 400_001,
+        }),
+        "an out-of-range size must be a named error, not a panic or a silently clamped write"
+    );
+
+    // The run must resolve completely unaffected -- a rejected size must
+    // not have been partially applied anywhere.
+    let after = resolve_run_props_via_engine(&original, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(after.sz_centipt, None);
 }
 
 #[test]
