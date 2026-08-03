@@ -6,7 +6,7 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
-use xenon_layout::fill::{greedy_fill_lines, measure_segmentation};
+use xenon_layout::fill::{greedy_fill_lines, justify_deltas, measure_segmentation};
 use xenon_layout::math::round_emu;
 use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene};
 use xenon_layout::segment::segment_text;
@@ -493,17 +493,18 @@ pub struct SlideSceneWithFills {
     /// posture [`ResolvedRunStyle`]'s own doc comment already takes for
     /// bold/italic). [`build_glyph_runs`] joins this against each resolved
     /// line's own total measured width to compute
-    /// [`GlyphRunPaint::line_start_offset_emu`]: [`AlignKind::Center`]/
+    /// [`GlyphRunPaint::line_start_offset_emu`] and, for `just`/`justLow`/
+    /// `dist`/`thaiDist`, real inter-word gap widening
+    /// (`apply_paragraph_alignment`, `justify_line`): [`AlignKind::Center`]/
     /// [`AlignKind::Right`] shift a line's own start pen position by half/
     /// all of `shape_width - line_width` (`round_emu` the one rounding
-    /// site for the `Center` case's own halving division);
-    /// [`AlignKind::Left`] and every justify/distribute variant
-    /// (`just`/`justLow`/`dist`/`thaiDist`) resolve to offset `0` — true
-    /// justification needs inter-word gap distribution
-    /// (`xenon_layout::fill::justify_deltas`), not yet wired to any
-    /// gap-width computation here, so those four variants paint identically
-    /// to `Left` today, a documented, narrower scope than true
-    /// justification.
+    /// site for the `Center` case's own halving division); [`AlignKind::
+    /// Left`] leaves the offset at `0`; every justify/distribute variant
+    /// leaves the offset at `0` too but, for every line except a
+    /// paragraph's own last, widens each line's own stretchable space
+    /// glyphs via [`xenon_layout::fill::justify_deltas`] to close the
+    /// deficit exactly (`justify_line`'s own doc comment has the full
+    /// gap-selection and last-line-exclusion rules).
     pub paragraph_aligns: Vec<ResolvedParagraphAlign>,
 }
 
@@ -882,19 +883,30 @@ fn resolve_run_style(
 /// group wraps) that overflow their own shape's resolved width (LR-A3
 /// steps 5-6, `crates/xenon-layout/src/fill.rs`).
 ///
-/// **`a:pPr@algn` now shifts each line's own start pen position**
+/// **`a:pPr@algn` now shifts each line's own start pen position, and
+/// justifies non-final lines**
 /// (`paragraph_aligns`, [`apply_paragraph_alignment`]): once every line's
 /// final entry set is known (post-wrapping), its total measured width is
 /// compared against the shape's own resolved width to set every entry's
 /// own [`GlyphRunPaint::line_start_offset_emu`] — `Center`/`Right` shift
-/// the line; `Left` and every justify/distribute variant stay at offset
-/// `0` (true inter-word justification — [`greedy_fill_lines`] only, never
-/// `justify_deltas` — remains unwired, so those variants paint identically
-/// to `Left`). Wrapping itself still measures against the shape's own full
-/// resolved width ([`xenon_layout::scene::ResolvedShape::local_ext`].0),
-/// **not** width-minus-`a:bodyPr`-insets — paragraph body insets are not
-/// resolved anywhere in this crate yet; this is a documented, honest
+/// the line; `Left` stays at offset `0`. `Justify`/`JustifyLow`/
+/// `Distribute`/`ThaiDistribute` leave the offset at `0` too (they never
+/// shift the line's own start) but, for every line **except a
+/// paragraph's own last** (tracked here via each call site's own
+/// `is_last_line`, see below), widen specific glyphs' own `x_advance` in
+/// place via [`justify_line`] — see that function's own doc comment for
+/// the exact gap-selection rule and why the last line is excluded.
+/// Wrapping itself still measures against the shape's own full resolved
+/// width ([`xenon_layout::scene::ResolvedShape::local_ext`].0), **not**
+/// width-minus-`a:bodyPr`-insets — paragraph body insets are not resolved
+/// anywhere in this crate yet; this is a documented, honest
 /// simplification, not a silent one.
+///
+/// **`is_last_line`** at each of the four call sites below: a wrapped
+/// paragraph (`Some(lines)`, either wrap function) knows its own last
+/// index from `lines.len() - 1`; a paragraph that never wraps at all (the
+/// `None` fallback, either wrap function) is trivially its own only —
+/// hence last — line.
 ///
 /// **One running `line_index` counter per shape**, not `paragraph_index`
 /// directly: every paragraph consumes exactly as many consecutive
@@ -950,8 +962,14 @@ fn build_glyph_runs(
             let group = &text_runs[i..j];
             match wrap_multi_run_paragraph(group, run_styles, scene) {
                 Some(lines) => {
-                    for mut line_entries in lines {
-                        apply_paragraph_alignment(&mut line_entries, align, shape_width_emu);
+                    let last_idx = lines.len() - 1;
+                    for (idx, mut line_entries) in lines.into_iter().enumerate() {
+                        apply_paragraph_alignment(
+                            &mut line_entries,
+                            align,
+                            shape_width_emu,
+                            idx == last_idx,
+                        );
                         let line_index = next_line_index;
                         for (id, mut glyph_run) in line_entries {
                             glyph_run.line_index = line_index;
@@ -964,13 +982,15 @@ fn build_glyph_runs(
                     // Fits already, or one of wrap_multi_run_paragraph's
                     // own documented fallback cases: one shared
                     // line_index, `text_run_to_glyph_run` unchanged, same
-                    // pre-wrapping behavior.
+                    // pre-wrapping behavior -- and this paragraph's own
+                    // only line, hence its own last (see this function's
+                    // own doc comment's `is_last_line` note).
                     let line_index = next_line_index;
                     let mut line_entries: Vec<(ObjectId, GlyphRunPaint)> = group
                         .iter()
                         .map(|run| text_run_to_glyph_run(run.clone(), run_styles))
                         .collect();
-                    apply_paragraph_alignment(&mut line_entries, align, shape_width_emu);
+                    apply_paragraph_alignment(&mut line_entries, align, shape_width_emu, true);
                     for (id, mut glyph_run) in line_entries {
                         glyph_run.line_index = line_index;
                         out.push((id, glyph_run));
@@ -982,9 +1002,15 @@ fn build_glyph_runs(
             let run = text_runs[i].clone();
             match wrap_single_run_paragraph(&run, run_styles, scene) {
                 Some(lines) => {
-                    for (id, glyph_run) in lines {
+                    let last_idx = lines.len() - 1;
+                    for (idx, (id, glyph_run)) in lines.into_iter().enumerate() {
                         let mut single = vec![(id, glyph_run)];
-                        apply_paragraph_alignment(&mut single, align, shape_width_emu);
+                        apply_paragraph_alignment(
+                            &mut single,
+                            align,
+                            shape_width_emu,
+                            idx == last_idx,
+                        );
                         let (id, mut glyph_run) = single.remove(0);
                         glyph_run.line_index = next_line_index;
                         next_line_index = next_line_index.saturating_add(1);
@@ -993,7 +1019,7 @@ fn build_glyph_runs(
                 }
                 None => {
                     let mut single = vec![text_run_to_glyph_run(run, run_styles)];
-                    apply_paragraph_alignment(&mut single, align, shape_width_emu);
+                    apply_paragraph_alignment(&mut single, align, shape_width_emu, true);
                     let (id, mut glyph_run) = single.remove(0);
                     glyph_run.line_index = next_line_index;
                     next_line_index = next_line_index.saturating_add(1);
@@ -1046,21 +1072,39 @@ fn resolved_paragraph_align(
 /// legitimately produces a negative offset — text still centers/right-
 /// aligns around the shape's own box, hanging off one or both edges,
 /// matching how a real authoring tool lays out an overflowing aligned
-/// paragraph, not clamped to zero. [`AlignKind::Left`] and every justify/
-/// distribute variant (`Justify`/`JustifyLow`/`Distribute`/
-/// `ThaiDistribute`) resolve to `0` — true justification needs inter-word
-/// gap distribution, not yet wired to any gap-width computation here (see
-/// [`SlideSceneWithFills::paragraph_aligns`]'s own doc comment).
+/// paragraph, not clamped to zero. [`AlignKind::Left`] leaves the offset
+/// at `0`.
+///
+/// `Justify`/`JustifyLow`/`Distribute`/`ThaiDistribute` also leave the
+/// offset at `0` (justification never shifts a line's own start — see
+/// [`justify_line`]) but, when `is_last_line` is `false`, widen this
+/// line's own stretchable glyphs in place to close the deficit — see
+/// [`justify_line`]'s own doc comment for the exact rule, and this
+/// function's own caller ([`build_glyph_runs`]) for how `is_last_line` is
+/// determined at each of its four call sites. **A paragraph's own last
+/// line is deliberately never justified** — SPEC-04's own LR-A3 step 6
+/// text ("distribute deficit at spaces only... one pass") does not itself
+/// carve out an exception, but every real justifying engine this project
+/// is aware of (Word, PowerPoint itself, CSS `text-align: justify`,
+/// LaTeX) excludes a paragraph's own final line from stretching — without
+/// this, a short last line (or an entire short paragraph that never wraps
+/// at all, trivially both its own first and last line) would stretch to
+/// fill the *whole* shape width, an obviously-wrong render no real
+/// authoring tool ever produces. Recorded as a documented interpretation
+/// choice, same posture as `docs/PROGRESS.md`'s own flags (h)/(j)/(k)/(l)
+/// for a spec text that is technically silent on a point where the
+/// literal reading would be indefensible.
 ///
 /// A shape whose own width can't be found in `scene.shapes` (`None` —
 /// should never happen for a real resolved shape, REL-REQ-5) leaves every
-/// entry's offset untouched (already `0` from construction), the same
-/// graceful left-aligned degradation every other missing-shape-width case
-/// in this module already takes.
+/// entry's offset untouched (already `0` from construction) and skips
+/// justification entirely, the same graceful left-aligned degradation
+/// every other missing-shape-width case in this module already takes.
 fn apply_paragraph_alignment(
     entries: &mut [(ObjectId, GlyphRunPaint)],
     align: AlignKind,
     shape_width_emu: Option<i64>,
+    is_last_line: bool,
 ) {
     let Some(shape_width_emu) = shape_width_emu else {
         return;
@@ -1069,17 +1113,126 @@ fn apply_paragraph_alignment(
         .iter()
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
         .sum();
-    let offset = match align {
-        AlignKind::Center => round_emu(i128::from(shape_width_emu - line_width_emu), 2),
-        AlignKind::Right => shape_width_emu - line_width_emu,
-        AlignKind::Left
-        | AlignKind::Justify
+    match align {
+        AlignKind::Center => {
+            let offset = round_emu(i128::from(shape_width_emu - line_width_emu), 2);
+            for (_, g) in entries.iter_mut() {
+                g.line_start_offset_emu = offset;
+            }
+        }
+        AlignKind::Right => {
+            let offset = shape_width_emu - line_width_emu;
+            for (_, g) in entries.iter_mut() {
+                g.line_start_offset_emu = offset;
+            }
+        }
+        AlignKind::Left => {}
+        AlignKind::Justify
         | AlignKind::JustifyLow
         | AlignKind::Distribute
-        | AlignKind::ThaiDistribute => 0,
+        | AlignKind::ThaiDistribute => {
+            if !is_last_line {
+                justify_line(entries, shape_width_emu - line_width_emu);
+            }
+        }
+    }
+}
+
+/// LR-REQ-8's own "distribute deficit at spaces only, largest-remainder
+/// rounding, one pass" applied to one already-assembled, non-final line
+/// (see [`apply_paragraph_alignment`]'s own doc comment for the last-line
+/// exclusion) — the `Justify`/`JustifyLow`/`Distribute`/`ThaiDistribute`
+/// sibling of that function's own `Center`/`Right` shift.
+///
+/// Unlike `Center`/`Right` (a single per-line [`GlyphRunPaint::
+/// line_start_offset_emu`] shift), justification widens specific glyphs'
+/// own [`xenon_layout::shape::ShapedGlyphEmu::x_advance`] **in place**:
+/// [`xenon_raster::render::paint_glyph_run`]'s pen-advance loop already
+/// reads that field unconditionally per glyph, so no raster-side change
+/// is needed at all — every glyph after a widened one, in this entry and
+/// every later entry sharing the same `line_index`, is pushed right by
+/// exactly the added EMU amount, the same continuing-pen-across-entries
+/// mechanism the existing multi-run-per-line painting already relies on.
+///
+/// **A "gap" is one glyph whose id equals its own entry's font's shaped
+/// glyph id for a literal U+0020 space** ([`space_glyph_id`]) — the
+/// literal reading of the spec's own "at spaces only" restriction, not
+/// every UAX #14 break opportunity (a line can also break at a hyphen or
+/// a CJK class boundary, neither of which is a "space"). An entry whose
+/// own [`GlyphRunPaint::font_bytes`] is `None`, or whose font shapes a
+/// lone space to anything other than exactly one glyph
+/// (should-never-happen for the bundled Carlito weights, REL-REQ-5
+/// discipline regardless), contributes no gap candidates rather than
+/// guessing.
+///
+/// **Trailing whitespace at the line's own end is excluded from the gap
+/// set.** `greedy_fill_lines` commonly closes a non-final line right
+/// after a break-bearing space token, so that trailing space's own glyph
+/// is already part of the reshaped line text handed to this function.
+/// Counting it as a distributable gap would let part of the deficit
+/// silently vanish into invisible width *after* the line's own last
+/// visible glyph — the line would stop looking justified (its visible
+/// text would fall short of the shape's own right edge) while the total
+/// added width still summed to the correct deficit. Only gaps strictly
+/// before the line's own last non-space glyph are distributed into; a
+/// line with no non-space glyph at all, or no gap before that point,
+/// contributes zero candidates and is left unchanged, same graceful
+/// degradation as the "no font" case above.
+///
+/// `deficit_emu <= 0` (the line already fills or overflows its own
+/// shape width) does nothing — matches [`justify_deltas`]'s own "nothing
+/// to distribute" contract, never a negative delta squeezing glyphs
+/// together.
+fn justify_line(entries: &mut [(ObjectId, GlyphRunPaint)], deficit_emu: i64) {
+    if deficit_emu <= 0 {
+        return;
+    }
+
+    // Every glyph position in this line, in document order, as
+    // `(entry_idx, glyph_idx)`, paired with whether it is a "space" glyph
+    // under its own entry's own font.
+    let mut positions: Vec<(usize, usize, bool)> = Vec::new();
+    for (entry_idx, (_, g)) in entries.iter().enumerate() {
+        let space_id = g.font_bytes.and_then(space_glyph_id);
+        for (glyph_idx, glyph) in g.glyphs.iter().enumerate() {
+            positions.push((entry_idx, glyph_idx, space_id == Some(glyph.glyph_id)));
+        }
+    }
+
+    // The line's own last non-space glyph position -- everything at or
+    // after this point is trailing whitespace (or the line is entirely
+    // whitespace, `None`), excluded from the gap set per this function's
+    // own doc comment.
+    let Some(last_visible) = positions.iter().rposition(|&(_, _, is_space)| !is_space) else {
+        return;
     };
-    for (_, g) in entries.iter_mut() {
-        g.line_start_offset_emu = offset;
+
+    let gap_positions: Vec<(usize, usize)> = positions[..last_visible]
+        .iter()
+        .filter(|&&(_, _, is_space)| is_space)
+        .map(|&(e, g, _)| (e, g))
+        .collect();
+    if gap_positions.is_empty() {
+        return;
+    }
+
+    let deltas = justify_deltas(gap_positions.len(), deficit_emu);
+    for ((entry_idx, glyph_idx), delta) in gap_positions.into_iter().zip(deltas) {
+        entries[entry_idx].1.glyphs[glyph_idx].x_advance += delta;
+    }
+}
+
+/// Shape a lone U+0020 space against `font_bytes` and return its own
+/// glyph id — `None` on any shaping failure, or on a font shaping a lone
+/// space to anything other than exactly one glyph (REL-REQ-5,
+/// should-never-happen for the bundled Carlito weights — a real font's
+/// `cmap`/shaping plan could in principle decompose or drop a bare space,
+/// though none of the four bundled weights do).
+fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
+    let shaped = xenon_layout::shape::RustybuzzShaper.shape(font_bytes, " ")?;
+    match shaped.glyphs.as_slice() {
+        [glyph] => Some(glyph.glyph_id),
+        _ => None,
     }
 }
 
@@ -2649,6 +2802,284 @@ mod build_glyph_runs_wrapping_tests {
             "a centered line wider than its own shape must produce a \
              negative offset (hanging off both edges, same as a real \
              authoring tool), not a clamped 0: got {offset}"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_never_justifies_a_paragraph_that_fits_on_one_line() {
+        // A single-line paragraph is trivially both its own first and
+        // last line -- `apply_paragraph_alignment`'s own documented
+        // last-line exclusion must leave it byte-for-byte identical to
+        // its unjustified glyphs, never stretched to fill the shape.
+        let shape_id = ObjectId::from_key("justify_fits#1");
+        let run = run_with_text(shape_id, 0, 0, "aa bb cc", 1800);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let shape_width_emu = full_width_emu + 1_000_000;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Justify,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &scene);
+        assert_eq!(glyph_runs.len(), 1);
+        assert_eq!(
+            glyph_runs[0].1.glyphs, run.glyphs_emu,
+            "algn=\"just\" on a paragraph that never wraps must not touch \
+             a single glyph advance"
+        );
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, 0,
+            "justification never shifts a line's own start position"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_justifies_every_wrapped_line_except_the_paragraphs_own_last() {
+        let shape_id = ObjectId::from_key("justify_wrap#1");
+        let sz_centipt = 1800;
+        let text = "aa bb cc dd";
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+
+        // A width that comfortably fits "aa bb cc " (three tokens, two
+        // interior gaps + one trailing space) but not a fourth token
+        // ("dd") too -- forces exactly one wrap, at the real word
+        // boundary before "dd", the same "fits three, not four" sizing
+        // recipe every other wrap test in this module already uses.
+        let three_words_emu =
+            total_advance(&shape_glyphs_emu("aa bb cc ", sz_centipt, CARLITO_REGULAR));
+        let shape_width_emu = three_words_emu + 10;
+        assert!(
+            full_width_emu > shape_width_emu,
+            "sanity: the whole run must actually overflow, or this test \
+             cannot distinguish wrapped justification from the unwrapped \
+             fast path"
+        );
+
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Justify,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &scene);
+        assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines");
+
+        let line0_width_emu = total_advance(&glyph_runs[0].1.glyphs);
+        assert_eq!(
+            line0_width_emu, shape_width_emu,
+            "line 0 (\"aa bb cc \", not the paragraph's own last line) \
+             must be widened to exactly fill the shape's own width"
+        );
+        assert_eq!(glyph_runs[0].1.line_start_offset_emu, 0);
+
+        let line1_width_emu = total_advance(&glyph_runs[1].1.glyphs);
+        let dd_alone_emu = total_advance(&shape_glyphs_emu("dd", sz_centipt, CARLITO_REGULAR));
+        assert_eq!(
+            line1_width_emu, dd_alone_emu,
+            "line 1 (\"dd\", the paragraph's own last line) must render at \
+             its natural width, never stretched to fill the shape"
+        );
+        assert_eq!(glyph_runs[1].1.line_start_offset_emu, 0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod justify_line_tests {
+    use super::*;
+
+    fn glyph(id: u32, x_advance: i64) -> xenon_layout::shape::ShapedGlyphEmu {
+        xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: id,
+            x_advance,
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        }
+    }
+
+    fn entry(
+        shape_id: ObjectId,
+        glyphs: Vec<xenon_layout::shape::ShapedGlyphEmu>,
+    ) -> (ObjectId, GlyphRunPaint) {
+        (
+            shape_id,
+            GlyphRunPaint {
+                line_index: 0,
+                sz_centipt: 1800,
+                color: Rgba8 {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                bold: false,
+                italic: false,
+                font_bytes: Some(crate::fonts::CARLITO_REGULAR),
+                underline: xenon_raster::backend::TextDecoration::None,
+                strike: xenon_raster::backend::TextDecoration::None,
+                baseline_shift_pct1000: 0,
+                line_start_offset_emu: 0,
+                glyphs,
+            },
+        )
+    }
+
+    #[test]
+    fn space_glyph_id_finds_a_real_single_glyph_for_carlito_regular() {
+        assert!(
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).is_some(),
+            "a real bundled font must shape a lone U+0020 space to \
+             exactly one glyph"
+        );
+    }
+
+    #[test]
+    fn justify_line_distributes_the_deficit_only_at_interior_gaps_with_largest_remainder_first() {
+        let shape_id = ObjectId::from_key("justify_line#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        // Deliberately large, arbitrary "letter" glyph ids -- a real
+        // font's own glyph ids are small, dense integers starting near 0
+        // (`.notdef`, then a handful of control/whitespace glyphs), so a
+        // naive small id like `1`/`2`/... risks silently colliding with
+        // the very `space_id` this test means to distinguish itself
+        // from; these sentinels are chosen far outside any bundled
+        // font's real glyph-id range.
+        let (a, b, c, d) = (900_001, 900_002, 900_003, 900_004);
+        // "A B C D" -- three interior gaps (A/B, B/C, C/D); the line's
+        // own last glyph is "D" itself, so every space here is a genuine
+        // interior gap, none trailing.
+        let mut entries = vec![entry(
+            shape_id,
+            vec![
+                glyph(a, 100),
+                glyph(space_id, 20),
+                glyph(b, 100),
+                glyph(space_id, 20),
+                glyph(c, 100),
+                glyph(space_id, 20),
+                glyph(d, 100),
+            ],
+        )];
+        // deficit 10 over 3 gaps -> xenon_layout::fill::justify_deltas'
+        // own largest-remainder tie-break (first `10 % 3 == 1` gap gets
+        // the extra unit): [4, 3, 3].
+        justify_line(&mut entries, 10);
+        let advances: Vec<i64> = entries[0].1.glyphs.iter().map(|g| g.x_advance).collect();
+        assert_eq!(advances, vec![100, 24, 100, 23, 100, 23, 100]);
+        let total: i64 = advances.iter().sum();
+        assert_eq!(
+            total,
+            100 * 4 + 20 * 3 + 10,
+            "the added width must sum to exactly the deficit, never drift"
+        );
+    }
+
+    #[test]
+    fn justify_line_excludes_trailing_whitespace_from_the_gap_set() {
+        let shape_id = ObjectId::from_key("justify_line_trailing#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let (a, b) = (900_001, 900_002);
+        // "A B " -- one interior gap (A/B) plus one *trailing* space with
+        // nothing visible after it on this line.
+        let mut entries = vec![entry(
+            shape_id,
+            vec![
+                glyph(a, 100),
+                glyph(space_id, 20),
+                glyph(b, 100),
+                glyph(space_id, 20),
+            ],
+        )];
+        justify_line(&mut entries, 10);
+        let advances: Vec<i64> = entries[0].1.glyphs.iter().map(|g| g.x_advance).collect();
+        assert_eq!(
+            advances,
+            vec![100, 30, 100, 20],
+            "the whole deficit must land on the single interior gap, \
+             never on the trailing space"
+        );
+    }
+
+    #[test]
+    fn justify_line_stretches_a_gap_that_falls_in_a_non_final_entry_of_a_multi_entry_line() {
+        let shape_id = ObjectId::from_key("justify_line_multi_entry#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let (a, b) = (900_001, 900_002);
+        // Two entries sharing one line (the multi-run-per-line shape a
+        // real wrapped multi-run paragraph produces): entry 0 = "A "
+        // (its own trailing glyph is the line's only interior gap),
+        // entry 1 = "B" (the line's own last visible glyph).
+        let mut entries = vec![
+            entry(shape_id, vec![glyph(a, 100), glyph(space_id, 20)]),
+            entry(shape_id, vec![glyph(b, 100)]),
+        ];
+        justify_line(&mut entries, 10);
+        assert_eq!(
+            entries[0].1.glyphs[1].x_advance, 30,
+            "a gap living in the *first* entry of a two-entry line must \
+             still stretch, even though the line's own last visible \
+             glyph lives in a different, later entry"
+        );
+        assert_eq!(
+            entries[1].1.glyphs[0].x_advance, 100,
+            "the second entry's own visible glyph is untouched"
+        );
+    }
+
+    #[test]
+    fn justify_line_does_nothing_when_the_deficit_is_not_positive() {
+        let shape_id = ObjectId::from_key("justify_line_no_deficit#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let mut entries = vec![entry(
+            shape_id,
+            vec![
+                glyph(900_001, 100),
+                glyph(space_id, 20),
+                glyph(900_002, 100),
+            ],
+        )];
+        let before = entries[0].1.glyphs.clone();
+        justify_line(&mut entries, 0);
+        assert_eq!(
+            entries[0].1.glyphs, before,
+            "a zero deficit changes nothing"
+        );
+        justify_line(&mut entries, -5);
+        assert_eq!(
+            entries[0].1.glyphs, before,
+            "a negative deficit (an already-overflowing line) changes \
+             nothing -- never a negative delta squeezing glyphs together"
+        );
+    }
+
+    #[test]
+    fn justify_line_leaves_entries_with_no_font_bytes_untouched() {
+        let shape_id = ObjectId::from_key("justify_line_no_font#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let (id, mut glyph_run) = entry(
+            shape_id,
+            vec![
+                glyph(900_001, 100),
+                glyph(space_id, 20),
+                glyph(900_002, 100),
+            ],
+        );
+        glyph_run.font_bytes = None;
+        let mut entries = vec![(id, glyph_run)];
+        let before = entries[0].1.glyphs.clone();
+        justify_line(&mut entries, 10);
+        assert_eq!(
+            entries[0].1.glyphs, before,
+            "REL-REQ-5: an entry with no resolved font must contribute no \
+             gap candidates rather than guessing at a space glyph id"
         );
     }
 }

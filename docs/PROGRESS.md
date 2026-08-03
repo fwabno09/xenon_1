@@ -2299,6 +2299,95 @@
   (`font-intake-003`, directly below) landed as `721e581` partway through
   this run's own work, zero file overlap the entire time.
 
+**Eighty-first run — real `just`/`justLow`/`dist`/`thaiDist` justification,
+SPEC-04 LR-REQ-8's own "distribute deficit at spaces only, largest-remainder
+rounding, one pass"**: `xenon_core::render::justify_line` widens specific
+already-shaped glyphs' own `x_advance` in place (`xenon_layout::shape::
+ShapedGlyphEmu::x_advance`) rather than adding a new per-line start shift —
+`xenon_raster::render::paint_glyph_run`'s own pen-advance loop already reads
+that field unconditionally per glyph, so **zero raster-crate changes were
+needed at all**; every glyph after a widened one, including in a later
+`GlyphRunPaint` entry sharing the same `line_index` (the exact shape a
+wrapped multi-run paragraph produces), is pushed right by exactly the added
+EMU amount via the pre-existing continuing-pen-across-entries mechanism.
+A "gap" is one glyph whose id equals its own entry's font's own shaped
+glyph id for a literal U+0020 space (`space_glyph_id`, shapes a lone space
+against the entry's own resolved font once) — the literal reading of
+"at spaces only", not every UAX #14 break opportunity (a break can also
+fall at a hyphen or a CJK class boundary). Trailing whitespace at a line's
+own end is deliberately excluded from the gap set (real, not accidental:
+`greedy_fill_lines` commonly closes a non-final line right after a
+break-bearing space token, so that trailing space's own glyph is already
+part of the reshaped line text — counting it as a gap would let part of
+the deficit silently vanish into invisible width after the line's own
+last visible glyph, leaving the line looking unjustified even though the
+total added width still summed to the correct deficit); only gaps
+strictly before the line's own last non-space glyph are distributed into.
+`xenon_layout::fill::justify_deltas` (already implemented, previously
+unwired — largest-remainder apportionment, first `deficit % gap_count`
+gaps get the extra unit) now finally has a real caller.
+
+**A paragraph's own last line is deliberately never justified** — a
+documented interpretation choice, not a literal reading of LR-A3 step 6's
+own text, which does not itself carve out an exception; see flag (m) in
+the spec-gaps list further down for the full reasoning (every real
+justifying engine this project is aware of excludes a paragraph's own
+final line, and a literal every-line reading produces an indefensible
+render for a short last line or a whole short paragraph that never wraps
+at all). `apply_paragraph_alignment` gained a fourth `is_last_line: bool`
+parameter for this; all four `build_glyph_runs` call sites compute it from
+`lines.len() - 1` (wrapped case) or `true` (the paragraph's own only line,
+the unwrapped fast path) — see that function's own doc comment.
+
+All four justify/distribute variants (`Justify`/`JustifyLow`/`Distribute`/
+`ThaiDistribute`) distribute identically today — SPEC-04's own LR-A3 step
+6 states one rule for "justify if requested" without separately
+specifying `justLow`/`dist`/`thaiDist`'s own real ECMA-376 nuances
+(character-level distribution rather than word-level for `dist`,
+Thai-specific behavior for `thaiDist`); a documented, narrower first
+slice, the same posture every other multi-value enum in this pipeline has
+taken on its own first landing.
+
+Proven on a real found file through the actual CLI: `poi_pptx2svg.pptx`
+slide1's `algn="just"` multi-run pangram paragraph (`p:ph idx="1"`,
+"Content Placeholder 4") now visibly stretches its own three wrapped,
+non-final lines flush to both the shape's left and right edges, while its
+own fourth (last) line stays at its natural, unstretched width — rendered
+at scale `"3.0"` and visually inspected (not just decoded) against an
+independently rendered parent-`HEAD` (`303acf8`) disposable-worktree PNG
+of the identical file/slide, which shows the same paragraph ragged-right
+on every line (today's `Left`-identical placeholder behavior) for
+comparison. 8 new tests (2 in `xenon-core::render`'s own `build_glyph_runs`
+suite — a single-line paragraph never justifies since it is trivially its
+own last line, and a wrapped two-line paragraph justifies line 0 exactly
+to the shape's own width while leaving line 1, the paragraph's own last
+line, at its natural width; 6 directly against the new `justify_line`/
+`space_glyph_id` functions — largest-remainder distribution across three
+interior gaps, trailing-whitespace exclusion, a gap living in a non-final
+entry of a two-entry line still stretching, a non-positive deficit
+changing nothing, and a `font_bytes: None` entry contributing no gap
+candidates). `cargo test --workspace`: **763 passed / 0 failed** (with
+`Test_Examples/` and a separate, still in-flight, uninvolved concurrent
+instance's own JPEG-decode changes both present in the working tree — see
+`## In flight` below), against an independently measured **755 passed / 0
+failed** baseline at the very start of this run (identical tree, before
+this run's own eight tests existed) — a clean +8, both numbers from the
+literal `cargo test --workspace` output, summed by script, not by hand.
+`cargo fmt --check`/`cargo clippy --workspace --all-targets -- -D
+warnings` both clean against the full combined tree. This run's own two
+touched files (`crates/xenon-core/src/render.rs`, `crates/xenon-core/
+tests/render_e2e.rs` — the latter needed its own hand-mirrored
+`apply_paragraph_alignment_for_test`/new `justify_line_for_test`/
+`space_glyph_id_for_test` taught the identical logic, the same
+"test hand-mirrors production, keep it honest" maintenance the eightieth
+run's own entry above already established, catching a real byte-exact
+cross-check failure in `real_world_poi_pptx2svg_slide1_underline_and_
+strike_paint_more_ink_than_forced_off` before it was fixed) commit
+**without** touching any of the concurrent JPEG-decode instance's own
+files — see `## In flight` below for that account and a genuinely odd,
+still-unexplained mid-session anomaly this run hit and is flagging
+plainly rather than silently working around.
+
 ## Next (in order)
 - **Justified line-wrapping** — the seventy-third run (`eee46d3`) wired
   `xenon_layout::fill`'s greedy-fill into the real render pipeline for
@@ -2312,15 +2401,19 @@
   `xenon_core::render::apply_paragraph_alignment`, see this run's own
   Status entry) and wired **`Center`/`Right`** alignment all the way to
   painted pixels, proven on two real found files through the actual CLI.
-  Still open: `a:pPr@algn`'s **justify** variants
-  (`just`/`justLow`/`dist`/`thaiDist`, SPEC-04 LR-REQ-8's own "distribute
-  deficit at spaces only, largest-remainder rounding" clause) remain
-  completely unwired — they resolve to the identical offset-`0` behavior
-  as `Left` today, not a real distinct rendering. Wiring real justification
-  needs `xenon_layout::fill::justify_deltas` (already implemented,
-  unwired) joined against each line's own real inter-word gap width —
-  a distinct, still-open follow-up from the alignment *positioning* this
-  run closed.
+  The **eighty-first run** wired real justification for the four
+  `just`/`justLow`/`dist`/`thaiDist` variants too (`xenon_core::render::
+  justify_line`/`space_glyph_id`, `xenon_layout::fill::justify_deltas`
+  finally has a real caller — see this run's own Status entry), proven on
+  a real found file's own wrapped, multi-run paragraph through the actual
+  CLI. Still open/narrower-than-full-ECMA, all documented in that same
+  Status entry and flag (m) below: all four variants distribute
+  identically (no `dist`/`thaiDist` character-level-vs-word-level
+  distinction); a paragraph's own last line is never justified (a
+  documented interpretation choice, not literal spec text — flag (m));
+  BiDi visual reordering and RTL justification interaction remain
+  unimplemented (BiDi reordering itself is still a separate open item,
+  below); tab stops (LR-A3 step 7) are untouched by this slice.
 - **The engine's first-ever write/mutation capability** — the
   seventy-fourth run (`c01b897`) landed a standalone, narrowly-scoped
   `xenon_model::edit::set_run_color_and_reserialize` (one run's color,
@@ -2895,6 +2988,58 @@
   starting and immediately before staging.
 
 ## In flight
+- **Eighty-first run (this run) — a live, disjoint JPEG-decode instance
+  found and correctly left completely untouched, plus a genuinely odd,
+  still-unexplained mid-session self-revert of this run's own file that
+  is being flagged plainly rather than silently worked around**: this
+  run's own briefing named `Cargo.toml`/`Cargo.lock`, `crates/xenon-raster/
+  {Cargo.toml,src/image.rs,src/render.rs}`, `crates/xenon-core/src/
+  image.rs`, `specs/dependencies-v0.1.toml`, `crates/xenon-raster/tests/`,
+  and two new `docs/decisions/*jpeg*`/`*jpeg-raster-decode*` files as a
+  live JPEG-intake collision zone; `git status`/`git diff --stat` at this
+  run's own start confirmed all of it still modified/untracked and
+  actively growing (`crates/xenon-raster/src/render.rs`'s own diff grew
+  from 47 to 147 inserted lines over the course of this run, re-checked
+  mid-session), so this run picked a genuinely disjoint Next-list item
+  (justification) and never touched any file in that list, the same
+  "avoid all of it" instruction the briefing itself gave for a still-live
+  zone. This run's own final commit touches only `crates/xenon-core/src/
+  render.rs` and `crates/xenon-core/tests/render_e2e.rs` (plus this file)
+  — confirmed via `git status` immediately before staging that none of
+  the JPEG instance's own files were swept in, and its own work is left
+  exactly as found, uncommitted, for whoever finishes or reconciles it
+  next.
+
+  **Separately, a genuine anomaly worth recording even though its cause
+  was never identified**: partway through this run's own session, a
+  sequence of `Edit` tool calls against `crates/xenon-core/src/render.rs`
+  (this run's own file, not on the collision list above) — an import-line
+  addition, a doc-comment update, and the `apply_paragraph_alignment`
+  rewrite adding `justify_line`/`space_glyph_id` — silently stopped being
+  present on disk: a subsequent `Edit` call against the same file's own
+  *tail* (adding this run's new test module) carried an explicit tool
+  warning ("the file had been modified on disk since you last read it")
+  and applied cleanly on top of whatever was there, but a `git diff`
+  immediately after showed the working tree matching parent `HEAD`
+  (`303acf8`) **exactly** everywhere except that tail addition — the
+  three earlier edits were gone, not merged, not conflicted, just absent,
+  as if the file had been reset to `HEAD` and then only the last edit
+  re-applied on top. `git log`/`git status` showed no new commit and no
+  other file's mtime/content changed at that moment; nothing in this
+  run's own command history includes a `git checkout`/`restore`/`reset`
+  or any destructive operation against this file. The lost edits were
+  simply re-applied from this run's own memory of their exact content
+  (verified byte-for-byte against what had been written the first time)
+  and the full test/build/lint suite re-run clean afterward, so no work
+  was actually lost — but the mechanism behind the revert itself was
+  never identified. Recorded honestly per this file's own "detect
+  concurrency anomalies, never destructively guess, flag plainly"
+  discipline, alongside the many prior episodes below, even though this
+  one does not fit the "two live instances in the same file" shape any of
+  those do — if this recurs, whoever sees it next should treat mid-session
+  `Edit` tool warnings about external file modification as a strong
+  signal to `git diff` immediately and compare against what was just
+  written, not assume the edit itself is the only source of truth.
 - **Eightieth run (this run) — arrived to find a three-day-old,
   already-interrupted in-flight slice from this same alignment work
   (uncommitted, unstaged, mtimes from the seventy-seventh/seventy-eighth
@@ -4119,6 +4264,72 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-03 eighty-first run — real just/justLow/
+## dist/thaiDist justification, SPEC-04 LR-REQ-8, xenon_layout::fill::
+## justify_deltas finally wired)
+- Picked up the Next list's own top-flagged remaining half of the
+  justification bullet: the eightieth run's own entry closed `Center`/
+  `Right` positioning but left `a:pPr@algn`'s four justify/distribute
+  variants (`just`/`justLow`/`dist`/`thaiDist`) resolving to the identical
+  offset-0 behavior as `Left`, naming `xenon_layout::fill::justify_deltas`
+  (already implemented, never called from anywhere) as the concrete next
+  step. This run gave it a real caller.
+- `crates/xenon-core/src/render.rs`: `apply_paragraph_alignment` gained a
+  fourth `is_last_line: bool` parameter and now dispatches justify/
+  distribute variants to a new `justify_line` function (widens specific
+  already-shaped glyphs' own `x_advance` in place, zero raster-crate
+  changes needed — see `## Status` above for the full mechanism) whenever
+  `is_last_line` is `false`; a new `space_glyph_id` helper shapes a lone
+  U+0020 against an entry's own resolved font once per line to identify
+  which glyphs are stretchable gaps. All four `build_glyph_runs` call
+  sites (multi-run wrapped/unwrapped, single-run wrapped/unwrapped) now
+  compute `is_last_line` from `lines.len() - 1` (wrapped) or `true`
+  (the paragraph's own only line).
+- `crates/xenon-core/tests/render_e2e.rs`: both of this file's own
+  pre-existing hand-mirrored reconstructions of `build_glyph_runs`
+  (`apply_paragraph_alignment_for_test`, used by the bold/italic
+  cross-check test and by `real_world_poi_pptx2svg_slide1_underline_and_
+  strike_paint_more_ink_than_forced_off`) needed the identical
+  `is_last_line` parameter plus new `justify_line_for_test`/
+  `space_glyph_id_for_test` mirrors taught the identical logic — caught a
+  real byte-exact cross-check failure (`as_authored_png != real_entry_
+  point_png`) before fixing it, the same "test hand-mirrors production,
+  keep it honest" discipline the eightieth run's own entry already
+  established, not a cosmetic parity fix this time: this deck's own
+  paragraph genuinely resolves `algn="just"` and genuinely wraps, so the
+  reconstruction's own justification had to match production's new
+  behavior exactly, byte for byte.
+- 8 new tests — see `## Status` above for the exact list; all in
+  `crates/xenon-core/src/render.rs`, none in the test-mirror file (its own
+  existing tests already exercise the corrected mirror via the byte-exact
+  cross-check).
+- Proven on a real found file through the actual CLI, pixel-compared
+  against an independently rendered parent-`HEAD` (`303acf8`) disposable
+  git-worktree render of the identical file/slide — see `## Status` above
+  for the exact fixture (`poi_pptx2svg.pptx` slide1) and what changed
+  visually.
+- `cargo test --workspace`: **763 passed / 0 failed**, up from an
+  independently re-measured **755 passed / 0 failed** baseline at this
+  run's own start (both totals summed by script from the real `cargo
+  test --workspace` output, not by hand — see `## Status` above). `cargo
+  fmt --check`/`cargo clippy --workspace --all-targets -- -D warnings`
+  both clean against the full combined tree (this run's own two files
+  plus the still-uncommitted, untouched JPEG-decode instance's own six).
+- Left completely alone, per this run's own briefing and `## In flight`
+  above: the live JPEG-decode dependency-intake instance (`Cargo.toml`/
+  `Cargo.lock`, `crates/xenon-raster/{Cargo.toml,src/image.rs,src/
+  render.rs}`, `crates/xenon-core/src/image.rs`, `specs/
+  dependencies-v0.1.toml`, `crates/xenon-raster/tests/`, two new
+  `docs/decisions/*jpeg*.md` files) — still uncommitted and actively
+  growing throughout this run's own session, zero file overlap the whole
+  time, nothing from it staged or committed by this run.
+- New spec-gap flag (m) recorded in the list further down: SPEC-04's own
+  LR-A3 step 6 text does not itself state a last-line justification
+  exception; this run's own choice to exclude it anyway (and to treat all
+  four justify/distribute variants identically) is a documented
+  interpretation, not a literal spec reading — flagged for a future
+  registry-disciplined spec edit, same posture as flags (h)/(j)/(k)/(l).
 
 ## Done (this iteration, 2026-08-03 eightieth run — paragraph alignment
 ## resolves and paints, Center/Right, SPEC-01 sec16 a:pPr@algn, SPEC-04
@@ -13888,7 +14099,34 @@ real-file-proven, via the CLI render above.
       and needs the same correction. A registry-disciplined spec edit
       should correct both occurrences; until then, code follows the
       verified math, same precedent as flags (h)/(j)/(k).
-  (a), (e)–(l) remain open; (b)/(c) amended sixtieth run, see their own
+  (m) **SPEC-04's own LR-A3 step 6 ("Justify if requested: distribute
+      deficit at spaces only, largest-remainder rounding, one pass")
+      does not itself state a last-line exception** (2026-08-03,
+      eighty-first run): a maximally literal reading would justify every
+      line of a paragraph, including its own last (or only, for a
+      paragraph that never wraps at all). `crates/xenon-core/src/
+      render.rs`'s `apply_paragraph_alignment`/`justify_line` instead
+      never justify a paragraph's own last line — every real justifying
+      engine this project is aware of (Word, PowerPoint itself, CSS
+      `text-align: justify`, LaTeX) excludes it, and the literal reading
+      produces an indefensible render: a short last line, or an entire
+      short paragraph that happens to fit on one line, would stretch to
+      fill the *whole* shape width, a rendering no real authoring tool
+      ever produces and this engine has no oracle evidence (no PowerPoint
+      install, no matching capture-VM render) to contradict. Same
+      "documented interpretation choice where the literal reading would
+      be indefensible" posture as flags (h)/(j)/(k)/(l), but unlike those
+      four this one is not an arithmetic/self-contradiction finding —
+      it is a genuine silence in the spec text that a registry-
+      disciplined edit should either bless (matching this engine's
+      choice) or explicitly override; until then, code excludes the last
+      line. A second, smaller narrowing in the same commit, also
+      undocumented by SPEC-04's own text either way: `just`/`justLow`/
+      `dist`/`thaiDist` all distribute identically (word-level, at literal
+      U+0020 space glyphs only) — ECMA-376's own real semantics
+      distinguish `dist`/`thaiDist` as character-level/Thai-specific
+      distribution, not modeled here yet.
+  (a), (e)–(m) remain open; (b)/(c) amended sixtieth run, see their own
   entries above.
 - **CI has never run** — no runner locally; needs a GitHub remote + first
   push (human action).
