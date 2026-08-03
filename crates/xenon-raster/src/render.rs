@@ -706,7 +706,10 @@ fn render_scene_png_core(
 /// pen position on the *same* `line_index` — this run's own glyphs then
 /// continue from there instead of starting at the shape's own left
 /// corner. `None` (a shape's first run on a given line, or the shape's
-/// only run) starts at `origin_x` exactly as this function always has.
+/// only run) starts at `line_start_x` — `origin_x` plus this run's own
+/// resolved [`GlyphRunPaint::line_start_offset_emu`] (`0` for left-aligned/
+/// unaligned text, byte-identical to `origin_x` alone, exactly as this
+/// function always computed before that field existed).
 ///
 /// **One shared baseline per line, not one per run** (a real bug this
 /// crate's own doc comment used to invite: before this fix, every run
@@ -780,12 +783,19 @@ fn paint_glyph_run(
         // fabricating one.
         return (start_pen_x.unwrap_or(0.0), shared_baseline_y.unwrap_or(0.0));
     };
+    // This line's own resolved `a:pPr@algn` horizontal start position
+    // (`GlyphRunPaint::line_start_offset_emu`'s own doc comment) --
+    // computed once, up front, so both this degenerate-`ppem` early
+    // return and the normal paint path below use the identical value a
+    // chained same-line run would otherwise recompute from scratch.
+    #[allow(clippy::cast_precision_loss)]
+    let line_start_x = origin_x + emu_to_px_scaled(run.line_start_offset_emu, scale_fx) as f32;
     let sz_emu = i64::from(run.sz_centipt) * 127;
     #[allow(clippy::cast_precision_loss)]
     let ppem = emu_to_px_scaled(sz_emu, scale_fx) as f32;
     if ppem <= 0.0 {
         return (
-            start_pen_x.unwrap_or(origin_x),
+            start_pen_x.unwrap_or(line_start_x),
             shared_baseline_y.unwrap_or(origin_y),
         );
     }
@@ -814,7 +824,14 @@ fn paint_glyph_run(
     #[allow(clippy::cast_precision_loss)]
     let baseline_shift_px = (run.baseline_shift_pct1000 as f32 / 100_000.0) * ppem;
     let glyph_baseline_y = baseline_y - baseline_shift_px;
-    let run_start_x = start_pen_x.unwrap_or(origin_x);
+    // `line_start_offset_emu` (a:pPr@algn's resolved center/right shift,
+    // xenon_core::render::apply_paragraph_alignment), folded into
+    // `line_start_x` above, only ever applies when this run is starting a
+    // *new* line (`start_pen_x.is_none()`) -- a continuing same-line run
+    // already carries the shift forward via its own `start_pen_x`, so
+    // re-applying it here would double-count it (see `GlyphRunPaint::
+    // line_start_offset_emu`'s own doc comment).
+    let run_start_x = start_pen_x.unwrap_or(line_start_x);
     let mut pen_x = run_start_x;
     for glyph in &run.glyphs {
         #[allow(clippy::cast_precision_loss)]
@@ -1518,6 +1535,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -1611,6 +1629,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with_line = |line_index: u32| {
@@ -1659,6 +1678,95 @@ mod tests {
         );
     }
 
+    /// The horizontal sibling of [`glyph_run_line_index_moves_the_baseline_
+    /// down_not_just_accepted_and_ignored`] above, same technique: a
+    /// nonzero [`GlyphRunPaint::line_start_offset_emu`] (`xenon_core::
+    /// render::apply_paragraph_alignment`'s own resolved `a:pPr@algn`
+    /// shift) must actually move painted ink to the right, not merely be
+    /// accepted and ignored by [`paint_glyph_run`].
+    #[test]
+    fn glyph_run_line_start_offset_emu_moves_the_pen_right_not_just_accepted_and_ignored() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px at scale 1.0
+            slide_h_emu: 1_905_000,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 2000i32; // 20pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_at = |line_start_offset_emu: i64| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu,
+            glyphs: vec![glyph],
+        };
+        let render_with_offset = |line_start_offset_emu: i64| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_at(line_start_offset_emu))],
+                font_test_data::AHEM,
+            )
+            .expect("renders with a single glyph run")
+        };
+        // The leftmost dark column *strictly inside* the canvas (rows/
+        // columns 1..len-1), skipping the shape's own default hairline
+        // outline painted along the outermost border -- isolating the
+        // glyph's own paint from the unrelated stroke.
+        let leftmost_interior_dark_col = |png_bytes: &[u8]| -> Option<u32> {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            let width = info.width;
+            let height = info.height;
+            (1..width.saturating_sub(1)).find(|&x| {
+                (1..height.saturating_sub(1)).any(|y| {
+                    let i = ((y * width + x) * 4) as usize;
+                    buf[i] < 200
+                })
+            })
+        };
+        let png_zero = render_with_offset(0);
+        let png_shifted = render_with_offset(300_000); // ~31.5px at scale 1.0
+        let left0 = leftmost_interior_dark_col(&png_zero)
+            .expect("offset 0 must paint something away from the border stroke");
+        let left_shifted = leftmost_interior_dark_col(&png_shifted)
+            .expect("a shifted offset must still paint something");
+        assert!(
+            left_shifted > left0,
+            "a nonzero line_start_offset_emu must paint strictly to the \
+             right of offset 0: left0={left0} left_shifted={left_shifted}"
+        );
+    }
+
     /// The gap the previous test alone doesn't close: it only ever
     /// passes **one** `glyph_runs` entry per render call (comparing two
     /// *separate* renders). If `render_scene_png_core`'s own loop were
@@ -1702,6 +1810,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -1809,6 +1918,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
@@ -1882,6 +1992,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -1976,6 +2087,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -2089,6 +2201,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph_at(small_sz_centipt)],
         };
         let large_run = GlyphRunPaint {
@@ -2101,6 +2214,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph_at(large_sz_centipt)],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -2205,6 +2319,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -2285,6 +2400,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |italic: bool| {
@@ -2429,6 +2545,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph_for(font_bytes.unwrap_or(font_test_data::AHEM))],
         };
         // The shared `font_bytes` parameter is deliberately AHEM in both
@@ -2554,6 +2671,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |bold: bool, italic: bool| {
@@ -2642,6 +2760,7 @@ mod tests {
             underline,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -2713,6 +2832,7 @@ mod tests {
             underline: TextDecoration::None,
             strike,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -2789,6 +2909,7 @@ mod tests {
             underline,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |underline: TextDecoration| {
@@ -2912,6 +3033,7 @@ mod tests {
             underline,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let no_underline = run_with(TextDecoration::None);
@@ -3023,6 +3145,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |baseline_shift_pct1000: i32| {
@@ -3118,6 +3241,7 @@ mod tests {
             underline: TextDecoration::None,
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let mut superscripted_run = plain_run.clone();

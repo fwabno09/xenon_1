@@ -190,6 +190,43 @@ fn reshape_glyphs_for_test(
     )
 }
 
+/// Mirrors `xenon_core::render::apply_paragraph_alignment` (private to
+/// that crate) exactly -- same "re-derive a private production algorithm
+/// by hand because there is no public seam for it" posture
+/// [`reshape_glyphs_for_test`] above already established. `entries` is
+/// every [`GlyphRunPaint`] that will share one final `line_index`; this
+/// sums their own glyph advances (already-shaped EMU) into one line
+/// width, then sets every entry's own `line_start_offset_emu` from
+/// `align`/`shape_width_emu` the identical way production does.
+fn apply_paragraph_alignment_for_test(
+    entries: &mut [(ObjectId, GlyphRunPaint)],
+    align: xenon_model::tree::AlignKind,
+    shape_width_emu: Option<i64>,
+) {
+    use xenon_model::tree::AlignKind;
+    let Some(shape_width_emu) = shape_width_emu else {
+        return;
+    };
+    let line_width_emu: i64 = entries
+        .iter()
+        .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
+        .sum();
+    let offset = match align {
+        AlignKind::Center => {
+            xenon_layout::math::round_emu(i128::from(shape_width_emu - line_width_emu), 2)
+        }
+        AlignKind::Right => shape_width_emu - line_width_emu,
+        AlignKind::Left
+        | AlignKind::Justify
+        | AlignKind::JustifyLow
+        | AlignKind::Distribute
+        | AlignKind::ThaiDistribute => 0,
+    };
+    for (_, g) in entries.iter_mut() {
+        g.line_start_offset_emu = offset;
+    }
+}
+
 /// Mirrors `xenon_core::render::wrap_single_run_paragraph` (private to
 /// that crate, wired in for LR-A3 steps 5-6's first slice: wrap single-
 /// run, left-aligned paragraphs that overflow their own shape's resolved
@@ -263,6 +300,7 @@ fn wrap_single_run_paragraph_for_test(
                 underline,
                 strike,
                 baseline_shift_pct1000,
+                line_start_offset_emu: 0,
                 glyphs,
             },
         ));
@@ -418,6 +456,7 @@ fn wrap_multi_run_paragraph_for_test(
                     underline: r.underline,
                     strike: r.strike,
                     baseline_shift_pct1000: r.baseline_shift_pct1000,
+                    line_start_offset_emu: 0,
                     glyphs,
                 },
             ));
@@ -3688,6 +3727,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             underline: input.underline,
             strike: input.strike,
             baseline_shift_pct1000: input.baseline_shift_pct1000,
+            line_start_offset_emu: 0,
             glyphs: glyphs_emu,
         }
     };
@@ -3712,6 +3752,25 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                 next_line_index = 0;
             }
 
+            // Mirrors `xenon_core::render::build_glyph_runs`'s own
+            // `resolved_paragraph_align`/`apply_paragraph_alignment` join
+            // exactly (see `apply_paragraph_alignment_for_test`'s own doc
+            // comment) -- neither this deck's own paragraphs are
+            // non-left-aligned today, but the cross-check below would stop
+            // proving anything real if this test's own reconstruction
+            // silently diverged from production's real alignment logic.
+            let align = resolved
+                .paragraph_aligns
+                .iter()
+                .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
+                .map_or(xenon_model::tree::AlignKind::Left, |a| a.align);
+            let shape_width_emu = resolved
+                .scene
+                .shapes
+                .iter()
+                .find(|s| s.id == shape_id)
+                .map(|s| s.local_ext.0);
+
             if j - i > 1 {
                 let group: Vec<MultiRunTestInput> = runs[i..j]
                     .iter()
@@ -3719,7 +3778,12 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                     .collect();
                 match wrap_multi_run_paragraph_for_test(shape_id, &group, &resolved.scene) {
                     Some(lines) => {
-                        for line_entries in lines {
+                        for mut line_entries in lines {
+                            apply_paragraph_alignment_for_test(
+                                &mut line_entries,
+                                align,
+                                shape_width_emu,
+                            );
                             let line_index = next_line_index;
                             for (id, mut paint) in line_entries {
                                 paint.line_index = line_index;
@@ -3730,10 +3794,19 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                     }
                     None => {
                         let line_index = next_line_index;
-                        for input in &group {
-                            let mut paint = unwrapped_paint_for(input);
+                        let mut line_entries: Vec<(ObjectId, GlyphRunPaint)> = group
+                            .iter()
+                            .map(|input| (shape_id, unwrapped_paint_for(input)))
+                            .collect();
+                        apply_paragraph_alignment_for_test(
+                            &mut line_entries,
+                            align,
+                            shape_width_emu,
+                        );
+                        for (id, paint) in line_entries {
+                            let mut paint = paint;
                             paint.line_index = line_index;
-                            out.push((shape_id, paint));
+                            out.push((id, paint));
                         }
                         next_line_index += 1;
                     }
@@ -3755,17 +3828,22 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                 );
                 match wrapped {
                     Some(lines) => {
-                        for (id, mut paint) in lines {
+                        for (id, paint) in lines {
+                            let mut single = vec![(id, paint)];
+                            apply_paragraph_alignment_for_test(&mut single, align, shape_width_emu);
+                            let (id, mut paint) = single.remove(0);
                             paint.line_index = next_line_index;
                             next_line_index += 1;
                             out.push((id, paint));
                         }
                     }
                     None => {
-                        let mut paint = unwrapped_paint_for(&input);
+                        let mut single = vec![(shape_id, unwrapped_paint_for(&input))];
+                        apply_paragraph_alignment_for_test(&mut single, align, shape_width_emu);
+                        let (id, mut paint) = single.remove(0);
                         paint.line_index = next_line_index;
                         next_line_index += 1;
-                        out.push((shape_id, paint));
+                        out.push((id, paint));
                     }
                 }
             }
@@ -4061,6 +4139,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                     underline,
                     strike,
                     baseline_shift_pct1000,
+                    line_start_offset_emu: 0,
                     glyphs: glyphs_emu,
                 }
             };
@@ -4544,6 +4623,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             underline: input.underline,
             strike: input.strike,
             baseline_shift_pct1000: input.baseline_shift_pct1000,
+            line_start_offset_emu: 0,
             glyphs: glyphs_emu,
         }
     };
@@ -4568,6 +4648,21 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                 next_line_index = 0;
             }
 
+            // See the bold/italic tests' own `glyph_runs_with` for why this
+            // test's own reconstruction must resolve alignment too, exactly
+            // mirroring `xenon_core::render::build_glyph_runs`'s own join.
+            let align = resolved
+                .paragraph_aligns
+                .iter()
+                .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
+                .map_or(xenon_model::tree::AlignKind::Left, |a| a.align);
+            let shape_width_emu = resolved
+                .scene
+                .shapes
+                .iter()
+                .find(|s| s.id == shape_id)
+                .map(|s| s.local_ext.0);
+
             if j - i > 1 {
                 let group: Vec<MultiRunTestInput> = runs[i..j]
                     .iter()
@@ -4575,7 +4670,12 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                     .collect();
                 match wrap_multi_run_paragraph_for_test(shape_id, &group, &resolved.scene) {
                     Some(lines) => {
-                        for line_entries in lines {
+                        for mut line_entries in lines {
+                            apply_paragraph_alignment_for_test(
+                                &mut line_entries,
+                                align,
+                                shape_width_emu,
+                            );
                             let line_index = next_line_index;
                             for (id, mut paint) in line_entries {
                                 paint.line_index = line_index;
@@ -4586,10 +4686,19 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                     }
                     None => {
                         let line_index = next_line_index;
-                        for input in &group {
-                            let mut paint = unwrapped_paint_for(input);
+                        let mut line_entries: Vec<(ObjectId, GlyphRunPaint)> = group
+                            .iter()
+                            .map(|input| (shape_id, unwrapped_paint_for(input)))
+                            .collect();
+                        apply_paragraph_alignment_for_test(
+                            &mut line_entries,
+                            align,
+                            shape_width_emu,
+                        );
+                        for (id, paint) in line_entries {
+                            let mut paint = paint;
                             paint.line_index = line_index;
-                            out.push((shape_id, paint));
+                            out.push((id, paint));
                         }
                         next_line_index += 1;
                     }
@@ -4611,17 +4720,22 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                 );
                 match wrapped {
                     Some(lines) => {
-                        for (id, mut paint) in lines {
+                        for (id, paint) in lines {
+                            let mut single = vec![(id, paint)];
+                            apply_paragraph_alignment_for_test(&mut single, align, shape_width_emu);
+                            let (id, mut paint) = single.remove(0);
                             paint.line_index = next_line_index;
                             next_line_index += 1;
                             out.push((id, paint));
                         }
                     }
                     None => {
-                        let mut paint = unwrapped_paint_for(&input);
+                        let mut single = vec![(shape_id, unwrapped_paint_for(&input))];
+                        apply_paragraph_alignment_for_test(&mut single, align, shape_width_emu);
+                        let (id, mut paint) = single.remove(0);
                         paint.line_index = next_line_index;
                         next_line_index += 1;
-                        out.push((shape_id, paint));
+                        out.push((id, paint));
                     }
                 }
             }

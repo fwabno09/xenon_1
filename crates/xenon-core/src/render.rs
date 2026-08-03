@@ -7,11 +7,13 @@
 //! iteration's corpus tests have one real, tested call site to share.
 
 use xenon_layout::fill::{greedy_fill_lines, measure_segmentation};
+use xenon_layout::math::round_emu;
 use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene};
 use xenon_layout::segment::segment_text;
 use xenon_layout::shape::Shaper as _;
 use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
+use xenon_model::tree::AlignKind;
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{GlyphRunPaint, GradientStop, LinearGradient, Rgba8, StrokeStyle};
 use xenon_raster::render::{
@@ -28,7 +30,8 @@ use crate::image::resolve_slide_images;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{slide_path_kinds, slide_unpaintable_ids};
 use crate::text::{
-    resolve_slide_run_styles, resolve_slide_text_runs, ResolvedRunStyle, ResolvedTextRun,
+    resolve_slide_paragraph_aligns, resolve_slide_run_styles, resolve_slide_text_runs,
+    ResolvedParagraphAlign, ResolvedRunStyle, ResolvedTextRun,
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, resolve_slide_background, resolve_slide_fills_with_chain,
@@ -437,12 +440,13 @@ pub struct SlideSceneWithFills {
     /// remain out of scope. This module (not `resolve_slide_text_runs`
     /// itself, which still resolves *what* to paint, unplaced) still does
     /// no bullets and no paragraph/list-style/placeholder chain resolution.
-    /// **Line wrapping within a paragraph is now wired for one narrow
-    /// case**: a single-run, left-aligned paragraph that overflows its own
-    /// shape's resolved width (`build_glyph_runs`/`wrap_single_run_
-    /// paragraph`, LR-A3 steps 5-6's first slice — justification/`a:pPr@algn`
-    /// stays unwired, and a multi-run paragraph is never wrapped, no matter
-    /// how badly it overflows). [`ResolvedTextRun::paragraph_index`] still
+    /// **Line wrapping within a paragraph is wired for both single-run and
+    /// multi-run paragraphs** (`build_glyph_runs`/`wrap_single_run_
+    /// paragraph`/`wrap_multi_run_paragraph`, LR-A3 steps 5-6): any
+    /// paragraph that overflows its own shape's resolved width wraps —
+    /// true inter-word justification (`a:pPr@algn="just"`/`"justLow"`/
+    /// `"dist"`/`"thaiDist"`) stays unwired ([`Self::paragraph_aligns`]'s
+    /// own doc comment). [`ResolvedTextRun::paragraph_index`] still
     /// carries each entry's true document paragraph position, but
     /// [`render_slide_png_with_theme`] no longer threads it straight into
     /// [`GlyphRunPaint::line_index`] unconditionally — `build_glyph_runs`
@@ -482,6 +486,25 @@ pub struct SlideSceneWithFills {
     /// [`GlyphRunPaint::bold`]/[`GlyphRunPaint::italic`] before handing
     /// each resolved run to the raster backend.
     pub run_styles: Vec<ResolvedRunStyle>,
+    /// Every shape's own resolved every-**paragraph** `a:pPr@algn`
+    /// ([`crate::text::resolve_slide_paragraph_aligns`], SPEC-01 §16) — one
+    /// entry per `(shape_id, paragraph_index)`, direct attribute only (no
+    /// `p:lstStyle`/placeholder/master chain, same narrow-first-slice
+    /// posture [`ResolvedRunStyle`]'s own doc comment already takes for
+    /// bold/italic). [`build_glyph_runs`] joins this against each resolved
+    /// line's own total measured width to compute
+    /// [`GlyphRunPaint::line_start_offset_emu`]: [`AlignKind::Center`]/
+    /// [`AlignKind::Right`] shift a line's own start pen position by half/
+    /// all of `shape_width - line_width` (`round_emu` the one rounding
+    /// site for the `Center` case's own halving division);
+    /// [`AlignKind::Left`] and every justify/distribute variant
+    /// (`just`/`justLow`/`dist`/`thaiDist`) resolve to offset `0` — true
+    /// justification needs inter-word gap distribution
+    /// (`xenon_layout::fill::justify_deltas`), not yet wired to any
+    /// gap-width computation here, so those four variants paint identically
+    /// to `Left` today, a documented, narrower scope than true
+    /// justification.
+    pub paragraph_aligns: Vec<ResolvedParagraphAlign>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -667,6 +690,7 @@ pub fn resolve_slide_scene_with_theme(
     // best-effort posture.
     let text_runs = resolve_slide_text_runs(&lifted.tree, &clr_map, &scheme);
     let run_styles = resolve_slide_run_styles(&lifted.tree);
+    let paragraph_aligns = resolve_slide_paragraph_aligns(&lifted.tree);
 
     let images = resolve_slide_images(&lifted.tree, &package, part_name);
 
@@ -683,6 +707,7 @@ pub fn resolve_slide_scene_with_theme(
         text_runs,
         images,
         run_styles,
+        paragraph_aligns,
     })
 }
 
@@ -743,6 +768,7 @@ pub fn render_slide_png_with_theme(
         text_runs,
         images,
         run_styles,
+        paragraph_aligns,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -765,7 +791,7 @@ pub fn render_slide_png_with_theme(
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
     let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
-        build_glyph_runs(text_runs, &run_styles, &scene);
+        build_glyph_runs(text_runs, &run_styles, &paragraph_aligns, &scene);
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
         &scene,
         &fills,
@@ -856,11 +882,15 @@ fn resolve_run_style(
 /// group wraps) that overflow their own shape's resolved width (LR-A3
 /// steps 5-6, `crates/xenon-layout/src/fill.rs`).
 ///
-/// **Still deliberately out of scope**: `a:pPr@algn` justification stays
-/// unwired ([`greedy_fill_lines`] only, never `justify_deltas`) — paragraph
-/// alignment is not resolved anywhere in this crate yet, so every line,
-/// wrapped or not, paints from the shape's own left edge regardless of its
-/// authored alignment. Wrapping measures against the shape's own full
+/// **`a:pPr@algn` now shifts each line's own start pen position**
+/// (`paragraph_aligns`, [`apply_paragraph_alignment`]): once every line's
+/// final entry set is known (post-wrapping), its total measured width is
+/// compared against the shape's own resolved width to set every entry's
+/// own [`GlyphRunPaint::line_start_offset_emu`] — `Center`/`Right` shift
+/// the line; `Left` and every justify/distribute variant stay at offset
+/// `0` (true inter-word justification — [`greedy_fill_lines`] only, never
+/// `justify_deltas` — remains unwired, so those variants paint identically
+/// to `Left`). Wrapping itself still measures against the shape's own full
 /// resolved width ([`xenon_layout::scene::ResolvedShape::local_ext`].0),
 /// **not** width-minus-`a:bodyPr`-insets — paragraph body insets are not
 /// resolved anywhere in this crate yet; this is a documented, honest
@@ -885,6 +915,7 @@ fn resolve_run_style(
 fn build_glyph_runs(
     text_runs: Vec<ResolvedTextRun>,
     run_styles: &[ResolvedRunStyle],
+    paragraph_aligns: &[ResolvedParagraphAlign],
     scene: &ResolvedScene,
 ) -> Vec<(ObjectId, GlyphRunPaint)> {
     let mut out = Vec::new();
@@ -908,11 +939,19 @@ fn build_glyph_runs(
             next_line_index = 0;
         }
 
+        let align = resolved_paragraph_align(shape_id, paragraph_index, paragraph_aligns);
+        let shape_width_emu = scene
+            .shapes
+            .iter()
+            .find(|s| s.id == shape_id)
+            .map(|s| s.local_ext.0);
+
         if j - i > 1 {
             let group = &text_runs[i..j];
             match wrap_multi_run_paragraph(group, run_styles, scene) {
                 Some(lines) => {
-                    for line_entries in lines {
+                    for mut line_entries in lines {
+                        apply_paragraph_alignment(&mut line_entries, align, shape_width_emu);
                         let line_index = next_line_index;
                         for (id, mut glyph_run) in line_entries {
                             glyph_run.line_index = line_index;
@@ -927,8 +966,12 @@ fn build_glyph_runs(
                     // line_index, `text_run_to_glyph_run` unchanged, same
                     // pre-wrapping behavior.
                     let line_index = next_line_index;
-                    for run in group {
-                        let (id, mut glyph_run) = text_run_to_glyph_run(run.clone(), run_styles);
+                    let mut line_entries: Vec<(ObjectId, GlyphRunPaint)> = group
+                        .iter()
+                        .map(|run| text_run_to_glyph_run(run.clone(), run_styles))
+                        .collect();
+                    apply_paragraph_alignment(&mut line_entries, align, shape_width_emu);
+                    for (id, mut glyph_run) in line_entries {
                         glyph_run.line_index = line_index;
                         out.push((id, glyph_run));
                     }
@@ -939,14 +982,19 @@ fn build_glyph_runs(
             let run = text_runs[i].clone();
             match wrap_single_run_paragraph(&run, run_styles, scene) {
                 Some(lines) => {
-                    for (id, mut glyph_run) in lines {
+                    for (id, glyph_run) in lines {
+                        let mut single = vec![(id, glyph_run)];
+                        apply_paragraph_alignment(&mut single, align, shape_width_emu);
+                        let (id, mut glyph_run) = single.remove(0);
                         glyph_run.line_index = next_line_index;
                         next_line_index = next_line_index.saturating_add(1);
                         out.push((id, glyph_run));
                     }
                 }
                 None => {
-                    let (id, mut glyph_run) = text_run_to_glyph_run(run, run_styles);
+                    let mut single = vec![text_run_to_glyph_run(run, run_styles)];
+                    apply_paragraph_alignment(&mut single, align, shape_width_emu);
+                    let (id, mut glyph_run) = single.remove(0);
                     glyph_run.line_index = next_line_index;
                     next_line_index = next_line_index.saturating_add(1);
                     out.push((id, glyph_run));
@@ -956,6 +1004,83 @@ fn build_glyph_runs(
         i = j;
     }
     out
+}
+
+/// One paragraph's own resolved [`AlignKind`] out of
+/// [`SlideSceneWithFills::paragraph_aligns`]'s full slide-wide list,
+/// looked up by `(shape_id, paragraph_index)` — the same linear-scan,
+/// small-N-clarity-over-a-HashMap posture [`resolve_run_style`] already
+/// takes for the `(shape_id, paragraph_index, run_index)` triple. Falls
+/// back to [`AlignKind::Left`] on no match (should never happen —
+/// [`crate::text::resolve_slide_paragraph_aligns`]'s own doc comment
+/// proves it produces one entry per paragraph a shape's own text body
+/// has — but never assumed, REL-REQ-5).
+fn resolved_paragraph_align(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    paragraph_aligns: &[ResolvedParagraphAlign],
+) -> AlignKind {
+    paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
+        .map_or(AlignKind::Left, |a| a.align)
+}
+
+/// Set every entry's own [`GlyphRunPaint::line_start_offset_emu`] from one
+/// fully assembled **line**'s own resolved [`AlignKind`] and the owning
+/// shape's own resolved width — `entries` is every [`GlyphRunPaint`] that
+/// will share one final `line_index` (a single-run line has exactly one
+/// entry; a multi-run line, wrapped or not, may have several — see
+/// [`build_glyph_runs`]'s own four call sites). This line's own total
+/// width is the sum of every entry's own glyph advances (already-shaped,
+/// already in EMU — [`xenon_layout::shape::ShapedGlyphEmu::x_advance`]),
+/// exactly matching what [`xenon_raster::render::paint_glyph_run`]'s own
+/// continuing-pen mechanism will lay out left to right.
+///
+/// [`AlignKind::Center`]/[`AlignKind::Right`] shift the line by half/all of
+/// `shape_width - line_width` — [`round_emu`] is the one rounding site for
+/// `Center`'s own halving division (half-away-from-zero, same as every
+/// other geometry computation in this workspace); a line wider than its
+/// own shape (an already-overflowing paragraph that wrapping could not
+/// shrink further, or one whose wrap attempt fell back to unwrapped)
+/// legitimately produces a negative offset — text still centers/right-
+/// aligns around the shape's own box, hanging off one or both edges,
+/// matching how a real authoring tool lays out an overflowing aligned
+/// paragraph, not clamped to zero. [`AlignKind::Left`] and every justify/
+/// distribute variant (`Justify`/`JustifyLow`/`Distribute`/
+/// `ThaiDistribute`) resolve to `0` — true justification needs inter-word
+/// gap distribution, not yet wired to any gap-width computation here (see
+/// [`SlideSceneWithFills::paragraph_aligns`]'s own doc comment).
+///
+/// A shape whose own width can't be found in `scene.shapes` (`None` —
+/// should never happen for a real resolved shape, REL-REQ-5) leaves every
+/// entry's offset untouched (already `0` from construction), the same
+/// graceful left-aligned degradation every other missing-shape-width case
+/// in this module already takes.
+fn apply_paragraph_alignment(
+    entries: &mut [(ObjectId, GlyphRunPaint)],
+    align: AlignKind,
+    shape_width_emu: Option<i64>,
+) {
+    let Some(shape_width_emu) = shape_width_emu else {
+        return;
+    };
+    let line_width_emu: i64 = entries
+        .iter()
+        .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
+        .sum();
+    let offset = match align {
+        AlignKind::Center => round_emu(i128::from(shape_width_emu - line_width_emu), 2),
+        AlignKind::Right => shape_width_emu - line_width_emu,
+        AlignKind::Left
+        | AlignKind::Justify
+        | AlignKind::JustifyLow
+        | AlignKind::Distribute
+        | AlignKind::ThaiDistribute => 0,
+    };
+    for (_, g) in entries.iter_mut() {
+        g.line_start_offset_emu = offset;
+    }
 }
 
 /// Attempt to wrap one single-run paragraph across multiple lines —
@@ -1047,6 +1172,7 @@ fn wrap_single_run_paragraph(
                 underline,
                 strike,
                 baseline_shift_pct1000,
+                line_start_offset_emu: 0,
                 glyphs: glyphs_emu,
             },
         ));
@@ -1220,6 +1346,7 @@ fn wrap_multi_run_paragraph(
                     underline,
                     strike,
                     baseline_shift_pct1000,
+                    line_start_offset_emu: 0,
                     glyphs: glyphs_emu,
                 },
             ));
@@ -1411,6 +1538,7 @@ fn text_run_to_glyph_run(
             underline,
             strike,
             baseline_shift_pct1000,
+            line_start_offset_emu: 0,
             glyphs: glyphs_emu,
         },
     )
@@ -1845,7 +1973,7 @@ mod build_glyph_runs_wrapping_tests {
         let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
         let full_width_emu = total_advance(&run.glyphs_emu);
         let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
-        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &scene);
         assert_eq!(
             glyph_runs.len(),
             1,
@@ -1885,7 +2013,7 @@ mod build_glyph_runs_wrapping_tests {
         );
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run], &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -1976,7 +2104,7 @@ mod build_glyph_runs_wrapping_tests {
             strike: xenon_raster::backend::TextDecoration::None,
             baseline_shift_pct1000: 0,
         }];
-        let glyph_runs = build_glyph_runs(vec![run], &run_styles, &scene);
+        let glyph_runs = build_glyph_runs(vec![run], &run_styles, &[], &scene);
 
         assert!(
             glyph_runs.len() > 1,
@@ -2004,7 +2132,7 @@ mod build_glyph_runs_wrapping_tests {
         let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run1.glyphs_emu);
         let scene = scene_with_shape_width(shape_id, combined_width_emu + 1_000_000);
 
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -2035,7 +2163,7 @@ mod build_glyph_runs_wrapping_tests {
         let narrow_width_emu = combined_width_emu / 8;
 
         let scene = scene_with_shape_width(shape_id, narrow_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -2065,7 +2193,7 @@ mod build_glyph_runs_wrapping_tests {
             shapes: vec![],
             notes: vec![],
         };
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &empty_scene);
+        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &empty_scene);
         assert_eq!(
             glyph_runs.len(),
             2,
@@ -2122,7 +2250,7 @@ mod build_glyph_runs_wrapping_tests {
         let shape_width_emu = word_bold_emu + space_regular_emu + 1000;
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &scene);
+        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -2205,7 +2333,7 @@ mod build_glyph_runs_wrapping_tests {
         let shape_width_emu = first_word_emu + 10;
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &scene);
+        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -2265,7 +2393,8 @@ mod build_glyph_runs_wrapping_tests {
         let following_run = run_with_text(shape_id, 1, 0, "Next paragraph", sz_centipt);
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![wrapping_run, following_run.clone()], &[], &scene);
+        let glyph_runs =
+            build_glyph_runs(vec![wrapping_run, following_run.clone()], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -2305,7 +2434,7 @@ mod build_glyph_runs_wrapping_tests {
             shapes: vec![],
             notes: vec![],
         };
-        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &empty_scene);
+        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &empty_scene);
         assert_eq!(
             glyph_runs.len(),
             1,
@@ -2315,6 +2444,212 @@ mod build_glyph_runs_wrapping_tests {
         );
         assert_eq!(glyph_runs[0].1.line_index, 0);
         assert_eq!(glyph_runs[0].1.glyphs, run.glyphs_emu);
+    }
+
+    #[test]
+    fn build_glyph_runs_centers_a_fitting_single_run_paragraph() {
+        let shape_id = ObjectId::from_key("align_center#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+        let line_width_emu = total_advance(&run.glyphs_emu);
+        let shape_width_emu = line_width_emu + 1_000_000;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Center,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &scene);
+        assert_eq!(glyph_runs.len(), 1);
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu,
+            round_emu(i128::from(shape_width_emu - line_width_emu), 2),
+            "a centered fitting line must shift by half the leftover width"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_right_aligns_a_fitting_single_run_paragraph() {
+        let shape_id = ObjectId::from_key("align_right#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+        let line_width_emu = total_advance(&run.glyphs_emu);
+        let shape_width_emu = line_width_emu + 1_000_000;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Right,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &scene);
+        assert_eq!(glyph_runs.len(), 1);
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu,
+            shape_width_emu - line_width_emu,
+            "a right-aligned fitting line must shift by the whole leftover width"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_left_align_and_unresolved_alignment_both_stay_at_zero_offset() {
+        let shape_id = ObjectId::from_key("align_left#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+        let line_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, line_width_emu + 1_000_000);
+        // Explicit Left, not merely an absent lookup -- proves the `Left`
+        // match arm itself resolves to 0, not just the "no entry found"
+        // fallback.
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &scene);
+        assert_eq!(glyph_runs[0].1.line_start_offset_emu, 0);
+
+        // No entry at all for this (shape_id, paragraph_index) -- must
+        // degrade to the identical Left behavior, not panic or fabricate a
+        // shift.
+        let glyph_runs_no_entry = build_glyph_runs(vec![run], &[], &[], &scene);
+        assert_eq!(glyph_runs_no_entry[0].1.line_start_offset_emu, 0);
+    }
+
+    #[test]
+    fn build_glyph_runs_computes_each_wrapped_lines_own_center_offset_independently() {
+        // Reuses the exact wrap fixture `build_glyph_runs_wraps_an_
+        // overflowing_single_run_paragraph_into_multiple_lines_with_no_
+        // content_loss` already proves wraps into "Supercalifragil...docious "
+        // (line 0) + "short" (line 1) -- two lines with very different
+        // widths, so a *shared*, single offset computed once for the whole
+        // paragraph (a plausible, wrong implementation) would be
+        // distinguishable from the correct "each line its own offset"
+        // behavior this test actually pins.
+        let shape_id = ObjectId::from_key("align_center_wrap#1");
+        let sz_centipt = 1800;
+        let text = "Supercalifragilisticexpialidocious short";
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+        let first_word_emu = total_advance(&shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let shape_width_emu = first_word_emu + 10;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Center,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &scene);
+        assert_eq!(glyph_runs.len(), 2);
+
+        let line0_width_emu = total_advance(&glyph_runs[0].1.glyphs);
+        let line1_width_emu = total_advance(&glyph_runs[1].1.glyphs);
+        assert!(
+            line0_width_emu != line1_width_emu,
+            "sanity: the two wrapped lines must have genuinely different \
+             widths, or this test cannot distinguish per-line from \
+             whole-paragraph offset computation"
+        );
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu,
+            round_emu(i128::from(shape_width_emu - line0_width_emu), 2)
+        );
+        assert_eq!(
+            glyph_runs[1].1.line_start_offset_emu,
+            round_emu(i128::from(shape_width_emu - line1_width_emu), 2)
+        );
+        assert_ne!(
+            glyph_runs[0].1.line_start_offset_emu, glyph_runs[1].1.line_start_offset_emu,
+            "two differently-wide lines of the same centered paragraph must \
+             resolve two different offsets, not one shared value"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_right_aligns_an_unwrapped_multi_run_paragraph_using_the_combined_width() {
+        let shape_id = ObjectId::from_key("align_right_multi#1");
+        let run0 = run_with_text(shape_id, 0, 0, "Hello ", 1800);
+        let run1 = run_with_text(shape_id, 0, 1, "world", 1800);
+        let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run1.glyphs_emu);
+        let shape_width_emu = combined_width_emu + 1_000_000;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Right,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run0, run1], &[], &aligns, &scene);
+        assert_eq!(glyph_runs.len(), 2);
+        let expected_offset = shape_width_emu - combined_width_emu;
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, expected_offset,
+            "both runs share one line, so both must resolve the identical \
+             offset computed from their own *combined* width, not each \
+             run's own width independently"
+        );
+        assert_eq!(glyph_runs[1].1.line_start_offset_emu, expected_offset);
+    }
+
+    #[test]
+    fn build_glyph_runs_degrades_to_zero_offset_when_the_shapes_width_is_missing_even_with_center_align(
+    ) {
+        let shape_id = ObjectId::from_key("align_center_missing#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+        let empty_scene = ResolvedScene {
+            slide_w_emu: 1,
+            slide_h_emu: 1,
+            shapes: vec![],
+            notes: vec![],
+        };
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Center,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &empty_scene);
+        assert_eq!(
+            glyph_runs.len(),
+            1,
+            "REL-REQ-5: no resolvable shape width must still degrade to the \
+             single-line path"
+        );
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, 0,
+            "no resolvable shape width means no offset can be computed at \
+             all -- must stay 0, not panic or divide by/against a \
+             fabricated width"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_center_offset_is_negative_not_clamped_when_the_line_overflows_its_shape() {
+        let shape_id = ObjectId::from_key("align_center_overflow#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+        let line_width_emu = total_advance(&run.glyphs_emu);
+        // Narrower than even a single word of "Hello world" alone --
+        // whether or not `wrap_single_run_paragraph` manages to split the
+        // paragraph at all, every resulting line is still individually
+        // wider than this shape, so the overflow this test cares about
+        // survives regardless of which path (wrapped or not) is taken.
+        let shape_width_emu = line_width_emu / 4;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Center,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &scene);
+        let offset = glyph_runs
+            .iter()
+            .find(|(id, _)| *id == shape_id)
+            .expect("shape present")
+            .1
+            .line_start_offset_emu;
+        assert!(
+            offset < 0,
+            "a centered line wider than its own shape must produce a \
+             negative offset (hanging off both edges, same as a real \
+             authoring tool), not a clamped 0: got {offset}"
+        );
     }
 }
 

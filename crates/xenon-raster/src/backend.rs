@@ -297,6 +297,26 @@ pub struct GlyphRunPaint {
     /// scope than real PowerPoint's own UI convenience default — see that
     /// function's own doc comment).
     pub baseline_shift_pct1000: i32,
+    /// This **line's** own resolved `a:pPr@algn` horizontal start offset,
+    /// in EMU, relative to the shape's own left edge (`xenon_core::text::
+    /// ResolvedParagraphAlign`/`xenon_core::render::apply_paragraph_
+    /// alignment`) — `0` for left-aligned/unaligned text (byte-identical
+    /// to this type's pre-alignment behavior). **Only meaningful on the
+    /// first [`GlyphRunPaint`] entry of a given [`Self::line_index`]**:
+    /// `crate::render::paint_glyph_run` only ever reads it when starting a
+    /// *new* line (`start_pen_x.is_none()`) — a later same-line entry
+    /// continues from the previous entry's own ending pen position
+    /// instead, exactly as it already did before this field existed, so a
+    /// non-zero value here on a continuing entry would simply never be
+    /// read. Every construction site that does not resolve alignment sets
+    /// this to `0`, preserving every pre-alignment caller's behavior
+    /// exactly. Center/right alignment only ever *shifts* the line's own
+    /// start pen position — it never re-justifies inter-word spacing
+    /// (`a:pPr@algn="just"`/`"justLow"`/`"dist"`/`"thaiDist"` all resolve
+    /// to this same `0` today, a documented, narrower scope than true
+    /// justification: `xenon_layout::fill::justify_deltas` exists but is
+    /// not yet wired to any gap-width computation here).
+    pub line_start_offset_emu: i64,
     /// Every glyph, in shaped (visual) order, EMU-space advances/offsets
     /// (`xenon_layout::shape::ShapedGlyph::to_emu`).
     pub glyphs: Vec<ShapedGlyphEmu>,

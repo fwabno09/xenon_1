@@ -2219,24 +2219,108 @@
   segmentation would have fabricated a bogus line break at every run
   boundary) and `## Next` below for the precise remaining scope.
 
+  **Eightieth run: paragraph alignment resolves and paints for real, the
+  exact prerequisite the seventy-seventh run's own entry above named** —
+  `xenon_core::text::{ResolvedParagraphAlign, resolve_slide_paragraph_
+  aligns}` resolves each paragraph's own direct `a:pPr@algn` (SPEC-01 §16,
+  `ECMA ST_TextAlignType`; terminal default `AlignKind::Left`, no
+  `lstStyle`/placeholder/master chain yet — the same narrow-first-slice
+  posture every other resolved-style type in this module already takes),
+  and a new `xenon_core::render::apply_paragraph_alignment` joins it
+  against each finalized **line**'s own total measured width (computed
+  *after* wrapping, so a wrapped paragraph's own differently-wide lines
+  each resolve their own independent shift, never one shared paragraph-
+  wide value) to set a new `xenon_raster::backend::GlyphRunPaint::
+  line_start_offset_emu: i64` field that `paint_glyph_run` folds into a
+  line's own starting pen position (only ever read on a line's first
+  entry — a continuing same-line run already carries the shift forward
+  via its own pen-continuation state). `AlignKind::Center`/`::Right` shift
+  a line by half/all of `shape_width_emu - line_width_emu` (`round_emu`
+  the one rounding site for `Center`'s own halving division, half-away-
+  from-zero, same as every other geometry computation this workspace
+  uses) — deliberately **not clamped**: a line wider than its own shape
+  produces a real negative offset, hanging off one or both edges, the same
+  way a real authoring tool lays out an overflowing aligned paragraph.
+  `AlignKind::Left` and every justify/distribute variant (`Justify`/
+  `JustifyLow`/`Distribute`/`ThaiDistribute`) still resolve to offset `0`
+  — true inter-word justification (SPEC-04 LR-REQ-8's own "distribute
+  deficit at spaces only" clause, `xenon_layout::fill::justify_deltas`)
+  remains completely unwired, so those four variants paint identically to
+  `Left` today; only `Center`/`Right` are real. Proven on two real found
+  files, each independently rendered through the actual `xenon` CLI both
+  at unmodified `HEAD` (a disposable `git worktree`) and with this run's
+  own change, then pixel-compared: `lo_sd_accent-color.pptx` slide1
+  ("accent5", `algn="ctr"`, a real rectangle ~938px wide at scale 1.0) —
+  the text's own ink moves from flush against the shape's own left edge
+  (before) to centered on the shape's own true midline (device x-range
+  627-699, midpoint 663, against the shape's own independently computed
+  midline of 664.0 — 1px agreement); `lo_sd_tdf89927.pptx` slide1
+  ("TEST", `algn="r"`, a title placeholder) — the text's own ink moves
+  from the shape's own left edge (before, device x 663-724) to flush
+  against its own right edge (after, device x 1014-1076, against the
+  shape's own right edge at 1086.6 — the ~10px gap is the shape's own
+  default right inset, not an error). Two of this file's own existing
+  hand-mirroring `render_e2e.rs` tests (`real_world_lo_sd_tdf114848_
+  slide1_bold_wordart_...`, `real_world_poi_pptx2svg_slide1_underline_
+  and_strike_...`, both of which independently reconstruct `build_glyph_
+  runs`'s own decisions to cross-check byte-identity against
+  `render_slide_png_with_theme`) needed their own reconstructions taught
+  the identical alignment join — neither real deck actually authors
+  non-`Left` alignment, so this was a pure mechanical parity fix (both
+  still resolve offset `0` in practice), not a behavior change to either
+  test's own real assertion; the same "test hand-mirrors production, keep
+  it honest" maintenance this file's own precedent already established.
+  14 new tests (6 in `xenon-core::text`'s own `resolve_slide_paragraph_
+  aligns` coverage — defaults, explicit Center/Right, an empty paragraph
+  still getting its own entry, group descent, no-txBody; 7 in
+  `xenon-core::render`'s own `build_glyph_runs` suite — fitting/wrapped/
+  multi-run Center and Right, explicit-Left-vs-no-entry parity, a missing-
+  shape-width degrade, and an unclamped-negative-offset overflow case; 1 in
+  `xenon-raster::render` proving a nonzero `line_start_offset_emu` actually
+  moves painted ink right, the horizontal sibling of the pre-existing
+  `line_index`-moves-the-baseline-down test). `cargo test --workspace`:
+  **748 passed / 0 failed** against this run's own commit (with
+  `Test_Examples/` present so every real-file test genuinely runs rather
+  than skipping), against an independently re-verified **734 passed / 0
+  failed** baseline at unchanged parent `HEAD` (`721e581`, a disposable
+  `git worktree`, no `Test_Examples/` there) — a clean +14. This run's own
+  five-file diff was **also** independently verified fully in isolation,
+  applied via `git apply` to a *second*, separate disposable worktree
+  checked out at the *pre-font-family* commit (`99d8767`, this run's own
+  starting `HEAD` before the concurrent instance below landed): **735
+  passed / 0 failed**, `cargo fmt --check`/`cargo clippy --workspace
+  --all-targets -- -D warnings` both clean there too — confirming this
+  slice is sound entirely on its own merits, independent of whatever the
+  concurrent font-family work below did or didn't touch. Both `fmt`/
+  `clippy` also re-confirmed clean against the real, final combined tree
+  before committing. **A live, disjoint concurrent instance was found and
+  left alone this run, then self-resolved mid-session** — see `## In
+  flight` below for the full account: the font-family selection engine
+  (`font-intake-003`, directly below) landed as `721e581` partway through
+  this run's own work, zero file overlap the entire time.
+
 ## Next (in order)
 - **Justified line-wrapping** — the seventy-third run (`eee46d3`) wired
   `xenon_layout::fill`'s greedy-fill into the real render pipeline for
   single-run paragraphs only; the **seventy-seventh run** extended
   wrapping to **multi-run** paragraphs too (`xenon_core::render::
   wrap_multi_run_paragraph`, see this run's own Status entry) — closing
-  the first half of this bullet. `a:pPr@algn` justification
-  (`just`/`justLow`/`dist`/`thaiDist`) remains completely unwired
-  (`greedy_fill_lines` only, never `xenon_layout::fill::justify_deltas`),
-  and — a larger, still-fully-open prerequisite the seventy-seventh run's
-  own Status entry flags plainly — **no paragraph alignment of any kind
-  is resolved anywhere in this crate yet**: every line, wrapped or not,
-  paints from the shape's own left edge regardless of its authored
-  `a:pPr@algn`, so center/right/justify are all silently rendered as
-  left today. Wiring justification for real needs that alignment
-  resolution built first (a new per-paragraph field somewhere in
-  `xenon_core::text`'s resolution chain, most likely), not just calling
-  `justify_deltas` on top of the existing left-anchored paint loop.
+  the first half of this bullet. The **eightieth run** built the
+  paragraph-alignment resolution the seventy-seventh run's own entry
+  named as the real prerequisite (`xenon_core::text::
+  resolve_slide_paragraph_aligns`/`ResolvedParagraphAlign`,
+  `xenon_core::render::apply_paragraph_alignment`, see this run's own
+  Status entry) and wired **`Center`/`Right`** alignment all the way to
+  painted pixels, proven on two real found files through the actual CLI.
+  Still open: `a:pPr@algn`'s **justify** variants
+  (`just`/`justLow`/`dist`/`thaiDist`, SPEC-04 LR-REQ-8's own "distribute
+  deficit at spaces only, largest-remainder rounding" clause) remain
+  completely unwired — they resolve to the identical offset-`0` behavior
+  as `Left` today, not a real distinct rendering. Wiring real justification
+  needs `xenon_layout::fill::justify_deltas` (already implemented,
+  unwired) joined against each line's own real inter-word gap width —
+  a distinct, still-open follow-up from the alignment *positioning* this
+  run closed.
 - **The engine's first-ever write/mutation capability** — the
   seventy-fourth run (`c01b897`) landed a standalone, narrowly-scoped
   `xenon_model::edit::set_run_color_and_reserialize` (one run's color,
@@ -2811,6 +2895,46 @@
   starting and immediately before staging.
 
 ## In flight
+- **Eightieth run (this run) — arrived to find a three-day-old,
+  already-interrupted in-flight slice from this same alignment work
+  (uncommitted, unstaged, mtimes from the seventy-seventh/seventy-eighth
+  runs' own 2026-07-31 session — not a live race, an API/infra-outage
+  gap this loop is built to survive), finished it, then found and left
+  alone a second, genuinely live, unrelated concurrent instance that
+  self-resolved before this run's own commit**: `git status` at this
+  run's own first check showed `crates/xenon-core/src/{render.rs,text.rs}`,
+  `crates/xenon-core/tests/render_e2e.rs`, and `crates/xenon-raster/src/
+  {backend.rs,render.rs}` all already modified — a `GlyphRunPaint::
+  line_start_offset_emu` field and a `ResolvedParagraphAlign`/
+  `resolve_slide_paragraph_aligns` type/function already present, every
+  real construction site wired to pass `0` (a placeholder, not yet
+  joined to any real alignment decision), and **zero tests for any of
+  it** (a real gap against this loop's own "no untested logic shipped"
+  rule). File mtimes (2026-07-31, ~30 minutes after the then-current
+  `HEAD` `99d8767`'s own commit time, and unchanged across this run's own
+  repeated checks) confirmed this was the prior session's own
+  interrupted work, not a live sibling instance — completed in place
+  (see `## Status` above for the full technical account) rather than
+  reverted or restarted from scratch. **A second, genuinely live,
+  disjoint instance appeared mid-session**: `crates/xenon-core/src/
+  fonts.rs`, `specs/assets.lock`, three new untracked font-asset
+  directories (`caladea`/`cousine`/`tinos`), and a new `docs/decisions/
+  font-intake-003-croscore-substitutes.md` all showed fresh, same-day
+  mtimes (as recent as a few minutes before each check) — a `a:latin`/
+  `a:ea`/`a:cs` font-family-selection engine, the Next list's own
+  distinct "which font *family*" item, entirely file-disjoint from this
+  run's own five files. Left completely untouched per this repo's own
+  standing precedent for a genuinely disjoint live instance; it
+  self-committed as `721e581` ("core: multi-family font selection
+  engine") partway through this run's own work — that commit's own
+  message independently confirms the same non-collision account from
+  the other side ("those files were mid-edit by a concurrent instance's
+  paragraph-alignment work for this entire run"). This run's own commit
+  sits on top of `721e581`, verified sound both combined (`cargo test
+  --workspace` against the real working tree) and in complete isolation
+  (a disposable `git worktree` with only this run's own diff applied on
+  top of the pre-font-family `99d8767`) — see `## Status` above for both
+  sets of numbers.
 - **Seventy-eighth run (this run) — the fourth live edit/mutation-zone
   instance the seventy-seventh run above found and correctly left
   alone, now finished by the same instance that started it**: font
@@ -3995,6 +4119,108 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-03 eightieth run — paragraph alignment
+## resolves and paints, Center/Right, SPEC-01 sec16 a:pPr@algn, SPEC-04
+## LR-REQ-8)
+- Picked up the Next list's own top-flagged prerequisite verbatim: the
+  seventy-seventh run's own entry named "no paragraph alignment of any
+  kind is resolved anywhere in this crate yet" as the real blocker before
+  `a:pPr@algn` justification could be wired at all. This run built that
+  resolution and wired the **positioning** half (`Center`/`Right`) all the
+  way to painted pixels; the **justification** half (`just`/`justLow`/
+  `dist`/`thaiDist`'s own inter-word deficit distribution, `xenon_layout::
+  fill::justify_deltas`) remains a distinct, still-open follow-up — see
+  `## Next` above.
+- Arrived to find this exact slice already three days into an interrupted
+  prior session (not a live race — see `## In flight` above for how this
+  run told the two apart): a `GlyphRunPaint::line_start_offset_emu` field
+  and a `ResolvedParagraphAlign`/`resolve_slide_paragraph_aligns` type/
+  function already existed, uncommitted, every real call site wired to a
+  hardcoded `0`, and genuinely zero tests anywhere for either — completed
+  in place rather than reverted, closing that test-coverage gap as part of
+  finishing it.
+- `xenon_core::text::resolve_slide_paragraph_aligns` resolves each
+  paragraph's own direct `a:pPr@algn` (terminal default `AlignKind::Left`,
+  no `lstStyle`/placeholder/master chain — the same narrow-first-slice
+  posture `resolve_slide_run_styles` already takes for bold/italic); unlike
+  every other resolved-style type in this module, **every** paragraph gets
+  an entry, including one with no runs of its own, since alignment is a
+  property of the paragraph, not of any text inside it.
+- `xenon_core::render::apply_paragraph_alignment` (called from
+  `build_glyph_runs`'s four line-construction sites — single-run wrapped/
+  unwrapped, multi-run wrapped/unwrapped) sums one finalized **line**'s own
+  total measured width (post-wrap, so a wrapped paragraph's own
+  differently-wide lines each resolve their own independent offset, never
+  one shared paragraph-wide value) and sets `line_start_offset_emu` on
+  every entry sharing that line. `Center`/`Right` shift by half/all of
+  `shape_width_emu - line_width_emu` (`round_emu` the one rounding site for
+  `Center`'s own halving division); `Left` and all four justify/distribute
+  variants stay at `0`. Deliberately **not clamped**: an already-
+  overflowing aligned line produces a real negative offset, matching how a
+  real authoring tool hangs an over-wide centered/right-aligned line off
+  its own shape's edge rather than snapping it back inside.
+  `xenon_raster::backend::GlyphRunPaint::line_start_offset_emu` and
+  `xenon_raster::render::paint_glyph_run` (the actual pixel-space
+  consumer, folded into a line's own starting pen position, read only on
+  a line's first entry) both predate this run (part of the interrupted
+  slice above) and needed no further change.
+- Real pixel evidence, not just field plumbing: rendered two real found
+  files through the actual `xenon` CLI, each independently before/after-
+  compared against unmodified parent `HEAD` (`721e581`) in a disposable
+  `git worktree`. `lo_sd_accent-color.pptx` slide1 ("accent5",
+  `algn="ctr"`, a real ~938px-wide rectangle at scale 1.0): text ink moves
+  from flush against the shape's own left edge (before) to centered on the
+  shape's own true midline (device x-range 627-699, midpoint 663, against
+  an independently computed midline of 664.0 — 1px agreement).
+  `lo_sd_tdf89927.pptx` slide1 ("TEST", `algn="r"`, a title placeholder):
+  text ink moves from the shape's own left edge (before, x 663-724) to
+  flush against its own right edge (after, x 1014-1076, against the
+  shape's own right edge at 1086.6 — the ~10px gap is the shape's own
+  default right inset, not an error).
+- 14 new tests: 6 in `xenon-core::text` (`resolve_slide_paragraph_aligns`
+  — default-to-Left with/without an authored `a:pPr`, explicit Center/
+  Right resolve verbatim and don't bleed across paragraphs, a run-less
+  paragraph still gets its own entry, group descent, no-`txBody` skip); 7
+  in `xenon-core::render` (`build_glyph_runs` — Center/Right on a fitting
+  single-run line, explicit-Left vs. no-alignment-entry both stay at `0`,
+  each line of a wrapped single-run paragraph resolves its own
+  independent Center offset, Right on an unwrapped multi-run line uses
+  the *combined* width of all its runs, a missing shape width degrades to
+  `0` even under Center, and a genuinely overflowing Center line resolves
+  a real negative offset, not a clamped one); 1 in `xenon-raster::render`
+  (the horizontal sibling of the pre-existing `line_index`-moves-the-
+  baseline-down test: a nonzero `line_start_offset_emu` actually moves
+  painted ink right, not merely accepted and ignored). Two pre-existing
+  `render_e2e.rs` hand-mirroring tests needed their own reconstructions
+  taught the identical alignment join (neither real deck they anchor to
+  authors non-`Left` alignment, so this was a mechanical parity fix, not
+  a behavior change to either test's own real assertion) — the same "test
+  hand-mirrors production, keep it honest" maintenance this file's own
+  precedent already established.
+- `cargo test --workspace`: **748 passed / 0 failed** against this run's
+  own commit (`Test_Examples/` present, so every real-file test genuinely
+  runs), against an independently re-verified **734 passed / 0 failed**
+  baseline at unchanged parent `HEAD` (`721e581`, a disposable `git
+  worktree`, `Test_Examples/` absent there) — a clean +14, cross-checked
+  by summing every per-crate `test result:` line both before and after,
+  not eyeballed. This run's own five-file diff was **also** independently
+  verified fully in isolation — `git apply`'d onto a *second*, separate
+  disposable worktree at the *pre-font-family* `HEAD` (`99d8767`, this
+  run's own actual starting commit): **735 passed / 0 failed**, `cargo
+  fmt --check`/`cargo clippy --workspace --all-targets -- -D warnings`
+  both clean there too, confirming this slice stands on its own merits
+  regardless of the concurrent font-family work. `fmt`/`clippy` reconfirmed
+  clean against the real, final combined tree immediately before
+  committing.
+- Landed around a live, disjoint concurrent instance (the font-family
+  selection engine, `font-intake-003`) that self-resolved into its own
+  commit (`721e581`) partway through this run's own session — zero file
+  overlap the entire time; see `## In flight` above for the full account.
+- REQ: SPEC-01 §16 (`a:pPr@algn`'s own attribute-lift table, `ECMA
+  ST_TextAlignType`), SPEC-04 LR-REQ-8 (alignment half; the justification/
+  deficit-distribution half stays open), LR-A3 steps 5-6 (the line-fill
+  pipeline this joins onto).
 
 ## Done (this iteration, 2026-08-03 seventy-ninth run — multi-family
 ## font selection engine, font-intake-003, SPEC-16 FONT-REQ-1/2)

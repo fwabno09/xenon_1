@@ -77,7 +77,7 @@ use xenon_layout::math::round_emu;
 use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
-    Autofit, AutofitKind, ColorSpec, ColorValue, Paragraph, Shape, ShapeNode, ShapeTree,
+    AlignKind, Autofit, AutofitKind, ColorSpec, ColorValue, Paragraph, Shape, ShapeNode, ShapeTree,
     StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
@@ -361,6 +361,94 @@ fn resolve_shape_run_styles(shape: &Shape) -> Vec<ResolvedRunStyle> {
         .collect()
 }
 
+/// One paragraph's own resolved `a:pPr@algn` (SPEC-01 §16 `a:pPr` table,
+/// `xenon_model::tree::AlignKind`) — **paragraph** scope, unlike
+/// [`ResolvedRunStyle`]/[`ResolvedTextRun`], which are per-run: alignment
+/// is authored once per paragraph, not per run, so this joins on
+/// `(shape_id, paragraph_index)` only, one level coarser than every other
+/// resolved-style type in this module.
+///
+/// **Direct `a:pPr` attribute only, terminal-default collapsed** — the
+/// same "narrow-first-slice, chain resolution is a later ticket" posture
+/// [`ResolvedRunStyle`]'s own doc comment already takes: no `p:lstStyle`/
+/// placeholder/master `a:defPPr`/`lvlNpPr` chain is walked here. Absent
+/// `a:pPr`, or an absent/unparseable `@algn`, collapses to
+/// [`AlignKind::Left`] — `spec01.tex`'s own `a:pPr` table row states
+/// `@algn`'s terminal default explicitly as `"l (chain)"`, and this is
+/// also byte-identical to every paragraph's behavior before this type
+/// existed (every line always painted from the shape's own left edge),
+/// so a deck with no authored `@algn` anywhere renders unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedParagraphAlign {
+    /// The owning shape's identity — same identity space as
+    /// [`ResolvedTextRun::shape_id`].
+    pub shape_id: ObjectId,
+    /// Same "real document index" posture as
+    /// [`ResolvedTextRun::paragraph_index`] — **every** paragraph gets an
+    /// entry here (unlike [`ResolvedTextRun`], which skips a paragraph
+    /// with no runs of its own): alignment is a property of the
+    /// paragraph itself, not of any run inside it, so there is no "empty
+    /// paragraph, nothing to resolve" case the way there is for run
+    /// text/style.
+    pub paragraph_index: u32,
+    /// This paragraph's own resolved `@algn`, already collapsed from
+    /// `Option<AlignKind>` to a concrete value (see this type's own doc
+    /// comment for the collapse rule).
+    pub align: AlignKind,
+}
+
+/// Resolve every shape's own every-paragraph `a:pPr@algn` — see
+/// [`ResolvedParagraphAlign`]'s own doc comment for the exact scope. Same
+/// shape traversal (recurses into groups, skips `Picture`/`GraphicFrame`)
+/// as [`resolve_slide_run_styles`], but one entry **per paragraph**, not
+/// per run — including paragraphs with no runs at all, since alignment is
+/// resolved independently of whether a paragraph has any text.
+#[must_use]
+pub fn resolve_slide_paragraph_aligns(tree: &ShapeTree) -> Vec<ResolvedParagraphAlign> {
+    let mut out = Vec::new();
+    collect_paragraph_aligns(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_paragraph_aligns(nodes: &[ShapeNode], out: &mut Vec<ResolvedParagraphAlign>) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                out.extend(resolve_shape_paragraph_aligns(s));
+            }
+            ShapeNode::Group(g) => collect_paragraph_aligns(&g.children, out),
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> {
+    let Some(body) = shape.body.as_ref() else {
+        return Vec::new();
+    };
+    body.paragraphs
+        .iter()
+        .enumerate()
+        .filter_map(|(pi, para)| {
+            // Same `u32::try_from`-not-`as` REL-REQ-5 discipline every
+            // other index conversion in this module follows: a paragraph
+            // index that doesn't fit `u32` contributes no entry at all,
+            // never a wrapped/truncated one.
+            let paragraph_index = u32::try_from(pi).ok()?;
+            let align = para
+                .props
+                .as_ref()
+                .and_then(|p| p.align)
+                .unwrap_or(AlignKind::Left);
+            Some(ResolvedParagraphAlign {
+                shape_id: shape.id,
+                paragraph_index,
+                align,
+            })
+        })
+        .collect()
+}
+
 /// Resolve a run's own `a:rPr/a:solidFill`'s base color. Covers
 /// [`ColorValue::Srgb`] (direct hex), [`ColorValue::Scheme`] (via
 /// `clr_map`/`scheme`, the same [`resolve_scheme_color_name`] the
@@ -564,7 +652,7 @@ fn resolve_paragraph_text_runs(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use xenon_model::tree::{BodyPr, ChildRef, Run, RunKind, RunProps, SpPr, TextBody};
+    use xenon_model::tree::{BodyPr, ChildRef, ParaProps, Run, RunKind, RunProps, SpPr, TextBody};
     use xenon_xml::emit::UnknownBag;
 
     fn at() -> ChildRef {
@@ -1673,5 +1761,169 @@ mod tests {
         );
         assert_eq!(styles[1].strike, TextDecoration::Single);
         assert_eq!(styles[1].baseline_shift_pct1000, -25_000);
+    }
+
+    fn para_props_with_align(align: Option<AlignKind>) -> ParaProps {
+        ParaProps {
+            align,
+            level: None,
+            margin_l: None,
+            margin_r: None,
+            indent: None,
+            rtl: None,
+            def_tab_sz: None,
+            line_spacing: None,
+            space_before: None,
+            space_after: None,
+            bullet: None,
+            bullet_size: None,
+            bullet_font: None,
+            bullet_clr: None,
+            tab_lst: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    fn para_with_align(align: Option<AlignKind>, runs: Vec<Run>) -> Paragraph {
+        Paragraph {
+            props: Some(para_props_with_align(align)),
+            runs,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_aligns_defaults_to_left_when_no_ppr_at_all() {
+        let body = text_body(vec![para_with_runs(vec![run_with("Plain", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let aligns = resolve_slide_paragraph_aligns(&tree);
+        assert_eq!(aligns.len(), 1);
+        assert_eq!(aligns[0].align, AlignKind::Left);
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_aligns_defaults_to_left_when_ppr_present_but_algn_absent() {
+        let body = text_body(vec![para_with_align(None, vec![run_with("Plain", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let aligns = resolve_slide_paragraph_aligns(&tree);
+        assert_eq!(aligns.len(), 1);
+        assert_eq!(
+            aligns[0].align,
+            AlignKind::Left,
+            "an authored a:pPr with no @algn of its own must still collapse \
+             to Left, not panic or leave the paragraph unresolved"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_aligns_resolves_center_and_right_verbatim() {
+        let body = text_body(vec![
+            para_with_align(Some(AlignKind::Center), vec![run_with("A", None)]),
+            para_with_align(Some(AlignKind::Right), vec![run_with("B", None)]),
+        ]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let aligns = resolve_slide_paragraph_aligns(&tree);
+        assert_eq!(aligns.len(), 2);
+        assert_eq!(aligns[0].paragraph_index, 0);
+        assert_eq!(
+            aligns[0].align,
+            AlignKind::Center,
+            "paragraph 0's own a:pPr@algn=\"ctr\" must resolve verbatim, not \
+             the second paragraph's Right"
+        );
+        assert_eq!(aligns[1].paragraph_index, 1);
+        assert_eq!(
+            aligns[1].align,
+            AlignKind::Right,
+            "paragraph 1's own a:pPr@algn=\"r\" must resolve verbatim, not \
+             the first paragraph's Center"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_aligns_gives_every_paragraph_an_entry_even_one_with_no_runs_at_all()
+    {
+        // Unlike `resolve_slide_text_runs` (which skips a run-less
+        // paragraph entirely, see `resolve_slide_text_runs_skips_shapes_
+        // with_no_txbody_or_empty_text`), alignment is a property of the
+        // paragraph itself -- an empty paragraph still gets an entry here.
+        let body = text_body(vec![
+            para_with_align(Some(AlignKind::Right), vec![]),
+            para_with_runs(vec![run_with("Second", None)]),
+        ]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let aligns = resolve_slide_paragraph_aligns(&tree);
+        assert_eq!(
+            aligns.len(),
+            2,
+            "a run-less paragraph must still contribute its own entry: {aligns:?}"
+        );
+        assert_eq!(aligns[0].paragraph_index, 0);
+        assert_eq!(aligns[0].align, AlignKind::Right);
+        assert_eq!(aligns[1].paragraph_index, 1);
+        assert_eq!(aligns[1].align, AlignKind::Left);
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_aligns_descends_into_groups() {
+        let body = text_body(vec![para_with_align(
+            Some(AlignKind::Center),
+            vec![run_with("nested", None)],
+        )]);
+        let group = ShapeNode::Group(xenon_model::tree::GroupShape {
+            id: ObjectId::from_key("g#1"),
+            cnvpr_id: 1,
+            name: String::new(),
+            grp_sp_pr: None,
+            children: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        });
+        let tree = ShapeTree {
+            shapes: vec![group],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let aligns = resolve_slide_paragraph_aligns(&tree);
+        assert_eq!(aligns.len(), 1);
+        assert_eq!(aligns[0].shape_id, ObjectId::from_key("a#1"));
+        assert_eq!(aligns[0].align, AlignKind::Center);
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_aligns_skips_shapes_with_no_txbody() {
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", None)],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert!(resolve_slide_paragraph_aligns(&tree).is_empty());
     }
 }
