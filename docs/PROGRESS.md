@@ -2291,16 +2291,27 @@
 - Arena-backed `ShapeTree` (DM-REQ-20 components (a)/(b) — `ModelIndex`'s
   id-lookup (component (c)) and its own paragraph/run extension already
   landed; the arena/slotmap storage itself has not).
-- `a:latin`/`a:ea`/`a:cs`-aware font selection — every run still shapes
-  against the one bundled Carlito font regardless of its own authored
-  typeface name (`xenon_layout::shape::resolve_font_bytes_stub` is still
-  a stub, unconditionally `None`); the Carlito authorization settled
-  *bundling one font*, not arbitrary typeface resolution/substitution
-  ranking (LR-REQ-28/29), which remains open. **A live concurrent
-  instance was found actively working on the closely-related "which
-  weight of the one bundled family" axis at the start of the seventieth
-  run** — see that run's own concurrency note; this bullet's own "which
-  font *family*" axis is a distinct, still fully open question.
+- `a:latin`/`a:ea`/`a:cs`-aware font selection — **the selection engine
+  itself now exists** (seventy-ninth run, `font-intake-003`):
+  `xenon_core::fonts::{FontFamily, resolve_face, family_for_typeface}`
+  resolves an authored typeface name to one of four bundled families
+  (Carlito/Calibri, Tinos/Times New Roman, Cousine/Courier New,
+  Caladea/Cambria — three new families vendored this run, all OFL-1.1,
+  see `docs/decisions/font-intake-003-croscore-substitutes.md`), falling
+  back to Carlito for anything unrecognized (including `"Arial"`, since
+  Arimo ships upstream only as a variable font this engine's pipeline
+  can't instance yet). **Still not wired into rendering** — every run
+  still shapes against Carlito regardless of its own authored typeface
+  name, because `xenon_core::render`'s/`text`'s own call sites
+  (`carlito_face`, hardcoded) were mid-edit by a separate concurrent
+  instance's paragraph-alignment work for this entire run, so the
+  wiring was deliberately left as the very next, disjoint follow-up
+  rather than colliding with live files. `xenon_layout::shape::
+  resolve_font_bytes_stub` stays unconditionally `None`, unchanged — a
+  different crate, permanently blocked from doing this itself by this
+  workspace's own layering rules (`xenon-layout` cannot depend on
+  `xenon-core`, where the bundled bytes live), so the eventual wiring
+  lives entirely in `xenon_core`, not that stub.
 - BiDi visual reordering per line + vertical stacking/line-height
   (LR-A3 step 5's own remaining clauses, needs real font ascent/
   descent/lineGap metrics) and step 7 tab stops — natural continuations
@@ -3984,6 +3995,100 @@
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-03 seventy-ninth run — multi-family
+## font selection engine, font-intake-003, SPEC-16 FONT-REQ-1/2)
+- User's own direct follow-up, presented as item 1 of a 10-item survey of
+  candidate next work ("typeface-aware font selection... vendor the
+  remaining open Croscore substitutes... wire typeface name -> font
+  bytes"), picked and explicitly confirmed in the user's own live chat
+  ("start on 1 make sure it is very detailed go") — recorded this way per
+  this loop's own standing verifiability norm, not inferred from a
+  general instruction. Two halves landed, both fully verified, one
+  deliberately left for an immediate follow-up:
+  1. **Asset vendoring** (`docs/decisions/font-intake-003-croscore-
+     substitutes.md`): twelve new font files — Tinos (Times New Roman/
+     Times substitute), Cousine (Courier New/Courier substitute), Caladea
+     (Cambria substitute), four static weights each — fetched from
+     `github.com/google/fonts` (the same source already sanctioned twice
+     for Carlito), all confirmed OFL-1.1. **A real, honestly-disclosed
+     wrinkle**: `google/fonts`' own `ofl/tinos/` directory ships no
+     standalone licence file at all (unlike Arimo/Cousine/Caladea, each
+     of which carries its own `OFL.txt`) — confirmed via the GitHub
+     contents API before assuming anything, then licence was verified two
+     independent ways instead: `METADATA.pb`'s own `license: "OFL"`
+     field, and a from-scratch hand-rolled sfnt `name`-table parser (no
+     `fonttools` available in this environment) run directly against the
+     fetched `Tinos-Regular.ttf`'s own embedded nameID 13/14 records,
+     which read the real OFL-1.1 licence text verbatim. `tinos/OFL.txt`
+     was then constructed (not fetched) from that real copyright line
+     plus the standard OFL 1.1 body — first diffed against Carlito's own
+     already-vendored `OFL.txt` to confirm the body text really is
+     boilerplate-identical across unrelated font projects, not assumed.
+     **Arimo (Arial's own Croscore substitute) was evaluated and
+     explicitly NOT vendored**: `google/fonts` now ships it only as a
+     variable font (`Arimo[wght].ttf`), and this engine's pipeline has no
+     variable-font axis-instancing support anywhere — a real upstream/
+     engine mismatch, not a scope choice, documented plainly rather than
+     worked around. **A real transcription bug was caught before
+     landing**: a first, hand-typed pass at `specs/assets.lock`'s twelve
+     new SHA-256 pins silently dropped the trailing hex digit on eleven
+     of twelve hashes; caught by an independent Python re-hash-and-
+     compare pass against the actual vendored files before this doc was
+     finalized, not discovered after the fact.
+  2. **Selection engine** (`crates/xenon-core/src/fonts.rs`, built via an
+     implement + two-independent-reviewer `Workflow`): a new `FontFamily`
+     enum (`Carlito`/`Tinos`/`Cousine`/`Caladea`), `resolve_face(family,
+     bold, italic)` (the direct generalization of the existing
+     `carlito_face` across all four families — the `Carlito` arm
+     delegates to `carlito_face` itself, one source of truth, not
+     duplicated match arms), and `family_for_typeface(typeface: &str) ->
+     FontFamily` (ASCII-trimmed, ASCII-case-insensitive match against
+     exactly six names — Calibri/Times New Roman/Times/Courier New/
+     Courier/Cambria — falling back to `Carlito` for anything else,
+     including `"Arial"`, which intentionally has no dedicated arm since
+     Arimo isn't vendored, REL-REQ-5's never-fabricate posture applied to
+     typeface lookup). 13 new tests (18 total in `fonts::`, up from 5):
+     16 `resolve_face` assertions across all four families, a dedicated
+     delegation-proof test, 7 `family_for_typeface` cases (all six
+     aliases, case-insensitivity, whitespace-trimming, unrecognized-name
+     fallback, the specifically-pinned `"Arial"`-falls-back-to-Carlito
+     case, empty-string, whitespace-only), plus a table-driven sanity
+     test over all twelve new byte constants (non-empty, exact vendored
+     length, TrueType sfnt magic). Both reviewers independently re-ran
+     build/test/clippy/fmt, hand-traced every match arm against the real
+     constant names (no cross-family mixups), and adversarially attacked
+     `family_for_typeface` with Unicode confusables/NBSP/emoji/
+     fuzzy-superstring inputs — none broke the honest-fallback contract.
+     Neither found a code defect. **One real accuracy problem was
+     found and fixed, in this run's own `specs/assets.lock` prose, not
+     the reviewed code**: a summary sentence claimed "the actual
+     selection wiring lives entirely in `xenon_core::render`" — false,
+     no wiring exists yet anywhere — and a list implied `"Arial"` was a
+     mapped alias alongside the five real ones. Both corrected before
+     landing, along with a separate, unrelated stale claim in the
+     original Carlito entry ("Caladea is still not vendored," no longer
+     true) caught during the same accuracy sweep.
+  **Deliberately, honestly unwired this run**: `xenon_core::render`'s and
+  `text`'s own `carlito_face` call sites are completely untouched — every
+  shape still renders in Carlito regardless of its authored typeface.
+  This is not an oversight: `render.rs`/`text.rs` (plus
+  `xenon-raster`'s `backend.rs`/`render.rs` and `xenon-core`'s
+  `tests/render_e2e.rs`) were mid-edit by a separate, live concurrent
+  instance building unrelated paragraph-alignment resolution for this
+  run's **entire** duration (confirmed still dirty, same five files, at
+  both this run's start and its own end) — the font-selection `Workflow`
+  was explicitly scoped to touch only `fonts.rs`, verified by both
+  reviewers via direct `git diff` inspection of all five files (genuinely
+  the other instance's own `AlignKind`/`line_start_offset_emu` work, zero
+  font-related identifiers). `cargo build --workspace`/`test --workspace`
+  (**all green, 0 failed, on the full combined tree** — this run's own
+  files plus the concurrent instance's own still-uncommitted five)/
+  `clippy -p xenon-core --all-targets -- -D warnings`/`fmt --check` all
+  independently reconfirmed clean after this run's own `assets.lock`
+  fixes, not just trusted from the workflow's own report. Wiring
+  `family_for_typeface` into the actual render pipeline is the immediate
+  next step once those five files are free, not a distant one.
 
 ## Done (this iteration, 2026-07-31 seventy-eighth run — font size
 ## joins the write primitive, SPEC-01 sec16 a:rPr@sz, App K B.5/B.47)
