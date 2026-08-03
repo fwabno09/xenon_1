@@ -1,10 +1,12 @@
 //! Per-shape image-bytes resolution (SPEC-17 MEDIA-REQ-1's raster-image
-//! row, promoted from "not decoded" to "decoded" for PNG only —
-//! `docs/decisions/media-intake-001-png-raster-decode.md`): for every
-//! `p:pic` shape, resolve its own `a:blip@r:embed` relationship id to
-//! the target media part's raw, **still-encoded** bytes. Decode/paint
-//! is entirely `xenon-raster`'s own job
-//! (`xenon_raster::image::decode_png`, called at paint time inside
+//! row, promoted from "not decoded" to "decoded" for PNG, then JPEG,
+//! across two rounds — `docs/decisions/media-intake-001-png-raster-decode.md`
+//! and `docs/decisions/media-intake-002-jpeg-raster-decode.md`): for
+//! every `p:pic` shape, resolve its own `a:blip@r:embed` relationship id
+//! to the target media part's raw, **still-encoded** bytes. Decode/paint
+//! is entirely `xenon-raster`'s own job (`xenon_raster::image::
+//! decode_png` tried first, `xenon_raster::image::decode_jpeg` as
+//! fallback on PNG failure, both called at paint time inside
 //! `xenon_raster::render`'s own images-aware entry point) — the same
 //! "resolve bytes here, decode/paint at the raster layer" split
 //! `xenon_core::text`/`xenon_layout::shape` already establish for glyph
@@ -19,8 +21,8 @@
 //! comment), and no image *format* is validated or dispatched on here
 //! at all: every `p:pic`'s raw bytes are resolved identically regardless
 //! of whether the target is actually a PNG, a JPEG, or something else —
-//! the raster layer's own PNG-only decoder simply fails closed on
-//! anything that isn't a well-formed PNG (see that module's own doc
+//! the raster layer now attempts PNG then JPEG, still failing closed on
+//! anything neither format recognizes (see that module's own doc
 //! comment).
 
 use xenon_model::object_id::ObjectId;

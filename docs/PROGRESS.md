@@ -4265,6 +4265,117 @@ plainly rather than silently working around.
   entirely, zero file overlap in the actual source/test files either side
   touched.
 
+## Done (this iteration, 2026-08-03 eighty-second run — JPEG raster-image
+## decode, dep-intake-008/media-intake-002, SPEC-17 MEDIA-REQ-1)
+- User's own direct follow-up, item 2 of the same 10-item survey item 1
+  (font selection, seventy-ninth run) came from — picked and explicitly
+  confirmed in the user's own live chat ("start working on 2 aswell make
+  sure it is very detailed check and show at the end to make sure it was
+  done correctly"). Closes MEDIA-REQ-1's own explicitly-named "first
+  candidate promotion" pair (PNG + JPEG) in full — PNG landed
+  `media-intake-001` several runs ago; JPEG lands here, fully wired into
+  the real render pipeline (not left standalone, unlike this run's own
+  font-selection sibling, since the file this needed — `xenon-raster`'s
+  own `render.rs` — was never touched by the concurrent alignment/
+  justification work that blocked font-selection's own wiring).
+  1. **Dependency intake** (`docs/decisions/dep-intake-008-zune-jpeg.md`):
+     `zune-jpeg` 0.5.15 (+ its own one dependency, `zune-core` 0.5.1)
+     accepted, `MIT OR Apache-2.0 OR Zlib`. **The load-bearing finding**:
+     `zune-jpeg` is not unconditionally `forbid(unsafe_code)` the way
+     `png` is — 96 raw `unsafe` occurrences exist in its source, every
+     one of them gated behind opt-in `x86`/`neon` Cargo features for SIMD
+     acceleration, verified directly by reading each file's own `cfg`
+     gate (e.g. `unsafe_utils_avx2.rs`'s own whole-file `#![cfg(all(
+     feature = "x86", ...))]`). This workspace pins
+     `default-features = false, features = ["std"]` — removing 100% of
+     that crate's own unsafe code from the compiled artifact, a de facto
+     `forbid(unsafe_code)` outcome achieved via feature selection rather
+     than the crate's own attribute, honestly flagged as a narrower,
+     feature-flag-contingent property rather than an intrinsic one.
+     **Empirically verified, not just reasoned from `cfg` attributes**: a
+     disposable scratch crate pinning that exact feature set was built
+     and run against a real embedded JPEG extracted from
+     `Test_Examples/pptx/lo_sd_accent-color.pptx`, correctly decoding it
+     (174x138 RGB). A real, honest surprise found along the way: Arimo
+     (a *different* font, unrelated to this run — carried over from the
+     seventy-ninth run's own font-selection work, cross-referenced here
+     since the investigation technique was shared) isn't the only
+     upstream-format surprise this session hit; here, `zune-jpeg` ships
+     real upstream fuzz targets (`decode_buffer.rs`/`decode_incremental
+     .rs`/`fuzz_idct.rs`, confirmed against the live `etemesi254/
+     zune-image` repo) — a meaningfully stronger starting position than
+     `png`'s own intake had, which found no independent fuzz coverage.
+  2. **`decode_jpeg`** (`docs/decisions/media-intake-002-jpeg-raster-
+     decode.md`, built via an implement + two-independent-reviewer
+     `Workflow`): `crates/xenon-raster/src/image.rs` gains
+     `decode_jpeg(jpeg_bytes: &[u8]) -> Option<ImagePaint>`, the direct
+     JPEG sibling of the existing `decode_png` — same shared
+     `MAX_DECODED_PIXELS` budget (checked via `decode_headers()`'s cheap
+     SOF-marker-only parse *before* the expensive full `decode()`, same
+     header-check-before-allocate structure `decode_png` already
+     established), same shared `premultiply` helper (JPEG has no alpha
+     channel at all, so every pixel is fully opaque by construction —
+     premultiplying an always-255 alpha is a provable no-op, kept anyway
+     for "one premultiplication policy in this module" consistency).
+     Wired into the real paint dispatch immediately (unlike this run's
+     own font-selection sibling): `xenon-raster/src/render.rs`'s one
+     image-paint call site now tries `decode_png(...).or_else(||
+     decode_jpeg(...))` — PNG first, JPEG fallback, no format-sniffing
+     added. 7 new tests (86 -> 93 in `xenon-raster`): real-fixture decode
+     with correct dimensions (825x550, cross-verified two independent
+     ways), all-alpha-255 proof, three-way unparseable-bytes rejection,
+     a genuinely direct (not indirect-fallback) oversized-declared-
+     dimension rejection test built from a hand-crafted minimal SOI+SOF0
+     +SOS byte stream (empirically determined to be sufficient for
+     `decode_headers()` via a throwaway probe, mirroring `decode_png`'s
+     own hand-crafted-IHDR precedent), a full-buffer determinism test
+     (decode twice, assert byte-identical — a commitment PNG's own
+     original intake explicitly left as an open gap; JPEG gets one from
+     the start), a 64-iteration mutation soak, plus one `render.rs`-level
+     end-to-end paint test. Real fixture:
+     `crates/xenon-raster/tests/fixtures/lo_sd_greysscale_image1.jpeg`,
+     extracted from `Test_Examples/pptx/lo_sd_greysscale-graphic.pptx`
+     (its one real `p:pic` shape, "Picture 1"). **Real end-to-end proof,
+     not just unit tests**: rendered that exact file's slide 1 through
+     the real, unmodified `xenon-cli` both before (`git stash` on just
+     the three touched source files) and after — before, the picture
+     shape painted only its bounding-rect stroke outline, empty interior
+     (MEDIA-REQ-1's "not decoded" placeholder posture); after, a real,
+     full-color photograph (269,615-byte PNG vs. 5,563 bytes before).
+     Both reviewers independently re-rendered and pixel-analyzed the
+     result (5,799 unique colors in a sample, R/G/B std-dev ~46-48 —
+     genuine photographic content, not blank/solid/corrupted noise) and
+     independently re-derived the fixture's own real dimensions from a
+     from-scratch SOF0-marker parse rather than trusting the
+     implementer's numbers. Neither found a correctness or security
+     defect in the reviewed work itself.
+  **A real, honestly-disclosed concurrency incident, not swept under the
+  rug**: one reviewer's own verification technique (`git stash push --
+  crates/xenon-core/src/render.rs`, to get a clean pre-change baseline
+  for an unrelated workspace-wide test check) collided with the eightieth/
+  eighty-first runs' own live, concurrent, uncommitted work in that exact
+  file — the stash pop then conflicted. **No work was lost**: confirmed
+  directly this run, after the fact — no leftover conflict markers in
+  either file, `cargo build --workspace`/`test --workspace` (**every
+  crate green, 0 failed**, including the specific test the reviewer had
+  seen failing mid-collision) both clean against the current tree, and
+  `git stash list` still shows the one captured stash
+  (`stash@{0}`) untouched — the reviewing agent was correctly blocked by
+  the permission system from running the destructive `git stash drop`
+  itself, exactly the safety boundary this repo's own instruction-
+  source-boundary discipline calls for; this run deliberately left that
+  stash in place rather than dropping it unilaterally, since a stash
+  containing another live instance's own uncommitted work is not this
+  run's own call to discard. **Flagged plainly for whoever reviews this
+  next**: `stash@{0}` in the main `C:\Code\Xenon` checkout is very likely
+  safe to drop (its content is a documented subset of what the eighty-
+  first run's own entry above already landed), but needs a human or the
+  owning instance's own explicit confirmation, not an assumption.
+  `cargo clippy --workspace --all-targets -- -D warnings`/`fmt --check`
+  both independently reconfirmed clean on the current tree by this run,
+  not merely trusted from either reviewer's own now-stale-by-the-time-
+  read account.
+
 ## Done (this iteration, 2026-08-03 eighty-first run — real just/justLow/
 ## dist/thaiDist justification, SPEC-04 LR-REQ-8, xenon_layout::fill::
 ## justify_deltas finally wired)

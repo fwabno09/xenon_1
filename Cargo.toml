@@ -72,3 +72,11 @@ unicode-bidi = "=0.3.18" # xenon-layout bidi::itemize_by_bidi_level
 # line-break-opportunity enumeration (SPEC-04 LR-A3 step 4 / LR-REQ-7a).
 # #![no_std], no [features] table at all -- nothing to select.
 unicode-linebreak = "=0.1.5" # xenon-layout linebreak::enumerate_break_opportunities
+# intake 008 (docs/decisions/dep-intake-008-zune-jpeg.md): JPEG raster-image
+# decode (SPEC-17 MEDIA-REQ-1's second raster-image row, App K B.1;
+# media-intake-002-jpeg-raster-decode.md). default-features = false: disables
+# this crate's own default x86/neon SIMD features, removing 100% of its
+# `unsafe` code from the compiled artifact (dep-intake-008 sec4) -- a
+# feature-flag-contingent safety property, re-check before ever enabling
+# either feature.
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] } # xenon-raster image::decode_jpeg

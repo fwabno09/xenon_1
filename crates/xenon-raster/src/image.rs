@@ -1,23 +1,37 @@
 //! Raster-image decode (SPEC-17's own MEDIA-REQ-1 asset-class policy
 //! table row for "Raster images", promoted from "not decoded" to
-//! "decoded" for **PNG only** this round —
-//! `docs/decisions/media-intake-001-png-raster-decode.md` records the
-//! full MEDIA-REQ-4 sandboxing-checklist accounting, including what is
-//! and is not covered).
+//! "decoded" for **PNG**, then **JPEG**, across two rounds —
+//! `docs/decisions/media-intake-001-png-raster-decode.md` (PNG) and
+//! `docs/decisions/media-intake-002-jpeg-raster-decode.md` (JPEG, plus
+//! its own companion crate audit,
+//! `docs/decisions/dep-intake-008-zune-jpeg.md`) record the full
+//! MEDIA-REQ-4 sandboxing-checklist accounting for each, including what
+//! is and is not covered).
 //!
-//! **Deliberately narrow scope, stated plainly**: PNG only. JPEG/GIF/
-//! BMP/TIFF/WebP all stay MEDIA-REQ-1's placeholder posture — this
-//! module does not attempt to sniff or dispatch on format at all; it is
-//! a PNG decoder, nothing more, and simply fails closed (`None`) on any
-//! bytes that are not a well-formed PNG it can decode.
+//! **Scope, stated plainly**: PNG ([`decode_png`]) and JPEG
+//! ([`decode_jpeg`]), each its own independent, format-specific
+//! function — this module does not attempt to sniff or dispatch on
+//! format itself at all (that dispatch, "try PNG then JPEG," lives at
+//! `xenon_raster::render`'s own paint-time call site, not here). GIF/
+//! BMP/TIFF/WebP all stay MEDIA-REQ-1's placeholder posture, unchanged.
+//! Both decoders share this module's REL-REQ-5 posture: fail closed
+//! (`None`) on any bytes that are not a well-formed, decodable image of
+//! their own respective format — never panic, never fabricate.
 //!
-//! **Resource ceiling (MEDIA-REQ-4(e))**: rejects, before allocating any
-//! decode buffer, any image whose declared `width * height` exceeds
-//! [`MAX_DECODED_PIXELS`] (100 megapixels, the exact number MEDIA-REQ-4
-//! itself states as the default), checked from the header (`read_info`)
-//! before the expensive `next_frame` call. [`png::Decoder::set_limits`]
-//! additionally bounds the decoder's own internal intermediate
-//! allocations as defense-in-depth, not just the final output size.
+//! **Resource ceiling (MEDIA-REQ-4(e))**: both decoders reject, before
+//! allocating any decode buffer, any image whose declared
+//! `width * height` exceeds the same shared [`MAX_DECODED_PIXELS`] (100
+//! megapixels, the exact number MEDIA-REQ-4 itself states as the
+//! default) — [`decode_png`] checks it from the header (`read_info`)
+//! before the expensive `next_frame` call, [`decode_jpeg`] checks it
+//! from the header (`decode_headers`) before the expensive `decode`
+//! call. [`png::Decoder::set_limits`] additionally bounds `decode_png`'s
+//! own decoder's internal intermediate allocations as defense-in-depth,
+//! not just the final output size; `decode_jpeg` leaves `zune_jpeg`'s
+//! own `DecoderOptions::max_scans` at its sane library default (100) as
+//! its own analogous defense-in-depth layer against a progressive-JPEG
+//! scan-count DoS vector, rather than disabling it (see [`decode_jpeg`]'s
+//! own doc comment for the full account).
 
 use crate::backend::ImagePaint;
 
@@ -71,6 +85,98 @@ pub fn decode_png(png_bytes: &[u8]) -> Option<ImagePaint> {
     let height = output_info.height;
     let straight_rgba =
         to_straight_rgba8(&buf[..output_info.buffer_size()], output_info.color_type)?;
+
+    Some(ImagePaint {
+        width,
+        height,
+        premultiplied_rgba: premultiply(&straight_rgba),
+    })
+}
+
+/// Decode `jpeg_bytes` into premultiplied RGBA8, the direct JPEG sibling
+/// of [`decode_png`] — same module, same [`MAX_DECODED_PIXELS`] budget
+/// (shared, not duplicated per format), same [`ImagePaint`] output type,
+/// same `None`-on-anything-not-cleanly-decodable REL-REQ-5 contract
+/// (never panic, never fabricate a plausible-looking image from bytes
+/// that aren't really a decodable JPEG). Design authority:
+/// `docs/decisions/media-intake-002-jpeg-raster-decode.md` (the
+/// MEDIA-REQ-4 sandboxing-checklist scoring for *using* this decoder on
+/// untrusted, embedded bytes) and
+/// `docs/decisions/dep-intake-008-zune-jpeg.md` (the crate audit itself
+/// — licence, maintenance, unsafe surface, determinism, pins).
+///
+/// **Dependency safety note, load-bearing, not incidental**: this
+/// function's own safety rests on this crate's own `Cargo.toml` pin,
+/// `zune-jpeg = { workspace = true }` resolving to exactly `0.5.15` with
+/// `default-features = false, features = ["std"]`. That feature pin
+/// disables `zune-jpeg`'s own default `x86`/`neon` SIMD-acceleration
+/// features, which removes every one of its (96, per
+/// `dep-intake-008-zune-jpeg.md` §4) `unsafe` occurrences from the
+/// compiled artifact — every single one lives inside those two
+/// feature-gated modules and simply does not exist in the binary
+/// otherwise. This is a de facto `forbid(unsafe_code)` outcome achieved
+/// through Cargo feature selection, not the crate's own unconditional
+/// attribute (unlike [`png`], which is `#![forbid(unsafe_code)]`
+/// unconditionally regardless of its feature set) — a real, narrower
+/// property than `decode_png`'s own dependency enjoys, and one a future
+/// edit to this workspace's feature flags for `zune-jpeg` would need to
+/// re-verify, not assume still holds.
+///
+/// **No alpha channel**: baseline JFIF JPEG carries no alpha channel at
+/// all, so every pixel this function decodes is fully opaque by
+/// construction — the straight-RGB8 bytes `zune_jpeg` returns are widened
+/// to straight RGBA8 by appending a constant `255` alpha byte per pixel,
+/// then still routed through the same shared [`premultiply`] helper
+/// [`decode_png`] uses (premultiplying an always-255 alpha is a
+/// mathematical no-op, expected and fine, not a sign anything is wrong —
+/// this keeps "one premultiplication policy for this whole module" a
+/// real property of the code, not an accident of which format happens to
+/// have alpha).
+///
+/// **Resource ceiling (MEDIA-REQ-4(e))**: [`zune_jpeg::JpegDecoder::
+/// decode_headers`] parses only the `SOF` marker (width/height), not the
+/// entropy-coded scan data — `width * height` is checked against the
+/// *same* shared [`MAX_DECODED_PIXELS`] budget [`decode_png`] already
+/// enforces (not duplicated per format) and rejected, before the
+/// expensive [`zune_jpeg::JpegDecoder::decode`] call is ever made,
+/// mirroring `decode_png`'s own header-check-before-alloc structure
+/// exactly. `zune_jpeg`'s own `DecoderOptions::max_scans` is left at its
+/// sane library default (100 — a real, upstream-provided mitigation
+/// against a progressive-JPEG scan-count DoS vector PNG has no
+/// equivalent of) rather than disabled: this function never calls
+/// `jpeg_set_max_scans`, so the default already applies via
+/// [`zune_jpeg::JpegDecoder::new`]'s own internal `DecoderOptions::
+/// default()`.
+///
+/// `None` on: unparseable/truncated bytes, `width * height` exceeding
+/// [`MAX_DECODED_PIXELS`], or a decoded buffer whose length does not
+/// equal `width * height * 3` (the expected straight-RGB8 byte count —
+/// REL-REQ-5: never read out of bounds, never fabricate, the same
+/// posture [`decode_png`] takes checking `output_info.bit_depth` before
+/// trusting its own decode buffer).
+#[must_use]
+pub fn decode_jpeg(jpeg_bytes: &[u8]) -> Option<ImagePaint> {
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg_bytes));
+    decoder.decode_headers().ok()?;
+    let info = decoder.info()?;
+    let pixel_count = u64::from(info.width) * u64::from(info.height);
+    if pixel_count == 0 || pixel_count > MAX_DECODED_PIXELS {
+        return None;
+    }
+
+    let straight_rgb = decoder.decode().ok()?;
+    let width = u32::from(info.width);
+    let height = u32::from(info.height);
+    let expected_len = (width as usize) * (height as usize) * 3;
+    if straight_rgb.len() != expected_len {
+        return None;
+    }
+    // Reuses `to_straight_rgba8`'s own `Rgb` arm directly: JPEG's
+    // straight-RGB8 -> straight-RGBA8-with-255-alpha transform is
+    // byte-for-byte the identical logic PNG's own no-alpha RGB case
+    // already needs, regardless of which format the bytes actually came
+    // from -- not a near-duplicate worth writing twice.
+    let straight_rgba = to_straight_rgba8(&straight_rgb, png::ColorType::Rgb)?;
 
     Some(ImagePaint {
         width,
@@ -310,5 +416,220 @@ mod tests {
     #[test]
     fn crc32_ieee_matches_the_textbook_test_vector() {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    }
+
+    /// A real, small, extracted JPEG fixture — `ppt/media/image1.jpeg`
+    /// from `Test_Examples/pptx/lo_sd_greysscale-graphic.pptx` (a real
+    /// `.pptx` already in this repo's own `Test_Examples` test corpus),
+    /// copied byte-for-byte to
+    /// `crates/xenon-raster/tests/fixtures/lo_sd_greysscale_image1.jpeg`
+    /// via `unzip -p ... ppt/media/image1.jpeg > ...`. JPEG (unlike PNG)
+    /// has no pure-Rust encoder available in this workspace to build a
+    /// synthetic fixture with, so this module's own JPEG tests use a
+    /// real extracted file instead of hand-constructed bytes (not
+    /// practical for a real DCT-coded format) — test fixture data only,
+    /// no separate vendoring/licence treatment needed, per
+    /// `Test_Examples`'s own already-established status as this
+    /// workspace's test corpus.
+    const REAL_JPEG_FIXTURE: &[u8] =
+        include_bytes!("../tests/fixtures/lo_sd_greysscale_image1.jpeg");
+
+    /// The fixture's own real dimensions, determined empirically (not
+    /// guessed) by parsing its `SOF0` marker directly: `precision=8,
+    /// height=550, width=825, components=3` — read byte-for-byte at
+    /// file offset 158 with a throwaway Python probe
+    /// (`struct.unpack('>H', ...)` on the two big-endian dimension
+    /// fields), then independently cross-checked by calling this
+    /// module's own real [`decode_jpeg`] on the fixture and observing
+    /// `ImagePaint::width`/`height` match.
+    const FIXTURE_WIDTH: u32 = 825;
+    const FIXTURE_HEIGHT: u32 = 550;
+
+    #[test]
+    fn decode_jpeg_decodes_a_real_extracted_jpeg_with_the_correct_dimensions() {
+        let image = decode_jpeg(REAL_JPEG_FIXTURE).expect("a real, well-formed JPEG must decode");
+        assert_eq!(image.width, FIXTURE_WIDTH);
+        assert_eq!(image.height, FIXTURE_HEIGHT);
+        assert_eq!(
+            image.premultiplied_rgba.len(),
+            (FIXTURE_WIDTH * FIXTURE_HEIGHT * 4) as usize,
+            "one RGBA8 (4-byte) pixel per declared source pixel, no more, no fewer"
+        );
+    }
+
+    /// JPEG's own "no alpha channel at all" contract (baseline JFIF
+    /// carries none) — mirrors
+    /// `decode_png_handles_rgb_with_no_alpha_channel_as_fully_opaque`'s
+    /// own spirit for PNG's no-alpha case, but checked across *every*
+    /// pixel of a real, non-synthetic image rather than a single
+    /// hand-picked one, since `decode_jpeg` has no PNG-style "this
+    /// format happens to carry alpha too" branch to also exercise.
+    #[test]
+    fn decode_jpeg_reports_every_pixel_as_fully_opaque() {
+        let image = decode_jpeg(REAL_JPEG_FIXTURE).expect("decodes");
+        assert!(
+            image
+                .premultiplied_rgba
+                .chunks_exact(4)
+                .all(|pixel| pixel[3] == 255),
+            "JPEG has no alpha channel; every decoded pixel must be alpha=255"
+        );
+    }
+
+    #[test]
+    fn decode_jpeg_returns_none_for_unparseable_bytes() {
+        assert!(decode_jpeg(&[]).is_none());
+        assert!(decode_jpeg(b"not a jpeg").is_none());
+        // A real JPEG SOI marker with nothing real after it.
+        assert!(decode_jpeg(&[0xFF, 0xD8]).is_none());
+    }
+
+    /// Minimal hand-crafted `SOF0`-then-`SOS` byte stream — no actual
+    /// entropy-coded scan data or `EOI` needed, mirroring
+    /// `decode_png_rejects_a_declared_dimension_exceeding_the_pixel_budget_before_allocating`'s
+    /// own IHDR+IEND-only crafted shape. Determined empirically (via a
+    /// throwaway probe against the real `zune_jpeg::JpegDecoder`, not
+    /// guessed) that `decode_headers()` only needs to reach the `SOS`
+    /// marker's own header fields (component id/table selectors, Ss/Se/
+    /// Ah/Al) to set `headers_decoded = true` and return `Ok(())` — it
+    /// does not require `DQT`/`DHT` tables to already be registered
+    /// (those are only consulted by the actual entropy decode this test
+    /// never reaches) nor any scan/`EOI` bytes to follow. `push_sof0`/
+    /// `push_minimal_sos` build exactly that minimal-but-real prefix.
+    fn push_sof0(out: &mut Vec<u8>, width: u16, height: u16) {
+        out.extend_from_slice(&[0xFF, 0xC0]); // SOF0 marker
+        out.extend_from_slice(&17u16.to_be_bytes()); // length: 8 + 3*3 components
+        out.push(8); // precision
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.push(3); // 3 components (Y, Cb, Cr)
+        for id in 1u8..=3 {
+            out.extend_from_slice(&[id, 0x11, 0x00]); // id, sampling 1x1, qtable 0
+        }
+    }
+
+    fn push_minimal_sos(out: &mut Vec<u8>) {
+        out.extend_from_slice(&[0xFF, 0xDA]); // SOS marker
+        out.extend_from_slice(&12u16.to_be_bytes()); // length: 6 + 2*3 components
+        out.push(3); // 3 components in scan
+        for id in 1u8..=3 {
+            out.extend_from_slice(&[id, 0x00]); // id, dc/ac huffman table 0/0
+        }
+        out.extend_from_slice(&[0x00, 0x3F, 0x00]); // Ss=0, Se=63, Ah/Al=0
+    }
+
+    /// `SOI` + a `SOF0` declaring `width`/`height` + a minimal `SOS`
+    /// header — real enough for `zune_jpeg::JpegDecoder::decode_headers`
+    /// to run to completion and populate `info()`, without needing any
+    /// actual entropy-coded pixel data.
+    fn craft_jpeg_header_only(width: u16, height: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8]; // SOI marker
+        push_sof0(&mut out, width, height);
+        push_minimal_sos(&mut out);
+        out
+    }
+
+    #[test]
+    fn decode_jpeg_rejects_a_declared_dimension_exceeding_the_pixel_budget_before_allocating() {
+        // Both dimensions individually stay under zune-jpeg's own
+        // built-in `DecoderOptions::max_width`/`max_height` default
+        // (16,384 each) -- deliberately, so this test's rejection is
+        // proven to come from *this module's own* MAX_DECODED_PIXELS
+        // check, not incidentally from the upstream crate's own
+        // unrelated per-dimension ceiling. Their product,
+        // 10_001 * 10_000 = 100,010,000, still exceeds the 100,000,000
+        // budget.
+        let width: u16 = 10_001;
+        let height: u16 = 10_000;
+        let crafted = craft_jpeg_header_only(width, height);
+
+        assert!(
+            u64::from(width) * u64::from(height) > MAX_DECODED_PIXELS,
+            "sanity: this test's own crafted dimensions must exceed the budget"
+        );
+        // Sanity: decode_headers() genuinely reaches SOS and reports
+        // these exact dimensions back -- proving the rejection below is
+        // a real budget check on real header-parsed values, not a
+        // decode_headers() failure that happens to also return None.
+        let mut probe_decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&crafted));
+        probe_decoder
+            .decode_headers()
+            .expect("this crafted header-only stream must parse cleanly up to SOS");
+        let probe_info = probe_decoder
+            .info()
+            .expect("headers decoded, info must be available");
+        assert_eq!(probe_info.width, width);
+        assert_eq!(probe_info.height, height);
+
+        assert!(
+            decode_jpeg(&crafted).is_none(),
+            "an image declaring more pixels than MAX_DECODED_PIXELS must be \
+             rejected, not decoded"
+        );
+    }
+
+    /// media-intake-002's own MEDIA-REQ-4(d) determinism commitment,
+    /// gotten from the start for JPEG (recorded, per that same document,
+    /// as a real gap `decode_png` did NOT get at its own original
+    /// intake).
+    #[test]
+    fn decode_jpeg_is_deterministic_across_repeated_decodes_of_the_same_bytes() {
+        let first = decode_jpeg(REAL_JPEG_FIXTURE).expect("decodes");
+        let second = decode_jpeg(REAL_JPEG_FIXTURE).expect("decodes");
+        assert_eq!(first.width, second.width);
+        assert_eq!(first.height, second.height);
+        assert_eq!(
+            first.premultiplied_rgba, second.premultiplied_rgba,
+            "decoding the same real JPEG bytes twice must produce field-for-field \
+             identical ImagePaint output"
+        );
+    }
+
+    /// REL-REQ-5 / SPEC-14 deterministic mutation soak (the sanctioned
+    /// stand-in until libFuzzer targets are approved for this
+    /// dependency, `dep-intake-008-zune-jpeg.md` §4's own recorded gap)
+    /// — same xorshift64* PRNG shape and same "seeded single-byte
+    /// mutations of a real fixture, every outcome must not panic"
+    /// posture `xenon-opc`'s own `mutation_soak_never_panics` already
+    /// establishes for this workspace, applied here to `decode_jpeg`
+    /// specifically per media-intake-002's own commitment that this
+    /// decoder gets soak coverage from the start (unlike `decode_png`'s
+    /// own original intake, which did not).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+    }
+
+    #[test]
+    fn decode_jpeg_mutation_soak_never_panics() {
+        // 64, not `xenon-opc`'s own 512: that soak mutates a small
+        // OPC-container fixture (parse-only cost per iteration); this
+        // one mutates a real 129KB photographic JPEG and, per iteration,
+        // may run a *full* decode -- including, for some single-byte
+        // flips, the worst-case up-to-`max_scans`-passes progressive
+        // path the `max_scans` ceiling itself exists to bound (see
+        // `decode_jpeg`'s own doc comment) -- so its real per-iteration
+        // cost is not comparable. 64 seeded single-byte mutations still
+        // exercises header, table, and scan-region corruption across the
+        // whole file without the runtime this property test's own value
+        // does not need to pay for.
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..64 {
+            let mut mutated = REAL_JPEG_FIXTURE.to_vec();
+            let pos = (rng.next() as usize) % mutated.len();
+            let val = (rng.next() & 0xFF) as u8;
+            mutated[pos] = val;
+            // Outcome (Some or None) is unconstrained; the property this
+            // soak proves is that no mutation of a real JPEG's bytes
+            // ever makes decode_jpeg panic.
+            let _ = decode_jpeg(&mutated);
+        }
     }
 }

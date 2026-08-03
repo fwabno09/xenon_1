@@ -574,3 +574,25 @@ used_by = ["proc-macro2", "syn"]
 features = []
 concern = "Unicode identifier-validity tables for proc-macro2/syn's own tokenizers (build-time only, never linked)"
 intake = "docs/decisions/dep-intake-004-fonts.md"
+
+[[dependency]]
+name = "zune-jpeg"
+version = "0.5.15"
+checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+license = "MIT OR Apache-2.0 OR Zlib"
+kind = "direct"
+used_by = ["xenon-raster"]
+features = ["std"] # default-features = false: disables this crate's own default x86/neon SIMD features -- removes 100% of its unsafe code from the compiled artifact (dep-intake-008 sec4)
+concern = "JPEG raster-image decode (SPEC-17 MEDIA-REQ-1's second raster-image row, App K B.1); xenon_raster::image::decode_jpeg"
+intake = "docs/decisions/dep-intake-008-zune-jpeg.md; docs/decisions/media-intake-002-jpeg-raster-decode.md"
+
+[[dependency]]
+name = "zune-core"
+version = "0.5.1"
+checksum = "cb8a0807f7c01457d0379ba880ba6322660448ddebc890ce29bb64da71fb40f9"
+license = "MIT OR Apache-2.0 OR Zlib"
+kind = "transitive"
+used_by = ["zune-jpeg"]
+features = ["std"]
+concern = "zune-jpeg's own one dependency: shared DecoderOptions/ColorSpace types across the wider zune-image project"
+intake = "docs/decisions/dep-intake-008-zune-jpeg.md"

@@ -439,19 +439,26 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
 /// but shapes whose `ObjectId` appears in `images` additionally paint
 /// their own resolved raster image (`p:pic`'s own `a:blipFill`/
 /// `a:blip@r:embed` — SPEC-17 MEDIA-REQ-1's raster-image row, promoted
-/// from "not decoded" to "decoded" for **PNG only** this round,
-/// `docs/decisions/media-intake-001-png-raster-decode.md`) painted
+/// from "not decoded" to "decoded" for **PNG**, then **JPEG**,
+/// `docs/decisions/media-intake-001-png-raster-decode.md` and
+/// `docs/decisions/media-intake-002-jpeg-raster-decode.md`) painted
 /// **before** that shape's own fill/stroke/text (RN-REQ-17: a picture's
 /// own image content sits where a shape's `fill` would, with its own
 /// stroke — a border — painted on top, same relative order fill-then-
 /// stroke already established; in practice a `p:pic` never has a `fills`/
 /// `gradients` entry of its own, so this ordering choice rarely has
 /// anything to actually layer against). `images` entries are each shape's
-/// own **raw, still-encoded** bytes (`crate::image::decode_png` decodes
-/// them here, at paint time, per shape — the same "resolve bytes
+/// own **raw, still-encoded** bytes; this function tries
+/// `crate::image::decode_png` first and, only if that returns `None`,
+/// falls back to `crate::image::decode_jpeg` on the same raw bytes
+/// (decoded here, at paint time, per shape — the same "resolve bytes
 /// upstream, decode/paint at this layer" split `glyph_runs`/
-/// `font_bytes` already establish for glyph outlines); a shape's own
-/// entry that fails to decode (not a well-formed PNG, or exceeds
+/// `font_bytes` already establish for glyph outlines) — no format
+/// sniffing/magic-byte detection, just "try PNG, then try JPEG," the
+/// exact dispatch shape `media-intake-002-jpeg-raster-decode.md`'s own
+/// "Not yet wired" section named as this round's concrete choice. A
+/// shape's own entry that fails to decode under *either* format (not a
+/// well-formed PNG or JPEG, or exceeds
 /// [`crate::image::MAX_DECODED_PIXELS`]) simply paints nothing for that
 /// shape — never a panic, never a fabricated placeholder. Always the
 /// image's own full rectangular source rect mapped onto the shape's own
@@ -541,20 +548,26 @@ fn render_scene_png_core(
         // a border painted on top by the `match kind` block below) —
         // decoded here, per shape, from the shape's own raw bytes (see
         // this function's own sibling entry point's doc comment for why
-        // decode happens at this layer, not upstream). `image_painted`
-        // then gates `fill`/`gradient` below out entirely: today a
-        // shape's `images`/`fills`/`gradients` entries never actually
-        // coexist in practice (`xenon-core::theme`'s own fill/gradient
-        // collectors explicitly skip `ShapeNode::Picture`), but that is
-        // an invariant enforced in a *different crate*, not by this
-        // function's own logic — this explicit skip makes "an image, if
-        // resolved, always wins over a fill/gradient for the same
-        // shape" a real property of this code, not merely an accident
-        // of what today's only caller happens to ever supply.
+        // decode happens at this layer, not upstream). Tries PNG first,
+        // then, only on PNG failure, JPEG on the same raw bytes — no
+        // format sniffing/magic-byte detection, just the two decoders in
+        // sequence (`media-intake-002-jpeg-raster-decode.md`'s own
+        // named dispatch choice). `image_painted` then gates `fill`/
+        // `gradient` below out entirely: today a shape's `images`/
+        // `fills`/`gradients` entries never actually coexist in practice
+        // (`xenon-core::theme`'s own fill/gradient collectors explicitly
+        // skip `ShapeNode::Picture`), but that is an invariant enforced
+        // in a *different crate*, not by this function's own logic —
+        // this explicit skip makes "an image, if resolved, always wins
+        // over a fill/gradient for the same shape" a real property of
+        // this code, not merely an accident of what today's only caller
+        // happens to ever supply.
         let image_painted = images
             .iter()
             .find(|(id, _)| *id == src.id)
-            .and_then(|(_, raw_bytes)| crate::image::decode_png(raw_bytes))
+            .and_then(|(_, raw_bytes)| {
+                crate::image::decode_png(raw_bytes).or_else(|| crate::image::decode_jpeg(raw_bytes))
+            })
             .is_some_and(|image| {
                 backend.fill_quad_image(&quad, &image);
                 true
@@ -3614,6 +3627,106 @@ mod tests {
             &[0, 0, 255, 255],
             "the image's own blue must win -- the green fill must not paint \
              over it"
+        );
+    }
+
+    /// The JPEG sibling of
+    /// [`image_reaches_the_backend_through_the_richest_entry_point_and_paints_real_pixels`]:
+    /// this function's own doc comment now describes a "try PNG, then
+    /// JPEG on PNG failure" dispatch (`docs/decisions/
+    /// media-intake-002-jpeg-raster-decode.md`'s own named wiring
+    /// choice) — this test proves that fallback branch actually reaches
+    /// the backend and paints real pixels through the real public entry
+    /// point, using a real, extracted JPEG (a sanity assertion below
+    /// confirms `decode_png` alone cannot decode these bytes, so any
+    /// painted content here can only have come from the `decode_jpeg`
+    /// fallback actually running, not an accidental PNG decode). Unlike
+    /// the PNG sibling test's solid, controlled color, this fixture is a
+    /// real photograph (`crates/xenon-raster/tests/fixtures/
+    /// lo_sd_greysscale_image1.jpeg`, the same fixture
+    /// `xenon-raster::image`'s own JPEG unit tests use) with no single
+    /// known-in-advance pixel value, so this test asserts the weaker but
+    /// still discriminating property `decode_jpeg`'s own dedicated unit
+    /// tests don't already cover at this layer: the shape's own interior
+    /// stops being the plain white background and becomes fully opaque
+    /// non-white content once a real JPEG is resolved.
+    #[test]
+    fn jpeg_backed_image_reaches_the_backend_through_the_png_then_jpeg_fallback() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 381_000, // 40px
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let jpeg_bytes: &[u8] = include_bytes!("../tests/fixtures/lo_sd_greysscale_image1.jpeg");
+        assert!(
+            crate::image::decode_png(jpeg_bytes).is_none(),
+            "sanity: a real JPEG must not also be decodable as a PNG -- \
+             otherwise this test could not tell the two decoders apart"
+        );
+        let without_images_png =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .expect("renders with no images");
+        let with_images_png =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[(id, jpeg_bytes.to_vec())],
+            )
+            .expect("renders with a resolved, real-encoded JPEG image");
+        let decode = |bytes: &[u8]| -> Vec<u8> {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf
+        };
+        let without = decode(&without_images_png);
+        let with = decode(&with_images_png);
+        // Center of the shape, well clear of the default hairline stroke
+        // at the edges (same coordinate the PNG sibling test samples).
+        let idx = ((20 * 40 + 20) * 4) as usize;
+        assert_eq!(
+            &without[idx..idx + 4],
+            &[255, 255, 255, 255],
+            "sanity: with no image resolved, the shape's own interior stays \
+             the white background"
+        );
+        assert_ne!(
+            &with[idx..idx + 4],
+            &[255, 255, 255, 255],
+            "a resolved, real-encoded JPEG image must actually decode and \
+             paint its own real (non-white) pixels through the PNG-then-\
+             JPEG fallback, not just be accepted and ignored"
+        );
+        assert_eq!(
+            with[idx + 3],
+            255,
+            "the painted pixel must be fully opaque, matching JPEG's own \
+             no-alpha contract"
         );
     }
 }
