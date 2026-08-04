@@ -4507,6 +4507,84 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entirely, zero file overlap in the actual source/test files either side
   touched.
 
+## Done (this iteration, 2026-08-04 eighty-eighth run — ObjectId::derive_part
+## + first typed Slide/SlideMaster/NotesMaster entities, closing the "no
+## ObjectIds, no object-graph entities" half of a long-standing gap)
+- User's own direct follow-up, item 5 of the 10-item survey ("work on
+  4-10 one by one do your recommendation for each one"; items 1-4 and
+  10 already landed by this point). This run's own recommendation: a
+  narrow first slice of the long-standing "typed Presentation/Slide
+  object graph" Next-list item, which this file's own text has carried
+  since early in the project and extended narrowly three separate times
+  before (run 70: r:id -> real-part-name *resolution* only; run 72:
+  DM-A2 step 1; run 75: DM-A2 step 2) — each time explicitly re-stating
+  the same open gap: "still no `ObjectId`s, no `Slide`/`MasterId`/
+  `NotesMasterId` object-graph *entities*". This run closes exactly that
+  half, narrowly — no `layout_ref` linkage, no `theme_by_master`, no
+  DM-A2 step 4 (still needs more than this slice builds); those remain
+  open, same "narrow slice, not the whole ticket" discipline this bullet
+  has followed every prior time.
+  **The real blocker, identified and resolved**: `ObjectId::derive_shape`
+  (SPEC-01 sec5.1/App K B.4) is defined only for `cNvPr`-bearing shapes
+  — a slide/slideMaster/notesMaster *part* has no `cNvPr` at all, so no
+  normative formula existed to derive an id for one (`lift_presentation`'s
+  own doc comment already named this exact blocker: "the full typed
+  `Presentation`/`Slide` graph that would need a `Slide` identity
+  convention is the larger, deferred ticket"). New `xenon_model::
+  object_id::ObjectId::derive_part(part_name: &str) -> ObjectId`, keyed
+  `"{part_name}#part"` — honestly documented as a new, reasoned
+  extension beyond SPEC-01's own cited cNvPr-scoped formula, not a
+  restatement of it (the same disclosure posture `paragraph_id`'s own
+  doc comment already established as this file's precedent for "extends
+  past the literal spec text"). **Collision-freedom proven stronger than
+  either the doc comment or its own test initially claimed**: the
+  reviewer showed `derive_part`'s key always ends in the literal byte
+  `'t'` (from `"#part"`) while `derive_shape`'s key always ends in a
+  decimal digit (`{cnvpr_id}`'s own last character) — the two key
+  strings can never be byte-equal for *any* part name at all, adversarial
+  or not, not merely the specific cases the shipped test exercises.
+  **`xenon_core::presentation` gains its first typed entities**: plain
+  structs `Slide`/`SlideMaster`/`NotesMaster`, each just `{ id: ObjectId,
+  part_name: String }` — deliberately bare `ObjectId`, not a per-kind
+  newtype (`MasterId`/`NotesMasterId`/`SlideId`), even though `specs/
+  spec01.tex`'s own "Core model types" section sketches those bare
+  names — confirmed, by grepping every `specNN.tex` file in this repo,
+  that sketch is pseudocode only, never a real struct definition
+  anywhere, so it's non-normative on this exact point; this run instead
+  follows this codebase's own actual, consistent precedent (shape/run/
+  paragraph ids are all bare `ObjectId` everywhere else), documented as
+  a deliberate, explained divergence, not a silent one. Three new thin
+  wrapper functions — `typed_slide_order`/`typed_master_order`/
+  `typed_notes_master` — each a direct `.map(ObjectId::derive_part)`
+  over the pre-existing, byte-for-byte-unmodified `slide_order`/
+  `master_order`/`notes_master_part` resolution functions (confirmed via
+  direct diff against HEAD: zero changed lines in any pre-existing
+  function). Proven on two real found files: `Test_Examples/pptx/
+  lo_sd_cshapes.pptx` (the same fixture run 70's own master/notes-master
+  resolution already anchored, now also proving the *typed* wrappers
+  resolve identical part names with real, independently-recomputed ids)
+  and a new one, `Test_Examples/google_slides/
+  gslides_001_minimal_outline_3sl.pptx` (hand-verified 3 real slides,
+  `rId2/3/4` -> `slide1/2/3.xml` in document order), proving
+  `typed_slide_order` returns one `Slide` per real slide, correctly
+  ordered, with three pairwise-distinct ids — not trivially true from a
+  single-slide fixture. 7 new tests total (3 in `object_id.rs`'s own
+  first `#[cfg(test)]` module; 3 in `presentation.rs`'s existing test
+  module; 1 new + 1 extended in `presentation_e2e.rs`). Reviewed by one
+  independent agent, who re-verified every claim against the real fixture
+  bytes directly (not the report's own prose) and found no defects.
+  **A live concurrent instance's own in-flight work** (the
+  eighty-seventh run's rot/flipH/flipV extension, landing as `4bcc935`
+  partway through this run's own verification) caused a transient,
+  self-healing build break and a brief phantom revert of this run's own
+  three files back to HEAD, both confirmed harmless by re-reading fresh
+  from disk and re-running the full suite after — this run's own three
+  files (`object_id.rs`, `presentation.rs`, `presentation_e2e.rs`) never
+  overlapped that instance's own five (`tree.rs`/`edit.rs`/`emit.rs`/
+  `tests/edit.rs`/`edit_e2e.rs`) at any point. `cargo build/test/clippy/
+  fmt` all independently reconfirmed clean by this run on the final,
+  settled combined tree.
+
 ## Done (this iteration, 2026-08-04 eighty-seventh run — shape-transform
 ## edit primitive extended to a:xfrm's own rot/flipH/flipV attributes,
 ## IO-REQ-7/REL-REQ-5)

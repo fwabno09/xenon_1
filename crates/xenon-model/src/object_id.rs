@@ -111,4 +111,73 @@ impl ObjectId {
     pub fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
+
+    /// Derive an id for a **part-level** entity — a `Slide`, `SlideMaster`,
+    /// or `NotesMaster`, one per part, with no `cNvPr` of its own to key
+    /// off of.
+    ///
+    /// **Not SPEC-01 §5.1's own cited formula** — [`Self::derive_shape`]'s
+    /// `part_name + "#cNvPr:" + dec(id)` form is scoped to cNvPr-bearing
+    /// shapes only (B.4), and a slide/slideMaster/notesMaster *part* has no
+    /// `cNvPr` at all to supply the `id` half of that key. `specs/spec01.tex`'s
+    /// own "Core model types" section sketches `Slide`/`MasterId`/
+    /// `NotesMasterId` as pseudocode type names only — it never defines a
+    /// concrete derivation for them, confirmed by grepping every `specNN.tex`
+    /// file in this repo for a real struct definition of any of those names
+    /// (zero hits). This is therefore a new, reasoned extension this task
+    /// introduces, not a formula transcribed from the spec: `part_name +
+    /// "#part"`, hashed the same one-step way [`Self::from_key`] hashes
+    /// every other derivation key.
+    ///
+    /// The `"#part"` suffix is a distinct key-namespace from `shape_key`'s
+    /// own `"#cNvPr:{id}"` suffix specifically so a part-level entity's id
+    /// can never collide with any shape/run/paragraph id derived from the
+    /// same part name, no matter what `cNvPr` ids that part happens to
+    /// contain — `"{name}#part"` is never equal to `"{name}#cNvPr:{n}"` for
+    /// any decimal `n`, so the two hash inputs never coincide.
+    #[must_use]
+    pub fn derive_part(part_name: &str) -> ObjectId {
+        Self::from_key(&format!("{part_name}#part"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `derive_part`'s own `"#part"` key-namespace can never collide with
+    /// `derive_shape`'s `"#cNvPr:{id}"` namespace for the same part name,
+    /// no matter what `cNvPr` id a shape in that part happens to carry —
+    /// checked over a range of small ids, on a real part-name string.
+    #[test]
+    fn derive_part_never_collides_with_derive_shape_on_same_part_name() {
+        let part_name = "ppt/slides/slide1.xml";
+        let part_id = ObjectId::derive_part(part_name);
+        for cnvpr_id in 0..64u32 {
+            let shape_id = ObjectId::derive_shape(part_name, cnvpr_id);
+            assert_ne!(
+                part_id, shape_id,
+                "derive_part(\"{part_name}\") must never equal \
+                 derive_shape(\"{part_name}\", {cnvpr_id})"
+            );
+        }
+    }
+
+    /// Deterministic: the same part name always derives the same id.
+    #[test]
+    fn derive_part_is_deterministic() {
+        let part_name = "ppt/slideMasters/slideMaster1.xml";
+        assert_eq!(
+            ObjectId::derive_part(part_name),
+            ObjectId::derive_part(part_name)
+        );
+    }
+
+    /// Different part names derive different ids.
+    #[test]
+    fn derive_part_differs_across_part_names() {
+        let a = ObjectId::derive_part("ppt/slides/slide1.xml");
+        let b = ObjectId::derive_part("ppt/slides/slide2.xml");
+        assert_ne!(a, b);
+    }
 }

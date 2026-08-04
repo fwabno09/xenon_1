@@ -29,7 +29,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use xenon_core::presentation::{master_order, notes_master_part};
+use xenon_core::presentation::{
+    master_order, notes_master_part, typed_master_order, typed_notes_master, typed_slide_order,
+};
+use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
@@ -45,6 +48,28 @@ fn test_examples_pptx_or_skip(name: &str) -> Option<Vec<u8>> {
     if !path.exists() {
         println!(
             "SKIPPED: Test_Examples/pptx/{name} not present (ad hoc, untracked, \
+             not-rights-cleared local corpus -- see Test_Examples/README.md; \
+             this test only runs on a machine that has that folder populated)"
+        );
+        return None;
+    }
+    Some(fs::read(&path).unwrap_or_else(|e| panic!("read Test_Examples fixture {name}: {e}")))
+}
+
+/// Same hermetic-skip posture as [`test_examples_pptx_or_skip`], for the
+/// sibling `Test_Examples/google_slides/` directory (used below for a real
+/// multi-slide fixture; the `pptx/` directory's own files sampled while
+/// writing this test are all single- or ambiguous-count decks, and
+/// `google_slides/*_Nsl.pptx` filenames name their own slide count
+/// directly, hand-verified against the raw XML/rels before use).
+fn test_examples_google_slides_pptx_or_skip(name: &str) -> Option<Vec<u8>> {
+    let path = repo_root()
+        .join("Test_Examples")
+        .join("google_slides")
+        .join(name);
+    if !path.exists() {
+        println!(
+            "SKIPPED: Test_Examples/google_slides/{name} not present (ad hoc, untracked, \
              not-rights-cleared local corpus -- see Test_Examples/README.md; \
              this test only runs on a machine that has that folder populated)"
         );
@@ -93,4 +118,77 @@ fn real_world_lo_sd_cshapes_resolves_both_master_and_notes_master_parts() {
         package.part(&notes_master).is_some(),
         "resolved notes-master part {notes_master} must actually exist in the package"
     );
+
+    // Typed counterparts must resolve the identical part names, each with
+    // a real, non-degenerate ObjectId attached (independently
+    // recomputed, not just "it's Some").
+    let typed_masters =
+        typed_master_order(&package, &limits).expect("sldMasterIdLst resolves (typed)");
+    assert_eq!(typed_masters.len(), masters.len());
+    for (typed, untyped) in typed_masters.iter().zip(masters.iter()) {
+        assert_eq!(&typed.part_name, untyped);
+        assert_eq!(typed.id, ObjectId::derive_part(untyped));
+    }
+
+    let typed_notes = typed_notes_master(&package, &limits)
+        .expect("notesMasterIdLst resolves on this real found file (typed)");
+    assert_eq!(typed_notes.part_name, notes_master);
+    assert_eq!(typed_notes.id, ObjectId::derive_part(&notes_master));
+}
+
+/// `gslides_001_minimal_outline_3sl.pptx`: a real Google-Slides-exported
+/// deck with three slides, hand-verified directly against the raw XML/rels
+/// (`unzip -p ... ppt/presentation.xml` / `ppt/_rels/presentation.xml.rels`)
+/// before writing this test: `p:sldIdLst` has three entries in document
+/// order (`rId2`, `rId3`, `rId4`) resolving via this part's own rels to
+/// `slides/slide1.xml`, `slides/slide2.xml`, `slides/slide3.xml`
+/// respectively, all three real parts present in the package.
+#[test]
+fn real_world_gslides_minimal_outline_resolves_three_slides_in_order_with_distinct_ids() {
+    let Some(bytes) =
+        test_examples_google_slides_pptx_or_skip("gslides_001_minimal_outline_3sl.pptx")
+    else {
+        return;
+    };
+    let package =
+        Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default()).expect("package opens");
+    let limits = XmlLimits::default();
+
+    let slides = typed_slide_order(&package, &limits).expect("sldIdLst resolves");
+    assert_eq!(slides.len(), 3, "gslides_001 has three p:sldId entries");
+
+    assert!(
+        slides[0].part_name.ends_with("slide1.xml"),
+        "{}",
+        slides[0].part_name
+    );
+    assert!(
+        slides[1].part_name.ends_with("slide2.xml"),
+        "{}",
+        slides[1].part_name
+    );
+    assert!(
+        slides[2].part_name.ends_with("slide3.xml"),
+        "{}",
+        slides[2].part_name
+    );
+
+    for slide in &slides {
+        assert!(
+            package.part(&slide.part_name).is_some(),
+            "resolved slide part {} must actually exist in the package",
+            slide.part_name
+        );
+        assert_eq!(
+            slide.id,
+            ObjectId::derive_part(&slide.part_name),
+            "Slide.id must be exactly ObjectId::derive_part(part_name)"
+        );
+    }
+
+    // Each of the three slides must get a distinct id -- not collapsed to
+    // one value by some bug.
+    assert_ne!(slides[0].id, slides[1].id);
+    assert_ne!(slides[1].id, slides[2].id);
+    assert_ne!(slides[0].id, slides[2].id);
 }

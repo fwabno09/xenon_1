@@ -43,6 +43,7 @@
 
 use xenon_model::diag::Diagnostic;
 use xenon_model::lift::lift_presentation;
+use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
@@ -496,6 +497,127 @@ pub fn notes_master_part(package: &Package, limits: &XmlLimits) -> Option<String
     resolve_rid_to_part_name(package, &office_doc_name, &rid)
 }
 
+// -------------------------------------------------------- typed object-graph entities
+//
+// The first slice of the "no ObjectIds, no Slide/Master/NotesMaster
+// object-graph entities" gap `docs/PROGRESS.md`'s own Next list has named
+// since early in this project's history (see `xenon_model::lift`'s own
+// module doc comment and `check_duplicate_placeholder_idx`'s doc comment
+// for the established "DM-A2 steps 1-2 need a graph this crate doesn't
+// model yet" scope language this continues). Deliberately narrow: each
+// entity below is exactly an [`ObjectId`] plus the part name
+// `slide_order`/`master_order`/`notes_master_part` already resolve —
+// nothing else. No `layout_ref`, no shapes, no notes link, no
+// `theme_by_master` map, no DM-A2 validation wired to these types. Those
+// remain the still-open, larger remainder of this same ticket.
+//
+// **Bare `ObjectId`, not a per-kind newtype**: `specs/spec01.tex`'s own
+// "Core model types" pseudocode sketches `Slide`/`MasterId`/
+// `NotesMasterId` as distinct type *names*, but that sketch is pseudocode
+// only — it never defines any of them as a concrete Rust struct, and is
+// explicitly non-normative on this exact point (confirmed by grepping
+// every `specNN.tex` file in this repo for a real struct definition of
+// any of those names: zero hits). This codebase's own real, consistent
+// precedent — shape ids, run ids, and paragraph ids are all bare
+// [`ObjectId`] everywhere else, distinguished by field name/context, never
+// by a per-kind wrapper type (see `xenon_model::object_id`) — is the one
+// followed here instead: `Slide`/`SlideMaster`/`NotesMaster` each carry a
+// plain `id: ObjectId` field, not a `SlideId`/`MasterId`/`NotesMasterId`
+// wrapper type. A deliberate divergence from the spec's own pseudocode
+// naming, stated plainly rather than silently.
+
+/// One entry of a presentation's own slide list, now identity-bearing
+/// (closes the "no ObjectIds ... no Slide ... object-graph entities" gap
+/// `docs/PROGRESS.md`'s own Next list has named since early in this
+/// project — see this module's own doc comment for the full account).
+/// Deliberately narrow: id + the part name [`slide_order`] already
+/// resolves, nothing else — no `layout_ref`, no shapes, no notes link.
+/// Those remain the still-open, larger part of this same ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Slide {
+    pub id: ObjectId,
+    pub part_name: String,
+}
+
+/// One entry of a presentation's own slide-master list, now
+/// identity-bearing (closes the "no ObjectIds ... no ... Master ...
+/// object-graph entities" gap `docs/PROGRESS.md`'s own Next list has named
+/// since early in this project — see this module's own doc comment for the
+/// full account). Deliberately narrow: id + the part name [`master_order`]
+/// already resolves, nothing else — no shapes, no `theme_by_master` link.
+/// Those remain the still-open, larger part of this same ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlideMaster {
+    pub id: ObjectId,
+    pub part_name: String,
+}
+
+/// The presentation's own single optional notes-master entry, now
+/// identity-bearing (closes the "no ObjectIds ... no ... NotesMaster ...
+/// object-graph entities" gap `docs/PROGRESS.md`'s own Next list has named
+/// since early in this project — see this module's own doc comment for the
+/// full account). Deliberately narrow: id + the part name
+/// [`notes_master_part`] already resolves, nothing else. Those remain the
+/// still-open, larger part of this same ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotesMaster {
+    pub id: ObjectId,
+    pub part_name: String,
+}
+
+/// Typed counterpart of [`slide_order`]: the same resolved part-name list,
+/// each entry now carrying its own [`ObjectId`] (via
+/// [`ObjectId::derive_part`] — see that method's own doc comment for why
+/// this is a new, reasoned key-namespace extension rather than SPEC-01
+/// §5.1's own cNvPr-scoped formula). A thin wrapper, not a reimplementation
+/// — [`slide_order`]'s own rel-graph walk and `None`-vs-`Some(vec![])`
+/// semantics are reused as-is, unchanged.
+#[must_use]
+pub fn typed_slide_order(package: &Package, limits: &XmlLimits) -> Option<Vec<Slide>> {
+    Some(
+        slide_order(package, limits)?
+            .into_iter()
+            .map(|part_name| Slide {
+                id: ObjectId::derive_part(&part_name),
+                part_name,
+            })
+            .collect(),
+    )
+}
+
+/// Typed counterpart of [`master_order`]: the same resolved part-name
+/// list, each entry now carrying its own [`ObjectId`] (via
+/// [`ObjectId::derive_part`]). A thin wrapper, not a reimplementation —
+/// [`master_order`]'s own rel-graph walk and `None`-vs-`Some(vec![])`
+/// semantics are reused as-is, unchanged.
+#[must_use]
+pub fn typed_master_order(package: &Package, limits: &XmlLimits) -> Option<Vec<SlideMaster>> {
+    Some(
+        master_order(package, limits)?
+            .into_iter()
+            .map(|part_name| SlideMaster {
+                id: ObjectId::derive_part(&part_name),
+                part_name,
+            })
+            .collect(),
+    )
+}
+
+/// Typed counterpart of [`notes_master_part`]: the same resolved,
+/// single-optional part name, now carrying its own [`ObjectId`] (via
+/// [`ObjectId::derive_part`]). A thin wrapper, not a reimplementation —
+/// [`notes_master_part`]'s own rel-graph walk and `None` semantics
+/// (officeDocument/rels unresolvable, `p:notesMasterIdLst` absent/empty,
+/// or its one child's `r:id` missing/unresolvable — all collapse to `None`
+/// exactly as before) are reused as-is, unchanged.
+#[must_use]
+pub fn typed_notes_master(package: &Package, limits: &XmlLimits) -> Option<NotesMaster> {
+    notes_master_part(package, limits).map(|part_name| NotesMaster {
+        id: ObjectId::derive_part(&part_name),
+        part_name,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -559,6 +681,76 @@ mod tests {
         let order = slide_order(&package, &XmlLimits::default()).expect("sldIdLst resolves");
         assert_eq!(order.len(), 1);
         assert!(order[0].ends_with("slide1.xml"), "order[0] = {}", order[0]);
+    }
+
+    // ------------------------------------------------- typed object-graph entities
+
+    #[test]
+    fn typed_slide_order_resolves_same_part_names_as_slide_order_with_correct_ids() {
+        let bytes = fs::read(corpus_path("three-slides.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let limits = XmlLimits::default();
+
+        let untyped = slide_order(&package, &limits).expect("sldIdLst resolves");
+        let typed = typed_slide_order(&package, &limits).expect("sldIdLst resolves");
+
+        assert_eq!(
+            typed.len(),
+            untyped.len(),
+            "typed_slide_order must resolve the same count as slide_order"
+        );
+        for (slide, part_name) in typed.iter().zip(untyped.iter()) {
+            assert_eq!(
+                &slide.part_name, part_name,
+                "typed_slide_order's own part_name must match slide_order's exactly"
+            );
+            // Independently recompute the expected id -- proves the
+            // derivation is actually being applied, not just that some id
+            // is present.
+            assert_eq!(
+                slide.id,
+                ObjectId::derive_part(part_name),
+                "Slide.id must be exactly ObjectId::derive_part(part_name)"
+            );
+        }
+
+        // Two different slides in this multi-slide fixture must get two
+        // different ids -- not all collapsing to the same value.
+        let ids: Vec<ObjectId> = typed.iter().map(|s| s.id).collect();
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                assert_ne!(
+                    ids[i], ids[j],
+                    "typed_slide_order entries {i} and {j} must have distinct ids"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_master_order_resolves_same_part_names_as_master_order_with_correct_ids() {
+        let bytes = fs::read(corpus_path("three-slides.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let limits = XmlLimits::default();
+
+        let untyped = master_order(&package, &limits).expect("sldMasterIdLst resolves");
+        let typed = typed_master_order(&package, &limits).expect("sldMasterIdLst resolves");
+
+        assert_eq!(typed.len(), untyped.len());
+        for (master, part_name) in typed.iter().zip(untyped.iter()) {
+            assert_eq!(&master.part_name, part_name);
+            assert_eq!(master.id, ObjectId::derive_part(part_name));
+        }
+    }
+
+    #[test]
+    fn typed_notes_master_is_none_when_notesmasteridlst_is_structurally_absent() {
+        let bytes = fs::read(corpus_path("three-slides.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        assert_eq!(typed_notes_master(&package, &XmlLimits::default()), None);
     }
 
     #[test]
