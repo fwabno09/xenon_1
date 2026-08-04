@@ -60,6 +60,16 @@
 //! since this shape wraps text, how many lines) paint within that shape's
 //! own resolved box, real measured evidence the new characters are what
 //! actually painted, not just that the edit "succeeded."
+//!
+//! [`real_file_group_nested_edit_sets_run_text_and_resolves_and_renders_the_change`]
+//! is this module's first real-file proof of the task that extended all four
+//! edit kinds' own reach through `p:grpSp` (`xenon_model::edit::find_shape_mut`/
+//! `xenon_model::emit::emit_group`'s own doc comments) -- every test above
+//! this one targets a TOP-LEVEL shape; this one targets a real, nested `p:sp`
+//! inside a real `p:grpSp` on a second real fixture
+//! (`Test_Examples/pptx/lo_sd_group.pptx`), through the exact same
+//! `set_run_text_and_reserialize` entry point, proven through the same
+//! two-independent-real-read-path discipline every test in this module uses.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
@@ -1152,4 +1162,250 @@ fn real_file_edit_sets_run_text_and_resolves_and_renders_the_change() {
         original_pixels, edited_pixels,
         "the rendered pixels must actually change after a text edit"
     );
+}
+
+/// `Test_Examples/pptx/lo_sd_group.pptx` slide 1's `p:grpSp id="5"`
+/// ("Group 4"), containing a real, nested `p:sp` `id="6"` ("Freeform 5")
+/// with real, human-authored text ("Old IT" / "Expense/cost center" /
+/// "Tactical", hand-verified directly against the fixture's raw
+/// `ppt/slides/slide1.xml` before writing this test) — the first real-file
+/// proof of the task that extended all four edit kinds' own reach through
+/// `p:grpSp`: every test above this one in this module targets a TOP-LEVEL
+/// shape; this one targets a shape one `p:grpSp` level deep, through the
+/// exact same [`set_run_text_and_reserialize`] entry point, no new API
+/// surface.
+///
+/// **Honest note on the real fixture's own structure**, checked directly
+/// against the raw XML, not assumed from the task description: slide 1 of
+/// this fixture actually has TWO separate top-level `p:grpSp` groups —
+/// `id="11"` ("Group 10", containing `id="12"`/`id="13"`/`id="14"`,
+/// unrelated "Values"/"Enablers"/"Capabilities" content) and `id="5"`
+/// ("Group 4", containing `id="6"`/`id="7"`) — and no group nests inside
+/// another group anywhere on this slide. `id="6"` ("Freeform 5") really is
+/// present with exactly the text this doc comment names, nested one level
+/// inside a real `p:grpSp` (`id="5"`), which is what this test needs; the
+/// two-levels-deep case is already covered by the synthetic fixture in
+/// `crates/xenon-model/tests/edit.rs`
+/// (`round_trip_group_nested_two_levels_deep_run_text_edit_proves_genuine_recursion`).
+///
+/// Proven through the same two independent, completely unmodified, real
+/// engine read paths every other test in this module uses:
+///
+/// (a) `Package::open` + `lift_part` + `xenon_core::text::
+///     resolve_slide_text_runs` — the model-level text resolver (already
+///     recursion-aware for READING, `collect_text_runs`'s own
+///     `ShapeNode::Group` arm predates this task — what this test actually
+///     proves is the NEW *write*-side reach lands correctly, confirmed
+///     through that same already-existing read path);
+/// (b) `xenon_core::render::render_slide_png_with_theme` — a real render,
+///     proven changed by real pixel evidence scoped to the shape's own
+///     resolved device-space box, through the group's own transform
+///     ([`shape_px_aabb`] — the exact same helper every top-level
+///     transform/size test above already uses, here proving it also
+///     resolves correctly for a shape reached through a group). **Not**
+///     [`count_non_background_pixels_in_box`] — checked live, and flagged
+///     honestly rather than silently swapped without explanation: `id="6"`
+///     ("Freeform 5") authors a real, opaque `a:solidFill val="FF0000"`
+///     covering almost its entire own box, so nearly every pixel inside it
+///     already counts as "non-background" against the page's own
+///     background regardless of the text painted on top — the before/after
+///     "non-background" counts came out bit-for-bit equal (41412 either
+///     way) even though the two renders are provably different. This test
+///     instead uses [`count_differing_pixels_in_box`], a direct before/
+///     after pixel-value comparison scoped to the same box, which needs no
+///     assumption about what "background" means inside a filled shape.
+#[test]
+fn real_file_group_nested_edit_sets_run_text_and_resolves_and_renders_the_change() {
+    let Some(original) = test_examples_pptx_or_skip("lo_sd_group.pptx") else {
+        return;
+    };
+
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let shape_id = ObjectId::derive_shape(&slide1, 6);
+
+    const GROUP_TARGET_PARAGRAPH: u32 = 0;
+    const GROUP_TARGET_RUN: u32 = 0;
+    const NEW_TEXT: &str = "XENON GROUP EDIT";
+
+    // Fixture precondition, checked live (not just asserted in a comment):
+    // the target shape's own first run really does start as "Old IT", and
+    // shape 6 really is NOT a top-level shape on p:spTree at all -- it is
+    // only reachable by descending into a p:grpSp, confirming this is a
+    // genuine test of the group-nested reach this task adds, not something
+    // the pre-existing top-level-only find_shape_mut could already do.
+    let original_text = {
+        let tree = xenon_xml::rawtree::RawTree::parse(
+            package.part(&slide1).expect("slide1 part present").bytes(),
+            &XmlLimits::default(),
+        )
+        .expect("slide1 parses");
+        let mut diags = Vec::new();
+        let lifted = lift_part(&tree, &slide1, &mut diags)
+            .expect("lift_part must not hit E_INTERNAL")
+            .expect("shape-bearing");
+        assert!(
+            !lifted.tree.shapes.iter().any(|n| n.id() == shape_id),
+            "fixture precondition: shape 6 must NOT be a top-level shape on p:spTree -- \
+             it must only be reachable through a p:grpSp"
+        );
+        let text_runs =
+            resolve_slide_text_runs(&lifted.tree, &ClrMap::default(), &ColorScheme::default());
+        let before = text_runs
+            .iter()
+            .find(|r| {
+                r.shape_id == shape_id
+                    && r.paragraph_index == GROUP_TARGET_PARAGRAPH
+                    && r.run_index == GROUP_TARGET_RUN
+            })
+            .expect("target run resolves before the edit, through the group");
+        before.text.clone()
+    };
+    assert_eq!(
+        original_text, "Old IT",
+        "fixture precondition: shape 6's own first run's text"
+    );
+
+    let original_render = render_slide_png_with_theme(&original, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("original render must succeed: {e}"));
+    let (orig_w, orig_h, original_pixels) = decode_png(&original_render);
+    let shape_box = shape_px_aabb(&original, &slide1, shape_id);
+
+    let edited = set_run_text_and_reserialize(
+        &original,
+        &slide1,
+        shape_id,
+        GROUP_TARGET_PARAGRAPH,
+        GROUP_TARGET_RUN,
+        NEW_TEXT,
+    )
+    .unwrap_or_else(|e| panic!("group-nested edit must succeed: {e}"));
+
+    // -------------------------------------------------------- proof (a)
+    let edited_package = open_package(&edited);
+    assert!(
+        edited_package.diagnostics().is_empty(),
+        "unexpected diagnostics opening the edited package: {:?}",
+        edited_package.diagnostics()
+    );
+    let part = edited_package.part(&slide1).expect("slide1 part present");
+    let tree = xenon_xml::rawtree::RawTree::parse(part.bytes(), &XmlLimits::default())
+        .expect("edited slide1 parses");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, &slide1, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("still shape-bearing");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+
+    let text_runs =
+        resolve_slide_text_runs(&lifted.tree, &ClrMap::default(), &ColorScheme::default());
+    let target_run = text_runs
+        .iter()
+        .find(|r| {
+            r.shape_id == shape_id
+                && r.paragraph_index == GROUP_TARGET_PARAGRAPH
+                && r.run_index == GROUP_TARGET_RUN
+        })
+        .expect("target run resolves after the edit, through the group");
+    assert_eq!(
+        target_run.text, NEW_TEXT,
+        "resolve_slide_text_runs must report exactly the newly-set text"
+    );
+
+    // Every OTHER shape on the slide -- including its own group sibling
+    // (id 7, "New IT", same p:grpSp) and the whole SEPARATE sibling group
+    // (id 11 and its own children) -- must resolve to the exact same
+    // device-space box, unaffected by an edit targeting one shape nested
+    // inside a completely different group.
+    let original_scene = resolve_slide_scene_with_theme(&original, &slide1)
+        .unwrap_or_else(|e| panic!("original scene resolve must succeed: {e}"));
+    let edited_scene = resolve_slide_scene_with_theme(&edited, &slide1)
+        .unwrap_or_else(|e| panic!("edited scene resolve must succeed: {e}"));
+    assert_eq!(
+        original_scene.scene.shapes.len(),
+        edited_scene.scene.shapes.len(),
+        "a text-only edit must not add or remove any shape"
+    );
+    for before in &original_scene.scene.shapes {
+        if before.id == shape_id {
+            continue;
+        }
+        let after = edited_scene
+            .scene
+            .shapes
+            .iter()
+            .find(|s| s.id == before.id)
+            .expect("every other shape must still resolve after the edit");
+        assert_eq!(
+            before.device_aabb(),
+            after.device_aabb(),
+            "shape {:?}: must resolve to the exact same device-space box, unaffected by an \
+             edit targeting a completely different (group-nested) shape",
+            before.id
+        );
+    }
+
+    // -------------------------------------------------------- proof (b)
+    let edited_render = render_slide_png_with_theme(&edited, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("edited render must succeed: {e}"));
+    let (edited_w, edited_h, edited_pixels) = decode_png(&edited_render);
+    assert_eq!(
+        (edited_w, edited_h),
+        (orig_w, orig_h),
+        "a text-only edit must not change the rendered slide's own pixel dimensions"
+    );
+
+    let diff_in_shape_box = count_differing_pixels_in_box(
+        &original_pixels,
+        &edited_pixels,
+        edited_w,
+        edited_h,
+        shape_box,
+    );
+    assert!(
+        diff_in_shape_box > 0,
+        "expected at least one differing pixel within the target run's own owning \
+         (group-nested) shape's resolved box after replacing its text; got 0 -- the new \
+         text apparently painted nowhere inside the shape's own box"
+    );
+
+    assert_ne!(
+        original_pixels, edited_pixels,
+        "the rendered pixels must actually change after a group-nested text edit"
+    );
+}
+
+/// Count pixel positions within the axis-aligned box `(x_min, y_min,
+/// x_max, y_max)` (pixel coordinates, `x_max`/`y_max` exclusive) whose RGB
+/// differs between two same-dimensioned pixel buffers — a direct before/
+/// after comparison, unlike [`count_non_background_pixels_in_box`] (which
+/// assumes the box's own "background" is the whole image's own corner-
+/// sampled color): that assumption breaks for a shape whose own fill
+/// already occupies almost the entire box (see
+/// [`real_file_group_nested_edit_sets_run_text_and_resolves_and_renders_the_change`]'s
+/// own doc comment for the real case that motivated this), where nearly
+/// every in-box pixel already reads "non-background" before AND after,
+/// making that measure blind to a real change. This measure needs no such
+/// assumption — it is exactly right regardless of what the shape's own
+/// fill is.
+fn count_differing_pixels_in_box(
+    before: &[u8],
+    after: &[u8],
+    width: u32,
+    height: u32,
+    (x_min, y_min, x_max, y_max): (u32, u32, u32, u32),
+) -> u64 {
+    let mut count = 0u64;
+    for y in y_min..y_max.min(height) {
+        for x in x_min..x_max.min(width) {
+            let idx = ((y * width + x) * 4) as usize;
+            if before[idx..idx + 4] != after[idx..idx + 4] {
+                count += 1;
+            }
+        }
+    }
+    count
 }

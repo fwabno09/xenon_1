@@ -104,6 +104,36 @@
 //! only [`emit_run`]'s own leaf grew a second arm. See [`RunEdit`]/
 //! [`TextEdit`]'s own doc comments for the edit-signal shape, and
 //! [`emit_run`]'s own doc comment for the two arms themselves.
+//!
+//! **Reach through `p:grpSp`** (as of this slice): every earlier slice's
+//! own doc comment above states the target shape must be TOP-LEVEL on
+//! `p:spTree` — "a target nested inside a `p:grpSp` is out of scope". This
+//! slice closes that for all three edit kinds at once, by making the
+//! LOCATE step ([`crate::edit::find_shape_mut`]) and this module's own
+//! EMIT/splice step both recurse into [`ShapeNode::Group`]. The splice
+//! side adds exactly one new descent function, [`emit_group`], mirroring
+//! [`emit_sp_tree`]'s own exact structure one level down for one group's
+//! own `children`, genuinely recursively — a target nested `k` `p:grpSp`
+//! levels deep recurses through `k` calls to [`emit_group`], not one
+//! hardcoded extra level — and one new read-only helper,
+//! [`shape_or_subtree_contains`], used by both [`emit_sp_tree`] (to decide
+//! whether to recurse into a top-level `Group` instead of failing outright)
+//! and [`emit_group`] itself (to decide, among one group's own children,
+//! which ONE to recurse into vs. raw-copy verbatim). This module's own
+//! established "every sibling not on the edit path is wrapped as a
+//! [`RawTypedChild`] straight from its own original span, verbatim"
+//! principle (this doc comment's own opening paragraph) is exactly what
+//! [`emit_group`] applies to a group's own untouched children — a `p:grpSp`
+//! element's own start/end tag and its own `p:grpSpPr` child are preserved
+//! untouched by [`emit_group`], same as every other ancestor this module
+//! ever wraps ([`wrap_element`]'s own doc comment: "no ancestor's own
+//! attributes are ever touched by this module"); only the ONE child
+//! actually on the path gets rebuilt. A group's own `p:grpSpPr/a:xfrm`
+//! (child-coordinate-space, `chOff`/`chExt`-bearing) stays out of scope as
+//! an edit TARGET itself — this slice only extends REACH THROUGH a group
+//! to find a `Shape`/`Connector` inside one, it does not add `p:grpSp`
+//! itself, or `p:pic`/`p:graphicFrame` inside one, as new editable kinds
+//! (unchanged from every earlier slice's own scope statement).
 
 use xenon_xml::emit::{emit_children, RawTypedChild, UnknownBag};
 use xenon_xml::rawtree::{RawKind, RawTree, Span};
@@ -111,8 +141,8 @@ use xenon_xml::text::escape_text;
 
 use crate::object_id::ObjectId;
 use crate::tree::{
-    ChildRef, ColorValue, LiftedPart, Paragraph, Run, RunProps, Shape, ShapeNode, ShapeTree, SpPr,
-    TextBody, UnderlineKind, Xfrm,
+    ChildRef, ColorValue, GroupShape, LiftedPart, Paragraph, Run, RunProps, Shape, ShapeNode,
+    ShapeTree, SpPr, TextBody, UnderlineKind, Xfrm,
 };
 
 /// What (if anything) one edit did to a run's `RunProps::color` --
@@ -1395,10 +1425,112 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
     }
 }
 
+/// Whether `node` itself IS the shape identified by `shape_id`, OR (for a
+/// [`ShapeNode::Group`]) CONTAINS it somewhere in its own subtree, at any
+/// depth — the read-only containment predicate both [`emit_sp_tree`] (to
+/// decide whether to recurse into a top-level `Group` instead of failing
+/// outright) and [`emit_group`] (to decide, among one group's own
+/// children, which ONE to recurse into vs. raw-copy verbatim) both need.
+/// Every [`ShapeNode`] variant carries a derived id ([`ShapeNode::id`]),
+/// so the identity check alone covers `Shape`/`Connector`/`Picture`/
+/// `GraphicFrame`/`Group` all matching directly; only `Group` additionally
+/// recurses. Id-comparison only, as its own name says — this never
+/// inspects or mutates anything about whether a match is actually
+/// splice-able (that is [`emit_shape`]/[`emit_group`]'s own concern, via
+/// their own `Option` return), and performs no splicing itself.
+fn shape_or_subtree_contains(node: &ShapeNode, shape_id: ObjectId) -> bool {
+    if node.id() == shape_id {
+        return true;
+    }
+    match node {
+        ShapeNode::Group(group) => group
+            .children
+            .iter()
+            .any(|child| shape_or_subtree_contains(child, shape_id)),
+        ShapeNode::Shape(_)
+        | ShapeNode::Connector(_)
+        | ShapeNode::Picture(_)
+        | ShapeNode::GraphicFrame(_) => false,
+    }
+}
+
+/// `p:grpSp` (mirrors [`emit_sp_tree`]'s own exact structure, one level
+/// down, for ONE group's own `children`, as of the slice that closed the
+/// "nested inside a `p:grpSp` is out of scope" limitation — this module's
+/// own top-of-file doc comment): `p:grpSpPr`, when present, wrapped
+/// verbatim via [`raw_typed`] — a group's own transform is never an edit
+/// TARGET on this path, only something shapes are reached THROUGH (this
+/// module's own doc comment) — plus every child, the ONE child on the edit
+/// path recursed and every other child (shape OR group) wrapped verbatim,
+/// in original document order.
+///
+/// "On the edit path" per child, decided by [`shape_or_subtree_contains`]:
+/// a direct `Shape`/`Connector` match recurses via [`emit_shape`] (the same
+/// leaf every top-level match already used before this slice); another
+/// `ShapeNode::Group` that CONTAINS the target somewhere inside itself
+/// recurses via **this function again** — genuinely recursive, not a
+/// single hardcoded extra level, so a target nested `k` `p:grpSp` levels
+/// deep costs exactly `k` nested calls to this function, however large `k`
+/// is (ECMA places no limit on group nesting). A `Picture`/`GraphicFrame`
+/// child can never itself satisfy [`shape_or_subtree_contains`] (it has no
+/// subtree to recurse into, and this task adds no new editable kinds — this
+/// module's own doc comment), so it always falls to the verbatim branch.
+///
+/// `None` when the recursed-into child itself returns `None`
+/// ([`emit_shape`]/[`emit_group`]'s own failure cases) or — a
+/// caller-invariant violation, never expected in practice, since every real
+/// call site only ever reaches this function after
+/// [`shape_or_subtree_contains`] already confirmed `shape_id` is somewhere
+/// inside `group` one level up — when no child at this level actually
+/// contains it after all (REL-REQ-5: total, not panicking, even on an
+/// unreachable-in-practice mismatch).
+fn emit_group(
+    tree: &RawTree,
+    group: &GroupShape,
+    shape_id: ObjectId,
+    edit_kind: EditKind,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(group.children.len() + 1);
+    if let Some(grp_sp_pr) = &group.grp_sp_pr {
+        items.push(raw_typed(tree, grp_sp_pr.at));
+    }
+    let mut found = false;
+    for child in &group.children {
+        if !found && shape_or_subtree_contains(child, shape_id) {
+            found = true;
+            let bytes = match child {
+                ShapeNode::Group(nested) => emit_group(tree, nested, shape_id, edit_kind)?,
+                _ => emit_shape(tree, child, edit_kind)?,
+            };
+            items.push(RawTypedChild {
+                ordinal: Some(child.at().ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, child.at()));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        group.at.node,
+        &merged_content(&items, &group.unknown),
+    ))
+}
+
 /// `p:spTree`: every top-level shape, the target shape recursed and every
-/// other shape verbatim. **Top-level shapes only** — a target nested
-/// inside a `p:grpSp` is not found here (this module's own doc comment;
-/// `None`).
+/// other shape verbatim. **As of the slice that closed the "nested inside a
+/// `p:grpSp` is out of scope" limitation**: when the target is not directly
+/// among the top-level `Shape`/`Connector`/`Picture`/`GraphicFrame` nodes,
+/// every top-level [`ShapeNode::Group`] is checked via
+/// [`shape_or_subtree_contains`] for whether it CONTAINS the target
+/// somewhere inside it; the one that does recurses via [`emit_group`].
+/// Every other `ShapeNode` variant besides `Shape`/`Connector`/`Group`
+/// still cannot itself be an edit target, at any depth — unchanged from
+/// before this slice, this slice only extends REACH through `Group`
+/// nodes to find a `Shape`/`Connector` inside one.
 fn emit_sp_tree(
     tree: &RawTree,
     shape_tree: &ShapeTree,
@@ -1409,9 +1541,12 @@ fn emit_sp_tree(
     let mut found = false;
     for node in &shape_tree.shapes {
         let at = node.at();
-        if !found && node.id() == shape_id {
-            let bytes = emit_shape(tree, node, edit_kind)?;
+        if !found && shape_or_subtree_contains(node, shape_id) {
             found = true;
+            let bytes = match node {
+                ShapeNode::Group(group) => emit_group(tree, group, shape_id, edit_kind)?,
+                _ => emit_shape(tree, node, edit_kind)?,
+            };
             items.push(RawTypedChild {
                 ordinal: Some(at.ordinal),
                 bytes,
@@ -1459,8 +1594,9 @@ fn emit_sp_tree(
 ///
 /// Returns `None` when `shape_id` (plus, for a `RunStyle`/`RunText` edit,
 /// `paragraph_index`/`run_index`) does not resolve inside `lifted.tree`
-/// (not found, out of range, not a `Shape`/`Connector` node, top-level
-/// only, or — for a `ShapeTransform` edit — the shape has no `p:spPr`) —
+/// (not found anywhere, at any `p:grpSp` nesting depth; out of range; not a
+/// `Shape`/`Connector` node; or — for a `ShapeTransform` edit — the shape
+/// has no `p:spPr`) —
 /// a total, no-panic contract (REL-REQ-5); callers that already validated
 /// this same identity during mutation should treat a `None` here as an
 /// internal-invariant failure.

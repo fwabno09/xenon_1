@@ -13,6 +13,7 @@ use xenon_model::edit::{
     set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
     set_shape_transform_and_reserialize, EditError, RunStyleEdit, ShapeTransformEdit,
 };
+use xenon_model::index::ModelIndex;
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
@@ -2317,5 +2318,350 @@ fn set_run_text_and_reserialize_out_of_range_run_index_is_a_clean_error() {
             run_index: 99,
         }),
         "an out-of-range run_index must error, not panic"
+    );
+}
+
+// ---------------------------------------- group-nested shape round trip tests
+//
+// The fixture and tests below prove the reach this task adds: all four
+// existing edit kinds (run-style, run-text, shape-transform -- run-color
+// is a thin wrapper over run-style, already exercised above) can now
+// target a `p:sp` nested inside a `p:grpSp`, at any depth, not just a
+// top-level shape. Every test above this section is completely
+// unmodified by this task -- confirmed by running the pre-existing suite
+// before making any of these additions.
+
+/// Re-open `pptx_bytes` through the engine's own real read path
+/// (`Package::open` + `lift_part`) and return the shape node at
+/// `shape_id`, AT ANY `p:grpSp` NESTING DEPTH -- via [`ModelIndex`]
+/// (`xenon_model::index`), the same recursive id-to-node lookup this
+/// crate already establishes elsewhere (`ModelIndex::build`'s own `walk`
+/// helper), rather than the flat top-level-only `find_map` every resolver
+/// helper above this section uses (every test before this section only
+/// ever targets a top-level shape). Returns an owned, cloned
+/// [`ShapeNode`] ([`ShapeNode`] is `Clone`) so the caller isn't tied to
+/// this function's own local `lifted`/`package`/`tree` temporaries.
+fn resolve_shape_node_at_any_depth(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+) -> ShapeNode {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected package-open diagnostics: {:?}",
+        package.diagnostics()
+    );
+    let part = package.part(part_name).expect("part present");
+    let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, part_name, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("part must still be shape-bearing after the edit");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    let index = ModelIndex::build(&lifted);
+    index
+        .get(shape_id)
+        .unwrap_or_else(|| {
+            panic!("shape {shape_id:?} must still be present after the edit, at any group depth")
+        })
+        .clone()
+}
+
+fn resolve_nested_run_props_via_engine(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: usize,
+    run_index: usize,
+) -> RunProps {
+    let node = resolve_shape_node_at_any_depth(pptx_bytes, part_name, shape_id);
+    let ShapeNode::Shape(shape) = &node else {
+        panic!("shape {shape_id:?}: expected ShapeNode::Shape, got a different variant");
+    };
+    shape
+        .body
+        .as_ref()
+        .expect("shape still has a text body")
+        .paragraphs[paragraph_index]
+        .runs[run_index]
+        .r_pr
+        .clone()
+        .expect("run still has rPr")
+}
+
+fn resolve_nested_run_text_via_engine(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: usize,
+    run_index: usize,
+) -> String {
+    let node = resolve_shape_node_at_any_depth(pptx_bytes, part_name, shape_id);
+    let ShapeNode::Shape(shape) = &node else {
+        panic!("shape {shape_id:?}: expected ShapeNode::Shape, got a different variant");
+    };
+    shape
+        .body
+        .as_ref()
+        .expect("shape still has a text body")
+        .paragraphs[paragraph_index]
+        .runs[run_index]
+        .text
+        .clone()
+}
+
+fn resolve_nested_shape_xfrm_via_engine(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+) -> Xfrm {
+    let node = resolve_shape_node_at_any_depth(pptx_bytes, part_name, shape_id);
+    let ShapeNode::Shape(shape) = &node else {
+        panic!("shape {shape_id:?}: expected ShapeNode::Shape, got a different variant");
+    };
+    shape
+        .sp_pr
+        .as_ref()
+        .expect("shape still has p:spPr")
+        .xfrm
+        .clone()
+        .expect("shape still has a:xfrm")
+}
+
+/// A slide proving the group-nested reach this task adds:
+///
+/// - `id="2"` `TopSibling`: a plain top-level shape, OUTSIDE any group --
+///   proves an edit targeting something nested doesn't disturb a sibling
+///   that was never inside a group at all.
+/// - `id="10"` `OuterGroup` (`p:grpSp`), containing:
+///   - `id="11"` `NestedTarget`: ONE level deep -- a real, already-
+///     authored `a:solidFill` color, real text, and a real `a:xfrm` with
+///     `a:off`/`a:ext`, so the SAME shape can be independently targeted by
+///     a run-style edit, a run-text edit, AND a shape-transform edit
+///     (three separate tests below, each starting fresh from this same
+///     original fixture bytes).
+///   - `id="12"` `NestedSibling`: one level deep, in the SAME group as the
+///     target -- proves a sibling INSIDE the group survives untouched.
+///   - `id="13"` `InnerGroup` (`p:grpSp` nested inside `OuterGroup` --
+///     TWO levels deep), containing:
+///     - `id="14"` `DeepTarget`: two levels deep -- proves the recursion
+///       genuinely goes more than one level, not a single hardcoded extra
+///       one.
+/// - `id="20"` `SiblingGroup` (`p:grpSp`), a sibling GROUP entirely (not
+///   an ancestor of the edit target at all), containing its own real
+///   shape `id="21"` `SiblingGroupShape` -- proves an entire sibling
+///   group's own real content survives byte-for-byte untouched.
+const SLIDE_GROUP_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="TopSibling"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"><a:solidFill><a:srgbClr val="AABBCC"/></a:solidFill></a:rPr><a:t>TopSibling</a:t></a:r></a:p></p:txBody></p:sp><p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="OuterGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="11" name="NestedTarget"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1000" y="2000"/><a:ext cx="3000" cy="4000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:rPr><a:t>NestedTarget</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="12" name="NestedSibling"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>NestedSibling</a:t></a:r></a:p></p:txBody></p:sp><p:grpSp><p:nvGrpSpPr><p:cNvPr id="13" name="InnerGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="14" name="DeepTarget"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>DeepTarget</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:grpSp><p:grpSp><p:nvGrpSpPr><p:cNvPr id="20" name="SiblingGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="21" name="SiblingGroupShape"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>SiblingGroupShape</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_group_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_GROUP_XML),
+    ])
+}
+
+#[test]
+fn round_trip_group_nested_one_level_deep_run_style_edit_sets_color_and_bold() {
+    let original = tiny_pkg_with_group_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 11);
+
+    let edited = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            color_rgb: Some((0xAB, 0xCD, 0xEF)),
+            bold: Some(true),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("a run-style edit on a shape one p:grpSp level deep must succeed");
+
+    let r_pr = resolve_nested_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(
+        r_pr.color.map(|c| c.value),
+        Some(ColorValue::Srgb("ABCDEF".to_string()))
+    );
+    assert_eq!(r_pr.bold, Some(true));
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_group_nested_one_level_deep_run_text_edit() {
+    let original = tiny_pkg_with_group_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 11);
+
+    let edited =
+        set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, "NestedTargetChanged")
+            .expect("a run-text edit on a shape one p:grpSp level deep must succeed");
+
+    let text = resolve_nested_run_text_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(text, "NestedTargetChanged");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_group_nested_one_level_deep_shape_transform_edit() {
+    let original = tiny_pkg_with_group_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 11);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: Some((555_000, 666_000)),
+            ext: Some((777_000, 888_000)),
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .expect("a shape-transform edit on a shape one p:grpSp level deep must succeed");
+
+    let xfrm = resolve_nested_shape_xfrm_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(xfrm.off_emu().x, 555_000);
+    assert_eq!(xfrm.off_emu().y, 666_000);
+    assert_eq!(xfrm.ext_emu().cx, 777_000);
+    assert_eq!(xfrm.ext_emu().cy, 888_000);
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+/// The critical test proving GENUINE recursion, not a single hardcoded
+/// extra level: `id="14"` sits inside `p:grpSp id="13"`, itself nested
+/// inside `p:grpSp id="10"` -- TWO levels of group nesting between the
+/// target and `p:spTree`.
+#[test]
+fn round_trip_group_nested_two_levels_deep_run_text_edit_proves_genuine_recursion() {
+    let original = tiny_pkg_with_group_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 14);
+
+    let edited =
+        set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, "DeepTargetChanged")
+            .expect(
+                "a run-text edit on a shape TWO p:grpSp levels deep must succeed -- proving \
+                 genuine recursion, not a single hardcoded extra level",
+            );
+
+    let text = resolve_nested_run_text_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(text, "DeepTargetChanged");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+/// Proves all three "survives byte-for-byte untouched" categories the
+/// task calls for in one edit, targeting the one-level-deep shape: a
+/// sibling shape OUTSIDE the group entirely (`id="2"`), a sibling shape
+/// INSIDE the same group but not the edit target (`id="12"`), and an
+/// entire sibling GROUP with its own real content (`id="20"`/`id="21"`).
+/// Both `assert_only_named_part_changed` (every OTHER package part
+/// untouched) and direct byte-content checks against the one edited part
+/// (every OTHER region of that SAME part untouched) are used, matching
+/// this file's own established double-proof style.
+#[test]
+fn round_trip_group_nested_edit_leaves_every_kind_of_sibling_untouched() {
+    let original = tiny_pkg_with_group_slide();
+    let target_id = ObjectId::derive_shape(SLIDE_PART, 11);
+    let top_level_sibling_id = ObjectId::derive_shape(SLIDE_PART, 2);
+    let same_group_sibling_id = ObjectId::derive_shape(SLIDE_PART, 12);
+    let sibling_group_shape_id = ObjectId::derive_shape(SLIDE_PART, 21);
+
+    let before_top =
+        resolve_nested_run_text_via_engine(&original, SLIDE_PART, top_level_sibling_id, 0, 0);
+    let before_same_group =
+        resolve_nested_run_text_via_engine(&original, SLIDE_PART, same_group_sibling_id, 0, 0);
+    let before_sibling_group =
+        resolve_nested_run_text_via_engine(&original, SLIDE_PART, sibling_group_shape_id, 0, 0);
+
+    let edited = set_run_text_and_reserialize(&original, SLIDE_PART, target_id, 0, 0, "Changed")
+        .expect("edit must succeed");
+
+    let after_top =
+        resolve_nested_run_text_via_engine(&edited, SLIDE_PART, top_level_sibling_id, 0, 0);
+    assert_eq!(
+        before_top, after_top,
+        "top-level sibling (outside any group) must resolve unchanged"
+    );
+    let after_same_group =
+        resolve_nested_run_text_via_engine(&edited, SLIDE_PART, same_group_sibling_id, 0, 0);
+    assert_eq!(
+        before_same_group, after_same_group,
+        "sibling shape inside the same group, not the edit target, must resolve unchanged"
+    );
+    let after_sibling_group =
+        resolve_nested_run_text_via_engine(&edited, SLIDE_PART, sibling_group_shape_id, 0, 0);
+    assert_eq!(
+        before_sibling_group, after_sibling_group,
+        "shape inside an entirely separate sibling group must resolve unchanged"
+    );
+
+    // Direct byte-content proof, not just re-lift equivalence: each
+    // sibling's own exact original span (copied verbatim from
+    // SLIDE_GROUP_XML above) must appear in the edited part.
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let edited_part_str = String::from_utf8_lossy(edited_part_bytes);
+    assert!(
+        edited_part_str.contains(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="TopSibling"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"><a:solidFill><a:srgbClr val="AABBCC"/></a:solidFill></a:rPr><a:t>TopSibling</a:t></a:r></a:p></p:txBody></p:sp>"#
+        ),
+        "the top-level sibling's own original bytes must survive byte-for-byte"
+    );
+    assert!(
+        edited_part_str.contains(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="12" name="NestedSibling"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>NestedSibling</a:t></a:r></a:p></p:txBody></p:sp>"#
+        ),
+        "the sibling shape inside the same group must survive byte-for-byte"
+    );
+    assert!(
+        edited_part_str.contains(
+            r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="20" name="SiblingGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="21" name="SiblingGroupShape"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>SiblingGroupShape</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp>"#
+        ),
+        "the entire sibling GROUP's own original bytes must survive byte-for-byte"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+/// Same "re-verify on new descent code" discipline every prior write-
+/// primitive extension in this file has repeated
+/// ([`round_trip_preserves_the_parts_own_xml_declaration_byte_for_byte`]/
+/// [`round_trip_shape_transform_preserves_the_parts_own_xml_declaration_byte_for_byte`]/
+/// [`round_trip_text_edit_preserves_the_parts_own_xml_declaration_byte_for_byte`]),
+/// applied here to the group-recursion splice path specifically.
+#[test]
+fn round_trip_group_nested_edit_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_group_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 11);
+
+    let edited = set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, "Changed")
+        .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_GROUP_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_GROUP_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML \
+         declaration, byte for byte -- got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
     );
 }

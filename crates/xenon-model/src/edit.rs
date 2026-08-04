@@ -32,8 +32,12 @@
 //! / `resolve_slide_text_runs`). The target run must already have an
 //! `a:rPr` (an `a:r`/`a:br`/`a:fld` with no `a:rPr` at all is out of scope
 //! — [`EditError::RunHasNoProperties`]); the target shape must be a
-//! top-level `p:sp`/`p:cxnSp` on the named part's own `p:spTree` (nested
-//! inside a `p:grpSp` is out of scope — [`crate::emit`]'s own doc comment).
+//! `p:sp`/`p:cxnSp` on the named part's own `p:spTree`, at any nesting
+//! depth inside zero or more `p:grpSp` ancestors — an earlier slice
+//! restricted this to top-level shapes only; that limitation is closed as
+//! of this slice, see [`find_shape_mut`]'s own doc comment for the
+//! recursive walk and [`crate::emit`]'s own doc comment for the matching
+//! recursive splice.
 //!
 //! [`set_shape_transform_and_reserialize`] is this module's second entry
 //! point (as of the slice that added it) — the same
@@ -48,8 +52,9 @@
 //! this function left those three deliberately out of scope (a
 //! `build_run_props_start_tag`-style attribute rewrite was needed for
 //! them, which [`crate::emit::build_xfrm_start_tag`] now is); the target
-//! shape must be a top-level `p:sp`/`p:cxnSp` on
-//! the named part's own `p:spTree`, same scope as
+//! shape must be a `p:sp`/`p:cxnSp` on
+//! the named part's own `p:spTree`, at any nesting depth inside zero or
+//! more `p:grpSp` ancestors, same scope as
 //! [`set_run_style_and_reserialize`] — **not** `p:pic`/`p:graphicFrame`
 //! (both also place shapes but neither shares `p:sp`/`p:cxnSp`'s exact
 //! `p:spPr`-wrapped-`a:xfrm` shape — `p:pic` does have a `p:spPr` but is
@@ -118,10 +123,11 @@ pub enum EditError {
     /// shape-bearing part), or [`lift_part`] otherwise returned `None`
     /// (e.g. a DM-REQ-19 bag-ceiling breach).
     PartNotShapeBearing { name: String },
-    /// No top-level `p:sp`/`p:cxnSp` on this part's `p:spTree` has this
-    /// derived id (includes: it exists but is a `p:pic`/`p:grpSp`/
-    /// `p:graphicFrame`, or it is nested inside a group — both out of
-    /// this slice's scope, see the module doc comment).
+    /// No `p:sp`/`p:cxnSp` anywhere in this part's `p:spTree` — top-level
+    /// or nested inside any depth of `p:grpSp` — has this derived id
+    /// (includes: it exists but is a `p:pic`/`p:grpSp`/`p:graphicFrame`,
+    /// none of which are ever a valid edit target, at any depth — see the
+    /// module doc comment).
     ShapeNotFound { shape_id: ObjectId },
     /// The shape was found but has no `p:txBody` at all.
     ShapeHasNoTextBody { shape_id: ObjectId },
@@ -263,7 +269,7 @@ impl core::fmt::Display for EditError {
                 write!(f, "part has no shape tree: {name}")
             }
             EditError::ShapeNotFound { shape_id } => {
-                write!(f, "no top-level shape with id {}", shape_id.to_hex())
+                write!(f, "no shape with id {}", shape_id.to_hex())
             }
             EditError::ShapeHasNoTextBody { shape_id } => {
                 write!(f, "shape {} has no p:txBody", shape_id.to_hex())
@@ -370,13 +376,37 @@ impl From<WriteError> for EditError {
     }
 }
 
-/// Top-level-only shape lookup (module doc: nested-group shapes are out
-/// of scope for this slice).
+/// Recursive shape lookup: `p:sp`/`p:cxnSp` at any nesting depth inside
+/// zero or more `p:grpSp` ancestors. An earlier slice restricted this to
+/// top-level shapes only ("nested inside a `p:grpSp` is out of scope");
+/// this task closes that limitation.
+///
+/// Single pre-order, document-order pass over `shapes`: for each node in
+/// turn, a direct `Shape`/`Connector` match returns immediately; a
+/// [`ShapeNode::Group`] recurses into its own `children` (in the same
+/// document order) before moving to the next sibling — the exact traversal
+/// shape [`crate::index::ModelIndex::build`]'s own `walk` helper and
+/// `xenon_layout::scene`'s own group-walking code already use elsewhere in
+/// this codebase, matched here rather than inventing a different order.
+/// [`ShapeNode`] ids are unique within a lifted part
+/// (`lift::Ctx::alloc_id`'s own `seen` check), so there is never more than
+/// one node this function could match — the traversal order only affects
+/// how many comparisons finding it costs, never which one is found.
 fn find_shape_mut(shapes: &mut [ShapeNode], shape_id: ObjectId) -> Option<&mut Shape> {
-    shapes.iter_mut().find_map(|node| match node {
-        ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id => Some(s),
-        _ => None,
-    })
+    for node in shapes.iter_mut() {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id => {
+                return Some(s);
+            }
+            ShapeNode::Group(group) => {
+                if let Some(found) = find_shape_mut(&mut group.children, shape_id) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Walk to the target run itself, validating every step (module doc's
@@ -890,8 +920,10 @@ impl ShapeTransformEdit {
 /// call).
 ///
 /// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
-/// the named part, walks its shape tree to the top-level `p:sp`/`p:cxnSp`
-/// identified by `shape_id`, applies whichever fields of `edit` are `Some`
+/// the named part, walks its shape tree (at any nesting depth inside zero
+/// or more `p:grpSp` ancestors, [`find_shape_mut`]'s own doc comment) to
+/// the `p:sp`/`p:cxnSp` identified by `shape_id`, applies whichever fields
+/// of `edit` are `Some`
 /// (any subset of position/size/rotation/flipH/flipV, in one call —
 /// [`crate::tree::Xfrm::set_off`]/[`crate::tree::Xfrm::set_ext`]/
 /// [`crate::tree::Xfrm::set_rotation`]/[`crate::tree::Xfrm::set_flip_h`]/

@@ -4574,6 +4574,90 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entirely, zero file overlap in the actual source/test files either side
   touched.
 
+## Done (this iteration, 2026-08-04 ninetieth run — write primitive now
+## reaches shapes nested inside p:grpSp, at any depth)
+- User's own direct follow-up, item 6 of the 10-item survey ("work on
+  4-10 one by one do your recommendation for each one"; items 1-5 and 10
+  already landed). **This run's own recommendation deliberately departs
+  from the item's own literal Next-list wording** — "Arena-backed
+  ShapeTree (DM-REQ-20 components (a)/(b))" — after a dedicated scoping
+  pass found that the literal arena/slotmap storage conversion is
+  genuinely NOT safely sliceable: it would touch 12+ source files across
+  three crates, ripple into 65+ existing test/fixture construction
+  sites, and need a brand-new dependency (`slotmap`, still only an
+  "approved candidate, not yet added" per `docs/dependency-intake.md`)
+  through its own full intake process. Every prior run that scoped this
+  exact ticket independently reached the same conclusion and deferred
+  it (see `docs/PROGRESS.md`'s own repeated notes since the twenty-ninth
+  run). Attempting it now would have been the first genuinely risky,
+  poorly-scoped slice this whole 10-item run has taken.
+  **What this run does instead**: closes a real, directly valuable,
+  narrower gap in the SAME spirit — the write primitive (four edit
+  kinds landed so far: run style, run text, shape position/size, shape
+  rotation/flip) could, until this run, only reach a TOP-LEVEL shape on
+  a slide's own `p:spTree`; `find_shape_mut`'s own doc comment
+  explicitly named "nested inside a `p:grpSp` is out of scope." This
+  run removes that limitation for all four edit kinds at once, with
+  zero change to the underlying `ShapeTree`/`GroupShape.children:
+  Vec<ShapeNode>` storage representation (confirmed: no new dependency,
+  `Cargo.toml`/`Cargo.lock` diffs against HEAD are empty) — purely a
+  traversal-logic extension, exactly the kind of narrow, additive slice
+  this ticket's own history has favored.
+  **`edit.rs`**: `find_shape_mut` is now a genuine pre-order recursive
+  walk — a `ShapeNode::Group` recurses into its own `children` before
+  the next sibling, matching the exact traversal order
+  `ModelIndex::build`'s own `walk` helper and `xenon_layout::scene`'s
+  own group-walking code already establish (verified arm-for-arm by
+  both reviewers, not just skimmed). `find_run_mut` needed zero logic
+  changes.
+  **`emit.rs`**: new `emit_group` mirrors `emit_sp_tree`'s own existing
+  structure one level down — a group's own `p:grpSpPr` (its own
+  position/transform) and start/end tags are always preserved
+  byte-for-byte via `wrap_element`/`raw_typed`, never touched; the one
+  child on the edit path recurses (into `emit_shape` for a direct
+  match, into `emit_group` again for a nested group — genuinely
+  recursive, not a single hardcoded extra level), every other child
+  raw-copied. A new `shape_or_subtree_contains` read-only predicate lets
+  `emit_sp_tree` find which top-level group (if any) contains the
+  target when it isn't a direct top-level shape.
+  **Genuine recursion, independently proven beyond the shipped tests**:
+  one reviewer built their own throwaway 3-level-deep nesting fixture
+  (group ⊃ group ⊃ group ⊃ target) and confirmed both a run-text and a
+  shape-transform edit succeed correctly at that depth, with every
+  level's own siblings intact — closing the exact "only handles one
+  hardcoded extra level" failure mode this kind of change is most at
+  risk of. The same reviewer also diffed a full original-vs-edited
+  document with Python's `difflib.SequenceMatcher` on a 3-sibling-group,
+  2-levels-deep adversarial fixture: **exactly two replace-ops, both
+  inside the target's own `a:t` text** — literally every other byte,
+  including two entire untouched sibling groups' full subtrees, byte-
+  identical. Picture/GraphicFrame nodes still cannot themselves be edit
+  targets at any depth (unchanged scope boundary, confirmed enforced at
+  two independent points: the locate step's own match arms, and the
+  emit step's own containment predicate).
+  6 new tests in `crates/xenon-model/tests/edit.rs` (66 total, all 60
+  pre-existing tests — covering all four edit kinds' own top-level
+  behavior — pass byte-for-byte unmodified). 1 new real-file e2e test:
+  `Test_Examples/pptx/lo_sd_group.pptx` slide1, shape id 6 ("Freeform
+  5", nested one level inside real group "Group 4") — the implementer's
+  own report honestly corrected its task brief's guessed fixture
+  details after checking the real file directly (the actual nesting
+  differs from what was assumed going in, and this slide has no
+  group-in-group at all — the two-levels-deep case is proven only by
+  the synthetic fixture) rather than silently forcing the real file to
+  match the brief. Real CLI render: the group-nested shape's own text
+  changed exactly as set at its correct on-screen position, its
+  same-group sibling and an entire separate sibling-group cluster
+  rendered pixel-identical. Reviewed by two independent agents, neither
+  found a defect; one flagged a pre-existing, this-task-doesn't-worsen
+  gap (no test proves a `p:pic`/`p:graphicFrame` sibling survives inside
+  a group specifically) as a minor, non-blocking observation for a
+  future run.
+  `cargo build/test/clippy/fmt` all independently reconfirmed clean by
+  this run on the final combined tree (which also picked up a separate,
+  unrelated concurrent commit — `567f9b1`, an xfrm rot/flip attribute-
+  overwrite test-coverage gap — with zero file overlap the whole time).
+
 ## Done (this iteration, 2026-08-04 eighty-ninth run — closes the a:xfrm
 ## rot/flipH/flipV attribute-OVERWRITE test-coverage gap an adversarial
 ## verification pass found: no existing test proved that editing an
