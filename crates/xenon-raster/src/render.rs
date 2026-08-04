@@ -787,29 +787,57 @@ fn paint_glyph_run(
     start_pen_x: Option<f32>,
     shared_baseline_y: Option<f32>,
 ) -> (f32, f32) {
-    let (Some(origin_x), Some(origin_y)) = (i64_to_f32(quad_px[0].0), i64_to_f32(quad_px[0].1))
-    else {
-        // Out-of-range origin, same defensive posture as `quad_f32` --
-        // nothing painted; the pen/baseline positions are meaningless
-        // here too, so just hand back whatever the caller already had
-        // (or 0.0 if this was the line's own first run) rather than
-        // fabricating one.
+    // RN-REQ-16 extended to text (the exact gap `docs/PROGRESS.md`'s own
+    // eighty-seventh/eighty-ninth run entries flagged: a shape's outline
+    // already rotates correctly via `quad`'s true device-space corners,
+    // but its own text used to paint at a raw axis-aligned `(pen_x,
+    // baseline_y)` in device space regardless of the shape's own
+    // rotation, landing far off the shape's own rotated position --
+    // invisible for anything beyond a small angle). Every position/
+    // outline computed below (`line_start_x`, `baseline_y`, each glyph's
+    // own outline, each decoration rect) is now computed in the shape's
+    // own **local, un-rotated pen-space frame** -- `(0, 0)` at the
+    // shape's own un-rotated top-left corner, `+x`/`+y` along its own
+    // un-rotated width/height axes, the exact frame this function always
+    // computed pen/baseline positions in, just previously mislabeled as
+    // already being device space by adding `quad_px[0]` directly instead
+    // of going through an actual rotation-aware map -- and only mapped
+    // into real device space at the very end, individually, per glyph
+    // outline and per decoration rect, via [`crate::backend::
+    // transform_glyph_path_into_quad`]/[`crate::backend::
+    // quad_from_local_rect`] (RN-REQ-16's own "3 corners fully determine
+    // a parallelogram map" technique, [`crate::backend::
+    // glyph_frame_transform`]'s own doc comment). An axis-aligned quad
+    // (no rotation anywhere in the shape's own ancestor chain) makes that
+    // map degrade to the identity plus a `quad_px[0]` translation, so
+    // this renders byte-identical to the old direct-device-coordinate
+    // scheme in that (still by far the most common) case.
+    let Some(corners) = quad_f32(quad_px) else {
+        // Out-of-range quad, same defensive posture as every other
+        // `quad`-consuming paint path in this module -- nothing painted;
+        // the pen/baseline positions are meaningless here too, so just
+        // hand back whatever the caller already had (or 0.0 if this was
+        // the line's own first run) rather than fabricating one.
         return (start_pen_x.unwrap_or(0.0), shared_baseline_y.unwrap_or(0.0));
     };
+    let quad = QuadPath { corners };
     // This line's own resolved `a:pPr@algn` horizontal start position
     // (`GlyphRunPaint::line_start_offset_emu`'s own doc comment) --
     // computed once, up front, so both this degenerate-`ppem` early
     // return and the normal paint path below use the identical value a
-    // chained same-line run would otherwise recompute from scratch.
+    // chained same-line run would otherwise recompute from scratch. A
+    // **local** pen-space coordinate now, not a device one -- no
+    // `quad_px[0]` addition here any more, see this function's own doc
+    // comment above.
     #[allow(clippy::cast_precision_loss)]
-    let line_start_x = origin_x + emu_to_px_scaled(run.line_start_offset_emu, scale_fx) as f32;
+    let line_start_x = emu_to_px_scaled(run.line_start_offset_emu, scale_fx) as f32;
     let sz_emu = i64::from(run.sz_centipt) * 127;
     #[allow(clippy::cast_precision_loss)]
     let ppem = emu_to_px_scaled(sz_emu, scale_fx) as f32;
     if ppem <= 0.0 {
         return (
             start_pen_x.unwrap_or(line_start_x),
-            shared_baseline_y.unwrap_or(origin_y),
+            shared_baseline_y.unwrap_or(0.0),
         );
     }
     // Real weight file wins over the faux transforms -- see this
@@ -828,7 +856,7 @@ fn paint_glyph_run(
     let baseline_y = shared_baseline_y.unwrap_or_else(|| {
         #[allow(clippy::cast_precision_loss)]
         let line_number = run.line_index.saturating_add(1) as f32;
-        origin_y + line_number * ppem
+        line_number * ppem
     });
     // This run's own private vertical paint offset (superscript/subscript)
     // -- applied to glyphs/decorations below, never to the `baseline_y`
@@ -852,7 +880,7 @@ fn paint_glyph_run(
         #[allow(clippy::cast_precision_loss)]
         let y_offset_px = emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
         if let Ok(glyph_id) = u16::try_from(glyph.glyph_id) {
-            if let Some(path) = crate::glyph::glyph_path_at(
+            if let Some(local_path) = crate::glyph::glyph_path_at(
                 resolved_font_bytes,
                 glyph_id,
                 ppem,
@@ -860,7 +888,11 @@ fn paint_glyph_run(
                 glyph_baseline_y - y_offset_px,
                 apply_faux_italic,
             ) {
-                backend.fill_glyph_path(&path, run.color, bold_stroke_width_px);
+                if let Some(device_path) =
+                    crate::backend::transform_glyph_path_into_quad(&quad, &local_path)
+                {
+                    backend.fill_glyph_path(&device_path, run.color, bold_stroke_width_px);
+                }
             }
         }
         #[allow(clippy::cast_precision_loss)]
@@ -871,6 +903,7 @@ fn paint_glyph_run(
         if let Some(metrics) = crate::glyph::decoration_metrics(resolved_font_bytes, ppem) {
             paint_text_decoration(
                 backend,
+                &quad,
                 run.underline,
                 run_start_x,
                 pen_x,
@@ -881,6 +914,7 @@ fn paint_glyph_run(
             );
             paint_text_decoration(
                 backend,
+                &quad,
                 run.strike,
                 run_start_x,
                 pen_x,
@@ -938,6 +972,7 @@ const DOUBLE_DECORATION_OFFSET_MULTIPLE: f32 = 2.0;
 #[allow(clippy::too_many_arguments)]
 fn paint_text_decoration(
     backend: &mut TinySkiaBackend,
+    quad: &QuadPath,
     style: TextDecoration,
     x_start: f32,
     x_end: f32,
@@ -951,27 +986,39 @@ fn paint_text_decoration(
     }
     let w = x_end - x_start;
     let h = thickness.max(MIN_DECORATION_THICKNESS_PX);
-    backend.fill_path(
+    // `x_start`/`baseline_y` etc. are local pen-space coordinates (see
+    // `paint_glyph_run`'s own doc comment) -- mapped into `quad`'s true
+    // device-space parallelogram the same rotation-aware way each glyph
+    // outline already is, rather than painted as a raw axis-aligned
+    // device rect, so a rotated shape's own underline/strikethrough
+    // rotates and repositions along with its own (also now rotation-
+    // aware) glyphs instead of staying a stray horizontal bar wherever
+    // the shape's un-rotated position used to be.
+    if let Some(device_quad) = crate::backend::quad_from_local_rect(
+        quad,
         &RectPath {
             x: x_start,
             y: baseline_y - offset,
             w,
             h,
         },
-        color,
-    );
+    ) {
+        backend.fill_quad(&device_quad, color);
+    }
     if style == TextDecoration::Double {
         let sign = if offset >= 0.0 { 1.0 } else { -1.0 };
         let offset2 = offset + sign * DOUBLE_DECORATION_OFFSET_MULTIPLE * h;
-        backend.fill_path(
+        if let Some(device_quad) = crate::backend::quad_from_local_rect(
+            quad,
             &RectPath {
                 x: x_start,
                 y: baseline_y - offset2,
                 w,
                 h,
             },
-            color,
-        );
+        ) {
+            backend.fill_quad(&device_quad, color);
+        }
     }
 }
 
@@ -1053,7 +1100,7 @@ fn encode_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>, RasterEr
 mod tests {
     use super::*;
     use crate::backend::{DashPattern, LineCap, LineJoin};
-    use xenon_layout::affine::Affine2Fx;
+    use xenon_layout::affine::{shape_local_transform, Affine2Fx};
     use xenon_layout::scene::{ObjectId, ResolvedShape};
 
     fn shape(id_key: &str, off: (i64, i64), ext: (i64, i64)) -> ResolvedShape {
@@ -1601,6 +1648,157 @@ mod tests {
              default hairline outline: without={} with={}",
             count_dark(&without_glyphs_png),
             count_dark(&with_glyphs_png)
+        );
+    }
+
+    /// RN-REQ-16 extended to text — the exact gap `docs/PROGRESS.md`'s own
+    /// eighty-seventh/eighty-ninth run entries flagged honestly: a
+    /// shape's own outline already rotates correctly via `quad_px`'s true
+    /// device-space corners, but before this fix a `GlyphRunPaint` used to
+    /// paint at a raw axis-aligned `(pen_x, baseline_y)` in device space,
+    /// completely ignoring `quad_px`'s own rotation — correct only when
+    /// the shape itself carries no rotation at all. A WIDE, SHORT local
+    /// box (50x16px) rotated 90 degrees becomes a NARROW, TALL device-
+    /// space box (16x50px); the discriminating property this test checks
+    /// is that the glyph's own ink lands inside that shape's true rotated
+    /// device AABB ([`ResolvedShape::device_aabb`]), not smeared out
+    /// along the shape's own un-rotated width — which, for a box this
+    /// narrow post-rotation, would land almost the whole glyph *outside*
+    /// the rotated AABB. **Proven load-bearing by sabotage-then-revert**:
+    /// temporarily restoring the old `origin_x +`/`origin_y +`
+    /// device-space pen math this fix replaced makes this exact test fail
+    /// both assertions (zero dark pixels inside the AABB; nonzero dark
+    /// pixels far outside it) — matching this project's own real-CLI
+    /// evidence of a rotated shape's text rendering completely invisible
+    /// (`corpus/00_smoke/ascii-text.pptx`, rotated 90 degrees via the
+    /// write primitive and rendered through the real `xenon` CLI).
+    #[test]
+    fn glyph_run_paints_inside_its_own_rotated_shapes_true_device_aabb_not_smeared_axis_aligned() {
+        let id = ObjectId::from_key("a#1");
+        let off_px = (20i64, 40i64);
+        let ext_px = (50i64, 16i64); // wide, short -- before rotation
+        let to_emu = |px: i64| px * EMU_PER_PX_AT_SCALE_1;
+        let off = (to_emu(off_px.0), to_emu(off_px.1));
+        let ext = (to_emu(ext_px.0), to_emu(ext_px.1));
+        let rot_60kdeg: i32 = 5_400_000; // 90 degrees clockwise, a:xfrm's own unit
+        let transform = Affine2Fx::IDENTITY.compose(&shape_local_transform(
+            off.0, off.1, ext.0, ext.1, rot_60kdeg, false, false,
+        ));
+        let rotated_shape = ResolvedShape {
+            id,
+            transform,
+            local_off: off,
+            local_ext: ext,
+            rot_60kdeg: i64::from(rot_60kdeg),
+            flip_h: false,
+            flip_v: false,
+        };
+        let (min_x_emu, min_y_emu, max_x_emu, max_y_emu) = rotated_shape.device_aabb();
+        let resolved = ResolvedScene {
+            slide_w_emu: 952_500, // 100px at scale 1.0
+            slide_h_emu: 952_500,
+            shapes: vec![rotated_shape],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 1000i32; // 10pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run = GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            // Six glyphs, not one: a single glyph's own modest advance
+            // (~1 em) can coincidentally still overlap the rotated AABB's
+            // own margin even under the old axis-aligned bug (`quad_px[0]`
+            // itself sits exactly on the AABB's own corner) -- enough
+            // glyphs that the *old* bug's own axis-aligned run of advances
+            // travels well clear of the narrow rotated AABB is what
+            // actually discriminates the two behaviors (confirmed via this
+            // test's own sabotage-then-revert check, not assumed).
+            glyphs: vec![glyph; 6],
+        };
+        let png_bytes =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run)],
+                font_test_data::AHEM,
+            )
+            .expect("renders with a resolved rotated glyph run");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        let width = i64::from(reader.info().width);
+
+        // A margin around the true rotated AABB, in px, tolerating
+        // ordinary font-metric overshoot (ascenders/descenders/
+        // anti-aliasing) -- not a pixel-exact oracle, just enough slack
+        // that this test isn't brittle to Ahem's own exact glyph geometry.
+        const MARGIN_PX: i64 = 6;
+        let min_x = min_x_emu / EMU_PER_PX_AT_SCALE_1 - MARGIN_PX;
+        let max_x = max_x_emu / EMU_PER_PX_AT_SCALE_1 + MARGIN_PX;
+        let min_y = min_y_emu / EMU_PER_PX_AT_SCALE_1 - MARGIN_PX;
+        let max_y = max_y_emu / EMU_PER_PX_AT_SCALE_1 + MARGIN_PX;
+        // "Far outside": well past the true rotated AABB's own right edge
+        // -- exactly where the old axis-aligned bug would smear six
+        // glyphs' worth of ink along the shape's own un-rotated width
+        // (roughly 6 * ppem =~ 80px past `quad_px[0]`), not just
+        // incidental anti-aliasing right at the AABB's own boundary.
+        const FAR_PX: i64 = 20;
+
+        let mut dark_inside_aabb = 0usize;
+        let mut dark_far_outside_aabb = 0usize;
+        for (i, px) in buf.chunks_exact(4).enumerate() {
+            if px[0] == 255 && px[1] == 255 && px[2] == 255 {
+                continue; // background (white)
+            }
+            let i = i as i64;
+            let x = i % width;
+            let y = i / width;
+            if x >= min_x && x <= max_x && y >= min_y && y <= max_y {
+                dark_inside_aabb += 1;
+            }
+            if x > max_x + FAR_PX {
+                dark_far_outside_aabb += 1;
+            }
+        }
+        assert!(
+            dark_inside_aabb > 0,
+            "a rotated shape's own text must paint inside its true rotated device AABB \
+             ({min_x}..{max_x}, {min_y}..{max_y}); found none -- the exact symptom of the \
+             old axis-aligned-pen-math bug (text rendered completely invisible)"
+        );
+        assert_eq!(
+            dark_far_outside_aabb, 0,
+            "a rotated shape's own text must not be smeared far outside its true rotated \
+             device AABB along the shape's own un-rotated width axis -- the exact old \
+             axis-aligned-pen-math bug"
         );
     }
 

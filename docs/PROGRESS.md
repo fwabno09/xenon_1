@@ -4,6 +4,97 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Ninety-first run**: closed the rotated-text-not-painted rendering gap
+  the eighty-seventh/eighty-ninth runs' own entries flagged honestly
+  ("the rotated shape's own text run is not visible anywhere in the
+  rotated render at all... text-run painting does not appear to be wired
+  through the rotation transform the shape-outline renderer already
+  uses") — RN-REQ-16 extended from shape outlines/fills (already fully
+  rotation-aware) to glyph outlines and text decorations (underline/
+  strikethrough), the last unrotated paint path in the renderer.
+  **Root cause, confirmed by direct code reading before writing any
+  fix**: `xenon_raster::render::paint_glyph_run` computed a glyph's pen
+  position as `quad_px[0]` (the shape's own rotation-aware device-space
+  corner) **plus** a purely axis-aligned `(pen_x, baseline_y)` advance —
+  correct only when the shape carries no rotation; for a rotated shape,
+  `quad_px[0]` itself is already the correct rotated corner, but every
+  glyph after it was painted marching straight across/down the device
+  x/y axes instead of along the shape's own rotated local axes, landing
+  glyphs far outside (or, as this project's own real evidence showed,
+  entirely off-canvas above/beside) the visibly-correct rotated outline.
+  **Fix**: `crates/xenon-raster/src/backend.rs` gains
+  `glyph_frame_transform` (reuses the pre-existing `quad_image_transform`
+  affine-map technique, deriving the local pen frame's own width/height
+  directly from `quad`'s own edge lengths -- rotation preserves length --
+  rather than a caller-supplied size), `transform_glyph_path_into_quad`
+  (maps a glyph's outline, built in a shape-local **un-rotated** pen-space
+  frame, onto the shape's true device-space parallelogram — every
+  `MoveTo`/`LineTo`/`QuadTo`/`CurveTo` control point remapped, affine-
+  invariant per `quad_ellipse_path`'s own established Bezier-mapping
+  precedent) and `quad_from_local_rect` (the same map for a local
+  axis-aligned rect, reusing the existing `fill_quad` — no new trait
+  method needed for decorations). `crates/xenon-raster/src/render.rs`'s
+  `paint_glyph_run`/`paint_text_decoration` now compute every pen/
+  baseline/decoration-rect position in that **local**, un-rotated frame
+  (dropping the old direct `quad_px[0]` addition) and map each glyph
+  outline/decoration rect through the shape's own quad individually,
+  right before painting — an axis-aligned quad (the overwhelmingly common
+  case) degrades this to the exact identity-plus-translation the old code
+  always computed, confirmed byte-identical on the real, unrotated
+  `corpus/00_smoke/ascii-text.pptx` fixture before/after (`cmp`, zero
+  diff). Real pixel evidence via the actual `xenon` CLI: the same fixture
+  rotated 90 and 30 degrees (via the already-shipped
+  `set_shape_transform_and_reserialize` write primitive) now shows the
+  full pangram correctly rotated WITH the shape — legible, properly
+  slanted letterforms following the box's own rotation, not axis-aligned
+  ink smeared off-canvas (visually inspected; before this fix, the 90-
+  degree case rendered a completely blank canvas beyond the shape's own
+  already-correct rotated outline, matching the eighty-seventh run's own
+  documented symptom exactly). 6 new tests: `xenon-raster`'s own
+  `glyph_run_paints_inside_its_own_rotated_shapes_true_device_aabb_not_smeared_axis_aligned`
+  (render.rs) plus four `backend.rs` unit tests covering the identity
+  case, a genuinely rotated case (hand-derived expected geometry,
+  independently re-derived corner-by-corner rather than merely asserted),
+  the shared degenerate (zero-width quad) case, and the decoration-rect
+  rotation case; `xenon-core`'s own
+  `real_file_rotated_shapes_own_text_paints_visible_ink_not_smeared_off_canvas`
+  (`edit_e2e.rs`) is the real-file, real-CLI-entry-point proof — rotates
+  `corpus/00_smoke/ascii-text.pptx`'s one shape 90 degrees via the
+  already-proven write primitive, then compares the real,
+  unmodified `render_slide_png_with_theme` output WITH the shape's real
+  authored text against the SAME rotated shape with its text emptied (via
+  the already-proven `set_run_text_and_reserialize` primitive) — isolating
+  exactly the property under test (does this shape's own text paint
+  visible ink once rotated?) from the already-correct, unrelated outline-
+  rotation behavior, which is identical in both renders and cancels out
+  of the comparison. **Every one of these 6 tests proven genuinely
+  load-bearing by sabotage-then-revert**: `paint_glyph_run` was
+  temporarily reverted to the exact old axis-aligned pen math (both the
+  `quad_px[0]` addition AND the skipped rotation transform, the real
+  historical bug, not an artificial partial state), all 6 new tests
+  re-run and confirmed to fail for the documented reason (the raster-
+  level test: 144 dark pixels smeared far outside the true rotated AABB;
+  the real-file test: `with_text=2142 without_text=2142` -- i.e. the real
+  authored text painted **zero** additional ink over the bare rotated
+  outline, exactly reproducing the real observed "text vanishes" bug),
+  then the file was restored and `sha256sum`-confirmed byte-identical to
+  its pre-sabotage state before re-confirming green. Test counts,
+  measured in a `git stash`-isolated tree containing ONLY this run's own
+  three files (`crates/xenon-raster/src/{render.rs,backend.rs}`,
+  `crates/xenon-core/tests/edit_e2e.rs`) on top of the same `5c46af4`
+  baseline this file's own eighty-ninth run entry already measured at
+  818: **824 passed / 0 failed** (+6, exactly this run's own new tests;
+  the concurrent instance's own tests, described in `## In flight` below,
+  are excluded from this number by construction, not merely by
+  estimation). `cargo fmt --check`/`cargo clippy --workspace --all-
+  targets -- -D warnings` both clean on the full COMBINED tree (this
+  run's own diff plus the live concurrent instance's own uncommitted
+  BiDi/line-fill work — see `## In flight` below for the full, unusually
+  eventful concurrency account this run had), which also re-confirmed
+  **840 passed / 0 failed** together (818 baseline + this run's own 6 +
+  the concurrent instance's own 16, the same "combined tree checked,
+  isolated number reported" discipline this file's own seventy-fifth/
+  eighty-seventh/eighty-ninth run entries already established).
 - **Eighty-ninth run**: closed a real test-coverage gap an independent
   adversarial-verification pass found in the eighty-seventh run's own
   `a:xfrm` rot/flipH/flipV attribute-edit primitive: every existing test
@@ -2527,6 +2618,29 @@ edit.rs` 42, up from 32, +10 shape-transform tests; xenon-core's own
 warnings` both clean on the final committed tree; `layer_check` 3/3.
 
 ## Next (in order)
+- ~~Rotated-text-not-painted rendering gap~~ **Landed, ninety-first run**:
+  glyph outlines and text decorations now paint through the shape's own
+  rotation-aware quad transform (`crate::backend::{glyph_frame_transform,
+  transform_glyph_path_into_quad, quad_from_local_rect}`,
+  `crate::render::{paint_glyph_run, paint_text_decoration}`) — see this
+  run's own `## Status` entry for the full account and real-CLI pixel
+  evidence. A live concurrent instance was found working the BiDi visual-
+  reordering / line-fill item during this same run (see `## In flight`
+  above for a real, honestly-flagged `git stash`-vs-live-write near miss,
+  fully recovered) — check `git log`/`git status` before assuming that
+  item is still open. Candidates for the next iteration, roughly as this
+  file's own longer-standing Next-list entries below already describe
+  them in full: the typed `Presentation`/`Slide` object graph's larger
+  remainder (`ObjectId`s per slide, `Slide.layout_ref`, masters/theme
+  cross-refs — the eighty-eighth run's own narrow first slice is a
+  separate, smaller thing, see below); arena-backed `ShapeTree`
+  (DM-REQ-20 components (a)/(b) — re-confirmed too large for one
+  iteration by the ninetieth run's own scoping pass, see its own Done
+  entry); vertical stacking/line-height and tab stops (LR-A3 step 5's
+  remaining clauses/step 7); `p:graphicFrame`/table painting;
+  `p:cxnSp` connector-shape modeling; the write primitive's own next
+  natural extension (paragraph-level properties — alignment/indent — or
+  a fifth edit kind).
 - **Justified line-wrapping** — the seventy-third run (`eee46d3`) wired
   `xenon_layout::fill`'s greedy-fill into the real render pipeline for
   single-run paragraphs only; the **seventy-seventh run** extended
@@ -3164,6 +3278,80 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   starting and immediately before staging.
 
 ## In flight
+- **Ninety-first run — a live, substantial, entirely non-overlapping
+  concurrent instance found working what appears to be the BiDi visual-
+  reordering / line-fill Next-list item, PLUS a real, honestly-flagged
+  near-miss where this run's own `git stash` isolation technique
+  (established precedent, e.g. the eighty-seventh run's own account
+  above) came within one step of racing that instance's live disk writes
+  — caught and fully recovered before anything was lost, but flagged in
+  full detail here since the mechanism is a real hazard this file hadn't
+  previously recorded this precisely.** This run's own first `git status`
+  (before touching anything) showed only the two pre-existing untracked-
+  cruft items this file's own recent runs already know about
+  (`crates/xenon-model/examples/` — a stray `validate_pptx.rs` dated
+  2026-07-29, not this run's own; `tools/gen_synthetic_pptx.ps1`) — clean
+  otherwise. By the time this run needed an isolated baseline (after its
+  own three files were already written and tested), `git status` showed
+  FOUR additional modified files this run never touched:
+  `crates/xenon-core/src/render.rs` (+353/-84 lines), `crates/xenon-core/
+  tests/render_e2e.rs` (+301 new lines), `crates/xenon-layout/src/
+  bidi.rs` (+28 lines), `crates/xenon-layout/src/fill.rs` (+409/-… —
+  `visual_order`'s own UAX #9 L2 test vectors, cited by name in the diff,
+  strongly suggest the standing "BiDi visual reordering per line" Next-
+  list item). Confirmed genuinely disjoint from this run's own three
+  files (`crates/xenon-raster/src/{render.rs,backend.rs}`,
+  `crates/xenon-core/tests/edit_e2e.rs`) by direct `git diff --stat`
+  inspection — zero path overlap.
+  **The near-miss**: to get this run's own isolated "mine-only" test
+  count (per this file's own statistic-accuracy rule — never report a
+  number from a live, possibly-moving-target tree), this run ran `git
+  stash push -- <the four concurrent files>`, the same technique prior
+  runs used successfully on already-*stable* uncommitted diffs. This
+  time the other instance was still **actively writing** to at least one
+  of those files (`fill.rs`) at the moment of the stash: a `git status`
+  check immediately afterward showed `fill.rs` **already modified again**
+  (its own next write landing on the freshly-reset-to-`HEAD` copy),
+  while the other three files sat clean at `HEAD`, not yet re-touched.
+  **Recovered fully, verified byte-for-byte, before proceeding further**:
+  every one of the four files' pre-stash content was first extracted to
+  scratch copies (`git show stash@{0}:<path>`) and the CURRENT
+  (post-race) `fill.rs` was separately copied out too, so nothing
+  depended on the stash itself surviving further operations. Diffing the
+  stashed snapshot against the current live `fill.rs` found the two
+  differed by exactly **one line** (a single assertion's own line-
+  wrapping, almost certainly an intervening `cargo fmt` pass, not lost
+  work) — the other instance's own next write had reconstructed
+  essentially its full prior state from its own in-memory buffer, not
+  incrementally from a stale disk read, so nothing was actually lost even
+  transiently. The three untouched-since-the-stash files were restored
+  exactly via `git checkout stash@{0} -- <those three paths>` (then
+  unstaged with `git restore --staged`, since that instance's own tool
+  never uses the git index), each independently re-diffed against the
+  stashed snapshot and confirmed byte-identical; `fill.rs` was left
+  completely alone (its own current content already effectively
+  superseding the stashed snapshot). The safety stash was dropped only
+  after all four files were confirmed byte-for-byte recovered. **Lesson
+  recorded for whoever reaches for this isolation technique next**: `git
+  stash push -- <paths>` is safe against an *already-idle* uncommitted
+  diff (every prior successful use in this file), but is a genuine race
+  against a tool that is *still actively writing* to those same paths —
+  a `git diff --stat` showing "stable across two checks a few seconds
+  apart" (this file's own long-established "still growing" polling
+  discipline) should be reconfirmed **immediately before** the stash
+  command itself, not just once earlier in the run, and the stashed
+  snapshot should be extracted to a scratch copy before doing anything
+  else with the stash, exactly as this run did only after already being
+  surprised once. A final combined-tree check (this run's own diff plus
+  the other instance's fully-recovered, still-uncommitted diff) came back
+  clean: `cargo build --workspace`, `cargo fmt --check`, `cargo clippy
+  --workspace --all-targets -- -D warnings` all clean, `cargo test
+  --workspace` **840 passed / 0 failed** (recorded here for whoever picks
+  this up next, not claimed as this run's own tested/committed number —
+  see `## Status` above for this run's own isolated 824). This run's own
+  commit stages only its own three files plus this one — `git status`
+  reconfirmed immediately before staging that none of the other
+  instance's four files were swept in.
 - **Eighty-ninth run — a live, actively-growing concurrent instance found
   extending all four edit kinds' own reach through `p:grpSp` groups,
   spanning four files (two more than this run's own briefing named), left
@@ -4573,6 +4761,161 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-04 ninety-first run — rotated-text-not-
+## painted rendering gap closed: RN-REQ-16 extended from shape outlines/
+## fills to glyph outlines and text decorations)
+- Picked up this loop's own briefed candidate list's first-named item —
+  "the rotated-text-not-painted rendering gap (a real, separately-flagged
+  issue... a shape's text disappears when the shape itself is rotated,
+  even though the shape outline rotates correctly)" — the exact gap the
+  eighty-seventh run's own commit message and this file's own Next-list
+  entry (now struck through above) flagged honestly as "worth a future
+  run's attention," re-confirmed still open by the eighty-ninth run's own
+  entry ("Also still live as of this run's own end").
+- **Reproduced first, before writing any fix** (red-then-green): a
+  throwaway example (`crates/xenon-model/examples/rot_text_repro.rs`,
+  deleted before this run's own commit, never landed) used the already-
+  shipped `set_shape_transform_and_reserialize` write primitive to rotate
+  `corpus/00_smoke/ascii-text.pptx`'s one real shape 90 degrees, rendered
+  through the real `xenon` CLI both before and after — the shape's own
+  outline correctly rotated to a tall vertical box, but the pangram text
+  was completely absent, an entirely blank canvas beyond the outline,
+  confirming the bug exactly as previously described rather than assuming
+  it from the commit-message description alone.
+- **Root cause**: `xenon_raster::render::paint_glyph_run` (and its own
+  `paint_text_decoration` sibling) computed a device-space pen/decoration
+  position as the shape's own rotation-aware `quad_px[0]` corner **plus**
+  a purely axis-aligned `(pen_x, baseline_y)` advance in raw device x/y —
+  correct only when the shape carries no rotation. For the 90-degree
+  case, `quad_px[0]` itself lands correctly (it IS one true corner of the
+  rotated quad), but the baseline computation (`origin_y + line_number *
+  ppem`) added a further downward-in-device-y offset that, for this
+  fixture's own geometry, pushed the glyph's own baseline to a negative
+  device y (above the canvas entirely) — silently clipped away by the
+  rasterizer, matching the observed "completely invisible" symptom
+  exactly (not merely "positioned somewhat wrong").
+- **Fix, `crates/xenon-raster/src/backend.rs`**: three new private/
+  `pub(crate)` functions, all reusing the pre-existing `quad_image_
+  transform`'s "3 corners fully determine a parallelogram map" affine
+  technique (already used for the inscribed-ellipse and image-fill cases)
+  rather than inventing a new one:
+  - `glyph_frame_transform(quad)` — derives the shape-local un-rotated
+    pen frame's own implicit width/height directly from `quad`'s own edge
+    lengths (`(trx-tlx).hypot(try-tly)` etc. — rotation preserves length,
+    so this recovers the true un-rotated box size from any rotated quad)
+    and hands that to `quad_image_transform`.
+  - `transform_glyph_path_into_quad(quad, path)` — maps every `MoveTo`/
+    `LineTo`/`QuadTo`/`CurveTo` control point of a glyph outline (built in
+    the local, un-rotated pen frame) onto `quad`'s true device-space
+    parallelogram; exact, not an approximation, since cubic Beziers are
+    affine-invariant (the same reasoning `quad_ellipse_path`'s own doc
+    comment already states for its own affine-mapped oval). `Close`
+    passes through unchanged (no coordinates).
+  - `quad_from_local_rect(quad, rect)` — the same map for a local
+    axis-aligned rect (a decoration's own underline/strike bar), returning
+    a `QuadPath` paintable via the already-existing `fill_quad` — no new
+    trait method needed for decorations at all.
+  - All three return `None` on `glyph_frame_transform`'s own degenerate
+    (zero-width/height quad) case, propagated outward rather than
+    fabricating a plausible-but-meaningless transform (REL-REQ-5).
+- **Fix, `crates/xenon-raster/src/render.rs`**: `paint_glyph_run`/
+  `paint_text_decoration` no longer add `quad_px[0]` directly — every
+  pen/baseline/decoration-rect position is now computed in the shape's
+  own **local**, un-rotated pen-space frame (origin `(0, 0)`, not the
+  shape's device corner), and each glyph outline/decoration rect is
+  mapped through the shape's own quad individually, immediately before
+  painting, via the two new `crate::backend` functions above. An
+  axis-aligned quad (no rotation anywhere in a shape's own ancestor
+  chain — still by far the common case) makes `glyph_frame_transform`
+  degrade to the identity plus a `quad_px[0]` translation, so this is
+  behavior-preserving for every already-shipped non-rotated real-file
+  test in this crate — confirmed directly: `cmp` on `corpus/00_smoke/
+  ascii-text.pptx` rendered before and after this change, byte-identical.
+  `paint_glyph_run`'s/`paint_text_decoration`'s own doc comments rewritten
+  to describe the new local-frame convention in full.
+- **Real pixel evidence via the actual `xenon` CLI**: the same fixture,
+  rotated 90 degrees and, separately, 30 degrees, via
+  `set_shape_transform_and_reserialize` — both renders now show the full
+  pangram correctly rotated WITH the shape (legible letterforms, properly
+  slanted at 30 degrees, reading top-to-bottom at 90 degrees), not
+  axis-aligned ink smeared off-canvas. Visually inspected (not merely
+  decoded/measured).
+- **Six new tests, every one proven genuinely load-bearing by sabotage-
+  then-revert** (the exact old bug — both the `quad_px[0]` addition AND
+  the skipped rotation transform, restored together as the real historical
+  state, not an artificial partial revert):
+  - `xenon-raster::render::tests::
+    glyph_run_paints_inside_its_own_rotated_shapes_true_device_aabb_not_smeared_axis_aligned`
+    — a hand-built wide/short `ResolvedShape` rotated 90 degrees (using
+    the real production `xenon_layout::affine::shape_local_transform`,
+    not a hand-derived matrix), six Ahem glyphs painted through the real
+    `render_scene_png_with_fills_kinds_strokes_widths_styles_scale_
+    background_gradients_and_glyph_runs` entry point; asserts ink lands
+    inside the shape's own true rotated `device_aabb()` and never far
+    outside it along the shape's own un-rotated width axis. Under
+    sabotage: 144 dark pixels smeared far outside the AABB — fails for
+    exactly the documented reason.
+  - Four `xenon-raster::backend::tests` unit tests on the three new
+    functions directly: the identity case (axis-aligned quad reproduces
+    byte-identical output to the untransformed path — this crate's own
+    regression guard for the common case), a genuinely rotated case
+    (a 20x20 box rotated 90 degrees, expected device corners independently
+    re-derived corner-by-corner rather than merely asserted, then a
+    triangle's own painted pixels checked at points that are inside the
+    *rotated* contour but outside the *un-rotated* one), the shared
+    degenerate zero-width-quad case (both functions return `None`), and
+    `quad_from_local_rect`'s own rotated-rect mapping (a local horizontal
+    bar becomes a device-space vertical one under a 90-degree quad).
+  - `xenon-core::edit_e2e::
+    real_file_rotated_shapes_own_text_paints_visible_ink_not_smeared_off_canvas`
+    — the real-file, real-CLI-entry-point proof: rotates `corpus/
+    00_smoke/ascii-text.pptx`'s one shape 90 degrees via the already-
+    proven write primitive, then compares the real, unmodified
+    `render_slide_png_with_theme` output WITH the shape's real authored
+    text against the SAME rotated shape with its text emptied (via the
+    already-proven `set_run_text_and_reserialize` primitive) — isolating
+    exactly the property under test from the already-correct, unrelated
+    outline-rotation behavior (identical in both renders, cancels out of
+    the comparison). Also asserts the majority of the with-text render's
+    own ink falls inside the shape's own true rotated device AABB (a
+    generous margin for font overshoot). Under the real historical-bug
+    sabotage: `with_text=2142 without_text=2142` — the real authored text
+    painted **zero** additional ink over the bare rotated outline, the
+    exact "text vanishes" symptom this run's own initial CLI reproduction
+    showed, now a permanent committed regression guard.
+- **Test counts**, measured the statistic-accuracy-rule-compliant way
+  given a live concurrent instance was active the entire run (see `##
+  In flight` above for the full, unusually eventful account of getting
+  this number safely): a `git stash`-isolated tree containing ONLY this
+  run's own three files, on top of the same `5c46af4` baseline the
+  eighty-ninth run's own entry already measured at 818 passed / 0 failed:
+  **824 passed / 0 failed** (+6, exactly this run's own new tests, no
+  more). `cargo fmt --check` clean on this run's own three files
+  specifically (the only pre-existing fmt issue found and fixed was in
+  this run's own new `edit_e2e.rs` code, an `assert_eq!` line-wrapping
+  nit); `cargo clippy -p xenon-raster --all-targets -- -D warnings`/
+  `cargo clippy -p xenon-core --all-targets -- -D warnings` both clean on
+  this run's own files (one real clippy hit found and fixed in each
+  crate: an `absurd_extreme_comparisons` false-positive-shaped `>= 255`
+  that clippy correctly flagged as always-equivalent-to `== 255` for a
+  `u8`, and a `useless_conversion` `u64::try_from` on an already-`u64`
+  value). `cargo build --workspace`/`cargo fmt --check`/`cargo clippy
+  --workspace --all-targets -- -D warnings` all also re-confirmed clean
+  on the full COMBINED tree (this run's own diff plus the live concurrent
+  instance's own fully-recovered, still-uncommitted BiDi/line-fill work),
+  which came back at **840 passed / 0 failed** together — recorded in
+  `## Status` above with the explicit "not this run's own number" caveat
+  this file's own prior concurrent-tree checks always use.
+- Commit: this run's own commit stages only `crates/xenon-raster/src/
+  {render.rs,backend.rs}`, `crates/xenon-core/tests/edit_e2e.rs`, and
+  this file — `git status` reconfirmed immediately before staging that
+  none of the live concurrent instance's own four files
+  (`crates/xenon-core/src/render.rs`, `crates/xenon-core/tests/
+  render_e2e.rs`, `crates/xenon-layout/src/{bidi.rs,fill.rs}`) were swept
+  in. The pre-existing untracked `crates/xenon-model/examples/
+  validate_pptx.rs` and `tools/gen_synthetic_pptx.ps1` (neither authored
+  by this run) were left exactly as found, not touched, not committed.
 
 ## Done (this iteration, 2026-08-04 ninetieth run — write primitive now
 ## reaches shapes nested inside p:grpSp, at any depth)

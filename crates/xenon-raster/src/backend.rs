@@ -787,6 +787,120 @@ fn quad_image_transform(quad: &QuadPath, width: f32, height: f32) -> Option<Tran
     Some(Transform::from_row(sx, ky, kx, sy, tlx, tly))
 }
 
+/// The affine map from a glyph run's own shape-local, **un-rotated**
+/// pen-space frame — `(0, 0)` at the shape's own un-rotated top-left
+/// corner, `+x` along the shape's own un-rotated width axis, `+y` along
+/// its own un-rotated height axis, both already expressed in device px
+/// at the caller's own render scale, exactly the frame every
+/// `pen_x`/`baseline_y` quantity in [`crate::render::paint_glyph_run`]
+/// already computes in — onto `quad`'s own true, possibly rotated/
+/// flipped device-space parallelogram (RN-REQ-16). This is
+/// [`quad_image_transform`]'s identical "3 corners fully determine a
+/// parallelogram map" technique, with one difference: an image supplies
+/// its own local width/height (a property of the decoded pixel buffer,
+/// unrelated to `quad`'s own size), but a glyph run's local pen-space
+/// frame has no independent size of its own — its implied width/height
+/// **is** the shape's own un-rotated box size, which is recoverable
+/// directly from `quad`'s own edge lengths since rotation preserves
+/// length (`quad`'s `TL`-`TR` edge is exactly the shape's real
+/// un-rotated width in device px, whatever its rotation; likewise
+/// `TL`-`BL` for height). `None` on a degenerate (zero-width or
+/// zero-height) quad, the same "nothing to paint" case
+/// [`quad_image_transform`] already returns `None` for.
+fn glyph_frame_transform(quad: &QuadPath) -> Option<Transform> {
+    let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
+    let width = (trx - tlx).hypot(try_ - tly);
+    let height = (blx - tlx).hypot(bly - tly);
+    quad_image_transform(quad, width, height)
+}
+
+/// Map one point through `transform` — a thin wrapper around
+/// `Transform::map_point`'s own in-place `&mut Point` signature, adapted
+/// to this module's own plain `(f32, f32)` tuple convention so callers
+/// never need to import `tiny_skia::Point` themselves.
+fn map_point(transform: Transform, x: f32, y: f32) -> (f32, f32) {
+    let mut p = Point::from_xy(x, y);
+    transform.map_point(&mut p);
+    (p.x, p.y)
+}
+
+/// [`transform_glyph_path_into_quad`]/[`quad_from_local_rect`]'s shared
+/// degenerate-case posture: `None` propagates outward rather than ever
+/// silently falling back to painting at the wrong (untransformed)
+/// position — RN-REQ-16/REL-REQ-5's "never fabricate a plausible-but-
+/// wrong answer" rule applied to this new rotation-aware text path the
+/// same way every other `quad`-based paint primitive in this module
+/// already applies it.
+///
+/// Map one glyph outline, expressed in [`glyph_frame_transform`]'s own
+/// local pen-space frame (exactly what [`crate::glyph::glyph_path_at`]
+/// produces when a caller passes local pen coordinates — not actual
+/// device coordinates — as its own `origin_x`/`origin_y`), onto `quad`'s
+/// true device-space parallelogram: every `MoveTo`/`LineTo`/`QuadTo`/
+/// `CurveTo` control point is individually remapped (`Close` carries no
+/// coordinates, so it passes through unchanged) — the same "cubic
+/// Beziers are affine-invariant, so mapping control points is exact, not
+/// an approximation" reasoning [`quad_ellipse_path`]'s own doc comment
+/// already states for its own affine-mapped oval. An axis-aligned `quad`
+/// (no rotation anywhere in the shape's own ancestor chain) makes this
+/// mapping the identity-plus-translation `quad_image_transform` itself
+/// degrades to in that case, so this renders byte-identical to the old
+/// direct-device-coordinate scheme whenever nothing is actually rotated.
+pub(crate) fn transform_glyph_path_into_quad(
+    quad: &QuadPath,
+    path: &GlyphPath,
+) -> Option<GlyphPath> {
+    let transform = glyph_frame_transform(quad)?;
+    let commands = path
+        .commands
+        .iter()
+        .map(|cmd| match *cmd {
+            GlyphPathCommand::MoveTo(x, y) => {
+                let (x, y) = map_point(transform, x, y);
+                GlyphPathCommand::MoveTo(x, y)
+            }
+            GlyphPathCommand::LineTo(x, y) => {
+                let (x, y) = map_point(transform, x, y);
+                GlyphPathCommand::LineTo(x, y)
+            }
+            GlyphPathCommand::QuadTo(cx, cy, x, y) => {
+                let (cx, cy) = map_point(transform, cx, cy);
+                let (x, y) = map_point(transform, x, y);
+                GlyphPathCommand::QuadTo(cx, cy, x, y)
+            }
+            GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y) => {
+                let (cx0, cy0) = map_point(transform, cx0, cy0);
+                let (cx1, cy1) = map_point(transform, cx1, cy1);
+                let (x, y) = map_point(transform, x, y);
+                GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y)
+            }
+            GlyphPathCommand::Close => GlyphPathCommand::Close,
+        })
+        .collect();
+    Some(GlyphPath { commands })
+}
+
+/// [`transform_glyph_path_into_quad`]'s rect sibling, for text
+/// decorations (underline/strikethrough, [`crate::render::
+/// paint_text_decoration`]): maps a local-pen-space-frame axis-aligned
+/// rect's own four corners onto `quad`'s true device-space
+/// parallelogram, returning the resulting (generally no-longer-axis-
+/// aligned) quadrilateral — paintable via the existing
+/// [`RasterBackend::fill_quad`], so this needs no new trait method of
+/// its own. `None` propagates [`glyph_frame_transform`]'s own
+/// degenerate case.
+pub(crate) fn quad_from_local_rect(quad: &QuadPath, rect: &RectPath) -> Option<QuadPath> {
+    let transform = glyph_frame_transform(quad)?;
+    Some(QuadPath {
+        corners: [
+            map_point(transform, rect.x, rect.y),
+            map_point(transform, rect.x + rect.w, rect.y),
+            map_point(transform, rect.x + rect.w, rect.y + rect.h),
+            map_point(transform, rect.x, rect.y + rect.h),
+        ],
+    })
+}
+
 /// Build a `tiny_skia` linear-gradient shader for `gradient`, its axis
 /// spanning `quad`'s device-space AABB along `gradient.angle_60000ths`
 /// (App K/spec05.tex: "ang in 60000ths clockwise from 3 o'clock", "the
@@ -1395,6 +1509,165 @@ mod tests {
             px(10, 15),
             [0, 0, 0, 255],
             "a point well inside the triangle's own contour is filled"
+        );
+    }
+
+    /// [`transform_glyph_path_into_quad`]'s regression guard for the
+    /// overwhelmingly common case (no rotation anywhere in a shape's own
+    /// ancestor chain): an axis-aligned `quad` that exactly matches the
+    /// local frame's own box must reproduce byte-identical painted output
+    /// to painting the untransformed path directly — the "identity plus
+    /// zero translation" degenerate case of the general affine map.
+    #[test]
+    fn transform_glyph_path_into_quad_is_the_identity_on_an_axis_aligned_matching_quad() {
+        let triangle = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(0.0, 20.0),
+                GlyphPathCommand::LineTo(20.0, 20.0),
+                GlyphPathCommand::LineTo(10.0, 0.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let axis_aligned_quad = QuadPath {
+            corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)],
+        };
+        let mapped = transform_glyph_path_into_quad(&axis_aligned_quad, &triangle)
+            .expect("an axis-aligned quad is never degenerate");
+
+        let mut direct = TinySkiaBackend::default();
+        direct.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        direct.fill_glyph_path(&triangle, Rgba8::BLACK, None);
+        let direct_buf = direct.end().expect("end ok");
+
+        let mut via_quad = TinySkiaBackend::default();
+        via_quad.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        via_quad.fill_glyph_path(&mapped, Rgba8::BLACK, None);
+        let via_quad_buf = via_quad.end().expect("end ok");
+
+        assert_eq!(
+            direct_buf.pixels, via_quad_buf.pixels,
+            "an axis-aligned quad must paint byte-identically to the untransformed path"
+        );
+    }
+
+    /// The discriminating property for [`transform_glyph_path_into_quad`]:
+    /// a genuinely rotated `quad` (a 20x20 box rotated 90 degrees
+    /// clockwise about its own center — hand-derived via the exact
+    /// [`shape_local_transform`]-shape rotation formula this crate's own
+    /// `render.rs` doc comment cites, then independently re-derived here
+    /// by direct corner-by-corner substitution, not merely asserted) must
+    /// paint the same triangle *rotated with it*, not left in its own
+    /// un-rotated device position — RN-REQ-16 extended to glyph outlines,
+    /// the exact gap this run closes.
+    #[test]
+    fn transform_glyph_path_into_quad_rotates_the_outline_with_a_rotated_quad() {
+        let triangle = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(0.0, 20.0),  // local bottom-left
+                GlyphPathCommand::LineTo(20.0, 20.0), // local bottom-right
+                GlyphPathCommand::LineTo(10.0, 0.0),  // local top-middle
+                GlyphPathCommand::Close,
+            ],
+        };
+        // A 20x20 box rotated 90 degrees clockwise about its own center
+        // (10, 10): local (0,0)/(20,0)/(0,20)/(20,20) map to device
+        // (20,0)/(20,20)/(0,0)/(0,20) respectively (hand-derived: local
+        // top-left's own vector from center, (-10,-10), rotates to
+        // (10,-10), landing at device (20,0); the other three corners
+        // follow the same 90-degree turn) — reordered to this crate's own
+        // perimeter convention [TL, TR, BR, BL], matching exactly how
+        // `xenon-raster::scene` reorders `ResolvedShape::device_corners`'
+        // raw `[TL, TR, BL, BR]` output.
+        let rotated_quad = QuadPath {
+            corners: [(20.0, 0.0), (20.0, 20.0), (0.0, 20.0), (0.0, 0.0)],
+        };
+        let mapped = transform_glyph_path_into_quad(&rotated_quad, &triangle)
+            .expect("a genuinely rotated, non-degenerate quad");
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_glyph_path(&mapped, Rgba8::BLACK, None);
+        let buf = backend.end().expect("end ok");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+        // The rotated triangle's own three vertices are device (0,0),
+        // (0,20), (20,10) -- see this test's own doc comment for the
+        // corner-by-corner derivation. (15, 2) sits well outside that
+        // rotated triangle (the same point the *un-rotated* triangle's
+        // own sibling test would have found *inside* — the exact
+        // discriminating property), while (5, 10) sits well inside it.
+        assert_eq!(
+            px(15, 2),
+            [255, 255, 255, 255],
+            "a point outside the *rotated* triangle's own true contour must stay unpainted"
+        );
+        assert_eq!(
+            px(5, 10),
+            [0, 0, 0, 255],
+            "a point well inside the rotated triangle's own true contour must be filled"
+        );
+    }
+
+    /// [`transform_glyph_path_into_quad`]/[`quad_from_local_rect`] share
+    /// [`glyph_frame_transform`]'s own degenerate-case guard: a
+    /// zero-width quad (all four corners collapsed onto one vertical
+    /// line) has no real local frame to map from, and both functions must
+    /// report that honestly as `None` rather than fabricate a plausible-
+    /// looking but meaningless transform (REL-REQ-5).
+    #[test]
+    fn transform_glyph_path_into_quad_and_quad_from_local_rect_are_none_on_a_zero_width_quad() {
+        let degenerate = QuadPath {
+            corners: [(5.0, 0.0), (5.0, 0.0), (5.0, 20.0), (5.0, 20.0)],
+        };
+        let triangle = GlyphPath {
+            commands: vec![GlyphPathCommand::MoveTo(0.0, 0.0), GlyphPathCommand::Close],
+        };
+        assert_eq!(transform_glyph_path_into_quad(&degenerate, &triangle), None);
+        let rect = RectPath {
+            x: 0.0,
+            y: 0.0,
+            w: 5.0,
+            h: 5.0,
+        };
+        assert_eq!(quad_from_local_rect(&degenerate, &rect), None);
+    }
+
+    /// [`quad_from_local_rect`]'s own rotated-mapping proof, the rect
+    /// sibling of [`transform_glyph_path_into_quad_rotates_the_outline_with_a_rotated_quad`]:
+    /// a local axis-aligned rect (a decoration's own underline/strike
+    /// bar) maps onto the same 90-degree-rotated quad as a genuinely
+    /// rotated quadrilateral, not an axis-aligned rect in its own
+    /// un-rotated device position.
+    #[test]
+    fn quad_from_local_rect_rotates_the_rect_with_a_rotated_quad() {
+        let rotated_quad = QuadPath {
+            corners: [(20.0, 0.0), (20.0, 20.0), (0.0, 20.0), (0.0, 0.0)],
+        };
+        // A thin horizontal bar along the local frame's own bottom edge
+        // (y in [18, 20], the whole local width) -- an underline's own
+        // typical local-space shape.
+        let local_bar = RectPath {
+            x: 0.0,
+            y: 18.0,
+            w: 20.0,
+            h: 2.0,
+        };
+        let mapped = quad_from_local_rect(&rotated_quad, &local_bar)
+            .expect("a genuinely rotated, non-degenerate quad");
+        // Using this test's own sibling's already-verified per-corner
+        // rotation formula: local (0,18)->device (2,0), (20,18)->device
+        // (2,20), (20,20)->device (0,20), (0,20)->device (0,0) -- a
+        // thin *vertical* bar along the device frame's own left edge,
+        // not a horizontal one in its own old un-rotated position.
+        assert_eq!(
+            mapped.corners,
+            [(2.0, 0.0), (2.0, 20.0), (0.0, 20.0), (0.0, 0.0)]
         );
     }
 

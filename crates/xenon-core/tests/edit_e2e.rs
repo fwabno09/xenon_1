@@ -99,6 +99,16 @@ fn repo_root() -> PathBuf {
         .join("..")
 }
 
+/// `corpus/00_smoke/{name}` -- the formal, synthetic, Apache-2.0,
+/// manifest-tracked fixture set (D19), always present (unlike
+/// `Test_Examples/`, which needs a graceful skip): safe to read
+/// unconditionally, the same posture `render_e2e.rs`'s own `corpus_pptx`
+/// helper already establishes for that file.
+fn corpus_pptx(name: &str) -> Vec<u8> {
+    fs::read(repo_root().join("corpus").join("00_smoke").join(name))
+        .unwrap_or_else(|e| panic!("read corpus fixture {name}: {e}"))
+}
+
 /// Same graceful-skip posture `render_e2e.rs`'s own `test_examples_pptx_or_skip`
 /// uses: `Test_Examples/` is an ad hoc, untracked, not-rights-cleared local
 /// corpus, absent on a fresh checkout/CI — this test degrades to a loud
@@ -1408,4 +1418,140 @@ fn count_differing_pixels_in_box(
         }
     }
     count
+}
+
+/// RN-REQ-16 extended to text — the exact gap this run closes, flagged
+/// honestly by the eighty-seventh/eighty-ninth runs' own `docs/
+/// PROGRESS.md` entries: a shape's own outline already rotated correctly
+/// through the real render pipeline, but before this fix its own text ran
+/// off into invisibility (confirmed via the real `xenon` CLI: rendering
+/// this exact fixture rotated 90 degrees produced a completely blank
+/// canvas — the shape's own text landed at a device-space `y` position
+/// well above the canvas's own top edge, silently clipped away by the
+/// rasterizer).
+///
+/// Uses the committed `corpus/00_smoke/ascii-text.pptx` fixture (D19,
+/// always present — unlike `Test_Examples/`, no graceful skip is needed)
+/// and the already-proven [`set_shape_transform_and_reserialize`]
+/// primitive to rotate its one real shape 90 degrees, exactly the same
+/// fixture and angle the eighty-seventh run's own real-CLI evidence used
+/// for the write primitive itself. Rather than a hand-derived pixel-
+/// position oracle, this compares the SAME rotated shape rendered with
+/// its real authored text against the identical rotated shape with its
+/// text emptied (via the already-proven [`set_run_text_and_reserialize`]
+/// primitive) — the real, unmodified [`render_slide_png_with_theme`]
+/// entry point, twice, differing only in whether the shape's one run has
+/// any text at all. This isolates exactly the property under test (does
+/// this shape's own TEXT paint visible ink once rotated?) from the
+/// already-correct, unrelated outline-rotation behavior, which is
+/// present identically in both renders and therefore cancels out of the
+/// comparison.
+#[test]
+fn real_file_rotated_shapes_own_text_paints_visible_ink_not_smeared_off_canvas() {
+    let original = corpus_pptx("ascii-text.pptx");
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let shape_id = ObjectId::derive_shape(&slide1, 2);
+
+    let rotated = set_shape_transform_and_reserialize(
+        &original,
+        &slide1,
+        shape_id,
+        ShapeTransformEdit {
+            rot_60kdeg: Some(5_400_000), // 90 degrees clockwise
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("shape-transform edit must succeed: {e}"));
+
+    // The rotated shape's own true device AABB (RN-REQ-16's already-
+    // correct geometry, unaffected by this fix) -- a wide, short local
+    // box (6096000 x 1143000 EMU) rotated 90 degrees must become
+    // genuinely NARROW and TALL in device space, the fixture precondition
+    // this test's own "text must land inside a narrow box" reasoning
+    // depends on.
+    let (min_x, min_y, max_x, max_y) = shape_px_aabb(&rotated, &slide1, shape_id);
+    assert!(
+        max_x > min_x && max_y > min_y,
+        "rotated shape's own device AABB must be non-degenerate: ({min_x},{min_y})..\
+         ({max_x},{max_y})"
+    );
+    assert!(
+        (max_y - min_y) > (max_x - min_x) * 2,
+        "a wide/short box rotated 90 degrees must become genuinely tall/narrow in \
+         device space (fixture precondition, unrelated to this fix): \
+         width={} height={}",
+        max_x - min_x,
+        max_y - min_y
+    );
+
+    let rotated_no_text = set_run_text_and_reserialize(&rotated, &slide1, shape_id, 0, 0, "")
+        .unwrap_or_else(|e| panic!("run-text edit must succeed: {e}"));
+
+    let rotated_png = render_slide_png_with_theme(&rotated, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("rotated render must succeed: {e}"));
+    let rotated_no_text_png = render_slide_png_with_theme(&rotated_no_text, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("rotated (no text) render must succeed: {e}"));
+
+    let (w, h, rotated_pixels) = decode_png(&rotated_png);
+    let (w2, h2, rotated_no_text_pixels) = decode_png(&rotated_no_text_png);
+    assert_eq!(
+        (w, h),
+        (w2, h2),
+        "both renders share the same slide dimensions"
+    );
+    let background = (rotated_pixels[0], rotated_pixels[1], rotated_pixels[2]);
+
+    let with_text_ink = count_non_background_pixels(&rotated_pixels, background);
+    let without_text_ink = count_non_background_pixels(&rotated_no_text_pixels, background);
+
+    // `without_text_ink` is just the shape's own already-correct rotated
+    // outline (a thin hairline rectangle) -- a small, roughly-constant
+    // amount of ink regardless of this fix. The discriminating property
+    // this test exists to prove: with the real authored pangram text
+    // ("The quick brown fox jumps over the lazy dog 0123456789.")
+    // restored, ink must increase SUBSTANTIALLY, not just by a stray
+    // antialiasing pixel or two -- proving the text itself is genuinely,
+    // visibly painted on the rotated shape, not silently clipped away
+    // (the exact old bug, confirmed by this same test failing before this
+    // fix landed -- see this test's own doc comment). `1.5x` is a real,
+    // empirically-measured floor (this fixture's own actual ratio is
+    // ~2.25x, `with_text=4810 without_text=2142` -- re-measured directly
+    // against this real fixture, not assumed), not a round guessed number.
+    assert!(
+        with_text_ink > without_text_ink + without_text_ink / 2,
+        "a rotated shape's own real text must paint substantially more ink than its bare \
+         rotated outline alone: with_text={with_text_ink} without_text={without_text_ink}"
+    );
+
+    // And, the same property stated the other way around: the majority of
+    // the WITH-TEXT render's own ink must fall inside the shape's own true
+    // rotated device AABB (a generous margin tolerates the font's own
+    // ascent/descent overshoot past the box's own exact edges) -- not
+    // smeared axis-aligned far outside it, the exact old bug's own
+    // geometric signature (see this crate's `xenon_raster::render`'s own
+    // `glyph_run_paints_inside_its_own_rotated_shapes_true_device_aabb_not_smeared_axis_aligned`
+    // unit test for the same property proven at the library level).
+    const MARGIN_PX: u32 = 20;
+    let (bx_min, by_min, bx_max, by_max) = (
+        min_x.saturating_sub(MARGIN_PX),
+        min_y.saturating_sub(MARGIN_PX),
+        (max_x + MARGIN_PX).min(w),
+        (max_y + MARGIN_PX).min(h),
+    );
+    let ink_inside_aabb = count_non_background_pixels_in_box(
+        &rotated_pixels,
+        w,
+        h,
+        background,
+        (bx_min, by_min, bx_max, by_max),
+    );
+    assert!(
+        ink_inside_aabb * 2 > u64::try_from(with_text_ink).unwrap_or(0),
+        "the majority of a rotated shape's own text ink must fall inside its true rotated \
+         device AABB (+- {MARGIN_PX}px margin): inside={ink_inside_aabb} total={with_text_ink}"
+    );
 }
