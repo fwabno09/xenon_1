@@ -50,14 +50,34 @@
 //! itself, not specific to this slice, and out of scope to fix here. Every
 //! test this slice ships avoids exercising that combination; a general
 //! writer would need to close it.
+//!
+//! **This module's second, SHAPE-level edit kind** (as of this slice):
+//! given a [`LiftedPart`] mutated instead via
+//! [`crate::tree::Xfrm::set_off`]/[`crate::tree::Xfrm::set_ext`] (reached
+//! through [`crate::tree::SpPr::xfrm_or_insert`]), rebuild the same way —
+//! every sibling not on the edit path wrapped verbatim, the one shape on
+//! the path recursed one level deeper into its own `p:spPr`/`a:xfrm`
+//! (never into its `p:txBody` — a shape-transform edit and a run-style
+//! edit are always two different edit kinds, never combined in one call,
+//! see [`EditKind`]'s own doc comment). `a:off`/`a:ext` are BOTH `a:xfrm`'s
+//! own *child elements* (schema-ordered, exactly like `a:solidFill` under
+//! `a:rPr`), so this new path reuses [`wrap_element`]'s content-only
+//! splice mechanism throughout — this round never touches `a:xfrm`'s own
+//! `rot`/`flipH`/`flipV` *attributes* at all (deferred scope, see
+//! [`crate::edit::ShapeTransformEdit`]'s own doc comment), so there is no
+//! shape-level counterpart to [`build_run_props_start_tag`]'s start-tag
+//! rewrite needed here. See [`emit_sp_pr`]/[`emit_xfrm`]'s own doc
+//! comments for the descent this new path takes: `emit_shape` ->
+//! `emit_sp_pr` (mirrors `emit_run`'s own shape) -> `emit_xfrm` (mirrors
+//! `emit_run_props`'s own shape).
 
 use xenon_xml::emit::{emit_children, RawTypedChild, UnknownBag};
 use xenon_xml::rawtree::{RawKind, RawTree, Span};
 
 use crate::object_id::ObjectId;
 use crate::tree::{
-    ChildRef, ColorValue, LiftedPart, Paragraph, Run, RunProps, ShapeNode, ShapeTree, TextBody,
-    UnderlineKind,
+    ChildRef, ColorValue, LiftedPart, Paragraph, Run, RunProps, ShapeNode, ShapeTree, SpPr,
+    TextBody, UnderlineKind, Xfrm,
 };
 
 /// What (if anything) one edit did to a run's `RunProps::color` --
@@ -85,6 +105,106 @@ pub enum ColorEdit {
         /// The prior `a:solidFill`'s own captured ordinal among `a:rPr`'s
         /// typed children.
         ordinal: u32,
+    },
+}
+
+/// What (if anything) one edit did to one of `a:xfrm`'s own `a:off`/`a:ext`
+/// children — the exact same three-variant shape [`ColorEdit`] already
+/// established for `RunProps::color` (untouched / freshly inserted /
+/// replacing a known prior ordinal), needed independently for `a:off` and
+/// `a:ext` since [`crate::edit::ShapeTransformEdit`] lets a caller set
+/// either one alone, or both, in the same call.
+///
+/// Kept as its own, separately named enum rather than reusing [`ColorEdit`]
+/// directly: the two enums' variants are structurally identical, but
+/// [`ColorEdit`]'s own name and doc comment are color-specific, and
+/// [`emit_run_props`]'s already-tested logic reads cleanest against a
+/// color-named type — renaming it into a shared, generic name would touch
+/// that already-working, already-tested path for no real reduction in
+/// complexity (this module would still need two independently-tracked
+/// values of the shared type, one per xfrm child, exactly as many call
+/// sites as the two-enum version costs). A fresh, identically-shaped enum
+/// costs one small duplicated definition and keeps every existing
+/// color-path call site, test, and doc comment untouched — the safer
+/// choice for a slice whose own hard requirement is "keep
+/// `set_run_style_and_reserialize`'s own existing behavior and tests
+/// completely unaffected."
+#[derive(Debug, Clone, Copy)]
+pub enum XfrmChildEdit {
+    /// This edit did not touch this child at all -- it is exactly whatever
+    /// it was before the edit (`None`, or a pre-existing
+    /// [`crate::tree::PointEl`]/[`crate::tree::SizeEl`] untouched by this
+    /// call).
+    Untouched,
+    /// This edit set a fresh value; the child was `None` before.
+    Inserted,
+    /// This edit replaced an already-authored child; carries that prior
+    /// child's own captured ordinal (same meaning [`ColorEdit::Replaced`]'s
+    /// own doc comment already gives its own `ordinal`).
+    Replaced {
+        /// The prior `a:off`/`a:ext`'s own captured ordinal among
+        /// `a:xfrm`'s typed children.
+        ordinal: u32,
+    },
+}
+
+/// Bundles both `a:xfrm` children's own edit signals plus `a:xfrm` itself's
+/// own pre-edit state, threaded from
+/// [`crate::edit::set_shape_transform_and_reserialize`] (which captures
+/// all of this BEFORE mutating, the same "snapshot prior state before
+/// mutating" pattern that module's own `set_run_color_and_reserialize`
+/// already uses for [`ColorEdit`]) down to [`emit_sp_pr`]/[`emit_xfrm`].
+#[derive(Debug, Clone, Copy)]
+pub struct XfrmEdit {
+    /// The edit signal for `a:off`.
+    pub off: XfrmChildEdit,
+    /// The edit signal for `a:ext`.
+    pub ext: XfrmChildEdit,
+    /// `Some(prior xfrm's own captured ordinal)` when `a:xfrm` itself
+    /// already existed on this shape's `p:spPr` before this edit (rebuild
+    /// in place at that slot, reusing its own original start/end tag bytes
+    /// verbatim — this round never touches `a:xfrm`'s own attributes, see
+    /// this module's own doc comment); `None` when `a:xfrm` itself is
+    /// being freshly inserted into `p:spPr`'s own content (no prior
+    /// ordinal to preserve, and no original tag bytes to reuse either —
+    /// the same `ColorEdit::Inserted`-style "ordinal: None" posture,
+    /// generalized here to the parent `a:xfrm` element itself, one level
+    /// up from where [`ColorEdit`] applies it to `a:solidFill`).
+    pub xfrm_ordinal: Option<u32>,
+}
+
+/// Which of this module's two edit kinds a single [`emit_edited_part`] call
+/// is performing — run-style (`RunStyleEdit`'s own splice, unchanged from
+/// before this slice) or shape-transform (this slice's new `a:xfrm`
+/// splice). Exactly one variant is active per call, mirroring `edit.rs`'s
+/// own two separate top-level orchestrators
+/// ([`crate::edit::set_run_style_and_reserialize`] /
+/// [`crate::edit::set_shape_transform_and_reserialize`]), each of which
+/// only ever knows how to build the one variant it needs — never a single
+/// struct carrying both edit kinds' fields side by side as unused
+/// `Option`s, which would let a caller accidentally populate (or a future
+/// maintainer accidentally read) the wrong kind's fields for a given call.
+#[derive(Debug, Clone, Copy)]
+pub enum EditKind {
+    /// Edit one run's own `a:rPr` — `paragraph_index`/`run_index` identify
+    /// it within the target shape (unchanged meaning from every version of
+    /// this module before this slice); `color_edit` says whether/how this
+    /// touched `RunProps::color` (see [`ColorEdit`]'s own doc comment).
+    RunStyle {
+        /// The target paragraph's index within the shape's `p:txBody`.
+        paragraph_index: u32,
+        /// The target run's index within that paragraph.
+        run_index: u32,
+        /// Whether/how this edit touched `RunProps::color`.
+        color_edit: ColorEdit,
+    },
+    /// Edit one shape's own `p:spPr/a:xfrm` — `xfrm_edit` says whether/how
+    /// this touched `a:off`/`a:ext`, and whether `a:xfrm` itself was
+    /// pre-existing or freshly inserted (see [`XfrmEdit`]'s own doc
+    /// comment).
+    ShapeTransform {
+        /// The `a:xfrm`-level edit signal.
+        xfrm_edit: XfrmEdit,
     },
 }
 
@@ -575,38 +695,222 @@ fn emit_txbody(
     ))
 }
 
+/// `a:xfrm` (the leaf, mirroring [`emit_run_props`]'s own shape): rebuild
+/// its own CONTENT (`a:off`/`a:ext`, each independently untouched-verbatim/
+/// inserted/replaced per `xfrm_edit`; `a:chOff`/`a:chExt`, always
+/// untouched-verbatim when present — see below) and, only when `a:xfrm`
+/// itself is being freshly inserted, its own START/END tags too.
+///
+/// This round never edits `a:xfrm`'s own `rot`/`flipH`/`flipV`
+/// *attributes* (module doc comment; [`crate::edit::ShapeTransformEdit`]'s
+/// own scope statement) — so, unlike [`build_run_props_start_tag`], which
+/// always rebuilds `a:rPr`'s own start tag around potentially-mutated
+/// `sz`/`b`/`i`/`u`, this function never needs to touch `a:xfrm`'s own
+/// attributes at all. When `a:xfrm` already existed
+/// (`xfrm_edit.xfrm_ordinal` is `Some`, so `xfrm.at.node` is a genuine
+/// node index into `tree` — see [`XfrmEdit::xfrm_ordinal`]'s own doc
+/// comment), this function is simply [`wrap_element`] applied to that
+/// node: `a:xfrm`'s original start/end tag bytes (rot/flipH/flipV and any
+/// unknown attributes included) are reused byte-for-byte, unconditionally
+/// — no rebuild mechanism is needed at all, the same shape
+/// [`wrap_element`]'s own doc comment already establishes for the
+/// color-only feature's `a:rPr` case. When `a:xfrm` is being freshly
+/// inserted (`xfrm_edit.xfrm_ordinal` is `None` — `xfrm.at.node` is
+/// **not** a real `a:xfrm` node in this case, see
+/// [`crate::tree::SpPr::xfrm_or_insert`]'s own doc comment for why, so
+/// this function must not query `tree` for it), a bare `<a:xfrm>` open tag
+/// and matching `</a:xfrm>` close tag are synthesized directly — correct,
+/// not a lossy simplification: a freshly-synthesized [`Xfrm`] always has
+/// `rot_60kdeg: 0`/`flip_h: false`/`flip_v: false`
+/// ([`crate::tree::SpPr::xfrm_or_insert`]'s own contract), which are
+/// exactly ECMA's own stated default values for those three attributes —
+/// omitting them is equivalent to authoring them at their default, not a
+/// different, lossy value. Content is never empty on this path (at least
+/// one of `a:off`/`a:ext` is always being inserted/replaced — an
+/// all-`Untouched` edit is rejected up front by
+/// [`crate::edit::ShapeTransformEdit::is_empty`] before this function is
+/// ever reached), so there is no self-closing-tag case to handle here
+/// unlike [`wrap_run_props`]'s own `a:rPr` case.
+///
+/// `a:chOff`/`a:chExt` (group-child-space) are never touched by this
+/// slice — out of scope, module doc comment — but [`Xfrm`] types them
+/// generically regardless of whether the source `a:xfrm` sits under
+/// `p:spPr` or `p:grpSpPr` ([`crate::lift::lift_part`]'s own `build_xfrm`
+/// does not distinguish the two contexts). Real ECMA-376 `p:spPr/a:xfrm`
+/// (`CT_Transform2D`, this function's own only real-world input — see this
+/// module's own scope statement, `p:sp`/`p:cxnSp` only, never `p:grpSp`)
+/// has no `chOff`/`chExt` at all (only `CT_GroupTransform2D`, `p:grpSpPr`'s
+/// own xfrm type, does), so this is a defensive path for malformed/
+/// adversarial input, not an expected real-world case — but when present,
+/// they are preserved verbatim, unconditionally, so this splice never
+/// silently drops them (the same REL-REQ-5-motivated defensive posture
+/// [`crate::edit::EditError::ShapeHasNoSpPr`] takes for its own
+/// adversarial-input case).
+fn emit_xfrm(tree: &RawTree, xfrm: &Xfrm, xfrm_edit: XfrmEdit) -> Option<Vec<u8>> {
+    let mut items: Vec<RawTypedChild> = Vec::with_capacity(4);
+
+    match xfrm_edit.off {
+        XfrmChildEdit::Untouched => {
+            if let Some(off) = &xfrm.off {
+                items.push(raw_typed(tree, off.at));
+            }
+        }
+        XfrmChildEdit::Inserted | XfrmChildEdit::Replaced { .. } => {
+            // Xfrm::set_off is infallible and always leaves Xfrm::off
+            // Some(..) once called -- Inserted/Replaced both mean this
+            // edit called it. A None here would mean this XfrmEdit was
+            // built against a different (unmutated) Xfrm than the one
+            // handed to this call -- a caller-invariant violation,
+            // degraded rather than panicked (REL-REQ-5), same posture
+            // emit_run_props's own ColorEdit branch already takes for
+            // props.color.
+            let off = xfrm.off.as_ref()?;
+            let ordinal = match xfrm_edit.off {
+                XfrmChildEdit::Replaced { ordinal } => Some(ordinal),
+                _ => None,
+            };
+            items.push(RawTypedChild {
+                ordinal,
+                bytes: format!(r#"<a:off x="{}" y="{}"/>"#, off.x, off.y).into_bytes(),
+            });
+        }
+    }
+
+    match xfrm_edit.ext {
+        XfrmChildEdit::Untouched => {
+            if let Some(ext) = &xfrm.ext {
+                items.push(raw_typed(tree, ext.at));
+            }
+        }
+        XfrmChildEdit::Inserted | XfrmChildEdit::Replaced { .. } => {
+            // Same reasoning as the a:off arm above, for Xfrm::set_ext.
+            let ext = xfrm.ext.as_ref()?;
+            let ordinal = match xfrm_edit.ext {
+                XfrmChildEdit::Replaced { ordinal } => Some(ordinal),
+                _ => None,
+            };
+            items.push(RawTypedChild {
+                ordinal,
+                bytes: format!(r#"<a:ext cx="{}" cy="{}"/>"#, ext.cx, ext.cy).into_bytes(),
+            });
+        }
+    }
+
+    // a:chOff/a:chExt -- see this function's own doc comment above.
+    if let Some(ch_off) = &xfrm.ch_off {
+        items.push(raw_typed(tree, ch_off.at));
+    }
+    if let Some(ch_ext) = &xfrm.ch_ext {
+        items.push(raw_typed(tree, ch_ext.at));
+    }
+
+    // a:off precedes a:ext precedes a:chOff precedes a:chExt in ECMA's own
+    // CT_Transform2D/CT_GroupTransform2D child order; sorting by captured
+    // ordinal (Some) reproduces that for every untouched/replaced child,
+    // and `emit_children`'s own array-order fallback for freshly-inserted
+    // (ordinal: None) items means the push order above already puts a
+    // fresh a:off before a fresh a:ext when both are inserted together --
+    // this sort is a no-op in that specific case, not load-bearing for it.
+    items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
+    let content = merged_content(&items, &xfrm.unknown);
+
+    Some(match xfrm_edit.xfrm_ordinal {
+        Some(_) => wrap_element(tree, xfrm.at.node, &content),
+        None => {
+            let mut out = Vec::with_capacity(content.len() + "<a:xfrm></a:xfrm>".len());
+            out.extend_from_slice(b"<a:xfrm>");
+            out.extend_from_slice(&content);
+            out.extend_from_slice(b"</a:xfrm>");
+            out
+        }
+    })
+}
+
+/// `p:spPr` (mirrors [`emit_run`]'s own shape one level up): `a:xfrm`
+/// recursed via [`emit_xfrm`] — [`SpPr`]'s own *only* typed child; every
+/// other child of `p:spPr` (`a:prstGeom`, fill/line choices, effects, …)
+/// is not in the P0 typed subset at all (see [`SpPr`]'s own doc comment)
+/// and always stays in [`SpPr::unknown`], merged back in at its own
+/// recorded anchor exactly as it always was.
+///
+/// `None` only if `sp_pr.xfrm` is somehow still absent here — unreachable
+/// in practice, since [`crate::edit::set_shape_transform_and_reserialize`]
+/// always calls [`crate::tree::SpPr::xfrm_or_insert`] before ever
+/// constructing an [`XfrmEdit`] to hand to this module, but this function
+/// stays total (REL-REQ-5) rather than assuming that invariant with an
+/// `unwrap`/panic.
+fn emit_sp_pr(tree: &RawTree, sp_pr: &SpPr, xfrm_edit: XfrmEdit) -> Option<Vec<u8>> {
+    let xfrm = sp_pr.xfrm.as_ref()?;
+    let xfrm_bytes = emit_xfrm(tree, xfrm, xfrm_edit)?;
+    let items = [RawTypedChild {
+        ordinal: xfrm_edit.xfrm_ordinal,
+        bytes: xfrm_bytes,
+    }];
+    Some(wrap_element(
+        tree,
+        sp_pr.at.node,
+        &merged_content(&items, &sp_pr.unknown),
+    ))
+}
+
 /// `p:sp` / `p:cxnSp` (both [`ShapeNode`] variants wrap [`crate::tree::Shape`]):
-/// `p:spPr` (verbatim, if present) plus `p:txBody` (recursed). `None` when
-/// `node` is not a `Shape`/`Connector` variant at all (a `p:pic`/`p:grpSp`/
-/// `p:graphicFrame` has no `p:txBody`, so no run identity can resolve
-/// inside one — see this module's own doc comment: nested-group shapes are
-/// out of this first slice's scope, same posture) or has no `p:txBody`.
-fn emit_shape(
-    tree: &RawTree,
-    node: &ShapeNode,
-    paragraph_index: u32,
-    run_index: u32,
-    color_edit: ColorEdit,
-) -> Option<Vec<u8>> {
+/// exactly one of `p:spPr`/`p:txBody` recursed and the other verbatim, per
+/// `edit_kind` — a [`EditKind::RunStyle`] edit recurses into `p:txBody`
+/// (via [`emit_txbody`]) and copies `p:spPr` verbatim, unchanged from
+/// every version of this module before this slice; a
+/// [`EditKind::ShapeTransform`] edit recurses into `p:spPr` (via
+/// [`emit_sp_pr`], this slice's new path) and copies `p:txBody` verbatim
+/// instead — the two edit kinds never both recurse in the same call (see
+/// [`EditKind`]'s own doc comment). `None` when `node` is not a `Shape`/
+/// `Connector` variant at all (a `p:pic`/`p:grpSp`/`p:graphicFrame` has no
+/// `p:txBody`, so no run identity can resolve inside one, and this
+/// module's own scope excludes all three from the shape-transform path
+/// too — see this module's own doc comment) or, for a `RunStyle` edit,
+/// has no `p:txBody`.
+fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<Vec<u8>> {
     let shape = match node {
         ShapeNode::Shape(s) | ShapeNode::Connector(s) => s,
         ShapeNode::Picture(_) | ShapeNode::Group(_) | ShapeNode::GraphicFrame(_) => return None,
     };
-    let mut items = Vec::with_capacity(2);
-    if let Some(sp_pr) = &shape.sp_pr {
-        items.push(raw_typed(tree, sp_pr.at));
+    match edit_kind {
+        EditKind::RunStyle {
+            paragraph_index,
+            run_index,
+            color_edit,
+        } => {
+            let mut items = Vec::with_capacity(2);
+            if let Some(sp_pr) = &shape.sp_pr {
+                items.push(raw_typed(tree, sp_pr.at));
+            }
+            let body = shape.body.as_ref()?;
+            let body_bytes = emit_txbody(tree, body, paragraph_index, run_index, color_edit)?;
+            items.push(RawTypedChild {
+                ordinal: Some(body.at.ordinal),
+                bytes: body_bytes,
+            });
+            Some(wrap_element(
+                tree,
+                shape.at.node,
+                &merged_content(&items, &shape.unknown),
+            ))
+        }
+        EditKind::ShapeTransform { xfrm_edit } => {
+            let sp_pr = shape.sp_pr.as_ref()?;
+            let sp_pr_bytes = emit_sp_pr(tree, sp_pr, xfrm_edit)?;
+            let mut items = vec![RawTypedChild {
+                ordinal: Some(sp_pr.at.ordinal),
+                bytes: sp_pr_bytes,
+            }];
+            if let Some(body) = &shape.body {
+                items.push(raw_typed(tree, body.at));
+            }
+            Some(wrap_element(
+                tree,
+                shape.at.node,
+                &merged_content(&items, &shape.unknown),
+            ))
+        }
     }
-    let body = shape.body.as_ref()?;
-    let body_bytes = emit_txbody(tree, body, paragraph_index, run_index, color_edit)?;
-    items.push(RawTypedChild {
-        ordinal: Some(body.at.ordinal),
-        bytes: body_bytes,
-    });
-    Some(wrap_element(
-        tree,
-        shape.at.node,
-        &merged_content(&items, &shape.unknown),
-    ))
 }
 
 /// `p:spTree`: every top-level shape, the target shape recursed and every
@@ -617,16 +921,14 @@ fn emit_sp_tree(
     tree: &RawTree,
     shape_tree: &ShapeTree,
     shape_id: ObjectId,
-    paragraph_index: u32,
-    run_index: u32,
-    color_edit: ColorEdit,
+    edit_kind: EditKind,
 ) -> Option<Vec<u8>> {
     let mut items = Vec::with_capacity(shape_tree.shapes.len());
     let mut found = false;
     for node in &shape_tree.shapes {
         let at = node.at();
         if !found && node.id() == shape_id {
-            let bytes = emit_shape(tree, node, paragraph_index, run_index, color_edit)?;
+            let bytes = emit_shape(tree, node, edit_kind)?;
             found = true;
             items.push(RawTypedChild {
                 ordinal: Some(at.ordinal),
@@ -647,42 +949,40 @@ fn emit_sp_tree(
 }
 
 /// Rebuild a whole part's bytes (root start tag through root end tag)
-/// around one already-mutated run's `a:rPr`, per this module's own doc
+/// around one already-mutated edit target, per this module's own doc
 /// comment. `lifted` must be the [`LiftedPart`] `lift_part` produced from
 /// `tree` itself (same `RawTree`, mutated in place afterward) — a
 /// mismatched pair degrades to `None` rather than emitting bytes that
 /// don't actually correspond to `tree`'s spans.
 ///
+/// `edit_kind` says which of this module's two edit kinds this call is
+/// performing and carries that kind's own identity/edit-signal fields —
+/// see [`EditKind`]'s own doc comment. For [`EditKind::RunStyle`],
 /// `color_edit` says whether/how this mutation touched `RunProps::color`
-/// — see [`ColorEdit`]'s own doc comment. Callers get this fact from
+/// (see [`ColorEdit`]'s own doc comment); callers get this fact from
 /// inspecting the *pre-mutation* `RunProps::color`, not from anything this
 /// module recomputes (it only ever sees the already-mutated tree). Any
 /// bold/italic/underline change is read straight back out of the
 /// already-mutated `RunProps` itself ([`build_run_props_start_tag`] needs
 /// no equivalent out-of-band signal for those three — see that function's
-/// own doc comment for why).
+/// own doc comment for why). For [`EditKind::ShapeTransform`], `xfrm_edit`
+/// carries the equivalent pre-mutation snapshot for `a:off`/`a:ext`/
+/// `a:xfrm` itself — see [`XfrmEdit`]'s own doc comment.
 ///
-/// Returns `None` when `shape_id`/`paragraph_index`/`run_index` does not
-/// resolve inside `lifted.tree` (not found, out of range, not a
-/// `Shape`/`Connector` node, top-level only) — a total, no-panic contract
-/// (REL-REQ-5); callers that already validated this same identity during
-/// mutation should treat a `None` here as an internal-invariant failure.
+/// Returns `None` when `shape_id` (plus, for a `RunStyle` edit,
+/// `paragraph_index`/`run_index`) does not resolve inside `lifted.tree`
+/// (not found, out of range, not a `Shape`/`Connector` node, top-level
+/// only, or — for a `ShapeTransform` edit — the shape has no `p:spPr`) —
+/// a total, no-panic contract (REL-REQ-5); callers that already validated
+/// this same identity during mutation should treat a `None` here as an
+/// internal-invariant failure.
 pub fn emit_edited_part(
     tree: &RawTree,
     lifted: &LiftedPart,
     shape_id: ObjectId,
-    paragraph_index: u32,
-    run_index: u32,
-    color_edit: ColorEdit,
+    edit_kind: EditKind,
 ) -> Option<Vec<u8>> {
-    let sp_tree_bytes = emit_sp_tree(
-        tree,
-        &lifted.tree,
-        shape_id,
-        paragraph_index,
-        run_index,
-        color_edit,
-    )?;
+    let sp_tree_bytes = emit_sp_tree(tree, &lifted.tree, shape_id, edit_kind)?;
     let csld_items = vec![RawTypedChild {
         ordinal: Some(lifted.tree.at.ordinal),
         bytes: sp_tree_bytes,

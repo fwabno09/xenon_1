@@ -9,13 +9,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use xenon_model::edit::{
-    set_run_color_and_reserialize, set_run_style_and_reserialize, EditError, RunStyleEdit,
+    set_run_color_and_reserialize, set_run_style_and_reserialize,
+    set_shape_transform_and_reserialize, EditError, RunStyleEdit, ShapeTransformEdit,
 };
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{
-    ChildRef, ColorSpec, ColorValue, RunProps, ShapeNode, UnderlineKind, UnknownBag,
+    ChildRef, ColorSpec, ColorValue, RunProps, ShapeNode, UnderlineKind, UnknownBag, Xfrm,
 };
 use xenon_opc::container::{read_inventory, read_member_raw_bytes, OpcLimits};
 use xenon_xml::guard::XmlLimits;
@@ -1151,5 +1152,430 @@ fn set_run_style_and_reserialize_with_no_fields_set_is_a_named_error_not_a_silen
             run_index: 0,
         }),
         "an all-None RunStyleEdit must be a named error, not a quiet Ok no-op"
+    );
+}
+
+// ------------------------------------------- shape-transform round trip tests
+
+/// A slide with several shapes, each set up to exercise one distinct
+/// shape-transform scenario: `id="2"` an already-authored `a:xfrm` with
+/// both `a:off`/`a:ext` (the "replace both" case); `id="3"` a `p:spPr`
+/// with only `a:prstGeom` and NO `a:xfrm` at all (the "fresh insert" case
+/// -- a real, common shape for placeholder shapes that inherit position
+/// from their layout/master); `id="4"` an authored `a:xfrm` with both
+/// `a:off`/`a:ext`, used to edit `a:ext` ALONE (independent touch-tracking:
+/// `a:off`'s own original bytes must survive byte-for-byte); `id="5"` the
+/// mirror case, used to edit `a:off` ALONE (`a:ext`'s own original bytes
+/// must survive byte-for-byte); `id="6"` an untouched sibling with its own
+/// real `a:xfrm`, used only to prove isolation; `id="7"` a `p:sp` with
+/// `p:nvSpPr` but literally **no** `p:spPr` at all (schema-invalid --
+/// ECMA-376 `CT_Shape` requires it -- but `lift_part` lifts it anyway with
+/// `Shape::sp_pr: None` rather than rejecting the part outright, so this
+/// fixture exercises the real, adversarial-input `EditError::ShapeHasNoSpPr`
+/// path).
+const SLIDE_XFRM_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="MoveResize"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="InsertFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="TouchExtOnly"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="111" y="222"/><a:ext cx="333" cy="444"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="TouchOffOnly"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="555" y="666"/><a:ext cx="777" cy="888"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="Sibling"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="999" y="888"/><a:ext cx="777" cy="666"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="NoSpPrAtAll"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_xfrm_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_XFRM_XML),
+    ])
+}
+
+/// Re-open `pptx_bytes` through the engine's own real read path
+/// (`Package::open` + `lift_part`, same oracle
+/// [`resolve_run_props_via_engine`] already uses) and return the target
+/// shape's own complete, freshly-lifted [`Xfrm`] -- so a test can check
+/// resolved `off`/`ext` against one real re-lift, not a special-cased
+/// check of this writer's own output.
+fn resolve_shape_xfrm_via_engine(pptx_bytes: &[u8], part_name: &str, shape_id: ObjectId) -> Xfrm {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected package-open diagnostics: {:?}",
+        package.diagnostics()
+    );
+    let part = package.part(part_name).expect("part present");
+    let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, part_name, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("part must still be shape-bearing after the edit");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    let shape = lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(|n| match n {
+            ShapeNode::Shape(s) if s.id == shape_id => Some(s),
+            _ => None,
+        })
+        .expect("target shape still present after the edit");
+    shape
+        .sp_pr
+        .as_ref()
+        .expect("shape still has p:spPr")
+        .xfrm
+        .clone()
+        .expect("shape still has a:xfrm")
+}
+
+#[test]
+fn round_trip_shape_transform_replaces_authored_off_and_ext() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: Some((1_000_000, 1_500_000)),
+            ext: Some((2_000_000, 900_000)),
+        },
+    )
+    .expect("edit must succeed");
+
+    let xfrm = resolve_shape_xfrm_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(xfrm.off_emu().x, 1_000_000);
+    assert_eq!(xfrm.off_emu().y, 1_500_000);
+    assert_eq!(xfrm.ext_emu().cx, 2_000_000);
+    assert_eq!(xfrm.ext_emu().cy, 900_000);
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_transform_inserts_a_fresh_xfrm_when_absent() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    // Fixture precondition, checked live: this shape really does start
+    // with no a:xfrm at all.
+    {
+        let opc_limits = OpcLimits::default();
+        let xml_limits = XmlLimits::default();
+        let package = Package::open(&original, &opc_limits, &xml_limits).expect("opens");
+        let part = package.part(SLIDE_PART).expect("part present");
+        let tree = RawTree::parse(part.bytes(), &xml_limits).expect("parses");
+        let mut diags = Vec::new();
+        let lifted = lift_part(&tree, SLIDE_PART, &mut diags)
+            .expect("no E_INTERNAL")
+            .expect("shape-bearing");
+        let shape = lifted
+            .tree
+            .shapes
+            .iter()
+            .find_map(|n| match n {
+                ShapeNode::Shape(s) if s.id == shape_id => Some(s),
+                _ => None,
+            })
+            .expect("target shape present");
+        assert!(
+            shape.sp_pr.as_ref().expect("has spPr").xfrm.is_none(),
+            "fixture precondition: shape 3 must start with no a:xfrm"
+        );
+    }
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: Some((50_000, 60_000)),
+            ext: Some((70_000, 80_000)),
+        },
+    )
+    .expect("edit must succeed");
+
+    let xfrm = resolve_shape_xfrm_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(xfrm.off_emu().x, 50_000);
+    assert_eq!(xfrm.off_emu().y, 60_000);
+    assert_eq!(xfrm.ext_emu().cx, 70_000);
+    assert_eq!(xfrm.ext_emu().cy, 80_000);
+    assert_eq!(
+        xfrm.rot_60kdeg, 0,
+        "a freshly-synthesized xfrm must carry rot=0 (ECMA's own default)"
+    );
+    assert!(
+        !xfrm.flip_h,
+        "a freshly-synthesized xfrm must carry flipH=false"
+    );
+    assert!(
+        !xfrm.flip_v,
+        "a freshly-synthesized xfrm must carry flipV=false"
+    );
+
+    // The shape's own a:prstGeom sibling must survive the splice untouched
+    // -- confirmed both through the real read path (still resolves as
+    // p:spPr's own bag content, i.e. the shape still lifts cleanly with no
+    // diagnostics) and directly in the edited part's raw bytes.
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let edited_part_str = String::from_utf8_lossy(edited_part_bytes);
+    assert!(
+        edited_part_str.contains(r#"<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>"#),
+        "the shape's own a:prstGeom must survive the fresh-xfrm-insert splice byte-for-byte"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_transform_touching_ext_alone_leaves_off_byte_identical() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 4);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: None,
+            ext: Some((9_999, 8_888)),
+        },
+    )
+    .expect("edit must succeed");
+
+    let xfrm = resolve_shape_xfrm_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(xfrm.ext_emu().cx, 9_999, "ext must be updated");
+    assert_eq!(xfrm.ext_emu().cy, 8_888, "ext must be updated");
+    assert_eq!(
+        xfrm.off_emu().x,
+        111,
+        "off must resolve completely unchanged"
+    );
+    assert_eq!(
+        xfrm.off_emu().y,
+        222,
+        "off must resolve completely unchanged"
+    );
+
+    // Byte-exact proof, not just model-level: the original a:off element's
+    // own exact source bytes must appear verbatim in the edited part.
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let edited_part_str = String::from_utf8_lossy(edited_part_bytes);
+    assert!(
+        edited_part_str.contains(r#"<a:off x="111" y="222"/>"#),
+        "a:off's own original bytes must survive an ext-only edit byte-for-byte"
+    );
+    assert!(
+        !edited_part_str.contains(r#"cx="333""#),
+        "the OLD ext value must no longer appear anywhere in the edited part"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_transform_touching_off_alone_leaves_ext_byte_identical() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 5);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: Some((1_111, 2_222)),
+            ext: None,
+        },
+    )
+    .expect("edit must succeed");
+
+    let xfrm = resolve_shape_xfrm_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(xfrm.off_emu().x, 1_111, "off must be updated");
+    assert_eq!(xfrm.off_emu().y, 2_222, "off must be updated");
+    assert_eq!(
+        xfrm.ext_emu().cx,
+        777,
+        "ext must resolve completely unchanged"
+    );
+    assert_eq!(
+        xfrm.ext_emu().cy,
+        888,
+        "ext must resolve completely unchanged"
+    );
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let edited_part_str = String::from_utf8_lossy(edited_part_bytes);
+    assert!(
+        edited_part_str.contains(r#"<a:ext cx="777" cy="888"/>"#),
+        "a:ext's own original bytes must survive an off-only edit byte-for-byte"
+    );
+    assert!(
+        !edited_part_str.contains(r#"x="555""#),
+        "the OLD off value must no longer appear anywhere in the edited part"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_transform_leaves_sibling_shape_on_the_same_part_untouched() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let target_id = ObjectId::derive_shape(SLIDE_PART, 2);
+    let sibling_id = ObjectId::derive_shape(SLIDE_PART, 6);
+
+    let before = resolve_shape_xfrm_via_engine(&original, SLIDE_PART, sibling_id);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target_id,
+        ShapeTransformEdit {
+            off: Some((1, 2)),
+            ext: Some((3, 4)),
+        },
+    )
+    .expect("edit must succeed");
+
+    let after = resolve_shape_xfrm_via_engine(&edited, SLIDE_PART, sibling_id);
+    assert_eq!(
+        before, after,
+        "sibling shape (cNvPr id 6) must resolve identically before and after an edit \
+         targeting a completely different shape"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_transform_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: Some((1_000_000, 1_500_000)),
+            ext: Some((2_000_000, 900_000)),
+        },
+    )
+    .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_XFRM_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_XFRM_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML \
+         declaration, byte for byte -- got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+#[test]
+fn set_shape_transform_and_reserialize_rejects_a_negative_extent_before_writing_anything() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: None,
+            ext: Some((-1, 500)),
+        },
+    );
+    assert_eq!(
+        result,
+        Err(EditError::InvalidExtent {
+            shape_id,
+            cx: -1,
+            cy: 500,
+        }),
+        "a negative extent must be a named error, not a panic or a silently written malformed value"
+    );
+
+    // The shape must resolve completely unaffected -- a rejected extent
+    // must not have been partially applied anywhere.
+    let after = resolve_shape_xfrm_via_engine(&original, SLIDE_PART, shape_id);
+    assert_eq!(after.off_emu().x, 100);
+    assert_eq!(after.off_emu().y, 200);
+    assert_eq!(after.ext_emu().cx, 300);
+    assert_eq!(after.ext_emu().cy, 400);
+}
+
+#[test]
+fn set_shape_transform_and_reserialize_with_no_fields_set_is_a_named_error_not_a_silent_noop() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit::default(),
+    );
+    assert_eq!(
+        result,
+        Err(EditError::NoTransformChangeRequested { shape_id }),
+        "an all-None ShapeTransformEdit must be a named error, not a quiet Ok no-op"
+    );
+}
+
+#[test]
+fn set_shape_transform_and_reserialize_rejects_a_shape_with_no_sppr_at_all() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 7);
+
+    let result = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: Some((1, 2)),
+            ext: None,
+        },
+    );
+    assert_eq!(
+        result,
+        Err(EditError::ShapeHasNoSpPr { shape_id }),
+        "a shape with no p:spPr at all must be a named error, not a panic or a synthesized p:spPr"
+    );
+}
+
+#[test]
+fn set_shape_transform_and_reserialize_unknown_shape_id_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let bogus_id = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let result = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        bogus_id,
+        ShapeTransformEdit {
+            off: Some((1, 2)),
+            ext: None,
+        },
+    );
+    assert_eq!(
+        result,
+        Err(EditError::ShapeNotFound { shape_id: bogus_id }),
+        "an unknown shape id must error, not panic"
     );
 }

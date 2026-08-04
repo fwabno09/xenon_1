@@ -59,7 +59,8 @@ use xenon_core::theme::{ClrMap, ColorScheme};
 use xenon_layout::color::ResolvedColor;
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_model::edit::{
-    set_run_color_and_reserialize, set_run_style_and_reserialize, RunStyleEdit,
+    set_run_color_and_reserialize, set_run_style_and_reserialize,
+    set_shape_transform_and_reserialize, RunStyleEdit, ShapeTransformEdit,
 };
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
@@ -730,5 +731,257 @@ fn real_file_edit_sets_font_size_and_resolves_and_renders_the_change() {
     assert_ne!(
         original_pixels, shrunk_pixels,
         "the rendered pixels must actually change after shrinking the run's font size"
+    );
+}
+
+/// `Test_Examples/pptx/poi_pptx2svg.pptx` slide 1's "Right Arrow 2" shape
+/// (`p:cNvPr id="3"`), the first-ever SHAPE-level (not run-level) real-file
+/// proof this module ships — every test above this one edits a text run's
+/// own `a:rPr`; this one edits the shape's own `p:spPr/a:xfrm` via
+/// [`set_shape_transform_and_reserialize`]. The fixture's own real,
+/// already-authored `<a:xfrm><a:off x="1775044" y="6157207"/><a:ext
+/// cx="1317844" cy="484632"/></a:xfrm>` (hand-verified directly against the
+/// fixture's raw `ppt/slides/slide1.xml` before writing this test — see
+/// `TARGET_ORIGINAL_OFF`/`TARGET_ORIGINAL_EXT` below) is moved AND resized
+/// in one [`set_shape_transform_and_reserialize`] call, proven through the
+/// same two-independent-real-read-path discipline every test in this
+/// module uses:
+///
+/// (a) `Package::open` + `lift_part` — the model-level read path, confirming
+///     the shape's own resolved `a:off`/`a:ext` (via [`crate::tree::Xfrm::
+///     off_emu`]/`ext_emu`, reached through `ShapeNode::Shape`/`sp_pr`/
+///     `xfrm`) are exactly the new values, and that every OTHER shape on
+///     the slide (proven via [`resolve_slide_scene_with_theme`]'s own full
+///     scene, not just the one target) keeps the exact same resolved
+///     device-space box it had before the edit;
+/// (b) `xenon_core::render::render_slide_png_with_theme` — a real render,
+///     proven changed by real pixel evidence scoped to the shape's own
+///     resolved device-space box **at each of its two positions**
+///     ([`resolve_slide_scene_with_theme`] + `xenon_layout::math::
+///     emu_to_px_scaled`, the exact conversion the renderer itself uses,
+///     not a reimplemented one, the same [`shape_px_aabb`] helper every
+///     size-edit test above already uses): the arrow's own ink is present
+///     in its ORIGINAL box before the edit and gone (or drastically
+///     reduced — antialiasing/neighboring shapes can leave a stray pixel
+///     or two) after; conversely, its NEW box has essentially no ink
+///     before the edit (nothing else occupies that region) and real ink
+///     after — real, measured, direction-correct proof the shape actually
+///     moved, not merely "some pixels somewhere changed."
+#[test]
+fn real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_the_change() {
+    let Some(original) = test_examples_pptx_or_skip("poi_pptx2svg.pptx") else {
+        return;
+    };
+
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let shape_id = ObjectId::derive_shape(&slide1, 3);
+
+    const TARGET_ORIGINAL_OFF: (i64, i64) = (1_775_044, 6_157_207);
+    const TARGET_ORIGINAL_EXT: (i64, i64) = (1_317_844, 484_632);
+    const TARGET_NEW_OFF: (i64, i64) = (500_000, 500_000);
+    const TARGET_NEW_EXT: (i64, i64) = (2_000_000, 800_000);
+
+    // Fixture precondition, checked live (not just asserted in a comment):
+    // the target shape really does already author exactly this a:xfrm
+    // before this test's own edit.
+    {
+        let tree = xenon_xml::rawtree::RawTree::parse(
+            package.part(&slide1).expect("slide1 part present").bytes(),
+            &XmlLimits::default(),
+        )
+        .expect("slide1 parses");
+        let mut diags = Vec::new();
+        let lifted = lift_part(&tree, &slide1, &mut diags)
+            .expect("lift_part must not hit E_INTERNAL")
+            .expect("shape-bearing");
+        let shape = lifted
+            .tree
+            .shapes
+            .iter()
+            .find_map(|n| match n {
+                xenon_model::tree::ShapeNode::Shape(s)
+                | xenon_model::tree::ShapeNode::Connector(s)
+                    if s.id == shape_id =>
+                {
+                    Some(s)
+                }
+                _ => None,
+            })
+            .expect("target shape resolves before the edit");
+        let xfrm = shape
+            .sp_pr
+            .as_ref()
+            .expect("shape has p:spPr")
+            .xfrm
+            .as_ref()
+            .expect("shape has a:xfrm");
+        assert_eq!(
+            (xfrm.off_emu().x, xfrm.off_emu().y),
+            TARGET_ORIGINAL_OFF,
+            "fixture precondition: Right Arrow 2's own authored a:off"
+        );
+        assert_eq!(
+            (xfrm.ext_emu().cx, xfrm.ext_emu().cy),
+            TARGET_ORIGINAL_EXT,
+            "fixture precondition: Right Arrow 2's own authored a:ext"
+        );
+    }
+
+    let original_render = render_slide_png_with_theme(&original, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("original render must succeed: {e}"));
+    let (orig_w, orig_h, original_pixels) = decode_png(&original_render);
+    let background = (original_pixels[0], original_pixels[1], original_pixels[2]);
+
+    let original_box = shape_px_aabb(&original, &slide1, shape_id);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        &slide1,
+        shape_id,
+        ShapeTransformEdit {
+            off: Some(TARGET_NEW_OFF),
+            ext: Some(TARGET_NEW_EXT),
+        },
+    )
+    .unwrap_or_else(|e| panic!("shape-transform edit must succeed: {e}"));
+
+    // -------------------------------------------------------- proof (a)
+    let edited_package = open_package(&edited);
+    assert!(
+        edited_package.diagnostics().is_empty(),
+        "unexpected diagnostics opening the edited package: {:?}",
+        edited_package.diagnostics()
+    );
+    let part = edited_package.part(&slide1).expect("slide1 part present");
+    let tree = xenon_xml::rawtree::RawTree::parse(part.bytes(), &XmlLimits::default())
+        .expect("edited slide1 parses");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, &slide1, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("still shape-bearing");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    let shape = lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(|n| match n {
+            xenon_model::tree::ShapeNode::Shape(s) | xenon_model::tree::ShapeNode::Connector(s)
+                if s.id == shape_id =>
+            {
+                Some(s)
+            }
+            _ => None,
+        })
+        .expect("target shape resolves after the edit");
+    let xfrm = shape
+        .sp_pr
+        .as_ref()
+        .expect("shape still has p:spPr")
+        .xfrm
+        .as_ref()
+        .expect("shape still has a:xfrm");
+    assert_eq!(
+        (xfrm.off_emu().x, xfrm.off_emu().y),
+        TARGET_NEW_OFF,
+        "the model must resolve the shape's own new position"
+    );
+    assert_eq!(
+        (xfrm.ext_emu().cx, xfrm.ext_emu().cy),
+        TARGET_NEW_EXT,
+        "the model must resolve the shape's own new size"
+    );
+
+    // Every OTHER shape on the slide must resolve to the exact same
+    // device-space box it had before the edit -- proven through the real,
+    // full scene resolver, not just checked in isolation for the target.
+    let original_scene = resolve_slide_scene_with_theme(&original, &slide1)
+        .unwrap_or_else(|e| panic!("original scene resolve must succeed: {e}"));
+    let edited_scene = resolve_slide_scene_with_theme(&edited, &slide1)
+        .unwrap_or_else(|e| panic!("edited scene resolve must succeed: {e}"));
+    assert_eq!(
+        original_scene.scene.shapes.len(),
+        edited_scene.scene.shapes.len(),
+        "a shape-transform edit must not add or remove any shape"
+    );
+    for before in &original_scene.scene.shapes {
+        if before.id == shape_id {
+            continue;
+        }
+        let after = edited_scene
+            .scene
+            .shapes
+            .iter()
+            .find(|s| s.id == before.id)
+            .expect("every other shape must still resolve after the edit");
+        assert_eq!(
+            before.device_aabb(),
+            after.device_aabb(),
+            "shape {:?}: must resolve to the exact same device-space box, unaffected by an \
+             edit targeting a completely different shape",
+            before.id
+        );
+    }
+
+    // -------------------------------------------------------- proof (b)
+    let edited_render = render_slide_png_with_theme(&edited, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("edited render must succeed: {e}"));
+    let (edited_w, edited_h, edited_pixels) = decode_png(&edited_render);
+    assert_eq!(
+        (edited_w, edited_h),
+        (orig_w, orig_h),
+        "a shape-transform edit must not change the rendered slide's own pixel dimensions"
+    );
+
+    let new_box = shape_px_aabb(&edited, &slide1, shape_id);
+    assert_ne!(
+        original_box, new_box,
+        "the shape's own resolved device-space box must actually change"
+    );
+
+    let ink_old_box_before = count_non_background_pixels_in_box(
+        &original_pixels,
+        orig_w,
+        orig_h,
+        background,
+        original_box,
+    );
+    let ink_old_box_after = count_non_background_pixels_in_box(
+        &edited_pixels,
+        edited_w,
+        edited_h,
+        background,
+        original_box,
+    );
+    let ink_new_box_before =
+        count_non_background_pixels_in_box(&original_pixels, orig_w, orig_h, background, new_box);
+    let ink_new_box_after =
+        count_non_background_pixels_in_box(&edited_pixels, edited_w, edited_h, background, new_box);
+
+    assert!(
+        ink_old_box_before > 0,
+        "sanity: the arrow's own ORIGINAL box must have real ink before the edit"
+    );
+    assert!(
+        ink_old_box_after < ink_old_box_before,
+        "expected strictly less ink in the arrow's OWN ORIGINAL box after moving it away; \
+         before={ink_old_box_before} after={ink_old_box_after}"
+    );
+    assert!(
+        ink_new_box_after > ink_new_box_before,
+        "expected strictly more ink in the arrow's OWN NEW box after moving it there; \
+         before={ink_new_box_before} after={ink_new_box_after}"
+    );
+    assert!(
+        ink_new_box_after > 0,
+        "sanity: the arrow's own NEW box must have real ink after the edit"
+    );
+
+    assert_ne!(
+        original_pixels, edited_pixels,
+        "the rendered pixels must actually change after moving and resizing the shape"
     );
 }

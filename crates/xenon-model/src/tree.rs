@@ -166,6 +166,122 @@ impl Xfrm {
             .as_ref()
             .map_or(SizeEmu { cx: 0, cy: 0 }, |s| SizeEmu { cx: s.cx, cy: s.cy })
     }
+
+    /// **First-slice mutation primitive** — the shape-transform counterpart
+    /// of [`RunProps::set_solid_fill_rgb`] (see that method's own doc
+    /// comment for the full "mutate a value, then re-save" scope
+    /// statement this crate's mutation surface follows; see
+    /// [`crate::edit::set_shape_transform_and_reserialize`]'s own doc
+    /// comment for this round's exact scope: `a:off`/`a:ext` only, never
+    /// `rot`/`flipH`/`flipV`).
+    ///
+    /// Sets this xfrm's `a:off@x,y` (EMU position). **Infallible** — unlike
+    /// [`Xfrm::set_ext`]'s `cx`/`cy` (ECMA `ST_PositiveCoordinate`,
+    /// non-negative by the format's own schema — see that method's own
+    /// doc comment), `a:off`'s `x`/`y` are signed `ST_Coordinate` with no
+    /// narrower documented range this crate can cite: a shape may
+    /// legitimately be authored partially off the top/left edge of the
+    /// slide (a real, common authoring pattern — bleed, off-canvas
+    /// staging areas, animation start positions), so every `i64` is a
+    /// legal value and there is nothing to reject.
+    ///
+    /// When [`Xfrm::off`] is already `Some`, `x`/`y` are mutated in place
+    /// and the existing [`PointEl`]'s own captured `at`/`unknown_attrs`
+    /// are left untouched — the new value re-emits at the exact same
+    /// position among `a:xfrm`'s typed children, the same "reuse prior
+    /// `ChildRef`, only the addressed value changes" posture
+    /// [`RunProps::set_solid_fill_rgb`] already takes for
+    /// [`ColorSpec::value`]. When [`Xfrm::off`] is `None`, a fresh
+    /// [`PointEl`] is constructed with `unknown_attrs: vec![]` and `at`
+    /// filled with this `Xfrm`'s own [`ChildRef`] — **not** meaningful
+    /// placement provenance for a child that was never actually captured
+    /// at any position (it didn't exist to be captured), purely a
+    /// well-defined filler value, mirroring exactly
+    /// [`RunProps::set_solid_fill_rgb`]'s own "no prior captured position
+    /// to preserve" convention for a freshly-inserted [`ColorSpec`].
+    /// Callers doing real re-emission (like
+    /// [`crate::edit::set_shape_transform_and_reserialize`]) must record
+    /// "did this xfrm have an off before calling this method" themselves,
+    /// separately, before calling it — that fact is what decides where a
+    /// freshly-inserted `a:off` belongs among `a:xfrm`'s other typed
+    /// children, and this method has no way to hand it back out after the
+    /// fact.
+    pub fn set_off(&mut self, x: i64, y: i64) {
+        match &mut self.off {
+            Some(p) => {
+                p.x = x;
+                p.y = y;
+            }
+            None => {
+                self.off = Some(PointEl {
+                    x,
+                    y,
+                    unknown_attrs: Vec::new(),
+                    at: self.at,
+                });
+            }
+        }
+    }
+
+    /// Sets this xfrm's `a:ext@cx,cy` (EMU size). Same "mutate in place,
+    /// reusing the existing [`SizeEl`]'s own captured `at`/`unknown_attrs`
+    /// when [`Xfrm::ext`] was already `Some`, else construct a fresh one
+    /// filled with this `Xfrm`'s own [`ChildRef`]" shape as
+    /// [`Xfrm::set_off`] — see that method's own doc comment for the full
+    /// reasoning, which applies here unchanged.
+    ///
+    /// **Unlike** [`Xfrm::set_off`], this one is fallible: `cx`/`cy` are
+    /// ECMA `ST_PositiveCoordinate` (`a:ext`'s own attribute type, ECMA-376
+    /// §20.1.7.6) — **non-negative by the format's own schema**, unlike
+    /// `a:off`'s `x`/`y` (`ST_Coordinate`, signed — a shape may
+    /// legitimately be authored partially off the slide's top/left edge,
+    /// but never with a negative *size*). This constraint is **not**
+    /// transcribed anywhere in this repo's own `specs/*.tex` files
+    /// (confirmed by grep before writing this method) — flagged here as a
+    /// general, well-established ECMA-376 schema constraint cited from the
+    /// spec itself, not derived from this repo's own spec derivation the
+    /// way [`RunProps::SZ_CENTIPT_RANGE`]'s own range check cites
+    /// `spec01.tex` directly; there is nothing local to cite for this one,
+    /// so this doc comment says so plainly rather than inventing a local
+    /// citation that doesn't exist. REL-REQ-5 (“reject a nonsensical value
+    /// cleanly rather than writing malformed XML”) applies exactly as it
+    /// does for [`RunProps::set_size_centipt`]'s own out-of-range case.
+    ///
+    /// Deliberately **no upper bound** is enforced: ECMA's own upper bound
+    /// for the underlying `ST_CoordinateUnqualified` lexical space is not
+    /// cited anywhere in this repo and inventing one here would be
+    /// extrapolating past what this crate can actually source (the same
+    /// "don't invent past what's cited" posture [`BulletKind::AutoNum`]'s
+    /// own doc comment already takes for `@type`'s vocabulary).
+    ///
+    /// Returns `true` and sets [`Xfrm::ext`] to the given `cx`/`cy` when
+    /// both are non-negative; returns `false` and leaves [`Xfrm::ext`]
+    /// completely untouched otherwise — never clamps or otherwise
+    /// fabricates a substitute value, the same contract
+    /// [`RunProps::set_size_centipt`] already documents for its own
+    /// range check.
+    #[must_use = "a false return means the value was rejected and Xfrm::ext was left unchanged \
+                  -- ignoring it silently drops the edit"]
+    pub fn set_ext(&mut self, cx: i64, cy: i64) -> bool {
+        if cx < 0 || cy < 0 {
+            return false;
+        }
+        match &mut self.ext {
+            Some(s) => {
+                s.cx = cx;
+                s.cy = cy;
+            }
+            None => {
+                self.ext = Some(SizeEl {
+                    cx,
+                    cy,
+                    unknown_attrs: Vec::new(),
+                    at: self.at,
+                });
+            }
+        }
+        true
+    }
 }
 
 /// `p:spPr` / `p:grpSpPr`: the typed container that owns `a:xfrm` (the
@@ -182,6 +298,48 @@ pub struct SpPr {
     pub unknown: UnknownBag,
     /// Provenance.
     pub at: ChildRef,
+}
+
+impl SpPr {
+    /// Returns this `p:spPr`'s [`Xfrm`], inserting a fresh default one
+    /// first if [`SpPr::xfrm`] is currently `None` — the shape-transform
+    /// counterpart of [`RunProps::set_solid_fill_rgb`]'s own "insert fresh
+    /// when absent, mutate in place when present" posture, lifted one
+    /// level up: `a:xfrm` itself (not just one of its own `a:off`/`a:ext`
+    /// children) may need synthesizing first, since a real, common,
+    /// schema-valid `p:sp`/`p:cxnSp` — placeholder shapes that inherit
+    /// their position from their layout/master — legitimately authors
+    /// `p:spPr` with no `a:xfrm` child at all.
+    ///
+    /// A freshly-inserted [`Xfrm`] carries `rot_60kdeg: 0`, `flip_h:
+    /// false`, `flip_v: false` (ECMA's own stated defaults for those three
+    /// attributes — this round never edits them, see
+    /// [`crate::edit::set_shape_transform_and_reserialize`]'s own scope
+    /// statement, so authoring them at their default rather than omitting
+    /// them makes no observable difference and omitting is the simpler,
+    /// minimal-diff choice), `off: None`, `ext: None` (the caller applies
+    /// [`Xfrm::set_off`]/[`Xfrm::set_ext`] against the returned reference
+    /// next — this method never fabricates a value for a field the caller
+    /// didn't ask to set), and `at: self.at` — this `SpPr`'s own
+    /// [`ChildRef`], the identical "no prior captured position to
+    /// preserve, purely a well-defined filler" convention
+    /// [`Xfrm::set_off`]/[`Xfrm::set_ext`] already use one level down for
+    /// their own freshly-created [`PointEl`]/[`SizeEl`].
+    pub fn xfrm_or_insert(&mut self) -> &mut Xfrm {
+        let at = self.at;
+        self.xfrm.get_or_insert_with(|| Xfrm {
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+            off: None,
+            ext: None,
+            ch_off: None,
+            ch_ext: None,
+            unknown_attrs: Vec::new(),
+            unknown: UnknownBag::default(),
+            at,
+        })
+    }
 }
 
 /// Placeholder reference, mined from `p:nvSpPr/p:nvPr/p:ph` (B.3 row:
