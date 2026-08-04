@@ -172,8 +172,10 @@ impl Xfrm {
     /// comment for the full "mutate a value, then re-save" scope
     /// statement this crate's mutation surface follows; see
     /// [`crate::edit::set_shape_transform_and_reserialize`]'s own doc
-    /// comment for this round's exact scope: `a:off`/`a:ext` only, never
-    /// `rot`/`flipH`/`flipV`).
+    /// comment for that first slice's own scope: `a:off`/`a:ext` only, not
+    /// yet `rot`/`flipH`/`flipV` — see [`Xfrm::set_rotation`]/
+    /// [`Xfrm::set_flip_h`]/[`Xfrm::set_flip_v`] for the later slice that
+    /// added those three).
     ///
     /// Sets this xfrm's `a:off@x,y` (EMU position). **Infallible** — unlike
     /// [`Xfrm::set_ext`]'s `cx`/`cy` (ECMA `ST_PositiveCoordinate`,
@@ -282,6 +284,49 @@ impl Xfrm {
         }
         true
     }
+
+    /// Sets this xfrm's own `@rot` attribute (1/60000 degree, ECMA
+    /// `ST_Angle`) — the attribute-level counterpart of [`Xfrm::set_off`]/
+    /// [`Xfrm::set_ext`]'s own child-ELEMENT setters, added in the slice
+    /// that lifted [`crate::edit::set_shape_transform_and_reserialize`]'s
+    /// own stated "off/ext only, not yet rot/flipH/flipV" scope (see that
+    /// function's own doc comment history). **Infallible**, same reasoning
+    /// as [`Xfrm::set_off`]'s own `x`/`y`: this module's own doc comment
+    /// already states "`rot` is 1/60000 deg, any i32 accepted;
+    /// normalization is SPEC-04's" — this crate has no narrower documented
+    /// range to reject against, and a full rotation wraps at 21,600,000
+    /// (360*60000) rather than ever being out of bounds, so every `i32`
+    /// (including negative — a real, common authoring pattern for
+    /// counter-clockwise rotation) is accepted verbatim, unnormalized;
+    /// SPEC-04's own resolution algorithm normalizes it, not this setter.
+    ///
+    /// Unlike [`Xfrm::set_off`]/[`Xfrm::set_ext`], there is no `Option`
+    /// child to insert-or-mutate here — `@rot` lives directly on `a:xfrm`'s
+    /// own start tag, so this is a plain field write; the caller
+    /// ([`crate::edit::set_shape_transform_and_reserialize`]) is
+    /// responsible for recording, separately, that this specific call
+    /// touched `rot` (so the re-emit path knows to rebuild `a:xfrm`'s own
+    /// start tag around it — see [`crate::emit::XfrmAttrsEdit`]'s own doc
+    /// comment for why that signal can't be read back out of this field's
+    /// current value alone, unlike a `RunProps`-style `Option<T>` field).
+    pub fn set_rotation(&mut self, rot_60kdeg: i32) {
+        self.rot_60kdeg = rot_60kdeg;
+    }
+
+    /// Sets this xfrm's own `@flipH` attribute (ECMA `ST_OnOff`,
+    /// default `false`) — see [`Xfrm::set_rotation`]'s own doc comment for
+    /// the shared "attribute, not child element; infallible; caller must
+    /// separately record that this call touched it" reasoning, which
+    /// applies here unchanged.
+    pub fn set_flip_h(&mut self, flip_h: bool) {
+        self.flip_h = flip_h;
+    }
+
+    /// Sets this xfrm's own `@flipV` attribute — see [`Xfrm::set_flip_h`]'s
+    /// own doc comment; identical reasoning, the other axis.
+    pub fn set_flip_v(&mut self, flip_v: bool) {
+        self.flip_v = flip_v;
+    }
 }
 
 /// `p:spPr` / `p:grpSpPr`: the typed container that owns `a:xfrm` (the
@@ -313,11 +358,16 @@ impl SpPr {
     ///
     /// A freshly-inserted [`Xfrm`] carries `rot_60kdeg: 0`, `flip_h:
     /// false`, `flip_v: false` (ECMA's own stated defaults for those three
-    /// attributes — this round never edits them, see
-    /// [`crate::edit::set_shape_transform_and_reserialize`]'s own scope
-    /// statement, so authoring them at their default rather than omitting
-    /// them makes no observable difference and omitting is the simpler,
-    /// minimal-diff choice), `off: None`, `ext: None` (the caller applies
+    /// attributes; a caller MAY go on to touch them via [`Xfrm::set_rotation`]/
+    /// [`Xfrm::set_flip_h`]/[`Xfrm::set_flip_v`], in which case they land
+    /// in the re-emitted `a:xfrm` explicitly rather than by omission — see
+    /// [`crate::emit::XfrmAttrsEdit`]'s own doc comment for how the
+    /// re-emit path tells "left at this constructor's own default,
+    /// untouched" apart from "explicitly set to this same value" — but
+    /// when a caller does NOT touch them, authoring them at their default
+    /// rather than omitting them would make no observable difference, so
+    /// this constructor omits them, the simpler, minimal-diff choice),
+    /// `off: None`, `ext: None` (the caller applies
     /// [`Xfrm::set_off`]/[`Xfrm::set_ext`] against the returned reference
     /// next — this method never fabricates a value for a field the caller
     /// didn't ask to set), and `at: self.at` — this `SpPr`'s own

@@ -1173,9 +1173,14 @@ fn set_run_style_and_reserialize_with_no_fields_set_is_a_named_error_not_a_silen
 /// ECMA-376 `CT_Shape` requires it -- but `lift_part` lifts it anyway with
 /// `Shape::sp_pr: None` rather than rejecting the part outright, so this
 /// fixture exercises the real, adversarial-input `EditError::ShapeHasNoSpPr`
-/// path).
+/// path); `id="8"` an already-authored `a:xfrm` carrying its own `rot`/
+/// `flipH` attributes (`rot="600000"`, `flipH="true"` -- the non-canonical
+/// `"true"` spelling deliberately, not `"1"`, so a test can prove an
+/// UNTOUCHED attribute's own original spelling survives byte-for-byte
+/// rather than being renormalized) plus `a:off`/`a:ext`, used for the
+/// rot/flipH/flipV attribute-edit family of tests.
 const SLIDE_XFRM_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="MoveResize"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="InsertFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="TouchExtOnly"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="111" y="222"/><a:ext cx="333" cy="444"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="TouchOffOnly"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="555" y="666"/><a:ext cx="777" cy="888"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="Sibling"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="999" y="888"/><a:ext cx="777" cy="666"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="NoSpPrAtAll"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr></p:sp></p:spTree></p:cSld></p:sld>"#;
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="MoveResize"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="InsertFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="TouchExtOnly"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="111" y="222"/><a:ext cx="333" cy="444"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="TouchOffOnly"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="555" y="666"/><a:ext cx="777" cy="888"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="Sibling"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="999" y="888"/><a:ext cx="777" cy="666"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="NoSpPrAtAll"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="8" name="AlreadyRotatedAndFlipped"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm rot="600000" flipH="true"><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp></p:spTree></p:cSld></p:sld>"#;
 
 fn tiny_pkg_with_xfrm_slide() -> Vec<u8> {
     build_zip(&[
@@ -1239,6 +1244,7 @@ fn round_trip_shape_transform_replaces_authored_off_and_ext() {
         ShapeTransformEdit {
             off: Some((1_000_000, 1_500_000)),
             ext: Some((2_000_000, 900_000)),
+            ..ShapeTransformEdit::default()
         },
     )
     .expect("edit must succeed");
@@ -1291,6 +1297,7 @@ fn round_trip_shape_transform_inserts_a_fresh_xfrm_when_absent() {
         ShapeTransformEdit {
             off: Some((50_000, 60_000)),
             ext: Some((70_000, 80_000)),
+            ..ShapeTransformEdit::default()
         },
     )
     .expect("edit must succeed");
@@ -1381,6 +1388,7 @@ fn round_trip_shape_transform_touching_ext_alone_leaves_off_byte_identical() {
         ShapeTransformEdit {
             off: None,
             ext: Some((9_999, 8_888)),
+            ..ShapeTransformEdit::default()
         },
     )
     .expect("edit must succeed");
@@ -1430,6 +1438,7 @@ fn round_trip_shape_transform_touching_off_alone_leaves_ext_byte_identical() {
         ShapeTransformEdit {
             off: Some((1_111, 2_222)),
             ext: None,
+            ..ShapeTransformEdit::default()
         },
     )
     .expect("edit must succeed");
@@ -1480,6 +1489,7 @@ fn round_trip_shape_transform_leaves_sibling_shape_on_the_same_part_untouched() 
         ShapeTransformEdit {
             off: Some((1, 2)),
             ext: Some((3, 4)),
+            ..ShapeTransformEdit::default()
         },
     )
     .expect("edit must succeed");
@@ -1506,6 +1516,7 @@ fn round_trip_shape_transform_preserves_the_parts_own_xml_declaration_byte_for_b
         ShapeTransformEdit {
             off: Some((1_000_000, 1_500_000)),
             ext: Some((2_000_000, 900_000)),
+            ..ShapeTransformEdit::default()
         },
     )
     .expect("edit must succeed");
@@ -1527,6 +1538,284 @@ fn round_trip_shape_transform_preserves_the_parts_own_xml_declaration_byte_for_b
     );
 }
 
+// ------------------------------------------- rot/flipH/flipV attribute edits
+
+#[test]
+fn round_trip_shape_transform_sets_rotation_alone_on_an_already_authored_xfrm() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            rot_60kdeg: Some(1_800_000), // 30 degrees
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let xfrm = resolve_shape_xfrm_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(xfrm.rot_60kdeg, 1_800_000, "rotation must be updated");
+    assert!(
+        !xfrm.flip_h && !xfrm.flip_v,
+        "flipH/flipV must stay at their untouched ECMA default"
+    );
+    assert_eq!(
+        xfrm.off_emu().x,
+        100,
+        "off must resolve completely unchanged"
+    );
+    assert_eq!(
+        xfrm.off_emu().y,
+        200,
+        "off must resolve completely unchanged"
+    );
+    assert_eq!(
+        xfrm.ext_emu().cx,
+        300,
+        "ext must resolve completely unchanged"
+    );
+    assert_eq!(
+        xfrm.ext_emu().cy,
+        400,
+        "ext must resolve completely unchanged"
+    );
+
+    // Byte-exact proof that a:off/a:ext's own original child-element bytes
+    // survive completely untouched even though a:xfrm's own START TAG had
+    // to be rebuilt for this edit (the new "rebuild start tag, reuse
+    // content verbatim" combination this slice adds -- previously
+    // xfrm_edit.attrs did not exist, so any shape-transform edit either
+    // reused the WHOLE element (content-untouched case) or reused nothing
+    // of a:xfrm's own tags at all (fresh-insert case); this is the first
+    // case where the start tag is rebuilt while off/ext's own inner
+    // elements are still copied verbatim from the source).
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let edited_part_str = String::from_utf8_lossy(edited_part_bytes);
+    assert!(
+        edited_part_str.contains(
+            r#"<a:xfrm rot="1800000"><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></a:xfrm>"#
+        ),
+        "a:xfrm's own start tag must carry the new rot, its content must be byte-identical -- \
+         got part bytes: {edited_part_str}"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_transform_sets_flip_h_and_flip_v_together() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            flip_h: Some(true),
+            flip_v: Some(true),
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let xfrm = resolve_shape_xfrm_via_engine(&edited, SLIDE_PART, shape_id);
+    assert!(xfrm.flip_h, "flipH must be set");
+    assert!(xfrm.flip_v, "flipV must be set");
+    assert_eq!(xfrm.rot_60kdeg, 0, "rot must stay at its untouched default");
+    assert_eq!(
+        xfrm.off_emu().x,
+        100,
+        "off must resolve completely unchanged"
+    );
+    assert_eq!(
+        xfrm.ext_emu().cx,
+        300,
+        "ext must resolve completely unchanged"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_transform_touching_flip_v_alone_leaves_rot_and_flip_h_byte_identical() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 8);
+
+    // Fixture precondition: shape 8 starts with rot="600000" flipH="true"
+    // (the non-canonical "true" spelling, deliberately, not "1").
+    let before = resolve_shape_xfrm_via_engine(&original, SLIDE_PART, shape_id);
+    assert_eq!(before.rot_60kdeg, 600_000);
+    assert!(before.flip_h);
+    assert!(!before.flip_v);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            flip_v: Some(true),
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let xfrm = resolve_shape_xfrm_via_engine(&edited, SLIDE_PART, shape_id);
+    assert!(xfrm.flip_v, "flipV must be set");
+    assert_eq!(
+        xfrm.rot_60kdeg, 600_000,
+        "rot must resolve completely unchanged"
+    );
+    assert!(
+        xfrm.flip_h,
+        "flipH must resolve completely unchanged (still true)"
+    );
+
+    // Byte-exact proof: the UNTOUCHED rot/flipH attributes must survive in
+    // their own original spelling ("rot=\"600000\"", "flipH=\"true\"" --
+    // not renormalized to a canonical form), with a freshly-appended
+    // flipV="1" landing after them.
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let edited_part_str = String::from_utf8_lossy(edited_part_bytes);
+    assert!(
+        edited_part_str.contains(r#"<a:xfrm rot="600000" flipH="true" flipV="1">"#),
+        "rot/flipH must survive byte-for-byte in their own original spelling, with flipV \
+         appended after them -- got part bytes: {edited_part_str}"
+    );
+    assert!(
+        edited_part_str.contains(r#"<a:off x="10" y="20"/><a:ext cx="30" cy="40"/>"#),
+        "a:off/a:ext content must survive this attribute-only edit byte-for-byte"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_transform_inserts_a_fresh_xfrm_with_rotation_and_no_off_ext_at_all() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    // Fixture precondition, checked live (same as the off/ext fresh-insert
+    // test above): shape 3 starts with no a:xfrm at all.
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    {
+        let package = Package::open(&original, &opc_limits, &xml_limits).expect("opens");
+        let part = package.part(SLIDE_PART).expect("part present");
+        let tree = RawTree::parse(part.bytes(), &xml_limits).expect("parses");
+        let mut diags = Vec::new();
+        let lifted = lift_part(&tree, SLIDE_PART, &mut diags)
+            .expect("no E_INTERNAL")
+            .expect("shape-bearing");
+        let shape = lifted
+            .tree
+            .shapes
+            .iter()
+            .find_map(|n| match n {
+                ShapeNode::Shape(s) if s.id == shape_id => Some(s),
+                _ => None,
+            })
+            .expect("target shape present");
+        assert!(
+            shape.sp_pr.as_ref().expect("has spPr").xfrm.is_none(),
+            "fixture precondition: shape 3 must start with no a:xfrm"
+        );
+    }
+
+    // Rotation ALONE -- no off/ext at all -- on a shape with no pre-existing
+    // a:xfrm: exercises the fresh-insert branch's own content-can-be-empty
+    // case (a:xfrm gains an attribute but no a:off/a:ext children).
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            rot_60kdeg: Some(300_000),
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let xfrm = resolve_shape_xfrm_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(xfrm.rot_60kdeg, 300_000, "rotation must be set");
+    assert!(xfrm.off.is_none(), "no a:off must have been synthesized");
+    assert!(xfrm.ext.is_none(), "no a:ext must have been synthesized");
+    assert!(!xfrm.flip_h && !xfrm.flip_v, "flipH/flipV stay at default");
+
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let edited_part_str = String::from_utf8_lossy(edited_part_bytes);
+    assert!(
+        edited_part_str.contains(r#"<a:xfrm rot="300000"></a:xfrm>"#),
+        "a freshly-inserted, attribute-only a:xfrm must carry rot and no off/ext children -- \
+         got part bytes: {edited_part_str}"
+    );
+
+    // Same ECMA CT_ShapeProperties ordering regression guard as the off/ext
+    // fresh-insert test above -- a:xfrm must still land before a:prstGeom.
+    let shape3_start = edited_part_str
+        .find(r#"name="InsertFresh""#)
+        .expect("shape 3 must be present");
+    let shape3_end = edited_part_str[shape3_start..]
+        .find("</p:sp>")
+        .map(|rel| shape3_start + rel)
+        .expect("shape 3's own closing tag must be present");
+    let shape3_region = &edited_part_str[shape3_start..shape3_end];
+    let xfrm_pos = shape3_region
+        .find(r#"<a:xfrm rot="300000">"#)
+        .expect("shape 3's own freshly-inserted a:xfrm must be present");
+    let prst_geom_pos = shape3_region
+        .find(r#"<a:prstGeom prst="ellipse">"#)
+        .expect("shape 3's own a:prstGeom must be present");
+    assert!(
+        xfrm_pos < prst_geom_pos,
+        "a:xfrm (byte {xfrm_pos}) must precede a:prstGeom (byte {prst_geom_pos})"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_transform_combines_off_ext_and_rotation_on_a_fresh_xfrm() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: Some((5_000, 6_000)),
+            ext: Some((7_000, 8_000)),
+            rot_60kdeg: Some(21_000_000),
+            flip_h: Some(true),
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .expect("edit must succeed");
+
+    let xfrm = resolve_shape_xfrm_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(xfrm.off_emu().x, 5_000);
+    assert_eq!(xfrm.off_emu().y, 6_000);
+    assert_eq!(xfrm.ext_emu().cx, 7_000);
+    assert_eq!(xfrm.ext_emu().cy, 8_000);
+    assert_eq!(xfrm.rot_60kdeg, 21_000_000);
+    assert!(xfrm.flip_h);
+    assert!(!xfrm.flip_v, "flipV must stay at its untouched default");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
 #[test]
 fn set_shape_transform_and_reserialize_rejects_a_negative_extent_before_writing_anything() {
     let original = tiny_pkg_with_xfrm_slide();
@@ -1539,6 +1828,7 @@ fn set_shape_transform_and_reserialize_rejects_a_negative_extent_before_writing_
         ShapeTransformEdit {
             off: None,
             ext: Some((-1, 500)),
+            ..ShapeTransformEdit::default()
         },
     );
     assert_eq!(
@@ -1579,6 +1869,7 @@ fn round_trip_shape_transform_accepts_a_negative_off_unlike_the_rejected_negativ
         ShapeTransformEdit {
             off: Some((-500_000, -12_345)),
             ext: None,
+            ..ShapeTransformEdit::default()
         },
     )
     .expect("a negative a:off must be accepted, not rejected");
@@ -1621,6 +1912,7 @@ fn set_shape_transform_and_reserialize_rejects_a_shape_with_no_sppr_at_all() {
         ShapeTransformEdit {
             off: Some((1, 2)),
             ext: None,
+            ..ShapeTransformEdit::default()
         },
     );
     assert_eq!(
@@ -1642,6 +1934,7 @@ fn set_shape_transform_and_reserialize_unknown_shape_id_is_a_clean_error_not_a_p
         ShapeTransformEdit {
             off: Some((1, 2)),
             ext: None,
+            ..ShapeTransformEdit::default()
         },
     );
     assert_eq!(

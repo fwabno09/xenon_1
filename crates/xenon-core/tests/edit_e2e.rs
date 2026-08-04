@@ -859,6 +859,7 @@ fn real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_the_change(
         ShapeTransformEdit {
             off: Some(TARGET_NEW_OFF),
             ext: Some(TARGET_NEW_EXT),
+            ..ShapeTransformEdit::default()
         },
     )
     .unwrap_or_else(|e| panic!("shape-transform edit must succeed: {e}"));

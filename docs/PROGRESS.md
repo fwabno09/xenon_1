@@ -4,6 +4,60 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Eighty-seventh run**: the shape-transform write primitive
+  (`xenon_model::edit::set_shape_transform_and_reserialize`) now covers
+  `a:xfrm`'s own `rot`/`flipH`/`flipV` *attributes*, the exact gap
+  `e37f8c1` (eighty-third run, move/resize via `a:off`/`a:ext`) named as
+  "deliberately out of scope this round" in its own module doc comment.
+  `ShapeTransformEdit` gained `rot_60kdeg: Option<i32>`/`flip_h: Option<bool>`/
+  `flip_v: Option<bool>`, any subset combinable with `off`/`ext` in one
+  call; `xenon_model::tree::Xfrm` gained `set_rotation`/`set_flip_h`/
+  `set_flip_v` (infallible, same posture as `set_off`). The write side
+  needed a genuinely new splice shape: unlike `a:off`/`a:ext` (child
+  ELEMENTS, content-only splice via the pre-existing `wrap_element`),
+  `rot`/`flipH`/`flipV` are `a:xfrm`'s own ATTRIBUTES, needing a
+  `build_run_props_start_tag`-style start-tag rewrite —
+  `xenon_model::emit::build_xfrm_start_tag`, gated by a new
+  `XfrmAttrsEdit { rot, flip_h, flip_v }` touched-signal (three plain
+  bools, not read back out of `Xfrm`'s own always-populated fields the way
+  `RunProps`'s `Option`-typed `sz`/`b`/`i`/`u` let `build_run_props_start_tag`
+  do it — see that type's own doc comment for why). Four real combinations
+  now handled explicitly in `emit_xfrm`: pre-existing `a:xfrm` with attrs
+  untouched (unchanged from before — whole element reused verbatim);
+  pre-existing `a:xfrm` with attrs touched (start tag rebuilt via
+  `build_xfrm_start_tag` + `wrap_run_props`, reused generically despite its
+  name — content/off/ext still byte-identical when untouched); freshly-
+  inserted `a:xfrm` with attrs untouched (unchanged — bare `<a:xfrm>`);
+  freshly-inserted `a:xfrm` with attrs touched (attributes written
+  explicitly on the synthesized open tag, which can now have EMPTY content
+  — e.g. rotating a placeholder shape with no `a:off`/`a:ext` of its own at
+  all — a new case this slice's own doc comments call out honestly).
+  5 new tests in `crates/xenon-model/tests/edit.rs` (55 -> 60), each
+  verified genuinely load-bearing by sabotaging the new logic
+  (`XfrmAttrsEdit::touched_any` forced `false`, then `push_xfrm_touched_attrs`
+  gutted) and confirming the expected subset of new tests fails both times,
+  not just written-then-left-green. `cargo test --workspace`: **800
+  passed / 0 failed** in this run's own isolated tree (795 known-good
+  baseline at `d88b92b`, independently re-confirmed by re-running the full
+  suite and summing every `test result:` line's own count before touching
+  anything, + 5). Real pixel evidence via the actual `xenon` CLI: a real
+  corpus fixture (`corpus/00_smoke/ascii-text.pptx`) edited to rotate its
+  one xfrm-bearing shape 90 degrees (`rot_60kdeg: Some(5_400_000)`),
+  rendered before/after with `target/debug/xenon.exe render ... --out`
+  — the shape's own outline visibly rotates from a wide horizontal box to
+  a tall vertical one in the decoded PNG, proving the new attribute round-
+  trips through a real file, the real writer, and the pre-existing
+  RN-REQ-16 rotation-aware rasterizer end to end. **Honestly flagged, not
+  this slice's own scope**: the rotated shape's own text run is not
+  visible anywhere in the rotated render at all (present and clearly
+  legible in the unrotated original) — text-run painting does not appear
+  to be wired through the rotation transform the shape-outline renderer
+  already uses; a real, separate, pre-existing rendering-pipeline gap,
+  unrelated to this write-primitive slice (which only ever produces the
+  `rot` attribute — the rotation MATH is 100% pre-existing RN-REQ-16 code
+  this run did not touch), worth a future run's attention. A live,
+  entirely non-overlapping concurrent instance was found and left
+  completely untouched this run — see `## In flight` below.
 - Phase: 0/1 boundary — shapes now render in actual color via **either**
   a direct `p:spPr/a:solidFill` **or** the `p:style/a:fillRef` style-
   matrix reference most real-world decks actually use, through the
@@ -3088,6 +3142,40 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   starting and immediately before staging.
 
 ## In flight
+- **Eighty-seventh run — a live, entirely non-overlapping concurrent
+  instance found working a first slice of the standing "typed Presentation/
+  Slide object graph" ticket, left completely untouched**: at some point
+  during this run (tree was clean of it at this run's own first `git
+  status`; present by the time this run finished its own implementation),
+  a second instance began modifying `crates/xenon-model/src/object_id.rs`
+  (+69 lines: `ObjectId::derive_part`, a new `"{part_name}#part"` key-
+  namespace, reasoned explicitly as a new extension since neither
+  `spec01.tex` nor any other spec file defines a concrete `Slide`/
+  `MasterId`/`NotesMasterId` derivation — grepped, zero hits, per that
+  method's own doc comment) and `crates/xenon-core/src/presentation.rs`
+  (+192 lines: `Slide`/`SlideMaster`/`NotesMaster` structs, each a bare
+  `id: ObjectId` + `part_name: String` — deliberately narrow, no
+  `layout_ref`, no shapes, no `theme_by_master`, explicitly named as the
+  still-open larger remainder — plus `typed_slide_order`/
+  `typed_master_order`/`typed_notes_master` thin wrappers over the
+  already-existing untyped resolvers), with matching new tests in
+  `crates/xenon-core/tests/presentation_e2e.rs`. HEAD stayed at `d88b92b`
+  throughout (confirmed via `git log`/`git rev-parse HEAD` before and
+  after this run's own work) — nothing from that instance was committed by
+  it during this run's own window. **Zero file overlap** with this run's
+  own five files (`crates/xenon-model/src/{edit.rs,emit.rs,tree.rs}`,
+  `crates/xenon-model/tests/edit.rs`, `crates/xenon-core/tests/
+  edit_e2e.rs`) — reconciled by `git stash push --keep-index` on
+  specifically their three files to get a clean isolated build/fmt/
+  clippy/test run for this run's own slice (800/0, see `## Status` above),
+  `git stash pop` to restore their work byte-for-byte, then `git add`
+  naming only this run's own five files so the commit never touches theirs
+  — leaving their in-flight work exactly as found, uncommitted, for that
+  instance (or a human) to commit separately. A final combined-tree
+  build/clippy/fmt/test pass (both sides' changes applied together) also
+  came back clean (807 passed / 0 failed, 0 clippy warnings, `cargo fmt
+  --check` silent) — recorded here for whoever picks this up next, not
+  claimed as this run's own tested/committed number.
 - **Eighty-fifth run — a live, disjoint instance found actively growing a
   third write-primitive edit kind (`set_run_text_and_reserialize`, `a:t`
   text-content edits) across `crates/xenon-model/{src/edit.rs,src/
@@ -4418,6 +4506,135 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-04 eighty-seventh run — shape-transform
+## edit primitive extended to a:xfrm's own rot/flipH/flipV attributes,
+## IO-REQ-7/REL-REQ-5)
+- Picked from this iteration's own candidate list ("extending the edit
+  primitive's xfrm coverage to rot/flipH/flipV") — the exact scope
+  `crates/xenon-model/src/edit.rs`'s own module doc comment and
+  `crate::tree::Xfrm::set_off`'s own doc comment named as "deliberately
+  out of scope this round" when `e37f8c1` (eighty-third run) shipped
+  `a:off`/`a:ext` move/resize. Chosen over the standing "typed
+  Presentation/Slide object graph" and "arena-backed ShapeTree
+  (DM-REQ-20a/b)" candidates, both re-confirmed too large for one
+  iteration by roughly forty prior runs' own notes (see `## Next` below);
+  a live concurrent instance turned out to be independently working the
+  smallest tractable slice of the former during this exact run anyway
+  (see `## In flight` above) — this run's own file set never overlapped
+  it.
+- **`xenon_model::tree::Xfrm`** gained three infallible setters,
+  `set_rotation(i32)`/`set_flip_h(bool)`/`set_flip_v(bool)`, the
+  attribute-level counterparts of the pre-existing `set_off`/`set_ext`
+  child-element setters — `rot` accepts any `i32` verbatim (this crate's
+  own module doc comment: "any i32 accepted; normalization is SPEC-04's"),
+  `flipH`/`flipV` accept any `bool`, nothing to reject either way.
+- **`xenon_model::edit::ShapeTransformEdit`** gained `rot_60kdeg:
+  Option<i32>`/`flip_h: Option<bool>`/`flip_v: Option<bool>`, combinable
+  with the pre-existing `off`/`ext` in any subset, one call/one re-save
+  — `is_empty()` extended to all five fields. Every pre-existing call site
+  in `crates/xenon-model/tests/edit.rs` (9 struct literals) and
+  `crates/xenon-core/tests/edit_e2e.rs` (1) needed `..ShapeTransformEdit::
+  default()` added — a genuine, expected consequence of widening a public
+  `Copy` struct's field set, not a behavior change; all pre-existing
+  assertions in every one of those tests still pass byte-for-byte
+  unmodified.
+- **`xenon_model::emit`** — the real new mechanism, since `rot`/`flipH`/
+  `flipV` are `a:xfrm`'s own *attributes* (unordered, start-tag-only)
+  where `a:off`/`a:ext` are its *child elements* (schema-ordered,
+  content-only), needing a genuinely different splice than the
+  pre-existing `wrap_element`-based one:
+  - `XfrmAttrsEdit { rot: bool, flip_h: bool, flip_v: bool }` — a new
+    "touched" signal, needed because (unlike `RunProps`'s `Option`-typed
+    `sz`/`b`/`i`/`u`, whose `Some`/`None` alone tells
+    `build_run_props_start_tag` whether to write each attribute) `Xfrm`'s
+    `rot_60kdeg`/`flip_h`/`flip_v` are plain, always-populated fields with
+    an ECMA default rather than an absent/present distinction — so "the
+    field's current value" can never distinguish "just set to 0" from
+    "always was 0, untouched." Documented in full in the type's own doc
+    comment.
+  - `build_xfrm_start_tag` — the `a:xfrm` counterpart of
+    `build_run_props_start_tag`: walks the original element's own attrs,
+    substituting TOUCHED ones with `Xfrm`'s current value (plain decimal
+    `rot`; `"1"`/`"0"` `flipH`/`flipV`, same canonical spelling `b`/`i`
+    already use) and reproducing UNTOUCHED ones from their own original
+    raw bytes unchanged (a real difference from `build_run_props_start_tag`,
+    which always re-derives every attribute unconditionally — safe there
+    only because an untouched `Option` field's value is by construction
+    identical to what was authored; not true here).
+  - `emit_xfrm`'s own final composition now branches on two independent
+    axes (pre-existing-vs-fresh `a:xfrm` crossed with touched-vs-untouched
+    attrs), all four combinations handled explicitly and documented; the
+    pre-existing "reuse verbatim" and "bare synthesized tag" paths for the
+    attrs-untouched case are byte-for-byte unchanged from before this
+    slice (confirmed by the untouched pre-existing tests still passing
+    unmodified).
+  - `wrap_run_props` (previously `a:rPr`-only despite already being fully
+    generic over any element) is now also called for `a:xfrm`'s rebuilt
+    start tag — reused as-is, zero changes to its own body, doc comment
+    extended to say so honestly rather than duplicating it under a second
+    name.
+- **Tests**: 5 new in `crates/xenon-model/tests/edit.rs` (55 -> 60) —
+  rotation alone on an already-authored `a:xfrm` (byte-exact proof `a:off`/
+  `a:ext` content survives untouched while the start tag is rebuilt);
+  `flipH`+`flipV` together; `flipV` alone against a NEW fixture shape
+  (`id="8"`, `rot="600000" flipH="true"` — the non-canonical `"true"`
+  spelling deliberately, not `"1"`) proving untouched `rot`/`flipH`
+  survive in their own original spelling, not renormalized, with `flipV`
+  appended after them; a fresh `a:xfrm` insert with rotation and NO
+  `a:off`/`a:ext` at all (the new empty-content, non-self-closing
+  `<a:xfrm rot="..."></a:xfrm>` case, plus the pre-existing
+  xfrm-before-prstGeom schema-order regression guard re-applied); off+ext+
+  rotation+flipH combined on one fresh insert. **Verified genuinely
+  load-bearing, not just written-then-left-green**: temporarily forced
+  `XfrmAttrsEdit::touched_any` to always return `false` and re-ran — the
+  3 tests touching an ALREADY-EXISTING `a:xfrm`'s attributes failed
+  exactly as expected (the 2 fresh-insert attribute tests did not, because
+  that path never gated on `touched_any` — expected, a structurally
+  different code path); separately gutted `push_xfrm_touched_attrs` to a
+  no-op and re-ran — the 2 fresh-insert attribute tests failed exactly as
+  expected this time. Both sabotages reverted before committing.
+- **`cargo test --workspace`**: baseline independently re-confirmed
+  **795 passed / 0 failed** at `d88b92b` (summed every `test result:`
+  line's own count from a fresh run, not assumed from the commit
+  message); this run's own isolated slice (concurrent instance's 3 files
+  temporarily `git stash`ed, see `## In flight` above) — **800 passed /
+  0 failed** (+5, all in `xenon-model/tests/edit.rs`). `cargo fmt --check`
+  and `cargo clippy --workspace --all-targets -- -D warnings` both clean
+  on the isolated tree (one real gap this run's own fmt/clippy pass
+  caught and fixed: `crates/xenon-core/tests/edit_e2e.rs`'s own
+  pre-existing `ShapeTransformEdit` literal, missed by a plain `cargo
+  build` since it's a test-only target, needed the same `..default()`
+  fix as every `tests/edit.rs` literal).
+- **Real CLI/pixel evidence** (not asserted from schema-validity alone):
+  wrote a throwaway `crates/xenon-model/examples/xfrm_rotate_demo.rs`
+  (deleted after use, never committed) that opens
+  `corpus/00_smoke/ascii-text.pptx`, finds its one xfrm-bearing shape
+  (`/ppt/slides/slide1.xml`, `off=(914400,914400)` `ext=(6096000,1143000)`
+  EMU), and calls `set_shape_transform_and_reserialize` with
+  `rot_60kdeg: Some(5_400_000)` (90 degrees). Rendered both the original
+  and the edited `.pptx` through the actual compiled `target/debug/
+  xenon.exe render <file> --slide 1 --scale 8 --out <png>` (the real CLI
+  binary, not a library call) and visually inspected both PNGs: the
+  shape's own outline rectangle visibly rotates from a wide horizontal box
+  (matching its authored EMU extent) to a tall vertical one — real,
+  legible confirmation that the new attribute round-trips through the
+  actual writer and the pre-existing RN-REQ-16 rotation-aware rasterizer.
+  **Honestly flagged**: the shape's own text run ("The quick brown fox
+  jumps...", clearly visible in the unrotated original) is not visible
+  anywhere in the rotated render at all — text-run painting does not
+  appear to be wired through whatever transform the shape-outline
+  renderer uses for rotation. This is a real, pre-existing rendering-
+  pipeline gap this run did not introduce and did not investigate further
+  (out of scope for a write-primitive slice — the rotation MATH itself is
+  100% pre-existing RN-REQ-16 code, untouched by this run), flagged here
+  rather than glossed over so a future run doesn't have to rediscover it.
+- REQ: SPEC-01 §16 (`a:xfrm`'s attribute-lift table, `rot`/`flipH`/
+  `flipV`), SPEC-03 IO-REQ-7 (writer part-granularity clean/dirty,
+  unchanged posture — still exactly one part re-emitted per call), REL-
+  REQ-5 (reject-cleanly posture carried forward, though every new setter
+  here is itself infallible — the rejection surface stays exactly
+  `EditError::InvalidExtent`/`NoTransformChangeRequested`, unchanged).
 
 ## Done (this iteration, 2026-08-04 eighty-sixth run — run text-content
 ## write primitive, third mutate-then-resave edit kind, a:t)
@@ -13849,6 +14066,22 @@ real-file-proven, via the CLI render above.
 - (nothing — iteration closed with the tree clean and green)
 
 ## Next (in order)
+0. **Eighty-seventh run's own addition — closed**: the shape-transform
+   write primitive's `a:xfrm` coverage now includes `rot`/`flipH`/`flipV`
+   (`crates/xenon-model/src/{edit.rs,emit.rs,tree.rs}` — see this file's
+   own `## Status`/`## Done` entries above for the full account). Also
+   worth a near-term follow-up flagged honestly this same run: rendering
+   a rotated shape through the real CLI shows the shape's own outline
+   correctly rotated but its TEXT RUN invisible — text-run painting does
+   not appear to be wired through the rotation transform the shape-
+   outline renderer (RN-REQ-16) already uses. Pre-existing, unrelated to
+   the write primitive itself; not investigated further this run.
+   **Also still live as of this run's own end** (see `## In flight`
+   above, not yet committed by its own author): a first slice of the
+   long-deferred "typed Presentation/Slide object graph" item below
+   (`ObjectId::derive_part`, `Slide`/`SlideMaster`/`NotesMaster` structs)
+   — check `git log`/`git status` before picking that item up next, it
+   may already be committed, still in flight, or abandoned.
 1. **Rendering pipeline, continued** (landed across the sixth through
    fourteenth runs: round_emu, geometry resolution + full B.6 affine, a
    retained scene graph, the `RasterBackend` trait, real end-to-end

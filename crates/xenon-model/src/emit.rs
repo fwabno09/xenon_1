@@ -62,14 +62,26 @@
 //! see [`EditKind`]'s own doc comment). `a:off`/`a:ext` are BOTH `a:xfrm`'s
 //! own *child elements* (schema-ordered, exactly like `a:solidFill` under
 //! `a:rPr`), so this new path reuses [`wrap_element`]'s content-only
-//! splice mechanism throughout — this round never touches `a:xfrm`'s own
-//! `rot`/`flipH`/`flipV` *attributes* at all (deferred scope, see
-//! [`crate::edit::ShapeTransformEdit`]'s own doc comment), so there is no
-//! shape-level counterpart to [`build_run_props_start_tag`]'s start-tag
-//! rewrite needed here. See [`emit_sp_pr`]/[`emit_xfrm`]'s own doc
-//! comments for the descent this new path takes: `emit_shape` ->
-//! `emit_sp_pr` (mirrors `emit_run`'s own shape) -> `emit_xfrm` (mirrors
-//! `emit_run_props`'s own shape).
+//! splice mechanism throughout for `a:off`/`a:ext` — `a:xfrm`'s own `rot`/
+//! `flipH`/`flipV` *attributes* were deferred scope as of this original
+//! slice (see [`crate::edit::ShapeTransformEdit`]'s own doc comment
+//! history), so this original slice had no shape-level counterpart to
+//! [`build_run_props_start_tag`]'s start-tag rewrite at all. See
+//! [`emit_sp_pr`]/[`emit_xfrm`]'s own doc comments for the descent this new
+//! path takes: `emit_shape` -> `emit_sp_pr` (mirrors `emit_run`'s own
+//! shape) -> `emit_xfrm` (mirrors `emit_run_props`'s own shape).
+//!
+//! **A later slice closed that deferred scope**:
+//! [`crate::tree::Xfrm::set_rotation`]/[`crate::tree::Xfrm::set_flip_h`]/
+//! [`crate::tree::Xfrm::set_flip_v`] mutate `a:xfrm`'s own three
+//! attributes; [`XfrmAttrsEdit`] carries which of them one edit
+//! touched (a fourth, attribute-level signal alongside [`XfrmChildEdit`]'s
+//! child-element one), and [`build_xfrm_start_tag`] is the shape-level
+//! counterpart of [`build_run_props_start_tag`] this module's own doc
+//! comment above said didn't exist yet — reached only when at least one
+//! attribute was actually touched (see [`emit_xfrm`]/[`XfrmAttrsEdit`]'s
+//! own doc comments for the full four-combination reasoning: pre-existing-
+//! vs-fresh `a:xfrm` crossed with touched-vs-untouched attributes).
 //!
 //! **This module's third edit kind** (as of this slice), back down at the
 //! RUN level alongside the first: given a [`LiftedPart`] mutated instead by
@@ -232,28 +244,71 @@ pub enum XfrmChildEdit {
     },
 }
 
-/// Bundles both `a:xfrm` children's own edit signals plus `a:xfrm` itself's
-/// own pre-edit state, threaded from
-/// [`crate::edit::set_shape_transform_and_reserialize`] (which captures
-/// all of this BEFORE mutating, the same "snapshot prior state before
-/// mutating" pattern that module's own `set_run_color_and_reserialize`
-/// already uses for [`ColorEdit`]) down to [`emit_sp_pr`]/[`emit_xfrm`].
+/// Which of `a:xfrm`'s own three ATTRIBUTES (`rot`/`flipH`/`flipV`) one edit
+/// touched — the attribute-level counterpart of [`XfrmChildEdit`]'s own
+/// child-ELEMENT edit signal for `a:off`/`a:ext`. Needed as its own
+/// explicit signal (rather than read back out of [`Xfrm::rot_60kdeg`]/
+/// `flip_h`/`flip_v`'s own current value, the way [`build_run_props_start_tag`]
+/// reads `RunProps::sz`/`b`/`i`/`u`'s own `Option`-ness) because those three
+/// `Xfrm` fields are typed as plain, always-populated values (SPEC-01's
+/// attribute-lift table gives each of them a defined ECMA default rather
+/// than an absent/present distinction worth modeling as `Option` — see
+/// [`Xfrm`]'s own doc comment) — so "the field's current value" alone can
+/// never distinguish "this edit just set rot to 0" from "rot was already 0
+/// (or absent, defaulting to 0) and this edit never touched it at all", the
+/// distinction [`build_xfrm_start_tag`] needs to decide whether to rewrite
+/// each attribute or reproduce it byte-for-byte from the source. Three
+/// independent bools, not one combined flag: [`crate::edit::ShapeTransformEdit`]
+/// lets a caller touch any subset of `rot_60kdeg`/`flip_h`/`flip_v` in one
+/// call, exactly like its own `off`/`ext` pair.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XfrmAttrsEdit {
+    /// This edit touched `Xfrm::rot_60kdeg` (via [`Xfrm::set_rotation`]).
+    pub rot: bool,
+    /// This edit touched `Xfrm::flip_h` (via [`Xfrm::set_flip_h`]).
+    pub flip_h: bool,
+    /// This edit touched `Xfrm::flip_v` (via [`Xfrm::set_flip_v`]).
+    pub flip_v: bool,
+}
+
+impl XfrmAttrsEdit {
+    /// True when at least one of the three attributes was touched — the
+    /// gate [`emit_xfrm`] uses to decide whether `a:xfrm`'s own start tag
+    /// needs rebuilding at all (an all-`false` value means the existing
+    /// "reuse the whole element verbatim via [`wrap_element`]" path stays
+    /// completely unchanged, exactly as it was before this type existed).
+    fn touched_any(self) -> bool {
+        self.rot || self.flip_h || self.flip_v
+    }
+}
+
+/// Bundles both `a:xfrm` children's own edit signals, its own three
+/// attributes' edit signal, plus `a:xfrm` itself's own pre-edit state,
+/// threaded from [`crate::edit::set_shape_transform_and_reserialize`]
+/// (which captures all of this BEFORE mutating, the same "snapshot prior
+/// state before mutating" pattern that module's own
+/// `set_run_color_and_reserialize` already uses for [`ColorEdit`]) down to
+/// [`emit_sp_pr`]/[`emit_xfrm`].
 #[derive(Debug, Clone, Copy)]
 pub struct XfrmEdit {
     /// The edit signal for `a:off`.
     pub off: XfrmChildEdit,
     /// The edit signal for `a:ext`.
     pub ext: XfrmChildEdit,
+    /// The edit signal for `a:xfrm`'s own `rot`/`flipH`/`flipV`
+    /// attributes — see [`XfrmAttrsEdit`]'s own doc comment.
+    pub attrs: XfrmAttrsEdit,
     /// `Some(prior xfrm's own captured ordinal)` when `a:xfrm` itself
     /// already existed on this shape's `p:spPr` before this edit (rebuild
     /// in place at that slot, reusing its own original start/end tag bytes
-    /// verbatim — this round never touches `a:xfrm`'s own attributes, see
-    /// this module's own doc comment); `None` when `a:xfrm` itself is
-    /// being freshly inserted into `p:spPr`'s own content (no prior
-    /// ordinal to preserve, and no original tag bytes to reuse either —
-    /// the same `ColorEdit::Inserted`-style "ordinal: None" posture,
-    /// generalized here to the parent `a:xfrm` element itself, one level
-    /// up from where [`ColorEdit`] applies it to `a:solidFill`).
+    /// verbatim when `attrs` is untouched, or rebuilding just the start tag
+    /// via [`build_xfrm_start_tag`] when it isn't — see [`emit_xfrm`]'s own
+    /// doc comment); `None` when `a:xfrm` itself is being freshly inserted
+    /// into `p:spPr`'s own content (no prior ordinal to preserve, and no
+    /// original tag bytes to reuse either — the same `ColorEdit::Inserted`-
+    /// style "ordinal: None" posture, generalized here to the parent
+    /// `a:xfrm` element itself, one level up from where [`ColorEdit`]
+    /// applies it to `a:solidFill`).
     pub xfrm_ordinal: Option<u32>,
 }
 
@@ -595,6 +650,15 @@ fn original_run_props_content(tree: &RawTree, elem_node: usize) -> Vec<u8> {
 /// self-closing form — the same conversion [`wrap_element`]'s own doc
 /// comment already establishes for the color-only case, generalized here
 /// to run off the REBUILT start tag instead of the verbatim original one.
+///
+/// Despite the name, this function's own logic is generic over any
+/// already-existing element being given a freshly-rebuilt start tag — it
+/// only ever queries `tree.node(elem_node)` for the element's own original
+/// end-tag bytes/`empty_form`/`name`, never anything `RunProps`-specific.
+/// [`emit_xfrm`] reuses it unchanged for `a:xfrm`'s own `rot`/`flipH`/
+/// `flipV` attribute rewrite (paired with [`build_xfrm_start_tag`] instead
+/// of [`build_run_props_start_tag`]) rather than duplicating this exact
+/// compose step under a second name.
 fn wrap_run_props(tree: &RawTree, elem_node: usize, start_tag: &[u8], content: &[u8]) -> Vec<u8> {
     let RawKind::Element {
         start_tag: orig_start_tag,
@@ -884,39 +948,78 @@ fn emit_txbody(
 /// `a:xfrm` (the leaf, mirroring [`emit_run_props`]'s own shape): rebuild
 /// its own CONTENT (`a:off`/`a:ext`, each independently untouched-verbatim/
 /// inserted/replaced per `xfrm_edit`; `a:chOff`/`a:chExt`, always
-/// untouched-verbatim when present — see below) and, only when `a:xfrm`
-/// itself is being freshly inserted, its own START/END tags too.
+/// untouched-verbatim when present — see below) and, when `a:xfrm` itself
+/// is being freshly inserted OR `xfrm_edit.attrs` says this edit touched at
+/// least one of `rot`/`flipH`/`flipV`, its own START/END tags too.
 ///
-/// This round never edits `a:xfrm`'s own `rot`/`flipH`/`flipV`
-/// *attributes* (module doc comment; [`crate::edit::ShapeTransformEdit`]'s
-/// own scope statement) — so, unlike [`build_run_props_start_tag`], which
-/// always rebuilds `a:rPr`'s own start tag around potentially-mutated
-/// `sz`/`b`/`i`/`u`, this function never needs to touch `a:xfrm`'s own
-/// attributes at all. When `a:xfrm` already existed
-/// (`xfrm_edit.xfrm_ordinal` is `Some`, so `xfrm.at.node` is a genuine
-/// node index into `tree` — see [`XfrmEdit::xfrm_ordinal`]'s own doc
-/// comment), this function is simply [`wrap_element`] applied to that
+/// **Two independent axes, not one**: whether `a:xfrm` itself is
+/// pre-existing or freshly inserted (`xfrm_edit.xfrm_ordinal`), and whether
+/// this edit touched any of its three attributes (`xfrm_edit.attrs`) — a
+/// caller may set `rot` alone on an ALREADY-EXISTING `a:xfrm` (needing a
+/// start-tag rebuild but no fresh-element synthesis), or set `off` alone on
+/// a freshly-inserted one (needing fresh-element synthesis but no attribute
+/// rebuild, exactly the pre-existing behavior this function already had),
+/// or any other combination — this function's own final `match` below
+/// handles all four combinations explicitly.
+///
+/// When `a:xfrm` already existed (`xfrm_edit.xfrm_ordinal` is `Some`, so
+/// `xfrm.at.node` is a genuine node index into `tree` — see
+/// [`XfrmEdit::xfrm_ordinal`]'s own doc comment) **and** `xfrm_edit.attrs`
+/// is untouched, this function is simply [`wrap_element`] applied to that
 /// node: `a:xfrm`'s original start/end tag bytes (rot/flipH/flipV and any
 /// unknown attributes included) are reused byte-for-byte, unconditionally
 /// — no rebuild mechanism is needed at all, the same shape
 /// [`wrap_element`]'s own doc comment already establishes for the
-/// color-only feature's `a:rPr` case. When `a:xfrm` is being freshly
-/// inserted (`xfrm_edit.xfrm_ordinal` is `None` — `xfrm.at.node` is
-/// **not** a real `a:xfrm` node in this case, see
-/// [`crate::tree::SpPr::xfrm_or_insert`]'s own doc comment for why, so
-/// this function must not query `tree` for it), a bare `<a:xfrm>` open tag
-/// and matching `</a:xfrm>` close tag are synthesized directly — correct,
-/// not a lossy simplification: a freshly-synthesized [`Xfrm`] always has
+/// color-only feature's `a:rPr` case, and the exact behavior this function
+/// had before `a:xfrm`'s own attributes were ever in scope. When `a:xfrm`
+/// already existed **and** `xfrm_edit.attrs` touched at least one
+/// attribute, [`build_xfrm_start_tag`] rebuilds just the start tag (the
+/// attribute-level counterpart of [`build_run_props_start_tag`]) and
+/// [`wrap_run_props`] composes it with the (possibly also rebuilt) content
+/// — reusing that function even though its name says "run props": its own
+/// logic (start tag + content + the original element's own closing
+/// convention) is generic over any already-existing element, not
+/// `RunProps`-specific, see its own doc comment.
+///
+/// When `a:xfrm` is being freshly inserted (`xfrm_edit.xfrm_ordinal` is
+/// `None` — `xfrm.at.node` is **not** a real `a:xfrm` node in this case,
+/// see [`crate::tree::SpPr::xfrm_or_insert`]'s own doc comment for why, so
+/// this function must not query `tree` for it), a `<a:xfrm ...>` open tag
+/// (attributes included only for whichever of `rot`/`flipH`/`flipV`
+/// `xfrm_edit.attrs` says this edit touched — see below) and matching
+/// `</a:xfrm>` close tag are synthesized directly. For an untouched
+/// attribute on a fresh insert, omitting it is correct, not a lossy
+/// simplification: a freshly-synthesized [`Xfrm`] always has
 /// `rot_60kdeg: 0`/`flip_h: false`/`flip_v: false`
-/// ([`crate::tree::SpPr::xfrm_or_insert`]'s own contract), which are
-/// exactly ECMA's own stated default values for those three attributes —
-/// omitting them is equivalent to authoring them at their default, not a
-/// different, lossy value. Content is never empty on this path (at least
-/// one of `a:off`/`a:ext` is always being inserted/replaced — an
-/// all-`Untouched` edit is rejected up front by
+/// ([`crate::tree::SpPr::xfrm_or_insert`]'s own contract), exactly ECMA's
+/// own stated default values for those three attributes — omitting an
+/// untouched one is equivalent to authoring it at its default. A TOUCHED
+/// attribute on a fresh insert (e.g. a caller rotates a placeholder shape
+/// that never had its own `a:xfrm` at all) is written explicitly instead,
+/// from `xfrm`'s own current (already-mutated) value — the same "explicit
+/// edit signal always wins, even when the value happens to equal the
+/// default" posture [`build_run_props_start_tag`] already takes for
+/// `props.bold == Some(false)`. At least one of `a:off`/`a:ext`/`rot`/
+/// `flipH`/`flipV` is always being inserted/replaced/touched on this whole
+/// path — an all-untouched edit is rejected up front by
 /// [`crate::edit::ShapeTransformEdit::is_empty`] before this function is
-/// ever reached), so there is no self-closing-tag case to handle here
-/// unlike [`wrap_run_props`]'s own `a:rPr` case.
+/// ever reached — but CONTENT specifically (the `a:off`/`a:ext` child
+/// bytes) *can* still be empty here: a caller may touch only `rot`/
+/// `flipH`/`flipV` on a freshly-inserted `a:xfrm` that has no `a:off`/
+/// `a:ext` at all, e.g. rotating a placeholder shape that inherits its own
+/// position/size and has never authored its own `a:xfrm`. That produces a
+/// non-self-closing `<a:xfrm rot="..."></a:xfrm>` with empty content
+/// (rather than a self-closing `<a:xfrm rot="..."/>`) — schema-valid
+/// (`CT_Transform2D`'s `off`/`ext` are both `minOccurs="0"`) and
+/// byte-for-byte reparseable, just not the minimal-diff form
+/// [`wrap_run_props`]'s own self-closing branch would pick for an
+/// ALREADY-EXISTING element with empty content; this function's own
+/// fresh-insert branch does not reuse [`wrap_run_props`] at all (it
+/// synthesizes both tags directly, since there is no original element to
+/// query for `empty_form`/end-tag bytes in the first place — see
+/// [`crate::tree::SpPr::xfrm_or_insert`]'s own doc comment), so this
+/// asymmetry is inherent to the fresh-insert case, not a missed
+/// optimization.
 ///
 /// `a:chOff`/`a:chExt` (group-child-space) are never touched by this
 /// slice — out of scope, module doc comment — but [`Xfrm`] types them
@@ -1001,15 +1104,137 @@ fn emit_xfrm(tree: &RawTree, xfrm: &Xfrm, xfrm_edit: XfrmEdit) -> Option<Vec<u8>
     let content = merged_content(&items, &xfrm.unknown);
 
     Some(match xfrm_edit.xfrm_ordinal {
+        Some(_) if xfrm_edit.attrs.touched_any() => {
+            let start_tag = build_xfrm_start_tag(tree, xfrm.at.node, xfrm, xfrm_edit.attrs);
+            wrap_run_props(tree, xfrm.at.node, &start_tag, &content)
+        }
         Some(_) => wrap_element(tree, xfrm.at.node, &content),
         None => {
-            let mut out = Vec::with_capacity(content.len() + "<a:xfrm></a:xfrm>".len());
-            out.extend_from_slice(b"<a:xfrm>");
+            let mut out = Vec::with_capacity(content.len() + "<a:xfrm></a:xfrm>".len() + 48);
+            out.extend_from_slice(b"<a:xfrm");
+            push_xfrm_touched_attrs(&mut out, xfrm, xfrm_edit.attrs);
+            out.push(b'>');
             out.extend_from_slice(&content);
             out.extend_from_slice(b"</a:xfrm>");
             out
         }
     })
+}
+
+/// Appends whichever of `rot`/`flipH`/`flipV` `attrs_edit` says was
+/// touched, formatted from `xfrm`'s own CURRENT (already-mutated) value —
+/// shared by [`emit_xfrm`]'s own fresh-insert branch (appending to a bare
+/// `<a:xfrm`) and [`build_xfrm_start_tag`]'s own "touched attribute absent
+/// from the original tag" fallback (appending to a start tag rebuilt from
+/// an existing element) so the exact attribute-formatting convention (plain
+/// decimal `rot`; `"1"`/`"0"` `flipH`/`flipV`, the same canonical boolean
+/// spelling [`build_run_props_start_tag`] already uses for `b`/`i`) lives
+/// in exactly one place.
+fn push_xfrm_touched_attrs(out: &mut Vec<u8>, xfrm: &Xfrm, attrs_edit: XfrmAttrsEdit) {
+    if attrs_edit.rot {
+        push_attr(out, b"rot", xfrm.rot_60kdeg.to_string().as_bytes());
+    }
+    if attrs_edit.flip_h {
+        push_attr(out, b"flipH", if xfrm.flip_h { b"1" } else { b"0" });
+    }
+    if attrs_edit.flip_v {
+        push_attr(out, b"flipV", if xfrm.flip_v { b"1" } else { b"0" });
+    }
+}
+
+/// Rebuild `a:xfrm`'s own START-TAG bytes around mutated `rot`/`flipH`/
+/// `flipV` attributes — the `a:xfrm` counterpart of
+/// [`build_run_props_start_tag`], reached only when [`XfrmAttrsEdit::touched_any`]
+/// is true (see [`emit_xfrm`]'s own doc comment for why an untouched
+/// `attrs` never reaches this function at all: the existing element is
+/// reused byte-for-byte via [`wrap_element`] instead, cheaper and provably
+/// no-op-equivalent).
+///
+/// Unlike [`build_run_props_start_tag`] — which can tell "write this
+/// attribute" from "omit it" purely from `RunProps::sz`/`b`/`i`/`u` each
+/// being `Option` — `Xfrm::rot_60kdeg`/`flip_h`/`flip_v` are plain,
+/// always-populated fields (see [`XfrmAttrsEdit`]'s own doc comment for
+/// why), so this function consults `attrs_edit`'s own three bools instead:
+/// for each of `rot`/`flipH`/`flipV` found among the ORIGINAL element's own
+/// attrs, TOUCHED ones are substituted with `xfrm`'s current value
+/// (formatted per the same convention [`push_xfrm_touched_attrs`] uses);
+/// UNTOUCHED ones are reproduced from their own original raw bytes,
+/// unchanged — a real difference from `build_run_props_start_tag`, which
+/// always re-derives every one of its four attributes from the current
+/// model value regardless of whether this specific call touched it (safe
+/// there only because an untouched `Option` field's value is, by
+/// construction, identical to whatever was originally authored — not true
+/// here, since "untouched" and "the field's current value" are genuinely
+/// different pieces of information for a non-`Option` field). Every other
+/// original attribute passes through unchanged, in its original position,
+/// same "double-quoted, not necessarily the source's own quoting" honest
+/// limitation [`build_run_props_start_tag`]'s own doc comment already
+/// states. After that pass, any TOUCHED attribute not found among the
+/// original attrs at all (a genuinely new attribute) is appended at the
+/// end via [`push_xfrm_touched_attrs`].
+///
+/// Always produces a tag ending in a bare `>` (never self-closing `/>`) —
+/// same contract as [`build_run_props_start_tag`], for the same reason
+/// ([`emit_xfrm`]'s own doc comment: content is never empty on this path).
+fn build_xfrm_start_tag(
+    tree: &RawTree,
+    elem_node: usize,
+    xfrm: &Xfrm,
+    attrs_edit: XfrmAttrsEdit,
+) -> Vec<u8> {
+    let RawKind::Element { attrs, name, .. } = &tree.node(elem_node).kind else {
+        // Not an element -- unreachable on any node index this module is
+        // ever handed (same defensive posture as `wrap_element`'s own
+        // branch), but total rather than panicking (REL-REQ-5).
+        return Vec::new();
+    };
+
+    let mut seen_rot = false;
+    let mut seen_flip_h = false;
+    let mut seen_flip_v = false;
+    let mut out = Vec::with_capacity(64);
+    out.push(b'<');
+    out.extend_from_slice(name);
+    for attr in attrs {
+        match attr.name.as_slice() {
+            b"rot" => {
+                seen_rot = true;
+                if attrs_edit.rot {
+                    push_attr(&mut out, b"rot", xfrm.rot_60kdeg.to_string().as_bytes());
+                } else {
+                    push_attr(&mut out, &attr.name, &attr.value_raw);
+                }
+            }
+            b"flipH" => {
+                seen_flip_h = true;
+                if attrs_edit.flip_h {
+                    push_attr(&mut out, b"flipH", if xfrm.flip_h { b"1" } else { b"0" });
+                } else {
+                    push_attr(&mut out, &attr.name, &attr.value_raw);
+                }
+            }
+            b"flipV" => {
+                seen_flip_v = true;
+                if attrs_edit.flip_v {
+                    push_attr(&mut out, b"flipV", if xfrm.flip_v { b"1" } else { b"0" });
+                } else {
+                    push_attr(&mut out, &attr.name, &attr.value_raw);
+                }
+            }
+            _ => push_attr(&mut out, &attr.name, &attr.value_raw),
+        }
+    }
+    if !seen_rot && attrs_edit.rot {
+        push_attr(&mut out, b"rot", xfrm.rot_60kdeg.to_string().as_bytes());
+    }
+    if !seen_flip_h && attrs_edit.flip_h {
+        push_attr(&mut out, b"flipH", if xfrm.flip_h { b"1" } else { b"0" });
+    }
+    if !seen_flip_v && attrs_edit.flip_v {
+        push_attr(&mut out, b"flipV", if xfrm.flip_v { b"1" } else { b"0" });
+    }
+    out.push(b'>');
+    out
 }
 
 /// `p:spPr` (mirrors [`emit_run`]'s own shape one level up): `a:xfrm`

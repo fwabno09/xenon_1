@@ -41,11 +41,14 @@
 //! run's own `a:rPr` to one shape's own `p:spPr/a:xfrm`. Scope, precisely:
 //! one part, one shape, identified by `shape_id` alone (no
 //! `paragraph_index`/`run_index` — a shape-transform edit never descends
-//! into `p:txBody` at all); `a:off` (position) and `a:ext` (size) only —
-//! `a:xfrm`'s own `rot`/`flipH`/`flipV` *attributes* are deliberately
-//! **out of scope this round** (a `build_run_props_start_tag`-style
-//! attribute rewrite would be needed for them; a later slice's job, not
-//! this one's); the target shape must be a top-level `p:sp`/`p:cxnSp` on
+//! into `p:txBody` at all); `a:off` (position), `a:ext` (size), and (as of
+//! a later slice, see [`ShapeTransformEdit::rot_60kdeg`]/
+//! [`ShapeTransformEdit::flip_h`]/[`ShapeTransformEdit::flip_v`]) `a:xfrm`'s
+//! own `rot`/`flipH`/`flipV` *attributes* — the original slice that added
+//! this function left those three deliberately out of scope (a
+//! `build_run_props_start_tag`-style attribute rewrite was needed for
+//! them, which [`crate::emit::build_xfrm_start_tag`] now is); the target
+//! shape must be a top-level `p:sp`/`p:cxnSp` on
 //! the named part's own `p:spTree`, same scope as
 //! [`set_run_style_and_reserialize`] — **not** `p:pic`/`p:graphicFrame`
 //! (both also place shapes but neither shares `p:sp`/`p:cxnSp`'s exact
@@ -54,10 +57,9 @@
 //! **direct child**, no `p:spPr` wrapper at all, a structurally different
 //! case) and **not** `p:grpSp` (a group's own `p:grpSpPr/a:xfrm` is
 //! child-coordinate-space, `chOff`/`chExt`-bearing, a different concern —
-//! see [`crate::tree::GroupShape`]'s own doc comment). Both narrower-
-//! than-the-full-addressable-surface scope statements — the shape-kind one
-//! and the off/ext-only one — are stated plainly here rather than silently
-//! assumed, matching this crate's own established "narrower than the full
+//! see [`crate::tree::GroupShape`]'s own doc comment). This shape-kind
+//! scope statement is stated plainly here rather than silently assumed,
+//! matching this crate's own established "narrower than the full
 //! addressable surface, stated honestly" posture.
 //!
 //! [`set_run_text_and_reserialize`] is this module's third entry point (as
@@ -88,7 +90,9 @@ use xenon_opc::writer::{compress_member, write_zip, RawMember, WriteError};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawTree, XmlError};
 
-use crate::emit::{emit_edited_part, ColorEdit, EditKind, TextEdit, XfrmChildEdit, XfrmEdit};
+use crate::emit::{
+    emit_edited_part, ColorEdit, EditKind, TextEdit, XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
+};
 use crate::lift::{lift_part, LiftError};
 use crate::object_id::ObjectId;
 use crate::tree::{Run, RunProps, Shape, ShapeNode, ShapeTree};
@@ -847,13 +851,29 @@ pub struct ShapeTransformEdit {
     /// i64)` shape has no invalid value to reject in the first place —
     /// [`crate::tree::Xfrm::set_off`] is infallible).
     pub ext: Option<(i64, i64)>,
+    /// New rotation, in 1/60000 degree
+    /// ([`crate::tree::Xfrm::set_rotation`]'s own unit); `None` leaves
+    /// `@rot` untouched. Infallible, same reasoning as `off` — see
+    /// [`crate::tree::Xfrm::set_rotation`]'s own doc comment for why every
+    /// `i32` (including negative) is accepted.
+    pub rot_60kdeg: Option<i32>,
+    /// New horizontal-flip flag ([`crate::tree::Xfrm::set_flip_h`]);
+    /// `None` leaves `@flipH` untouched.
+    pub flip_h: Option<bool>,
+    /// New vertical-flip flag ([`crate::tree::Xfrm::set_flip_v`]); `None`
+    /// leaves `@flipV` untouched.
+    pub flip_v: Option<bool>,
 }
 
 impl ShapeTransformEdit {
     /// True when every field is `None` — no actual change requested.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.off.is_none() && self.ext.is_none()
+        self.off.is_none()
+            && self.ext.is_none()
+            && self.rot_60kdeg.is_none()
+            && self.flip_h.is_none()
+            && self.flip_v.is_none()
     }
 }
 
@@ -872,12 +892,14 @@ impl ShapeTransformEdit {
 /// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
 /// the named part, walks its shape tree to the top-level `p:sp`/`p:cxnSp`
 /// identified by `shape_id`, applies whichever fields of `edit` are `Some`
-/// (either or both of position/size, in one call —
-/// [`crate::tree::Xfrm::set_off`]/[`crate::tree::Xfrm::set_ext`], reached
-/// through [`crate::tree::SpPr::xfrm_or_insert`]), re-emits that one
-/// part's bytes via [`emit_edited_part`] (every byte outside the touched
-/// `a:xfrm` unchanged from the original — [`crate::emit`]'s own contract),
-/// and reassembles the whole package
+/// (any subset of position/size/rotation/flipH/flipV, in one call —
+/// [`crate::tree::Xfrm::set_off`]/[`crate::tree::Xfrm::set_ext`]/
+/// [`crate::tree::Xfrm::set_rotation`]/[`crate::tree::Xfrm::set_flip_h`]/
+/// [`crate::tree::Xfrm::set_flip_v`], reached through
+/// [`crate::tree::SpPr::xfrm_or_insert`]), re-emits that one part's bytes
+/// via [`emit_edited_part`] (every byte outside the touched `a:xfrm`
+/// unchanged from the original — [`crate::emit`]'s own contract), and
+/// reassembles the whole package
 /// ([`reassemble_with_edited_part`] — identical reassembly discipline to
 /// [`set_run_style_and_reserialize`]'s own, see that function's own doc
 /// comment).
@@ -973,9 +995,31 @@ pub fn set_shape_transform_and_reserialize(
             }
         };
 
+        // rot/flipH/flipV are a:xfrm's own ATTRIBUTES, not child elements
+        // -- infallible (Xfrm::set_rotation/set_flip_h/set_flip_v all take
+        // plain values with nothing to reject), so unlike off/ext there is
+        // no ordinal to snapshot beforehand and no error path here; the
+        // only signal emit.rs needs is "did this call touch this
+        // attribute at all" (XfrmAttrsEdit's own doc comment explains why
+        // that can't be read back out of Xfrm's own current value).
+        let mut attrs_edit = XfrmAttrsEdit::default();
+        if let Some(rot) = edit.rot_60kdeg {
+            xfrm.set_rotation(rot);
+            attrs_edit.rot = true;
+        }
+        if let Some(flip_h) = edit.flip_h {
+            xfrm.set_flip_h(flip_h);
+            attrs_edit.flip_h = true;
+        }
+        if let Some(flip_v) = edit.flip_v {
+            xfrm.set_flip_v(flip_v);
+            attrs_edit.flip_v = true;
+        }
+
         XfrmEdit {
             off: off_edit,
             ext: ext_edit,
+            attrs: attrs_edit,
             xfrm_ordinal,
         }
     };
