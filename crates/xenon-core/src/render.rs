@@ -25,7 +25,7 @@ use xenon_xml::guard::XmlLimits;
 
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
-use crate::fonts::{carlito_face, CARLITO_REGULAR};
+use crate::fonts::{resolve_face, FontFamily, CARLITO_REGULAR};
 use crate::image::resolve_slide_images;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{slide_path_kinds, slide_unpaintable_ids};
@@ -824,17 +824,23 @@ fn resolved_color_to_rgba8(rgb: ResolvedColor) -> Rgba8 {
     }
 }
 
-/// One run's own resolved bold/italic/underline/strike/baseline-shift,
-/// looked up out of [`SlideSceneWithFills::run_styles`] by the full
-/// `(shape_id, paragraph_index, run_index)` triple — the exact lookup
-/// [`text_run_to_glyph_run`] always performed inline before this run's
-/// own wrapping slice needed the identical lookup a second time (from
-/// [`wrap_single_run_paragraph`], to pick the correct Carlito weight to
+/// One run's own resolved bold/italic/underline/strike/baseline-shift/
+/// [`FontFamily`], looked up out of [`SlideSceneWithFills::run_styles`] by
+/// the full `(shape_id, paragraph_index, run_index)` triple — the exact
+/// lookup [`text_run_to_glyph_run`] always performed inline before this
+/// run's own wrapping slice needed the identical lookup a second time
+/// (from [`wrap_single_run_paragraph`], to pick the correct weight to
 /// measure/re-shape wrapped lines against). Factored out once both call
 /// sites needed it, not duplicated — same linear-scan, same `(false,
-/// false, TextDecoration::None, TextDecoration::None, 0)` should-never-
-/// happen fallback [`text_run_to_glyph_run`]'s own doc comment already
-/// documents, unchanged by this factoring.
+/// false, TextDecoration::None, TextDecoration::None, 0,
+/// FontFamily::Carlito)` should-never-happen fallback
+/// [`text_run_to_glyph_run`]'s own doc comment already documents
+/// (`FontFamily::Carlito` added alongside the rest when
+/// [`ResolvedRunStyle::family`](crate::text::ResolvedRunStyle::family)
+/// joined this tuple — the same fallback
+/// [`family_for_typeface`](crate::fonts::family_for_typeface) itself
+/// already uses for an absent/unrecognized typeface, so an empty
+/// `run_styles` table degrades identically to "no `a:latin` authored").
 fn resolve_run_style(
     shape_id: ObjectId,
     paragraph_index: u32,
@@ -846,6 +852,7 @@ fn resolve_run_style(
     xenon_raster::backend::TextDecoration,
     xenon_raster::backend::TextDecoration,
     i32,
+    FontFamily,
 ) {
     run_styles
         .iter()
@@ -861,6 +868,7 @@ fn resolve_run_style(
                 xenon_raster::backend::TextDecoration::None,
                 xenon_raster::backend::TextDecoration::None,
                 0,
+                FontFamily::Carlito,
             ),
             |s| {
                 (
@@ -869,6 +877,7 @@ fn resolve_run_style(
                     s.underline,
                     s.strike,
                     s.baseline_shift_pct1000,
+                    s.family,
                 )
             },
         )
@@ -1256,8 +1265,8 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
 /// know its position among a shape's other paragraphs.
 ///
 /// The overflow measurement re-shapes against this run's own **already-
-/// resolved bold/italic weight** ([`resolve_run_style`] + [`carlito_face`])
-/// rather than [`CARLITO_REGULAR`] — matching exactly what
+/// resolved bold/italic weight and font family** ([`resolve_run_style`] +
+/// `resolve_face`) rather than [`CARLITO_REGULAR`] — matching exactly what
 /// [`text_run_to_glyph_run`] would have painted for this run had it not
 /// wrapped, same "re-shape for the real selected weight" correctness fix
 /// that function's own doc comment already establishes. If re-shaping any
@@ -1349,22 +1358,27 @@ type ResolvedRunFont = (
 );
 
 /// Resolve one run's own bold/italic/underline/strike/baseline-shift plus
-/// its selected Carlito weight file and that weight's own `unitsPerEm` —
-/// the common first step both [`wrap_single_run_paragraph`] and
-/// [`wrap_multi_run_paragraph`] need before either can measure/reshape a
-/// run's own text against its real selected weight (factored out once a
-/// second caller needed the identical five-plus-two-value bundle;
-/// previously inlined only in [`wrap_single_run_paragraph`], no behavior
-/// change there). `None` on the REL-REQ-5, should-never-happen case of the
-/// selected weight failing to parse (never true for the bundled, tested
-/// Carlito weights).
+/// its selected bundled-family weight file (`resolve_face`, the run's own
+/// resolved [`ResolvedRunStyle::family`](crate::text::ResolvedRunStyle::family))
+/// and that weight's own `unitsPerEm` — the common first step both
+/// [`wrap_single_run_paragraph`] and [`wrap_multi_run_paragraph`] need
+/// before either can measure/reshape a run's own text against its real
+/// selected weight (factored out once a second caller needed the
+/// identical five-plus-two-value bundle; previously inlined only in
+/// [`wrap_single_run_paragraph`], no behavior change there). **Family-aware
+/// as of `font-intake-003`'s wiring**: previously always `carlito_face`,
+/// now `resolve_face(family, bold, italic)` — a run whose own `a:latin`
+/// resolves to Tinos/Cousine/Caladea now measures/wraps/reshapes against
+/// that family's real weight file, not Carlito's. `None` on the
+/// REL-REQ-5, should-never-happen case of the selected weight failing to
+/// parse (never true for any of the four bundled, tested families).
 fn resolve_run_font(
     run: &ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
 ) -> Option<ResolvedRunFont> {
-    let (bold, italic, underline, strike, baseline_shift_pct1000) =
+    let (bold, italic, underline, strike, baseline_shift_pct1000, family) =
         resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
-    let font_bytes = carlito_face(bold, italic);
+    let font_bytes = resolve_face(family, bold, italic);
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
     Some((
         bold,
@@ -1619,54 +1633,64 @@ fn measure_substring_emu(s: &str, sz_centipt: i32, font_bytes: &[u8], upem: u16)
 /// than panicking on an invariant a different, already-tested function
 /// establishes.
 ///
-/// **Real weight selection, `font-intake-002-carlito-weights.md`**: the
-/// resolved `bold`/`italic` pair also selects [`GlyphRunPaint::font_bytes`]
-/// via [`carlito_face`] — `Some(carlito_face(bold, italic))`, always, for
-/// every run this function produces (never `None`, since Carlito's own
-/// four bundled weights cover every `bold`/`italic` combination). This is
-/// what makes every real production call site paint against a real
-/// matching Carlito weight file instead of [`CARLITO_REGULAR`] plus a
-/// faux-bold stroke/faux-italic shear (`xenon_raster::render::
-/// paint_glyph_run`'s own doc comment has the gating rule this enables).
+/// **Real weight selection, `font-intake-002-carlito-weights.md`, now
+/// family-aware as of `font-intake-003`'s own wiring to this call site**:
+/// the resolved `bold`/`italic` pair, together with the run's own resolved
+/// [`ResolvedRunStyle::family`](crate::text::ResolvedRunStyle::family),
+/// selects [`GlyphRunPaint::font_bytes`] via `resolve_face(family, bold,
+/// italic)` — `Some(..)`, always, for every run this function produces
+/// (never `None`, since all four bundled families now have complete
+/// four-weight coverage). This is what makes every real production call
+/// site paint against a real matching weight file instead of
+/// [`CARLITO_REGULAR`] plus a faux-bold stroke/faux-italic shear
+/// (`xenon_raster::render::paint_glyph_run`'s own doc comment has the
+/// gating rule this enables) — and, for a run whose own `a:latin`
+/// resolves to a *non*-Carlito family, against that family's own real
+/// glyph outlines rather than Carlito's substituted onto a different
+/// typeface's name.
 ///
-/// **Re-shaping for bold/italic runs — a real-file-caught correctness
-/// fix, not an optional nicety**: [`ResolvedTextRun::glyphs_emu`] is
-/// *always* shaped against [`CARLITO_REGULAR`]
-/// ([`resolve_slide_text_runs`]'s own doc comment/implementation — the
-/// bold/italic *style* isn't even visible yet at that pass's own point in
-/// the pipeline, it is resolved separately, later, by
-/// [`resolve_slide_run_styles`]). A glyph id and its advance width are
-/// only meaningful **relative to the specific font file they were shaped
-/// against** — `cmap`-to-glyph-id assignment and `hmtx` advances are not
-/// guaranteed to line up across a family's own weight files (confirmed
-/// empirically against the real bundled Carlito weights, not assumed:
-/// painting `CARLITO_REGULAR`-shaped glyph ids/advances against `CARLITO_
-/// ITALIC`'s/`CARLITO_BOLD`'s own outlines produced visibly wrong glyphs
-/// and overlapping text on real fixtures, e.g. `Test_Examples/pptx/
-/// poi_alterman_security.pptx` slide1's italic subtitle — garbled
-/// characters, not merely a slightly-off metric). So whenever `bold ||
-/// italic` selects a *different* weight than the one `glyphs_emu` was
-/// already shaped against, this function re-shapes `run.text` from
-/// scratch against that selected weight (`reshape_glyphs`, the same
-/// `RustybuzzShaper::shape` + `ShapedGlyph::to_emu` pipeline
-/// `resolve_paragraph_text_runs` itself uses, just against a different
-/// font) — real, font-correct glyph ids/advances for the font actually
-/// being painted, not a mismatched reuse. The common `bold == false &&
-/// italic == false` case is untouched (`carlito_face(false, false) ==
-/// CARLITO_REGULAR`, byte-identical to what `glyphs_emu` was already
-/// shaped against, so reusing it verbatim is both correct and avoids
-/// needlessly re-shaping every plain run). `reshape_glyphs`'s own
-/// REL-REQ-5, should-never-happen `None` case (unparseable font bytes —
-/// never true for the bundled, tested Carlito weights) falls back to the
-/// original `glyphs_emu` rather than losing the run's text.
+/// **Re-shaping for bold/italic *or non-Carlito-family* runs — a
+/// real-file-caught correctness fix, not an optional nicety**:
+/// [`ResolvedTextRun::glyphs_emu`] is *always* shaped against
+/// [`CARLITO_REGULAR`] ([`resolve_slide_text_runs`]'s own doc comment/
+/// implementation — neither the bold/italic style nor the resolved family
+/// is even visible yet at that pass's own point in the pipeline; both are
+/// resolved separately, later, by [`resolve_slide_run_styles`]). A glyph
+/// id and its advance width are only meaningful **relative to the
+/// specific font file they were shaped against** — `cmap`-to-glyph-id
+/// assignment and `hmtx` advances are not guaranteed to line up across
+/// either a family's own weight files or two different bundled families
+/// entirely (confirmed empirically against the real bundled Carlito
+/// weights, not assumed: painting `CARLITO_REGULAR`-shaped glyph ids/
+/// advances against `CARLITO_ITALIC`'s/`CARLITO_BOLD`'s own outlines
+/// produced visibly wrong glyphs and overlapping text on real fixtures,
+/// e.g. `Test_Examples/pptx/poi_alterman_security.pptx` slide1's italic
+/// subtitle — garbled characters, not merely a slightly-off metric; the
+/// cross-*family* case is the same risk, one axis wider). So whenever
+/// `bold || italic || family != FontFamily::Carlito` selects a *different*
+/// weight/family than the one `glyphs_emu` was already shaped against,
+/// this function re-shapes `run.text` from scratch against that selected
+/// weight (`reshape_glyphs`, the same `RustybuzzShaper::shape` +
+/// `ShapedGlyph::to_emu` pipeline `resolve_paragraph_text_runs` itself
+/// uses, just against a different font) — real, font-correct glyph ids/
+/// advances for the font actually being painted, not a mismatched reuse.
+/// The common `bold == false && italic == false && family ==
+/// FontFamily::Carlito` case is untouched (`resolve_face(FontFamily::
+/// Carlito, false, false) == CARLITO_REGULAR`, byte-identical to what
+/// `glyphs_emu` was already shaped against, so reusing it verbatim is both
+/// correct and avoids needlessly re-shaping every plain run). `reshape_
+/// glyphs`'s own REL-REQ-5, should-never-happen `None` case (unparseable
+/// font bytes — never true for any of the four bundled, tested families)
+/// falls back to the original `glyphs_emu` rather than losing the run's
+/// text.
 fn text_run_to_glyph_run(
     run: ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
 ) -> (ObjectId, GlyphRunPaint) {
-    let (bold, italic, underline, strike, baseline_shift_pct1000) =
+    let (bold, italic, underline, strike, baseline_shift_pct1000, family) =
         resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
-    let selected_font_bytes = carlito_face(bold, italic);
-    let glyphs_emu = if bold || italic {
+    let selected_font_bytes = resolve_face(family, bold, italic);
+    let glyphs_emu = if bold || italic || family != FontFamily::Carlito {
         reshape_glyphs(&run.text, run.sz_centipt, selected_font_bytes).unwrap_or(run.glyphs_emu)
     } else {
         run.glyphs_emu
@@ -1679,11 +1703,11 @@ fn text_run_to_glyph_run(
             color: resolved_color_to_rgba8(run.color),
             bold,
             italic,
-            // font-intake-002-carlito-weights.md's own real-weight-file
-            // wiring: always Some, never falls through to
-            // xenon_raster::render::paint_glyph_run's own `font_bytes ==
-            // None` faux-transform fallback in practice, since
-            // `carlito_face` covers all four bold/italic combinations —
+            // font-intake-002/003's own real-weight-file wiring: always
+            // Some, never falls through to xenon_raster::render::
+            // paint_glyph_run's own `font_bytes == None` faux-transform
+            // fallback in practice, since `resolve_face` covers all four
+            // bold/italic combinations across all four bundled families —
             // see that function's own doc comment for why the type stays
             // `Option` regardless (a genuine future-font-without-full-
             // coverage axis, not dead code today).
@@ -1773,6 +1797,29 @@ mod glyph_run_conversion_tests {
         bold: bool,
         italic: bool,
     ) -> ResolvedRunStyle {
+        style_with_index_and_family(
+            shape_id,
+            paragraph_index,
+            run_index,
+            bold,
+            italic,
+            FontFamily::Carlito,
+        )
+    }
+
+    /// The direct family-parameterized sibling of [`style_with_index`] —
+    /// every pre-existing bold/italic-only test keeps calling
+    /// [`style_with_index`] (always [`FontFamily::Carlito`], unaffected by
+    /// this addition); only the new family-selection tests below call this
+    /// one directly.
+    fn style_with_index_and_family(
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+        bold: bool,
+        italic: bool,
+        family: FontFamily,
+    ) -> ResolvedRunStyle {
         ResolvedRunStyle {
             shape_id,
             paragraph_index,
@@ -1782,6 +1829,7 @@ mod glyph_run_conversion_tests {
             underline: xenon_raster::backend::TextDecoration::None,
             strike: xenon_raster::backend::TextDecoration::None,
             baseline_shift_pct1000: 0,
+            family,
         }
     }
 
@@ -1965,6 +2013,7 @@ mod glyph_run_conversion_tests {
             underline,
             strike,
             baseline_shift_pct1000,
+            family: FontFamily::Carlito,
         }
     }
 
@@ -2256,6 +2305,7 @@ mod build_glyph_runs_wrapping_tests {
             underline: xenon_raster::backend::TextDecoration::None,
             strike: xenon_raster::backend::TextDecoration::None,
             baseline_shift_pct1000: 0,
+            family: FontFamily::Carlito,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &run_styles, &[], &scene);
 
@@ -2385,6 +2435,7 @@ mod build_glyph_runs_wrapping_tests {
             underline: xenon_raster::backend::TextDecoration::None,
             strike: xenon_raster::backend::TextDecoration::None,
             baseline_shift_pct1000: 0,
+            family: FontFamily::Carlito,
         }];
 
         let word_bold_emu = total_advance(&shape_glyphs_emu(
@@ -2476,6 +2527,7 @@ mod build_glyph_runs_wrapping_tests {
             underline: xenon_raster::backend::TextDecoration::None,
             strike: xenon_raster::backend::TextDecoration::None,
             baseline_shift_pct1000: 0,
+            family: FontFamily::Carlito,
         }];
 
         let first_word_emu = total_advance(&shape_glyphs_emu(

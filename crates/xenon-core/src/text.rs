@@ -41,13 +41,28 @@
 //! from real box-overflow detection (needs paragraph line-wrapping,
 //! which does not exist either) both remain out of scope, as does
 //! `a:spAutoFit` (resizes the *shape* to fit its text, the opposite
-//! direction from `a:normAutofit`). Every run shapes against the one
-//! bundled engine font,
-//! [`CARLITO_REGULAR`] (SPEC-16 FONT-REQ-1/`docs/decisions/
+//! direction from `a:normAutofit`). Every run's [`ResolvedTextRun::
+//! glyphs_emu`] is still shaped, in *this* module, against the one bundled
+//! engine font, [`CARLITO_REGULAR`] (SPEC-16 FONT-REQ-1/`docs/decisions/
 //! font-intake-001-carlito.md`), **regardless of its own authored
-//! `a:latin`/`a:ea`/`a:cs` typeface name** — the same still-open gap
-//! [`xenon_layout::shape::resolve_font_bytes_stub`]'s own doc comment
-//! names.
+//! `a:latin`/`a:ea`/`a:cs` typeface name** — [`xenon_layout::shape::
+//! resolve_font_bytes_stub`]'s own doc comment names the same still-open
+//! gap for that separate, permanently-blocked-from-doing-this-itself
+//! stub. **[`ResolvedRunStyle::family`] closes the *resolution* half of
+//! that gap** (`font-intake-003-croscore-substitutes.md`'s bundled-family
+//! selection engine, `crate::fonts::{FontFamily, family_for_typeface}`,
+//! finally wired to a real caller): each run's own direct `a:latin`
+//! typeface name now resolves to one of the four bundled families right
+//! here, in [`resolve_shape_run_styles`] — but the *re-shaping* half
+//! (actually re-shaping `glyphs_emu` against that resolved family's own
+//! bytes, the same "measure/paint against the real selected weight, not
+//! whatever `glyphs_emu` happened to be shaped against" correctness fix
+//! bold/italic already needed) is `xenon_core::render`'s job
+//! (`resolve_run_font`/`text_run_to_glyph_run`), not this module's — this
+//! module only resolves *which* family, never re-shapes anything itself.
+//! `a:ea`/`a:cs` remain unconsulted (see [`ResolvedRunStyle::family`]'s
+//! own doc comment for exactly why that narrower, `a:latin`-only slice is
+//! deliberate, not an oversight).
 //!
 //! **A real, honestly-scoped tradeoff this granularity change
 //! introduces**: each run is now shaped **independently**
@@ -83,7 +98,7 @@ use xenon_model::tree::{
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
 
-use crate::fonts::CARLITO_REGULAR;
+use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
     parse_hex_rgb, preset_color_rgb, resolve_scheme_color_name, ClrMap, ColorScheme,
 };
@@ -245,6 +260,36 @@ pub struct ResolvedRunStyle {
     /// list-style/placeholder chain, same direct-properties-only scope
     /// every other resolver in this crate takes.
     pub baseline_shift_pct1000: i32,
+    /// This run's own resolved bundled-[`FontFamily`] (SPEC-16 FONT-REQ-1/
+    /// 2, `font-intake-003-croscore-substitutes.md`), from **`a:rPr/
+    /// a:latin@typeface` only** (`RunProps::latin`, via
+    /// [`family_for_typeface`]) — the direct run property, not resolved
+    /// through any paragraph/list-style/placeholder chain (`a:pPr/
+    /// a:defRPr`, `p:lstStyle`, …), the same narrow-first-slice posture
+    /// every other field on this type already takes. Absent `a:rPr`/
+    /// `a:latin` collapses to [`FontFamily::Carlito`] — this engine's
+    /// existing default family, [`family_for_typeface`]'s own documented
+    /// fallback for an unrecognized/absent name too — so every deck with
+    /// no authored `a:latin` anywhere (or an authored name this engine
+    /// does not substitute, e.g. `"Arial"`) resolves exactly the family it
+    /// already did before this field existed.
+    ///
+    /// **`a:ea`/`a:cs` (the East-Asian/complex-script sibling typefaces)
+    /// are deliberately not consulted here.** Real ECMA-376 rendering
+    /// picks between the three per-character, by that character's own
+    /// Unicode script (`a:latin` for Latin-script runs, `a:ea` for CJK,
+    /// `a:cs` for Arabic/Hebrew/etc.) — a resolution this module cannot
+    /// perform today: it has no per-character script itemization at this
+    /// point in the pipeline (`xenon_layout::itemize`'s own script
+    /// itemizer exists but is not wired in here — a different, still-open
+    /// gap this module's own doc comment already names for BiDi/script
+    /// runs generally). Always reading `a:latin` regardless of the run's
+    /// own actual script is therefore a real, narrower-than-ECMA
+    /// approximation, not a hidden bug: a CJK run authored with only an
+    /// `a:ea` typeface (no `a:latin` sibling) resolves the same
+    /// [`FontFamily::Carlito`] fallback every other `a:latin`-less run
+    /// does, rather than whatever `a:ea` names.
+    pub family: FontFamily,
 }
 
 /// [`UnderlineKind`] -> the raster layer's already-collapsed
@@ -345,6 +390,11 @@ fn resolve_shape_run_styles(shape: &Shape) -> Vec<ResolvedRunStyle> {
                         .as_ref()
                         .and_then(|p| p.baseline_pct1000)
                         .unwrap_or(0);
+                    let family = run
+                        .r_pr
+                        .as_ref()
+                        .and_then(|p| p.latin.as_ref())
+                        .map_or(FontFamily::Carlito, |f| family_for_typeface(&f.typeface));
                     Some(ResolvedRunStyle {
                         shape_id: shape.id,
                         paragraph_index,
@@ -354,6 +404,7 @@ fn resolve_shape_run_styles(shape: &Shape) -> Vec<ResolvedRunStyle> {
                         underline,
                         strike,
                         baseline_shift_pct1000,
+                        family,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -652,7 +703,9 @@ fn resolve_paragraph_text_runs(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use xenon_model::tree::{BodyPr, ChildRef, ParaProps, Run, RunKind, RunProps, SpPr, TextBody};
+    use xenon_model::tree::{
+        BodyPr, ChildRef, FontFace, ParaProps, Run, RunKind, RunProps, SpPr, TextBody,
+    };
     use xenon_xml::emit::UnknownBag;
 
     fn at() -> ChildRef {
@@ -1925,5 +1978,109 @@ mod tests {
             at: at(),
         };
         assert!(resolve_slide_paragraph_aligns(&tree).is_empty());
+    }
+
+    // -- ResolvedRunStyle::family (font-intake-003 wired to a real caller) --
+
+    fn r_pr_with_latin(typeface: &str) -> RunProps {
+        RunProps {
+            sz_centipt: None,
+            bold: None,
+            italic: None,
+            underline: None,
+            strike: None,
+            tracking_centipt: None,
+            baseline_pct1000: None,
+            caps: None,
+            lang: None,
+            alt_lang: None,
+            latin: Some(FontFace {
+                typeface: typeface.to_string(),
+                unknown_attrs: vec![],
+                at: at(),
+            }),
+            ea: None,
+            cs: None,
+            color: None,
+            highlight: None,
+            hlink_rel: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_resolves_the_runs_own_latin_typeface_to_the_matching_font_family() {
+        let body = text_body(vec![para_with_runs(vec![run_with(
+            "Styled",
+            Some(r_pr_with_latin("Times New Roman")),
+        )])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(
+            styles[0].family,
+            FontFamily::Tinos,
+            "a:latin typeface=\"Times New Roman\" must resolve to FontFamily::Tinos, \
+             the same mapping family_for_typeface documents and tests independently"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_defaults_to_carlito_when_latin_is_absent() {
+        let body = text_body(vec![para_with_runs(vec![run_with("Plain", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(
+            styles[0].family,
+            FontFamily::Carlito,
+            "no a:rPr/a:latin at all must fall back to FontFamily::Carlito, the \
+             engine's pre-existing behavior, so an unauthored deck renders unchanged"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_resolves_each_runs_own_latin_not_the_first_runs() {
+        let body = text_body(vec![para_with_runs(vec![
+            run_with("A", Some(r_pr_with_latin("Courier New"))),
+            run_with("B", Some(r_pr_with_latin("Cambria"))),
+            run_with("C", None),
+        ])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree);
+        assert_eq!(styles.len(), 3);
+        assert_eq!(
+            styles[0].family,
+            FontFamily::Cousine,
+            "run 0's own \"Courier New\" must resolve independently of its siblings"
+        );
+        assert_eq!(
+            styles[1].family,
+            FontFamily::Caladea,
+            "run 1's own \"Cambria\" must resolve independently, not run 0's Cousine"
+        );
+        assert_eq!(
+            styles[2].family,
+            FontFamily::Carlito,
+            "run 2's own absent a:latin must fall back to Carlito, not inherit \
+             either sibling's resolved family"
+        );
     }
 }
