@@ -4394,6 +4394,71 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entirely, zero file overlap in the actual source/test files either side
   touched.
 
+## Done (this iteration, 2026-08-04 eighty-fourth run — fix: fresh a:xfrm
+## insertion landed in schema-invalid position, ECMA-376 CT_ShapeProperties)
+- User's own direct follow-up to the shape-transform edit primitive
+  (previous run, `e37f8c1`) — asked to check on that work's own status,
+  which surfaced a real, adversarially-found correctness bug from that
+  feature's own two-reviewer verification pass, not yet fixed at the time
+  it landed. Fixed this run before considering item 3 of the user's own
+  10-item survey actually done.
+  **The bug**: `emit_sp_pr` (`crates/xenon-model/src/emit.rs`) placed a
+  *freshly-synthesized* `a:xfrm` (a shape whose `p:spPr` had no `a:xfrm`
+  at all before the edit — the common real-world case for placeholder
+  shapes inheriting position from their layout/master) **after** the
+  shape's own other `p:spPr` content (`a:prstGeom`, fills, `a:ln`,
+  effects) instead of before it. ECMA-376's `CT_ShapeProperties` fixes
+  `a:xfrm`, when present, as `p:spPr`'s own *first* child
+  (`xfrm?, (custGeom|prstGeom)?, EG_FillProperties?, ln?, …`) — the
+  shipped output was schema-invalid, not merely unconventionally
+  ordered. Root cause, traced to `xenon_xml::emit::emit_children`
+  itself: a freshly-created (`ordinal() == None`) typed child "receive[s]
+  no flush point" of its own (that function's own doc comment) — every
+  one of `p:spPr`'s own real untyped children was necessarily captured
+  as `Anchor::AtStart` when no `a:xfrm` existed to anchor against, and
+  `AtStart` bag entries always flush *before* the typed-children loop
+  even starts, so an `ordinal: None` typed item genuinely cannot be
+  placed before them through the generic merge — a structural gap in the
+  shared merge primitive, not a simple off-by-one.
+  **The fix**, scoped to `emit_sp_pr` alone (no change to the shared
+  `emit_children`/`TypedChild` machinery other write-primitive features
+  also depend on, and no change to `emit_xfrm`'s own logic — the
+  bug was purely in how `emit_sp_pr` combined `emit_xfrm`'s output with
+  the rest of `p:spPr`'s content): when `a:xfrm` already existed
+  (`xfrm_ordinal: Some`), the generic merge is untouched — a pre-existing
+  `a:xfrm`'s own original position was necessarily already schema-valid.
+  When `a:xfrm` is being freshly inserted (`xfrm_ordinal: None`), the
+  generic merge is bypassed entirely for that one case: the fresh
+  `a:xfrm` bytes are prepended directly, then `p:spPr`'s own original
+  untyped content is replayed verbatim in its own original order
+  (`merged_content` called with an empty typed slice — there is nothing
+  else to merge against, `a:xfrm` being `SpPr`'s only typed field).
+  **Red-then-green, not just written and trusted**: the shipped "fresh
+  insert" test only asserted `a:prstGeom`'s own *presence*
+  (`.contains(...)`), never its position relative to the new `a:xfrm` —
+  exactly why the bug shipped past 777 passing tests. A new relative-
+  position assertion was added to that same test — and, on its own
+  first version, **also silently passed against the still-buggy code**:
+  it searched the whole part's own string for the first `<a:xfrm>`
+  substring, which matched a *different*, unrelated sibling shape's own
+  pre-existing `a:xfrm` earlier in the same fixture file, not the shape
+  actually under test. Caught by this run's own discipline of proving
+  the new assertion genuinely fails against the known-buggy code before
+  trusting it green (`git stash` the fix, confirm red, `git stash pop`,
+  confirm green) — the first attempt didn't fail red, which is what
+  exposed the test's own scoping bug. Fixed by bounding the search to
+  the target shape's own byte range (between its `cNvPr@name` and its
+  own `</p:sp>`) before searching within it. A second, independent
+  reviewer-flagged gap was also closed this run: no existing test proved
+  a *negative* `a:off` is genuinely accepted (the deliberate asymmetry
+  with `a:ext`'s own rejected-if-negative posture) — a new dedicated
+  test pins this.
+  `cargo test -p xenon-model --test edit`: 45 tests (43 -> 45, the two
+  additions above). `cargo test --workspace`: every crate green, 0
+  failed. `cargo clippy --workspace --all-targets -- -D warnings`/
+  `fmt --check` both clean. No other files touched — `crates/xenon-model/
+  src/emit.rs` and `crates/xenon-model/tests/edit.rs` only.
+
 ## Done (this iteration, 2026-08-04 eighty-third run — multi-family font
 ## selection wired into rendering, font-intake-003/SPEC-16 FONT-REQ-1/2;
 ## shape-transform edit primitive, move/resize via a:xfrm, IO-REQ-7)

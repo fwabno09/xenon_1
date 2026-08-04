@@ -833,6 +833,38 @@ fn emit_xfrm(tree: &RawTree, xfrm: &Xfrm, xfrm_edit: XfrmEdit) -> Option<Vec<u8>
 /// and always stays in [`SpPr::unknown`], merged back in at its own
 /// recorded anchor exactly as it always was.
 ///
+/// **`a:xfrm`, when present, must be `p:spPr`'s own *first* child**
+/// (ECMA-376 `CT_ShapeProperties`'s fixed sequence: `xfrm?, (custGeom|
+/// prstGeom)?, EG_FillProperties?, ln?, EG_EffectProperties?, …`). When
+/// `a:xfrm` already existed (`xfrm_edit.xfrm_ordinal` is `Some`), the
+/// generic [`merged_content`]/[`xenon_xml::emit::emit_children`] merge
+/// already reproduces that correctly, since its original position was
+/// necessarily schema-valid to begin with. **When `a:xfrm` is being
+/// freshly synthesized** (`xfrm_edit.xfrm_ordinal` is `None`), the
+/// generic merge cannot be used to place it: every one of `p:spPr`'s own
+/// real untyped children was necessarily captured as
+/// [`xenon_xml::emit::Anchor::AtStart`] when no `a:xfrm` existed yet to
+/// anchor against ([`crate::lift::lift_part`]'s own `build_sppr`), and
+/// `emit_children`'s own merge primitive has no flush point earlier than
+/// `AtStart` — a freshly-created (`ordinal() == None`) typed child
+/// "receive[s] no flush point" of its own (that function's own doc
+/// comment) and so can never be placed *before* `AtStart` bag content
+/// through the generic merge alone. This function bypasses the generic
+/// merge for exactly this one case instead: the fresh `a:xfrm` bytes are
+/// prepended directly, then `p:spPr`'s own original untyped content is
+/// replayed verbatim in its own original order (`merged_content` called
+/// with an empty typed slice is exactly that replay — there is nothing
+/// else to merge it against, since `a:xfrm` is `SpPr`'s only typed
+/// field). A real, adversarially-found bug this exact function used to
+/// have: the naive one-`items`-list version placed a freshly-inserted
+/// `a:xfrm` *after* `a:prstGeom`/fills/etc. instead of before them —
+/// schema-invalid output that the shipped test suite's own "fresh
+/// insert" test did not catch, since it only asserted the other
+/// content's *presence*, never its position relative to the new
+/// `a:xfrm`. Fixed here; see the regression test proving `a:xfrm`
+/// precedes `a:prstGeom` in the output specifically, not just that both
+/// are present.
+///
 /// `None` only if `sp_pr.xfrm` is somehow still absent here — unreachable
 /// in practice, since [`crate::edit::set_shape_transform_and_reserialize`]
 /// always calls [`crate::tree::SpPr::xfrm_or_insert`] before ever
@@ -842,15 +874,22 @@ fn emit_xfrm(tree: &RawTree, xfrm: &Xfrm, xfrm_edit: XfrmEdit) -> Option<Vec<u8>
 fn emit_sp_pr(tree: &RawTree, sp_pr: &SpPr, xfrm_edit: XfrmEdit) -> Option<Vec<u8>> {
     let xfrm = sp_pr.xfrm.as_ref()?;
     let xfrm_bytes = emit_xfrm(tree, xfrm, xfrm_edit)?;
-    let items = [RawTypedChild {
-        ordinal: xfrm_edit.xfrm_ordinal,
-        bytes: xfrm_bytes,
-    }];
-    Some(wrap_element(
-        tree,
-        sp_pr.at.node,
-        &merged_content(&items, &sp_pr.unknown),
-    ))
+    let content = match xfrm_edit.xfrm_ordinal {
+        Some(ordinal) => {
+            let items = [RawTypedChild {
+                ordinal: Some(ordinal),
+                bytes: xfrm_bytes,
+            }];
+            merged_content(&items, &sp_pr.unknown)
+        }
+        None => {
+            let mut out = Vec::with_capacity(xfrm_bytes.len() + 64);
+            out.extend_from_slice(&xfrm_bytes);
+            out.extend_from_slice(&merged_content(&[], &sp_pr.unknown));
+            out
+        }
+    };
+    Some(wrap_element(tree, sp_pr.at.node, &content))
 }
 
 /// `p:sp` / `p:cxnSp` (both [`ShapeNode`] variants wrap [`crate::tree::Shape`]):

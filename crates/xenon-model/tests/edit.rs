@@ -1326,6 +1326,45 @@ fn round_trip_shape_transform_inserts_a_fresh_xfrm_when_absent() {
         "the shape's own a:prstGeom must survive the fresh-xfrm-insert splice byte-for-byte"
     );
 
+    // Regression guard: ECMA-376's CT_ShapeProperties fixes a:xfrm, when
+    // present, as p:spPr's own *first* child -- xfrm?, (custGeom|
+    // prstGeom)?, EG_FillProperties?, ln?, .... A freshly-synthesized
+    // a:xfrm landing anywhere after a:prstGeom is schema-invalid output,
+    // not merely a cosmetic ordering choice; presence-only checks (like
+    // the `.contains()` assertion above) cannot catch this, only a
+    // relative-position check can.
+    //
+    // Scoped to shape 3's own byte range specifically -- searching the
+    // whole part's own string would false-positive-match shape 2's own
+    // pre-existing, unrelated `<a:xfrm>` (a bare substring match on the
+    // literal `<a:xfrm>` open tag also matches any OTHER shape's own
+    // already-authored xfrm elsewhere in the document; this fixture's own
+    // shape 2 has one that sorts earlier in the file than shape 3's own
+    // content regardless of whether shape 3's own splice is correct or
+    // not -- a real false-negative this exact test hit once already,
+    // caught by proving the assertion trips on the known-buggy code
+    // before trusting it).
+    let shape3_start = edited_part_str
+        .find(r#"name="InsertFresh""#)
+        .expect("shape 3 must be present");
+    let shape3_end = edited_part_str[shape3_start..]
+        .find("</p:sp>")
+        .map(|rel| shape3_start + rel)
+        .expect("shape 3's own closing tag must be present");
+    let shape3_region = &edited_part_str[shape3_start..shape3_end];
+    let xfrm_pos = shape3_region
+        .find("<a:xfrm>")
+        .expect("shape 3's own freshly-inserted a:xfrm must be present");
+    let prst_geom_pos = shape3_region
+        .find(r#"<a:prstGeom prst="ellipse">"#)
+        .expect("shape 3's own a:prstGeom must be present");
+    assert!(
+        xfrm_pos < prst_geom_pos,
+        "within shape 3's own p:spPr, a:xfrm (byte {xfrm_pos}) must precede a:prstGeom \
+         (byte {prst_geom_pos}) per ECMA-376 CT_ShapeProperties -- a:xfrm must be p:spPr's \
+         own first child"
+    );
+
     assert_only_named_part_changed(&original, &edited, SLIDE_PART);
 }
 
@@ -1518,6 +1557,37 @@ fn set_shape_transform_and_reserialize_rejects_a_negative_extent_before_writing_
     assert_eq!(after.off_emu().y, 200);
     assert_eq!(after.ext_emu().cx, 300);
     assert_eq!(after.ext_emu().cy, 400);
+}
+
+#[test]
+fn round_trip_shape_transform_accepts_a_negative_off_unlike_the_rejected_negative_extent() {
+    // a:off's x/y are ECMA-376 ST_Coordinate -- signed; a shape may
+    // legitimately be authored partially off the slide's own top/left
+    // edge. This is the deliberate asymmetry with a:ext's own
+    // ST_PositiveCoordinate rejection above -- Xfrm::set_off is
+    // infallible by construction (no range check at all), unlike the
+    // fallible Xfrm::set_ext. Pinned here so the two setters' own
+    // opposite postures can never silently invert into each other.
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: Some((-500_000, -12_345)),
+            ext: None,
+        },
+    )
+    .expect("a negative a:off must be accepted, not rejected");
+
+    let xfrm = resolve_shape_xfrm_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(xfrm.off_emu().x, -500_000);
+    assert_eq!(xfrm.off_emu().y, -12_345);
+    // ext was never touched by this edit -- must survive byte-identical.
+    assert_eq!(xfrm.ext_emu().cx, 300);
+    assert_eq!(xfrm.ext_emu().cy, 400);
 }
 
 #[test]
