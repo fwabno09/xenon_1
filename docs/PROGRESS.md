@@ -4,6 +4,28 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Eighty-ninth run**: closed a real test-coverage gap an independent
+  adversarial-verification pass found in the eighty-seventh run's own
+  `a:xfrm` rot/flipH/flipV attribute-edit primitive: every existing test
+  that edits one of those three attributes on an ALREADY-EXISTING `a:xfrm`
+  only ever touched an attribute that was previously ABSENT (default
+  `0`/`false`) -- none proved that editing an attribute which already
+  carries a real authored value actually overwrites it rather than
+  silently keeping the old one (the exact bug class the verifier's own
+  sabotage exploited, and all 800 tests at that point still passed with
+  it in place). Closed with 4 new tests in a brand-new standalone file,
+  `crates/xenon-model/tests/edit_xfrm_attr_overwrite.rs` (deliberately not
+  an addition to `crates/xenon-model/tests/edit.rs` -- see below), each
+  proven load-bearing by temporarily re-injecting the exact sabotage into
+  `build_xfrm_start_tag`, confirming all 4 fail for the documented reason,
+  then restoring the file byte-for-byte (`sha256sum`-confirmed) and
+  confirming green again. **A live, unrelated concurrent instance was
+  found occupying exactly this run's own briefed files (plus two more it
+  didn't name) for this run's entire duration** -- left completely
+  untouched; see `## In flight` below and this run's own `## Done` entry
+  for the full account. `cargo test --workspace`: 813 -> 818 (+4 this
+  run's own, +1 the live instance's own, called out explicitly rather
+  than claimed).
 - **Eighty-seventh run**: the shape-transform write primitive
   (`xenon_model::edit::set_shape_transform_and_reserialize`) now covers
   `a:xfrm`'s own `rot`/`flipH`/`flipV` *attributes*, the exact gap
@@ -3142,6 +3164,51 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   starting and immediately before staging.
 
 ## In flight
+- **Eighty-ninth run — a live, actively-growing concurrent instance found
+  extending all four edit kinds' own reach through `p:grpSp` groups,
+  spanning four files (two more than this run's own briefing named), left
+  completely untouched**: this run's own very first `git status` showed
+  only `crates/xenon-model/src/{edit.rs,emit.rs}` modified, matching the
+  briefing exactly -- but `git diff` immediately after (same command
+  batch, no time to have raced anything yet) showed the real uncommitted
+  content already covered the FULL "extend edit-reach into nested
+  `p:grpSp`" feature: `find_shape_mut` (in `edit.rs`) and
+  `emit_group`/`shape_or_subtree_contains`/`emit_sp_tree` (in `emit.rs`)
+  made genuinely recursive rather than top-level-only, plus (discovered
+  moments later, NOT present in this run's own first `git status`)
+  `crates/xenon-model/tests/edit.rs` (+346 lines, six new
+  `round_trip_group_nested_*` tests) and `crates/xenon-core/tests/
+  edit_e2e.rs` (+221 lines at that point, one real-file test against a
+  new `Test_Examples/pptx/lo_sd_group.pptx` fixture). Confirmed
+  UNRELATED to this run's own assigned gap (shape-lookup reach vs.
+  attribute-overwrite semantics -- different bug classes, different
+  functions: `find_shape_mut`/`emit_group` vs. `build_xfrm_start_tag`/
+  `push_xfrm_touched_attrs`). Confirmed genuinely LIVE, not stale, two
+  ways: (1) `crates/xenon-core/tests/edit_e2e.rs` was completely absent
+  from this run's own first `git status` and present with real content
+  minutes later; (2) a `cargo test --workspace` run mid-session showed
+  `edit_e2e.rs` at 5 passed, a second full run later the same session
+  showed it at 6 passed, with `git diff --stat` on that same file growing
+  from 221 to 256 inserted lines between those two checks -- the other
+  instance kept writing while this run worked, the same "still growing"
+  signal prior entries below (eighty-first/eighty-fifth runs) used. Per
+  this run's own briefing's own explicit instruction ("if it's live/
+  growing and unrelated, avoid those files ... implement the fix yourself
+  in a different way"), all four files were left completely untouched --
+  not edited, not `git add`ed, not committed, not even read again after
+  the final stability check -- for that instance (or a human) to finish
+  and commit separately. This run's own fix landed in a brand-new
+  standalone file instead (`crates/xenon-model/tests/
+  edit_xfrm_attr_overwrite.rs`) specifically so it would need zero
+  overlap with any of the four live files; see this run's own `## Done`
+  entry below for the actual fix. **Worth flagging for whoever picks this
+  up next**: at this run's own last check the four-file diff looked
+  feature-complete and already had its own real test coverage in both
+  test files (unlike some past "live and growing" sightings below that
+  turned out to be genuinely mid-slice) -- it may just need a fresh
+  `git status`/`cargo test --workspace` re-confirmation and a commit, not
+  more implementation, but this run did not verify that claim in depth
+  (out of its own scope) and is not asserting it as fact.
 - **Eighty-seventh run — a live, entirely non-overlapping concurrent
   instance found working a first slice of the standing "typed Presentation/
   Slide object graph" ticket, left completely untouched**: at some point
@@ -4506,6 +4573,110 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-04 eighty-ninth run — closes the a:xfrm
+## rot/flipH/flipV attribute-OVERWRITE test-coverage gap an adversarial
+## verification pass found: no existing test proved that editing an
+## attribute which already carries a real authored value actually takes
+## effect)
+- An independent adversarial-verification pass deliberately sabotaged the
+  eighty-seventh run's own `a:xfrm` rot/flipH/flipV attribute-edit
+  primitive (`build_xfrm_start_tag`, `crates/xenon-model/src/emit.rs`) to
+  make a TOUCHED-but-ALREADY-AUTHORED attribute silently keep its OLD
+  value instead of the new one, and all 800 existing tests still passed.
+  Root cause confirmed by directly reading every `ShapeTransformEdit` test
+  in `crates/xenon-model/tests/edit.rs` (60 tests at `HEAD`/`654a2cc`, not
+  assumed from the briefing alone): every test that edits rot/flipH/flipV
+  on an ALREADY-EXISTING `a:xfrm` only ever touches an attribute that was
+  previously ABSENT (ECMA default `0`/`false`) --
+  `round_trip_shape_transform_sets_rotation_alone_on_an_already_authored_xfrm`,
+  despite its own name, edits shape `id="2"` whose `a:xfrm` has no `rot`
+  attribute at all before the edit. The one fixture shape that DOES start
+  with a real, non-default, already-authored `rot`/`flipH` (`id="8"`,
+  `rot="600000" flipH="true"`) is only ever used to prove those two stay
+  BYTE-IDENTICAL while a DIFFERENT, previously-absent attribute (`flipV`)
+  is touched -- never to prove that editing `rot`/`flipH` ITSELF, already
+  carrying a real value, actually overwrites it. This run's own
+  independent read of the actual `HEAD` implementation confirmed
+  `build_xfrm_start_tag`/`push_xfrm_touched_attrs` are NOT bugged -- the
+  sabotage was the verifier's own deliberate, already-reverted injection;
+  this run's job was purely to add the missing coverage, not fix
+  production logic that was already correct.
+- **A live, unrelated concurrent instance was found occupying exactly the
+  two files this run's own briefing named** (`crates/xenon-model/src/
+  {edit.rs,emit.rs}`), plus two more it didn't name
+  (`crates/xenon-model/tests/edit.rs`, `crates/xenon-core/tests/
+  edit_e2e.rs`) — see this run's own `## In flight` entry above for the
+  full account. Left completely untouched; this run's own fix landed in a
+  brand-new standalone file instead so it would share nothing with any of
+  the four: `crates/xenon-model/tests/edit_xfrm_attr_overwrite.rs`, 4 new
+  tests:
+  - `round_trip_overwrites_an_already_authored_nonzero_rotation_with_a_different_value`
+    — shape starts with real `rot="600000"`, edited to `21000000`; asserts
+    the new value resolves through the engine's own real read path
+    (`Package::open` + `lift_part`, not a special-cased check of this
+    writer's own output) AND that the literal byte string `rot="600000"`
+    is gone from the re-parsed part while `rot="21000000"` is present.
+  - `round_trip_overwrites_an_already_authored_true_flip_h_with_false` —
+    same shape of proof for `flipH` (`1` -> `0`).
+  - `round_trip_overwrites_an_already_authored_true_flip_v_with_false` —
+    same shape of proof for `flipV` (`1` -> `0`), on a new fixture shape
+    since no existing fixture shape started with `flipV` already
+    authored true.
+  - `round_trip_overwrites_rot_alone_leaving_an_already_authored_flip_h_byte_identical`
+    — the adversarially trickiest combination: rot AND flipH BOTH already
+    authored to real non-default values on the SAME `a:xfrm`, one edit
+    call overwrites rot alone; flipH's own already-authored `flipH="1"`
+    must survive byte-for-byte, proving `build_xfrm_start_tag`'s
+    per-attribute touched/untouched branching doesn't cross-contaminate.
+- **Proven genuinely load-bearing by sabotage-then-revert**, the same
+  discipline every write-primitive test in this file's own history has
+  used: `build_xfrm_start_tag` (`crates/xenon-model/src/emit.rs`) was
+  temporarily edited so a touched `rot`/`flipH`/`flipV` always re-emits
+  the ORIGINAL raw attribute bytes regardless of `attrs_edit`'s own
+  touched flags — the exact bug class the adversarial verifier's own
+  briefing described — after first backing up the file's exact live
+  (still-uncommitted, unrelated) content and `sha256sum`-recording it.
+  All 4 new tests failed with the sabotage in place, each for the
+  documented reason (e.g. `left: 600000, right: 21000000` — the OLD value
+  surviving, not a panic or an unrelated failure). The file was then
+  restored from that backup and `sha256sum`-reconfirmed byte-identical
+  before re-running — this run's own sabotage probe never touched or
+  perturbed the live concurrent instance's own in-flight
+  `p:grpSp`-reach-through work sitting in that same file.
+- **Test counts** (`cargo test --workspace`, every `test result:` line's
+  own count summed by hand, not assumed): **813 passed / 0 failed**
+  immediately before this run's own new file was added (this baseline
+  already includes the live concurrent instance's own uncommitted
+  `p:grpSp`-reach tests, mid-growth at that exact moment — see
+  `## In flight`); **818 passed / 0 failed** after. The +5 is NOT all
+  this run's own: +4 are this run's own new tests; +1
+  (`edit_e2e.rs` 5 -> 6 passed) is the live concurrent instance's own
+  `real_file_group_nested_edit_sets_run_text_and_resolves_and_renders_the_change`
+  landing between this run's own before/after checks — named explicitly
+  rather than silently folded into this run's own delta, since this run
+  did not write it and the number was a moving target outside this run's
+  own control throughout. `cargo fmt --check` (whole workspace) and
+  `cargo clippy -p xenon-model --tests -- -D warnings` both clean.
+- Also checked, per the briefing, whether the `push_xfrm_touched_attrs`/
+  `build_xfrm_start_tag` doc-comment-vs-code duplication it named needed
+  fixing: confirmed still present and unchanged (a doc comment on
+  `push_xfrm_touched_attrs` says it is shared by `build_xfrm_start_tag`'s
+  own fallback branch — true in effect, same formatting convention, but
+  the two functions do not actually call each other, each separately
+  re-implements the `rot`/`flipH`/`flipV` attribute-value formatting) —
+  NOT fixed this run, since doing so means editing
+  `crates/xenon-model/src/emit.rs`, one of the four live-concurrency files
+  this run deliberately left untouched. Flagged again here for whoever
+  finishes that instance's own work or picks this file up next. The
+  briefing's separately-named "9 existing literals updated, real count
+  11" stat-miscount note could not be located anywhere in this file
+  (searched for several phrasings) to correct — left alone rather than
+  guessed at.
+- Commit: this run's own commit adds only
+  `crates/xenon-model/tests/edit_xfrm_attr_overwrite.rs` and this file —
+  `git add` named those two paths explicitly, never `-A`, so none of the
+  four live-instance files were swept in.
 
 ## Done (this iteration, 2026-08-04 eighty-eighth run — ObjectId::derive_part
 ## + first typed Slide/SlideMaster/NotesMaster entities, closing the "no
