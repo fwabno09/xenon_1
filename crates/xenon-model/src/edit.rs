@@ -35,8 +35,8 @@
 //! top-level `p:sp`/`p:cxnSp` on the named part's own `p:spTree` (nested
 //! inside a `p:grpSp` is out of scope — [`crate::emit`]'s own doc comment).
 //!
-//! [`set_shape_transform_and_reserialize`] is this module's second,
-//! SHAPE-level entry point (as of this slice) — the same
+//! [`set_shape_transform_and_reserialize`] is this module's second entry
+//! point (as of the slice that added it) — the same
 //! "mutate a value, then re-save" primitive lifted one level up, from one
 //! run's own `a:rPr` to one shape's own `p:spPr/a:xfrm`. Scope, precisely:
 //! one part, one shape, identified by `shape_id` alone (no
@@ -59,6 +59,27 @@
 //! and the off/ext-only one — are stated plainly here rather than silently
 //! assumed, matching this crate's own established "narrower than the full
 //! addressable surface, stated honestly" posture.
+//!
+//! [`set_run_text_and_reserialize`] is this module's third entry point (as
+//! of this slice) — the same "mutate a value, then re-save" primitive,
+//! back down at the RUN level like [`set_run_style_and_reserialize`], but
+//! targeting a run's own TEXT CONTENT (`a:t`, the literal characters) —
+//! not its styling — the standalone precursor to the frozen `set_run_text`
+//! op this module's own doc comment already names above. Scope, precisely:
+//! one part, one run, identified by the same `(shape_id, paragraph_index,
+//! run_index)` key space every other run-level entry point in this module
+//! uses — but, unlike [`set_run_style_and_reserialize`], the target run is
+//! **not** required to have an `a:rPr` at all: ECMA's own
+//! `CT_RegularTextRun` makes `a:rPr` `minOccurs="0"`, so a text edit works
+//! on a bare `a:r`/`a:fld` with no properties whatsoever — see
+//! [`find_run_mut`]'s own doc comment for the run-locating walk this
+//! function uses instead of [`locate_run_props_mut`]'s stricter one. The
+//! one genuinely new validation this op needs that no prior setter in this
+//! module needed — [`EditError::InvalidRunText`], XML 1.0's own `Char`
+//! production excluding most C0 control characters from text content
+//! entirely — is checked before `pptx_bytes` is even opened, the earliest
+//! "reject before writing anything" point any entry point in this module
+//! reaches.
 
 use xenon_opc::container::{
     read_inventory, read_member_bytes, read_member_raw_bytes, ContainerError, OpcLimits,
@@ -67,10 +88,10 @@ use xenon_opc::writer::{compress_member, write_zip, RawMember, WriteError};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawTree, XmlError};
 
-use crate::emit::{emit_edited_part, ColorEdit, EditKind, XfrmChildEdit, XfrmEdit};
+use crate::emit::{emit_edited_part, ColorEdit, EditKind, TextEdit, XfrmChildEdit, XfrmEdit};
 use crate::lift::{lift_part, LiftError};
 use crate::object_id::ObjectId;
-use crate::tree::{RunProps, Shape, ShapeNode, ShapeTree};
+use crate::tree::{Run, RunProps, Shape, ShapeNode, ShapeTree};
 use xenon_opc::container::PartInventory;
 
 /// Failures from [`set_run_style_and_reserialize`]/
@@ -186,6 +207,36 @@ pub enum EditError {
     /// [`EditError::NoStyleChangeRequested`]'s own doc comment already
     /// gives for the run-style entry point.
     NoTransformChangeRequested { shape_id: ObjectId },
+    /// `new_text` passed to [`set_run_text_and_reserialize`] contains a
+    /// character XML 1.0's own `Char` production
+    /// (<https://www.w3.org/TR/xml/#charsets>) excludes from text content
+    /// entirely: every C0 control character except tab (`\u{9}`), LF
+    /// (`\u{A}`), and CR (`\u{D}`) — i.e. any `char` in `'\u{0}'..='\u{8}'`,
+    /// `'\u{B}'..='\u{C}'`, or `'\u{E}'..='\u{1F}'`. Rust's own `String`
+    /// already guarantees valid UTF-8 with no unpaired surrogates (XML's
+    /// own surrogate exclusion is automatically satisfied), but does *not*
+    /// reject these — a caller could otherwise construct a `String`
+    /// containing e.g. a raw NUL or vertical-tab character, and naively
+    /// writing that into `<a:t>` content (even correctly `&`/`<`/`>`-
+    /// escaped, [`xenon_xml::text::escape_text`]'s only concern) would
+    /// still produce a document no conformant XML parser can read. Not
+    /// itself cited anywhere in this repo's own `specs/*.tex` files
+    /// (confirmed by grep before writing this check) — flagged here as a
+    /// general, well-established XML-spec constraint, not derived from
+    /// this repo's own spec derivation, the same "don't invent a local
+    /// citation that doesn't exist" honesty posture
+    /// [`crate::tree::Xfrm::set_ext`]'s own doc comment already takes for
+    /// ECMA's `ST_PositiveCoordinate`. Checked, and reported here as a
+    /// named error, *before* the model is mutated or `pptx_bytes` is even
+    /// opened — REL-REQ-5: reject a nonsensical value cleanly rather than
+    /// writing malformed XML, the same posture
+    /// [`EditError::InvalidFontSize`]/[`EditError::InvalidExtent`] already
+    /// take for their own out-of-range values.
+    InvalidRunText {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+    },
     /// [`crate::emit::emit_edited_part`] returned `None` against the same
     /// identity [`locate_run_props_mut`]/`set_shape_transform_and_reserialize`'s
     /// own shape lookup just successfully mutated — a detected internal
@@ -275,6 +326,17 @@ impl core::fmt::Display for EditError {
                 "shape {}: ShapeTransformEdit had no fields set -- nothing to do",
                 shape_id.to_hex()
             ),
+            EditError::InvalidRunText {
+                shape_id,
+                paragraph_index,
+                run_index,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index}, run {run_index}: new_text contains an \
+                 illegal XML C0 control character (only tab/LF/CR are legal among \
+                 U+0000..U+001F)",
+                shape_id.to_hex()
+            ),
             EditError::Internal { detail } => write!(f, "E_INTERNAL: {detail}"),
             EditError::Write(e) => write!(f, "{e}"),
         }
@@ -313,14 +375,23 @@ fn find_shape_mut(shapes: &mut [ShapeNode], shape_id: ObjectId) -> Option<&mut S
     })
 }
 
-/// Walk to the target run's `a:rPr`, validating every step (module doc's
-/// error catalog).
-fn locate_run_props_mut(
+/// Walk to the target run itself, validating every step (module doc's
+/// error catalog) but — unlike [`locate_run_props_mut`] — **without**
+/// requiring `a:rPr` to be present: the sibling locator
+/// [`set_run_text_and_reserialize`] needs, since a text edit is legal on a
+/// run with no `a:rPr` at all (module doc comment). [`locate_run_props_mut`]
+/// itself is a thin wrapper over this walk, adding only its own extra
+/// `run.r_pr.as_mut().ok_or(RunHasNoProperties)` step at the end — so the
+/// walk down to the run exists in exactly one place, and
+/// [`set_run_style_and_reserialize`]'s own existing behavior/error
+/// conditions stay byte-for-byte identical to before this function
+/// existed.
+fn find_run_mut(
     tree: &mut ShapeTree,
     shape_id: ObjectId,
     paragraph_index: u32,
     run_index: u32,
-) -> Result<&mut RunProps, EditError> {
+) -> Result<&mut Run, EditError> {
     let shape =
         find_shape_mut(&mut tree.shapes, shape_id).ok_or(EditError::ShapeNotFound { shape_id })?;
     let body = shape
@@ -333,14 +404,28 @@ fn locate_run_props_mut(
             paragraph_index,
         },
     )?;
-    let run = para
-        .runs
+    para.runs
         .get_mut(run_index as usize)
         .ok_or(EditError::RunIndexOutOfRange {
             shape_id,
             paragraph_index,
             run_index,
-        })?;
+        })
+}
+
+/// Walk to the target run's `a:rPr`, validating every step (module doc's
+/// error catalog) — [`find_run_mut`]'s own walk, plus this function's own
+/// additional requirement that `a:rPr` actually be present
+/// ([`EditError::RunHasNoProperties`], module doc comment: a run-style
+/// edit is out of scope for a run with no properties at all, unlike a
+/// run-text edit).
+fn locate_run_props_mut(
+    tree: &mut ShapeTree,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+) -> Result<&mut RunProps, EditError> {
+    let run = find_run_mut(tree, shape_id, paragraph_index, run_index)?;
     run.r_pr.as_mut().ok_or(EditError::RunHasNoProperties {
         shape_id,
         paragraph_index,
@@ -587,6 +672,151 @@ pub fn set_run_color_and_reserialize(
             color_rgb: Some(rgb),
             ..RunStyleEdit::default()
         },
+    )
+}
+
+// ------------------------------------------------------- run-text edit path
+
+/// XML 1.0's own `Char` production (<https://www.w3.org/TR/xml/#charsets>)
+/// excludes most C0 control characters from text content entirely — only
+/// U+0009 (tab), U+000A (LF), and U+000D (CR) are legal among the C0
+/// range. [`set_run_text_and_reserialize`]'s own pre-write guard;
+/// see [`EditError::InvalidRunText`]'s own doc comment for the full
+/// citation and reasoning.
+fn contains_illegal_xml_char(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '\u{0}'..='\u{8}' | '\u{B}'..='\u{C}' | '\u{E}'..='\u{1F}'))
+}
+
+/// **First-slice proof-of-primitive** — see this module's own doc comment
+/// for the full scope/limits statement (the run-level counterpart of
+/// [`set_shape_transform_and_reserialize`], targeting `a:t` instead of
+/// `a:xfrm`). Reached through [`crate::emit::EditKind::RunText`] rather
+/// than [`crate::emit::EditKind::RunStyle`] (see that enum's own doc
+/// comment for why the two are never combined in one
+/// [`crate::emit::emit_edited_part`] call).
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part, walks its shape tree to the run identified by
+/// `(shape_id, paragraph_index, run_index)` via [`find_run_mut`] (unlike
+/// [`set_run_style_and_reserialize`]'s own [`locate_run_props_mut`], this
+/// walk does **not** require the run to already have an `a:rPr`), sets
+/// [`crate::tree::Run::text`] directly to `new_text` — there is no setter
+/// method to call here the way every `RunProps`/`Xfrm` field this module's
+/// other two entry points mutate through has one; `Run.text` is already
+/// the fully-decoded value, so a text edit really is just `run.text =
+/// new_value` — re-emits that one part's bytes via [`emit_edited_part`]
+/// (every byte outside the touched `a:t` unchanged from the original —
+/// [`crate::emit`]'s own contract), and reassembles the whole package
+/// ([`reassemble_with_edited_part`] — identical reassembly discipline to
+/// [`set_run_style_and_reserialize`]'s own, see that function's own doc
+/// comment).
+///
+/// `new_text` is checked against [`contains_illegal_xml_char`]
+/// ([`EditError::InvalidRunText`] — see that variant's own doc comment for
+/// the full XML 1.0 `Char`-production citation) *before* `pptx_bytes` is
+/// even opened — the earliest "reject before writing anything" point any
+/// entry point in this module reaches, since (unlike `RunStyleEdit`'s
+/// `size_centipt`/`ShapeTransformEdit`'s `ext`) this validation depends on
+/// nothing this function would otherwise need to open the container or
+/// lift the part to learn. Every other identity-resolution failure
+/// (`part_name`/`shape_id`/`paragraph_index`/`run_index`) is still checked
+/// and reported before the returned bytes are produced: the function only
+/// ever returns a freshly re-serialized whole package on `Ok`, never a
+/// partial write on the bytes a caller actually receives. Setting a run's
+/// text to the empty string is accepted, not rejected — a run legitimately
+/// holding `""` text is modeled as valid ([`crate::tree::Run::text`]'s own
+/// doc comment), so this is a real, supported edit, not a special case.
+///
+/// **Honest limitation, stated plainly (not silently claimed correct):**
+/// this function does not check [`crate::tree::Run::kind`] before editing.
+/// For [`crate::tree::RunKind::Text`]/[`crate::tree::RunKind::Field`] this
+/// is always correct (`a:r`/`a:fld` both allow an `a:t` child per ECMA).
+/// For [`crate::tree::RunKind::LineBreak`] (`a:br`) it is not: ECMA's own
+/// `CT_TextLineBreak` allows only an optional `a:rPr`, no `a:t` at all, so
+/// calling this function against a break run would splice a schema-invalid
+/// `<a:t>` into an `<a:br>` (still well-formed XML — it would still parse
+/// — just not ECMA-376-conformant). A caller is expected to only ever
+/// target a real text-bearing run (the same `(shape_id, paragraph_index,
+/// run_index)` key space this module's other run-level entry points
+/// already assume points at a real run worth editing); adding a dedicated
+/// rejection for this one adversarial-input case was judged out of scope
+/// for this slice, whose one new validation is
+/// [`EditError::InvalidRunText`] alone — flagged here honestly instead of
+/// silently left undocumented.
+pub fn set_run_text_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+    new_text: impl Into<String>,
+) -> Result<Vec<u8>, EditError> {
+    let new_text = new_text.into();
+    if contains_illegal_xml_char(&new_text) {
+        return Err(EditError::InvalidRunText {
+            shape_id,
+            paragraph_index,
+            run_index,
+        });
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let mut lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let text_edit = {
+        let run = find_run_mut(&mut lifted.tree, shape_id, paragraph_index, run_index)?;
+        // Snapshot prior state BEFORE mutating -- the same "capture, then
+        // mutate" discipline set_run_style_and_reserialize's own ColorEdit
+        // capture already follows for RunProps::color's prior ordinal.
+        let text_edit = if run.t.is_some() {
+            TextEdit::Replaced
+        } else {
+            TextEdit::Inserted
+        };
+        run.text = new_text;
+        text_edit
+    };
+
+    let new_part_bytes = emit_edited_part(
+        &tree,
+        &lifted,
+        shape_id,
+        EditKind::RunText {
+            paragraph_index,
+            run_index,
+            text_edit,
+        },
+    )
+    .ok_or_else(|| EditError::Internal {
+        detail: format!(
+            "{part_name}: run identity resolved during mutation but not during re-emit"
+        ),
+    })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
     )
 }
 

@@ -70,13 +70,36 @@
 //! comments for the descent this new path takes: `emit_shape` ->
 //! `emit_sp_pr` (mirrors `emit_run`'s own shape) -> `emit_xfrm` (mirrors
 //! `emit_run_props`'s own shape).
+//!
+//! **This module's third edit kind** (as of this slice), back down at the
+//! RUN level alongside the first: given a [`LiftedPart`] mutated instead by
+//! setting [`crate::tree::Run::text`] directly (a text edit is simply
+//! `run.text = new_value` on the model side — [`crate::tree::Run::text`]
+//! is already the fully-decoded value, there is no setter method to call,
+//! unlike every `RunProps`/`Xfrm` field this module's other two edit kinds
+//! mutate through), rebuild the SAME way `RunStyle` already does — one
+//! target run recursed, every sibling (other runs, other paragraphs, other
+//! shapes) wrapped verbatim — through the identical shape/txBody/paragraph
+//! descent [`emit_shape`]/[`emit_txbody`]/[`emit_paragraph`] already walk
+//! for a style edit; only the LEAF-level handling inside [`emit_run`]
+//! itself differs by edit kind, now expressed as [`RunEdit`] (the
+//! generalization of what those three functions used to hardcode as a bare
+//! `color_edit: ColorEdit` parameter before this slice). Unlike the
+//! `RunStyle`/`ShapeTransform` split (two genuinely different subtrees,
+//! `p:txBody` vs `p:spPr`), `RunText` shares `RunStyle`'s exact subtree
+//! choice — both always recurse into `p:txBody` and copy `p:spPr` verbatim
+//! — so no new shape-level or txBody-level descent function was needed,
+//! only [`emit_run`]'s own leaf grew a second arm. See [`RunEdit`]/
+//! [`TextEdit`]'s own doc comments for the edit-signal shape, and
+//! [`emit_run`]'s own doc comment for the two arms themselves.
 
 use xenon_xml::emit::{emit_children, RawTypedChild, UnknownBag};
 use xenon_xml::rawtree::{RawKind, RawTree, Span};
+use xenon_xml::text::escape_text;
 
 use crate::object_id::ObjectId;
 use crate::tree::{
-    ChildRef, ColorValue, LiftedPart, Paragraph, Run, RunProps, ShapeNode, ShapeTree, SpPr,
+    ChildRef, ColorValue, LiftedPart, Paragraph, Run, RunProps, Shape, ShapeNode, ShapeTree, SpPr,
     TextBody, UnderlineKind, Xfrm,
 };
 
@@ -106,6 +129,67 @@ pub enum ColorEdit {
         /// typed children.
         ordinal: u32,
     },
+}
+
+/// Which of a run's own two edit kinds a single [`emit_run`]/
+/// [`emit_paragraph`]/[`emit_txbody`] descent is threading down to its one
+/// target run — the generalization of what those three functions used to
+/// hardcode as a bare `color_edit: ColorEdit` parameter before this slice,
+/// now covering BOTH a run-STYLE edit ([`RunEdit::Style`], `a:rPr`,
+/// unchanged in behavior from every version of this module before this
+/// slice) and a run-TEXT edit ([`RunEdit::Text`], `a:t`, this slice's own
+/// new kind). The two share the identical shape/txBody/paragraph descent
+/// path (this module's own doc comment: `RunText` shares `RunStyle`'s
+/// exact subtree choice) — only the leaf-level handling inside
+/// [`emit_run`] itself differs by variant, see that function's own doc
+/// comment.
+#[derive(Debug, Clone, Copy)]
+pub enum RunEdit {
+    /// Edit the target run's own `a:rPr` — see [`ColorEdit`]'s own doc
+    /// comment for what `color_edit` itself carries (bold/italic/
+    /// underline/size are read straight back out of the already-mutated
+    /// `RunProps` by [`build_run_props_start_tag`]; only the color signal
+    /// needs threading down separately, unchanged from before this slice).
+    Style {
+        /// Whether/how this edit touched `RunProps::color`.
+        color_edit: ColorEdit,
+    },
+    /// Edit the target run's own `a:t` text content — see [`TextEdit`]'s
+    /// own doc comment.
+    Text {
+        /// Whether `a:t` already existed on this run before this edit.
+        text_edit: TextEdit,
+    },
+}
+
+/// What (if anything) one edit did to a run's own `a:t` — the same
+/// "untouched implicit / freshly inserted / replaced in place" shape
+/// [`ColorEdit`]/[`XfrmChildEdit`] already establish, narrowed to exactly
+/// two variants here rather than three: a run-TEXT edit ALWAYS touches
+/// `a:t` (there is no "untouched" case the way a run-STYLE edit's own
+/// `color_edit` can be [`ColorEdit::Untouched`] when only bold/italic/
+/// underline/size changed — [`crate::edit::set_run_text_and_reserialize`]'s
+/// entire reason for existing is to change `a:t`, so every call touches
+/// it), so this enum only needs to say WHICH of the two splice shapes
+/// applies. Carries no `String` — the actual new text is read from the
+/// run's own (already-mutated) [`crate::tree::Run::text`] by [`emit_run`]
+/// itself, the same "read current model state, don't carry a redundant
+/// copy" pattern [`XfrmChildEdit`]/[`ColorEdit`] already establish for
+/// their own fields — which is what keeps this type `Copy`.
+#[derive(Debug, Clone, Copy)]
+pub enum TextEdit {
+    /// `a:t` already existed on this run ([`crate::tree::Run::t`] was
+    /// `Some`); reuse its own original start/end tag bytes ([`wrap_element`]
+    /// at its own captured [`ChildRef`]), replacing only its CONTENT with
+    /// the run's own current (already-mutated) text.
+    Replaced,
+    /// No `a:t` existed on this run before this edit
+    /// ([`crate::tree::Run::t`] was `None`); synthesize a fresh
+    /// `<a:t>...</a:t>` from scratch, the same "ordinal: None, no prior
+    /// position to preserve" posture [`ColorEdit::Inserted`]/
+    /// [`XfrmChildEdit::Inserted`] already establish for their own fresh
+    /// inserts.
+    Inserted,
 }
 
 /// What (if anything) one edit did to one of `a:xfrm`'s own `a:off`/`a:ext`
@@ -173,17 +257,26 @@ pub struct XfrmEdit {
     pub xfrm_ordinal: Option<u32>,
 }
 
-/// Which of this module's two edit kinds a single [`emit_edited_part`] call
-/// is performing — run-style (`RunStyleEdit`'s own splice, unchanged from
-/// before this slice) or shape-transform (this slice's new `a:xfrm`
-/// splice). Exactly one variant is active per call, mirroring `edit.rs`'s
-/// own two separate top-level orchestrators
-/// ([`crate::edit::set_run_style_and_reserialize`] /
+/// Which of this module's three edit kinds a single [`emit_edited_part`]
+/// call is performing — run-style (`RunStyleEdit`'s own splice, unchanged
+/// from before this slice), run-text (this slice's new `a:t` splice), or
+/// shape-transform (the earlier slice's `a:xfrm` splice). Exactly one
+/// variant is active per call, mirroring `edit.rs`'s own three separate
+/// top-level orchestrators ([`crate::edit::set_run_style_and_reserialize`]
+/// / [`crate::edit::set_run_text_and_reserialize`] /
 /// [`crate::edit::set_shape_transform_and_reserialize`]), each of which
 /// only ever knows how to build the one variant it needs — never a single
-/// struct carrying both edit kinds' fields side by side as unused
+/// struct carrying every edit kind's fields side by side as unused
 /// `Option`s, which would let a caller accidentally populate (or a future
 /// maintainer accidentally read) the wrong kind's fields for a given call.
+/// `RunStyle` and `RunText` are still two distinct variants here, despite
+/// sharing the exact same subtree descent (this module's own doc comment)
+/// — collapsing them into one `Run { paragraph_index, run_index, run_edit:
+/// RunEdit }` variant was considered and rejected: `EditKind`'s job is to
+/// mirror `edit.rs`'s own three orchestrator functions one-to-one, and
+/// [`RunEdit`] already exists one level down as the leaf-level distinction
+/// [`emit_run`] itself needs — folding it up here too would just rename
+/// the same distinction twice.
 #[derive(Debug, Clone, Copy)]
 pub enum EditKind {
     /// Edit one run's own `a:rPr` — `paragraph_index`/`run_index` identify
@@ -197,6 +290,18 @@ pub enum EditKind {
         run_index: u32,
         /// Whether/how this edit touched `RunProps::color`.
         color_edit: ColorEdit,
+    },
+    /// Edit one run's own `a:t` text content — same `paragraph_index`/
+    /// `run_index` identity shape as `RunStyle`; `text_edit` says whether
+    /// `a:t` already existed on this run before the edit (see
+    /// [`TextEdit`]'s own doc comment).
+    RunText {
+        /// The target paragraph's index within the shape's `p:txBody`.
+        paragraph_index: u32,
+        /// The target run's index within that paragraph.
+        run_index: u32,
+        /// Whether `a:t` already existed on this run before this edit.
+        text_edit: TextEdit,
     },
     /// Edit one shape's own `p:spPr/a:xfrm` — `xfrm_edit` says whether/how
     /// this touched `a:off`/`a:ext`, and whether `a:xfrm` itself was
@@ -604,33 +709,112 @@ fn emit_run_props(tree: &RawTree, props: &RunProps, color_edit: ColorEdit) -> Op
     Some(wrap_run_props(tree, elem_node, &start_tag, &content))
 }
 
-/// `a:r` / `a:br` / `a:fld`: `a:rPr` (recursed) plus `a:t` (verbatim, if
-/// present), in original document order.
-fn emit_run(tree: &RawTree, run: &Run, color_edit: ColorEdit) -> Option<Vec<u8>> {
-    let props = run.r_pr.as_ref()?;
-    let rpr_bytes = emit_run_props(tree, props, color_edit)?;
-    let mut items = vec![RawTypedChild {
-        ordinal: Some(props.at.ordinal),
-        bytes: rpr_bytes,
-    }];
-    if let Some(t) = run.t {
-        items.push(raw_typed(tree, t));
+/// `a:r` / `a:br` / `a:fld`: `a:rPr` and `a:t`, in original document order
+/// — which one is rebuilt and which passes through verbatim depends on
+/// `run_edit`.
+///
+/// [`RunEdit::Style`] (EXACTLY the logic this module shipped before this
+/// slice, byte-for-byte unchanged): `a:rPr` is REQUIRED (`run.r_pr.as_ref()?`
+/// — a style edit can only ever have been produced against a run that
+/// already had properties to mutate, [`crate::edit::EditError::RunHasNoProperties`]'s
+/// own guard) and recursed via [`emit_run_props`]; `a:t`, if present, passes
+/// through verbatim via [`raw_typed`] — this arm never looks at
+/// `run.text` at all.
+///
+/// [`RunEdit::Text`]: the exact inverse allocation of "required vs.
+/// verbatim". `a:rPr`, if present, passes through 100% verbatim via
+/// [`raw_typed`] — never required (ECMA's `CT_RegularTextRun` makes it
+/// `minOccurs="0"`; a text edit works on a bare run with no properties at
+/// all, [`crate::edit::set_run_text_and_reserialize`]'s own headline
+/// regression case), never rebuilt — this edit kind never touches styling.
+/// `a:t` is the one being rebuilt, from [`xenon_xml::text::escape_text`]'s
+/// own output over the run's own current (already-mutated)
+/// [`crate::tree::Run::text`] — always, even when `run.text` is empty (a
+/// legitimate, real case: a run can validly hold `""` text; nothing here
+/// treats that as an error or a special case beyond what
+/// [`wrap_element`]/synthesis already handle naturally for empty content).
+/// [`TextEdit::Replaced`] hands the escaped bytes to [`wrap_element`] at
+/// `a:t`'s own captured node (reusing its original start/end tag bytes —
+/// self-closing `<a:t/>` converts to expanded form exactly the way
+/// [`wrap_element`]'s own doc comment already establishes for `a:rPr`);
+/// [`TextEdit::Inserted`] synthesizes a bare `<a:t>...</a:t>` directly
+/// (`run.t` is `None` in this case — the source has no `a:t` node at all
+/// to index `tree` with, so this arm must not, and does not, ever call
+/// [`wrap_element`] against it).
+fn emit_run(tree: &RawTree, run: &Run, run_edit: RunEdit) -> Option<Vec<u8>> {
+    match run_edit {
+        RunEdit::Style { color_edit } => {
+            let props = run.r_pr.as_ref()?;
+            let rpr_bytes = emit_run_props(tree, props, color_edit)?;
+            let mut items = vec![RawTypedChild {
+                ordinal: Some(props.at.ordinal),
+                bytes: rpr_bytes,
+            }];
+            if let Some(t) = run.t {
+                items.push(raw_typed(tree, t));
+            }
+            items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
+            Some(wrap_element(
+                tree,
+                run.at.node,
+                &merged_content(&items, &run.unknown),
+            ))
+        }
+        RunEdit::Text { text_edit } => {
+            let mut items = Vec::with_capacity(2);
+            if let Some(props) = &run.r_pr {
+                items.push(raw_typed(tree, props.at));
+            }
+            let escaped = escape_text(&run.text);
+            let (t_ordinal, t_bytes) = match text_edit {
+                TextEdit::Replaced => {
+                    // TextEdit::Replaced is only ever constructed by
+                    // set_run_text_and_reserialize when run.t was Some
+                    // before the edit (the model side never clears a:t's
+                    // own ChildRef when replacing its text) -- a None here
+                    // means this was called against a mismatched
+                    // (text_edit, run) pair, a caller-invariant violation,
+                    // degraded rather than panicked (REL-REQ-5), the same
+                    // posture emit_run_props's own ColorEdit branch
+                    // already takes for props.color.
+                    let t = run.t?;
+                    (
+                        Some(t.ordinal),
+                        wrap_element(tree, t.node, escaped.as_bytes()),
+                    )
+                }
+                TextEdit::Inserted => {
+                    let mut out = Vec::with_capacity(escaped.len() + "<a:t></a:t>".len());
+                    out.extend_from_slice(b"<a:t>");
+                    out.extend_from_slice(escaped.as_bytes());
+                    out.extend_from_slice(b"</a:t>");
+                    (None, out)
+                }
+            };
+            items.push(RawTypedChild {
+                ordinal: t_ordinal,
+                bytes: t_bytes,
+            });
+            items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
+            Some(wrap_element(
+                tree,
+                run.at.node,
+                &merged_content(&items, &run.unknown),
+            ))
+        }
     }
-    items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
-    Some(wrap_element(
-        tree,
-        run.at.node,
-        &merged_content(&items, &run.unknown),
-    ))
 }
 
 /// `a:p`: `a:pPr` (verbatim, if present) plus every run, the target run
 /// recursed and every other run verbatim, in original document order.
+/// `run_edit` says which of [`emit_run`]'s two leaf shapes the recursion
+/// takes — this function itself makes no distinction between a style edit
+/// and a text edit, it only knows "one run on the path, recurse into it".
 fn emit_paragraph(
     tree: &RawTree,
     para: &Paragraph,
     run_index: u32,
-    color_edit: ColorEdit,
+    run_edit: RunEdit,
 ) -> Option<Vec<u8>> {
     let mut items = Vec::with_capacity(para.runs.len() + 1);
     if let Some(props) = &para.props {
@@ -640,7 +824,7 @@ fn emit_paragraph(
     for (idx, run) in para.runs.iter().enumerate() {
         if !found && idx as u32 == run_index {
             found = true;
-            let bytes = emit_run(tree, run, color_edit)?;
+            let bytes = emit_run(tree, run, run_edit)?;
             items.push(RawTypedChild {
                 ordinal: Some(run.at.ordinal),
                 bytes,
@@ -660,13 +844,15 @@ fn emit_paragraph(
 }
 
 /// `p:txBody`: `a:bodyPr` (verbatim, if present) plus every paragraph, the
-/// target paragraph recursed and every other paragraph verbatim.
+/// target paragraph recursed and every other paragraph verbatim. Same
+/// `run_edit` pass-through posture as [`emit_paragraph`] — this level,
+/// too, makes no distinction between the two [`RunEdit`] variants.
 fn emit_txbody(
     tree: &RawTree,
     body: &TextBody,
     paragraph_index: u32,
     run_index: u32,
-    color_edit: ColorEdit,
+    run_edit: RunEdit,
 ) -> Option<Vec<u8>> {
     let mut items = Vec::with_capacity(body.paragraphs.len() + 1);
     if let Some(bp) = &body.body_pr {
@@ -676,7 +862,7 @@ fn emit_txbody(
     for (idx, para) in body.paragraphs.iter().enumerate() {
         if !found && idx as u32 == paragraph_index {
             found = true;
-            let bytes = emit_paragraph(tree, para, run_index, color_edit)?;
+            let bytes = emit_paragraph(tree, para, run_index, run_edit)?;
             items.push(RawTypedChild {
                 ordinal: Some(para.at.ordinal),
                 bytes,
@@ -892,20 +1078,51 @@ fn emit_sp_pr(tree: &RawTree, sp_pr: &SpPr, xfrm_edit: XfrmEdit) -> Option<Vec<u
     Some(wrap_element(tree, sp_pr.at.node, &content))
 }
 
+/// `p:spPr` verbatim (if present) plus `p:txBody` recursed via
+/// [`emit_txbody`] — the one subtree shape BOTH [`EditKind::RunStyle`] and
+/// [`EditKind::RunText`] take (this module's own doc comment: `RunText`
+/// shares `RunStyle`'s exact subtree choice), factored out once so
+/// [`emit_shape`]'s own two run-level match arms don't duplicate this
+/// four-line body a second time — only the [`RunEdit`] each arm builds to
+/// pass down differs.
+fn emit_shape_run_edit(
+    tree: &RawTree,
+    shape: &Shape,
+    paragraph_index: u32,
+    run_index: u32,
+    run_edit: RunEdit,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(2);
+    if let Some(sp_pr) = &shape.sp_pr {
+        items.push(raw_typed(tree, sp_pr.at));
+    }
+    let body = shape.body.as_ref()?;
+    let body_bytes = emit_txbody(tree, body, paragraph_index, run_index, run_edit)?;
+    items.push(RawTypedChild {
+        ordinal: Some(body.at.ordinal),
+        bytes: body_bytes,
+    });
+    Some(wrap_element(
+        tree,
+        shape.at.node,
+        &merged_content(&items, &shape.unknown),
+    ))
+}
+
 /// `p:sp` / `p:cxnSp` (both [`ShapeNode`] variants wrap [`crate::tree::Shape`]):
 /// exactly one of `p:spPr`/`p:txBody` recursed and the other verbatim, per
-/// `edit_kind` — a [`EditKind::RunStyle`] edit recurses into `p:txBody`
-/// (via [`emit_txbody`]) and copies `p:spPr` verbatim, unchanged from
-/// every version of this module before this slice; a
-/// [`EditKind::ShapeTransform`] edit recurses into `p:spPr` (via
-/// [`emit_sp_pr`], this slice's new path) and copies `p:txBody` verbatim
-/// instead — the two edit kinds never both recurse in the same call (see
-/// [`EditKind`]'s own doc comment). `None` when `node` is not a `Shape`/
-/// `Connector` variant at all (a `p:pic`/`p:grpSp`/`p:graphicFrame` has no
-/// `p:txBody`, so no run identity can resolve inside one, and this
-/// module's own scope excludes all three from the shape-transform path
-/// too — see this module's own doc comment) or, for a `RunStyle` edit,
-/// has no `p:txBody`.
+/// `edit_kind` — both [`EditKind::RunStyle`] and [`EditKind::RunText`]
+/// recurse into `p:txBody` (via [`emit_shape_run_edit`]/[`emit_txbody`])
+/// and copy `p:spPr` verbatim, unchanged in shape from every version of
+/// this module before this slice; only [`EditKind::ShapeTransform`]
+/// recurses into `p:spPr` (via [`emit_sp_pr`]) and copies `p:txBody`
+/// verbatim instead — no two of this module's three edit kinds ever both
+/// recurse in the same call (see [`EditKind`]'s own doc comment). `None`
+/// when `node` is not a `Shape`/`Connector` variant at all (a `p:pic`/
+/// `p:grpSp`/`p:graphicFrame` has no `p:txBody`, so no run identity can
+/// resolve inside one, and this module's own scope excludes all three from
+/// the shape-transform path too — see this module's own doc comment) or,
+/// for a `RunStyle`/`RunText` edit, has no `p:txBody`.
 fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<Vec<u8>> {
     let shape = match node {
         ShapeNode::Shape(s) | ShapeNode::Connector(s) => s,
@@ -916,23 +1133,24 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
             paragraph_index,
             run_index,
             color_edit,
-        } => {
-            let mut items = Vec::with_capacity(2);
-            if let Some(sp_pr) = &shape.sp_pr {
-                items.push(raw_typed(tree, sp_pr.at));
-            }
-            let body = shape.body.as_ref()?;
-            let body_bytes = emit_txbody(tree, body, paragraph_index, run_index, color_edit)?;
-            items.push(RawTypedChild {
-                ordinal: Some(body.at.ordinal),
-                bytes: body_bytes,
-            });
-            Some(wrap_element(
-                tree,
-                shape.at.node,
-                &merged_content(&items, &shape.unknown),
-            ))
-        }
+        } => emit_shape_run_edit(
+            tree,
+            shape,
+            paragraph_index,
+            run_index,
+            RunEdit::Style { color_edit },
+        ),
+        EditKind::RunText {
+            paragraph_index,
+            run_index,
+            text_edit,
+        } => emit_shape_run_edit(
+            tree,
+            shape,
+            paragraph_index,
+            run_index,
+            RunEdit::Text { text_edit },
+        ),
         EditKind::ShapeTransform { xfrm_edit } => {
             let sp_pr = shape.sp_pr.as_ref()?;
             let sp_pr_bytes = emit_sp_pr(tree, sp_pr, xfrm_edit)?;
@@ -994,7 +1212,7 @@ fn emit_sp_tree(
 /// mismatched pair degrades to `None` rather than emitting bytes that
 /// don't actually correspond to `tree`'s spans.
 ///
-/// `edit_kind` says which of this module's two edit kinds this call is
+/// `edit_kind` says which of this module's three edit kinds this call is
 /// performing and carries that kind's own identity/edit-signal fields —
 /// see [`EditKind`]'s own doc comment. For [`EditKind::RunStyle`],
 /// `color_edit` says whether/how this mutation touched `RunProps::color`
@@ -1004,11 +1222,17 @@ fn emit_sp_tree(
 /// bold/italic/underline change is read straight back out of the
 /// already-mutated `RunProps` itself ([`build_run_props_start_tag`] needs
 /// no equivalent out-of-band signal for those three — see that function's
-/// own doc comment for why). For [`EditKind::ShapeTransform`], `xfrm_edit`
+/// own doc comment for why). For [`EditKind::RunText`], `text_edit` says
+/// whether `a:t` already existed on the target run before this mutation
+/// (see [`TextEdit`]'s own doc comment); the run's own new text itself
+/// needs no separate signal at all — it is read straight back out of the
+/// already-mutated [`crate::tree::Run::text`] by [`emit_run`], the same
+/// "no out-of-band copy" posture `RunStyle`'s own bold/italic/underline
+/// fields already take. For [`EditKind::ShapeTransform`], `xfrm_edit`
 /// carries the equivalent pre-mutation snapshot for `a:off`/`a:ext`/
 /// `a:xfrm` itself — see [`XfrmEdit`]'s own doc comment.
 ///
-/// Returns `None` when `shape_id` (plus, for a `RunStyle` edit,
+/// Returns `None` when `shape_id` (plus, for a `RunStyle`/`RunText` edit,
 /// `paragraph_index`/`run_index`) does not resolve inside `lifted.tree`
 /// (not found, out of range, not a `Shape`/`Connector` node, top-level
 /// only, or — for a `ShapeTransform` edit — the shape has no `p:spPr`) —

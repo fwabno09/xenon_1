@@ -4419,6 +4419,104 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entirely, zero file overlap in the actual source/test files either side
   touched.
 
+## Done (this iteration, 2026-08-04 eighty-sixth run — run text-content
+## write primitive, third mutate-then-resave edit kind, a:t)
+- User's own direct follow-up, item 4 of the 10-item survey (items 1-3
+  already landed; item 10, paragraph justification, turned out to
+  already be done by a separate concurrent instance) — "work on 4-10
+  one by one do your recommendation for each one." This run's own
+  recommendation, acted on directly: extend the write primitive to a
+  run's own text content, the natural next slice after style (color/
+  bold/italic/underline/size) and shape position/size, and the exact
+  standalone precursor CLAUDE.md's own frozen-surfaces list already
+  names as a reserved op (`set_run_text`).
+  **New public API**: `xenon_model::edit::set_run_text_and_reserialize
+  (pptx_bytes, part_name, shape_id, paragraph_index, run_index,
+  new_text) -> Result<Vec<u8>, EditError>` — no wrapper edit struct
+  (unlike `RunStyleEdit`/`ShapeTransformEdit`, this op sets exactly one
+  thing, always, no "which subset" ambiguity).
+  **Architecture, built via an implement + two-independent-reviewer
+  `Workflow`**: rather than folding text into `RunStyleEdit` (`Copy`,
+  would need to drop that for a `String` field) or duplicating a whole
+  new subtree-descent path the way `ShapeTransform` needed (genuinely
+  different subtree, `p:spPr` vs `p:txBody`), `RunText` shares
+  `RunStyle`'s own exact descent path (both target one specific run
+  under `p:txBody`) — `emit.rs`'s per-run edit signal generalized from
+  a hardcoded `color_edit: ColorEdit` parameter to a new `RunEdit
+  { Style { color_edit }, Text { text_edit } }` enum threaded through
+  `emit_txbody`/`emit_paragraph`/`emit_run`; `RunEdit::Style`'s own arm
+  is a byte-for-byte relocation of the prior `emit_run` body (both
+  reviewers independently confirmed via diff, not skim — zero logic
+  drift). **A real, previously-latent constraint surfaced and fixed
+  along the way**: `emit_run` unconditionally required `run.r_pr` to
+  exist (`.as_ref()?`) — correct for a style edit, wrong for a text
+  edit, since ECMA's `CT_RegularTextRun` makes `a:rPr` `minOccurs="0"`;
+  the `RunEdit::Text` arm now never requires it, confirmed by both
+  reviewers reading the actual arm (`if let Some(props) = &run.r_pr`,
+  not `.unwrap()`/`?`).
+  **The first character-DATA splice in this codebase** (every prior
+  splice rebuilt nested child *elements*; `a:t`'s content is escaped
+  character data) — needed the engine's first-ever XML-content escaper,
+  `xenon_xml::text::escape_text`, the direct write-side counterpart to
+  this file's own existing `element_text`/`unescape` decoder, a thin
+  wrapper over the already-pinned `quick_xml::escape::partial_escape`
+  (`<`/`>`/`&` only — the exact set matching `partial_escape`'s own
+  upstream doc comment as "the one for text content", distinct from
+  attribute-value escaping's own additional quote-character needs, not
+  needed here). Zero new dependency edges (quick-xml already flows
+  through `xenon-xml`, which `xenon-model` already depends on).
+  **This feature's own first (and so far only) fallible-setter
+  validation**: XML 1.0's own `Char` production (cited directly, not
+  from this repo's own spec files — grepped, no local citation exists)
+  excludes most C0 control characters from text content entirely, even
+  as escaped numeric references; `set_run_text_and_reserialize` rejects
+  (new `EditError::InvalidRunText`, zero bytes ever written) any string
+  containing a codepoint in `0x00-0x08`/`0x0B-0x0C`/`0x0E-0x1F` *before*
+  touching the model, while correctly accepting the three legal C0
+  exceptions (tab/LF/CR) — one reviewer independently tested all 32 C0
+  codepoints individually against this exact boundary, all correct, no
+  off-by-one either direction.
+  **Honestly disclosed, narrow scope gap** (not a new validation, a
+  documented decision): no check that the target run is `RunKind::Text`
+  before editing — pointing this op at an `a:br` (line break) run would
+  splice a schema-invalid `a:t` into an element ECMA's `CT_TextLineBreak`
+  doesn't allow one on (well-formed XML, not ECMA-376-conformant).
+  Flagged plainly in the function's own doc comment, not silently left
+  as a surprise for a future caller.
+  12 new tests in `xenon-model/tests/edit.rs` (43 -> 55; all 43
+  pre-existing run-style/shape-transform tests pass byte-for-byte
+  unmodified), 1 new real-file e2e test in `xenon-core/tests/
+  edit_e2e.rs` (4 -> 5). Both reviewers independently wrote and ran
+  their own adversarial round-trip probes beyond the shipped suite
+  (literal six-character `"&amp;"` text surviving un-collapsed,
+  adjacent raw specials, a supplementary-plane emoji, every C0 codepoint
+  individually) and independently re-rendered the real fixture
+  (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1 "Content Placeholder
+  4") through the unmodified `xenon-cli`, confirming the target run's
+  text changes exactly as set with the paragraph's own line count
+  shifting from the length difference, every other shape unaffected.
+  Neither reviewer found a real code defect.
+  **A real, transparently-disclosed concurrency hazard, not a code
+  defect**: one reviewer's own cleanup command (`git checkout --
+  crates/xenon-model/src/edit.rs`, intended to strip only its own
+  temporary test additions) discards a *whole file's* uncommitted
+  changes, not the last edit — it reverted the implementer's entire
+  252-line diff back to HEAD with no git-object trail (never staged).
+  Self-corrected by reconstructing from the complete content already
+  read earlier in that same review session, verified three independent
+  ways (diff-stat line count match, removed-line-list match, and a full
+  green re-test) before continuing — this run independently re-verified
+  the same file fresh, after everything settled, and confirms it is
+  correct and complete. The second reviewer separately observed the
+  identical file transiently revert to the pre-task baseline for ~90
+  seconds mid-review (breaking compilation until it reappeared
+  unprompted) — corroborating evidence of the same shared-working-
+  directory hazard from a second, independent vantage point, self-
+  healed both times, no data actually lost either time. `cargo build/
+  test/clippy/fmt` all independently reconfirmed clean by this run on
+  the settled tree, not merely trusted from either reviewer's own
+  account.
+
 ## Done (this iteration, 2026-08-04 eighty-fifth run — verified both
 ## standing gaps a verification pass flagged; closed the real one
 ## (font-family rendering had zero non-Carlito test coverage), confirmed

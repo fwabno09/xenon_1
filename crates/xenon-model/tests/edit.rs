@@ -3,13 +3,14 @@
 //! `xenon_model::tree::RunProps::{set_solid_fill_rgb, set_bold, set_italic,
 //! set_underline, set_underline_kind}` (the setters, in isolation) and
 //! `xenon_model::edit::{set_run_color_and_reserialize,
-//! set_run_style_and_reserialize}` (the standalone first-slice
+//! set_run_style_and_reserialize, set_run_text_and_reserialize,
+//! set_shape_transform_and_reserialize}` (the standalone first-slice
 //! orchestrators — see that module's own doc comment for its explicit,
 //! narrow scope statement).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use xenon_model::edit::{
-    set_run_color_and_reserialize, set_run_style_and_reserialize,
+    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
     set_shape_transform_and_reserialize, EditError, RunStyleEdit, ShapeTransformEdit,
 };
 use xenon_model::lift::lift_part;
@@ -1647,5 +1648,381 @@ fn set_shape_transform_and_reserialize_unknown_shape_id_is_a_clean_error_not_a_p
         result,
         Err(EditError::ShapeNotFound { shape_id: bogus_id }),
         "an unknown shape id must error, not panic"
+    );
+}
+
+// ------------------------------------------------ run-text round trip tests
+
+/// A slide with several shapes, each set up to exercise one distinct
+/// run-TEXT scenario: `id="2"` an already-authored, non-empty `<a:t>Hello</a:t>`
+/// (the "replace an existing value" case); `id="3"` a self-closing `<a:t/>`
+/// (empty text) sibling of an already-authored `a:rPr` (the "expand a
+/// self-closing a:t" case — [`wrap_element`]'s own trickiest conversion,
+/// proven for this new content type too); `id="4"` an `a:r` with **no
+/// `a:rPr` at all** (the exact case `emit_run`'s old hard
+/// `run.r_pr.as_ref()?` requirement would have broken — the single most
+/// important regression-shaped fixture this file's own run-text suite
+/// adds); `id="5"` an already-authored non-empty `a:t`, used to set text to
+/// the EMPTY STRING; `id="6"` an already-authored `a:t`, used for the
+/// escaping suite (`&`/`<`/`>` plus a literal `&lt;` sequence); `id="7"` an
+/// untouched sibling, used only to prove isolation; `id="8"` an `a:rPr`
+/// with **no `a:t` child element at all** (unlike `id="3"`'s self-closing-
+/// but-present `a:t` — this one has none whatsoever), the genuine
+/// `TextEdit::Inserted` path, a real, schema-legal case
+/// (`CT_RegularTextRun`'s own `t` is `minOccurs="0"`) beyond this task's
+/// own required list but adversarially worth covering since it is the one
+/// `TextEdit` variant none of the other fixtures below exercise; `id="9"`
+/// an already-authored `a:t`, used for the C0-control-character rejection
+/// and the tab/LF/CR acceptance suite.
+const SLIDE_TEXT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="ReplaceNonEmpty"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Hello</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="SelfClosingEmptyT"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t/></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="NoRPrAtAll"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>World</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="SetToEmpty"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>WasReal</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="EscapeMe"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Plain</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="Sibling"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>SiblingText</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="8" name="RPrNoTAtAll"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="9" name="ControlChars"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Placeholder</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_text_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_TEXT_XML),
+    ])
+}
+
+/// Re-open `pptx_bytes` through the engine's own real read path
+/// (`Package::open` + `lift_part`, same oracle every other
+/// `resolve_*_via_engine` helper in this file already uses) and return the
+/// target run's own freshly-lifted [`xenon_model::tree::Run::text`] -- so a
+/// test can check the resolved text against one real re-lift, not a
+/// special-cased check of this writer's own output.
+fn resolve_run_text_via_engine(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: usize,
+    run_index: usize,
+) -> String {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected package-open diagnostics: {:?}",
+        package.diagnostics()
+    );
+    let part = package.part(part_name).expect("part present");
+    let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, part_name, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("part must still be shape-bearing after the edit");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    let shape = lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(|n| match n {
+            ShapeNode::Shape(s) if s.id == shape_id => Some(s),
+            _ => None,
+        })
+        .expect("target shape still present after the edit");
+    shape
+        .body
+        .as_ref()
+        .expect("shape still has a text body")
+        .paragraphs[paragraph_index]
+        .runs[run_index]
+        .text
+        .clone()
+}
+
+#[test]
+fn round_trip_replaces_an_already_authored_non_empty_text() {
+    let original = tiny_pkg_with_text_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, "Goodbye")
+        .expect("edit must succeed");
+
+    let text = resolve_run_text_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(text, "Goodbye");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_replaces_a_self_closing_empty_a_t_with_real_text() {
+    let original = tiny_pkg_with_text_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    // Fixture precondition, checked live: this run really does start with
+    // empty ("" via a self-closing <a:t/>) text before the edit.
+    let before = resolve_run_text_via_engine(&original, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(before, "", "fixture precondition");
+
+    let edited = set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, "Now Real")
+        .expect("edit must succeed");
+
+    let text = resolve_run_text_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(text, "Now Real");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_sets_text_on_a_run_with_no_a_rpr_at_all() {
+    let original = tiny_pkg_with_text_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 4);
+
+    let edited =
+        set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, "New World Order")
+            .expect(
+                "edit must succeed even though this run has no a:rPr at all -- \
+             the exact regression emit_run's old run.r_pr.as_ref()? requirement would have hit",
+            );
+
+    let text = resolve_run_text_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(text, "New World Order");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_sets_text_to_the_empty_string_on_a_run_that_previously_had_real_text() {
+    let original = tiny_pkg_with_text_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 5);
+
+    let before = resolve_run_text_via_engine(&original, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(before, "WasReal", "fixture precondition");
+
+    let edited = set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, "")
+        .expect("setting text to the empty string is a legitimate edit, not an error");
+
+    let text = resolve_run_text_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(
+        text, "",
+        "the run must round-trip as empty text, not as no a:t at all"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+/// Beyond this task's own required fixture list: the genuine
+/// `TextEdit::Inserted` path (`a:t` entirely absent, not merely
+/// self-closing) -- see [`SLIDE_TEXT_XML`]'s own doc comment for why
+/// `id="8"` is worth covering even though it wasn't explicitly named.
+#[test]
+fn round_trip_inserts_a_fresh_a_t_when_the_run_has_none_at_all() {
+    let original = tiny_pkg_with_text_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 8);
+
+    // Fixture precondition, checked live: this run's a:rPr really is
+    // present but a:t is genuinely absent (not merely self-closing/empty)
+    // before the edit.
+    {
+        let opc_limits = OpcLimits::default();
+        let xml_limits = XmlLimits::default();
+        let package = Package::open(&original, &opc_limits, &xml_limits).expect("opens");
+        let part = package.part(SLIDE_PART).expect("part present");
+        let tree = RawTree::parse(part.bytes(), &xml_limits).expect("parses");
+        let mut diags = Vec::new();
+        let lifted = lift_part(&tree, SLIDE_PART, &mut diags)
+            .expect("no E_INTERNAL")
+            .expect("shape-bearing");
+        let shape = lifted
+            .tree
+            .shapes
+            .iter()
+            .find_map(|n| match n {
+                ShapeNode::Shape(s) if s.id == shape_id => Some(s),
+                _ => None,
+            })
+            .expect("target shape present");
+        let run = &shape.body.as_ref().expect("has body").paragraphs[0].runs[0];
+        assert!(run.r_pr.is_some(), "fixture precondition: a:rPr present");
+        assert!(
+            run.t.is_none(),
+            "fixture precondition: a:t genuinely absent"
+        );
+        assert_eq!(run.text, "", "fixture precondition: cached text is empty");
+    }
+
+    let edited =
+        set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, "Freshly Inserted")
+            .expect("edit must succeed");
+
+    let text = resolve_run_text_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(text, "Freshly Inserted");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+/// The caller's own Rust string literally contains the four characters
+/// ampersand, `l`, `t`, semicolon (`&lt;`) as PART OF THE INTENDED TEXT --
+/// not a pre-escaped entity -- alongside bare `&`/`<`/`>`. After
+/// round-tripping through escape-on-write ([`xenon_xml::text::escape_text`])
+/// then decode-via-`element_text`-on-read (the real engine read path, via
+/// [`resolve_run_text_via_engine`]), the exact same literal characters must
+/// survive -- proving neither double-escaping (`&lt;` becoming `&amp;lt;`
+/// then decoding back to `&lt;` the STRING rather than `<` the character)
+/// nor under-escaping (a raw `&` reaching the XML unescaped, corrupting the
+/// document) occurred.
+#[test]
+fn round_trip_escapes_ampersand_lt_gt_and_a_literal_entity_like_sequence_without_double_escaping() {
+    let original = tiny_pkg_with_text_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 6);
+
+    const NEW_TEXT: &str = "A & B < C > D and a literal &lt; sequence, not a real entity";
+
+    let edited = set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, NEW_TEXT)
+        .expect("edit must succeed");
+
+    // Byte-level proof first: the edited part's own raw bytes must
+    // actually contain the escaped form, never a raw '&'/'<'/'>' inside
+    // a:t's own content.
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let edited_part_str = String::from_utf8_lossy(edited_part_bytes);
+    assert!(
+        edited_part_str
+            .contains("A &amp; B &lt; C &gt; D and a literal &amp;lt; sequence, not a real entity"),
+        "expected the escaped form on the wire (single escaping of the caller's own literal \
+         '&lt;' sequence into '&amp;lt;'), got: {edited_part_str}"
+    );
+
+    // Model-level proof: decoding it back through the real read path must
+    // reproduce the exact original literal characters.
+    let text = resolve_run_text_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(
+        text, NEW_TEXT,
+        "the run's own text must decode back to the exact original literal characters"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn set_run_text_and_reserialize_rejects_c0_control_characters_before_writing_anything() {
+    let original = tiny_pkg_with_text_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 9);
+
+    // '\u{1}' (a plain C0 control char) and '\u{B}' (vertical tab) are both
+    // in the illegal range -- neither tab/LF/CR nor any printable
+    // character.
+    for bad in ["contains \u{1} here", "contains \u{B} (vertical tab) here"] {
+        let result = set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, bad);
+        assert_eq!(
+            result,
+            Err(EditError::InvalidRunText {
+                shape_id,
+                paragraph_index: 0,
+                run_index: 0,
+            }),
+            "a C0 control character (other than tab/LF/CR) must be a named error, not a panic \
+             or a silently written malformed document -- input was {bad:?}"
+        );
+    }
+
+    // The run must resolve completely unaffected -- a rejected value must
+    // not have been partially applied anywhere.
+    let after = resolve_run_text_via_engine(&original, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(after, "Placeholder");
+}
+
+#[test]
+fn set_run_text_and_reserialize_accepts_tab_lf_and_cr_unlike_other_c0_controls() {
+    let original = tiny_pkg_with_text_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 9);
+
+    // Tab (\u{9}), LF (\u{A}), and CR (\u{D}) are the three explicit
+    // exceptions XML 1.0's own Char production carves out of the C0
+    // range -- each must be ACCEPTED, not rejected, proving the boundary
+    // is exactly right, not overly broad.
+    const WITH_CONTROLS: &str = "line one\twith a tab\nline two\rline three";
+
+    let edited = set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, WITH_CONTROLS)
+        .expect("tab/LF/CR must be accepted, not rejected");
+
+    let text = resolve_run_text_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert_eq!(
+        text, WITH_CONTROLS,
+        "tab/LF/CR must round-trip exactly, unmodified"
+    );
+}
+
+#[test]
+fn round_trip_text_edit_leaves_sibling_shape_on_the_same_part_untouched() {
+    let original = tiny_pkg_with_text_slide();
+    let target_id = ObjectId::derive_shape(SLIDE_PART, 2);
+    let sibling_id = ObjectId::derive_shape(SLIDE_PART, 7);
+
+    let before = resolve_run_text_via_engine(&original, SLIDE_PART, sibling_id, 0, 0);
+    assert_eq!(before, "SiblingText", "fixture precondition");
+
+    let edited = set_run_text_and_reserialize(&original, SLIDE_PART, target_id, 0, 0, "Changed")
+        .expect("edit must succeed");
+
+    let after = resolve_run_text_via_engine(&edited, SLIDE_PART, sibling_id, 0, 0);
+    assert_eq!(
+        before, after,
+        "sibling shape (cNvPr id 7) must resolve identically before and after an edit \
+         targeting a completely different shape"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_text_edit_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_text_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, "Goodbye")
+        .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_TEXT_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_TEXT_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML \
+         declaration, byte for byte -- got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+#[test]
+fn set_run_text_and_reserialize_unknown_shape_id_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_text_slide();
+    let bogus_id = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let result = set_run_text_and_reserialize(&original, SLIDE_PART, bogus_id, 0, 0, "x");
+    assert_eq!(
+        result,
+        Err(EditError::ShapeNotFound { shape_id: bogus_id }),
+        "an unknown shape id must error, not panic"
+    );
+}
+
+#[test]
+fn set_run_text_and_reserialize_out_of_range_run_index_is_a_clean_error() {
+    let original = tiny_pkg_with_text_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_run_text_and_reserialize(&original, SLIDE_PART, shape_id, 0, 99, "x");
+    assert_eq!(
+        result,
+        Err(EditError::RunIndexOutOfRange {
+            shape_id,
+            paragraph_index: 0,
+            run_index: 99,
+        }),
+        "an out-of-range run_index must error, not panic"
     );
 }

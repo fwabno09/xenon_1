@@ -46,6 +46,20 @@
 //!     emu_to_px_scaled` (the exact conversion the renderer itself uses,
 //!     not a reimplemented one), crops the ink count to the one shape the
 //!     edited run lives in.
+//!
+//! [`real_file_edit_sets_run_text_and_resolves_and_renders_the_change`]
+//! extends the same real-file discipline to this module's newest slice —
+//! `xenon_model::edit::set_run_text_and_reserialize`, the standalone
+//! precursor to the frozen `set_run_text` op — changing the SAME target
+//! run's own TEXT CONTENT (not styling) to a deliberately different-length
+//! replacement string, proven through the same two independent read
+//! paths: (a) `xenon_core::text::resolve_slide_text_runs`'s own
+//! `ResolvedTextRun::text` (exact string match, not merely "changed");
+//! (b) a real render, pixel evidence scoped to the target run's own owning
+//! shape — a materially different-length string changes how much ink (and,
+//! since this shape wraps text, how many lines) paint within that shape's
+//! own resolved box, real measured evidence the new characters are what
+//! actually painted, not just that the edit "succeeded."
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
@@ -59,7 +73,7 @@ use xenon_core::theme::{ClrMap, ColorScheme};
 use xenon_layout::color::ResolvedColor;
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_model::edit::{
-    set_run_color_and_reserialize, set_run_style_and_reserialize,
+    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
     set_shape_transform_and_reserialize, RunStyleEdit, ShapeTransformEdit,
 };
 use xenon_model::lift::lift_part;
@@ -983,5 +997,158 @@ fn real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_the_change(
     assert_ne!(
         original_pixels, edited_pixels,
         "the rendered pixels must actually change after moving and resizing the shape"
+    );
+}
+
+/// `Test_Examples/pptx/poi_pptx2svg.pptx` slide 1's SAME target run as
+/// [`real_file_edit_resolves_and_renders_the_new_run_color`] above
+/// (`TARGET_CNVPR_ID`/`TARGET_PARAGRAPH`/`TARGET_RUN` — self-closing
+/// `<a:rPr lang="en-US" sz="2000" dirty="0"/>`, whose own `a:t` carries the
+/// fixture's real pangram-shaped text), this time the run's own TEXT
+/// CONTENT changed via [`set_run_text_and_reserialize`] — the standalone
+/// precursor to the frozen `set_run_text` op this crate's own
+/// `xenon_model::edit` module doc comment already names — proven through
+/// the same two independent, completely unmodified, real engine read
+/// paths every other test in this module uses:
+///
+/// (a) `Package::open` + `lift_part` + `xenon_core::text::
+///     resolve_slide_text_runs` — the model-level text resolver, confirming
+///     the resolved text is EXACTLY the new string (not merely "changed");
+/// (b) `xenon_core::render::render_slide_png_with_theme` — a real render,
+///     proven changed by (i) a strictly different total painted-pixel
+///     count within the run's own owning shape's own resolved box (the
+///     new text is deliberately a different length from the original, so
+///     word-wrapping/line count visibly changes too — a real, observable
+///     side effect this specific fixture's own text-wrapping feature would
+///     otherwise mask) and (ii) the raw pixel buffers no longer matching
+///     at all.
+#[test]
+fn real_file_edit_sets_run_text_and_resolves_and_renders_the_change() {
+    let Some(original) = test_examples_pptx_or_skip("poi_pptx2svg.pptx") else {
+        return;
+    };
+
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let shape_id = ObjectId::derive_shape(&slide1, TARGET_CNVPR_ID);
+
+    const NEW_TEXT: &str =
+        "REPLACED: the quick brown fox jumps over the lazy dog, again and again, many times over!";
+
+    // Sanity: confirm the fixture's own original text before the edit,
+    // checked live (not just asserted in a comment), and that the
+    // replacement is deliberately a different length.
+    let original_text = {
+        let tree = xenon_xml::rawtree::RawTree::parse(
+            package.part(&slide1).expect("slide1 part present").bytes(),
+            &XmlLimits::default(),
+        )
+        .expect("slide1 parses");
+        let mut diags = Vec::new();
+        let lifted = lift_part(&tree, &slide1, &mut diags)
+            .expect("lift_part must not hit E_INTERNAL")
+            .expect("shape-bearing");
+        let text_runs =
+            resolve_slide_text_runs(&lifted.tree, &ClrMap::default(), &ColorScheme::default());
+        let before = text_runs
+            .iter()
+            .find(|r| {
+                r.shape_id == shape_id
+                    && r.paragraph_index == TARGET_PARAGRAPH
+                    && r.run_index == TARGET_RUN
+            })
+            .expect("target run resolves before the edit");
+        before.text.clone()
+    };
+    assert_ne!(
+        original_text, NEW_TEXT,
+        "fixture precondition: the replacement text must actually differ from the original"
+    );
+    assert_ne!(
+        original_text.len(),
+        NEW_TEXT.len(),
+        "fixture precondition: the replacement text must be a different length, so \
+         word-wrapping/line count visibly changes too, not merely different characters"
+    );
+
+    let original_render = render_slide_png_with_theme(&original, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("original render must succeed: {e}"));
+    let (orig_w, orig_h, original_pixels) = decode_png(&original_render);
+    let background = (original_pixels[0], original_pixels[1], original_pixels[2]);
+    let shape_box = shape_px_aabb(&original, &slide1, shape_id);
+    let original_ink_in_shape =
+        count_non_background_pixels_in_box(&original_pixels, orig_w, orig_h, background, shape_box);
+
+    let edited = set_run_text_and_reserialize(
+        &original,
+        &slide1,
+        shape_id,
+        TARGET_PARAGRAPH,
+        TARGET_RUN,
+        NEW_TEXT,
+    )
+    .unwrap_or_else(|e| panic!("edit must succeed: {e}"));
+
+    // -------------------------------------------------------- proof (a)
+    let edited_package = open_package(&edited);
+    assert!(
+        edited_package.diagnostics().is_empty(),
+        "unexpected diagnostics opening the edited package: {:?}",
+        edited_package.diagnostics()
+    );
+    let part = edited_package.part(&slide1).expect("slide1 part present");
+    let tree = xenon_xml::rawtree::RawTree::parse(part.bytes(), &XmlLimits::default())
+        .expect("edited slide1 parses");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, &slide1, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("still shape-bearing");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+
+    let text_runs =
+        resolve_slide_text_runs(&lifted.tree, &ClrMap::default(), &ColorScheme::default());
+    let target_run = text_runs
+        .iter()
+        .find(|r| {
+            r.shape_id == shape_id
+                && r.paragraph_index == TARGET_PARAGRAPH
+                && r.run_index == TARGET_RUN
+        })
+        .expect("target run resolves after the edit");
+    assert_eq!(
+        target_run.text, NEW_TEXT,
+        "resolve_slide_text_runs must report exactly the newly-set text"
+    );
+
+    // -------------------------------------------------------- proof (b)
+    let edited_render = render_slide_png_with_theme(&edited, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("edited render must succeed: {e}"));
+    let (edited_w, edited_h, edited_pixels) = decode_png(&edited_render);
+    assert_eq!(
+        (edited_w, edited_h),
+        (orig_w, orig_h),
+        "a text-only edit must not change the rendered slide's own pixel dimensions"
+    );
+
+    let edited_ink_in_shape = count_non_background_pixels_in_box(
+        &edited_pixels,
+        edited_w,
+        edited_h,
+        background,
+        shape_box,
+    );
+    assert_ne!(
+        edited_ink_in_shape, original_ink_in_shape,
+        "expected a different amount of painted ink within the target run's own owning \
+         shape after replacing its text with a different-length string; \
+         before={original_ink_in_shape} after={edited_ink_in_shape}"
+    );
+
+    assert_ne!(
+        original_pixels, edited_pixels,
+        "the rendered pixels must actually change after a text edit"
     );
 }
