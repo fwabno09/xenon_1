@@ -2579,7 +2579,16 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   (direct run property only, same narrow-first-slice posture every
   other field on `ResolvedRunStyle` already has), and `a:ea`/`a:cs`
   script-aware selection (needs `xenon_layout::itemize`'s script
-  itemizer wired in, a separate, still-open gap).
+  itemizer wired in, a separate, still-open gap). **Eighty-fifth run**:
+  the wiring's own real/end-to-end TEST COVERAGE gap (a helper existed,
+  `style_with_index_and_family`, but every real call site still used
+  `FontFamily::Carlito` only) is closed — `crates/xenon-core/src/
+  render.rs`'s own unit tests and a new `crates/xenon-core/tests/
+  render_e2e.rs` synthetic-package pair now exercise a real non-Carlito
+  family (Cousine) end to end, including a real CLI render, see that
+  run's own `## Done` entry. The still-open items in this bullet's own
+  first paragraph are unaffected by this — this run added coverage, not
+  new resolution scope.
 - BiDi visual reordering per line + vertical stacking/line-height
   (LR-A3 step 5's own remaining clauses, needs real font ascent/
   descent/lineGap metrics) and step 7 tab stops — natural continuations
@@ -3079,7 +3088,23 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   starting and immediately before staging.
 
 ## In flight
-- **Eighty-third run (this run) — a stale, interrupted prior session's
+- **Eighty-fifth run — a live, disjoint instance found actively growing a
+  third write-primitive edit kind (`set_run_text_and_reserialize`, `a:t`
+  text-content edits) across `crates/xenon-model/{src/edit.rs,src/
+  emit.rs,tests/edit.rs}`, `crates/xenon-xml/src/text.rs`, and
+  `crates/xenon-core/tests/edit_e2e.rs`, for this run's entire duration**:
+  confirmed live (not stale) via three separate `git diff --stat`/mtime
+  checks across the run, each showing the diffs still growing. Zero file
+  overlap with this run's own two files (`crates/xenon-core/src/
+  render.rs`, `crates/xenon-core/tests/render_e2e.rs`) — left completely
+  untouched, not committed alongside this run's own work; see this run's
+  own `## Done` entry for the full account, including one real shared-
+  `target/`-directory `Permission denied` hit and correctly retried
+  rather than chased. Gap-1's own re-verification read `crates/xenon-
+  model/src/emit.rs` at `HEAD` (`git show`) and re-ran its tests in a
+  disposable `git worktree` specifically to avoid touching this
+  instance's own live copy of that same file.
+- **Eighty-third run — a stale, interrupted prior session's
   work rebuilt and completed rather than redone, then a live instance
   found working the exact same files this run needed, resolved by
   waiting/verifying rather than editing over it, plus a real stale-
@@ -4394,6 +4419,174 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entirely, zero file overlap in the actual source/test files either side
   touched.
 
+## Done (this iteration, 2026-08-04 eighty-fifth run — verified both
+## standing gaps a verification pass flagged; closed the real one
+## (font-family rendering had zero non-Carlito test coverage), confirmed
+## the other (the a:xfrm schema-order fix) already genuinely sound)
+- This run's own briefing named two gaps to confirm/fix, not new
+  features to build: (1) re-verify `ee947b8`'s own a:xfrm schema-order
+  fix is genuinely sound, since the prior run's own commit message
+  already claimed a position-based (not presence-based) regression test;
+  (2) `xenon_core::render`'s family-aware branches
+  (`resolve_face(family, bold, italic)`, the `family != FontFamily::
+  Carlito` reshape trigger) had a test HELPER (`style_with_index_and_
+  family`) but zero real call sites exercising anything but
+  `FontFamily::Carlito` — close that gap with real tests if genuinely
+  missing, don't assume.
+- **Gap 1, re-verified independently, found genuinely sound, no code
+  change needed**: read `ee947b8`'s own diff and `crates/xenon-model/
+  tests/edit.rs`'s own `round_trip_shape_transform_inserts_a_fresh_xfrm_
+  when_absent` test directly (not just trusted the prior commit
+  message). The test's own added assertion is exactly what the briefing
+  asked for — a byte-offset comparison (`xfrm_pos < prst_geom_pos`)
+  scoped to the *target* shape's own byte range (`name="InsertFresh"`
+  through its own `</p:sp>`, guarding against the exact false-positive
+  the prior run's own entry says it already caught once: a sibling
+  shape's own unrelated pre-existing `a:xfrm` sorting earlier in the
+  file) — and the fixture shape genuinely has NO `a:xfrm` at all before
+  the edit (`<p:spPr><a:prstGeom prst="ellipse">...</a:prstGeom></p:spPr>`,
+  hand-verified against the fixture literal at `crates/xenon-model/
+  tests/edit.rs` line ~1177), the exact broken case. A dedicated new
+  test also proves a negative `a:off` is accepted (the asymmetry with
+  `a:ext`'s rejection). Independently re-ran the suite in TWO disposable
+  `git worktree`s (one at `e37f8c1`, the pre-fix parent; one at `ee947b8`
+  itself) to get a real, non-shared-`target/`-directory-ambiguous count:
+  **42 passing at the parent, 43 at the fix commit** — one genuinely new
+  test function, not the "43 -> 45" the eighty-fourth run's own entry
+  claimed (corrected in place above, see that entry's own new
+  correction paragraph). The fix itself and its test are sound; only
+  that one statistic was wrong. No code changed for this gap.
+- **Gap 2, confirmed real, closed this run**: grepped `crates/xenon-core/
+  src/render.rs` and `crates/xenon-core/tests/` for every `FontFamily::`/
+  family-related reference before writing anything — every single one in
+  `render.rs`'s own test module was `FontFamily::Carlito`
+  (`style_with_index_and_family`'s own non-Carlito branch existed,
+  unused, since `0e570d9`), and `crates/xenon-core/tests/*.rs` had zero
+  matches for `FontFamily`/`Cousine`/`Caladea`/`Tinos` at all — the
+  briefing's claim was accurate, not stale. Closed with real tests at
+  both levels, both proven red against the exact regression they claim
+  to catch before being trusted (this file's own "prove red before
+  green" discipline):
+  - `crates/xenon-core/src/render.rs`'s own `glyph_run_conversion_tests`
+    module gains `text_run_to_glyph_run_selects_the_matching_non_
+    carlito_family_weight_via_font_bytes` (all 4 bold/italic combos
+    across all 3 non-Carlito bundled families select their own exact
+    weight file) and `text_run_to_glyph_run_genuinely_reshapes_a_non_
+    carlito_family_run_against_its_own_font` — the more important of the
+    two: it independently recomputes the EXPECTED shaped glyph output by
+    calling the same public `RustybuzzShaper`/`ShapedGlyphEmu::to_emu`
+    pipeline directly against Cousine's own real bundled font bytes, and
+    asserts `text_run_to_glyph_run`'s own real output matches it exactly
+    — then separately asserts that output does NOT match what the same
+    text would shape to against Carlito, proving a genuine re-shape
+    happened, not a silent tag-the-font-but-reuse-old-glyphs bug (the
+    same failure class the seventy-first run's own real-file pixel
+    evidence caught for bold/italic). Proven red twice, independently,
+    against two different simulated regressions: forcing `resolve_face`
+    to always resolve `FontFamily::Carlito` regardless of the run's own
+    resolved family (both new tests fail); and leaving `resolve_face`
+    family-aware but reverting only the reshape trigger's own `family !=
+    FontFamily::Carlito` clause (the weight-selection test stays green,
+    the genuine-reshape test alone goes red) — confirms the two tests
+    catch two genuinely different failure modes, not the same one twice.
+  - `crates/xenon-core/tests/render_e2e.rs` gains a new synthetic-package
+    builder (`build_font_family_package`, the same hand-built minimal
+    layout/master/theme chain `build_solid_fill_package` already
+    established, specialized for one text run with a settable `a:latin`
+    typeface) and two end-to-end tests through the REAL, unmodified
+    `render_slide_png_with_theme` production/CLI entry point (deliberate
+    departure from the file's own `glyph_runs_with`-style private-
+    function-mirroring pattern the bold/italic tests use — not needed
+    here, since rendering the SAME text under two different authored
+    typefaces through the literal same real entry point twice is a
+    strictly stronger, simpler proof than reconstructing internals by
+    hand): `synthetic_courier_new_run_resolves_to_font_family_cousine_
+    and_paints_through_the_real_entry_point` (sanity: `a:latin
+    typeface="Courier New"` resolves to `FontFamily::Cousine` and paints
+    non-blank ink) and `synthetic_same_text_paints_genuinely_different_
+    ink_under_cousine_than_under_carlito_through_the_real_entry_point`
+    (the same authored "Hi" at the same size/color/position, differing
+    only in `a:latin` — `"Courier New"` vs. the unmapped `"Arial"`
+    fallback to `FontFamily::Carlito` — renders at least some genuinely
+    different pixels through the identical, unmodified entry point
+    called twice). Also proven red against the same two simulated
+    regressions above (the ink-diff test fails red on both; the
+    resolves-to-Cousine sanity test correctly stays green on both, since
+    it only exercises `xenon_core::text`'s own resolution step, untouched
+    by either regression — confirming the two-level split isolates
+    resolution from consumption correctly).
+  - Real CLI evidence, not just programmatic pixel counts: `cargo run -p
+    xenon-cli --release -- render Test_Examples/pptx/lo_oox_
+    tdf151008_eaVertAnchor.pptx --slide 1 --scale 3.0 -o ...png` (a real
+    found file whose "Right" shape authors `a:latin typeface="Courier
+    New"` on every run) renders a visibly monospace, slab-serif face —
+    matches Cousine's own real design — not Carlito's proportional sans;
+    a side-by-side CLI render of `corpus/00_smoke/ascii-text.pptx` (plain
+    Carlito, no authored `a:latin`) visually confirms the contrast.
+    Both PNGs visually inspected, not just decoded.
+  - `cargo test -p xenon-core`: lib 246 -> 248 (+2), `render_e2e` 54 -> 56
+    (+2), every other test binary in the crate unchanged — 312 -> 316
+    total for this crate specifically, both counts from real `cargo test`
+    runs, not estimated. `cargo fmt -p xenon-core` needed one real
+    reformat (the new test literals) before `--check` went clean;
+    `cargo clippy -p xenon-core --all-targets -- -D warnings` clean with
+    zero changes needed.
+- **A live, disjoint concurrent instance was found actively growing a
+  THIRD write-primitive edit kind
+  (`xenon_model::edit::set_run_text_and_reserialize`, `a:t` text-content
+  edits, the `RunEdit`/`TextEdit` enums and `xenon_xml::text::
+  escape_text`) for this run's entire duration**: `crates/xenon-model/
+  src/{edit.rs,emit.rs}`, `crates/xenon-model/tests/edit.rs`,
+  `crates/xenon-xml/src/text.rs`, `crates/xenon-core/tests/edit_e2e.rs`,
+  and an untracked `crates/xenon-model/examples/validate_pptx.rs` all
+  showed real, growing, same-day diffs (`git diff --stat` re-checked
+  three times across this run, each time larger — `emit.rs`'s own diff
+  went from 349 to 348 changed lines as its own doc comments were
+  trimmed while `tests/edit.rs`'s grew from not-yet-touched to 381 lines
+  changed) with mtimes always within a few minutes of each check,
+  confirming a live instance, not stale/interrupted work. **Zero file
+  overlap** with this run's own two files
+  (`crates/xenon-core/src/render.rs`, `crates/xenon-core/tests/
+  render_e2e.rs`) or gap-1's own read-only verification (which used a
+  disposable `git worktree`, never the shared working tree's own
+  `xenon-model` files, specifically to avoid stepping on this instance's
+  in-progress edits) — confirmed via `git status` immediately before
+  staging this run's own commit. One concrete instance of the file's own
+  documented shared-`target/`-directory hazard was hit and correctly
+  retried rather than chased: a `cargo test -p xenon-core --test
+  render_e2e` invocation failed with `ld: cannot open output file ...:
+  Permission denied` (the concurrent instance's own build holding the
+  `.exe`); re-run immediately after succeeded clean. Left completely
+  untouched, not committed alongside this run's own work — a real,
+  substantial third write-primitive slice for whoever picks it up or
+  finishes it next.
+- **Given a live instance already extending the write primitive, this
+  run deliberately did not start a new Next-list feature** for whatever
+  time remained after both assigned gaps closed, to avoid a second
+  concurrent zone in the same area — the Next list's own remaining items
+  (typed Presentation/Slide graph, arena-backed ShapeTree, BiDi visual
+  reordering, vertical stacking/line-height, tab stops, xfrm rot/flipH/
+  flipV) are all still open for the next run.
+- `cargo build --workspace`/`cargo test -p xenon-core`/`cargo clippy -p
+  xenon-core --all-targets -- -D warnings`/`cargo fmt --check -p
+  xenon-core` all clean against this run's own two committed files.
+  Full-workspace green also independently confirmed in a disposable `git
+  worktree` (this run's own two-file diff applied on top of clean
+  `ee947b8`, avoiding both the shared-target-directory hazard above and
+  any risk of exercising the live concurrent instance's own incomplete
+  work): `cargo test --workspace` — **778 passing at `ee947b8` alone,
+  782 at this run's own diff on top of it (+4, exactly the four new
+  tests above)**, 0 failed, both counts summed programmatically from
+  every binary's own `test result:` line (`grep | awk`), not hand-added
+  — an initial by-hand addition of the same per-binary numbers actually
+  came out to 774, caught and corrected before writing it here by
+  re-summing programmatically instead of eyeballing a long column. The
+  `778` figure is also independently consistent with the eighty-third
+  run's own `777` (at its own commit `5880b9a`, one commit before
+  `ee947b8`) plus `ee947b8`'s own one genuinely new test (this entry's
+  gap-1 paragraph above, and the eighty-fourth run's own corrected
+  entry) — `777 + 1 = 778`, cross-checked, not just repeated.
+
 ## Done (this iteration, 2026-08-04 eighty-fourth run — fix: fresh a:xfrm
 ## insertion landed in schema-invalid position, ECMA-376 CT_ShapeProperties)
 - User's own direct follow-up to the shape-transform edit primitive
@@ -4458,6 +4651,23 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   failed. `cargo clippy --workspace --all-targets -- -D warnings`/
   `fmt --check` both clean. No other files touched — `crates/xenon-model/
   src/emit.rs` and `crates/xenon-model/tests/edit.rs` only.
+  **Correction (2026-08-04, eighty-fifth run)**: the "43 -> 45" count above
+  is wrong, independently re-measured while verifying this run's own
+  two assigned gaps — a disposable `git worktree` at this commit's own
+  parent (`e37f8c1`) plus one checked out fresh at this commit both ran
+  `cargo test -p xenon-model --test edit` (forcing a real recompile in
+  each, no shared-`target/`-directory ambiguity): **42 passing at the
+  parent, 43 at this commit**, not 43/45. Only ONE new test FUNCTION was
+  actually added this run (`round_trip_shape_transform_accepts_a_
+  negative_off_unlike_the_rejected_negative_extent`) — the position-order
+  regression guard this entry describes above was added as *more
+  assertions inside* the pre-existing `round_trip_shape_transform_
+  inserts_a_fresh_xfrm_when_absent` test, not as a second new test
+  function, so the correct delta is 42 -> 43, one new test, not two. The
+  fix and both tests themselves are unaffected by this correction (both
+  independently re-verified sound, see the eighty-fifth run's own `##
+  Done` entry below) — only this entry's own arithmetic was wrong,
+  caught by this file's own "double-check every statistic" rule.
 
 ## Done (this iteration, 2026-08-04 eighty-third run — multi-family font
 ## selection wired into rendering, font-intake-003/SPEC-16 FONT-REQ-1/2;

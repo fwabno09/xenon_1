@@ -5009,6 +5009,241 @@ fn real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_place
         .expect("the autofit-bearing slide still renders without panicking end to end");
 }
 
+// ---------------------------------------------------------------------
+// Multi-family font selection, end to end (font-intake-003, SPEC-16
+// FONT-REQ-1/2) -- `xenon_core::render::text_run_to_glyph_run`'s own
+// family-aware branches (`resolve_face(family, bold, italic)` for a
+// non-Carlito family, and the reshape trigger `family !=
+// FontFamily::Carlito`) had zero coverage anywhere in this crate's own
+// integration-test surface before this slice: `crate::render`'s own unit
+// tests' `style_with_index_and_family` helper existed since font-
+// intake-003 landed (`0e570d9`) but, until this same run's `render.rs`
+// additions, was only ever CALLED with `FontFamily::Carlito` -- the exact
+// gap this section, plus those unit tests, close together (unit-level:
+// `resolve_face` selection + a real re-shape against real Cousine font
+// bytes, independently recomputed via the public shaper API; this
+// section: the same selection/reshape logic exercised through the real,
+// unmodified `render_slide_png_with_theme` production/CLI entry point on
+// a real authored `a:latin`).
+// ---------------------------------------------------------------------
+
+/// A minimal, complete package with one slide holding one text-only shape
+/// (no shape fill/stroke styling -- font selection is this builder's only
+/// concern): one paragraph, one run, `typeface` on its own `a:latin`.
+/// Same hand-built minimal layout/master/theme chain as
+/// [`build_solid_fill_package`], specialized for text/font instead of
+/// fill -- the shape fills the whole (deliberately generous, 4in x 2in)
+/// slide so a short run at a large size has no realistic chance of
+/// overflowing its own width (this engine's line-wrapping does not yet
+/// consult `a:bodyPr@wrap`, so an overflowing run would wrap regardless
+/// of `wrap="square"` here, which this builder's own generous sizing
+/// avoids needing to reproduce).
+fn build_font_family_package(typeface: &str) -> Vec<u8> {
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldSz cx="3657600" cy="1828800"/>
+</p:presentation>"#;
+
+    let slide_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="TextBox"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="3657600" cy="1828800"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+      </p:spPr>
+      <p:txBody>
+        <a:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"/>
+        <a:lstStyle/>
+        <a:p><a:r><a:rPr lang="en-US" sz="3200"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:latin typeface="{typeface}"/></a:rPr><a:t>Hi</a:t></a:r></a:p>
+      </p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#
+    );
+
+    const SLIDE_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+    const LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sldLayout>"#;
+
+    const LAYOUT_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+
+    const MASTER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>"#;
+
+    const MASTER_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+
+    const THEME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="FF0000"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", slide_xml.as_bytes()),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_RELS),
+        ("ppt/slideLayouts/slideLayout1.xml", LAYOUT_XML),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", LAYOUT_RELS),
+        ("ppt/slideMasters/slideMaster1.xml", MASTER_XML),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", MASTER_RELS),
+        ("ppt/theme/theme1.xml", THEME_XML),
+    ])
+}
+
+/// Sanity + real production/CLI entry point: a run whose own `a:latin`
+/// authors `"Courier New"` must resolve to `FontFamily::Cousine` (the
+/// exact mapping `crate::fonts::family_for_typeface` documents/tests
+/// independently) and must paint real, non-blank ink through
+/// `render_slide_png_with_theme` -- the same "richest render entry point"
+/// `xenon-cli`'s own `render` command wraps.
+#[test]
+fn synthetic_courier_new_run_resolves_to_font_family_cousine_and_paints_through_the_real_entry_point(
+) {
+    let bytes = build_font_family_package("Courier New");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+    let slide1 = &names[0];
+    let shape_id = ObjectId::derive_shape(slide1, 2);
+
+    let tree = lift_part_tree(&bytes, slide1);
+    let styles = resolve_slide_run_styles(&tree);
+    let style = styles
+        .iter()
+        .find(|s| s.shape_id == shape_id)
+        .expect("the run's own style resolves");
+    assert_eq!(
+        style.family,
+        xenon_core::fonts::FontFamily::Cousine,
+        "a:latin typeface=\"Courier New\" must resolve to FontFamily::Cousine, not stay \
+         at the Carlito default"
+    );
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE)
+        .expect("renders through the real production/CLI entry point");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(
+        non_white_bbox(w, h, &pixels).is_some(),
+        "the run's own real \"Hi\" text must paint real, non-blank ink, not silently \
+         vanish"
+    );
+}
+
+/// The strongest end-to-end proof available without reaching into
+/// `xenon_core::render`'s private internals (this crate's own
+/// `text_run_to_glyph_run` tests already cover that level directly, see
+/// `crates/xenon-core/src/render.rs`): the exact same authored text
+/// ("Hi", same size/color/position/shape), differing only in its own
+/// `a:latin` typeface -- `"Courier New"` (resolves to `FontFamily::
+/// Cousine`) vs. `"Arial"` (unmapped by `family_for_typeface`, falls back
+/// to `FontFamily::Carlito`, `family_for_typeface`'s own documented,
+/// independently-tested default) -- rendered through the literal same,
+/// unmodified `render_slide_png_with_theme` call twice, must paint at
+/// least some genuinely different pixels. No private-function mirroring
+/// is needed here at all (unlike the bold/italic `glyph_runs_with`-style
+/// tests above): both renders go through the real, complete production
+/// path unchanged, so any pixel difference is directly attributable to
+/// family selection, not to a hand-reconstructed approximation of it.
+#[test]
+fn synthetic_same_text_paints_genuinely_different_ink_under_cousine_than_under_carlito_through_the_real_entry_point(
+) {
+    let cousine_bytes = build_font_family_package("Courier New");
+    let carlito_bytes = build_font_family_package("Arial");
+
+    let cousine_names = slide_part_names(&open_package(&cousine_bytes));
+    let carlito_names = slide_part_names(&open_package(&carlito_bytes));
+    assert_eq!(
+        cousine_names, carlito_names,
+        "sanity: identical part layout"
+    );
+
+    let cousine_png = render_slide_png_with_theme(&cousine_bytes, &cousine_names[0], SCALE_FX_ONE)
+        .expect("renders");
+    let carlito_png = render_slide_png_with_theme(&carlito_bytes, &carlito_names[0], SCALE_FX_ONE)
+        .expect("renders");
+
+    let (w1, h1, cousine_pixels) = decode_png(&cousine_png);
+    let (w2, h2, carlito_pixels) = decode_png(&carlito_png);
+    assert_eq!(
+        (w1, h1),
+        (w2, h2),
+        "both variants author the identical slide size, so both PNGs must decode to the \
+         same canvas dimensions"
+    );
+    assert!(
+        non_white_bbox(w1, h1, &cousine_pixels).is_some(),
+        "sanity: the Cousine-authored variant must paint real ink"
+    );
+    assert!(
+        non_white_bbox(w2, h2, &carlito_pixels).is_some(),
+        "sanity: the Carlito-fallback variant must paint real ink too"
+    );
+
+    let differing_pixels = cousine_pixels
+        .chunks_exact(4)
+        .zip(carlito_pixels.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        differing_pixels > 0,
+        "the exact same authored text under two different real bundled font families \
+         (Cousine vs. Carlito) must paint at least some genuinely different pixels through \
+         the identical, unmodified render_slide_png_with_theme production/CLI entry point \
+         -- proves the correct typeface actually reaches painted output, not just a \
+         resolved-but-unused field"
+    );
+}
+
 #[test]
 fn render_slide_by_index_rejects_a_corrupt_package() {
     let garbage = b"this is not a zip/opc container".to_vec();

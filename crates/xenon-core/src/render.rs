@@ -1929,6 +1929,177 @@ mod glyph_run_conversion_tests {
         }
     }
 
+    /// `font-intake-003-croscore-substitutes.md`'s own wiring
+    /// (`0e570d9`, "core: wire multi-family font selection into
+    /// rendering"): the exact non-Carlito sibling of
+    /// [`text_run_to_glyph_run_selects_the_matching_carlito_weight_via_font_bytes`]
+    /// above, which (before this test) was the *only* real/end-to-end
+    /// coverage `text_run_to_glyph_run` had for `family` at all --
+    /// [`style_with_index_and_family`] existed as a helper since that same
+    /// commit but was never actually called with anything but
+    /// [`FontFamily::Carlito`] until now. Every one of the three bundled
+    /// non-Carlito families' own four bold/italic weight combinations must
+    /// select their own exact matching face, not silently fall back to
+    /// Carlito's.
+    #[test]
+    fn text_run_to_glyph_run_selects_the_matching_non_carlito_family_weight_via_font_bytes() {
+        let cases = [
+            (FontFamily::Tinos, false, false, crate::fonts::TINOS_REGULAR),
+            (FontFamily::Tinos, true, false, crate::fonts::TINOS_BOLD),
+            (FontFamily::Tinos, false, true, crate::fonts::TINOS_ITALIC),
+            (
+                FontFamily::Tinos,
+                true,
+                true,
+                crate::fonts::TINOS_BOLD_ITALIC,
+            ),
+            (
+                FontFamily::Cousine,
+                false,
+                false,
+                crate::fonts::COUSINE_REGULAR,
+            ),
+            (FontFamily::Cousine, true, false, crate::fonts::COUSINE_BOLD),
+            (
+                FontFamily::Cousine,
+                false,
+                true,
+                crate::fonts::COUSINE_ITALIC,
+            ),
+            (
+                FontFamily::Cousine,
+                true,
+                true,
+                crate::fonts::COUSINE_BOLD_ITALIC,
+            ),
+            (
+                FontFamily::Caladea,
+                false,
+                false,
+                crate::fonts::CALADEA_REGULAR,
+            ),
+            (FontFamily::Caladea, true, false, crate::fonts::CALADEA_BOLD),
+            (
+                FontFamily::Caladea,
+                false,
+                true,
+                crate::fonts::CALADEA_ITALIC,
+            ),
+            (
+                FontFamily::Caladea,
+                true,
+                true,
+                crate::fonts::CALADEA_BOLD_ITALIC,
+            ),
+        ];
+        for (family, bold, italic, expected) in cases {
+            let styles = [style_with_index_and_family(
+                ObjectId::from_key("a#1"),
+                3,
+                0,
+                bold,
+                italic,
+                family,
+            )];
+            let (_, glyph_run) = text_run_to_glyph_run(run(3, 4400), &styles);
+            assert_eq!(
+                glyph_run.font_bytes,
+                Some(expected),
+                "family={family:?} bold={bold} italic={italic} must select its own exact \
+                 matching weight file, not Carlito's or a different family's/weight's"
+            );
+        }
+    }
+
+    /// Directly recomputes the expected shaped output via the same public
+    /// `RustybuzzShaper`/`ShapedGlyphEmu::to_emu` pipeline
+    /// [`reshape_glyphs`] itself uses internally (that function is
+    /// private, so this test calls the public shaper API directly, the
+    /// same "independently recompute, don't just trust the tag" posture
+    /// `crate::fonts`'s own `resolve_face` tests already established for
+    /// weight *selection* -- this one closes the sibling gap one level up:
+    /// does `text_run_to_glyph_run` actually RE-SHAPE against that
+    /// selected family's own real outline data, not just tag
+    /// `font_bytes` while secretly reusing `run.glyphs_emu` (which is
+    /// always shaped upstream against `CARLITO_REGULAR` regardless of the
+    /// run's own resolved family -- see this function's own doc comment).
+    /// This is the exact bug class the seventy-first run's own real-file
+    /// pixel evidence caught for bold/italic (glyph ids/advances painted
+    /// against the wrong font's outline data); this test proves the same
+    /// reshape trigger (`family != FontFamily::Carlito`) genuinely fires
+    /// for family too, with real, verifiably-correct output -- not merely
+    /// that the branch is *reachable*.
+    fn expected_reshape_for_test(
+        text: &str,
+        sz_centipt: i32,
+        font_bytes: &[u8],
+    ) -> Vec<xenon_layout::shape::ShapedGlyphEmu> {
+        use xenon_layout::shape::Shaper;
+        let (upem, _glyph_count) =
+            xenon_raster::glyph::font_summary(font_bytes).expect("bundled font parses");
+        let shaped = xenon_layout::shape::RustybuzzShaper
+            .shape(font_bytes, text)
+            .expect("bundled font shapes plain ASCII");
+        shaped
+            .glyphs
+            .iter()
+            .map(|g| g.to_emu(i64::from(sz_centipt), upem))
+            .collect()
+    }
+
+    #[test]
+    fn text_run_to_glyph_run_genuinely_reshapes_a_non_carlito_family_run_against_its_own_font() {
+        let styles = [style_with_index_and_family(
+            ObjectId::from_key("a#1"),
+            0,
+            0,
+            false,
+            false,
+            FontFamily::Cousine,
+        )];
+        let (_, glyph_run) = text_run_to_glyph_run(run(0, 4400), &styles);
+
+        let expected_cousine =
+            expected_reshape_for_test("hello", 4400, crate::fonts::COUSINE_REGULAR);
+        assert!(
+            !expected_cousine.is_empty(),
+            "sanity: Cousine must actually shape \"hello\" into real glyphs"
+        );
+        assert_eq!(
+            glyph_run.glyphs, expected_cousine,
+            "text_run_to_glyph_run's own output must match an independent direct call to \
+             the same RustybuzzShaper against Cousine's own real font bytes byte-for-byte \
+             (well, glyph-id/advance-for-glyph-id/advance) -- proves it genuinely re-shaped \
+             against the selected family, not just tagged font_bytes while reusing whatever \
+             was already in run.glyphs_emu"
+        );
+
+        // The run's own glyphs_emu field started out empty (this test's
+        // own `run()` helper never populates it -- production always
+        // shapes it against CARLITO_REGULAR upstream, never Cousine) --
+        // if the reshape trigger had NOT fired for family, glyph_run.glyphs
+        // would still be that empty stand-in, not real shaped output.
+        assert_ne!(
+            glyph_run.glyphs,
+            Vec::<xenon_layout::shape::ShapedGlyphEmu>::new(),
+            "a non-Carlito family run must not silently degrade to the run's own \
+             (empty, never-shaped-against-Cousine) glyphs_emu stand-in"
+        );
+
+        // And distinguish it from what the SAME text would shape to against
+        // Carlito -- Cousine is a real monospace design with materially
+        // different per-glyph advances, so a silent Carlito substitution
+        // under a Cousine label would be caught here.
+        let expected_carlito =
+            expected_reshape_for_test("hello", 4400, crate::fonts::CARLITO_REGULAR);
+        assert_ne!(
+            glyph_run.glyphs, expected_carlito,
+            "Cousine's real shaped advances for \"hello\" must differ from Carlito's -- \
+             otherwise this run would be painting Carlito's outline data under Cousine's \
+             font_bytes label"
+        );
+    }
+
     #[test]
     fn text_run_to_glyph_run_only_matches_the_same_paragraph_index_not_a_different_one() {
         // A bold entry for a *different* paragraph of the *same* shape
