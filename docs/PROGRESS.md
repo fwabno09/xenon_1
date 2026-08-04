@@ -2388,6 +2388,68 @@ files — see `## In flight` below for that account and a genuinely odd,
 still-unexplained mid-session anomaly this run hit and is flagging
 plainly rather than silently working around.
 
+**Eighty-third run**: arrived to find the seventy-ninth run's own
+font-selection engine (`font-intake-003`, commit `721e581`) still not
+wired into rendering, and a separate, apparently-interrupted prior
+session's own uncommitted working tree already sitting in six files
+across `xenon-core`/`xenon-model` (mtimes ~22h stale, a single coherent
+burst, not a live process at the moment this run's own first `git
+status` ran) doing exactly that wiring **plus** a second, unrelated
+slice: the first SHAPE-level (not run-level) entry to the write/
+mutation primitive, `xenon_model::edit::
+set_shape_transform_and_reserialize` (move/resize a shape via its own
+`p:spPr/a:xfrm`'s `a:off`/`a:ext`). Rather than redo or discard
+unclaimed work, this run rebuilt it from scratch, found and fixed one
+real compile error the interruption left behind (four
+`ResolvedRunStyle` test literals in `xenon-core::render.rs` missing
+the new `family` field — a straightforward red-then-green fix, not a
+design change), then independently re-verified the whole combined tree
+before touching anything further. **A live concurrent instance was
+then found actively working the exact same edit-primitive files
+partway through this run's own verification** — a throwaway
+`crates/xenon-model/examples/xfrm_cli_demo.rs` appeared and was cleaned
+up within about a minute; `xenon_model::edit.rs`/`xenon_core::tests/
+edit_e2e.rs`/`xenon_model::tests/edit.rs` picked up real content
+changes (confirmed via mtime, not just diff-stat) partway through this
+run's own build/test cycle; a `cargo run` hit "Blocking waiting for
+file lock on build directory"; and a second scratch script
+(`verify_xfrm_order.rs`) appeared in the same untracked `examples/`
+directory even later, after this run had already committed both
+slices — that instance was still live as of this run's own end. The
+combined tree held stable (no further mtime changes, no new commit)
+for 8+ minutes of this run's own repeated polling before this run
+proceeded to commit, and one transient false alarm came directly from
+the shared-`target/`-directory hazard this file's own precedent
+already documents: a `cargo test --workspace` run immediately after
+committing reported a `debug_verify_rot_flip_preserved_on_replace_both`
+test **failing** — a test name that does not exist anywhere in the
+actually-committed source (`grep` confirmed zero matches), i.e. a
+stale foreign test binary from the concurrent instance's own build
+racing this run's own in the shared `target/` directory, not a real
+regression; a fresh, targeted `cargo test -p xenon-model --test edit`
+immediately after (forcing a real recompile) came back clean, and a
+full `cargo test --workspace` re-run matched it. Landed as two
+separate commits, cleanly file-disjoint (`render.rs`+`text.rs` vs.
+`tree.rs`+`emit.rs`+`edit.rs`+both `tests/edit*.rs`), each independently
+real-file-proven through the actual CLI: font-family wiring
+(`0e570d9`) rendered `lo_oox_tdf151008_eaVertAnchor.pptx` slide1's
+three "Courier New" text boxes before (disposable worktree at
+`ef81592`) and after, 3.97% of the canvas differing — Carlito's
+proportional letterforms replaced by Cousine's monospaced ones, with
+wrapping itself shifting too since the advances differ; shape-transform
+(`e37f8c1`) moved+resized `poi_pptx2svg.pptx` slide1's "Right Arrow 2"
+via a disposable example script, the resulting archive `unzip -t`-clean,
+rendered before/after showing the shape visibly relocate from near the
+bottom of the slide to the top-left corner at the larger requested
+size. `cargo test --workspace`: **777 passed / 0 failed** (up from
+**763** at `ef81592`, independently re-measured in a disposable
+worktree, not carried over from any stale claim — xenon-core `lib`
+246, up from 243, +3 font-family tests; xenon-model's own `tests/
+edit.rs` 42, up from 32, +10 shape-transform tests; xenon-core's own
+`tests/edit_e2e.rs` 4, up from 3, +1 real-file shape-transform test).
+`cargo fmt --check`/`cargo clippy --workspace --all-targets -- -D
+warnings` both clean on the final committed tree; `layer_check` 3/3.
+
 ## Next (in order)
 - **Justified line-wrapping** — the seventy-third run (`eee46d3`) wired
   `xenon_layout::fill`'s greedy-fill into the real render pipeline for
@@ -2437,12 +2499,31 @@ plainly rather than silently working around.
   once it lands, same "verify before building on it" posture this file
   has applied to the write primitive every time it has grown before
   (and see this run's own concurrency note below for how it verified
-  the combined tree stayed green in the meantime).
-- JPEG image decode (SPEC-17 MEDIA-REQ-1's next raster-image row after
+  the combined tree stayed green in the meantime). **The eighty-third
+  run** landed that seventy-seventh-run sighting (size, `sz_centipt` —
+  it had in fact already landed and committed as `99d8767` well before
+  the eighty-third run started, so no completion work was needed there)
+  and, separately, extended the primitive to a genuinely new tree
+  LEVEL for the first time: `xenon_model::edit::
+  set_shape_transform_and_reserialize` (commit `e37f8c1`) sets a
+  top-level shape's own `p:spPr/a:xfrm` position (`a:off`)/size
+  (`a:ext`), any subset, in one re-saved `.pptx` — see this run's own
+  Status entry for the full account, including a live concurrent
+  instance found actively working these exact files partway through
+  and a stale-shared-`target/`-directory false test failure this run
+  diagnosed rather than chased. `a:xfrm`'s own `rot`/`flipH`/`flipV`
+  attributes and `p:pic`/`p:graphicFrame`/`p:grpSp` (each a
+  structurally different xfrm placement) remain deliberately out of
+  scope, the same incremental-widening discipline every earlier
+  extension of this primitive has followed.
+- ~~JPEG image decode (SPEC-17 MEDIA-REQ-1's next raster-image row after
   PNG) — needs a *new* crates.io dependency (this workspace has no JPEG
   decoder today), its own dep-intake round; see `docs/decisions/
   media-intake-001-png-raster-decode.md`'s own "Not adopted this round,
-  explicitly deferred" list for the exact scope boundary.
+  explicitly deferred" list for the exact scope boundary.~~ **Landed,
+  eighty-second run** (`ef81592`, `dep-intake-008`/`media-intake-002`)
+  — see that run's own `## Done` entry below for the full account; this
+  bullet was left un-struck by that run itself, corrected here.
 - The typed `Presentation`/`Slide` object graph in `xenon-model` —
   today's `LiftedPresentation` mines only `sldSz`/`sldIdLst`/
   `sldMasterIdLst`/`notesMasterIdLst`; no typed slide/layout/master
@@ -2477,18 +2558,28 @@ plainly rather than silently working around.
   see `docs/decisions/font-intake-003-croscore-substitutes.md`), falling
   back to Carlito for anything unrecognized (including `"Arial"`, since
   Arimo ships upstream only as a variable font this engine's pipeline
-  can't instance yet). **Still not wired into rendering** — every run
-  still shapes against Carlito regardless of its own authored typeface
-  name, because `xenon_core::render`'s/`text`'s own call sites
-  (`carlito_face`, hardcoded) were mid-edit by a separate concurrent
-  instance's paragraph-alignment work for this entire run, so the
-  wiring was deliberately left as the very next, disjoint follow-up
-  rather than colliding with live files. `xenon_layout::shape::
-  resolve_font_bytes_stub` stays unconditionally `None`, unchanged — a
-  different crate, permanently blocked from doing this itself by this
-  workspace's own layering rules (`xenon-layout` cannot depend on
-  `xenon-core`, where the bundled bytes live), so the eventual wiring
-  lives entirely in `xenon_core`, not that stub.
+  can't instance yet). ~~**Still not wired into rendering**~~ **Wired,
+  eighty-third run** (`0e570d9`): `xenon_core::text::ResolvedRunStyle`
+  gains a `family` field (direct `a:rPr/a:latin` only, `a:ea`/`a:cs`
+  deliberately unconsulted — no per-character script itemization exists
+  at this point in the pipeline yet), and `xenon_core::render::
+  resolve_run_font`/`text_run_to_glyph_run` now call `resolve_face`
+  instead of always `carlito_face` — every run measures, wraps, and
+  paints against its own real selected family, not Carlito's shapes
+  substituted onto a different typeface's name. Real pixel proof: see
+  this run's own Status entry (a `"Courier New"` real-file fixture,
+  3.97% of the canvas differing before/after, wrapping itself shifting
+  since Cousine's advances differ from Carlito's). `xenon_layout::
+  shape::resolve_font_bytes_stub` stays unconditionally `None`,
+  unchanged — a different crate, permanently blocked from doing this
+  itself by this workspace's own layering rules (`xenon-layout` cannot
+  depend on `xenon-core`, where the bundled bytes live), so the wiring
+  lives entirely in `xenon_core`, not that stub. Still open: the
+  chain/list-style/placeholder resolution `family` doesn't take yet
+  (direct run property only, same narrow-first-slice posture every
+  other field on `ResolvedRunStyle` already has), and `a:ea`/`a:cs`
+  script-aware selection (needs `xenon_layout::itemize`'s script
+  itemizer wired in, a separate, still-open gap).
 - BiDi visual reordering per line + vertical stacking/line-height
   (LR-A3 step 5's own remaining clauses, needs real font ascent/
   descent/lineGap metrics) and step 7 tab stops — natural continuations
@@ -2988,7 +3079,45 @@ plainly rather than silently working around.
   starting and immediately before staging.
 
 ## In flight
-- **Eighty-first run (this run) — a live, disjoint JPEG-decode instance
+- **Eighty-third run (this run) — a stale, interrupted prior session's
+  work rebuilt and completed rather than redone, then a live instance
+  found working the exact same files this run needed, resolved by
+  waiting/verifying rather than editing over it, plus a real stale-
+  shared-build-directory false alarm diagnosed, not chased**: see this
+  run's own `## Status` entry above for the full technical account
+  (font-family wiring `0e570d9`, shape-transform edit primitive
+  `e37f8c1`). Worth recording here plainly for whoever hands off next:
+  this is the **first time this file records a scratch/throwaway
+  example script appearing and disappearing entirely within one run's
+  own observation window** (`xfrm_cli_demo.rs`, gone within about a
+  minute) rather than being noticed present-then-later-cleaned-up
+  across two separated checks the way every prior sighting of this
+  pattern (seventy-fifth/seventy-seventh runs' own probe scripts) was
+  — a signal that this run's own polling cadence was tight enough to
+  catch the concurrent instance's own scratch-verification step live,
+  not just its before/after effect. The stale-test-binary false alarm
+  (`debug_verify_rot_flip_preserved_on_replace_both`, a test name
+  absent from the actually-committed source, reported FAILED by one
+  `cargo test --workspace` invocation immediately after this run's own
+  commit, then absent entirely from the next) is a **new, concrete
+  instance** of the shared-`target/`-directory hazard the seventy-
+  seventh/thirtieth run entries below already named in the abstract
+  ("Blocking waiting for file lock", "Permission denied" on a shared
+  `.exe`) — this time manifesting as a phantom *test failure*, not just
+  a transient build stall, which is a strictly more dangerous failure
+  mode for this loop's own "real test output only" discipline: had this
+  run trusted that single report instead of re-running fresh
+  (`cargo test -p xenon-model --test edit`, forcing a real recompile,
+  immediately clean) and grepping the committed source for the failing
+  test's own name (zero matches), it would have written a false
+  regression into this file. Flagged plainly: **any red result from a
+  shared-target-directory workspace with a concurrent instance
+  suspected or confirmed live should be re-run fresh before being
+  trusted**, the same discipline this run applied. The claim/lock-file
+  suggestion this file has carried unactioned for many runs now would
+  have prevented both the scratch-script near-miss and the phantom
+  test failure.
+- **Eighty-first run — a live, disjoint JPEG-decode instance
   found and correctly left completely untouched, plus a genuinely odd,
   still-unexplained mid-session self-revert of this run's own file that
   is being flagged plainly rather than silently worked around**: this
@@ -4264,6 +4393,118 @@ plainly rather than silently working around.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-04 eighty-third run — multi-family font
+## selection wired into rendering, font-intake-003/SPEC-16 FONT-REQ-1/2;
+## shape-transform edit primitive, move/resize via a:xfrm, IO-REQ-7)
+- This run's own briefing named several candidates (font-intake-003
+  wiring, the typed `Presentation`/`Slide` object graph, arena-backed
+  `ShapeTree`, BiDi reordering, extending the write primitive further)
+  and explicitly flagged that a prior run had noted `carlito_face` call
+  sites were still hardcoded. `git status` at this run's own start
+  already showed six files modified across `xenon-core`/`xenon-model`
+  (mtimes ~22h stale, uniform single-burst timing, not a live process
+  at that moment) — an apparently-interrupted prior session that had
+  already authored both the font-family wiring **and** an unrelated
+  second slice, the shape-transform edit primitive, together in one
+  uncommitted working tree. Rather than discard or blindly trust
+  unclaimed work, this run rebuilt it from scratch: `cargo build
+  --workspace --all-targets` surfaced four real compile errors (test-
+  module `ResolvedRunStyle` literals in `xenon-core::render.rs` missing
+  the new `family` field the interrupted session had added to the
+  struct but not finished threading through every test call site) —
+  fixed with the obvious four one-line additions, then a clean rebuild
+  and full `cargo test --workspace` (**777 passed / 0 failed**) before
+  either slice was touched further.
+- **Font-family wiring** (`xenon_core::text::ResolvedRunStyle::family`,
+  `xenon_core::render::resolve_run_font`/`text_run_to_glyph_run` now
+  calling `resolve_face(family, bold, italic)` instead of always
+  `carlito_face`): closes the seventy-ninth run's own "still not wired
+  into rendering" gap for its font-selection engine. Direct `a:rPr/
+  a:latin` only (no chain/list-style/placeholder resolution yet,
+  `a:ea`/`a:cs` deliberately unconsulted — no per-character script
+  itemization exists at this point in the pipeline). 3 new tests, all
+  in `xenon-core`'s own `text.rs` module (`resolve_slide_run_styles_
+  resolves_the_runs_own_latin_typeface_to_the_matching_font_family`,
+  `..._defaults_to_carlito_when_latin_is_absent`, `..._resolves_each_
+  runs_own_latin_not_the_first_runs`).
+- **Shape-transform edit primitive** (`xenon_model::edit::
+  set_shape_transform_and_reserialize`, `ShapeTransformEdit { off, ext
+  }`): the first SHAPE-level (not run-level) entry to the write/
+  mutation surface — sets a top-level `p:sp`/`p:cxnSp`'s own `p:spPr/
+  a:xfrm` position/size, either or both in one re-saved `.pptx`.
+  `xenon_model::tree::Xfrm::set_off`/`::set_ext` (the latter fallible —
+  ECMA `ST_PositiveCoordinate` rejects negative `cx`/`cy` outright) and
+  `SpPr::xfrm_or_insert` (synthesizes `a:xfrm` itself when a
+  placeholder shape has none) mutate in place or insert fresh, mirroring
+  the run-level primitive's own established conventions one level up.
+  `xenon_model::emit` gained a second `EditKind` (`RunStyle`/
+  `ShapeTransform`) so one `emit_edited_part` serves both levels.
+  Deliberately out of scope: `a:xfrm`'s own `rot`/`flipH`/`flipV`
+  attributes, and `p:pic`/`p:graphicFrame`/`p:grpSp` (each a
+  structurally different xfrm placement). 11 new tests (10 in
+  `xenon-model`'s own `tests/edit.rs`, 1 real-file end-to-end test in
+  `xenon-core`'s own `tests/edit_e2e.rs`).
+- **Real evidence, independently reproduced by this run, not just
+  re-read from the interrupted session's own draft doc comments**:
+  font-family — `lo_oox_tdf151008_eaVertAnchor.pptx` slide1 (three
+  "Courier New" text boxes) rendered through the actual CLI both before
+  (disposable `git worktree` at `ef81592`) and after; a
+  programmatic pixel diff found 3.97% of the 907x605 canvas differing,
+  and visual inspection confirmed a genuine switch from Carlito's
+  proportional letterforms to Cousine's monospaced ones, with the text
+  wrapping itself shifting too (different advances move every line
+  break). Shape-transform — a disposable, never-committed example
+  script (`crates/xenon-model/examples/scratch_xfrm_verify.rs`, deleted
+  after use) moved+resized `poi_pptx2svg.pptx` slide1's "Right Arrow 2"
+  (cNvPr id=3); the resulting archive passed `unzip -t` with zero
+  errors; rendered before/after through the actual, unmodified CLI, the
+  shape visibly relocates from near the bottom of the slide to the
+  top-left corner at the larger requested size, overlapping the title
+  box exactly as instructed.
+- **Concurrency, in more detail than the `## In flight` entry above
+  summarizes**: a live instance was found actively working the exact
+  same edit-primitive files partway through this run's own
+  verification pass — a throwaway `xfrm_cli_demo.rs` example script
+  appeared and was deleted within about a minute (the first time this
+  file records catching that pattern live, within one run's own
+  observation window, rather than noticing it only after the fact);
+  `edit.rs`/`edit_e2e.rs`/`tests/edit.rs` picked up real mtime changes
+  mid-session; a `cargo run` transiently hit "Blocking waiting for file
+  lock on build directory"; a second scratch script
+  (`verify_xfrm_order.rs`) appeared in the same untracked `examples/`
+  directory even after this run had already committed both slices,
+  confirming that instance was still live at this run's own end. Left
+  completely untouched throughout (neither scratch script is tracked or
+  part of either commit). The combined tree held stable (no further
+  mtime changes, no new commit) for 8+ minutes of repeated polling
+  before this run committed. **A genuine false alarm from the shared
+  `target/` build directory, diagnosed rather than chased**: a `cargo
+  test --workspace` run immediately after this run's own second commit
+  reported `debug_verify_rot_flip_preserved_on_replace_both` FAILED —
+  that test name does not exist anywhere in the committed source
+  (confirmed via `grep`, zero matches), i.e. a stale foreign test
+  binary produced by the concurrent instance's own build racing this
+  run's own in the shared `target/` directory; a fresh, forced-recompile
+  `cargo test -p xenon-model --test edit` immediately after came back
+  **42 passed / 0 failed**, and a full workspace re-run matched. This
+  loop's own "any number must be the literal output of a command you
+  actually ran" rule is exactly what caught this — the fix was
+  re-running, not trusting the first report.
+- Split into two commits along the pre-existing clean file boundary
+  (`render.rs`+`text.rs` touch nothing shape-transform-related and vice
+  versa, confirmed via `git diff | grep` both directions before
+  splitting): `0e570d9` (font-family wiring) and `e37f8c1`
+  (shape-transform primitive).
+- `cargo test --workspace`: **777 passed / 0 failed** on the final
+  committed tree (up from **763** at `ef81592`, independently
+  re-measured fresh in a disposable `git worktree`, not carried over
+  from any prior claim) — xenon-core `lib` 246 (up from 243, +3);
+  xenon-model's own `tests/edit.rs` 42 (up from 32, +10); xenon-core's
+  own `tests/edit_e2e.rs` 4 (up from 3, +1). `cargo fmt --check`/`cargo
+  clippy --workspace --all-targets -- -D warnings` both clean.
+  `layer_check` 3/3. Disposable `git worktree` cleaned up
+  (`git worktree remove --force`) before this run ended.
 
 ## Done (this iteration, 2026-08-03 eighty-second run — JPEG raster-image
 ## decode, dep-intake-008/media-intake-002, SPEC-17 MEDIA-REQ-1)
