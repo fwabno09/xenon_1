@@ -12,6 +12,7 @@ members = [
     "crates/xenon-ffi",
     "crates/xenon-wasm",
     "crates/xenon-cli",
+    "tools/changelog-lint",
 ]
 
 [workspace.package]

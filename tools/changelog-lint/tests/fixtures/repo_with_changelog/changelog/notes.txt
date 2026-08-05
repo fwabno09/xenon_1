@@ -1,0 +1,2 @@
+Not a .md file -- discover_changelog_fragments must ignore this, not just
+find *something* in the directory.

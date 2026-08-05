@@ -1,0 +1,1 @@
+- a bullet with no header above it, deliberately malformed for the fixture

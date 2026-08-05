@@ -1,0 +1,19 @@
+[package]
+name = "xenon-changelog-lint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# SPEC-18 "Changelog fragment format": release tooling, not an engine crate
+# -- lives under tools/, not crates/, so it sits outside the ARCH-REQ-1
+# layer-check DAG (crates/xenon-core/tests/layer_check.rs scans `crates/*`
+# only) the same way tools/gen_registry.py and tools/build_smoke_fixtures.ps1
+# already do, just in Rust so it is covered by `cargo test --workspace`
+# instead of living unchecked outside it.
+[[bin]]
+name = "changelog-lint"
+path = "src/main.rs"
+
+[lints]
+workspace = true
