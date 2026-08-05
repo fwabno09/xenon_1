@@ -507,9 +507,26 @@ pub fn notes_master_part(package: &Package, limits: &XmlLimits) -> Option<String
 // model yet" scope language this continues). Deliberately narrow: each
 // entity below is exactly an [`ObjectId`] plus the part name
 // `slide_order`/`master_order`/`notes_master_part` already resolve —
-// nothing else. No `layout_ref`, no shapes, no notes link, no
-// `theme_by_master` map, no DM-A2 validation wired to these types. Those
-// remain the still-open, larger remainder of this same ticket.
+// nothing else. No shapes, no notes link, no `theme_by_master` map, no
+// full DM-A2 validation wired to these types. Those remain the still-open,
+// larger remainder of this same ticket.
+//
+// **This run adds [`SlideLayout`] and wires [`Slide::layout_ref`]** (the
+// exact two items this section's own doc comment used to name first in
+// its "still open" list: "no `layout_ref`" / no `SlideLayout` type
+// anywhere in the codebase at all, confirmed by grepping every crate for
+// `SlideLayout` before starting — zero hits outside this run's own diff).
+// `SlideLayout` follows the identical narrow shape `SlideMaster`/
+// `NotesMaster` already established (`id` + `part_name`, nothing else —
+// no `master_ref`, no shapes): resolving a layout's *own* `p:sldMaster`
+// edge is [`validate_slide_layout_master_refs`]'s job already (DM-A2 step
+// 2), not this type's; folding that into `SlideLayout` itself is future
+// work, same "narrow slice, not the whole ticket" discipline this section
+// has followed every time before. `Slide::layout_ref` is resolved via the
+// exact same rel-graph technique [`validate_slide_layout_master_refs`]
+// already uses per slide (`find_rel_edge(package, slide_part_name,
+// SLIDE_LAYOUT_REL_SUFFIX)`), reused rather than duplicated — see
+// [`typed_layout_ref_for_slide`] below.
 //
 // **Bare `ObjectId`, not a per-kind newtype**: `specs/spec01.tex`'s own
 // "Core model types" pseudocode sketches `Slide`/`MasterId`/
@@ -529,14 +546,31 @@ pub fn notes_master_part(package: &Package, limits: &XmlLimits) -> Option<String
 /// One entry of a presentation's own slide list, now identity-bearing
 /// (closes the "no ObjectIds ... no Slide ... object-graph entities" gap
 /// `docs/PROGRESS.md`'s own Next list has named since early in this
-/// project — see this module's own doc comment for the full account).
-/// Deliberately narrow: id + the part name [`slide_order`] already
-/// resolves, nothing else — no `layout_ref`, no shapes, no notes link.
-/// Those remain the still-open, larger part of this same ticket.
+/// project — see this module's own doc comment for the full account), and
+/// now also carrying a real, resolved [`layout_ref`](Slide::layout_ref)
+/// (SPEC-01 `Slide.layout_ref`, this run's own addition — see the
+/// section-level doc comment above). Still deliberately narrow beyond
+/// that: id + part name + layout_ref, nothing else — no shapes, no notes
+/// link. Those remain the still-open, larger part of this same ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slide {
     pub id: ObjectId,
     pub part_name: String,
+    /// The slide's own resolved slide-layout entity (SPEC-01
+    /// `Slide.layout_ref: Ref<SlideLayout>`), or `None` when it cannot be
+    /// resolved. SPEC-01's field table calls this field "required; may
+    /// dangle" — three real, distinct reasons collapse to the same `None`
+    /// here rather than each getting its own variant (no `p:sldLayout`
+    /// relationship edge at all on the slide's own rels; an edge that
+    /// exists but whose target is dangling/a self-loop/external; the
+    /// officeDocument/slide rels failing to resolve at all) — the same
+    /// "don't fabricate, don't distinguish absence reasons a caller has no
+    /// use for" posture [`notes_master_part`]'s own doc comment already
+    /// establishes for this module's other `Option`-typed resolutions. A
+    /// caller that needs to tell those apart still has
+    /// [`validate_slide_layout_master_refs`] (DM-A2 step 2), which reports
+    /// each anomaly shape with its own [`Diagnostic`] variant.
+    pub layout_ref: Option<SlideLayout>,
 }
 
 /// One entry of a presentation's own slide-master list, now
@@ -565,13 +599,54 @@ pub struct NotesMaster {
     pub part_name: String,
 }
 
+/// One slide's own resolved slide-layout entity (SPEC-01 `SlideLayout`,
+/// this run's new type — see the section-level doc comment above for why
+/// no `SlideLayout` type existed anywhere in this codebase before this
+/// run). Deliberately narrow, the identical shape [`SlideMaster`]/
+/// [`NotesMaster`] already established: id + the part name a slide's own
+/// `p:sldLayout` relationship edge resolves to, nothing else — no
+/// `master_ref` of its own (that resolvability check is
+/// [`validate_slide_layout_master_refs`]'s job, DM-A2 step 2), no shapes.
+/// Those remain the still-open, larger part of this same ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlideLayout {
+    pub id: ObjectId,
+    pub part_name: String,
+}
+
+/// Resolve `slide_part_name`'s own `p:sldLayout` relationship edge to a
+/// typed [`SlideLayout`] — the real resolution step behind
+/// [`Slide::layout_ref`]. Reuses [`find_rel_edge`] (already shared with
+/// [`validate_slide_layout_master_refs`]'s own per-slide layout-edge
+/// lookup) rather than re-walking the rel graph a third way; `None` when
+/// the slide has no `p:sldLayout`-typed edge at all, or the edge exists
+/// but its target does not resolve (dangling/self-loop/external) — see
+/// [`Slide::layout_ref`]'s own doc comment for why those two distinct
+/// reasons are not told apart at this type's level.
+fn typed_layout_ref_for_slide(package: &Package, slide_part_name: &str) -> Option<SlideLayout> {
+    let edge = find_rel_edge(package, slide_part_name, SLIDE_LAYOUT_REL_SUFFIX)?;
+    let target = edge.navigable_target()?;
+    Some(SlideLayout {
+        id: ObjectId::derive_part(target),
+        part_name: target.to_string(),
+    })
+}
+
 /// Typed counterpart of [`slide_order`]: the same resolved part-name list,
 /// each entry now carrying its own [`ObjectId`] (via
 /// [`ObjectId::derive_part`] — see that method's own doc comment for why
 /// this is a new, reasoned key-namespace extension rather than SPEC-01
-/// §5.1's own cNvPr-scoped formula). A thin wrapper, not a reimplementation
-/// — [`slide_order`]'s own rel-graph walk and `None`-vs-`Some(vec![])`
-/// semantics are reused as-is, unchanged.
+/// §5.1's own cNvPr-scoped formula) **and now its own resolved
+/// [`layout_ref`](Slide::layout_ref)**, via
+/// [`typed_layout_ref_for_slide`] — a real, independent rel-graph lookup
+/// *per slide*, not a value copied from one slide onto the rest (a real,
+/// plausible bug class for a `.map()` over a shared `package` — this run's
+/// own sabotage-then-revert test in this module's `#[cfg(test)]` proves
+/// exactly that: hard-coding every slide's `layout_ref` to the *first*
+/// slide's own resolved layout makes the multi-layout test below fail for
+/// the documented reason). Otherwise a thin wrapper, not a
+/// reimplementation — [`slide_order`]'s own rel-graph walk and
+/// `None`-vs-`Some(vec![])` semantics are reused as-is, unchanged.
 #[must_use]
 pub fn typed_slide_order(package: &Package, limits: &XmlLimits) -> Option<Vec<Slide>> {
     Some(
@@ -579,6 +654,7 @@ pub fn typed_slide_order(package: &Package, limits: &XmlLimits) -> Option<Vec<Sl
             .into_iter()
             .map(|part_name| Slide {
                 id: ObjectId::derive_part(&part_name),
+                layout_ref: typed_layout_ref_for_slide(package, &part_name),
                 part_name,
             })
             .collect(),
@@ -726,6 +802,165 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---------------------------------------------- SlideLayout / Slide.layout_ref
+
+    #[test]
+    fn typed_slide_order_resolves_layout_ref_on_real_three_slides_fixture() {
+        // Real found file: all three slides author the same single
+        // `ppt/slideLayouts/slideLayout1.xml` (confirmed by `unzip -l`
+        // before writing this test -- this fixture has exactly one
+        // slideLayout part). Proves layout_ref resolves to the real,
+        // package-present layout on genuine file bytes, not just on a
+        // synthetic fixture built for this test.
+        let bytes = fs::read(corpus_path("three-slides.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let limits = XmlLimits::default();
+
+        let typed = typed_slide_order(&package, &limits).expect("sldIdLst resolves");
+        assert_eq!(typed.len(), 3);
+        for slide in &typed {
+            let layout = slide
+                .layout_ref
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}: layout_ref must resolve", slide.part_name));
+            assert!(
+                layout.part_name.ends_with("slideLayout1.xml"),
+                "layout.part_name = {}",
+                layout.part_name
+            );
+            assert!(
+                package.part(&layout.part_name).is_some(),
+                "resolved layout part {} must actually exist in the package",
+                layout.part_name
+            );
+            assert_eq!(
+                layout.id,
+                ObjectId::derive_part(&layout.part_name),
+                "SlideLayout.id must be exactly ObjectId::derive_part(part_name)"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_slide_order_resolves_layout_ref_on_real_minimal_fixture() {
+        // A second, independent real fixture (one slide, not three) --
+        // same "don't trust a single fixture's own numbering" discipline
+        // this module's other real-fixture test pairs already follow.
+        let bytes = fs::read(corpus_path("minimal.pptx")).expect("read fixture");
+        let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let limits = XmlLimits::default();
+
+        let typed = typed_slide_order(&package, &limits).expect("sldIdLst resolves");
+        assert_eq!(typed.len(), 1);
+        let layout = typed[0]
+            .layout_ref
+            .as_ref()
+            .expect("minimal.pptx's one slide must resolve a layout_ref");
+        assert!(layout.part_name.ends_with("slideLayout1.xml"));
+        assert!(package.part(&layout.part_name).is_some());
+    }
+
+    /// Two slides, each pointing at a **different**, real, resolvable
+    /// `slideLayout` part -- the order/structure + anti-aliasing case
+    /// none of the single-layout real fixtures above can exercise (every
+    /// `corpus/00_smoke` fixture on disk today authors exactly one
+    /// slideLayout part). This is the test that would catch a
+    /// `.map()`-over-`package` bug that resolves every slide's
+    /// `layout_ref` from the *first* slide's own edge instead of each
+    /// slide's own -- confirmed for real below (not just asserted) by
+    /// this run's own sabotage-then-revert pass.
+    #[test]
+    fn typed_slide_order_resolves_distinct_layout_ref_per_slide_not_aliased_to_the_first() {
+        let zip = build_zip(&[
+            ("[Content_Types].xml", CT_XML),
+            ("_rels/.rels", PKG_RELS),
+            ("ppt/presentation.xml", PRESENTATION_XML_2_SLIDES),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                PRESENTATION_RELS_2_SLIDES,
+            ),
+            ("ppt/slides/slide1.xml", BARE_SLIDE_XML),
+            ("ppt/slides/_rels/slide1.xml.rels", SLIDE1_RELS_CLEAN),
+            ("ppt/slides/slide2.xml", BARE_SLIDE_XML),
+            ("ppt/slides/_rels/slide2.xml.rels", SLIDE4_RELS_CLEAN),
+            ("ppt/slideLayouts/slideLayout1.xml", BARE_LAYOUT_XML),
+            ("ppt/slideLayouts/slideLayout2.xml", BARE_LAYOUT_XML),
+        ]);
+        let package = Package::open(&zip, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let limits = XmlLimits::default();
+
+        let typed = typed_slide_order(&package, &limits).expect("sldIdLst resolves");
+        assert_eq!(typed.len(), 2);
+
+        let layout0 = typed[0]
+            .layout_ref
+            .as_ref()
+            .expect("slide1's own clean slideLayout edge must resolve");
+        let layout1 = typed[1]
+            .layout_ref
+            .as_ref()
+            .expect("slide2's own clean slideLayout edge must resolve");
+
+        assert!(
+            layout0.part_name.ends_with("slideLayout1.xml"),
+            "typed[0].layout_ref.part_name = {}",
+            layout0.part_name
+        );
+        assert!(
+            layout1.part_name.ends_with("slideLayout2.xml"),
+            "typed[1].layout_ref.part_name = {}",
+            layout1.part_name
+        );
+        assert_ne!(
+            layout0.part_name, layout1.part_name,
+            "each slide must resolve its OWN authored layout, not both collapsing \
+             onto the same (e.g. the first slide's) target"
+        );
+        assert_ne!(
+            layout0.id, layout1.id,
+            "distinct layout parts must get distinct ObjectIds"
+        );
+    }
+
+    /// A `p:sldLayout` edge whose target is never a package member
+    /// (dangling) -- `layout_ref` must be `None`, not fabricated.
+    #[test]
+    fn typed_slide_order_layout_ref_is_none_for_a_dangling_layout_edge() {
+        let zip = build_zip(&[
+            ("[Content_Types].xml", CT_XML),
+            ("_rels/.rels", PKG_RELS),
+            ("ppt/presentation.xml", PRESENTATION_XML_2_SLIDES),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                PRESENTATION_RELS_2_SLIDES,
+            ),
+            ("ppt/slides/slide1.xml", BARE_SLIDE_XML),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                SLIDE2_RELS_DANGLING_LAYOUT,
+            ),
+            ("ppt/slides/slide2.xml", BARE_SLIDE_XML),
+            ("ppt/slides/_rels/slide2.xml.rels", SLIDE3_RELS_NO_LAYOUT),
+        ]);
+        let package = Package::open(&zip, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let limits = XmlLimits::default();
+
+        let typed = typed_slide_order(&package, &limits).expect("sldIdLst resolves");
+        assert_eq!(typed.len(), 2);
+        assert_eq!(
+            typed[0].layout_ref, None,
+            "slide1's own slideLayout edge is dangling -- layout_ref must be None"
+        );
+        assert_eq!(
+            typed[1].layout_ref, None,
+            "slide2 has no slideLayout-typed relationship at all -- layout_ref must be None"
+        );
     }
 
     #[test]
