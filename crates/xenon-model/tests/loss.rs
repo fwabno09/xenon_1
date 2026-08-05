@@ -1,11 +1,11 @@
 //! Tests for `xenon_model::loss::detect_losses` (SPEC-03 Algorithm IO-A4,
-//! the zero-silent-loss detector) -- see that module's own doc comment for
+//! the zero-silent-loss detector) — see that module's own doc comment for
 //! the full scope statement this test file exercises against.
 //!
 //! Fixture-building helpers here (`build_zip`, `CT_XML`, `PKG_RELS`,
 //! `PRESENTATION_XML`) intentionally mirror
 //! `crates/xenon-model/tests/edit.rs`'s own private helpers of the same
-//! name/shape -- Rust integration test binaries do not share code across
+//! name/shape — Rust integration test binaries do not share code across
 //! files without a `tests/common/` module, and duplicating this small,
 //! already-proven ZIP-fixture scaffolding is simpler and lower-risk than
 //! introducing shared test infrastructure for one new file.
@@ -23,7 +23,7 @@ use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
 
 /// The smallest-package-that-opens hand-built ZIP pattern
 /// `crates/xenon-model/tests/edit.rs`'s own `build_zip` already establishes
-/// (Stored, method 0 -- compression method is irrelevant to what's under
+/// (Stored, method 0 — compression method is irrelevant to what's under
 /// test here).
 fn build_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -118,7 +118,7 @@ fn run_fixture_pkg() -> Vec<u8> {
 /// One shape per shape-transform op scenario: `id=2` already-authored
 /// `a:xfrm` with `a:off`/`a:ext` only (the replace path for offset/
 /// extent); `id=3` NO `p:spPr` xfrm at all (the fresh-`a:xfrm`-insert path,
-/// reused across offset/extent/rotation fresh-insert tests -- each test
+/// reused across offset/extent/rotation fresh-insert tests — each test
 /// starts from a fresh copy of this package, so reuse across tests is
 /// safe); `id=4` an already-authored `a:xfrm` with `rot`/`flipH`/`flipV`
 /// ALSO already authored at their own explicit defaults (the replace path
@@ -155,12 +155,12 @@ fn shape_target(cnvpr_id: u32) -> EditTarget {
 }
 
 /// Rebuild a synthetic package (Stored/method-0, via [`build_zip`]) with
-/// exactly one member's content replaced -- every OTHER member's own
+/// exactly one member's content replaced — every OTHER member's own
 /// content is read back via the real container reader
 /// ([`read_member_bytes`], decompressing if needed) and re-stored
 /// unchanged. Used only to simulate "some part other than the one a real
 /// edit touched changed too" (a scenario no real `xenon_model::edit`
-/// function can currently produce, by construction -- see
+/// function can currently produce, by construction — see
 /// `detects_an_unexpected_change_to_a_different_part_as_unexplained`).
 fn corrupt_a_different_member(pptx_bytes: &[u8], member_name: &str, new_content: &[u8]) -> Vec<u8> {
     let limits = OpcLimits::default();
@@ -435,7 +435,7 @@ fn run_text_set_fresh_insert_is_explained() {
 /// Text containing characters that XML escapes (`&`, `<`, `>`) forces
 /// `RawTree` to split `a:t`'s own content into `Text`/`Ref`/`Text` sibling
 /// nodes rather than one `Text` node (see `xenon_model::loss`'s own module
-/// doc comment, "Text-content comparison" section) -- this proves the
+/// doc comment, "Text-content comparison" section) — this proves the
 /// span-based compare handles that split correctly (still exactly one
 /// explained `TextChanged` row, not a spurious element-count finding).
 #[test]
@@ -905,7 +905,7 @@ fn detects_an_unclaimed_bystander_shape_transform_as_unexplained() {
 /// by direct execution: a SINGLE `set_shape_transform_and_reserialize`
 /// call against a shape with no prior `a:xfrm` bundles BOTH `off` and
 /// `rot_60kdeg` into one freshly-inserted `<a:xfrm>` element (one real
-/// transaction, not two separate edits) -- but `applied_ops` claims only
+/// transaction, not two separate edits) — but `applied_ops` claims only
 /// `ShapeRotationSet`, deliberately omitting `ShapeOffsetSet` even though
 /// the offset was genuinely part of the same call. Before the fix this
 /// test exists to pin (`emit_inserted_subtree` replacing one coarse,
@@ -967,7 +967,7 @@ fn detects_an_unclaimed_offset_bundled_into_the_same_fresh_xfrm_as_a_claimed_rot
 // ---------------------------------------------------------- other-part test
 
 /// A part OTHER than the touched one changing unexpectedly must be caught
-/// as unexplained -- the "every other part must stay byte-identical" half
+/// as unexplained — the "every other part must stay byte-identical" half
 /// of the detector. Combines a real, legitimate edit (still explained) with
 /// a hand-corrupted `ppt/presentation.xml` (unexplained, wrong part
 /// entirely).

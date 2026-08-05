@@ -1,17 +1,17 @@
-//! SPEC-03 Algorithm IO-A4 --- the zero-silent-loss detector
+//! SPEC-03 Algorithm IO-A4 — the zero-silent-loss detector
 //! (`detect_losses`), App K B.20's own worked recipe made real.
 //!
 //! **Scope, stated plainly up front (this codebase's own established
 //! pattern for a large multi-part ticket item, see [`crate::edit`]'s own
 //! module doc comment for the precedent this follows)**: this module is
 //! ONE spec-mandated PIECE of the eventual SPEC-07 `Engine`/
-//! `apply_transaction` API -- not that API itself. [`crate::edit`]'s own
+//! `apply_transaction` API — not that API itself. [`crate::edit`]'s own
 //! module doc comment already lists what a real transactional writer needs
 //! beyond the four `*_and_reserialize` functions it ships: "a
 //! spec-registry amendment", "engine handles", "`ChangeSet`/loss-detector
 //! integration", and "atomicity/undo". This module builds the
 //! loss-detector half of that third bullet, as a real, standalone,
-//! testable capability -- it does **not** attempt the `Engine`/
+//! testable capability — it does **not** attempt the `Engine`/
 //! `apply_transaction` wrapper itself, session handles, multi-op
 //! transaction batching, or the spec-registry amendment that would
 //! formally add ops beyond the three SPEC-07 currently freezes
@@ -21,10 +21,8 @@
 //! `serialize` returns the error, emits no bytes" contract, IO-A4 step 6)
 //! is exactly that still-future Engine work, not this slice.
 //!
-//! # The normative algorithm (`specs/spec03.tex` "Algorithm IO-A4", App K
-//! B.20)
-//!
-//! IO-A4's own six steps: (1) parse the output bytes as OPC; (2) join
+//! **The normative algorithm** (`specs/spec03.tex` "Algorithm IO-A4", App
+//! K B.20). IO-A4's own six steps: (1) parse the output bytes as OPC; (2) join
 //! input/output part sets by normalized name, classify added/dropped/
 //! renamed; (3) for parts present in both, byte-compare content, any
 //! difference is a candidate delta; (4) find a covering per-op delta
@@ -33,13 +31,12 @@
 //! sets, deltas classified likewise; (6) emit
 //! `LossReport{explained[], unexplained[]}`. App K B.20's own recipe names
 //! the key property this module's own design leans on hard: **"the
-//! inventory is structural (counts, sets, hashes) not byte-diff -- byte
+//! inventory is structural (counts, sets, hashes) not byte-diff — byte
 //! identity is separately asserted for clean parts, so the detector's job
 //! is only the rewritten part's semantic accounting."**
 //!
-//! # This engine's own current architecture narrows that generic algorithm
-//!
-//! Every write primitive this crate ships today
+//! **This engine's own current architecture narrows that generic
+//! algorithm.** Every write primitive this crate ships today
 //! ([`crate::edit::set_run_style_and_reserialize`],
 //! [`crate::edit::set_run_color_and_reserialize`],
 //! [`crate::edit::set_run_text_and_reserialize`],
@@ -55,8 +52,8 @@
 //! session wrote: (a) for every part OTHER than the caller-identified
 //! `touched_part`, this module requires **byte-for-byte identity of the
 //! ZIP member's own compressed bytes** (ZIP method, CRC32, and raw
-//! compressed bytes all compared) -- IO-REQ-7's own stronger clean-part
-//! guarantee ("clean parts stream back raw bytes -- byte-identical by
+//! compressed bytes all compared) — IO-REQ-7's own stronger clean-part
+//! guarantee ("clean parts stream back raw bytes — byte-identical by
 //! construction"), not merely decompressed-content equivalence, and
 //! exactly what `assert_only_named_part_changed` already checked by hand;
 //! that test helper now DELEGATES to [`detect_losses`] (see
@@ -66,7 +63,7 @@
 //! going forward. (b) For the ONE touched part specifically: a genuine
 //! STRUCTURAL diff (element counts, attribute presence/value changes,
 //! text-node content changes) walked via [`xenon_xml::rawtree::RawTree`]
-//! over the before/after part bytes -- never a second, independent XML
+//! over the before/after part bytes — never a second, independent XML
 //! parser (this module reuses the exact same production `RawTree` parser
 //! [`crate::edit`]/[`crate::lift`] already use, matching B.20's own "the
 //! detector reuses the production reader" property, generalized here from
@@ -78,29 +75,28 @@
 //! under this same narrowing, subsumed by (a) above: `[Content_Types].xml`
 //! and every `*.rels` part are themselves ordinary ZIP members with
 //! ordinary part names, and no op this module's own [`EditOpKind`]
-//! enumerates ever touches either one -- so byte-identity on those members
+//! enumerates ever touches either one — so byte-identity on those members
 //! (already required by (a)) is the correct, sufficient check for the
 //! current op surface, not a gap. A real semantic content-type-map/
 //! relationship-graph differ would be needed the day an op that legally
 //! mutates either one ships; none does yet, so building one now would be
-//! speculative, untested machinery -- this is stated honestly as a scope
+//! speculative, untested machinery — this is stated honestly as a scope
 //! boundary, not silently assumed complete.
 //!
-//! # Deliberate deviations from the task's own suggested function shape
-//!
-//! The originally suggested signature was
+//! **Deliberate deviations from the task's own suggested function
+//! shape.** The originally suggested signature was
 //! `fn detect_losses(before, after, touched_part, applied_ops) -> LossSummary`.
 //! Two changes, both load-bearing, both explained here rather than left
 //! silent:
 //!
 //! 1. **Returns `Result<LossSummary, LossDetectError>`, not a bare
 //!    `LossSummary`.** IO-A4 step 1 itself is fallible ("parse output
-//!    bytes as OPC -- must succeed, else `InvalidOutput`, release
+//!    bytes as OPC — must succeed, else `InvalidOutput`, release
 //!    blocker") and this module's own target-resolution step (below) can
 //!    likewise fail against genuinely malformed/mismatched input. Every
 //!    other fallible entry point in this crate ([`crate::edit`]'s own four
 //!    functions) reports a typed, named error rather than silently
-//!    returning a default/empty value on failure (REL-REQ-5) -- a
+//!    returning a default/empty value on failure (REL-REQ-5) — a
 //!    `detect_losses` that quietly returned
 //!    `LossSummary{explained: vec![], unexplained: vec![]}` when it
 //!    couldn't even parse the "after" bytes would be actively dangerous
@@ -113,7 +109,7 @@
 //!    location in the tree. That is fatal to the exact property this
 //!    module exists to prove: the task's own adversarial test wants
 //!    `detect_losses` to catch "a SECOND run's own text also changed"
-//!    when only one run's text-set was claimed -- but a second run's `a:t`
+//!    when only one run's text-set was claimed — but a second run's `a:t`
 //!    changing has EXACTLY the same tag-level shape as the real edit's own
 //!    `a:t` change. Only the tree LOCATION differs. `target` lets every
 //!    contract in [`contract_covers`] require `delta.path` to fall under
@@ -121,19 +117,18 @@
 //!    which is what makes the adversarial test possible to satisfy
 //!    honestly rather than by accident. `target: None` (used by
 //!    `assert_only_named_part_changed`'s own delegation, which has no
-//!    single shape/run identity to offer -- it is called after every kind
+//!    single shape/run identity to offer — it is called after every kind
 //!    of edit in that test file) degrades gracefully: no delta in the
 //!    touched part is ever explained, so every delta lands in
-//!    `unexplained` -- exactly right for a caller that only cares whether
+//!    `unexplained` — exactly right for a caller that only cares whether
 //!    parts OTHER than `touched_part` stayed clean, and filters
 //!    `unexplained` down to rows whose own `part` differs from
 //!    `touched_part` before asserting (see that helper).
 //!
-//! # Path anchoring and the same-tag-sibling addressing scheme
-//!
-//! Every [`LossRow`]/internal `Delta` carries a `path`: a `/`-joined
+//! **Path anchoring and the same-tag-sibling addressing scheme.** Every
+//! [`LossRow`]/internal `Delta` carries a `path`: a `/`-joined
 //! breadcrumb of `tag#k` segments (`k` = how many earlier siblings share
-//! that exact tag name, 0-based -- [`child_paths`]'s own scheme,
+//! that exact tag name, 0-based — [`child_paths`]'s own scheme,
 //! deliberately NOT "index among all children regardless of tag": this
 //! makes a path segment's own `k` directly comparable to
 //! `paragraph_index`/`run_index`'s own "index among same-kind siblings"
@@ -146,7 +141,7 @@
 //! mechanism to drift out of sync). This scheme resolves element identity
 //! by **literal tag-name prefix match** (`p:sp`, `a:rPr`, `a:xfrm`, ...),
 //! not namespace-URI resolution the way [`crate::lift`]'s own `NsIndex`
-//! does -- every fixture in this crate's own test corpus, and every
+//! does — every fixture in this crate's own test corpus, and every
 //! realistic `.pptx` this engine's own spec targets, uses the standard
 //! `p:`/`a:` prefix convention; a document that rebinds the OOXML
 //! presentation/drawingml namespaces to different prefixes would not be
@@ -155,30 +150,28 @@
 //! "narrower than the full addressable surface, stated honestly" posture,
 //! [`crate::edit`]'s own module doc comment), not silently assumed away.
 //!
-//! # Text-content comparison: a deliberate span-based, not child-based, rule
-//!
-//! [`diff_element`] special-cases any matched element pair where NEITHER
+//! **Text-content comparison: a deliberate span-based, not child-based,
+//! rule.** [`diff_element`] special-cases any matched element pair where NEITHER
 //! side has any Element-kind child: instead of aligning child-by-child,
 //! it byte-compares the element's own raw inner content (the span between
 //! its start and end tags) directly. This matters for correctness, not
 //! just simplicity: [`xenon_xml::rawtree::RawTree`] materializes character
 //! references (`&amp;`, `&#65;`, ...) as separate [`xenon_xml::rawtree::RawKind::Ref`]
-//! sibling nodes, not inline text -- so `<a:t>Tom &amp; Jerry</a:t>` parses
+//! sibling nodes, not inline text — so `<a:t>Tom &amp; Jerry</a:t>` parses
 //! as three children (`Text`, `Ref`, `Text`), while a same-element run with
 //! no entities parses as one. A naive child-by-child alignment would then
 //! see a spurious count change on every edit that happens to introduce or
 //! remove an escaped character, even though the actual, correct
-//! characterization is "this element's text content changed" -- one
+//! characterization is "this element's text content changed" — one
 //! [`DeltaKind::TextChanged`] row, matching
 //! [`EditOpKind::RunTextSet`]'s own contract, regardless of how many
 //! `Text`/`Ref` nodes either side's content happens to split into.
 //!
-//! # Reuse direction for `assert_only_named_part_changed`
-//!
+//! **Reuse direction for `assert_only_named_part_changed`.**
 //! `crates/xenon-model/tests/edit.rs`'s own `assert_only_named_part_changed`
 //! (called by every write-primitive test this session wrote) now delegates
 //! to [`detect_losses`] rather than maintaining its own independent
-//! byte-compare loop -- built the direction this task's own instructions
+//! byte-compare loop — built the direction this task's own instructions
 //! asked for ("build `detect_losses` first and have that test helper
 //! delegate to it"). Every prior test in that file still passes unmodified
 //! (verified by running the full `xenon-model` test suite after the
@@ -204,7 +197,7 @@ const PACKAGE_LEVEL: &str = "<package>";
 pub enum Side {
     /// The pre-edit (input) bytes.
     Before,
-    /// The post-edit (output) bytes -- IO-A4 step 1's own "must succeed,
+    /// The post-edit (output) bytes — IO-A4 step 1's own "must succeed,
     /// else `InvalidOutput`, release blocker" side.
     After,
 }
@@ -218,9 +211,9 @@ impl core::fmt::Display for Side {
     }
 }
 
-/// Failures from [`detect_losses`] itself -- distinct from every other
+/// Failures from [`detect_losses`] itself — distinct from every other
 /// `*Error` enum in this crate (own small catalog, not the frozen SPEC-07
-/// 16-code catalog -- this function sits outside it, the same posture
+/// 16-code catalog — this function sits outside it, the same posture
 /// [`crate::edit::EditError`]'s own doc comment already states for its own
 /// catalog).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,7 +226,7 @@ pub enum LossDetectError {
         error: ContainerError,
     },
     /// `touched_part` has no matching member (by normalized part name) in
-    /// one side's own inventory -- a caller precondition violation (the
+    /// one side's own inventory — a caller precondition violation (the
     /// touched part is asserted by the caller, not discovered), reported
     /// rather than silently treated as "no delta" or panicked (REL-REQ-5).
     PartNotFound {
@@ -253,13 +246,13 @@ pub enum LossDetectError {
     },
     /// `target` was `Some(..)` but [`resolve_target_path`] could not find
     /// that shape (by `cNvPr@id` re-derivation against `touched_part`) in
-    /// the BEFORE tree, or -- for [`EditTarget::Run`] -- could not find the
+    /// the BEFORE tree, or — for [`EditTarget::Run`] — could not find the
     /// given `paragraph_index`/`run_index` within it. Target identity is
     /// always resolved against the BEFORE bytes only (SPEC-01 identity is
     /// stable for the engine lifetime; every op in this crate's own
     /// current surface mutates WITHIN one existing run/shape, never
     /// inserts/removes a sibling shape/paragraph/run ahead of it, so the
-    /// same breadcrumb path is valid on the AFTER side too -- see the
+    /// same breadcrumb path is valid on the AFTER side too — see the
     /// module doc comment's "Path anchoring" section).
     TargetNotFound {
         /// The shape identity that could not be resolved.
@@ -342,14 +335,14 @@ pub enum EditOpKind {
     /// already existed but `a:off` did not, a fresh `a:off` insertion under
     /// it; OR, if `a:xfrm` itself did not exist at all, its own fresh
     /// insertion under `p:spPr` (shared with every other shape-transform
-    /// op below -- a freshly-created `a:xfrm` bundles whatever subset of
+    /// op below — a freshly-created `a:xfrm` bundles whatever subset of
     /// off/ext/rot/flipH/flipV this call touched into one new element; see
     /// [`crate::emit`]'s own `emit_xfrm` doc comment for why untouched
     /// attributes are omitted rather than written at their default on that
     /// path).
     ShapeOffsetSet,
     /// [`crate::tree::Xfrm::set_ext`]. Contract: the `a:ext` counterpart of
-    /// [`EditOpKind::ShapeOffsetSet`] -- an attribute-value change on
+    /// [`EditOpKind::ShapeOffsetSet`] — an attribute-value change on
     /// `a:xfrm/a:ext@cx`/`@cy`; OR a fresh `a:ext` insertion under an
     /// already-existing `a:xfrm`; OR a fresh `a:xfrm` insertion (shared
     /// shape, see [`EditOpKind::ShapeOffsetSet`]'s own doc comment).
@@ -370,7 +363,7 @@ pub enum EditOpKind {
 }
 
 /// Where in `touched_part`'s own shape tree an edit's own delta contracts
-/// are anchored -- mirrors the exact `(shape_id, paragraph_index,
+/// are anchored — mirrors the exact `(shape_id, paragraph_index,
 /// run_index)` / `shape_id`-alone identity space
 /// [`crate::edit`]'s own four entry points already use. See the module
 /// doc comment's "Deliberate deviations" section for why [`detect_losses`]
@@ -409,7 +402,7 @@ impl EditTarget {
     }
 }
 
-/// One structural delta's own category -- the STRUCTURAL vocabulary App K
+/// One structural delta's own category — the STRUCTURAL vocabulary App K
 /// B.20's own recipe describes ("element counts, attr sets, text hashes"),
 /// not a byte-diff (see the module doc comment's own citation of B.20's
 /// "the inventory is structural... not byte-diff" property).
@@ -471,7 +464,7 @@ pub enum DeltaKind {
         after: String,
     },
     /// A matched element's own inner content differs (anchored at that
-    /// element's own path) -- see the module doc comment's "Text-content
+    /// element's own path) — see the module doc comment's "Text-content
     /// comparison" section for why this is a span-based byte compare, not
     /// a child-node alignment.
     TextChanged {
@@ -483,14 +476,14 @@ pub enum DeltaKind {
     /// A non-element node (comment/PI/CDATA/declaration, or the
     /// whole-document root itself when the two roots' own tag names
     /// differ) was inserted, removed, or changed. Collapsed into one
-    /// coarse bucket -- no [`EditOpKind`] contract in this module's own
+    /// coarse bucket — no [`EditOpKind`] contract in this module's own
     /// current op surface ever needs finer granularity here, stated
     /// honestly as a scope simplification rather than silently
     /// mis-categorized as one of the richer kinds above.
     NonElementNodeChanged,
 }
 
-/// One structural delta, fully classified and located -- the unit both
+/// One structural delta, fully classified and located — the unit both
 /// [`LossSummary::explained`] and [`LossSummary::unexplained`] are made of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LossRow {
@@ -500,7 +493,7 @@ pub struct LossRow {
     pub part: String,
     /// A `/`-joined structural breadcrumb locating the delta within the
     /// part's own XML tree (empty for package/part-level rows that are not
-    /// XML-structural at all -- [`DeltaKind::PartAdded`]/`PartDropped`/
+    /// XML-structural at all — [`DeltaKind::PartAdded`]/`PartDropped`/
     /// `PartContentChanged`/`MemberOrderChanged`). See the module doc
     /// comment's "Path anchoring" section for the exact `tag#k` scheme.
     pub path: String,
@@ -525,7 +518,7 @@ impl core::fmt::Display for LossRow {
 pub struct LossSummary {
     /// Deltas a claimed [`EditOpKind`] contract accounts for.
     pub explained: Vec<LossRow>,
-    /// Deltas no claimed op's contract accounts for -- IO-A4 step 6's own
+    /// Deltas no claimed op's contract accounts for — IO-A4 step 6's own
     /// release-blocking predicate: any non-empty `unexplained` is the
     /// zero-silent-loss failure this whole mechanism exists to catch.
     pub unexplained: Vec<LossRow>,
@@ -540,7 +533,7 @@ impl LossSummary {
 }
 
 /// SPEC-03 Algorithm IO-A4, App K B.20's own recipe, against this engine's
-/// current part-granularity write primitives -- see the module doc comment
+/// current part-granularity write primitives — see the module doc comment
 /// for the full normative citation, this module's own narrowing of it, and
 /// why this signature differs from the originally suggested one.
 ///
@@ -552,7 +545,7 @@ impl LossSummary {
 /// `target` resolution to succeed, not merely convention.
 ///
 /// `target: None` skips per-delta contract matching entirely (every delta
-/// found within `touched_part` lands in `unexplained`) -- see the module
+/// found within `touched_part` lands in `unexplained`) — see the module
 /// doc comment's "Deliberate deviations" section for the one real caller
 /// this serves (`assert_only_named_part_changed`'s own delegation).
 ///
@@ -599,7 +592,7 @@ pub fn detect_losses(
         })?;
 
     // Steps 2-3 (part-set join, common-part byte compare), narrowed to
-    // this engine's part-granularity write primitives -- see the module
+    // this engine's part-granularity write primitives — see the module
     // doc comment. Every row this produces is unexplained by construction
     // (no EditOpKind contract in this module ever covers a structural
     // package-level change or a part other than touched_part).
@@ -706,11 +699,11 @@ pub fn detect_losses(
 
 /// IO-A4 steps 2-3/5 as narrowed for this engine's part-granularity writer
 /// (see the module doc comment): part-set join (added/dropped, by raw ZIP
-/// member name -- App K B.20's own "member order... methods" facts feed
+/// member name — App K B.20's own "member order... methods" facts feed
 /// the same join), a member-order check over the common name sequence
 /// (IO-INV-5), and byte-identity (method + CRC32 + raw compressed bytes)
 /// for every common part OTHER than `touched_part`. Every row pushed here
-/// is unconditionally unexplained -- no [`EditOpKind`] in this module's
+/// is unconditionally unexplained — no [`EditOpKind`] in this module's
 /// current op surface ever legitimately produces a package-structural or
 /// foreign-part change.
 fn check_other_parts(
@@ -800,7 +793,7 @@ fn check_other_parts(
 }
 
 /// Normalized part name when available, else a raw fallback (quarantined /
-/// non-UTF8 members -- [`MemberEntry::part_name`] returns `None` for
+/// non-UTF8 members — [`MemberEntry::part_name`] returns `None` for
 /// these, but this module must still be able to name them in a row).
 fn display_part_name(m: &MemberEntry) -> String {
     m.part_name()
@@ -814,7 +807,7 @@ fn display_part_name(m: &MemberEntry) -> String {
 /// variant without a contract fails the build" property this gives). Each
 /// arm checks the delta's own `path` against `target_path`-relative
 /// locations this op's own real writer behavior can produce (see each
-/// [`EditOpKind`] variant's own doc comment for the citation) -- path
+/// [`EditOpKind`] variant's own doc comment for the citation) — path
 /// anchoring is what lets this module tell "the target's own color
 /// changed" apart from "some UNRELATED element happens to have the same
 /// tag/attribute shape", the property the adversarial test in
@@ -824,11 +817,11 @@ fn display_part_name(m: &MemberEntry) -> String {
 // this engine's current op surface (one a:rPr per a:r, one fill-choice
 // child per a:rPr, one color-choice child per a:solidFill, one a:t per
 // a:r, one p:spPr per p:sp, one a:xfrm per p:spPr, one a:off/a:ext per
-// a:xfrm) -- so each always carries [`child_paths`]'s own `#0`
+// a:xfrm) — so each always carries [`child_paths`]'s own `#0`
 // same-tag-sibling suffix, which these formulas must reproduce exactly to
 // compare equal against a real delta's own path (`child_paths` is the ONE
 // path-naming scheme this module uses; see the module doc comment's "Path
-// anchoring" section -- a formula here that omitted `#0` would silently
+// anchoring" section — a formula here that omitted `#0` would silently
 // never match anything, which is exactly the bug a red-then-green pass
 // against this module's own test suite caught before this comment was
 // written).
@@ -858,7 +851,7 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     // Shared across every shape-transform op: a freshly-created a:xfrm
     // bundles whatever subset of off/ext/rot/flipH/flipV this call touched
     // into ONE new element (crate::emit::emit_xfrm's own fresh-insert
-    // branch) -- see EditOpKind::ShapeOffsetSet's own doc comment.
+    // branch) — see EditOpKind::ShapeOffsetSet's own doc comment.
     let fresh_xfrm = delta.path == sp_pr && inserted_tag("a:xfrm");
 
     match op {
@@ -893,7 +886,7 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
 }
 
 /// ECMA `CT_ColorChoice` group members (`a:solidFill`'s only legal
-/// children) -- used solely to recognize [`EditOpKind::RunColorSet`]'s own
+/// children) — used solely to recognize [`EditOpKind::RunColorSet`]'s own
 /// "replaced a non-sRGB color" contract shape (an `ElementRemoved` of
 /// whichever one of these was previously authored).
 fn is_color_choice_tag(tag: &str) -> bool {
@@ -907,7 +900,7 @@ fn is_color_choice_tag(tag: &str) -> bool {
 
 /// Recursive walk mirroring [`crate::edit::find_shape_mut`]'s own traversal
 /// (`p:sp`/`p:cxnSp` at any depth inside zero or more `p:grpSp`), but over
-/// a raw, not-yet-lifted [`RawTree`] -- this module never lifts either
+/// a raw, not-yet-lifted [`RawTree`] — this module never lifts either
 /// side (only [`RawTree::parse`]), keeping its own trust surface to
 /// exactly the two things SPEC-03 IO-A4 names (the container reader and a
 /// parse), never the model layer above it.
@@ -917,7 +910,7 @@ fn is_color_choice_tag(tag: &str) -> bool {
 /// [`ObjectId::derive_shape`] against `part_name`, equals `shape_id`.
 ///
 /// **Stated limitation**: does not replicate `lift.rs`'s own `:dup`
-/// suffixing for duplicate `cNvPr` ids (SPEC-01 §5/B.4/B.23) -- the first
+/// suffixing for duplicate `cNvPr` ids (SPEC-01 §5/B.4/B.23) — the first
 /// document-order match wins unconditionally, same as
 /// [`crate::edit::find_shape_mut`]'s own walk for the FIRST occurrence, but
 /// this function has no equivalent of B.23's `:dup1` addressing for a
@@ -930,7 +923,7 @@ fn find_shape_node(tree: &RawTree, part_name: &str, shape_id: ObjectId) -> Optio
 }
 
 /// Depth-first search from `node` for the first descendant-or-self element
-/// whose tag NAME ends with `suffix` -- used once, to find `*:spTree`
+/// whose tag NAME ends with `suffix` — used once, to find `*:spTree`
 /// without hardcoding a namespace-URI resolution this module deliberately
 /// does not build (see the module doc comment's "Path anchoring" section).
 fn find_by_tag_suffix(
@@ -979,7 +972,7 @@ fn find_shape_in(
 }
 
 /// A `p:sp`/`p:cxnSp` element's own authored `cNvPr@id`, read straight from
-/// its `p:nvSpPr`/`p:nvCxnSpPr` child's own `p:cNvPr` grandchild -- the raw
+/// its `p:nvSpPr`/`p:nvCxnSpPr` child's own `p:cNvPr` grandchild — the raw
 /// counterpart of what [`crate::lift`] captures into the typed model, read
 /// here without lifting (see [`find_shape_node`]'s own doc comment for
 /// why).
@@ -1029,7 +1022,7 @@ fn find_run_in_shape(
         .nth(run_index as usize)
 }
 
-/// [`EditTarget`] resolution entry point -- see [`find_shape_node`]/
+/// [`EditTarget`] resolution entry point — see [`find_shape_node`]/
 /// [`find_run_in_shape`]'s own doc comments for the walk itself.
 fn resolve_target_path(tree: &RawTree, part_name: &str, target: EditTarget) -> Option<String> {
     let (shape_node, shape_path) = find_shape_node(tree, part_name, target.shape_id())?;
@@ -1047,7 +1040,7 @@ fn resolve_target_path(tree: &RawTree, part_name: &str, target: EditTarget) -> O
 // -------------------------------------------------------- structural diffing
 
 /// One structural delta found while walking the touched part's before/after
-/// trees -- the private, part-relative counterpart of [`LossRow`] (which
+/// trees — the private, part-relative counterpart of [`LossRow`] (which
 /// additionally carries `part`, attached once the caller's own
 /// `touched_part` is known).
 struct Delta {
@@ -1165,12 +1158,12 @@ fn removed_kind(tree: &RawTree, node: usize) -> DeltaKind {
 /// Recursively decomposes a freshly-inserted subtree into the same
 /// granularity [`contract_covers`]'s existing clauses already expect for an
 /// insert under an EXISTING parent ([`diff_attrs`]/the text-content-compare
-/// branch of [`diff_element`]) -- one [`DeltaKind::ElementInserted`] row per
+/// branch of [`diff_element`]) — one [`DeltaKind::ElementInserted`] row per
 /// element (anchored at its own parent's path, the same convention
 /// [`removed_kind`] already uses), one [`DeltaKind::AttributeAdded`] row per
 /// attribute (anchored at the OWNING element's own path), and either one
 /// [`DeltaKind::TextChanged`] row for a text-only element's own fresh
-/// content or a recursive descent into every element child -- mirroring
+/// content or a recursive descent into every element child — mirroring
 /// [`diff_element`]'s own "does either side have an element child"
 /// branch exactly, so a freshly-inserted `<a:t>Hello</a:t>` still produces
 /// the identical `TextChanged`-at-`a:t`'s-own-path shape an existing `<a:t>`
@@ -1178,11 +1171,11 @@ fn removed_kind(tree: &RawTree, node: usize) -> DeltaKind {
 ///
 /// **Why this exists**: a whole freshly-inserted subtree used to collapse
 /// into ONE coarse [`DeltaKind::ElementInserted`] row with no attribute
-/// detail -- silently letting ANY ONE contract that recognizes the
+/// detail — silently letting ANY ONE contract that recognizes the
 /// subtree's own top tag explain the WHOLE subtree regardless of which
 /// attributes it actually carries. Concretely, [`EditOpKind::
 /// ShapeOffsetSet`] through [`EditOpKind::ShapeFlipVSet`] all share one
-/// `fresh_xfrm` clause for "a fresh `<a:xfrm>` appeared" -- so claiming
+/// `fresh_xfrm` clause for "a fresh `<a:xfrm>` appeared" — so claiming
 /// only [`EditOpKind::ShapeRotationSet`] against a call that *also* set a
 /// fresh offset used to report the whole edit clean, the offset silently
 /// unclaimed. An independent review of this module found and demonstrated
@@ -1192,9 +1185,9 @@ fn removed_kind(tree: &RawTree, node: usize) -> DeltaKind {
 /// (attr_touch("x") || attr_touch("y")))`, already written for the
 /// "attribute added to an EXISTING element" case) now also correctly gate
 /// for the "element itself is fresh" case, with no change to
-/// [`contract_covers`] itself needed -- the coarse top-level
+/// [`contract_covers`] itself needed — the coarse top-level
 /// `ElementInserted` row remains cheaply explained by any contributing op
-/// (correctly -- *something* did create the element), but the attributes
+/// (correctly — *something* did create the element), but the attributes
 /// nested inside it are no longer free.
 fn emit_inserted_subtree(
     tree: &RawTree,
@@ -1250,7 +1243,7 @@ fn emit_inserted_subtree(
 }
 
 /// Order-independent attribute-map diff (name -> value), document-order
-/// input, name-keyed comparison -- App K B.20's own "attr sets" fact.
+/// input, name-keyed comparison — App K B.20's own "attr sets" fact.
 fn diff_attrs(before: &[RawAttr], after: &[RawAttr], path: &str, rows: &mut Vec<Delta>) {
     for b in before {
         match after.iter().find(|a| a.name == b.name) {
@@ -1317,11 +1310,11 @@ fn non_element_kind_label(kind: &RawKind) -> &'static str {
 /// LCS-alignment of two children lists by [`ChildSig`] equality: standard
 /// dynamic-programming longest-common-subsequence, backtracked into a
 /// sequence of matched/removed/inserted pairs. Quadratic in sibling-list
-/// length (`O(n*m)` per level) -- a deliberate, honestly-noted divergence
+/// length (`O(n*m)` per level) — a deliberate, honestly-noted divergence
 /// from IO-A4's own stated `O(total bytes)` complexity bound for the WHOLE
 /// package-level algorithm: that bound describes the streaming byte
 /// compare across parts (steps 1-3), not a per-part structural diff, which
-/// App K B.20's own recipe leaves `diff()` abstract -- this is genuinely
+/// App K B.20's own recipe leaves `diff()` abstract — this is genuinely
 /// new work this module adds. Realistic slide XML (dozens of shapes/runs
 /// per sibling list, not thousands) keeps this fast in practice; this is a
 /// diagnostic tool, not a hot render/layout path.
@@ -1401,7 +1394,7 @@ fn element_attrs(tree: &RawTree, node: usize) -> Option<&[RawAttr]> {
 }
 
 /// Raw bytes strictly between an element's own start and end tags (empty
-/// for a self-closing element) -- IO-REQ-25's own "no normalization"
+/// for a self-closing element) — IO-REQ-25's own "no normalization"
 /// span-tiling property applied directly, the same mechanism
 /// [`crate::emit`]'s own `wrap_element`/`original_run_props_content`
 /// already use to reuse untouched content verbatim.
@@ -1428,7 +1421,7 @@ fn element_inner_content(tree: &RawTree, node: usize) -> &[u8] {
     }
 }
 
-/// Byte-exact name/tag comparison -- a single named helper (rather than ad
+/// Byte-exact name/tag comparison — a single named helper (rather than ad
 /// hoc `==`) so every comparison site in this module works against the
 /// same concrete `&[u8]`-vs-`&[u8]` type pairing regardless of whether the
 /// caller's own bytes live in a `Vec<u8>` field, a `RawTree`-borrowed
@@ -1453,7 +1446,7 @@ fn child_label(tree: &RawTree, node: usize) -> String {
 /// Breadcrumb path segments for each of `node`'s own children, keyed by
 /// same-tag-sibling position (`label#k` = the k-th child with that exact
 /// label, 0-based, [`BTreeMap`] for deterministic-order counting per
-/// ARCH-REQ-18 -- never `HashMap`) -- the ONE path-naming scheme this
+/// ARCH-REQ-18 — never `HashMap`) — the ONE path-naming scheme this
 /// whole module uses, shared by the generic structural walk
 /// ([`diff_element`]) and the target-locating walk ([`find_shape_node`]/
 /// [`find_run_in_shape`]) so a contract can compare path strings the two
@@ -1473,7 +1466,7 @@ fn child_paths(tree: &RawTree, node: usize, parent_path: &str) -> Vec<(usize, St
         .collect()
 }
 
-/// The root element's own breadcrumb starting segment (`tag#0` -- there is
+/// The root element's own breadcrumb starting segment (`tag#0` — there is
 /// always exactly one root, so its own same-tag-sibling index is trivially
 /// `0`).
 fn root_path(tree: &RawTree) -> String {
