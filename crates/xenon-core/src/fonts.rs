@@ -32,13 +32,38 @@
 //! source `.pptx` actually names, the same honestly-stated posture this
 //! module doc comment has always taken for whatever the current gap is,
 //! until that follow-up lands (`font-intake-003`'s own "Consequences
-//! retired / still open" section). There is still no `FontSet` type, no
-//! fingerprint (LR-REQ-26), no fsType licensing gate, no cmap union
-//! index, and still no Noto coverage set or Arimo (Arial's own Croscore
+//! retired / still open" section). There is still no cmap union index,
+//! and still no Noto coverage set or Arimo (Arial's own Croscore
 //! substitute is blocked on an upstream variable-font-only publication
 //! this engine's font pipeline cannot instance yet — see
 //! [`family_for_typeface`]'s own doc comment and `font-intake-003`'s
 //! "Not adopted this round" section for the full account).
+//!
+//! **[`FontSet`] (SPEC-04 §"FontSet and font resolution", LR-REQ-24..30;
+//! SPEC-16's FONT-A1/"Resolution & fallback"/fsType matrices) — added,
+//! deliberately partial, honestly scoped below.** [`FontSet::build`]
+//! implements LR-REQ-24's precedence (embedded candidates first, the
+//! four bundled Croscore families next, host candidates last and only
+//! when explicitly requested), LR-REQ-25/LR-REQ-30's embedding-rights
+//! gating ([`classify_fs_type`] — restricted (`0x0002`) faces are never
+//! activated; the module does **not** parse a face's own `OS/2` table
+//! itself, so callers hand in already-extracted `fsType` bits), and
+//! LR-REQ-26's ordered SHA-256 fingerprint ([`FontSet::fingerprint`],
+//! ordered per FONT-A1 step 5: sorted-by-content, so candidate *input*
+//! order never perturbs it even though *resolution* order still does).
+//! [`FontSet::resolve`] implements three of LR-REQ-28's six resolution
+//! steps (exact family match; fontmap substitution via the existing
+//! [`family_for_typeface`]; last-resort fallback) reusing LR-REQ-27's
+//! table-driven substitution directly — **explicitly not implemented**:
+//! step 2 (alias table from a face's own `name`-table PostScript/full
+//! names — needs real font-byte parsing this module still doesn't do),
+//! step 4 (theme font slot — needs `xenon_core::theme`, out of this
+//! slice's scope), step 5 (script-ranked fallback) and LR-REQ-29's
+//! weighted ranking scorer in full (needs per-face cmap/script-coverage
+//! data this module has no way to compute without real font parsing).
+//! Host-font *discovery* itself (SPEC-16 "Host font discovery") is also
+//! not implemented — [`FontSet::build`] only orders and gates whatever
+//! host candidates a caller already discovered and hands in.
 //!
 //! [`carlito_face`] remains the one weight-selection function scoped to
 //! Carlito alone, unchanged and still used exactly as before by its own
@@ -286,6 +311,406 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         FontFamily::Caladea
     } else {
         FontFamily::Carlito
+    }
+}
+
+// ================= FontSet construction (LR-REQ-24..30) =================
+
+use std::borrow::Cow;
+
+use sha2::{Digest, Sha256};
+
+/// `OS/2.fsType` bit: restricted embedding — never loaded, per LR-REQ-25/
+/// LR-REQ-30 and SPEC-16's fsType rights matrix.
+pub const FS_TYPE_RESTRICTED: u16 = 0x0002;
+/// `OS/2.fsType` bit: preview & print embedding.
+pub const FS_TYPE_PREVIEW_PRINT: u16 = 0x0004;
+/// `OS/2.fsType` bit: editable embedding.
+pub const FS_TYPE_EDITABLE: u16 = 0x0008;
+/// `OS/2.fsType` bit: no subsetting (irrelevant in v0.1 — this engine
+/// never subsets — recorded for a future embedding feature's gate).
+pub const FS_TYPE_NO_SUBSETTING: u16 = 0x0100;
+/// `OS/2.fsType` bit: bitmap-only embedding (no scalable outlines).
+pub const FS_TYPE_BITMAP_ONLY: u16 = 0x0200;
+
+/// The activation decision [`classify_fs_type`] derives from one face's
+/// `OS/2.fsType` bits (LR-REQ-25/LR-REQ-30). This struct only answers the
+/// *activation* question ("may [`FontSet::build`] include this face at
+/// all") — never a rendering question. SPEC-16 states two fsType tables
+/// ("fsType rights matrix" and "fsType handling matrix") that disagree
+/// with each other on what the `0x0200` bitmap-only bit means for
+/// *rendering* specifically (one says outlines become unavailable and
+/// the face is skipped for rendering; the other says outlines are still
+/// used with a flag recorded) — both agree the bit does not block
+/// *loading* ("Load for layout? yes" in both), which is all this
+/// activation-only struct needs to decide, so `bitmap_only` is carried
+/// through as plain metadata for a future SPEC-05/`xenon-raster`
+/// consumer to interpret, deliberately without resolving which of the
+/// two contradictory render-time descriptions is correct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsTypeDecision {
+    /// Whether [`FontSet::build`] may include this face at all.
+    /// `false` only when [`FS_TYPE_RESTRICTED`] is set — "most
+    /// restrictive wins" when combined with any other bit.
+    pub may_activate: bool,
+    /// [`FS_TYPE_BITMAP_ONLY`] was set (recorded metadata only; see the
+    /// struct doc comment for why this module does not act on it).
+    pub bitmap_only: bool,
+    /// [`FS_TYPE_NO_SUBSETTING`] was set (recorded metadata only; this
+    /// engine never subsets in v0.1, so the bit is currently inert).
+    pub no_subsetting: bool,
+}
+
+/// Apply the fsType rights matrix (LR-REQ-25/LR-REQ-30) to one face's
+/// already-extracted `OS/2.fsType` bits. This module does no font-byte
+/// parsing itself (SEC-REQ-8's vetted-rasterizer-stack containment owns
+/// that); callers hand in bits already read elsewhere.
+#[must_use]
+pub const fn classify_fs_type(fs_type: u16) -> FsTypeDecision {
+    FsTypeDecision {
+        may_activate: fs_type & FS_TYPE_RESTRICTED == 0,
+        bitmap_only: fs_type & FS_TYPE_BITMAP_ONLY != 0,
+        no_subsetting: fs_type & FS_TYPE_NO_SUBSETTING != 0,
+    }
+}
+
+/// Which precedence tier a [`FontCandidate`] belongs to (LR-REQ-24):
+/// embedded fonts first, this engine's own bundled Croscore set next,
+/// host fonts last and only when explicitly enabled (and even then,
+/// excluded from conformance runs per FONT-REQ-1(b) — a concern for the
+/// conformance-program caller, not this module).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontSource {
+    /// A `p:embeddedFont` part from the document itself.
+    Embedded,
+    /// One of this engine's own vendored Croscore faces.
+    EngineBundled,
+    /// A host-system font, only ever present when the caller explicitly
+    /// opts in (`allow_host_fonts`) and supplies pre-discovered
+    /// candidates — this module does not discover host fonts itself.
+    Host,
+}
+
+/// One candidate face offered to [`FontSet::build`], before activation
+/// is decided.
+#[derive(Debug, Clone)]
+pub struct FontCandidate {
+    /// The face's family name (as read from the font, or the bundled
+    /// family name for engine-bundled candidates).
+    pub family: String,
+    /// Bold weight flag (matches [`carlito_face`]/[`resolve_face`]'s own
+    /// `bold` axis).
+    pub bold: bool,
+    /// Italic style flag.
+    pub italic: bool,
+    /// The face's own font-file bytes.
+    pub bytes: Cow<'static, [u8]>,
+    /// Which precedence tier this candidate belongs to.
+    pub source: FontSource,
+    /// Already-extracted `OS/2.fsType` bits, or `None` for engine-
+    /// bundled candidates (this engine's own vendored, redistribution-
+    /// cleared OFL faces are not subject to an embedding-rights check —
+    /// there is no third-party embedding permission to check).
+    pub fs_type: Option<u16>,
+}
+
+/// Why [`FontSet::build`] excluded a candidate — recorded in
+/// [`FontSet::diagnostics`] rather than silently dropped (SPEC-16
+/// FONT-REQ-6's "every rejection has a diagnostic" posture, applied at
+/// the FontSet-construction layer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontRejectReason {
+    /// [`FS_TYPE_RESTRICTED`] was set; the face was never activated.
+    EmbeddingRestricted,
+}
+
+/// One rejected [`FontCandidate`], recorded instead of silently dropped.
+#[derive(Debug, Clone)]
+pub struct FontSetDiagnostic {
+    /// The rejected candidate's family name.
+    pub family: String,
+    /// The rejected candidate's bold flag.
+    pub bold: bool,
+    /// The rejected candidate's italic flag.
+    pub italic: bool,
+    /// Why it was rejected.
+    pub reason: FontRejectReason,
+}
+
+/// One activated face inside a built [`FontSet`], in resolution-
+/// precedence order (LR-REQ-24) alongside its own decided activation
+/// metadata.
+#[derive(Debug, Clone)]
+pub struct FontSetEntry {
+    /// The face's family name.
+    pub family: String,
+    /// Bold weight flag.
+    pub bold: bool,
+    /// Italic style flag.
+    pub italic: bool,
+    /// Which precedence tier this face came from.
+    pub source: FontSource,
+    /// The face's own font-file bytes.
+    pub bytes: Cow<'static, [u8]>,
+    /// SHA-256 of `bytes`, independently recomputed here (not merely
+    /// trusted from a caller-supplied value) — feeds
+    /// [`FontSet::fingerprint`] (LR-REQ-26).
+    pub sha256: [u8; 32],
+    /// [`FsTypeDecision::bitmap_only`] for this face (`false` for
+    /// engine-bundled faces, which carry no `fsType`).
+    pub bitmap_only: bool,
+    /// [`FsTypeDecision::no_subsetting`] for this face.
+    pub no_subsetting: bool,
+}
+
+/// Which of LR-REQ-28's six resolution steps produced a
+/// [`FontResolution`] — the three this module implements. See the
+/// module doc comment for which of the other three steps are not yet
+/// implemented and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontResolutionStep {
+    /// Step 1: exact family name match (case-insensitive, trimmed)
+    /// against an activated face's own family, at the requested
+    /// bold/italic.
+    ExactFamilyMatch,
+    /// Step 3: fontmap substitution via [`family_for_typeface`]
+    /// (LR-REQ-27's pure table-driven substitution).
+    FontmapSubstitution,
+    /// Step 6: last-resort face (Carlito Regular, always present in the
+    /// bundled set) — reached only when neither of the above matched.
+    LastResort,
+}
+
+/// The outcome of [`FontSet::resolve`]: which activated face to use, and
+/// which resolution step found it (for provenance/diagnostics, mirroring
+/// SPEC-16's worked examples).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontResolution {
+    /// Index into the resolving [`FontSet`]'s own [`FontSet::faces`].
+    pub face_index: usize,
+    /// Which resolution step produced this match.
+    pub step: FontResolutionStep,
+}
+
+/// The four bundled Croscore families' engine-bundled candidates, in a
+/// fixed canonical order (Carlito, Tinos, Cousine, Caladea; each family's
+/// own four weights in Regular/Bold/Italic/BoldItalic order) — the
+/// LR-REQ-24 "engine fonts" precedence tier's fixed contents.
+fn engine_bundled_candidates() -> Vec<FontCandidate> {
+    const FAMILIES: [(&str, FontFamily); 4] = [
+        ("Carlito", FontFamily::Carlito),
+        ("Tinos", FontFamily::Tinos),
+        ("Cousine", FontFamily::Cousine),
+        ("Caladea", FontFamily::Caladea),
+    ];
+    const WEIGHTS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
+    let mut out = Vec::with_capacity(FAMILIES.len() * WEIGHTS.len());
+    for (name, family) in FAMILIES {
+        for (bold, italic) in WEIGHTS {
+            out.push(FontCandidate {
+                family: name.to_string(),
+                bold,
+                italic,
+                bytes: Cow::Borrowed(resolve_face(family, bold, italic)),
+                source: FontSource::EngineBundled,
+                fs_type: None,
+            });
+        }
+    }
+    out
+}
+
+/// LR-REQ-26: "ordered SHA-256 fingerprint" = SHA-256 over the *sorted*
+/// list of (face file SHA-256, activation flags) — sorted, not
+/// insertion-order, so the fingerprint depends only on *which* faces
+/// (with which activation flags) ended up in the set, never on the order
+/// candidates happened to be supplied in (FONT-A1 step 5).
+fn compute_fingerprint(faces: &[FontSetEntry]) -> String {
+    let mut items: Vec<(String, u8)> = faces
+        .iter()
+        .map(|f| {
+            let hex: String = f.sha256.iter().map(|b| format!("{b:02x}")).collect();
+            let mut flags = 0u8;
+            if f.bitmap_only {
+                flags |= 0b0000_0001;
+            }
+            if f.no_subsetting {
+                flags |= 0b0000_0010;
+            }
+            (hex, flags)
+        })
+        .collect();
+    items.sort();
+    let mut hasher = Sha256::new();
+    for (hex, flags) in &items {
+        hasher.update(hex.as_bytes());
+        hasher.update([*flags]);
+    }
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A resolved, immutable set of activated font faces (LR-REQ-24..30):
+/// the FontSet type SPEC-04 §"FontSet and font resolution" and SPEC-16's
+/// FONT-A1 describe. See the module doc comment for the precise, honest
+/// scope of what [`FontSet::build`]/[`FontSet::resolve`] implement.
+#[derive(Debug, Clone)]
+pub struct FontSet {
+    /// Activated faces, in LR-REQ-24 precedence order: embedded first,
+    /// then engine-bundled, then host (when enabled) — [`FontSet::resolve`]
+    /// depends on this order directly (first precedence match wins).
+    pub faces: Vec<FontSetEntry>,
+    /// Rejected candidates, recorded rather than silently dropped.
+    pub diagnostics: Vec<FontSetDiagnostic>,
+    /// LR-REQ-26's ordered SHA-256 fingerprint, as a lowercase hex
+    /// string — depends only on the activated set's content, never on
+    /// candidate input order (see [`compute_fingerprint`]).
+    pub fingerprint: String,
+}
+
+impl FontSet {
+    /// Build a [`FontSet`] from `embedded` candidates (always included,
+    /// gated by their own `fsType`), this engine's fixed bundled set
+    /// (always included, never gated), and `host` candidates (included
+    /// only when `allow_host_fonts` is true — LR-REQ-24: "host fonts
+    /// only if explicitly enabled"; this module performs no host-font
+    /// *discovery* of its own, so `host` must already be pre-discovered
+    /// by the caller).
+    #[must_use]
+    pub fn build(
+        embedded: &[FontCandidate],
+        allow_host_fonts: bool,
+        host: &[FontCandidate],
+    ) -> Self {
+        let mut candidates: Vec<FontCandidate> =
+            Vec::with_capacity(embedded.len() + 16 + host.len());
+        candidates.extend(embedded.iter().cloned());
+        candidates.extend(engine_bundled_candidates());
+        if allow_host_fonts {
+            candidates.extend(host.iter().cloned());
+        }
+
+        let mut faces = Vec::with_capacity(candidates.len());
+        let mut diagnostics = Vec::new();
+        for candidate in candidates {
+            let decision = candidate.fs_type.map_or(
+                FsTypeDecision {
+                    may_activate: true,
+                    bitmap_only: false,
+                    no_subsetting: false,
+                },
+                classify_fs_type,
+            );
+            if !decision.may_activate {
+                diagnostics.push(FontSetDiagnostic {
+                    family: candidate.family,
+                    bold: candidate.bold,
+                    italic: candidate.italic,
+                    reason: FontRejectReason::EmbeddingRestricted,
+                });
+                continue;
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(&candidate.bytes);
+            let digest = hasher.finalize();
+            let mut sha256 = [0u8; 32];
+            sha256.copy_from_slice(&digest);
+            faces.push(FontSetEntry {
+                family: candidate.family,
+                bold: candidate.bold,
+                italic: candidate.italic,
+                source: candidate.source,
+                bytes: candidate.bytes,
+                sha256,
+                bitmap_only: decision.bitmap_only,
+                no_subsetting: decision.no_subsetting,
+            });
+        }
+
+        let fingerprint = compute_fingerprint(&faces);
+        Self {
+            faces,
+            diagnostics,
+            fingerprint,
+        }
+    }
+
+    /// FONT-REQ-1(b)'s canonical `engine-only` conformance FontSet: no
+    /// embedded candidates, host fonts disabled.
+    #[must_use]
+    pub fn default_engine_only() -> Self {
+        Self::build(&[], false, &[])
+    }
+
+    /// LR-REQ-28's six-step resolution order, the three steps this
+    /// module implements (see the module doc comment for the other
+    /// three): (1) exact family match at the requested bold/italic,
+    /// first precedence match wins; (3) fontmap substitution via
+    /// [`family_for_typeface`]; (6) last-resort (Carlito Regular).
+    /// Returns `None` only when the FontSet has no activated faces at
+    /// all.
+    #[must_use]
+    pub fn resolve(
+        &self,
+        requested_family: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Option<FontResolution> {
+        let trimmed = requested_family.trim_ascii();
+
+        // Step 1: exact family match. `.find()` over `self.faces` in its
+        // own precedence order gives first-match-wins semantics
+        // directly -- an embedded face must never be shadowed by a
+        // same-named engine-bundled face that merely appears later in
+        // `faces`.
+        if let Some(index) = self.faces.iter().position(|f| {
+            f.family.eq_ignore_ascii_case(trimmed) && f.bold == bold && f.italic == italic
+        }) {
+            return Some(FontResolution {
+                face_index: index,
+                step: FontResolutionStep::ExactFamilyMatch,
+            });
+        }
+
+        // Step 3: fontmap substitution (LR-REQ-27), reusing the existing
+        // table-driven mapping.
+        let mapped_family = match family_for_typeface(trimmed) {
+            FontFamily::Carlito => "Carlito",
+            FontFamily::Tinos => "Tinos",
+            FontFamily::Cousine => "Cousine",
+            FontFamily::Caladea => "Caladea",
+        };
+        if let Some(index) = self.faces.iter().position(|f| {
+            f.family.eq_ignore_ascii_case(mapped_family) && f.bold == bold && f.italic == italic
+        }) {
+            return Some(FontResolution {
+                face_index: index,
+                step: FontResolutionStep::FontmapSubstitution,
+            });
+        }
+
+        // Step 6: last resort -- Carlito Regular, always present in the
+        // bundled set built by `Self::build`. Falls further back to
+        // whatever the first activated face is, for a hand-built
+        // `FontSet` (e.g. in tests) that omits Carlito entirely.
+        if let Some(index) = self
+            .faces
+            .iter()
+            .position(|f| f.family.eq_ignore_ascii_case("Carlito") && !f.bold && !f.italic)
+        {
+            return Some(FontResolution {
+                face_index: index,
+                step: FontResolutionStep::LastResort,
+            });
+        }
+        if self.faces.is_empty() {
+            None
+        } else {
+            Some(FontResolution {
+                face_index: 0,
+                step: FontResolutionStep::LastResort,
+            })
+        }
     }
 }
 
@@ -557,5 +982,258 @@ mod tests {
             // from 'OTTO' CFF-flavored OpenType.
             assert_eq!(&bytes[0..4], &[0x00, 0x01, 0x00, 0x00], "TrueType sfnt tag");
         }
+    }
+
+    // ============ FontSet construction (LR-REQ-24..30) ============
+
+    // -- classify_fs_type / LR-REQ-25 / LR-REQ-30 --
+
+    #[test]
+    fn classify_fs_type_restricted_bit_alone_blocks_activation() {
+        let decision = classify_fs_type(FS_TYPE_RESTRICTED);
+        assert!(!decision.may_activate);
+        assert!(!decision.bitmap_only);
+        assert!(!decision.no_subsetting);
+    }
+
+    #[test]
+    fn classify_fs_type_restricted_combined_with_other_bits_still_blocks_activation() {
+        // "most restrictive wins" (SPEC-16 fsType rights matrix
+        // combination rule): restricted + bitmap-only + no-subsetting
+        // together must still veto activation, not merely restricted
+        // alone.
+        let decision =
+            classify_fs_type(FS_TYPE_RESTRICTED | FS_TYPE_BITMAP_ONLY | FS_TYPE_NO_SUBSETTING);
+        assert!(!decision.may_activate);
+    }
+
+    #[test]
+    fn classify_fs_type_non_restricted_bits_all_permit_activation_and_record_their_own_flags() {
+        assert!(classify_fs_type(0x0000).may_activate);
+        assert!(classify_fs_type(FS_TYPE_PREVIEW_PRINT).may_activate);
+        assert!(classify_fs_type(FS_TYPE_EDITABLE).may_activate);
+
+        let no_subset = classify_fs_type(FS_TYPE_NO_SUBSETTING);
+        assert!(no_subset.may_activate);
+        assert!(no_subset.no_subsetting);
+        assert!(!no_subset.bitmap_only);
+
+        let bitmap_only = classify_fs_type(FS_TYPE_BITMAP_ONLY);
+        assert!(bitmap_only.may_activate);
+        assert!(bitmap_only.bitmap_only);
+        assert!(!bitmap_only.no_subsetting);
+    }
+
+    // -- FontSet::build: precedence order (LR-REQ-24) --
+
+    fn fake_candidate(family: &str, source: FontSource, fs_type: Option<u16>) -> FontCandidate {
+        FontCandidate {
+            family: family.to_string(),
+            bold: false,
+            italic: false,
+            // Distinguishable, non-empty fake bytes -- this test
+            // exercises ordering/gating, not real font parsing.
+            bytes: Cow::Owned(format!("fake-bytes-for-{family}").into_bytes()),
+            source,
+            fs_type,
+        }
+    }
+
+    #[test]
+    fn font_set_build_orders_embedded_before_bundled_before_host() {
+        let embedded = [fake_candidate("MyEmbedded", FontSource::Embedded, None)];
+        let host = [fake_candidate("MyHostFont", FontSource::Host, None)];
+        let set = FontSet::build(&embedded, true, &host);
+
+        // Structural/order check, not just membership: the embedded
+        // face must be first, the 16 bundled faces occupy the middle in
+        // their own fixed family/weight order, and the host face is
+        // last.
+        assert_eq!(set.faces.len(), 1 + 16 + 1);
+        assert_eq!(set.faces[0].family, "MyEmbedded");
+        assert_eq!(set.faces[0].source, FontSource::Embedded);
+        assert_eq!(set.faces[1].family, "Carlito");
+        assert!(!set.faces[1].bold && !set.faces[1].italic);
+        assert_eq!(set.faces[1].source, FontSource::EngineBundled);
+        assert_eq!(set.faces[16].family, "Caladea");
+        assert!(set.faces[16].bold && set.faces[16].italic);
+        assert_eq!(set.faces.last().unwrap().family, "MyHostFont");
+        assert_eq!(set.faces.last().unwrap().source, FontSource::Host);
+    }
+
+    #[test]
+    fn font_set_build_excludes_host_candidates_when_not_allowed() {
+        let host = [fake_candidate("MyHostFont", FontSource::Host, None)];
+        let set = FontSet::build(&[], false, &host);
+        assert_eq!(set.faces.len(), 16, "host font must not appear at all");
+        assert!(!set.faces.iter().any(|f| f.family == "MyHostFont"));
+    }
+
+    #[test]
+    fn font_set_build_rejects_restricted_embedded_font_with_a_recorded_diagnostic() {
+        let embedded = [fake_candidate(
+            "RestrictedFace",
+            FontSource::Embedded,
+            Some(FS_TYPE_RESTRICTED),
+        )];
+        let set = FontSet::build(&embedded, false, &[]);
+        assert_eq!(set.faces.len(), 16, "restricted face excluded from faces");
+        assert!(!set.faces.iter().any(|f| f.family == "RestrictedFace"));
+        assert_eq!(set.diagnostics.len(), 1);
+        assert_eq!(set.diagnostics[0].family, "RestrictedFace");
+        assert_eq!(
+            set.diagnostics[0].reason,
+            FontRejectReason::EmbeddingRestricted
+        );
+    }
+
+    #[test]
+    fn font_set_build_activates_a_non_restricted_embedded_font_and_records_its_bitmap_only_flag() {
+        let embedded = [fake_candidate(
+            "BitmapFace",
+            FontSource::Embedded,
+            Some(FS_TYPE_BITMAP_ONLY),
+        )];
+        let set = FontSet::build(&embedded, false, &[]);
+        assert!(set.diagnostics.is_empty());
+        let face = set
+            .faces
+            .iter()
+            .find(|f| f.family == "BitmapFace")
+            .expect("bitmap-only face must still be activated");
+        assert!(face.bitmap_only);
+        assert!(!face.no_subsetting);
+    }
+
+    // -- FontSet fingerprint (LR-REQ-26) --
+
+    #[test]
+    fn fingerprint_is_deterministic_for_the_same_engine_only_set() {
+        let a = FontSet::default_engine_only();
+        let b = FontSet::default_engine_only();
+        assert_eq!(a.fingerprint, b.fingerprint);
+        assert_eq!(a.fingerprint.len(), 64, "sha256 hex is 64 chars");
+    }
+
+    #[test]
+    fn fingerprint_is_invariant_under_candidate_input_order_for_the_same_activated_set() {
+        let one = fake_candidate("Alpha", FontSource::Embedded, None);
+        let two = fake_candidate("Beta", FontSource::Embedded, None);
+
+        let forward = FontSet::build(&[one.clone(), two.clone()], false, &[]);
+        let reversed = FontSet::build(&[two, one], false, &[]);
+
+        // Same activated *set* of faces, supplied in a different input
+        // order -- LR-REQ-26/FONT-A1 step 5 sorts before hashing, so the
+        // fingerprint must be identical even though `faces`' own
+        // resolution-relevant order differs between the two sets.
+        assert_ne!(
+            forward.faces[0].family, reversed.faces[0].family,
+            "resolution order does differ between the two builds"
+        );
+        assert_eq!(forward.fingerprint, reversed.fingerprint);
+    }
+
+    #[test]
+    fn fingerprint_changes_when_the_activated_face_set_changes() {
+        let baseline = FontSet::default_engine_only();
+        let extra = fake_candidate("ExtraEmbedded", FontSource::Embedded, None);
+        let with_extra = FontSet::build(&[extra], false, &[]);
+        assert_ne!(baseline.fingerprint, with_extra.fingerprint);
+    }
+
+    #[test]
+    fn fingerprint_excludes_rejected_restricted_candidates() {
+        // A restricted candidate is excluded from `faces` entirely, so
+        // it must not perturb the fingerprint either -- the fingerprint
+        // is over *activated* faces only.
+        let baseline = FontSet::default_engine_only();
+        let restricted =
+            fake_candidate("Restricted", FontSource::Embedded, Some(FS_TYPE_RESTRICTED));
+        let with_restricted = FontSet::build(&[restricted], false, &[]);
+        assert_eq!(baseline.fingerprint, with_restricted.fingerprint);
+    }
+
+    // -- FontSet::resolve (LR-REQ-27/LR-REQ-28 partial) --
+
+    #[test]
+    fn resolve_prefers_the_first_precedence_match_over_a_same_named_later_one() {
+        // Overwriting-an-already-populated-value class: an embedded
+        // face named "Carlito" must win resolution over the later
+        // engine-bundled "Carlito" face of the same weight, because
+        // precedence order (embedded first) says so -- not be silently
+        // overwritten by whichever one a naive last-write-wins lookup
+        // structure happened to see last.
+        let embedded_carlito = fake_candidate("Carlito", FontSource::Embedded, None);
+        let set = FontSet::build(&[embedded_carlito], false, &[]);
+
+        let resolution = set
+            .resolve("Carlito", false, false)
+            .expect("Carlito must resolve");
+        assert_eq!(resolution.step, FontResolutionStep::ExactFamilyMatch);
+        let resolved = &set.faces[resolution.face_index];
+        assert_eq!(resolved.source, FontSource::Embedded);
+        assert_eq!(
+            resolved.bytes.as_ref(),
+            b"fake-bytes-for-Carlito".as_slice()
+        );
+    }
+
+    #[test]
+    fn resolve_falls_back_to_fontmap_substitution_when_no_exact_family_match_exists() {
+        let set = FontSet::default_engine_only();
+        // No face is literally named "Calibri" in the engine-only set
+        // (the bundled substitute is named "Carlito"), so step 1 must
+        // miss and step 3 (fontmap, via `family_for_typeface`) must hit.
+        let resolution = set
+            .resolve("Calibri", true, false)
+            .expect("Calibri must resolve via fontmap substitution");
+        assert_eq!(resolution.step, FontResolutionStep::FontmapSubstitution);
+        let resolved = &set.faces[resolution.face_index];
+        assert_eq!(resolved.family, "Carlito");
+        assert!(resolved.bold && !resolved.italic);
+        assert_eq!(resolved.bytes.as_ref(), CARLITO_BOLD);
+    }
+
+    #[test]
+    fn resolve_falls_back_to_last_resort_carlito_regular_when_nothing_else_matches() {
+        // Hand-built FontSet (bypassing `build`) whose only face is
+        // Carlito Regular under a family name `family_for_typeface`
+        // never maps anything to, so steps 1 and 3 must both miss and
+        // step 6 (last resort) must be what resolves it.
+        let mut hasher = Sha256::new();
+        hasher.update(CARLITO_REGULAR);
+        let digest = hasher.finalize();
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&digest);
+        let set = FontSet {
+            faces: vec![FontSetEntry {
+                family: "Carlito".to_string(),
+                bold: false,
+                italic: false,
+                source: FontSource::EngineBundled,
+                bytes: Cow::Borrowed(CARLITO_REGULAR),
+                sha256,
+                bitmap_only: false,
+                no_subsetting: false,
+            }],
+            diagnostics: vec![],
+            fingerprint: String::new(),
+        };
+        let resolution = set
+            .resolve("SomeTotallyUnmappedTypeface", true, true)
+            .expect("must fall back to last resort");
+        assert_eq!(resolution.step, FontResolutionStep::LastResort);
+        assert_eq!(set.faces[resolution.face_index].family, "Carlito");
+    }
+
+    #[test]
+    fn resolve_returns_none_for_a_font_set_with_no_activated_faces_at_all() {
+        let empty = FontSet {
+            faces: vec![],
+            diagnostics: vec![],
+            fingerprint: String::new(),
+        };
+        assert_eq!(empty.resolve("Calibri", false, false), None);
     }
 }
