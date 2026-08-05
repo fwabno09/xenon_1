@@ -5,5 +5,19 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+# ARCH-REQ-1 edge set (layer_check.rs): xenon-verify -> xenon-model,
+# xenon-layout, xenon-raster. This first slice only consumes resolved
+# geometry (xenon-layout::geometry::ResolvedRect, which itself re-exports
+# ObjectId from xenon-model) -- no direct xenon-model/xenon-raster edge is
+# needed yet, so neither is declared (fewer edges than allowed, not more).
+xenon-layout = { path = "../xenon-layout" }
+# Already pinned (intake 002, docs/decisions/dep-intake-002-sha2.md) and
+# already reused directly by another crate (xenon-model's ObjectId
+# derivation); this is the same "reuse an already-approved pinned
+# dependency" posture, not a new intake -- DX-REQ-19's diagnostic_id is
+# defined as a 128-bit truncated SHA-256, the same primitive.
+sha2 = { workspace = true }
+
 [lints]
 workspace = true

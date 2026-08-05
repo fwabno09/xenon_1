@@ -433,6 +433,7 @@ dependencies = [
  "xenon-model",
  "xenon-opc",
  "xenon-raster",
+ "xenon-verify",
  "xenon-xml",
 ]
 
@@ -483,6 +484,10 @@ dependencies = [
 [[package]]
 name = "xenon-verify"
 version = "0.1.0"
+dependencies = [
+ "sha2",
+ "xenon-layout",
+]
 
 [[package]]
 name = "xenon-wasm"
