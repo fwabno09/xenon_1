@@ -44,6 +44,13 @@ tracing = { workspace = true }
 # box) — reusing the same intake-003 `png` crate xenon-raster already
 # depends on for encoding, not a new decode-capability admission.
 png = { workspace = true }
+# SPEC-16 font-conformance protocol test (font_conformance.rs): reads a
+# bundled font's own cmap/hmtx tables directly (independent of
+# xenon-layout's rustybuzz shaping call) to build a from-scratch expected
+# glyph-id/advance sequence. Already an intake-approved workspace
+# dependency (xenon-raster's own glyph-outline extraction); this is a new
+# dev-only consumer of the existing pin, not a new third-party admission.
+skrifa = { workspace = true }
 
 [lints]
 workspace = true

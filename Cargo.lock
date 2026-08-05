@@ -457,6 +457,7 @@ version = "0.1.0"
 dependencies = [
  "png",
  "sha2",
+ "skrifa",
  "tracing",
  "xenon-anim",
  "xenon-layout",
