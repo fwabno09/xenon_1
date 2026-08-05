@@ -63,6 +63,19 @@
 > `unicode-segmentation` remains on the "still pending" list below for its
 > own, different reason (itemization, not line-breaking) — see the intake
 > note's own "Scope" section for the full correction.
+>
+> Status note (2026-08-05, tool intake executed): tool-intake-001 lands
+> `deny.toml` (workspace root) and wires a `cargo-deny` job into
+> `.github/workflows/ci.yml`, closing the "`cargo deny` itself is a tool
+> intake... wired into CI only when sanctioned" line at the bottom of this
+> document's "Current baseline" section below — that line is now stale
+> (kept as historical record, per this document's own top-of-file
+> convention). No `cargo-deny` binary install happened this round (no
+> sanctioned network/tool-install window); see
+> `docs/decisions/tool-intake-001-cargo-deny.md` for the full honest scope
+> statement, including what is and is not actually proven. The interim
+> enforcement of `deny.toml`'s licence allow-list is a real, currently
+> passing `cargo test` (`crates/xenon-core/tests/license_gate.rs`).
 
 ## The rule
 
