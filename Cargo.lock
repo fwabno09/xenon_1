@@ -414,6 +414,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "xenon-anim"
 version = "0.1.0"
+dependencies = [
+ "xenon-model",
+]
 
 [[package]]
 name = "xenon-cli"
@@ -429,6 +432,7 @@ version = "0.1.0"
 dependencies = [
  "png",
  "sha2",
+ "xenon-anim",
  "xenon-layout",
  "xenon-model",
  "xenon-opc",

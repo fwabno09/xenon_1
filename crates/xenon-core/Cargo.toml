@@ -14,6 +14,13 @@ xenon-xml = { path = "../xenon-xml" }
 xenon-model = { path = "../xenon-model" }
 xenon-layout = { path = "../xenon-layout" }
 xenon-raster = { path = "../xenon-raster" }
+# SPEC-08's first slice (timing-tree parse / target resolution / time+
+# trigger normalization): xenon-core is the lowest layer allowed to see
+# both xenon-model (for Package/lift) and xenon-anim at once (ARCH-REQ-1),
+# so the real-file end-to-end proof (crates/xenon-core/tests/anim_e2e.rs)
+# lives here rather than in xenon-anim's own tests, which cannot declare
+# an xenon-opc/xenon-xml edge at all (layer_check.rs).
+xenon-anim = { path = "../xenon-anim" }
 # intake 002 (docs/decisions/dep-intake-002-sha2.md): already pinned for
 # xenon-model's ObjectId derivation; reused directly here (not just
 # transitively) so fonts.rs's own test can independently recompute the

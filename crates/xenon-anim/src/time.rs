@@ -1,0 +1,231 @@
+//! AC-REQ-11 time normalization.
+//!
+//! ECMA-376's `ST_TLTime`-shaped clock values (`p:cTn@dur`, `p:cond@delay`)
+//! are already authored as a plain millisecond integer, or the literal
+//! string `"indefinite"` — there is no unit *scaling* to do here (unlike
+//! `p:cTn@repeatCount`, a distinct thousandths-of-a-repeat integer handled
+//! by [`RepeatCount`] below). What AC-REQ-11 actually asks for: recognize
+//! `"indefinite"`; clamp a negative value to 0 with a diagnostic; clamp a
+//! value beyond 24h (86,400,000 ms — the same ceiling the IR schema table
+//! puts on `duration_ms`) with a diagnostic; and treat anything that
+//! parses as neither `"indefinite"` nor an integer as raw-preserved, per
+//! the v1.9 node-mapping table's own "delays/conditions" row ("clock
+//! values parsed to ms integers; unparseable = raw + diagnostic").
+
+use crate::diag::Diagnostic;
+
+/// AC-REQ-11's own stated ceiling: "clock values beyond 24h clamp".
+pub const MAX_CLOCK_MS: u32 = 86_400_000;
+
+/// One normalized clock value: a concrete millisecond count, or
+/// PowerPoint's `"indefinite"` sentinel — kept as its own variant, never
+/// folded into a numeric sentinel (v1.9 node-mapping table: `dur:
+/// "indefinite"` … "string form, never a sentinel number").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClockValue {
+    /// A concrete duration/delay, already clamped into `0..=MAX_CLOCK_MS`.
+    Ms(u32),
+    /// The `"indefinite"` sentinel.
+    Indefinite,
+    /// Present but neither `"indefinite"` nor a parseable integer — kept
+    /// verbatim (the diagnostic itself is pushed by this module; this
+    /// variant only carries the raw text forward for the caller).
+    Raw(String),
+}
+
+/// Parse one `ST_TLTime`-shaped clock-value attribute (`dur` or `delay`),
+/// already in milliseconds. `context` names the attribute for diagnostic
+/// text (e.g. `"p:cTn@dur"`, `"p:cond@delay"`) — never round-tripped into
+/// any IR field, purely a human-readable detail.
+pub fn parse_clock_value_ms(raw: &str, context: &str, diags: &mut Vec<Diagnostic>) -> ClockValue {
+    if raw == "indefinite" {
+        return ClockValue::Indefinite;
+    }
+    match raw.parse::<i64>() {
+        Ok(n) if n < 0 => {
+            diags.push(Diagnostic::InvalidValue {
+                detail: format!("{context}: negative clock value {n} clamped to 0 (AC-REQ-11)"),
+            });
+            ClockValue::Ms(0)
+        }
+        Ok(n) if n > i64::from(MAX_CLOCK_MS) => {
+            diags.push(Diagnostic::InvalidValue {
+                detail: format!(
+                    "{context}: clock value {n}ms beyond the 24h ceiling, clamped to \
+                     {MAX_CLOCK_MS}ms (AC-REQ-11)"
+                ),
+            });
+            ClockValue::Ms(MAX_CLOCK_MS)
+        }
+        // n is in [0, MAX_CLOCK_MS] here (both branches above are
+        // exhaustive over the excluded ranges), so this always fits u32.
+        Ok(n) => ClockValue::Ms(u32::try_from(n).unwrap_or(MAX_CLOCK_MS)),
+        Err(_) => {
+            diags.push(Diagnostic::UnparseableClockValue {
+                context: context.to_string(),
+                raw: raw.to_string(),
+            });
+            ClockValue::Raw(raw.to_string())
+        }
+    }
+}
+
+/// One normalized `p:cTn@repeatCount`: already authored in thousandths of
+/// a repeat (ECMA `ST_TLTimeNodeRepeatCount`, e.g. `"200000"` means 200
+/// repeats — a distinct unit convention from [`ClockValue`]'s plain
+/// milliseconds), or `"indefinite"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepeatCount {
+    /// The authored integer, verbatim (thousandths of a repeat).
+    CountX1000(u32),
+    /// The `"indefinite"` sentinel.
+    Indefinite,
+    /// Present but neither `"indefinite"` nor a parseable non-negative
+    /// integer — kept verbatim.
+    Raw(String),
+}
+
+/// Parse one `p:cTn@repeatCount` value.
+pub fn parse_repeat_count(raw: &str, diags: &mut Vec<Diagnostic>) -> RepeatCount {
+    if raw == "indefinite" {
+        return RepeatCount::Indefinite;
+    }
+    match raw.parse::<u32>() {
+        Ok(n) => RepeatCount::CountX1000(n),
+        Err(_) => {
+            diags.push(Diagnostic::UnparseableClockValue {
+                context: "p:cTn@repeatCount".to_string(),
+                raw: raw.to_string(),
+            });
+            RepeatCount::Raw(raw.to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indefinite_dur_has_no_diagnostic() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms("indefinite", "p:cTn@dur", &mut diags),
+            ClockValue::Indefinite
+        );
+        assert!(diags.is_empty(), "indefinite is not an anomaly: {diags:?}");
+    }
+
+    /// Real value observed in `Test_Examples/pptx/poi_keyframes.pptx`'s
+    /// own `p:animEffect/p:cBhvr/p:cTn@dur="3000"`.
+    #[test]
+    fn plain_millisecond_value_round_trips_with_no_diagnostic() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms("3000", "p:cTn@dur", &mut diags),
+            ClockValue::Ms(3000)
+        );
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn negative_delay_clamps_to_zero_and_diagnoses() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms("-50", "p:cond@delay", &mut diags),
+            ClockValue::Ms(0)
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(matches!(&diags[0], Diagnostic::InvalidValue { detail } if detail.contains("-50")));
+    }
+
+    #[test]
+    fn value_at_exactly_24h_is_not_clamped() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms("86400000", "p:cTn@dur", &mut diags),
+            ClockValue::Ms(86_400_000)
+        );
+        assert!(diags.is_empty(), "the boundary itself is legal: {diags:?}");
+    }
+
+    #[test]
+    fn value_beyond_24h_clamps_and_diagnoses() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms("100000000", "p:cTn@dur", &mut diags),
+            ClockValue::Ms(86_400_000)
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(
+            matches!(&diags[0], Diagnostic::InvalidValue { detail } if detail.contains("100000000"))
+        );
+    }
+
+    #[test]
+    fn unparseable_value_is_kept_raw_and_diagnosed() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms("PT3S", "p:cond@delay", &mut diags),
+            ClockValue::Raw("PT3S".to_string())
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(matches!(
+            &diags[0],
+            Diagnostic::UnparseableClockValue { context, raw }
+                if context == "p:cond@delay" && raw == "PT3S"
+        ));
+    }
+
+    /// Order/structure check (standing discipline): a pre-existing
+    /// diagnostic must survive untouched, and the new one must be
+    /// *appended* after it, not prepended or replacing it.
+    #[test]
+    fn diagnostic_is_appended_after_any_pre_existing_entries() {
+        let mut diags = vec![Diagnostic::UnsupportedFeature {
+            detail: "pre-existing".to_string(),
+        }];
+        parse_clock_value_ms("-1", "p:cond@delay", &mut diags);
+        assert_eq!(diags.len(), 2);
+        assert!(
+            matches!(&diags[0], Diagnostic::UnsupportedFeature { detail } if detail == "pre-existing")
+        );
+        assert!(matches!(&diags[1], Diagnostic::InvalidValue { .. }));
+    }
+
+    #[test]
+    fn repeat_count_indefinite() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_repeat_count("indefinite", &mut diags),
+            RepeatCount::Indefinite
+        );
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn repeat_count_thousandths_integer() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_repeat_count("200000", &mut diags),
+            RepeatCount::CountX1000(200_000)
+        );
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn repeat_count_unparseable_is_raw_and_diagnosed() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_repeat_count("oops", &mut diags),
+            RepeatCount::Raw("oops".to_string())
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(matches!(
+            &diags[0],
+            Diagnostic::UnparseableClockValue { context, raw }
+                if context == "p:cTn@repeatCount" && raw == "oops"
+        ));
+    }
+}
