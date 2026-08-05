@@ -188,7 +188,10 @@ mod tests {
         let root = tree.root_index();
         let conds = find_children(&tree, root, b"cond");
         assert_eq!(conds.len(), 2, "the p:other sibling must not be counted");
-        assert_eq!(attr(&tree, conds[0], b"delay").as_deref(), Some("indefinite"));
+        assert_eq!(
+            attr(&tree, conds[0], b"delay").as_deref(),
+            Some("indefinite")
+        );
         assert_eq!(attr(&tree, conds[1], b"evt").as_deref(), Some("onBegin"));
     }
 

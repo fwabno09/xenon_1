@@ -271,8 +271,22 @@ fn compile_container(
 
     let mut nav_triggers = Vec::new();
     if matches!(kind, ContainerKind::Seq) {
-        nav_triggers.extend(nav_conds(tree, idx, b"prevCondLst", part_name, shapes, diags));
-        nav_triggers.extend(nav_conds(tree, idx, b"nextCondLst", part_name, shapes, diags));
+        nav_triggers.extend(nav_conds(
+            tree,
+            idx,
+            b"prevCondLst",
+            part_name,
+            shapes,
+            diags,
+        ));
+        nav_triggers.extend(nav_conds(
+            tree,
+            idx,
+            b"nextCondLst",
+            part_name,
+            shapes,
+            diags,
+        ));
     }
 
     TimingContainer {

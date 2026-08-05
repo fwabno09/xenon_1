@@ -332,5 +332,8 @@ fn real_world_lo_sd_narration_slide1_reads_the_multi_condition_or_list() {
     assert_eq!(audio_node.element, "audio");
     assert_eq!(audio_node.ctn.id, Some(7));
     assert_eq!(audio_node.ctn.start_triggers, vec![Trigger::Click]);
-    assert_eq!(audio_node.target, Some(ObjectId::derive_shape(part_name, 6)));
+    assert_eq!(
+        audio_node.target,
+        Some(ObjectId::derive_shape(part_name, 6))
+    );
 }
