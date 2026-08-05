@@ -67,7 +67,7 @@ fn corpus_pptx_path(name: &str) -> PathBuf {
 /// — never enabled in the tests that assert the real engine is
 /// deterministic.
 fn render_hash(pptx_bytes: &[u8], inject_fresh_process_variance: bool) -> (usize, String) {
-    let outcomes = render_all_slides(pptx_bytes, None, false)
+    let outcomes = render_all_slides(pptx_bytes, None, None, false)
         .expect("render_all_slides should open this fixture and enumerate its slides");
     let mut hasher = Sha256::new();
     for outcome in &outcomes {
