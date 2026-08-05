@@ -444,6 +444,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenon-changelog-lint"
+version = "0.1.0"
+
+[[package]]
 name = "xenon-cli"
 version = "0.1.0"
 dependencies = [
