@@ -138,16 +138,16 @@ fn real_world_poi_keyframes_slide1_resolves_target_and_normalizes_triggers() {
     };
     assert_eq!(par3.ctn.id, Some(3));
     // par(id=3)'s own stCondLst is `<p:cond delay="indefinite"/>` (no
-    // evt) -- the click-to-advance encoding.
-    assert_eq!(par3.ctn.start_trigger, Some(Trigger::Click));
+    // evt) -- the click-to-advance encoding -- and only that one cond.
+    assert_eq!(par3.ctn.start_triggers, vec![Trigger::Click]);
 
     let TimingNode::Container(par4) = &par3.children[0] else {
         panic!("expected par(id=4)");
     };
     assert_eq!(par4.ctn.id, Some(4));
     assert_eq!(
-        par4.ctn.start_trigger,
-        Some(Trigger::Auto { delay_ms: 0 }),
+        par4.ctn.start_triggers,
+        vec![Trigger::Auto { delay_ms: 0 }],
         "par(id=4)'s own stCondLst is delay=\"0\" (no evt)"
     );
 
@@ -220,4 +220,117 @@ fn real_world_poi_keyframes_slide2_also_compiles_cleanly() {
         root.is_some(),
         "Test_Examples/README.md: all 28 slides of this file carry a real p:timing block"
     );
+}
+
+/// A second real found file, `Test_Examples/pptx/lo_sd_narration.pptx`
+/// (a LibreOffice Impress export authoring narration audio), whose own
+/// slide1 `p:stCondLst` authors *two* conditions on the same node —
+/// `<p:cond delay="indefinite"/>` then `<p:cond evt="onBegin"><p:tn
+/// val="2"/></p:cond>`, "start on click, OR when node 2 begins". Proves
+/// the multi-condition OR-list read (`node::CommonTimeNode::
+/// start_triggers`) end-to-end against a real file, not just the
+/// hand-assembled fixtures in `node.rs`'s own unit tests — the identical
+/// two-cond shape is repeated verbatim in several `poi_*.pptx` fixtures
+/// too (confirmed by a corpus scan), so this is a real, recurring
+/// authoring pattern, not a one-off.
+#[test]
+fn real_world_lo_sd_narration_slide1_reads_the_multi_condition_or_list() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_narration.pptx") else {
+        return;
+    };
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(&bytes, &opc_limits, &xml_limits).expect("lo_sd_narration.pptx opens");
+
+    let part_name = "/ppt/slides/slide1.xml";
+    let part = package.part(part_name).expect("slide1 part exists");
+    let tree = part.xml(&xml_limits).expect("slide1 parses");
+    let mut lift_diags = Vec::new();
+    let lifted = lift_part(tree, part_name, &mut lift_diags)
+        .expect("no internal lift error")
+        .expect("slide1 is shape-bearing");
+
+    // Sanity anchor, independent of xenon-anim: the narration audio's own
+    // cNvPr id="6" ("Audio 5") must really be present on this slide.
+    assert!(
+        lifted.tree.shapes.iter().any(|s| match s {
+            xenon_model::tree::ShapeNode::Picture(p) => p.cnvpr_id == 6,
+            _ => false,
+        }),
+        "cNvPr id=6 (\"Audio 5\") must really be present on this slide"
+    );
+
+    let mut diags = Vec::new();
+    let root = compile_timing(
+        &lifted.root_unknown,
+        part_name,
+        &lifted.tree,
+        &xml_limits,
+        &mut diags,
+    )
+    .expect("lo_sd_narration.pptx slide1 has a non-empty p:timing tree");
+
+    assert!(
+        diags.is_empty(),
+        "this real fixture's own timing tree is fully within this slice's mapped \
+         subset -- no diagnostics expected: {diags:?}"
+    );
+
+    // tmRoot -> mainSeq -> par(id=3), whose own stCondLst carries the
+    // two-condition OR-list under test.
+    let TimingNode::Container(tm_root) = &root else {
+        panic!("expected tmRoot to be a Container(Par)");
+    };
+    let TimingNode::Container(main_seq) = &tm_root.children[0] else {
+        panic!("expected mainSeq to be a Container(Seq)");
+    };
+    assert_eq!(main_seq.kind, ContainerKind::Seq);
+    assert_eq!(
+        main_seq.nav_triggers,
+        vec![Trigger::NavPrev, Trigger::NavNext],
+        "mainSeq's own onPrev/onNext nav triggers (single-cond lists, unaffected \
+         by the OR-list change)"
+    );
+
+    let TimingNode::Container(par3) = &main_seq.children[0] else {
+        panic!("expected par(id=3)");
+    };
+    assert_eq!(par3.ctn.id, Some(3));
+    assert_eq!(
+        par3.ctn.start_triggers,
+        vec![Trigger::Click, Trigger::NodeBegin { ctn_id: 2 }],
+        "both authored conditions kept, in document order -- not just the first"
+    );
+
+    // Walk down to the p:cmd behavior leaf and confirm its own target
+    // (spTgt spid="6") resolves to the real narration-audio shape.
+    let TimingNode::Container(par4) = &par3.children[0] else {
+        panic!("expected par(id=4)");
+    };
+    let TimingNode::Container(par5) = &par4.children[0] else {
+        panic!("expected par(id=5, afterEffect)");
+    };
+    assert_eq!(par5.ctn.node_type.as_deref(), Some("afterEffect"));
+    let TimingNode::Behavior(cmd_node) = &par5.children[0] else {
+        panic!("expected a p:cmd behavior leaf");
+    };
+    assert_eq!(cmd_node.element, "cmd");
+    assert_eq!(
+        cmd_node.target,
+        Some(ObjectId::derive_shape(part_name, 6)),
+        "p:cmd's own p:spTgt spid=\"6\" must resolve to the real cNvPr id=6 audio shape"
+    );
+
+    // The sibling p:audio media behavior (not nested in mainSeq) also
+    // targets the same shape, and its own single-cond stCondLst
+    // (delay="indefinite") still normalizes correctly alongside the
+    // OR-list change.
+    let TimingNode::Behavior(audio_node) = &tm_root.children[1] else {
+        panic!("expected the second tmRoot child to be the p:audio behavior leaf");
+    };
+    assert_eq!(audio_node.element, "audio");
+    assert_eq!(audio_node.ctn.id, Some(7));
+    assert_eq!(audio_node.ctn.start_triggers, vec![Trigger::Click]);
+    assert_eq!(audio_node.target, Some(ObjectId::derive_shape(part_name, 6)));
 }

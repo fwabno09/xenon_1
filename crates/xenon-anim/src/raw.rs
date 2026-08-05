@@ -91,6 +91,23 @@ pub fn find_child(tree: &RawTree, idx: usize, local: &[u8]) -> Option<usize> {
     })
 }
 
+/// Every direct element child of `idx` whose local name is `local`, in
+/// document order — [`find_child`]'s plural counterpart, for the
+/// condition-list elements (`p:stCondLst`/`p:prevCondLst`/`p:nextCondLst`)
+/// whose own `p:cond` children form an OR-list: OOXML fires the owning
+/// node's start the first time *any* listed condition is satisfied, so
+/// every entry (not just the first) must be read to normalize the list
+/// faithfully (SPEC-08's own "multi-condition OR-lists" scope note).
+#[must_use]
+pub fn find_children(tree: &RawTree, idx: usize, local: &[u8]) -> Vec<usize> {
+    element_children(tree, idx)
+        .into_iter()
+        .filter(|&c| {
+            matches!(&tree.node(c).kind, RawKind::Element { name, .. } if local_name(name) == local)
+        })
+        .collect()
+}
+
 /// `idx`'s own element local name (empty when `idx` isn't an element —
 /// never reached by this module's own callers, which only ever hold
 /// indices [`element_children`]/[`find_child`] already filtered to
@@ -157,6 +174,29 @@ mod tests {
         let root = tree.root_index();
         let first = find_child(&tree, root, b"cTn").expect("found");
         assert_eq!(attr(&tree, first, b"id").as_deref(), Some("1"));
+    }
+
+    /// Structure check: `find_children` must return *all* matches, in
+    /// document order — not just the first ([`find_child`]'s own job) and
+    /// not some other order (e.g. reversed, or sorted).
+    #[test]
+    fn find_children_returns_every_match_in_document_order() {
+        let tree = parse(
+            "<p:stCondLst><p:cond delay=\"indefinite\"/><p:other/>\
+             <p:cond evt=\"onBegin\"/></p:stCondLst>",
+        );
+        let root = tree.root_index();
+        let conds = find_children(&tree, root, b"cond");
+        assert_eq!(conds.len(), 2, "the p:other sibling must not be counted");
+        assert_eq!(attr(&tree, conds[0], b"delay").as_deref(), Some("indefinite"));
+        assert_eq!(attr(&tree, conds[1], b"evt").as_deref(), Some("onBegin"));
+    }
+
+    #[test]
+    fn find_children_is_empty_when_no_child_matches() {
+        let tree = parse("<p:stCondLst><p:other/></p:stCondLst>");
+        let root = tree.root_index();
+        assert_eq!(find_children(&tree, root, b"cond"), Vec::new());
     }
 
     #[test]
