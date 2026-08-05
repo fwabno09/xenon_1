@@ -5,11 +5,22 @@
 #                                     hardening lands with the workspace
 #                                     [lints] ticket (PROGRESS "Next")
 #   (a) DAG lint                    — via cargo test (layer_check.rs, ARCH-REQ-6)
+#   (b) cargo-deny licence/bans/advisories/sources — deny.toml (workspace
+#                                     root) + cargo-deny-action (tool-intake-001,
+#                                     docs/decisions/tool-intake-001-cargo-deny.md);
+#                                     the config has not been validated against a
+#                                     real cargo-deny run anywhere yet (no CI
+#                                     runner has ever executed this file) — see
+#                                     that note's own "Not proven" section. The
+#                                     interim, network-free enforcement of the
+#                                     same allow-list data is a real, currently
+#                                     passing `cargo test`
+#                                     (crates/xenon-core/tests/license_gate.rs).
 #   registry-diff (F7a / DEV-REQ-2) — projections regenerated + byte-diffed
 #   DCO sign-off (DEV-REQ-9)        — tools/check_dco.py, added SPEC-21 slice;
 #                                     see that job's own comment below
-# Deferred until their subjects exist: cargo-deny (no deps yet), feature-matrix
-# (no features yet), cbindgen header golden (no ABI surface yet), grep-lints
+# Deferred until their subjects exist: feature-matrix (no [features] tables
+# yet, ARCH-REQ-15), cbindgen header golden (no ABI surface yet), grep-lints
 # with red fixtures (lint-fixture ticket), fuzz smoke (W2 fuzz targets).
 # (g)'s `#![forbid(unsafe_code)]` presence check is not its own CI step here:
 # the root Cargo.toml's `[workspace.lints.rust] unsafe_code = "forbid"`
@@ -54,6 +65,19 @@ jobs:
         run: cargo build --workspace --locked
       - name: test (includes ARCH-REQ-6 layer check)
         run: cargo test --workspace --locked
+
+  cargo-deny:
+    name: cargo deny check licenses bans advisories sources (ARCH-REQ-9/17b)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # deny.toml (workspace root) is the config; see
+      # docs/decisions/tool-intake-001-cargo-deny.md for the sanctioning
+      # record and this job's own "not yet validated by a real run anywhere"
+      # caveat.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans advisories sources
 
   registry-freshness:
     name: registry projections fresh (F7a / DEV-REQ-2)

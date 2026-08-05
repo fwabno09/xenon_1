@@ -1,0 +1,81 @@
+# deny.toml -- ARCH-REQ-9 / ARCH-REQ-17(b) licence/bans/advisories/sources
+# gate (specs/spec02.tex "CI enforcement rules (exact)", item (b): "cargo
+# deny check licenses bans advisories sources").
+#
+# cargo-deny is a CI-only tool: it is never a compiled/linked dependency of
+# any workspace crate, so it goes through a *tool* intake, not a dependency
+# intake (see docs/decisions/tool-intake-001-cargo-deny.md and docs/
+# dependency-intake.md's own "cargo deny itself is a tool intake" line).
+#
+# The [licenses] allow-list below is the exact set of SPDX licence
+# identifiers appearing anywhere in specs/dependencies-v0.1.toml (every
+# dependency intake round through 008, direct + transitive). It is meant to
+# be a tight allow-list, not permissive-by-default:
+# crates/xenon-core/tests/license_gate.rs cross-checks this file against
+# specs/dependencies-v0.1.toml on every `cargo test --workspace` run, so a
+# future dependency intake that introduces a new licence family must update
+# both files in the same commit or that test (today) / `cargo deny` itself
+# (once the tool is actually installed in CI) fails closed. Legacy
+# slash-separated licence fields some older crates use (e.g. version_check
+# 0.9.5's own "MIT/Apache-2.0", pre-dating the " OR " SPDX convention)
+# parse to the same identifiers already listed here.
+#
+# Known limitation, stated honestly: this file's exact schema has not been
+# validated by an actual `cargo deny check` run in this repository (no
+# cargo-deny binary install has been sanctioned yet -- see the tool-intake
+# note's "Verification" section). It is written from the documented
+# cargo-deny config schema and paired with a real, currently-passing Rust
+# test (license_gate.rs) that enforces the same allow-list/ban-list
+# invariants this file declares, using only the data already in
+# specs/dependencies-v0.1.toml -- no network, no new binary required.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    # F2 amendment (docs/dependency-intake.md): the `image` crate is
+    # deleted from the v0.1 candidate set -- MEDIA-REQ-1/App K B.1 require
+    # that no pixel-decode symbol from it be linkable in engine profiles.
+    # PNG/JPEG decode go through the pinned `png`/`zune-jpeg` crates
+    # directly instead (dep-intake-003-raster.md, dep-intake-008-zune-jpeg.md).
+    { name = "image" },
+]
+skip = [
+    # Recorded, accepted duplication (specs/dependencies-v0.1.toml,
+    # dep-intake-003-raster.md): png -> flate2 floats its own
+    # semver-compatible miniz_oxide range alongside xenon-opc's direct
+    # 0.9.1 pin (dep-intake-001-inflate-xml.md); the two copies never share
+    # state, so this is not a determinism or correctness problem.
+    { name = "miniz_oxide", version = "=0.8.9" },
+]
+
+[advisories]
+version = 2
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
