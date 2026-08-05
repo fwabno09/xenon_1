@@ -11,38 +11,112 @@
 //! here is the shape's true resolved quadrilateral
 //! (`ResolvedShape::device_corners`, from `xenon-layout::scene` —
 //! RN-REQ-16), painted as either that quad's outline or (new:
-//! [`build_scene_with_kinds`]) the ellipse inscribed in that same quad
-//! — the two `prstGeom` presets App K B.9's 187-preset evaluator would
-//! produce exactly (a `rect`/`ellipse` `prstGeom` *is* its bounding box
-//! / inscribed ellipse, no further path math needed, other than
-//! honoring rotation/flip for both), picked out as a deliberately tiny,
-//! honest first slice of that future ticket rather than claiming any of
-//! the other 185 presets. `build_scene` (no kinds) still renders
-//! everything as a rectangle, unchanged, for callers with no shape-kind
-//! data to supply.
+//! [`build_scene_with_kinds`]) one of a small, honestly-scoped set of
+//! [`PathKind`]s inscribed in that same quad. Two tiers, by confidence:
+//! (1) `rect`/`ellipse` are exact by construction (a `rect`/`ellipse`
+//! `prstGeom` *is* its bounding box / inscribed ellipse, no adjustable
+//! guide involved at all); (2) `diamond`/`rtTriangle`/`triangle` (plus
+//! the `flowChart*` presets that reuse one of these five geometries
+//! verbatim — see [`PathKind`]'s own doc comment) are straight-edge
+//! polygons picked specifically because ECMA-376's own preset-geometry
+//! definitions give them *no* adjustable `avLst` guide (`diamond`/
+//! `rtTriangle`) or an unambiguous, universally-recognized default
+//! appearance (`triangle`'s apex-centered default) — i.e. this slice
+//! never had to guess at an adjustable numeric default it couldn't
+//! verify against a primary source in this offline environment. App K
+//! B.9's full 187-preset guide-formula evaluator (the ticket this slice
+//! is a deliberately small, honest opening corner of) is still not
+//! implemented; every preset outside this five-name set (`custGeom`
+//! included) still renders as [`PathKind::Rect`] — its bounding box, an
+//! honest under-approximation, never a fabricated outline. `build_scene`
+//! (no kinds) still renders everything as a rectangle, unchanged, for
+//! callers with no shape-kind data to supply.
 
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 /// Which `prstGeom` this slice can tell apart and paint distinctly (App
-/// K B.9's 187-preset table, this slice's tiny opening corner: `rect`
-/// and `ellipse` are exactly their bounding box / inscribed ellipse,
-/// with no path math beyond what geometry resolution already produces).
-/// Every other preset (and `custGeom`) renders as [`PathKind::Rect`] —
-/// its bounding box, same as before this ticket — not a wrong shape, an
-/// honest under-approximation recorded here rather than silently
-/// invented.
+/// K B.9's 187-preset table, this slice's still-tiny opening corner —
+/// see the module docs' two-tier honesty note for exactly why these five
+/// preset names and no others). Every other preset (and `custGeom`)
+/// renders as [`PathKind::Rect`] — its bounding box, same as before this
+/// ticket — not a wrong shape, an honest under-approximation recorded
+/// here rather than silently invented.
+///
+/// The three straight-edge variants ([`Self::Diamond`], [`Self::
+/// RightTriangle`], [`Self::Triangle`]) share one representation: each
+/// is a small closed polygon in the same centered `[-1,1]^2` local frame
+/// `crate::backend`'s `quad_ellipse_transform` already established for
+/// the inscribed-ellipse case — `(-1,-1)`/`(1,-1)`/`(-1,1)` map to the
+/// shape's own true `quad_px` corners `[TL, TR, BL]` (`BR` implied by
+/// affine-ness), so a straight edge between two local points stays a
+/// straight edge after mapping onto a rotated/flipped shape (an affine
+/// map sends lines to lines exactly — no curve-fitting concern the way
+/// [`Self::Ellipse`]'s Bezier approximation has, though that one is
+/// *also* exact for the reason its own module documents). See
+/// [`Self::polygon_points`] for the actual per-kind vertex lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PathKind {
     /// The shape's true (possibly rotated/flipped) quadrilateral itself
-    /// (also every unrecognized/unimplemented preset's fallback).
+    /// (also every unrecognized/unimplemented preset's fallback,
+    /// including `flowChartProcess`, which ECMA-376 defines as literally
+    /// this same plain-rectangle path — already correct via this
+    /// fallback, so it earns no dedicated variant).
     #[default]
     Rect,
     /// The ellipse inscribed in the shape's true quadrilateral (`prstGeom
-    /// prst="ellipse"`) — a true rotated ellipse when the shape (or an
-    /// ancestor group) is rotated/flipped, not the ellipse inscribed in
-    /// its unrotated bounding box.
+    /// prst="ellipse"`, or `"flowChartConnector"`, which ECMA-376 defines
+    /// as the identical inscribed-circle path) — a true rotated ellipse
+    /// when the shape (or an ancestor group) is rotated/flipped, not the
+    /// ellipse inscribed in its unrotated bounding box.
     Ellipse,
+    /// The rhombus connecting the four edge midpoints of the shape's true
+    /// quadrilateral (`prstGeom prst="diamond"`, or `"flowChartDecision"`,
+    /// which ECMA-376 defines as the identical path) — no adjustable
+    /// `avLst` guide exists for this preset, so there is no default value
+    /// to get wrong.
+    Diamond,
+    /// The right triangle with its right angle at the quad's own
+    /// bottom-left corner (`prstGeom prst="rtTriangle"`: vertices
+    /// top-left, bottom-left, bottom-right) — like [`Self::Diamond`], no
+    /// adjustable `avLst` guide exists for this preset.
+    RightTriangle,
+    /// The isosceles triangle with its apex at the quad's own top-center
+    /// and its base spanning the full bottom edge (`prstGeom
+    /// prst="triangle"`, the default `adj=50000` — apex horizontally
+    /// centered — appearance; PowerPoint's own default "Triangle"
+    /// AutoShape). This preset *does* carry an adjustable guide (the
+    /// apex's horizontal position), unlike [`Self::Diamond`]/[`Self::
+    /// RightTriangle`], but the default is unambiguous and universally
+    /// recognized, so this slice paints exactly that default rather than
+    /// leaving `triangle` unrecognized — a non-default `adj` (not
+    /// resolved anywhere in this engine yet) still renders as this
+    /// default apex position, not a fabricated non-default one.
+    Triangle,
+}
+
+impl PathKind {
+    /// This kind's straight-edge polygon vertices, in the shared centered
+    /// `[-1,1]^2` local frame this type's own doc comment describes —
+    /// `None` for [`Self::Rect`]/[`Self::Ellipse`], which paint via their
+    /// own dedicated (non-polygon) backend methods instead. Each returned
+    /// slice traces a simple (non-self-intersecting) polygon in one
+    /// consistent winding order — required for `crate::backend`'s
+    /// nonzero-winding fill rule to paint the polygon's true interior
+    /// rather than a self-overlapping "bowtie".
+    #[must_use]
+    pub fn polygon_points(self) -> Option<&'static [(f32, f32)]> {
+        match self {
+            PathKind::Rect | PathKind::Ellipse => None,
+            // Top, right, bottom, left edge midpoints, in that order.
+            PathKind::Diamond => Some(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
+            // Top-left, bottom-left, bottom-right — right angle at
+            // bottom-left.
+            PathKind::RightTriangle => Some(&[(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]),
+            // Apex top-center, then bottom-right, then bottom-left.
+            PathKind::Triangle => Some(&[(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]),
+        }
+    }
 }
 
 /// One retained-scene node (SPEC-05 §3's table, `Group`/`Path` only).
@@ -338,6 +412,79 @@ mod tests {
             })
             .collect();
         assert_eq!(got, vec![PathKind::Ellipse, PathKind::Rect]);
+    }
+
+    /// STRUCTURE/ORDER, not just presence (this project's own standing
+    /// test-coverage discipline): four shapes, four *distinct* non-default
+    /// kinds plus one default, assigned out of document order in the
+    /// `kinds` table -- a bug that collapsed every match onto the first
+    /// (or last) `kinds` entry, or that lost the per-shape association
+    /// entirely, would still pass a test that only checked "some shape got
+    /// some non-Rect kind"; this one pins each shape's own specific kind
+    /// at its own document position.
+    #[test]
+    fn build_scene_with_kinds_distinguishes_every_new_kind_independently() {
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![
+                shape("a#1", (0, 0), (100, 100)),
+                shape("a#2", (200, 200), (100, 100)),
+                shape("a#3", (400, 400), (100, 100)),
+                shape("a#4", (600, 600), (100, 100)),
+            ],
+            notes: vec![],
+        };
+        // Deliberately not in document order, and deliberately omitting
+        // "a#3" (which must default to Rect).
+        let kinds = [
+            (ObjectId::from_key("a#4"), PathKind::Triangle),
+            (ObjectId::from_key("a#1"), PathKind::Diamond),
+            (ObjectId::from_key("a#2"), PathKind::RightTriangle),
+        ];
+        let scene = build_scene_with_kinds(&resolved, &kinds);
+        let order = paint_order(&scene);
+        let got: Vec<PathKind> = order
+            .iter()
+            .map(|n| match n {
+                SceneNode::Path { kind, .. } => *kind,
+                SceneNode::Group { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                PathKind::Diamond,
+                PathKind::RightTriangle,
+                PathKind::Rect,
+                PathKind::Triangle,
+            ],
+            "each shape must keep its own document position and its own \
+             specific kind, not the first/last kinds-table entry applied \
+             to everyone"
+        );
+    }
+
+    /// `polygon_points` STRUCTURE, not just "returns `Some`": every vertex
+    /// must be exact, in the documented order, and Rect/Ellipse must stay
+    /// `None` (they paint via dedicated non-polygon backend methods, not
+    /// this generic path).
+    #[test]
+    fn polygon_points_returns_the_exact_documented_vertices_for_each_kind() {
+        assert_eq!(PathKind::Rect.polygon_points(), None);
+        assert_eq!(PathKind::Ellipse.polygon_points(), None);
+        assert_eq!(
+            PathKind::Diamond.polygon_points(),
+            Some([(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)].as_slice())
+        );
+        assert_eq!(
+            PathKind::RightTriangle.polygon_points(),
+            Some([(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].as_slice())
+        );
+        assert_eq!(
+            PathKind::Triangle.polygon_points(),
+            Some([(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].as_slice())
+        );
     }
 
     /// RN-REQ-16: a rotated shape's `quad_px` must be the true (slanted)
