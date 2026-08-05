@@ -444,6 +444,9 @@ dependencies = [
 [[package]]
 name = "xenon-ffi"
 version = "0.1.0"
+dependencies = [
+ "xenon-core",
+]
 
 [[package]]
 name = "xenon-layout"

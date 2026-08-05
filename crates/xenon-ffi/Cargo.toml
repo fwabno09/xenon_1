@@ -7,5 +7,14 @@ publish.workspace = true
 
 # TODO(W2, SPEC-07): crate-type = ["staticlib", "cdylib"] once symbols exist.
 
+[dependencies]
+# ARCH-REQ-1 edge set (crates/xenon-core/tests/layer_check.rs): xenon-ffi
+# may depend on xenon-core only, never on xenon-model/xenon-opc/xenon-xml
+# directly -- the real Engine/error-catalog composition lives in
+# xenon-core (module M6's "one core"; see xenon_core::engine's own doc
+# comment for why). This crate re-exports that facade until the 14-symbol
+# C ABI itself (unsafe slot registry + buffer handoff) has its own ticket.
+xenon-core = { path = "../xenon-core" }
+
 [lints]
 workspace = true

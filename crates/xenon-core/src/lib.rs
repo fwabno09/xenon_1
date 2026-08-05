@@ -14,8 +14,22 @@
 //! this iteration's vertical slice, not SPEC-07's real public API
 //! (handles, transactions, the frozen error catalog, `xn_render_png`'s
 //! FFI shape) — that is its own future ticket.
+//!
+//! **First slice of that future ticket, this run**: [`error`] is the
+//! single frozen-catalog cross-boundary mapping site (API-REQ-25/27) that
+//! `xenon_opc::container::ContainerError`'s and `xenon_model::package::
+//! PackageError`'s own doc comments already point to; [`engine`] is the
+//! start of the real `Engine` facade (`Engine::open`/`Engine::
+//! slide_count` only so far — every other method in SPEC-07's "Rust
+//! surface listing" section remains unimplemented). Per `crates/xenon-
+//! core/tests/layer_check.rs`'s ARCH-REQ-1 edges, `xenon-ffi`/`xenon-
+//! wasm`/`xenon-cli` may only depend on this crate, never on `xenon-
+//! model`/`xenon-opc` directly, so the real `Engine` has to live here
+//! (module M6's "one core"), not in any binding crate.
 #![forbid(unsafe_code)]
 
+pub mod engine;
+pub mod error;
 pub mod fonts;
 pub mod image;
 pub mod presentation;
