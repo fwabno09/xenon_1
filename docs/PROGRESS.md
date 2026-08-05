@@ -4,6 +4,55 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Ninety-third run**: item 7 of the user's own "work on 4-10, your own
+  recommendation for each" list — UAX #9 Rule L2 BiDi visual reordering
+  (SPEC-04 LR-A3 step 5's "BiDi reorder per line" clause) — landed via a
+  background Workflow (implement + 2 independent reviewers), then
+  personally reviewed rather than committed as-is. Both reviewers
+  independently confirmed the core primitive
+  (`xenon_layout::fill::visual_order`, delegating to the pinned
+  `unicode-bidi 0.3.18`'s own `BidiInfo::reorder_visual`) against direct
+  execution and hand-derived adversarial cases, all-LTR byte-identical
+  regression (a `git worktree`-isolated pre/post render hash comparison),
+  and no scope creep into `shape()`'s still-hardcoded LTR glyph
+  direction. One reviewer also found a real, execution-confirmed gap:
+  `visual_line_token_runs` coalesced adjacent same-level tokens into one
+  opaque atom *before* calling `visual_order`, which its own doc comment
+  claimed was "provably invariant to granularity" — false whenever 2+
+  logically-adjacent tokens share a non-zero level (the common shape of
+  any multi-word RTL phrase), since a pre-merged atom can never be
+  internally reversed even when the real per-token algorithm requires it.
+  Independently re-confirmed by reading the code directly (not just
+  trusting the review) and by a second angle: `visual_order(&[1,1,1]) ==
+  [2,1,0]` was already a directly-pinned test, yet the pre-existing
+  tiling test using the identical `[1,1,1]` input via
+  `visual_line_token_runs` couldn't have caught the discrepancy, since it
+  only checks set-coverage, not order — the same "test doesn't actually
+  discriminate" blind spot this session has now caught three separate
+  times. **Fix**: `visual_line_token_runs` now reorders at per-token
+  granularity first (never pre-merged), then coalesces the *output*
+  permutation into paint ranges only where consecutive visual positions
+  are also consecutive token indices sharing one level — grouping after
+  the correct order is fixed, never before. Proven red (reverted the fix
+  via `Edit`, reran, got the exact predicted un-split range) then green,
+  with two new tests: a hand-built `[0,1,1,0]` case and a real-pipeline
+  two-adjacent-Hebrew-word fixture (`segment_text`/`measure_segmentation`,
+  not synthetic levels) pinning `"Hello עולםשלום  world"` — עולם/שלום
+  correctly swapping relative to *each other*, not just moving as an
+  untouched pair. A second, narrower reviewer finding (marked PLAUSIBLE,
+  not confirmed by render) — `justify_line`'s trailing-whitespace
+  exclusion assumes `entries` is in document order, no longer true for a
+  BiDi-reordered justified line — was investigated and left
+  **deliberately unfixed, named plainly**: a correct fix needs either
+  paragraph base-reading-direction semantics (not modeled anywhere in
+  this codebase) or threading logical-order metadata through
+  `GlyphRunPaint` (a wider structural change), both real separate
+  undertakings riskier to rush than to disclose — doc-commented in place
+  on `justify_line` and `visual_line_token_runs`, with a new test pinning
+  the current (imperfect but fully deterministic, REL-REQ-5-safe) array-
+  order behavior so a future change makes a conscious decision instead of
+  silently drifting further. `cargo test --workspace`/`clippy --workspace
+  --all-targets -- -D warnings`/`fmt` all clean.
 - **Ninety-second run**: the user's own "make sure our software can read
   all of the files" request, discharged via a new parallel smoke-test
   harness (`crates/xenon-core/examples/zz_corpus_smoke.rs`, throwaway,
@@ -4797,6 +4846,133 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-05 ninety-third run — UAX #9 Rule L2 BiDi
+## visual reordering landed via background Workflow, personally reviewed,
+## fixed, and re-verified before committing)
+- Item 7 of the user's own "work on 4-10, your own recommendation for
+  each" directive: BiDi visual reordering per line, SPEC-04 LR-A3 step
+  5's "BiDi reorder per line" clause. Landed by a background Workflow
+  (`xenon-bidi-visual-reorder`, implement phase + 2 independent review
+  agents) while other work continued in parallel per the user's own
+  "work faster" instruction; read the FULL workflow output (not the
+  truncated preview) before touching anything, per this session's own
+  standing discipline.
+- **What the workflow built**: `xenon_layout::fill::visual_order(levels:
+  &[u8]) -> Vec<usize>` (delegates to the pinned `unicode-bidi = "0.3.18"`
+  dependency's own `BidiInfo::reorder_visual`, confirmed by reading its
+  real source, not assumed from prose) and (originally)
+  `visual_line_token_runs` wiring it into `FilledLine`-shaped token
+  ranges; `xenon_core::render`'s `wrap_single_run_paragraph`/
+  `wrap_multi_run_paragraph` call it per line before reshaping. 16 tests,
+  a real-corpus scan (exactly one Hebrew-bearing fixture,
+  `lo_oox_tdf125085_WordArtFontTheme.pptx`, single-level per paragraph —
+  not mixed-direction, so a synthetic "Hello שלום 123 world" fixture was
+  also built and rendered through the real CLI, confirming "123" visually
+  pulls before the Hebrew tofu boxes it followed in logical order).
+- **Both reviewers independently confirmed**, via direct execution (not
+  trust): the `visual_order` primitive itself against 7+ adversarial
+  level vectors each, hand-derived and cross-checked against a from-
+  scratch reference implementation; all-15-pre-existing-LTR-tests byte-
+  identical (one reviewer used a `git worktree`-isolated pre/post render
+  hash comparison — genuinely independent build, not just a passing test
+  suite); zero scope creep into `xenon_layout::shape::RustybuzzShaper::
+  shape`'s still-hardcoded `Direction::LeftToRight`; honest doc comments
+  throughout (L1/L3/L4 and intra-token shaping named as deferred, not
+  silently dropped).
+- **A real, execution-confirmed gap one reviewer found (Finding 1,
+  primary)**: `visual_line_token_runs` coalesced *adjacent same-level*
+  tokens into one opaque atom **before** calling `visual_order`, and its
+  own doc comment claimed this was "provably invariant to which
+  granularity is fed in" — demonstrably false whenever 2+ logically-
+  adjacent tokens share one non-zero level, exactly the shape of any
+  real multi-word RTL phrase (segmentation tokenizes at word/space
+  boundaries regardless of script, so this is not a corner case). A
+  pre-merged atom can never have its own internal token order reversed,
+  even when the true per-token UAX #9 L2 pass requires it — whether a
+  same-level run's *own* internal order ends up reversed depends on how
+  many enclosing higher-or-equal-threshold reversal passes contain it, a
+  property of its surroundings the merge-first approach discards before
+  the algorithm ever sees it. Confirmed independently, not just trusted:
+  reading the code directly, and by a second angle entirely — this
+  crate's own already-pinned `visual_order(&[1,1,1]) == vec![2,1,0]`
+  test proves 3 separate level-1 atoms reverse, yet the pre-existing
+  *tiling* test using the identical `[1,1,1]` input via
+  `visual_line_token_runs` could never have caught the gap, since tiling
+  only checks set-coverage, not order — the third time this session a
+  test that doesn't actually discriminate correct from buggy behavior
+  has been caught this way (see the a:xfrm and run-text-write findings
+  from earlier runs).
+- **Fix**: `visual_line_token_runs` (`crates/xenon-layout/src/fill.rs`)
+  now calls `visual_order` once at per-token granularity (one entry per
+  token in the line, never pre-merged), then walks the returned
+  permutation and coalesces a returned range only where consecutive
+  *visual* positions are also consecutive *token indices* sharing one
+  level — grouping happens strictly after the correct order is already
+  established, purely so a caller gets fewer/larger byte-contiguous
+  spans to shape, never to decide order. `visual_order`'s own doc comment
+  corrected too (the false "provably invariant to granularity" claim
+  removed and replaced with why pre-merging is unsound in general).
+  Proven red first: temporarily reverted just the fix (via `Edit`, not
+  `git stash`, to stay clear of other concurrent instances' own stash-
+  sensitive state), reran the new tests, got exactly the predicted un-
+  split `1..3` range both times; restored and reran green.
+- **Two new regression tests added**:
+  `visual_line_token_runs_reorders_two_adjacent_same_level_tokens_the_merge_first_version_would_have_missed`
+  (hand-built `[0,1,1,0]` tokens, pins the `[0,2,1,3]` swap at the
+  `visual_line_token_runs` level, not just `visual_order`) and
+  `visual_line_token_runs_reorders_two_adjacent_rtl_words_not_just_one`
+  (real `segment_text`/`measure_segmentation` pipeline, "Hello שלום עולם
+  world" — discovered by direct execution, not guessed, that this
+  resolves to 5 tokens `[0,1,1,0,0]` not the 4 first assumed; pins the
+  real fix output `"Hello עולםשלום  world"`, עולם and שלום correctly
+  swapping relative to *each other*, while the trailing space+"world"
+  legitimately still merge into one paint range since they are genuinely
+  adjacent both logically and visually at the same level).
+- **A second, narrower reviewer finding (Finding 2, marked PLAUSIBLE, not
+  confirmed by an actual render)**: `justify_line`'s (`crates/xenon-core/
+  src/render.rs`) trailing-whitespace-exclusion scan assumes its
+  `entries` slice is in document order when finding the line's "last
+  non-space glyph" via `rposition` — true for every caller until
+  `visual_line_token_runs` landed, but a BiDi-reordered justified line's
+  own `entries` are now in *visual* order, so the logically-last token
+  can sit at a non-final array position. **Investigated and left
+  deliberately unfixed**: a correct fix needs either the paragraph's own
+  base reading direction (not modeled anywhere in this codebase — every
+  paragraph is currently treated as base-LTR regardless of any authored
+  `rtl` attribute) or threading each entry's own logical/token-order
+  position through `GlyphRunPaint` so `justify_line` can locate "last"
+  independent of array order (a wider structural change touching a
+  central, widely-consumed type) — both real, separate undertakings,
+  judged riskier to rush within this pass than to name plainly, same
+  "honest rescoping over a risky quick patch" posture as items 6 and 9's
+  own scope decisions. Doc-commented in place on both `justify_line` and
+  `visual_line_token_runs` (cross-referencing each other); new test
+  `justify_line_trailing_exclusion_follows_array_order_not_logical_order_a_known_gap`
+  pins the *current* (imperfect but fully deterministic, REL-REQ-5-safe
+  — never panics, `justify_deltas`' exact-sum invariant still holds)
+  array-order behavior, so a future change to this function makes a
+  conscious decision instead of silently drifting further. Reachable
+  only when a line both justifies AND wraps AND carries a specific tail-
+  nesting shape — narrow, structurally identified, not yet observed in
+  any real corpus file.
+- **Verification**: `cargo test -p xenon-layout --lib fill::` (33/33,
+  including all 4 pre-existing `visual_order`/`visual_line_token_runs`
+  tests unchanged); `cargo test -p xenon-core --lib justify_line` (7/7);
+  `cargo test --workspace` (every crate green); `cargo clippy --workspace
+  --all-targets -- -D warnings` (one real lint on the new fast-path's
+  `vec![single_range]` literal — `clippy::single_range_in_vec_init` —
+  correctly flagging code that looks like a possible mistake; explicitly
+  `#[allow]`'d with a one-line reason, since the suggested `.collect()`
+  fix would silently change the return type's meaning); `cargo fmt`
+  clean (three targeted `Edit`-only formatting fixes to my own two files,
+  never a broad `cargo fmt` write, since two other files in the same
+  packages — `xenon-core/tests/edit_e2e.rs`,
+  `xenon-model/{src/lib.rs,tests/edit.rs}` — belong to other concurrent
+  instances' own in-flight work).
+- Files: `crates/xenon-layout/src/fill.rs`, `crates/xenon-layout/src/
+  bidi.rs` (doc-comment only), `crates/xenon-core/src/render.rs`,
+  `crates/xenon-core/tests/render_e2e.rs`.
 
 ## Done (this iteration, 2026-08-05 ninety-second run — real-world corpus
 ## read/render verification across all 236 Test_Examples/ files; found and

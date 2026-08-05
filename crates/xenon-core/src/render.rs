@@ -6,7 +6,9 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
-use xenon_layout::fill::{greedy_fill_lines, justify_deltas, measure_segmentation};
+use xenon_layout::fill::{
+    greedy_fill_lines, justify_deltas, measure_segmentation, visual_line_token_runs,
+};
 use xenon_layout::math::round_emu;
 use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene};
 use xenon_layout::segment::segment_text;
@@ -933,6 +935,20 @@ fn resolve_run_style(
 /// pre-wrapping single-line path, unchanged; see
 /// [`wrap_single_run_paragraph`]'s own doc comment for the rest of its
 /// own graceful-degradation cases.
+///
+/// **BiDi visual reorder per line, both wrap paths**: both
+/// [`wrap_single_run_paragraph`] and [`wrap_multi_run_paragraph`] now
+/// apply UAX #9 Rule L2 within each line they themselves produce
+/// (`xenon_layout::fill::visual_line_token_runs`) before this function
+/// ever sees their output — from this function's own point of view, a
+/// wrapped line simply may now carry more than one entry even for what
+/// was a single-run paragraph (the two wrap functions' return shapes are
+/// unified by this — see [`wrap_single_run_paragraph`]'s own doc comment).
+/// This function's own `is_last_line`/running-`line_index` bookkeeping is
+/// otherwise unaffected: alignment and `line_index` assignment still
+/// operate on whatever entries one line contains, in whatever order they
+/// arrive, regardless of whether that order is the original document
+/// order or a BiDi-reordered one.
 fn build_glyph_runs(
     text_runs: Vec<ResolvedTextRun>,
     run_styles: &[ResolvedRunStyle],
@@ -1011,19 +1027,26 @@ fn build_glyph_runs(
             let run = text_runs[i].clone();
             match wrap_single_run_paragraph(&run, run_styles, scene) {
                 Some(lines) => {
+                    // Same shape, same loop as the multi-run `Some` arm
+                    // just below: as of this pass, both wrap functions
+                    // return one `Vec` of entries *per line* (a BiDi-
+                    // reordered line may need more than one), not one
+                    // bare entry per line — see `wrap_single_run_
+                    // paragraph`'s own doc comment for why.
                     let last_idx = lines.len() - 1;
-                    for (idx, (id, glyph_run)) in lines.into_iter().enumerate() {
-                        let mut single = vec![(id, glyph_run)];
+                    for (idx, mut line_entries) in lines.into_iter().enumerate() {
                         apply_paragraph_alignment(
-                            &mut single,
+                            &mut line_entries,
                             align,
                             shape_width_emu,
                             idx == last_idx,
                         );
-                        let (id, mut glyph_run) = single.remove(0);
-                        glyph_run.line_index = next_line_index;
+                        let line_index = next_line_index;
+                        for (id, mut glyph_run) in line_entries {
+                            glyph_run.line_index = line_index;
+                            out.push((id, glyph_run));
+                        }
                         next_line_index = next_line_index.saturating_add(1);
-                        out.push((id, glyph_run));
                     }
                 }
                 None => {
@@ -1192,6 +1215,29 @@ fn apply_paragraph_alignment(
 /// shape width) does nothing — matches [`justify_deltas`]'s own "nothing
 /// to distribute" contract, never a negative delta squeezing glyphs
 /// together.
+///
+/// **Known, deliberately unresolved gap: the "last non-space glyph" scan
+/// below assumes `entries` is in document order**, true for every caller
+/// until [`visual_line_token_runs`] landed — a BiDi-reordered line's own
+/// `entries` are now in *visual* order, so the logically-last token can
+/// sit at a non-final array position (e.g. merged-group levels `[0, 2,
+/// 1]` visually reorder to `[0, 2, 1]`: the logically-last, level-1 group
+/// lands in the *middle*). This function would then treat the wrong
+/// glyph as "trailing" for exclusion purposes. Not fixed here: a correct
+/// fix needs either the paragraph's own base reading direction (not
+/// modeled anywhere in this codebase yet — every paragraph is currently
+/// treated as base-LTR regardless of any authored `rtl` attribute) or
+/// threading each entry's own logical/token-order position through
+/// [`GlyphRunPaint`] so this function can locate "last" independent of
+/// array order — both real, separate undertakings, not a quick patch, and
+/// riskier to rush than to name plainly. Reachable only when a line both
+/// justifies (`align="justify"`/`justifyLow`/`distribute`/
+/// `thaiDistribute`) *and* wraps *and* carries this specific tail-nesting
+/// shape — narrow, structurally identified, not yet confirmed against an
+/// actual render. Still fully deterministic and REL-REQ-5-safe either
+/// way (never panics, never corrupts the deficit-sums-exactly invariant
+/// [`justify_deltas`] guarantees) — the gap is visual-quality, not
+/// correctness-of-total or stability.
 fn justify_line(entries: &mut [(ObjectId, GlyphRunPaint)], deficit_emu: i64) {
     if deficit_emu <= 0 {
         return;
@@ -1259,6 +1305,51 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
 /// itself only ever produced one line (a degenerate/zero-width box can
 /// still legally do this — see that function's own doc comment).
 ///
+/// **Each returned line is now itself a `Vec` of one or more entries, not
+/// a single `(ObjectId, GlyphRunPaint)`** — the direct consequence of this
+/// function now also applying LR-A3 step 5's "BiDi reorder per line"
+/// clause ([`visual_line_token_runs`], UAX #9 Rule L2) to every line
+/// [`greedy_fill_lines`] itself produced: a line whose own tokens are not
+/// all the same [`xenon_layout::fill::MeasuredToken::level`] (a genuinely
+/// mixed-direction line — e.g. an LTR-dominant paragraph with a short
+/// embedded RTL phrase) now splits into one entry per maximal same-level
+/// run of tokens, reshaped and emitted in VISUAL (left-to-right on-screen)
+/// order rather than logical (authored) order, exactly the same one-
+/// `Vec`-of-entries-per-line shape [`wrap_multi_run_paragraph`] already
+/// returns for its own (style-boundary-driven) reasons — the two
+/// functions' return types are unified by this change, not merely
+/// coincidentally similar. **The overwhelmingly common all-same-level
+/// (pure-LTR) line is unaffected**: [`visual_line_token_runs`] returns
+/// exactly one range — the whole line — for that case, so the single
+/// `reshape_glyphs` call below still runs over the identical `[start,
+/// end)` byte span it always has, producing byte-identical output to
+/// before this reorder step existed (verified directly, not just by
+/// construction — see `xenon-layout`'s own
+/// `visual_line_token_runs_of_an_all_same_level_line_is_the_untouched_whole_line_identity`
+/// test, and this crate's own wrap tests below, none of which changed).
+///
+/// **Deliberately narrower than "every mixed-direction line always
+/// reorders," named plainly**: this reorder only ever runs for a
+/// paragraph that already reaches this function's own [`FilledLine`]
+/// loop — i.e. a paragraph whose *unwrapped* width already exceeds its
+/// shape's resolved width. A paragraph short enough to fit its shape on
+/// one line takes the pre-existing, wholly separate fast path
+/// ([`text_run_to_glyph_run`], driven directly by [`build_glyph_runs`])
+/// unconditionally, even when that one line's own text is itself mixed-
+/// direction — that fast path is untouched by this pass. Also
+/// deliberately unaffected: a reordered RTL token's own *interior* glyph
+/// sequence — [`reshape_glyphs`] below still shapes every substring
+/// (reordered token or not) via [`crate::text`]'s same underlying
+/// `RustybuzzShaper`, whose own `shape()` hardcodes left-to-right
+/// direction regardless of the substring's own resolved BiDi level (see
+/// `xenon_layout::shape`'s own doc comment) — only the ORDER these
+/// already-LTR-shaped entries appear along the line changes, not each
+/// one's own internal shaping. UAX #9 Rule L1 (trailing-whitespace/
+/// segment-separator level reset) and Rules L3/L4 (combining-character
+/// reordering; bracket/paren mirroring) are not attempted either — see
+/// `xenon_layout::fill`'s own module doc comment for the full, equally
+/// plain accounting of what this pass does and does not close.
+///
 /// Each returned entry has `line_index: 0` — the caller
 /// ([`build_glyph_runs`]) always overwrites it with its own running
 /// per-shape counter, so this function's own return value never needs to
@@ -1270,16 +1361,17 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
 /// [`text_run_to_glyph_run`] would have painted for this run had it not
 /// wrapped, same "re-shape for the real selected weight" correctness fix
 /// that function's own doc comment already establishes. If re-shaping any
-/// wrapped line fails (REL-REQ-5, should-never-happen for the bundled,
-/// tested Carlito weights — never true in practice), the whole attempt is
-/// discarded (`None`), falling back to the caller's own single-line path,
-/// which itself degrades the identical way on the identical failure —
-/// never a partially-wrapped paragraph missing lines.
+/// wrapped line (or, now, any one of a reordered line's own several
+/// level-run entries) fails (REL-REQ-5, should-never-happen for the
+/// bundled, tested Carlito weights — never true in practice), the whole
+/// attempt is discarded (`None`), falling back to the caller's own
+/// single-line path, which itself degrades the identical way on the
+/// identical failure — never a partially-wrapped paragraph missing lines.
 fn wrap_single_run_paragraph(
     run: &ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
     scene: &ResolvedScene,
-) -> Option<Vec<(ObjectId, GlyphRunPaint)>> {
+) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
     let shape_width_emu = scene
         .shapes
         .iter()
@@ -1319,25 +1411,29 @@ fn wrap_single_run_paragraph(
 
     let mut out = Vec::with_capacity(lines.len());
     for line in &lines {
-        let start = tokens[line.first].range.start;
-        let end = tokens[line.last].range.end;
-        let glyphs_emu = reshape_glyphs(&run.text[start..end], run.sz_centipt, font_bytes)?;
-        out.push((
-            run.shape_id,
-            GlyphRunPaint {
-                line_index: 0, // overwritten by build_glyph_runs
-                sz_centipt: run.sz_centipt,
-                color: resolved_color_to_rgba8(run.color),
-                bold,
-                italic,
-                font_bytes: Some(font_bytes),
-                underline,
-                strike,
-                baseline_shift_pct1000,
-                line_start_offset_emu: 0,
-                glyphs: glyphs_emu,
-            },
-        ));
+        let mut entries = Vec::new();
+        for token_range in visual_line_token_runs(&tokens, line) {
+            let start = tokens[token_range.start].range.start;
+            let end = tokens[token_range.end - 1].range.end;
+            let glyphs_emu = reshape_glyphs(&run.text[start..end], run.sz_centipt, font_bytes)?;
+            entries.push((
+                run.shape_id,
+                GlyphRunPaint {
+                    line_index: 0, // overwritten by build_glyph_runs
+                    sz_centipt: run.sz_centipt,
+                    color: resolved_color_to_rgba8(run.color),
+                    bold,
+                    italic,
+                    font_bytes: Some(font_bytes),
+                    underline,
+                    strike,
+                    baseline_shift_pct1000,
+                    line_start_offset_emu: 0,
+                    glyphs: glyphs_emu,
+                },
+            ));
+        }
+        out.push(entries);
     }
     Some(out)
 }
@@ -1439,6 +1535,26 @@ fn resolve_run_font(
 /// the single-run case, and paragraph alignment is not resolved anywhere
 /// in this crate yet regardless: every wrapped line, like every unwrapped
 /// one, paints from the shape's own left edge.
+///
+/// **BiDi visual reorder per line, composed with the run-boundary split
+/// above, not replacing it**: each line's own tokens are first grouped by
+/// [`visual_line_token_runs`] into maximal same-[`xenon_layout::fill::
+/// MeasuredToken::level`] byte spans and visited in VISUAL order (UAX #9
+/// Rule L2) — the *outer* loop; each such span is then still split by
+/// *run* boundary exactly as before — the *inner* loop, unchanged, just
+/// now scoped to one level-run's own byte span instead of the whole
+/// line's. A run's own several pieces within one level-run still emit in
+/// logical (document) order relative to each other — only whole level-runs
+/// reorder relative to each other, never the runs inside one. The
+/// all-same-level line (every existing multi-run wrap test's own fixture
+/// text, and the overwhelmingly common real-world case) still degrades to
+/// exactly one level-run spanning the whole line, so the inner loop still
+/// runs over the identical `[line_start, line_end)` span it always has —
+/// byte-identical output to before this reorder step existed. See
+/// [`wrap_single_run_paragraph`]'s own doc comment for the fuller
+/// accounting of this pass's scope (only paragraphs that already wrap;
+/// never a reordered token's own interior shaping; L1/L3/L4 deferred) —
+/// every word of it applies here identically.
 fn wrap_multi_run_paragraph(
     runs: &[ResolvedTextRun],
     run_styles: &[ResolvedRunStyle],
@@ -1485,38 +1601,43 @@ fn wrap_multi_run_paragraph(
 
     let mut out = Vec::with_capacity(lines.len());
     for line in &lines {
-        let line_start = tokens[line.first].range.start;
-        let line_end = tokens[line.last].range.end;
         let mut entries = Vec::new();
-        // Split [line_start, line_end) by *run* boundary, not token
-        // boundary -- a single token may itself straddle two runs (see
-        // this function's own doc comment).
-        for (k, bounds) in run_bounds.iter().enumerate() {
-            let start = line_start.max(bounds.start);
-            let end = line_end.min(bounds.end);
-            if start >= end {
-                continue;
+        // Outer loop: this line's own maximal same-level token spans, in
+        // VISUAL order (see this function's own doc comment). Inner loop,
+        // unchanged from before this pass: split *that* span by run
+        // boundary, not token boundary -- a single token may itself
+        // straddle two runs.
+        for token_range in visual_line_token_runs(&tokens, line) {
+            let seg_start = tokens[token_range.start].range.start;
+            let seg_end = tokens[token_range.end - 1].range.end;
+            for (k, bounds) in run_bounds.iter().enumerate() {
+                let start = seg_start.max(bounds.start);
+                let end = seg_end.min(bounds.end);
+                if start >= end {
+                    continue;
+                }
+                let run = &runs[k];
+                let &(bold, italic, underline, strike, baseline_shift_pct1000, font_bytes, _) =
+                    &resolved[k];
+                let glyphs_emu =
+                    reshape_glyphs(&para_text[start..end], run.sz_centipt, font_bytes)?;
+                entries.push((
+                    run.shape_id,
+                    GlyphRunPaint {
+                        line_index: 0, // overwritten by build_glyph_runs
+                        sz_centipt: run.sz_centipt,
+                        color: resolved_color_to_rgba8(run.color),
+                        bold,
+                        italic,
+                        font_bytes: Some(font_bytes),
+                        underline,
+                        strike,
+                        baseline_shift_pct1000,
+                        line_start_offset_emu: 0,
+                        glyphs: glyphs_emu,
+                    },
+                ));
             }
-            let run = &runs[k];
-            let &(bold, italic, underline, strike, baseline_shift_pct1000, font_bytes, _) =
-                &resolved[k];
-            let glyphs_emu = reshape_glyphs(&para_text[start..end], run.sz_centipt, font_bytes)?;
-            entries.push((
-                run.shape_id,
-                GlyphRunPaint {
-                    line_index: 0, // overwritten by build_glyph_runs
-                    sz_centipt: run.sz_centipt,
-                    color: resolved_color_to_rgba8(run.color),
-                    bold,
-                    italic,
-                    font_bytes: Some(font_bytes),
-                    underline,
-                    strike,
-                    baseline_shift_pct1000,
-                    line_start_offset_emu: 0,
-                    glyphs: glyphs_emu,
-                },
-            ));
         }
         out.push(entries);
     }
@@ -3106,6 +3227,137 @@ mod build_glyph_runs_wrapping_tests {
         );
         assert_eq!(glyph_runs[1].1.line_start_offset_emu, 0);
     }
+
+    /// LR-A3 step 5's "BiDi reorder per line" clause, proven at the
+    /// `build_glyph_runs` level against this crate's own established mixed-
+    /// script/BiDi fixture text, `"Hello שלום 123 world"` (`xenon_layout`'s
+    /// own `segment.rs`/`fill.rs`/`runs.rs` tests already use this exact
+    /// string; its real, already-confirmed per-token levels are `[0, 1, 2,
+    /// 0, 0]` — see `xenon_layout::fill`'s own
+    /// `visual_line_token_runs_reorders_the_hello_shalom_123_world_lines_own_level_runs`
+    /// test for the identical derivation at the `xenon-layout` level).
+    ///
+    /// The chosen `shape_width_emu` forces `greedy_fill_lines` to close
+    /// line 0 right after token 3 (the space following "123", the last
+    /// fitting break) and push "world" alone onto line 1 — independently
+    /// computed here as the sum of each of the four leading tokens' own
+    /// *independently* re-shaped widths (`measure_substring_emu`'s own
+    /// real per-token measurement, not one combined reshape of the whole
+    /// "Hello שלום 123 " span — see `xenon_layout::fill`'s own module doc
+    /// comment for why per-token, independently-reshaped measurement is
+    /// this engine's own accepted cross-token-kerning tradeoff) plus a
+    /// small margin, still short of the full run's own combined width.
+    #[test]
+    fn build_glyph_runs_reorders_an_embedded_rtl_phrase_within_a_wrapped_lines_own_visual_order() {
+        let shape_id = ObjectId::from_key("bidi_reorder#1");
+        let sz_centipt = 1800;
+        let text = "Hello שלום 123 world";
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+
+        let tok = |s: &str| total_advance(&shape_glyphs_emu(s, sz_centipt, CARLITO_REGULAR));
+        let tokens_before_world_emu = tok("Hello ") + tok("שלום ") + tok("123") + tok(" ");
+        let shape_width_emu = tokens_before_world_emu + 10;
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        assert!(
+            full_width_emu > shape_width_emu,
+            "sanity: the whole run (including \"world\") must overflow the \
+             chosen shape width, or this test cannot force exactly the \
+             two-line split it depends on: full={full_width_emu} \
+             shape={shape_width_emu}"
+        );
+
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &scene);
+
+        assert_eq!(
+            glyph_runs.len(),
+            5,
+            "line 0 must split into 4 entries (one per maximal same-level \
+             token run: \"Hello \", \"שלום \", \"123\", \" \") plus line 1's \
+             own single \"world\" entry: {glyph_runs:?}"
+        );
+        assert!(glyph_runs.iter().all(|(id, _)| *id == shape_id));
+        assert_eq!(
+            glyph_runs
+                .iter()
+                .map(|(_, g)| g.line_index)
+                .collect::<Vec<_>>(),
+            vec![0, 0, 0, 0, 1],
+            "the first four entries share line 0, \"world\" alone starts \
+             line 1: {glyph_runs:?}"
+        );
+
+        // The actual claim this test exists to prove: emission ORDER
+        // (== pen-position order, since xenon_raster::render's own paint
+        // loop continues one pen position across every entry sharing a
+        // line_index, left to right through this Vec) is VISUAL order --
+        // "123" (the level-2 digits) now paints *before* "שלום " (the
+        // level-1 Hebrew word it followed in the original authored text)
+        // -- not the original logical/document order "Hello ", "שלום ",
+        // "123", " ".
+        let expected_visual_order = ["Hello ", "123", "שלום ", " ", "world"];
+        for (i, expected_text) in expected_visual_order.iter().enumerate() {
+            let expected_glyphs = shape_glyphs_emu(expected_text, sz_centipt, CARLITO_REGULAR);
+            assert_eq!(
+                glyph_runs[i].1.glyphs, expected_glyphs,
+                "entry {i} must be {expected_text:?} re-shaped -- got a \
+                 different substring or the wrong visual position: \
+                 {glyph_runs:?}"
+            );
+        }
+    }
+
+    /// The direct regression-safety companion to the reorder test above:
+    /// the identical wrap-forcing technique (four independently re-shaped
+    /// leading tokens' summed width plus a small margin), but applied to a
+    /// purely-Latin (all-level-0) paragraph that happens to share the same
+    /// five-token/two-line shape. Every entry's own glyphs must match
+    /// [`build_glyph_runs_wraps_an_overflowing_single_run_paragraph_into_multiple_lines_with_no_content_loss`]'s
+    /// own already-established pre-reorder expectations exactly -- proving
+    /// the BiDi reorder step this pass added is a complete no-op, not just
+    /// "still passes by coincidence," for the pure-LTR case at the exact
+    /// same `build_glyph_runs` call site the reorder test above exercises.
+    #[test]
+    fn build_glyph_runs_leaves_an_all_ltr_lines_own_token_order_completely_unchanged() {
+        let shape_id = ObjectId::from_key("bidi_identity#1");
+        let sz_centipt = 1800;
+        let text = "Hello brave new 123 world";
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+
+        let tok = |s: &str| total_advance(&shape_glyphs_emu(s, sz_centipt, CARLITO_REGULAR));
+        let tokens_before_world_emu = tok("Hello ") + tok("brave ") + tok("new ") + tok("123 ");
+        let shape_width_emu = tokens_before_world_emu + 10;
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        assert!(full_width_emu > shape_width_emu, "sanity");
+
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &scene);
+
+        // An all-level-0 line must stay exactly ONE entry (the fast path
+        // `visual_line_token_runs` takes for a single-range line), not
+        // fragment into one entry per token the way the mixed-BiDi test
+        // above does -- this is the observable, `build_glyph_runs`-level
+        // form of the identity-permutation guarantee
+        // `xenon_layout::fill`'s own
+        // `visual_line_token_runs_of_an_all_same_level_line_is_the_untouched_whole_line_identity`
+        // test already pins at the lower level.
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "an all-LTR line must stay ONE entry, not fragment per token: {glyph_runs:?}"
+        );
+        assert_eq!(
+            glyph_runs[0].1.glyphs,
+            shape_glyphs_emu("Hello brave new 123 ", sz_centipt, CARLITO_REGULAR),
+            "line 0's glyphs must be exactly the untouched, whole-line \
+             reshape -- byte-identical to what this line would have \
+             produced before the BiDi reorder step existed at all"
+        );
+        assert_eq!(
+            glyph_runs[1].1.glyphs,
+            shape_glyphs_emu("world", sz_centipt, CARLITO_REGULAR)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3226,6 +3478,45 @@ mod justify_line_tests {
             "the whole deficit must land on the single interior gap, \
              never on the trailing space"
         );
+    }
+
+    #[test]
+    fn justify_line_trailing_exclusion_follows_array_order_not_logical_order_a_known_gap() {
+        // Pins the KNOWN, plainly-documented gap named in justify_line's
+        // own doc comment: trailing-space exclusion uses ARRAY position,
+        // which for a BiDi-reordered line is visual, not document, order.
+        // This test does not claim the behavior below is visually
+        // correct -- it exists so a future change to this function makes
+        // a conscious decision here rather than silently drifting.
+        //
+        // Simulated shape: logical (authored) order is "A " (a, interior
+        // gap) + "C" (no trailing space of its own) + "B " (b, the
+        // line's genuine trailing space) -- but visual_line_token_runs
+        // reordered the array to [A, B, C] (B's own trailing space now
+        // sits in the *middle* of the array, C now last).
+        let shape_id = ObjectId::from_key("justify_line_reordered#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let (a, b, c) = (900_001, 900_002, 900_003);
+        let mut entries = vec![
+            entry(shape_id, vec![glyph(a, 100), glyph(space_id, 20)]),
+            entry(shape_id, vec![glyph(b, 100), glyph(space_id, 20)]),
+            entry(shape_id, vec![glyph(c, 100)]),
+        ];
+        justify_line(&mut entries, 10);
+        // Current behavior: "c" (array-last) is treated as the line's own
+        // last visible glyph, so BOTH spaces (after "a" and after "b")
+        // are treated as interior gaps and split the deficit -- even
+        // though "b"'s own trailing space is, in logical/document order,
+        // the line's true trailing whitespace and should have been
+        // excluded entirely by LR-REQ-8's own rule.
+        assert_eq!(
+            entries[0].1.glyphs[1].x_advance, 25,
+            "current (imperfect) behavior: the deficit is split across \
+             BOTH spaces, since array order (not logical order) decides \
+             which is 'trailing' -- see justify_line's own doc comment"
+        );
+        assert_eq!(entries[1].1.glyphs[1].x_advance, 25);
     }
 
     #[test]

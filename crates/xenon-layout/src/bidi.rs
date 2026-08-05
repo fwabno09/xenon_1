@@ -15,15 +15,25 @@
 //! direction policy (spec-mandated attribute-or-heuristic choice) and the
 //! byte-range run-splitting on top of the crate's own resolved levels.
 //!
-//! **Not** landed here: L1-L4 (the actual *visual reordering* + the line-
-//! edge trailing-whitespace reset) — LR-A3 step 4 calls that out as its own
-//! later "BiDi reorder per line" step, which needs real line boxes to
-//! reorder within and so cannot run until line-breaking (LR-A3 steps 4-7)
-//! exists. [`itemize_by_bidi_level`]'s own runs are therefore pre-line,
-//! resolution-only — exactly the same "primitive exists, not yet a full
-//! pipeline" scope [`crate::itemize`]'s own doc comment already carries for
-//! script. **Not wired into any render entry point yet** — proven at the
-//! library level only.
+//! **Not landed here**: L1 (the line-edge trailing-whitespace/segment-
+//! separator level reset) and L3/L4 (combining-character reordering;
+//! bracket/paren mirroring). [`itemize_by_bidi_level`]'s own runs remain
+//! pre-line, resolution-only — exactly the same "primitive exists, not
+//! yet a full pipeline" scope [`crate::itemize`]'s own doc comment already
+//! carries for script — and this module itself is still **not wired into
+//! any render entry point** — proven at the library level only.
+//!
+//! **L2 (the actual visual reordering) is landed, elsewhere**: LR-A3 step
+//! 4's own "BiDi reorder per line" step needed real line boxes to reorder
+//! within, which did not exist when this module was first written — it
+//! now does ([`crate::fill::greedy_fill_lines`]'s [`crate::fill::
+//! FilledLine`]), and [`crate::fill::visual_order`]/[`crate::fill::
+//! visual_line_token_runs`] apply UAX #9 Rule L2 to one already-filled
+//! line's own tokens, consuming exactly the per-byte-range `level` this
+//! module resolves (via [`crate::runs::TextRun::level`]/[`crate::fill::
+//! MeasuredToken::level`], carried through unchanged from here). This
+//! module's own job stays the same either way: paragraph-level base-
+//! direction policy and per-byte-range level resolution, not reordering.
 //!
 //! A caller assembling the full LR-A3 step-2 run set still has to
 //! intersect these byte ranges with [`crate::itemize::itemize_by_script`]'s

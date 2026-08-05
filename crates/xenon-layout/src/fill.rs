@@ -39,20 +39,45 @@
 //! only distributes an already-decided deficit across an already-decided
 //! gap count.
 //!
-//! **Still not landed**: BiDi visual reordering per line (LR-A3 step 5's
-//! own "BiDi reorder per line" clause — needs real line boxes, which this
-//! module now provides the token-range half of, but the actual UAX #9
-//! L1-L4 reorder pass itself is untouched); vertical stacking / line-height
-//! (`lnSpc`, App K B.8 — needs real font ascent/descent/lineGap metrics
-//! this module has no access to); step 7 (tab stops). **Not wired into any
-//! render entry point** — same posture every text-pipeline primitive in
-//! this crate has carried so far ([`crate::itemize`], [`crate::bidi`],
+//! **BiDi visual reordering per line, the L1/L2 half**: [`visual_order`]
+//! (UAX #9 Rule L2, delegated to [`unicode_bidi::BidiInfo::reorder_visual`])
+//! and [`visual_line_token_runs`] (the [`FilledLine`]-token-range-shaped
+//! application of it a caller building painted entries actually needs) now
+//! close LR-A3 step 5's own "BiDi reorder per line" clause — the exact gap
+//! this module's own doc comment previously named as still open once real
+//! line boxes existed. **Still not landed, named plainly rather than
+//! silently half-done**: UAX #9 Rule L1 (trailing-whitespace/segment-
+//! separator level reset at a line edge) and Rules L3/L4 (combining-
+//! character reordering; character mirroring for brackets/parens in RTL
+//! text) — none of the three are attempted here. Nor is a reordered RTL
+//! token's own *internal* glyph order corrected: [`visual_order`]/
+//! [`visual_line_token_runs`] only reorder which already-shaped token (or
+//! token group) appears *where* along a line, never re-shape one — an
+//! RTL run's own interior glyph sequence is still whatever
+//! [`crate::shape::RustybuzzShaper::shape`]'s own hardcoded
+//! `rustybuzz::Direction::LeftToRight` produced for it (that module's own
+//! doc comment, and dep-intake-006/007's own follow-up work, name fixing
+//! shape()'s own direction handling as a separate, larger, deliberately
+//! deferred ticket). Vertical stacking / line-height (`lnSpc`, App K B.8 —
+//! needs real font ascent/descent/lineGap metrics this module has no
+//! access to) and step 7 (tab stops) also remain unimplemented. **Not
+//! wired into any render entry point from *this* module's own
+//! perspective** — same posture every text-pipeline primitive in this
+//! crate has carried so far ([`crate::itemize`], [`crate::bidi`],
 //! [`crate::runs`], [`crate::linebreak`], [`crate::segment`] all landed
-//! unwired first too).
+//! unwired first too) — though as of this pass, `xenon_core::render`'s own
+//! `wrap_single_run_paragraph`/`wrap_multi_run_paragraph` *do* call
+//! [`visual_line_token_runs`] directly, for the lines they themselves
+//! already produce (see that crate's own doc comments for the further,
+//! honestly-scoped restriction that only a paragraph which already needs
+//! to wrap goes through that call at all — a paragraph short enough to
+//! fit its shape on one line still takes the pre-existing, unreordered
+//! fast path, unchanged by this pass).
 
 use crate::linebreak::BreakOpportunity;
 use crate::segment::TextSegmentation;
 use std::ops::Range;
+use unicode_bidi::{BidiInfo, Level};
 use unicode_script::Script;
 
 /// One break-delimited span of text, already measured into an EMU advance
@@ -68,12 +93,17 @@ pub struct MeasuredToken {
     pub advance_emu: i64,
     /// The token's own script, carried through from
     /// [`crate::runs::TextRun::script`] unchanged — not consumed by
-    /// [`greedy_fill_lines`] itself, but kept so a future BiDi-reorder-per-
-    /// line pass has it without re-deriving.
+    /// [`greedy_fill_lines`] itself (still kept only for a caller's own
+    /// possible future use; no per-script reordering or shaping decision
+    /// in this crate reads it yet).
     pub script: Script,
     /// The token's own UAX #9 embedding level, carried through from
-    /// [`crate::runs::TextRun::level`] unchanged — same "kept for a future
-    /// pass" reasoning as [`Self::script`].
+    /// [`crate::runs::TextRun::level`] unchanged. Not read by
+    /// [`greedy_fill_lines`] itself (line-*filling* is level-agnostic —
+    /// width is width regardless of direction), but now consumed by
+    /// [`visual_line_token_runs`], this module's own BiDi-reorder-per-line
+    /// application of [`visual_order`] over one already-filled
+    /// [`FilledLine`]'s own token range.
     pub level: u8,
     /// `Some(kind)` when a break opportunity falls at this token's own
     /// trailing edge (this token is a legal place to end a line);
@@ -249,6 +279,187 @@ pub fn greedy_fill_lines(tokens: &[MeasuredToken], max_width_emu: i64) -> Vec<Fi
     }
 
     lines
+}
+
+/// UAX #9 [Rule L2](https://www.unicode.org/reports/tr9/#L2) — quoted
+/// directly: *"From the highest level found in the text to the lowest odd
+/// level on each line, including intermediate levels not actually present
+/// in the text, reverse any contiguous sequence of characters that are at
+/// that level or higher."* Applied here to one line's own already-resolved
+/// embedding `levels`, one entry per reorderable item, in **logical**
+/// (authored/document) order.
+///
+/// `levels` must be one entry per finest-available reorderable atom —
+/// [`visual_line_token_runs`] always calls this with one entry per
+/// [`MeasuredToken`], never pre-merged. **An earlier version of this doc
+/// comment claimed pre-merging adjacent equal-level tokens into one atom
+/// before calling this function was "provably invariant" and safe; it is
+/// not**, and [`visual_line_token_runs`]'s own doc comment now records why
+/// as a correction, the same "flag and fix a wrong initial assumption
+/// rather than silently transcribe it" posture as the `[0,2,2,0]` note
+/// below. In short: whether a maximal same-level run's *own* internal
+/// token order ends up reversed in the final output depends on how many
+/// enclosing higher-or-equal-threshold reversal passes contain it — a
+/// property of its *surroundings*, not of the run in isolation — so
+/// collapsing 2+ tokens into one opaque atom before this function ever
+/// runs forecloses a reversal the real algorithm may require between
+/// them. [`visual_order`]`(&[1, 1, 1])` (three separate same-level atoms)
+/// demonstrably reverses to `[2, 1, 0]` below; a caller that pre-merged
+/// those same three tokens into one atom would get identity instead —
+/// silently wrong, not just conservatively approximate.
+///
+/// Returns `levels.len()` indices, `index_map`, such that
+/// `index_map[visual_position] == logical_index` — [`unicode_bidi::
+/// BidiInfo::reorder_visual`]'s own documented contract, which this
+/// function delegates to entirely (dep-intake-006's already-pinned
+/// `unicode-bidi = "0.3.18"`). That associated function needs nothing but
+/// a bare `&[Level]` slice — no [`BidiInfo`] instance, no paragraph text —
+/// confirmed directly against its real 0.3.18 source (`lib.rs`'s own
+/// `reorder_visual` free function, `BidiInfo::reorder_visual`'s own thin
+/// wrapper around it) before this function was written, not assumed from
+/// its prose doc comment alone: a clean fit for this crate's own post-hoc,
+/// already-measured-and-broken-into-lines token arrays, which never built
+/// (and have no need to build) a `BidiInfo` of their own this far into the
+/// pipeline.
+///
+/// **A level [`Level::new`] itself rejects** (> 126,
+/// `unicode_bidi::level::MAX_IMPLICIT_DEPTH`) **degrades to the identity
+/// permutation for the whole input, never a panic** (REL-REQ-5) — every
+/// level [`crate::bidi::itemize_by_bidi_level`] ever produces already
+/// round-trips through a real `unicode_bidi::Level` in the first place
+/// (unreachable for genuine pipeline data), but [`MeasuredToken::level`]
+/// is a plain public `u8` a caller could in principle hand-construct with
+/// any value.
+///
+/// **Empirically verified against the real, pinned dependency by direct
+/// execution, not just hand-traced** (this module's own test below prints/
+/// asserts every case named here): `[0,0,0]` is already-identity,
+/// untouched (`[0,1,2]`); `[0,1,0]` is also identity — a lone odd-level
+/// item of length 1 is its own reversal, a no-op (`[0,1,2]`); `[0,1,1,0]`
+/// swaps the middle two (`[0,2,1,3]`). **`[0,2,2,0]`, by contrast, is ALSO
+/// identity** (`[0,1,2,3]`), not a swap: an even level greater than its
+/// surroundings does not automatically participate in reversal the way an
+/// odd one does, because a nested *even* (LTR) region directly inside
+/// another *even* (LTR) region is never an actual direction flip — a real,
+/// constructible case: an `LRE`…`PDF`-bracketed plain-LTR span nested
+/// directly inside an LTR (level 0) paragraph resolves its interior to
+/// level 2 with no level-1 character anywhere in it at all, and correctly
+/// never visually reorders relative to its LTR surroundings, since nesting
+/// LTR-in-LTR is not itself a reason to reverse anything. This is a
+/// deliberate correction of an initial hand-traced assumption made before
+/// this function was written that the two would swap — this module's own
+/// [`tests::visual_order_of_a_contiguous_even_level_pair_above_zero_is_identity_not_a_swap`]
+/// test below records the correction, the same "flag and fix a wrong
+/// initial assumption rather than silently transcribe it" posture App K
+/// B.15 already established for a genuine spec-arithmetic error
+/// (`crate::shape::advance_to_emu`'s own doc comment). A `[0,1,2,0,0]`
+/// pattern (this crate's own "Hello שלום 123 world" fixture shape —
+/// [`crate::segment`]'s/[`crate::runs`]'s own five-run test text) resolves
+/// to `[0,2,1,3,4]`: the level-2 digits move to *before* the level-1
+/// Hebrew word they followed in logical/authored order — the well-known
+/// real-world "digits after a Hebrew word visually pull to its left" BiDi
+/// rendering behavior, not an arbitrarily chosen example.
+#[must_use]
+pub fn visual_order(levels: &[u8]) -> Vec<usize> {
+    let as_levels: Option<Vec<Level>> = levels.iter().map(|&n| Level::new(n).ok()).collect();
+    match as_levels {
+        Some(ls) => BidiInfo::reorder_visual(&ls),
+        None => (0..levels.len()).collect(),
+    }
+}
+
+/// One line's own tokens ([`FilledLine::first`]`..=`[`FilledLine::last`],
+/// indices into the same `tokens` slice [`greedy_fill_lines`] itself
+/// consumed), split into maximal same-[`MeasuredToken::level`] contiguous
+/// sub-ranges and returned in [`visual_order`]'s VISUAL (left-to-right
+/// on-screen) order rather than logical (authored/document) order — LR-A3
+/// step 5's own "BiDi reorder per line" clause, applied at exactly the
+/// granularity a caller building painted entries needs.
+///
+/// Each returned `Range<usize>` is a **token-index** range (into `tokens`,
+/// half-open — e.g. usable as `tokens[range.start].range.start ..
+/// tokens[range.end - 1].range.end` for the underlying *byte* span) —
+/// always non-empty, always a subrange of `line.first..(line.last + 1)`,
+/// and always internally byte-contiguous: every token inside one returned
+/// range shares one [`MeasuredToken::level`], and a level only ever
+/// changes at a [`crate::runs::TextRun`] boundary — itself always a real,
+/// gapless byte-range boundary ([`crate::segment::segment_text`]'s own
+/// tiling guarantee) — so no returned range can ever skip a byte within
+/// its own span.
+///
+/// **A line whose tokens are all the same level (the overwhelmingly
+/// common, pure-LTR-paragraph case) returns exactly one range, `line.first
+/// ..(line.last + 1)`** — this function does not even call
+/// [`visual_order`] in that case (nothing to reorder among a single item),
+/// so a pure-LTR line's own downstream reshape/paint stays completely
+/// untouched by this function existing at all — the single most important
+/// regression-safety property this whole reorder pass carries (verified
+/// directly, not just by construction, in this module's own
+/// [`tests::visual_line_token_runs_of_an_all_same_level_line_is_the_untouched_whole_line_identity`]
+/// test below).
+///
+/// **Reorders at per-token granularity, then merges — never the other way
+/// round.** An earlier version of this function first coalesced adjacent
+/// same-level tokens into opaque runs and called [`visual_order`] on
+/// *those* — which silently discards the ability to ever reverse the
+/// internal order of 2+ tokens that landed in one merged run, something a
+/// true UAX #9 L2 pass can require (see [`visual_order`]'s own doc comment
+/// for why "pre-merge, then reorder" is unsound in general, not just here).
+/// This function instead calls [`visual_order`] once with one entry per
+/// token in `line.first..=line.last`, then walks the returned permutation
+/// and coalesces a returned range only where consecutive *visual*
+/// positions are also consecutive *token indices* sharing one level —
+/// i.e. grouping happens strictly after the correct order is already
+/// established, purely to hand a caller fewer, larger byte-contiguous
+/// spans to shape/paint, never to decide that order. Regression-pinned in
+/// [`tests::visual_line_token_runs_reorders_two_adjacent_same_level_tokens_the_merge_first_version_would_have_missed`]
+/// below, using the exact `[0, 1, 1, 0]` shape [`visual_order`]'s own doc
+/// comment already names as a swap.
+///
+/// Trusts the same `tokens`/`line` invariant [`greedy_fill_lines`]'s own
+/// callers already trust (`line`'s indices are valid into `tokens`) —
+/// unchecked, the same posture `xenon_core::render`'s own pre-existing
+/// `tokens[line.first].range.start`/`tokens[line.last].range.end` direct
+/// indexing already takes at its two call sites into this exact contract.
+///
+/// **Downstream caveat, not this function's own bug**: a caller that
+/// builds paint entries in the order returned here and then justifies
+/// them can no longer assume "last array entry" means "logically last" —
+/// `xenon_core::render`'s own `justify_line` doc comment names the
+/// resulting gap plainly rather than silently.
+#[must_use]
+pub fn visual_line_token_runs(tokens: &[MeasuredToken], line: &FilledLine) -> Vec<Range<usize>> {
+    let first_level = tokens[line.first].level;
+    if tokens[line.first..=line.last]
+        .iter()
+        .all(|t| t.level == first_level)
+    {
+        // Intentionally a one-element Vec<Range<usize>> (this function's
+        // own return type), not a flattened Vec<usize> -- clippy's
+        // suggested `.collect()` fix would change the meaning.
+        #[allow(clippy::single_range_in_vec_init)]
+        return vec![line.first..(line.last + 1)];
+    }
+
+    let levels: Vec<u8> = tokens[line.first..=line.last]
+        .iter()
+        .map(|t| t.level)
+        .collect();
+    let perm = visual_order(&levels);
+
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut j = 0;
+    while j < perm.len() {
+        let start = perm[j];
+        let mut end = start + 1;
+        while j + 1 < perm.len() && perm[j + 1] == end && levels[end] == levels[start] {
+            end += 1;
+            j += 1;
+        }
+        out.push((line.first + start)..(line.first + end));
+        j += 1;
+    }
+    out
 }
 
 /// LR-REQ-8's own justification rule applied to one line: "distribute
@@ -733,6 +944,313 @@ mod tests {
                      other: {deltas:?}"
                 );
             }
+        }
+    }
+
+    // ---- visual_order: hand-built UAX #9 Rule L2 test vectors -------------
+    //
+    // Every case here was also independently confirmed by direct execution
+    // of the real, pinned `unicode_bidi::BidiInfo::reorder_visual` (not
+    // merely hand-traced) before being pinned as an assertion below -- see
+    // `visual_order`'s own doc comment for the full citation and worked
+    // reasoning behind each one, especially the `[0,2,2,0]` case.
+
+    #[test]
+    fn visual_order_of_uniform_level_zero_is_the_identity_permutation() {
+        assert_eq!(visual_order(&[0, 0, 0]), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn visual_order_of_a_lone_odd_level_item_is_also_identity_a_length_one_reversal_is_a_no_op() {
+        // A single odd-level (RTL) item surrounded by level-0 items: UAX #9
+        // L2 still "reverses" the level-1 stretch, but that stretch is only
+        // one item long, so the reversal is a no-op -- not to be confused
+        // with "odd levels never move."
+        assert_eq!(visual_order(&[0, 1, 0]), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn visual_order_swaps_a_contiguous_pair_of_odd_level_items() {
+        assert_eq!(visual_order(&[0, 1, 1, 0]), vec![0, 2, 1, 3]);
+    }
+
+    #[test]
+    fn visual_order_of_a_contiguous_even_level_pair_above_zero_is_identity_not_a_swap() {
+        // The corrected case (see `visual_order`'s own doc comment for the
+        // full reasoning): an even level greater than its surroundings is
+        // an LTR region nested inside another LTR region -- never an
+        // actual direction flip, so it does NOT participate in reversal
+        // the way a contiguous pair of *odd*-level items
+        // (`visual_order_swaps_a_contiguous_pair_of_odd_level_items` above)
+        // does. This is the specific "off-by-parity" trap L2's own
+        // "highest level down to the lowest ODD level" wording invites if
+        // misread as "any level above the surrounding one."
+        assert_eq!(visual_order(&[0, 2, 2, 0]), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn visual_order_reproduces_the_hello_shalom_123_world_fixtures_own_level_pattern() {
+        // [0,1,2,0,0] is exactly the per-token level sequence
+        // `crate::segment::segment_text`/`crate::runs::itemize_text_runs`
+        // already resolve, real end to end, for this crate's own
+        // established "Hello שלום 123 world" fixture (see
+        // `measure_segmentation_gives_a_run_with_no_break_of_its_own_a_
+        // glued_none_token` above, and `crate::segment`'s own tests) --
+        // not an arbitrary array. The level-2 digits move to *before* the
+        // level-1 Hebrew word they followed in logical order: the
+        // well-known real-world "digits after a Hebrew word visually pull
+        // to its left" BiDi rendering behavior.
+        assert_eq!(visual_order(&[0, 1, 2, 0, 0]), vec![0, 2, 1, 3, 4]);
+    }
+
+    #[test]
+    fn visual_order_proves_genuine_nested_reversal_across_three_distinct_levels_not_just_a_single_swap(
+    ) {
+        // A deeper nested-embedding shape (levels 0 through 3) than any
+        // single-swap case above can prove on its own -- the multi-pass
+        // "reverse at max, then max-1, then ... down to the lowest odd
+        // level" algorithm must compose correctly across three nested
+        // reversal passes, not just apply one.
+        assert_eq!(visual_order(&[0, 1, 2, 3, 0]), vec![0, 2, 3, 1, 4]);
+    }
+
+    #[test]
+    fn visual_order_fully_reverses_a_uniformly_rtl_line() {
+        assert_eq!(visual_order(&[1, 1, 1]), vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn visual_order_of_empty_levels_is_empty() {
+        assert_eq!(visual_order(&[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn visual_order_degrades_to_identity_on_an_out_of_range_level_rather_than_panicking() {
+        // REL-REQ-5: 200 exceeds unicode_bidi::level::MAX_IMPLICIT_DEPTH
+        // (126) -- unreachable for any level this crate's own
+        // `itemize_by_bidi_level` ever produces, but `MeasuredToken::level`
+        // is a plain public `u8` a caller could hand-construct with any
+        // value, and this function must never panic on one.
+        assert_eq!(visual_order(&[0, 200, 0]), vec![0, 1, 2]);
+    }
+
+    // ---- visual_line_token_runs --------------------------------------------
+
+    #[test]
+    fn visual_line_token_runs_of_an_all_same_level_line_is_the_untouched_whole_line_identity() {
+        // The single most important regression-safety property of this
+        // whole reorder pass: a pure-LTR (all-level-0) line, built through
+        // the exact same real `segment_text` -> `measure_segmentation`
+        // pipeline production uses, must come back as one single range
+        // spanning the whole line -- not a fragmented one-range-per-token
+        // list that would merely happen to reassemble the same order.
+        let text = "Hello world!";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, |s| s.len() as i64);
+        assert_eq!(tokens.len(), 2, "sanity: two tokens, {tokens:?}");
+        assert!(
+            tokens.iter().all(|t| t.level == 0),
+            "sanity: this fixture must be genuinely all-level-0, or this \
+             test cannot distinguish the identity fast path from a \
+             reorder that merely happens to be a no-op: {tokens:?}"
+        );
+        let line = FilledLine {
+            first: 0,
+            last: tokens.len() - 1,
+            advance_emu: 0,
+            overflow: false,
+        };
+        assert_eq!(
+            visual_line_token_runs(&tokens, &line),
+            vec![0..tokens.len()],
+            "an all-same-level line must return exactly one range covering \
+             the whole line, untouched"
+        );
+    }
+
+    #[test]
+    fn visual_line_token_runs_reorders_the_hello_shalom_123_world_lines_own_level_runs() {
+        // The real per-token levels this crate's own segmentation pipeline
+        // resolves for "Hello שלום 123 world" (confirmed above and in
+        // `crate::segment`'s own tests): tokens 0="Hello "(level 0),
+        // 1="שלום "(level 1), 2="123"(level 2, glued), 3=" "(level 0) --
+        // four separate single-token level-runs (not merged: token 3's
+        // level coincides with token 0's, but they are not adjacent, so
+        // they stay two distinct runs, not one). This test covers only
+        // tokens 0..=3 as one line (mirroring exactly the line
+        // `xenon_core::render::wrap_single_run_paragraph`'s own real fill
+        // decision produces for this text at a matching width -- see
+        // `xenon-core`'s own integration test using this identical
+        // fixture) -- token 4 ("world") is a separate, single-level,
+        // trivially-unreordered second line, not this test's concern.
+        let text = "Hello שלום 123 world";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, |s| s.len() as i64);
+        assert_eq!(tokens.len(), 5, "sanity: five tokens, {tokens:?}");
+        assert_eq!(
+            tokens.iter().map(|t| t.level).collect::<Vec<_>>(),
+            vec![0, 1, 2, 0, 0],
+            "sanity: the real resolved per-token levels must match this \
+             crate's own already-established fixture shape: {tokens:?}"
+        );
+        let line = FilledLine {
+            first: 0,
+            last: 3,
+            advance_emu: 0,
+            overflow: false,
+        };
+        let runs = visual_line_token_runs(&tokens, &line);
+        assert_eq!(
+            runs,
+            vec![0..1, 2..3, 1..2, 3..4],
+            "visual order must be: \"Hello \"(token 0), \"123\"(token 2), \
+             \"שלום \"(token 1), \" \"(token 3) -- the level-2 digits move \
+             before the level-1 Hebrew word they followed in logical \
+             order: {runs:?}"
+        );
+        // Byte-range sanity: reading each returned range's own underlying
+        // substring in visual order must give "Hello " + "123" + "שלום " +
+        // " ", not the original logical-order text.
+        let visual_text: String = runs
+            .iter()
+            .map(|r| &text[tokens[r.start].range.start..tokens[r.end - 1].range.end])
+            .collect();
+        assert_eq!(visual_text, "Hello 123שלום  ");
+    }
+
+    #[test]
+    fn visual_line_token_runs_reorders_two_adjacent_same_level_tokens_the_merge_first_version_would_have_missed(
+    ) {
+        // The exact regression this function's own doc comment now names:
+        // an earlier version coalesced adjacent same-level tokens into one
+        // opaque run *before* reordering, which for `[0, 1, 1, 0]` fed
+        // `visual_order` only 3 atoms (`[0, 1, 0]`, a single isolated
+        // level-1 atom of length 1 -- a no-op self-reversal), silently
+        // keeping tokens 1 and 2 in their original logical order. The real,
+        // per-token UAX #9 L2 pass -- `visual_order(&[0, 1, 1, 0])`, pinned
+        // directly above as `vec![0, 2, 1, 3]` -- swaps them. Two adjacent
+        // tokens sharing one non-zero level is exactly the shape of any
+        // real multi-word RTL phrase (every segmentation boundary is a
+        // token boundary, script does not collapse word breaks), so this
+        // is not a corner case.
+        let tokens: Vec<MeasuredToken> = [0u8, 1, 1, 0]
+            .iter()
+            .map(|&level| MeasuredToken {
+                range: 0..0,
+                advance_emu: 0,
+                script: Script::Latin,
+                level,
+                break_after: Some(BreakOpportunity::Allowed),
+            })
+            .collect();
+        let line = FilledLine {
+            first: 0,
+            last: 3,
+            advance_emu: 0,
+            overflow: false,
+        };
+        let runs = visual_line_token_runs(&tokens, &line);
+        assert_eq!(
+            runs,
+            vec![0..1, 2..3, 1..2, 3..4],
+            "tokens 1 and 2 (both level 1) must swap relative to each \
+             other, matching visual_order(&[0,1,1,0]) == [0,2,1,3] at the \
+             per-token level, never merged into one untouched 1..3 run: \
+             {runs:?}"
+        );
+    }
+
+    #[test]
+    fn visual_line_token_runs_reorders_two_adjacent_rtl_words_not_just_one() {
+        // Real pipeline (segment_text -> measure_segmentation), not
+        // hand-built levels: the specific gap an independent review found
+        // in this function's earlier merge-first version -- a line with
+        // TWO adjacent same-level (both level 1) Hebrew words -- which the
+        // sibling "hello_shalom_123_world" test above cannot exercise,
+        // since that fixture has only one Hebrew word (a single level-1
+        // token, never two adjacent ones to silently merge).
+        let text = "Hello שלום עולם world";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, |s| s.len() as i64);
+        let levels: Vec<u8> = tokens.iter().map(|t| t.level).collect();
+        assert_eq!(
+            levels,
+            vec![0, 1, 1, 0, 0],
+            "sanity: this fixture must resolve to two ADJACENT level-1 \
+             tokens (one per Hebrew word) for this test to exercise the \
+             merge-first gap at all: {levels:?}"
+        );
+        let line = FilledLine {
+            first: 0,
+            last: tokens.len() - 1,
+            advance_emu: 0,
+            overflow: false,
+        };
+        let runs = visual_line_token_runs(&tokens, &line);
+        assert_eq!(
+            runs,
+            vec![0..1, 2..3, 1..2, 3..5],
+            "token 2 (עולם) must move before token 1 (שלום) -- the two \
+             Hebrew words swapping relative to EACH OTHER, not just moving \
+             as an untouched pair relative to the LTR text around them; \
+             the trailing space+\"world\" tokens (3, 4) legitimately stay \
+             merged into one range since they are genuinely adjacent both \
+             logically and visually at the same level: {runs:?}"
+        );
+        let visual_text: String = runs
+            .iter()
+            .map(|r| &text[tokens[r.start].range.start..tokens[r.end - 1].range.end])
+            .collect();
+        assert_eq!(
+            visual_text, "Hello עולםשלום  world",
+            "visual order was {runs:?}"
+        );
+    }
+
+    #[test]
+    fn visual_line_token_runs_ranges_always_tile_the_lines_own_token_span_regardless_of_order() {
+        // The same general "no gap, no overlap, no duplicate" invariant
+        // every other itemizer in this crate's text pipeline already
+        // checks, applied here: whatever order visual_line_token_runs
+        // returns its ranges in, they must -- as a *set* -- exactly
+        // partition `line.first..(line.last + 1)`.
+        let cases: Vec<Vec<u8>> = vec![
+            vec![0],
+            vec![0, 0, 0],
+            vec![0, 1, 0],
+            vec![1, 1, 1],
+            vec![0, 1, 2, 0, 0],
+            vec![0, 2, 2, 0],
+            vec![0, 1, 2, 3, 0, 1, 2],
+        ];
+        for levels in cases {
+            let tokens: Vec<MeasuredToken> = levels
+                .iter()
+                .map(|&level| MeasuredToken {
+                    range: 0..0,
+                    advance_emu: 0,
+                    script: Script::Latin,
+                    level,
+                    break_after: Some(BreakOpportunity::Allowed),
+                })
+                .collect();
+            let line = FilledLine {
+                first: 0,
+                last: tokens.len() - 1,
+                advance_emu: 0,
+                overflow: false,
+            };
+            let runs = visual_line_token_runs(&tokens, &line);
+            let mut covered: Vec<usize> = runs.iter().flat_map(|r| r.clone()).collect();
+            covered.sort_unstable();
+            let expected: Vec<usize> = (0..tokens.len()).collect();
+            assert_eq!(
+                covered,
+                expected,
+                "levels {levels:?}: ranges {runs:?} must exactly partition \
+                 0..{} with no gap, overlap, or duplicate",
+                tokens.len()
+            );
         }
     }
 }
