@@ -4,6 +4,68 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Ninety-fifth run**: the user's own direct request — "add exporters
+  for JPEG and PDF, also add saving for powerpoint keynote and google
+  slides" (clarified: means all three input platforms need PNG/JPEG/PDF
+  export, not three separate native save formats). Google Slides needed
+  zero new work (every "google_slides" fixture in the corpus is already
+  a plain `.pptx`, confirmed directly). PNG already existed. Landed a
+  JPEG encoder (`jpeg-encoder` crate, dep-intake-010, zero reachable
+  unsafe code under its pinned feature set, zero transitive deps,
+  byte-deterministic) and a hand-rolled PDF exporter (no new dependency
+  — each slide embeds as a full-page raster image, reusing the existing
+  PNG pipeline via a decode roundtrip; single-slide and whole-deck
+  multi-page output both supported), via two parallel background
+  Workflows, each independently reviewed before committing. Keynote
+  (.key) got a research-only spike first, given CLAUDE.md explicitly
+  flags it as out-of-spec requiring a real product decision: confirmed
+  the 3 local `.key` fixtures really are ZIP/IWA (Snappy-framed
+  Protobuf, no public schema) and — the actual finding worth acting on —
+  that every one already embeds a pre-rendered `preview.jpg`/`-web`/
+  `-micro` at its package root (independently verified myself, not just
+  trusted from the report). Full Keynote rendering has zero prior art
+  anywhere (Python or Rust) that goes beyond text/structure extraction;
+  the preview-passthrough slice would need no new dependency but only
+  ever gives one static image (likely slide 1) per file, not real
+  per-slide export — a decision on which of these (or neither) to
+  pursue is still with the user.
+- **A real cross-feature collision, found and fixed**: a separate
+  concurrent "tracing" observability feature and this run's own JPEG
+  work both claimed dependency-intake number 009 — a `git stash pop`
+  collision left literal unresolved conflict markers (`<<<<<<<`/
+  `=======`/`>>>>>>>`) across four files at once (`Cargo.toml`,
+  `xenon-cli/src/main.rs`, `specs/dependencies-v0.1.toml`, `docs/
+  dependency-intake.md`). Resolved by hand rather than picking a side
+  and discarding the other: kept tracing at 009 (its own registration
+  had already landed), renumbered the JPEG work to 010 throughout
+  (Cargo.toml comments, the decision doc's own filename via `mv`, every
+  code-comment citation across 7 files, `specs/dependencies-v0.1.toml`'s
+  header and `[[dependency]]` block). `xenon-cli/src/main.rs`'s own
+  conflict additionally needed a real judgment call, not just picking
+  one side: reconciled two functions' return types (`u8` vs `ExitCode`)
+  against the already-resolved `run_render_dispatch`'s own established
+  `u8` convention, including fixing a third function
+  (`run_render_all_pdf`) that would have type-mismatched against either
+  side of the conflict as originally written.
+- **Two more real bugs found and fixed while verifying, unrelated to
+  the collision above**: (1) `crates/xenon-core/tests/font_conformance.
+  rs` called `render_slide_by_index` with the pre-widening 3-argument
+  form, missed by the same signature change that added `format` (the
+  same class of gap a concurrent instance separately fixed in
+  `determinism.rs`). (2) `crates/xenon-core/tests/license_gate.rs`'s own
+  `split_license_expr` never stripped parentheses, so jpeg-encoder's
+  real licence field (`"(MIT OR Apache-2.0) AND IJG"`) split into
+  malformed tokens (`"(MIT"`, `"Apache-2.0)"`) instead of the real SPDX
+  identifiers — fixed with a regression test, plus added the genuinely-
+  new `"IJG"` identifier to `deny.toml`'s allow list (learned the hard
+  way that this test's own allow-list-array parser has zero comment-
+  syntax awareness: an explanatory comment placed *inside* the array
+  briefly became its own set of spurious "unused entries" failures;
+  moved above the array instead). A different concurrent instance
+  separately hardened that same parser to skip comment lines properly
+  (`0207959`), a more general fix than the workaround taken here.
+  `cargo test --workspace`/`clippy --workspace --all-targets -- -D
+  warnings`/`fmt --check` all clean at commit `edcc6e1`.
 - **Ninety-fourth run**: item 9, the SPEC-03 IO-A4 zero-silent-loss
   detector, landed via background Workflow (implement + 2 independent
   reviewers) at `crates/xenon-model/src/loss.rs`/`tests/loss.rs`
@@ -4908,6 +4970,200 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-05 ninety-fifth run — JPEG encoder + PDF
+## export landed together; a real dependency-numbering collision and two
+## unrelated bugs found and fixed along the way)
+- User's own direct request: "add exporters for JPEG and PDF also add
+  saving for powerpoint keynote and google slides." Clarified first
+  (the ask was ambiguous between "save AS three native formats" and
+  "export all three input platforms AS png/jpeg/pdf") — the second
+  reading is what the user actually wanted.
+- **Google Slides**: confirmed, not assumed — every file under
+  `Test_Examples/google_slides/` has a `.pptx` extension (`ls | sed |
+  sort -u` gave exactly one result: `pptx`). No new work needed; the
+  existing engine already reads/renders these.
+- **JPEG encoder**: background Workflow (`xenon-jpeg-encoder`,
+  implement + 1 reviewer). `jpeg-encoder = "=0.7.1"` (dep-intake-010,
+  originally 009 — see the collision note below), `default-features =
+  false, features = ["std"]`: with `simd` off, the crate's own
+  `#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]` is
+  unconditionally active (compiler-enforced, confirmed by reading the
+  vendored source directly) and `mod avx2` (the only unsafe code in the
+  crate) doesn't even compile in. Zero transitive dependencies (`cargo
+  tree` confirmed empty). IJG-derived scalar forward-DCT needs its own
+  attribution — new top-level `NOTICE` file. `encode_jpeg` in
+  `xenon-raster/src/render.rs` (sibling to the existing `encode_png`,
+  same fixed-settings determinism posture: no chroma subsampling,
+  `JPEG_QUALITY = 90` fixed engine policy), `render_slide_jpeg_with_
+  theme` in `xenon-core`, `--format png|jpeg` in the CLI (defaults to
+  png, zero behavior change for existing invocations). The one reviewer
+  independently re-derived every load-bearing claim: rebuilt from a
+  clean `cargo clean`, ran the built CLI as **separate OS processes**
+  twice and got byte-identical SHA-256 output, diffed a `git worktree`
+  pre-change build's own PNG output against the post-change one (byte-
+  identical, confirming `encode_png`'s own extraction into a shared
+  `paint_scene` changed nothing), and independently re-counted the
+  crate's own `unsafe` occurrences (**found 6, not the decision doc's
+  claimed 4** — safety conclusion unaffected, all 6 still confined to
+  the never-compiled `avx2` module, but a real precision miss; I
+  independently re-confirmed the count of 6 myself via a direct `grep`
+  and fixed the decision doc before committing).
+- **PDF export**: a separate, parallel background Workflow
+  (`xenon-pdf-export`, implement + 1 reviewer). Hand-rolled PDF 1.4
+  writer, no new dependency — considered `printpdf`/`lopdf` and
+  rejected both since they default to emitting `/CreationDate`/
+  `/Producer`/`/ID` metadata, exactly what this engine's RN-INV-1
+  byte-determinism invariant forbids, making "audit a third party's
+  defaults forever" an ongoing burden a ~600-line hand-rolled writer
+  simply doesn't have. Raw uncompressed `DeviceRGB` samples (no
+  `/FlateDecode` — a real, deliberate simplicity-over-size tradeoff,
+  documented). Reuses pixels via the existing `render_slide_png_with_
+  theme` + `decode_png` roundtrip — **zero edits to xenon-raster at
+  all**, specifically so this feature would need nothing from the crate
+  the JPEG track was simultaneously mid-editing. `MediaBox` from the
+  slide's own EMU size via `round_emu` (the one sanctioned rounding
+  site), independent of `--scale` (so scale changes resolution, never
+  physical page size). New `crates/xenon-core/src/pdf.rs`/`tests/
+  pdf_e2e.rs`, `docs/decisions/pdf-export-001-hand-rolled-writer.md`.
+  Extended the JPEG track's own `RenderFormat` enum with a third `Pdf`
+  variant rather than duplicating the dispatch machinery — confirmed by
+  both features' own reviewers as a clean, additive integration with
+  zero file-content overlap in their actual logic. The reviewer wrote an
+  independent, from-scratch Python structural PDF verifier (not reusing
+  any of the implementer's own verifier code) directly against ISO
+  32000-1 — walked the real xref table, followed object offsets,
+  recomputed every page's declared `/Length` against actual embedded
+  bytes — and additionally rendered real multi-slide fixtures
+  (`three-slides.pptx`, a 5-slide Google Slides deck), extracted every
+  page as a raw PPM, and visually confirmed each page shows genuinely
+  different content (not a stuck/repeated frame).
+- **A real cross-feature collision, found and resolved (not just
+  picked-a-side-and-discarded)**: the JPEG work and a separate,
+  unrelated concurrent "tracing" observability feature both claimed
+  dependency-intake number 009. A `git stash pop` collision left
+  literal unresolved conflict markers across `Cargo.toml`, `crates/
+  xenon-cli/src/main.rs`, `specs/dependencies-v0.1.toml`, and `docs/
+  dependency-intake.md` simultaneously — confirmed via a workspace
+  build failing on a bare `<<<<<<< Updated upstream` line inside
+  `Cargo.toml` as literally-invalid TOML. Resolved by reading both
+  sides of every conflict in full before touching anything: kept
+  tracing at 009 (its own `Cargo.lock`/`lib.rs` registration had already
+  landed cleanly under that number by the time this was found),
+  renumbered the JPEG work to 010 throughout — `mv`'d its own decision
+  doc's filename, fixed every citation across `Cargo.toml`,
+  `specs/dependencies-v0.1.toml` (both the header prose and the
+  `[[dependency]]` block), and 7 separate `.rs`/`.toml` files' own doc-
+  comment citations (verified zero stragglers via a final repo-wide
+  grep). `xenon-cli/src/main.rs`'s own conflict was not a simple
+  keep-one-side resolution: `run_render_single`/`run_render_all`'s
+  conflicting halves proposed `u8` vs `ExitCode` return types, and
+  neither side alone was consistent with the *already-resolved* (not
+  itself in conflict) `run_render_dispatch`, which calls both as plain
+  `u8`-typed tail expressions. Resolved by taking each conflict's newer
+  *body* (the one aware of `parsed.format`) but the established `u8`
+  signature — and, since neither conflict side mentioned it,
+  independently caught and fixed a third function
+  (`run_render_all_pdf`, added by the PDF track) that would have
+  type-mismatched against the now-correct `u8` convention regardless of
+  which side of the conflict had been chosen.
+- **Two further real bugs found and fixed during post-collision
+  verification, unrelated to the numbering collision itself**:
+  - `crates/xenon-core/tests/font_conformance.rs` called
+    `render_slide_by_index(&bytes, Some(1), None)` — the pre-widening
+    3-argument form, missed by the same `format`-parameter signature
+    change every other call site was updated for (the identical class
+    of gap a different concurrent instance separately fixed in
+    `determinism.rs` around the same time, per that instance's own
+    commit `36d0acb`).
+  - `crates/xenon-core/tests/license_gate.rs`'s `split_license_expr`
+    (the function that decomposes a `specs/dependencies-v0.1.toml`
+    licence field into atomic SPDX identifiers for the `deny.toml`
+    allow-list gate) never stripped parentheses — jpeg-encoder's real,
+    correct licence field, `"(MIT OR Apache-2.0) AND IJG"`, split into
+    `["(MIT", "Apache-2.0)", "IJG"]` instead of the real three
+    identifiers, surfaced as a genuine `cargo test --workspace`
+    failure, not a hypothetical. Fixed (strip outer parens per token,
+    the same "flatten precedence, keep only leaf identifiers"
+    simplification this function's own doc comment already declares for
+    AND/OR), with a new regression test pinning this exact expression.
+    Separately had to add the genuinely-new `"IJG"` SPDX identifier
+    itself to `deny.toml`'s own allow list (a real, reviewed addition —
+    IJG is jpeg-encoder's own vendored forward-DCT's real license, per
+    its own NOTICE-file attribution) — and, in the course of doing so,
+    personally rediscovered that `license_gate.rs`'s own allow-list-
+    array parser (`parse_deny_allow_list`, a different function from
+    the one just fixed) has **zero** comment-syntax awareness of its
+    own: a first attempt at explaining the new "IJG" entry with a
+    `#`-prefixed comment placed *inside* the `allow = [...]` array
+    itself got misread as multiple new, spurious, literal allow-list
+    entries (its own `deny_toml_allow_list_has_no_unused_entries` test
+    caught this immediately). Fixed by moving the explanation to a
+    comment block *above* the array instead. A separate concurrent
+    instance independently found and fixed the identical underlying gap
+    with a more general, superior fix (`0207959`: teach
+    `parse_deny_allow_list` itself to strip `#` comments from every
+    line, handling inline trailing comments too, not just full-line
+    ones) — already at HEAD by the time this run's own commit landed,
+    so no conflict, just two independent people finding the same real
+    bug from two different angles within the same session.
+- **Keynote (.key) research spike (no code)**: CLAUDE.md states plainly
+  "`.pptx` only. Keynote (.key) is OUT OF SPEC," requiring a real
+  product decision + spec addendum + registry-allocated REQ IDs before
+  any implementation — not something an implementation-loop instance
+  should just decide on its own. Ran a research-only agent against the
+  3 real local `.key` fixtures (`Test_Examples/keynote/`) rather than
+  either silently skipping the request or silently implementing past
+  the stated scope boundary. Confirmed directly (not just trusted from
+  the agent's own report): all 3 are genuine ZIP containers; internally,
+  Apple's IWA format is a non-standard Snappy-framing variant (missing
+  the stream-identifier chunk and CRC-32C checksums real Snappy
+  framing requires) wrapping length-prefixed Protobuf messages whose
+  schema is external (`TSPRegistry`, recovered from Apple's own app
+  binaries by the community, not published) — real, empirically-
+  confirmed complexity, not assumed from the existing decision doc's
+  own prior (correct) characterization. **The one finding worth
+  acting on**: every one of the 3 fixtures already embeds a pre-
+  rendered `preview.jpg`/`preview-web.jpg`/`preview-micro.jpg` at its
+  package root — independently re-verified myself via a direct `unzip
+  -l` on all 3 files (not just trusted from the report), confirming
+  real byte sizes and consistent naming across all three. No prior art
+  anywhere (Python or Rust; surveyed `keynote-parser`, `numbers-parser`,
+  `litchi`, others) renders Keynote/Pages/Numbers to a flat image — the
+  furthest any existing tool goes is structured text/data extraction —
+  so full rendering support would be a genuinely open-ended undertaking
+  on the same order as this engine's own `.pptx` work, redone from
+  scratch for a second, undocumented, actively-drifting format. The
+  preview-passthrough slice needs zero new dependencies (already-
+  vetted `zune-jpeg` decode + `png` encode cover it) but only ever
+  yields one static image per file (most likely slide 1), not real
+  per-slide export for a multi-slide deck. Decision on which path (or
+  neither) to pursue remains with the user; not blocking other work.
+- **Verification**: `cargo build --workspace`, `cargo test --workspace`
+  (had to wait out and then fix through two entirely separate,
+  unrelated transient breakages from other concurrent instances' own
+  in-flight work before a clean run was possible — a stale
+  `xenon-model` cross-reference resolved itself; the license_gate/
+  font_conformance issues above did not and needed a real fix), `cargo
+  clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`
+  all clean at the final commit `edcc6e1`. Staging was deliberately
+  surgical given how entangled the shared tree was at commit time:
+  excluded `crates/xenon-model/src/{edit.rs,emit.rs}` and
+  `crates/xenon-core/tests/edit_e2e.rs` (confirmed via its own new test
+  names, e.g. `real_file_add_shape_inserts_and_renders_a_new_rectangle_
+  on_ascii_text_pptx`, to be a different concurrent instance's own
+  shape-append feature, not this run's) and `crates/xenon-verify/*`
+  (confirmed unrelated, a different in-flight feature) even though both
+  were dirty in the same working tree at commit time.
+- Files: `NOTICE` (new), `crates/xenon-core/src/pdf.rs` (new),
+  `crates/xenon-core/tests/pdf_e2e.rs` (new), `docs/decisions/
+  dep-intake-010-jpeg-encoder.md`/`media-intake-003-jpeg-raster-
+  encode.md`/`pdf-export-001-hand-rolled-writer.md` (new), plus
+  `Cargo.{toml,lock}`, `crates/xenon-cli/{Cargo.toml,src/main.rs,tests/
+  render_cli.rs}`, `crates/xenon-core/{src/lib.rs,src/render.rs,tests/
+  {font_conformance,presentation_order,render_e2e}.rs}`, `crates/
+  xenon-raster/{Cargo.toml,src/raster.rs,src/render.rs}`, `deny.toml`,
+  `docs/dependency-intake.md`, `specs/dependencies-v0.1.toml`.
 
 ## Done (this iteration, 2026-08-05 ninety-fourth run — SPEC-03 IO-A4
 ## zero-silent-loss detector landed via background Workflow, personally
