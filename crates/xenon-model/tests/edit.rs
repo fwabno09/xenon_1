@@ -15,12 +15,13 @@ use xenon_model::edit::{
 };
 use xenon_model::index::ModelIndex;
 use xenon_model::lift::lift_part;
+use xenon_model::loss::detect_losses;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{
     ChildRef, ColorSpec, ColorValue, RunProps, ShapeNode, UnderlineKind, UnknownBag, Xfrm,
 };
-use xenon_opc::container::{read_inventory, read_member_raw_bytes, OpcLimits};
+use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
@@ -339,31 +340,30 @@ const SLIDE_PART: &str = "/ppt/slides/slide1.xml";
 /// Every part other than `edited_part` must be byte-identical (compressed
 /// bytes, method, and CRC32 all untouched) between `before` and `after` —
 /// the "every other byte in the file unchanged" half of the mission.
+///
+/// Delegates to `xenon_model::loss::detect_losses` (SPEC-03 Algorithm
+/// IO-A4, the zero-silent-loss detector) rather than re-implementing this
+/// check a second time — the exact "build detect_losses first and have
+/// this helper delegate to it" direction the loss-detector task took,
+/// keeping exactly one "are the other parts untouched" mechanism in this
+/// crate going forward. `target: None, applied_ops: &[]` means
+/// `detect_losses` never explains anything WITHIN `edited_part` itself
+/// (every delta there lands in `unexplained` too, since this helper has no
+/// single shape/run identity to offer across the many different kinds of
+/// edits its call sites make) — harmless here, since this helper only
+/// ever asserts about rows whose own `part` is NOT `edited_part`.
 fn assert_only_named_part_changed(before: &[u8], after: &[u8], edited_part: &str) {
-    let limits = OpcLimits::default();
-    let before_inv = read_inventory(before, &limits).expect("read_inventory(before)");
-    let after_inv = read_inventory(after, &limits).expect("read_inventory(after)");
-    assert_eq!(
-        before_inv.members.len(),
-        after_inv.members.len(),
-        "member count must not change"
+    let summary = detect_losses(before, after, edited_part, None, &[])
+        .expect("detect_losses must not error on these well-formed fixtures");
+    let foreign: Vec<_> = summary
+        .unexplained
+        .iter()
+        .filter(|row| row.part != edited_part)
+        .collect();
+    assert!(
+        foreign.is_empty(),
+        "every part other than {edited_part:?} must be byte-identical; found: {foreign:?}"
     );
-    for (b, a) in before_inv.members.iter().zip(after_inv.members.iter()) {
-        assert_eq!(b.name_raw, a.name_raw, "member order/name must not change");
-        if b.part_name().as_deref() == Some(edited_part) {
-            continue; // the one part we intentionally changed
-        }
-        assert_eq!(b.method, a.method, "{:?}: method changed", b.part_name());
-        assert_eq!(b.crc32, a.crc32, "{:?}: crc32 changed", b.part_name());
-        let b_raw = read_member_raw_bytes(before, b, &limits).expect("raw bytes (before)");
-        let a_raw = read_member_raw_bytes(after, a, &limits).expect("raw bytes (after)");
-        assert_eq!(
-            b_raw.bytes,
-            a_raw.bytes,
-            "{:?}: compressed bytes changed",
-            b.part_name()
-        );
-    }
 }
 
 /// Re-open `pptx_bytes` through the engine's own real read path

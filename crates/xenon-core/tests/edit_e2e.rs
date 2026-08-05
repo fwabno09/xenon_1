@@ -87,6 +87,7 @@ use xenon_model::edit::{
     set_shape_transform_and_reserialize, RunStyleEdit, ShapeTransformEdit,
 };
 use xenon_model::lift::lift_part;
+use xenon_model::loss::{detect_losses, EditOpKind, EditTarget};
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
@@ -1553,5 +1554,57 @@ fn real_file_rotated_shapes_own_text_paints_visible_ink_not_smeared_off_canvas()
         ink_inside_aabb * 2 > u64::try_from(with_text_ink).unwrap_or(0),
         "the majority of a rotated shape's own text ink must fall inside its true rotated \
          device AABB (+- {MARGIN_PX}px margin): inside={ink_inside_aabb} total={with_text_ink}"
+    );
+}
+
+/// `xenon_model::loss::detect_losses` (SPEC-03 Algorithm IO-A4) against a
+/// REAL, tracked, always-present corpus fixture (`corpus/00_smoke/
+/// ascii-text.pptx`, D19) rather than a synthetic hand-built one -- the
+/// same fixture and the same 90-degree rotation edit
+/// [`real_file_rotated_shapes_own_text_paints_visible_ink_not_smeared_off_canvas`]
+/// already proves renders correctly, run instead through the loss
+/// detector: a completely clean explained/unexplained result is expected
+/// on genuine `.pptx` bytes, not just the synthetic ZIP fixtures
+/// `crates/xenon-model/tests/loss.rs` otherwise relies on entirely.
+#[test]
+fn real_file_shape_rotation_edit_is_a_clean_explained_result_under_the_loss_detector() {
+    let original = corpus_pptx("ascii-text.pptx");
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let shape_id = ObjectId::derive_shape(&slide1, 2);
+
+    let rotated = set_shape_transform_and_reserialize(
+        &original,
+        &slide1,
+        shape_id,
+        ShapeTransformEdit {
+            rot_60kdeg: Some(5_400_000), // 90 degrees clockwise
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("shape-transform edit must succeed: {e}"));
+
+    let summary = detect_losses(
+        &original,
+        &rotated,
+        &slide1,
+        Some(EditTarget::Shape { shape_id }),
+        &[EditOpKind::ShapeRotationSet],
+    )
+    .unwrap_or_else(|e| panic!("detect_losses must succeed against a real fixture: {e}"));
+
+    assert!(
+        summary.unexplained.is_empty(),
+        "a real-file rotation edit must be fully explained by its own contract, found \
+         unexplained rows: {:?}",
+        summary.unexplained
+    );
+    assert!(
+        !summary.explained.is_empty(),
+        "detect_losses must have found and explained a real structural delta, not \
+         trivially passed on an empty one"
     );
 }

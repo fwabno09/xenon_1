@@ -4,6 +4,51 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Ninety-fourth run**: item 9, the SPEC-03 IO-A4 zero-silent-loss
+  detector, landed via background Workflow (implement + 2 independent
+  reviewers) at `crates/xenon-model/src/loss.rs`/`tests/loss.rs`
+  (`detect_losses`, structural not byte-diff, per-op delta-contract
+  table exhaustively matched over `EditOpKind`). Reviewed rather than
+  committed as-is: one reviewer found a real, execution-demonstrated
+  false-negative — the 5 shape-transform ops (offset/extent/rotation/
+  flipH/flipV) all shared one `fresh_xfrm` contract clause for "a fresh
+  `<a:xfrm>` appeared", so claiming just ONE of them (e.g.
+  `ShapeRotationSet`) against a real call that ALSO set a fresh offset
+  reported the whole edit clean, the offset silently unclaimed — the
+  exact failure mode this detector exists to catch. Root cause: a
+  freshly-inserted subtree collapsed into one coarse `ElementInserted`
+  row with no attribute detail, so any op recognizing the top tag could
+  explain the WHOLE subtree regardless of which attributes it actually
+  carried. **Fix**: new `emit_inserted_subtree` recursively decomposes a
+  fresh insert into the same per-attribute/per-child granularity
+  `contract_covers`'s existing clauses already use for "attribute added
+  to an EXISTING element" — one `ElementInserted` row per element
+  (parent-anchored, matching the removed-element convention), one
+  `AttributeAdded` row per attribute (owner-anchored), recursing into
+  element children or emitting one `TextChanged` row for text-only
+  content, mirroring `diff_element`'s own existing branch structure
+  exactly. Zero change to `contract_covers` itself needed — the
+  now-granular rows simply flow through clauses already written for the
+  "existing element" case, closing the gap for every op uniformly, not
+  just the one the reviewer happened to demonstrate. Proven red
+  (temporarily reverted just this one branch, confirmed the reviewer's
+  exact reproduction — `off: Some((123,456))` + `rot_60kdeg` in one
+  call, claiming only `ShapeRotationSet` — reports `unexplained: []`,
+  the false negative reproduced exactly) then green, with a new
+  adversarial test,
+  `detects_an_unclaimed_offset_bundled_into_the_same_fresh_xfrm_as_a_claimed_rotation`.
+  A second reviewer's two purely-cosmetic style findings (ASCII `--`
+  instead of this codebase's overwhelming em-dash convention; Markdown
+  `#` headings inside doc comments, used nowhere else) were noted but
+  deliberately deferred — non-functional, and functional correctness
+  took priority. `cargo test -p xenon-model` (66 edit.rs + 24 loss.rs,
+  up from 23 with the new test), `cargo test --workspace`, `cargo
+  clippy -p xenon-model --all-targets -- -D warnings`, `cargo fmt -p
+  xenon-model --check` all clean (workspace-wide clippy/fmt scoped to
+  just this crate to avoid transient false failures from two OTHER
+  concurrent instances' own in-flight JPEG-encoder/PDF-export work in
+  the same shared tree — confirmed via a clean, unrelated full
+  `cargo test --workspace` pass).
 - **Ninety-third run**: item 7 of the user's own "work on 4-10, your own
   recommendation for each" list — UAX #9 Rule L2 BiDi visual reordering
   (SPEC-04 LR-A3 step 5's "BiDi reorder per line" clause) — landed via a
@@ -4846,6 +4891,117 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-05 ninety-fourth run — SPEC-03 IO-A4
+## zero-silent-loss detector landed via background Workflow, personally
+## reviewed, fixed a real false-negative, and re-verified before committing)
+- Item 9 of the user's own "work on 4-10, your own recommendation for
+  each" directive: the structural loss detector, closing the first real
+  piece of SPEC-07's own "formalize into Engine" ticket. Landed by a
+  background Workflow (`xenon-loss-detector`, implement phase + 2
+  independent review agents).
+- **What the workflow built**: `crates/xenon-model/src/loss.rs`
+  (`detect_losses`, `EditOpKind` -- 11 variants covering every edit kind
+  this engine's write primitives ship -- `EditTarget`, `LossRow`/
+  `DeltaKind`/`LossSummary`, a recursive `RawTree`-based structural
+  differ with LCS child-alignment and span-based text-content compare,
+  a same-tag-sibling path-addressing scheme shared between target
+  resolution and the diff walk) and `tests/loss.rs` (23 tests). Deviated
+  deliberately from the originally-suggested signature: returns
+  `Result<LossSummary, LossDetectError>` and takes an added `target:
+  Option<EditTarget>` -- documented as load-bearing, since without
+  knowing WHICH run/shape was edited a contract can only match shape,
+  not location, and couldn't catch "a second run's own text also
+  changed" (identical shape, wrong location). `crates/xenon-model/tests/
+  edit.rs`'s `assert_only_named_part_changed` now delegates to
+  `detect_losses` instead of its own ad hoc byte-compare loop; all 66
+  pre-existing tests pass unmodified. New real-file e2e test in
+  `crates/xenon-core/tests/edit_e2e.rs` using the tracked `corpus/
+  00_smoke/ascii-text.pptx` fixture (chosen over `Test_Examples/`-based
+  ones specifically because it's tracked and always present).
+- **Both reviewers independently confirmed**, via direct execution: the
+  detector is structural, not byte-diff-with-extra-steps (attribute
+  re-quoting/reordering/whitespace changes produce zero deltas; genuine
+  same-length attribute-value swaps are correctly caught); the
+  adversarial path-anchoring property is real (one reviewer stripped
+  every `delta.path ==` guard from `contract_covers` and watched the
+  report's own adversarial tests go genuinely red, confirmed green
+  again after reverting); exhaustive `EditOpKind` matching is real (a
+  dummy enum variant with no match arm fails the build with `E0004`,
+  confirmed by both reviewers independently); zero regression
+  (`crates/xenon-model/src/edit.rs`'s own public API is byte-identical
+  to its pre-task state).
+- **A real, execution-confirmed false-negative one reviewer found
+  (their own standalone probe, not from the implementer's own test
+  suite)**: the 5 shape-transform `EditOpKind`s
+  (`ShapeOffsetSet`/`ShapeExtentSet`/`ShapeRotationSet`/`ShapeFlipHSet`/
+  `ShapeFlipVSet`) all shared one identical `fresh_xfrm` contract clause
+  ("a fresh `<a:xfrm>` appeared") -- so a single real
+  `set_shape_transform_and_reserialize` call setting BOTH `off` and
+  `rot_60kdeg` (one transaction, bundled into one freshly-inserted
+  element), claimed with `applied_ops = &[ShapeRotationSet]` only
+  (deliberately omitting `ShapeOffsetSet`), reported the whole edit
+  **clean** -- the offset silently unclaimed, exactly the failure this
+  detector's entire purpose is to catch. Root cause: a freshly-inserted
+  subtree collapsed into ONE coarse `ElementInserted{tag}` row with no
+  attribute detail, so ANY op recognizing the top tag could explain the
+  WHOLE subtree regardless of which attributes it actually carried.
+- **Fix**: new `emit_inserted_subtree` (`crates/xenon-model/src/
+  loss.rs`) replaces the one-line coarse insert with a recursive
+  decomposition -- one `ElementInserted` row per element (anchored at
+  its own parent's path, matching the pre-existing `removed_kind`
+  convention), one `AttributeAdded` row per attribute (anchored at the
+  owning element's own path), and either one `TextChanged` row for a
+  text-only element's fresh content or recursion into every element
+  child -- mirroring `diff_element`'s own existing "does either side
+  have an element child" branch exactly, so the SAME granularity a
+  matched-element attribute-add already produces now also applies to a
+  freshly-inserted one. **Zero change to `contract_covers` needed**:
+  the existing per-attribute clauses (written for "attribute added to
+  an EXISTING element") automatically now also correctly gate the
+  "element itself is fresh" case once the finer rows exist -- this
+  closes the false-negative for all 5 ops uniformly (and, as a
+  verified side effect, makes `RunColorSet`'s own fresh-`a:solidFill`
+  detection more precise too), not just a special-cased patch for the
+  one op the reviewer happened to demonstrate.
+- **Verification, red then green**: added
+  `detects_an_unclaimed_offset_bundled_into_the_same_fresh_xfrm_as_a_claimed_rotation`
+  (`crates/xenon-model/tests/loss.rs`) reproducing the reviewer's exact
+  scenario. Temporarily reverted just the `(None, Some(ai))` branch back
+  to the old coarse `inserted_kind` behavior (via `Edit`, not `git
+  stash`) and reran: reproduced the exact reported false negative
+  (`explained: [ElementInserted{tag:"a:xfrm"}], unexplained: []`) --
+  proving the test genuinely discriminates -- then restored the fix and
+  confirmed green, alongside all 23 pre-existing tests (including the
+  legitimate single-field fresh-xfrm cases, which must and do stay
+  fully explained).
+- **A second reviewer's two cosmetic-only findings, noted and
+  deliberately deferred**: `loss.rs`/`tests/loss.rs` use ASCII `--`
+  throughout instead of this codebase's overwhelming em-dash convention
+  (1529 occurrences across 67 other files, zero in these two), and
+  Markdown `#` section headings inside the module doc comment (used
+  nowhere else in the codebase). Both explicitly non-functional
+  ("neither is a functional defect" per the reviewer's own words);
+  correctness took priority this run given the real false-negative
+  above, but this is a known, named gap for a future pass, not silently
+  dropped.
+- **Full verification**: `cargo test -p xenon-model` (3 lib + 8 capture
+  + 66 edit + 4 lift_presentation + 45 lift_p0 + 7 model_index + 24 loss
+  + 8 package_read + 21 content_types + 14 rel_graph, all green);
+  `cargo test --workspace` (green, one transient build-directory-lock
+  contention from a concurrent instance's own simultaneous compile,
+  resolved by an immediate clean retry); `cargo clippy -p xenon-model
+  --all-targets -- -D warnings` and `cargo fmt -p xenon-model --check`
+  (both scoped to this crate specifically, since two OTHER concurrent
+  instances were actively mid-edit on xenon-core/xenon-raster/xenon-cli
+  in this same shared tree for unrelated JPEG-encoder/PDF-export work at
+  the same time -- scoping avoids a false failure from their transient,
+  not-yet-clean intermediate state, the same caution one of this
+  feature's OWN reviewers already had to apply for the same reason).
+- Files: `crates/xenon-model/src/lib.rs` (mod registration),
+  `crates/xenon-model/src/loss.rs` (new), `crates/xenon-model/tests/
+  loss.rs` (new), `crates/xenon-model/tests/edit.rs` (helper delegation),
+  `crates/xenon-core/tests/edit_e2e.rs` (+1 real-file test).
 
 ## Done (this iteration, 2026-08-05 ninety-third run — UAX #9 Rule L2 BiDi
 ## visual reordering landed via background Workflow, personally reviewed,

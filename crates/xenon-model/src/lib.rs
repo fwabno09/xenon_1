@@ -25,7 +25,12 @@
 //! the standalone, explicitly-first-slice function that proves the whole
 //! "mutate a value, then re-save a valid .pptx" loop against real bytes —
 //! see that module's own doc comment for exactly how narrow this is and
-//! what SPEC-07's real transactional writer still needs beyond it.
+//! what SPEC-07's real transactional writer still needs beyond it. `loss`
+//! is SPEC-03 Algorithm IO-A4, the zero-silent-loss detector
+//! (`detect_losses`) — one spec-mandated piece of that same still-future
+//! transactional writer, built standalone and testable against every op
+//! `edit` already ships; see that module's own doc comment for its exact
+//! scope and citations.
 #![forbid(unsafe_code)]
 
 pub mod capture;
@@ -35,6 +40,7 @@ pub mod edit;
 pub mod emit;
 pub mod index;
 pub mod lift;
+pub mod loss;
 pub mod object_id;
 pub mod package;
 pub mod rels;
