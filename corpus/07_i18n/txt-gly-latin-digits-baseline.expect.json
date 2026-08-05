@@ -1,0 +1,35 @@
+{
+  "expect_version": "0.1",
+  "fixture": "07_i18n/txt-gly-latin-digits-baseline",
+  "capture": null,
+  "capture_note": "No PowerPoint-captured oracle exists for this claim (SPEC-13 CO-REQ-11 capture infrastructure -- licensed pinned PowerPoint runner, capture VM -- does not exist in this environment; docs/PROGRESS.md's own standing 'CI has never run' note). This claim's expectation is instead derived from an independent, in-repo code path: a direct read of the bundled Carlito Regular font's own cmap and hmtx tables (skrifa's Charmap/GlyphMetrics), which does not exercise rustybuzz's shaping engine (the system under test) at all. See the consuming test's own doc comment (crates/xenon-core/tests/font_conformance.rs) for the full honesty statement, including a third, from-scratch hand-parsed cross-check performed once during this fixture's design.",
+  "schema_note": "Introduces one new claim kind beyond SPEC-13's own closed set (stored_font_scale, stored_row_height, line_count, line_text, break_set, box_delta, attr_value): 'glyph_advance_sequence'. Shape: { kind, object, font, sz_centipt, upem, value: [ { glyph_id, x_advance_emu, y_advance_emu, x_offset_emu, y_offset_emu }, ... ] }, one entry per glyph in visual (left-to-right, this fixture has no bidi/vertical text) order. A future SPEC-13-owned edit should fold this into the normative closed set if the pattern proves generally useful; until then it is documented here, consumed by the one test above (crates/xenon-core/tests/font_conformance.rs), per SPEC-13's own 'adding one is a harness PR with schema + at least one consuming test' rule.",
+  "claims": [
+    {
+      "kind": "line_count",
+      "object": "TextBox 1/paragraph0",
+      "value": 1
+    },
+    {
+      "kind": "glyph_advance_sequence",
+      "object": "TextBox 1/paragraph0/run0",
+      "font": "carlito-regular",
+      "text": "0123456789",
+      "sz_centipt": 4400,
+      "upem": 2048,
+      "value": [
+        { "glyph_id": 399,  "x_advance_emu": 283220, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 400,  "x_advance_emu": 283220, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 401,  "x_advance_emu": 283220, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 402,  "x_advance_emu": 283220, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 403,  "x_advance_emu": 283220, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 404,  "x_advance_emu": 283220, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 1141, "x_advance_emu": 283220, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 405,  "x_advance_emu": 283220, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 1142, "x_advance_emu": 283220, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 406,  "x_advance_emu": 283220, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 }
+      ],
+      "derivation_note": "glyph_id/x_advance_emu independently derived via skrifa cmap+hmtx (font design-unit advance is 1038 for every digit -- Carlito's digits are tabular/monospaced -- converted to EMU via xenon_layout::shape::advance_to_emu(1038, 4400, 2048) = 283220, the project's own already-independently-verified conversion formula, docs/PROGRESS.md flag (l)). Glyph ids 1141/1142 for '6'/'8' are real, confirmed facts about Carlito's own glyph-index layout, not typos -- cross-checked three independent ways during this fixture's design (skrifa charmap, a hand-rolled zero-crate binary cmap-format-4 parse, and rustybuzz's own real shaping output for this exact string)."
+    }
+  ]
+}

@@ -1,9 +1,15 @@
-# build_smoke_fixtures.ps1 -- deterministic OPC/.pptx builder for corpus/00_smoke.
+# build_smoke_fixtures.ps1 -- deterministic OPC/.pptx builder for corpus fixture
+# buckets (00_smoke by default; -Bucket selects any other bucket built the same
+# way, e.g. 07_i18n -- SPEC-16's own conformance-program fixtures).
 #
 # Interim hand-author aid per App K B.31 (fixgen v0 in Rust is the W3 ticket,
 # CO-REQ-9; this script only zips the checked-in part sources verbatim).
-# Sources:  tools/fixture-src/00_smoke/<fixture>/**   (edit these, re-run)
-# Outputs:  corpus/00_smoke/<fixture>.pptx
+# Sources:  tools/fixture-src/<bucket>/<fixture>/**   (edit these, re-run)
+# Outputs:  corpus/<bucket>/<fixture>.pptx
+#
+# -Bucket defaults to "00_smoke" so every existing invocation (no arguments)
+# builds exactly what it always has -- this is a pure generalization of the
+# original hardcoded 00_smoke-only script, not a behavior change for it.
 #
 # Determinism pins (mirrors the SPEC-03 writer-pin table where a zip tool can):
 #   - entry order: [Content_Types].xml, _rels/.rels, then ordinal path sort
@@ -22,13 +28,17 @@
 # NOT verified here: ECMA-376 schema validity, PowerPoint acceptance,
 # engine round-trip (B.31's `xenon serialize --check` gate -- engine pending).
 
+param(
+    [string]$Bucket = '00_smoke'
+)
+
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$srcRoot  = Join-Path $repoRoot 'tools\fixture-src\00_smoke'
-$outDir   = Join-Path $repoRoot 'corpus\00_smoke'
+$srcRoot  = Join-Path $repoRoot "tools\fixture-src\$Bucket"
+$outDir   = Join-Path $repoRoot "corpus\$Bucket"
 if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
 
 function Get-EntryList([string]$fixtureDir) {
