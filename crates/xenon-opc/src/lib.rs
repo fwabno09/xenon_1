@@ -12,7 +12,13 @@
 //! bytes under SPEC-03's pinned writer table (IO-A7); today it only proves
 //! the "nothing is dirty" path (`reserialize_unedited`) — the model-level
 //! clean/dirty writer lands separately.
+//!
+//! `fingerprint` computes the IO-REQ-23 input SHA-256 fingerprint (the
+//! `input_sha256` report-envelope field, Appendix E) over the raw byte
+//! stream, ahead of any ZIP/OPC interpretation — `xenon_model::Package`
+//! wires it into `Package::open`.
 #![forbid(unsafe_code)]
 
 pub mod container;
+pub mod fingerprint;
 pub mod writer;
