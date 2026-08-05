@@ -1,1 +1,6 @@
 /target
+# tools/xenon-corpus is a standalone Cargo workspace of its own (see its
+# Cargo.toml doc comment / spec13.tex "Harness-vs-engine separation"), so
+# its own /target needs its own ignore entry -- the root /target above
+# does not reach into it.
+tools/xenon-corpus/target
