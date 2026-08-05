@@ -1,0 +1,23 @@
+# Golden fixture registry: three site kinds (toml-line, json-line,
+# line-regex), all agreeing on 0.1.0. Declaration order is deliberately
+# NOT alphabetical (header-banner, cargo-toml, package-json) so tests can
+# prove stamp_version.py iterates in registry-declaration order rather
+# than sorting by name.
+
+[[site]]
+name = "header-banner"
+path = "xenon.h"
+kind = "line-regex"
+pattern = '^// xenon\.h --- engine version (\d+\.\d+\.\d+) \(generated, do not edit by hand\)$'
+
+[[site]]
+name = "cargo-toml"
+path = "Cargo.toml"
+kind = "toml-line"
+key = "workspace.package.version"
+
+[[site]]
+name = "package-json"
+path = "package.json"
+kind = "json-line"
+key = "version"

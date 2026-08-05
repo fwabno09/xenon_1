@@ -1,0 +1,6 @@
+{
+  "name": "@xenon/engine",
+  "version": "0.1.0",
+  "description": "fixture package --- this field must survive a stamp untouched",
+  "license": "Apache-2.0"
+}

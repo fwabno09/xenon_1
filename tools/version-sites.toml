@@ -1,0 +1,27 @@
+# tools/version-sites.toml --- SPEC-18 "Version-stamping script
+# (specification)" site registry.
+#
+# Every location that carries the engine version string is a row here, and
+# tools/stamp_version.py reads ONLY this file --- it never greps the tree
+# for version-shaped strings (spec18.tex's own stated reason: false
+# positives in test fixtures would make grep-stamping a fixture-corruption
+# generator). Adding a version site means adding a row here, nothing more.
+#
+# Today the workspace Cargo.toml is the *only* real site: every workspace
+# crate's own Cargo.toml uses `version.workspace = true` (inheritance, not
+# an independent stamp) and `xenon version` derives its printed version
+# from CARGO_PKG_VERSION at compile time (crates/xenon-cli/src/main.rs),
+# so it never needs its own row either --- both already track this single
+# source of truth for free. The artifact-matrix sites named in spec18.tex
+# that don't exist yet in the tree (npm package.json, the C header banner,
+# schema "engine" defaults, container image labels, docs conf) get their
+# own [[site]] row the day the corresponding artifact is added; inventing
+# rows for files that don't exist yet would just make --check fail against
+# nothing, which is the same dishonesty this project's changelog tooling
+# already rejected for backfilled fragments.
+
+[[site]]
+name = "workspace-cargo-toml"
+path = "Cargo.toml"
+kind = "toml-line"
+key = "workspace.package.version"
