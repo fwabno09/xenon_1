@@ -175,14 +175,14 @@ fn render_entry_points_use_true_presentation_order_not_lexicographic() {
     );
 
     let via_index =
-        render_slide_by_index(&bytes, Some(2), None).expect("render_slide_by_index renders");
+        render_slide_by_index(&bytes, Some(2), None, None).expect("render_slide_by_index renders");
     assert_eq!(
         via_index, expected,
         "render_slide_by_index(.., Some(2), ..) must render true_order[1] (slide2.xml), \
          not lexicographic[1] (slide10.xml)"
     );
 
-    let outcomes = render_all_slides(&bytes, None, false).expect("renders all");
+    let outcomes = render_all_slides(&bytes, None, None, false).expect("renders all");
     assert_eq!(outcomes.len(), 11, "all 11 slide-typed parts attempted");
     let second = outcomes[1]
         .result

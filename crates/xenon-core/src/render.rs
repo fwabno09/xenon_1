@@ -19,6 +19,7 @@ use xenon_model::tree::AlignKind;
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{GlyphRunPaint, GradientStop, LinearGradient, Rgba8, StrokeStyle};
 use xenon_raster::render::{
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images,
     render_scene_png,
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images,
 };
@@ -758,6 +759,98 @@ pub fn render_slide_png_with_theme(
     part_name: &str,
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
+    let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+        &inputs.scene,
+        &inputs.fills,
+        &inputs.kinds,
+        &inputs.strokes,
+        &inputs.widths,
+        &inputs.styles,
+        scale_fx,
+        inputs.background,
+        &inputs.gradients,
+        &inputs.glyph_runs,
+        CARLITO_REGULAR,
+        &inputs.images,
+    )
+    .map_err(|e| RenderSlideError::Raster(e.to_string()))
+}
+
+/// The direct JPEG sibling of [`render_slide_png_with_theme`] — same
+/// signature, same [`resolve_slide_render_inputs`] call (every resolve/
+/// filter/color-conversion/glyph-run-building step both functions need is
+/// one real shared implementation, not two copies that could drift), and
+/// therefore the same resolved scene, fills, strokes, gradients, glyph
+/// runs, and images reach the raster backend either way — the two
+/// functions diverge only at their final call:
+/// [`render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`]
+/// (App K B.10-analogous pinned JPEG settings, `docs/decisions/
+/// dep-intake-010-jpeg-encoder.md` / `docs/decisions/
+/// media-intake-003-jpeg-raster-encode.md`) instead of
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`].
+///
+/// **Naming/currency convention**: unlike `render_slide_png_with_theme`
+/// (that function's own doc comment names it the stable "current richest
+/// render entry point" every iteration extends *in place*, pinned by
+/// `render_e2e.rs`'s `cli_example_calls_the_current_richest_render_entry_point`
+/// test), this function is a *format* sibling, not a competing, drifting
+/// "richer" entry point — it shares 100% of the PNG path's own resolved
+/// paint parameters via [`resolve_slide_render_inputs`], so a future
+/// feature addition to that shared helper reaches both formats
+/// automatically, the same "one implementation, two encode calls" shape
+/// `xenon_raster::render::paint_scene` already establishes one layer down.
+pub fn render_slide_jpeg_with_theme(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    scale_fx: i64,
+) -> Result<Vec<u8>, RenderSlideError> {
+    let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+        &inputs.scene,
+        &inputs.fills,
+        &inputs.kinds,
+        &inputs.strokes,
+        &inputs.widths,
+        &inputs.styles,
+        scale_fx,
+        inputs.background,
+        &inputs.gradients,
+        &inputs.glyph_runs,
+        CARLITO_REGULAR,
+        &inputs.images,
+    )
+    .map_err(|e| RenderSlideError::Raster(e.to_string()))
+}
+
+/// Every step [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
+/// share, factored into one place so the two encode formats can never see
+/// different resolved paint parameters by accident: resolve the scene +
+/// theme-derived fill/stroke/gradient/background colors
+/// ([`resolve_slide_scene_with_theme`]), filter out unpaintable
+/// `GraphicFrame` shapes, convert every [`ResolvedColor`] to the raster
+/// backend's own [`Rgba8`], and build this slide's own glyph runs
+/// ([`build_glyph_runs`]) — everything up through the point pixels are
+/// finalized (`scale_fx` is deliberately *not* resolved here, since it is
+/// each caller's own, non-shared final-encode-call parameter, not
+/// something the XML resolves).
+struct SlideRenderInputs {
+    scene: ResolvedScene,
+    fills: Vec<(ObjectId, Rgba8)>,
+    kinds: Vec<(ObjectId, PathKind)>,
+    strokes: Vec<(ObjectId, Rgba8)>,
+    widths: Vec<(ObjectId, i64)>,
+    styles: Vec<(ObjectId, StrokeStyle)>,
+    background: Rgba8,
+    gradients: Vec<(ObjectId, LinearGradient)>,
+    glyph_runs: Vec<(ObjectId, GlyphRunPaint)>,
+    images: Vec<(ObjectId, Vec<u8>)>,
+}
+
+fn resolve_slide_render_inputs(
+    pptx_bytes: &[u8],
+    part_name: &str,
+) -> Result<SlideRenderInputs, RenderSlideError> {
     let SlideSceneWithFills {
         mut scene,
         fills,
@@ -795,21 +888,18 @@ pub fn render_slide_png_with_theme(
         .collect();
     let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
         build_glyph_runs(text_runs, &run_styles, &paragraph_aligns, &scene);
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
-        &scene,
-        &fills,
-        &kinds,
-        &strokes,
-        &widths,
-        &styles,
-        scale_fx,
-        resolved_color_to_rgba8(background),
-        &gradients,
-        &glyph_runs,
-        CARLITO_REGULAR,
-        &images,
-    )
-    .map_err(|e| RenderSlideError::Raster(e.to_string()))
+    Ok(SlideRenderInputs {
+        scene,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        background: resolved_color_to_rgba8(background),
+        gradients,
+        glyph_runs,
+        images,
+    })
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color
@@ -3614,6 +3704,9 @@ pub enum CliRenderError {
     /// [`xenon_layout::math::parse_scale_fx`]'s grammar (not a decimal
     /// string in `(0, 16.0]`).
     InvalidScale(String),
+    /// The `format` argument was neither `"png"` nor `"jpeg"` (nor
+    /// `None`) — see [`parse_render_format`].
+    InvalidFormat(String),
     /// [`xenon_model::package::Package::open`] failed (container or
     /// required-structure class).
     Package(PackageError),
@@ -3622,7 +3715,8 @@ pub enum CliRenderError {
     /// The requested 1-based slide index is `0`, or exceeds the deck's
     /// slide count (`available`).
     SlideIndexOutOfRange { requested: u32, available: usize },
-    /// [`render_slide_png_with_theme`] itself failed for the selected part.
+    /// [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
+    /// itself failed for the selected part.
     Render(RenderSlideError),
 }
 
@@ -3633,6 +3727,12 @@ impl core::fmt::Display for CliRenderError {
                 f,
                 "invalid scale {s:?}: must be a decimal string in (0, 16.0]"
             ),
+            CliRenderError::InvalidFormat(s) => {
+                write!(
+                    f,
+                    "invalid format {s:?}: must be \"png\", \"jpeg\", or \"pdf\""
+                )
+            }
             CliRenderError::Package(e) => write!(f, "package open failed: {e}"),
             CliRenderError::NoSlideParts => write!(f, "no slide-typed part found in package"),
             CliRenderError::SlideIndexOutOfRange {
@@ -3649,33 +3749,105 @@ impl core::fmt::Display for CliRenderError {
 
 impl std::error::Error for CliRenderError {}
 
+/// The two encode formats `xenon render`'s own `--format` flag selects
+/// between (`crates/xenon-cli/src/main.rs`'s own usage string). Not yet
+/// named by any spec text (SPEC-11's own per-command reference predates
+/// this flag) — an engine-policy-level CLI surface addition, same
+/// "recorded here, spec catches up later" posture this workspace's own
+/// registry-discipline flags already take for a handful of documented
+/// interpretation gaps (`docs/PROGRESS.md`'s flags (h)-(m)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderFormat {
+    /// `render_slide_png_with_theme` — App K B.10's pinned PNG settings.
+    Png,
+    /// `render_slide_jpeg_with_theme` — `docs/decisions/
+    /// dep-intake-010-jpeg-encoder.md`'s pinned JPEG settings.
+    Jpeg,
+    /// [`crate::pdf::render_slide_pdf_with_theme`] — a one-page PDF
+    /// wrapping this slide's own rendered raster, per `docs/decisions/
+    /// pdf-export-001-hand-rolled-writer.md`.
+    Pdf,
+}
+
+/// `format` (the raw `--format` flag value, or `None` for every pre-
+/// existing caller that never passed one) -> [`RenderFormat`], defaulting
+/// to [`RenderFormat::Png`] on `None` — the exact "`None` means the
+/// pre-this-parameter behavior" contract [`render_slide_by_index`]/
+/// [`render_all_slides`]'s own `scale: Option<&str>` parameter already
+/// established, extended to this new parameter so every call site that
+/// existed before `--format` landed (every test in this workspace, and
+/// every `xenon-cli` invocation before this run) stays byte-identical
+/// without itself changing. Case-sensitive, exact `"png"`/`"jpeg"` only —
+/// no case-folding/aliasing, matching this parser's own existing
+/// `--slide`/`--scale` values, neither of which fold case either.
+fn parse_render_format(format: Option<&str>) -> Result<RenderFormat, CliRenderError> {
+    match format {
+        None | Some("png") => Ok(RenderFormat::Png),
+        Some("jpeg") => Ok(RenderFormat::Jpeg),
+        Some("pdf") => Ok(RenderFormat::Pdf),
+        Some(other) => Err(CliRenderError::InvalidFormat(other.to_string())),
+    }
+}
+
+/// [`RenderFormat::Png`]/[`RenderFormat::Jpeg`]'s own one-line dispatch to
+/// [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`] —
+/// shared by [`render_slide_by_index`] and [`render_all_slides`] so
+/// neither has to duplicate this `match`.
+fn render_slide_bytes(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    scale_fx: i64,
+    format: RenderFormat,
+) -> Result<Vec<u8>, RenderSlideError> {
+    match format {
+        RenderFormat::Png => render_slide_png_with_theme(pptx_bytes, part_name, scale_fx),
+        RenderFormat::Jpeg => render_slide_jpeg_with_theme(pptx_bytes, part_name, scale_fx),
+        RenderFormat::Pdf => {
+            crate::pdf::render_slide_pdf_with_theme(pptx_bytes, part_name, scale_fx)
+        }
+    }
+}
+
 /// Open `pptx_bytes`, pick its `slide_index_1based`'th slide-typed part in
 /// [`ordered_slide_part_names`]'s order (defaulting to `1`, the first
 /// slide, when `None`; `Some(0)` is out of range, not a silent alias for
 /// `1`), parse `scale` with [`xenon_layout::math::parse_scale_fx`]
 /// (defaulting to [`xenon_layout::math::SCALE_FX_ONE`] — "no scaling" —
-/// when `None`), and render it via [`render_slide_png_with_theme`].
+/// when `None`), parse `format` with [`parse_render_format`] (defaulting
+/// to [`RenderFormat::Png`] when `None`), and render it via
+/// [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`].
 ///
 /// This is the one composition `xenon-cli`'s `render` subcommand calls
 /// (SPEC-11's per-command reference for `xenon render`, single-slide mode
 /// only — `--all` batch mode is not implemented yet, see
 /// `crates/xenon-cli/src/main.rs`'s own doc comment). It does not add any
 /// new *rendering* capability — it still calls
-/// [`render_slide_png_with_theme`] unchanged — so it does not need to
-/// extend that function in place; it is a caller-argument-resolution
-/// wrapper (open, select-by-index, parse-scale), not a new render
-/// function. See [`CliRenderError`]'s own doc comment for why this lives
+/// [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
+/// unchanged — so it does not need to extend either of those in place; it
+/// is a caller-argument-resolution wrapper (open, select-by-index,
+/// parse-scale, parse-format), not a new render function.
+///
+/// **`format`, a new required parameter this run**: same "extend the
+/// caller-argument-resolution wrapper in place, update every call site"
+/// posture [`render_slide_png_with_theme`]'s own doc comment already
+/// established for `scale_fx` becoming required — `format: None` at any
+/// existing call site (every test in this workspace, and
+/// `crates/xenon-cli/src/main.rs`'s own pre-`--format` call sites) is
+/// byte-identical to this parameter's own absence before this run. See
+/// [`CliRenderError`]'s own doc comment for why this composition lives
 /// here instead of in `xenon-cli`.
 pub fn render_slide_by_index(
     pptx_bytes: &[u8],
     slide_index_1based: Option<u32>,
     scale: Option<&str>,
+    format: Option<&str>,
 ) -> Result<Vec<u8>, CliRenderError> {
     let scale_fx = match scale {
         Some(s) => xenon_layout::math::parse_scale_fx(s)
             .ok_or_else(|| CliRenderError::InvalidScale(s.to_string()))?,
         None => xenon_layout::math::SCALE_FX_ONE,
     };
+    let format = parse_render_format(format)?;
 
     let xml_limits = XmlLimits::default();
     let package = Package::open(pptx_bytes, &OpcLimits::default(), &xml_limits)
@@ -3701,7 +3873,7 @@ pub fn render_slide_by_index(
                 available: names.len(),
             })?;
 
-    render_slide_png_with_theme(pptx_bytes, part_name, scale_fx).map_err(CliRenderError::Render)
+    render_slide_bytes(pptx_bytes, part_name, scale_fx, format).map_err(CliRenderError::Render)
 }
 
 /// [`crate::presentation::slide_order`]'s true `p:sldIdLst`-resolved
@@ -3754,14 +3926,20 @@ pub struct SlideRenderOutcome {
 /// already draws.
 ///
 /// A failure that prevents *any* slide from being attempted at all
-/// (invalid scale, package-open failure, zero slide-typed parts) is still
-/// a top-level `Err(CliRenderError)`, exactly like [`render_slide_by_index`]
-/// — the "continue past failures" policy is about individual slides
-/// within an openable package, not about the package failing to open at
-/// all.
+/// (invalid scale, invalid format, package-open failure, zero slide-typed
+/// parts) is still a top-level `Err(CliRenderError)`, exactly like
+/// [`render_slide_by_index`] — the "continue past failures" policy is
+/// about individual slides within an openable package, not about the
+/// package failing to open at all.
+///
+/// **`format`, a new required parameter this run**: same posture as
+/// [`render_slide_by_index`]'s own identical addition — `format: None` at
+/// any existing call site is byte-identical to this parameter's own
+/// absence before this run (every slide renders PNG, as it always did).
 pub fn render_all_slides(
     pptx_bytes: &[u8],
     scale: Option<&str>,
+    format: Option<&str>,
     fail_fast: bool,
 ) -> Result<Vec<SlideRenderOutcome>, CliRenderError> {
     let scale_fx = match scale {
@@ -3769,6 +3947,7 @@ pub fn render_all_slides(
             .ok_or_else(|| CliRenderError::InvalidScale(s.to_string()))?,
         None => xenon_layout::math::SCALE_FX_ONE,
     };
+    let format = parse_render_format(format)?;
 
     let xml_limits = XmlLimits::default();
     let package = Package::open(pptx_bytes, &OpcLimits::default(), &xml_limits)
@@ -3782,7 +3961,7 @@ pub fn render_all_slides(
     let mut outcomes = Vec::with_capacity(names.len());
     for (i, part_name) in names.iter().enumerate() {
         let index_1based = u32::try_from(i + 1).unwrap_or(u32::MAX);
-        let result = render_slide_png_with_theme(pptx_bytes, part_name, scale_fx);
+        let result = render_slide_bytes(pptx_bytes, part_name, scale_fx, format);
         let failed = result.is_err();
         outcomes.push(SlideRenderOutcome {
             index_1based,

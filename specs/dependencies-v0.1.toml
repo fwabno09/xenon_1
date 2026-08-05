@@ -39,6 +39,17 @@
 # note's own "A gap, stated up front, plainly" section (same posture
 # dep-intake-008's zune-jpeg addition took). once_cell (already pinned
 # since dep-intake-004) gains a second used_by entry, no version change.
+# Amended by dep-intake-010 (2026-08-05): jpeg-encoder, a genuine new
+# crates.io fetch (direct xenon-raster dependency, zero transitive crates of
+# its own), for JPEG raster *output* encode (App K B.10's pinned-encoder-
+# settings precedent, extended to a second output format --
+# docs/decisions/media-intake-003-jpeg-raster-encode.md). Not related to
+# dep-intake-008's own zune-jpeg entry below, which is JPEG *decode* of
+# untrusted embedded picture bytes -- the two crates solve opposite
+# directions of the same file format and neither depends on the other.
+# Originally numbered 009 too; renumbered to 010 after a same-session
+# collision with the tracing intake immediately above, resolved in
+# tracing's favor since its own registration reached this file first.
 
 schema = 1
 
@@ -635,3 +646,14 @@ used_by = ["tracing"]
 features = []
 concern = "tracing's own pin-projection helper for its async Instrumented<T> future wrapper; 9 real unsafe usages, all inside a declarative macro template this workspace's own code never invokes directly (recorded in the intake note)"
 intake = "docs/decisions/dep-intake-009-tracing.md"
+
+[[dependency]]
+name = "jpeg-encoder"
+version = "0.7.1"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+license = "(MIT OR Apache-2.0) AND IJG"
+kind = "direct"
+used_by = ["xenon-raster"]
+features = ["std"] # default-features = false: disables this crate's own optional "simd"/"benchmark" features -- with "simd" off, the crate's own lib.rs top-level `#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]` attribute is unconditionally active, compiler-enforced (dep-intake-010 sec4)
+concern = "JPEG raster-image OUTPUT encode (App K B.10's pinned-encoder-settings precedent, extended to a second output format, App K B.1); xenon_raster::render::encode_jpeg. Zero transitive dependencies of its own -- confirmed via a real `cargo build`'s own resolved Cargo.lock (two packages total: this crate and the disposable scratch binary depending on it)."
+intake = "docs/decisions/dep-intake-010-jpeg-encoder.md; docs/decisions/media-intake-003-jpeg-raster-encode.md"

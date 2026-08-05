@@ -23,6 +23,10 @@ xenon-core = { path = "../xenon-core" }
 # pinned `png` crate `xenon-core`'s own render_e2e.rs already depends on
 # for this exact purpose, not a new decode-capability admission.
 png = { workspace = true }
+# Same posture, for `--format jpeg`'s own real JPEG output: reusing the
+# already-pinned intake-008 `zune-jpeg` crate (xenon-raster's own JPEG
+# decoder), not a new decode-capability admission.
+zune-jpeg = { workspace = true }
 
 [lints]
 workspace = true

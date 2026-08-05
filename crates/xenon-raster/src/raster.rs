@@ -36,6 +36,13 @@ pub enum RasterError {
     PixmapAllocation,
     /// The `png` crate reported an encode failure.
     Encode,
+    /// The `jpeg-encoder` crate reported an encode failure
+    /// (`xenon_raster::render::encode_jpeg`, `docs/decisions/
+    /// dep-intake-010-jpeg-encoder.md`) — kept as its own variant rather
+    /// than widening [`RasterError::Encode`]'s existing meaning after the
+    /// fact: that variant's own name and `Display` text were fixed,
+    /// PNG-specific, before a second output format existed.
+    JpegEncode,
 }
 
 impl core::fmt::Display for RasterError {
@@ -44,6 +51,7 @@ impl core::fmt::Display for RasterError {
             RasterError::InvalidDimensions => write!(f, "slide dimensions resolve to 0x0 px"),
             RasterError::PixmapAllocation => write!(f, "pixmap allocation failed"),
             RasterError::Encode => write!(f, "PNG encode failed"),
+            RasterError::JpegEncode => write!(f, "JPEG encode failed"),
         }
     }
 }

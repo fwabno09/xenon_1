@@ -434,7 +434,8 @@ fn resolving_a_second_fixture_into_an_already_populated_binding_fully_overwrites
 #[test]
 fn real_cli_render_entry_point_paints_non_blank_ink_for_the_resolved_digits() {
     let bytes = fixture_bytes();
-    let png_bytes = render_slide_by_index(&bytes, Some(1), None).expect("the fixture must render");
+    let png_bytes =
+        render_slide_by_index(&bytes, Some(1), None, None).expect("the fixture must render");
     let (width, height, pixels) = decode_png(&png_bytes);
     assert!(width > 0 && height > 0);
     let bbox = non_white_bbox(width, height, &pixels);
@@ -452,7 +453,7 @@ fn real_cli_render_entry_point_paints_non_blank_ink_for_the_resolved_digits() {
     // here specifically through this fixture): repeat renders must be
     // byte-identical PNGs.
     for _ in 0..5 {
-        let again = render_slide_by_index(&bytes, Some(1), None).expect("re-render");
+        let again = render_slide_by_index(&bytes, Some(1), None, None).expect("re-render");
         assert_eq!(
             again, png_bytes,
             "render must be byte-identical on repeat invocation"

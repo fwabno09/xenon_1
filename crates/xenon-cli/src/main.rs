@@ -16,7 +16,31 @@
 //! digits, `slide%03d.png`), a per-slide failure is reported on stderr
 //! and does not stop the remaining slides unless `--fail-fast` is given,
 //! and the process exits 1 if *any* slide failed (0 only if every slide
-//! rendered). This is still a **narrow subset** of SPEC-11's full `xenon
+//! rendered). **`--format png|jpeg` added** (JPEG output encode,
+//! `docs/decisions/dep-intake-010-jpeg-encoder.md` /
+//! `docs/decisions/media-intake-003-jpeg-raster-encode.md`): defaults to
+//! `png` -- every invocation that never passes this flag behaves exactly
+//! as before this flag existed, single-slide or `--all` alike; `--all`
+//! mode's own per-slide file extension follows the selected format
+//! (`slideNNN.png` vs `slideNNN.jpeg`), while single-slide mode's `-o`
+//! path is always written exactly as given (its extension is cosmetic,
+//! not format-selecting -- `--format` alone chooses the actual bytes).
+//! **`--format pdf` added** (`docs/decisions/
+//! pdf-export-001-hand-rolled-writer.md`): single-slide mode needs no
+//! special-casing at all -- `render_slide_by_index` already dispatches
+//! `--format pdf` to a one-page-PDF encode the same way it dispatches
+//! `png`/`jpeg`, and `run_render_single` writes whatever bytes come back
+//! to `-o` unchanged, format-agnostic as it always was. `--all --format
+//! pdf` is the one real shape change: unlike every other `--all` mode,
+//! `-o` names a single output *file* (one combined multi-page PDF for the
+//! whole deck), not a directory -- unlike `slideNNN.{png,jpeg}`,
+//! individual pages cannot be split back out of one PDF file, so there is
+//! no per-slide file-naming scheme to parallel. `--fail-fast` is accepted
+//! but has no additional effect in this combination: a combined multi-page
+//! PDF already has nothing "continue past a failing slide" could mean
+//! (see that design doc's own §7), so the first per-slide failure always
+//! aborts the whole `--all --format pdf` call, `--fail-fast` or not. This
+//! is still a **narrow subset** of SPEC-11's full `xenon
 //! render` reference, not the whole command:
 //!
 //! - **No `--thumb-edge`** (the scale/thumb-edge choice SPEC-11 names as
@@ -104,25 +128,36 @@ use std::time::Instant;
 
 use xenon_core::obs::{self, Level, TraceId};
 use xenon_core::open::open_summary;
+use xenon_core::pdf::render_all_slides_pdf;
 use xenon_core::render::{render_all_slides, render_slide_by_index, CliRenderError};
 
 const USAGE: &str = "\
 usage:
-    xenon render FILE [--slide N] [--scale S] -o OUT.png
-    xenon render FILE --all [--fail-fast] [--scale S] -o OUTDIR
+    xenon render FILE [--slide N] [--scale S] [--format png|jpeg|pdf] -o OUT
+    xenon render FILE --all [--fail-fast] [--scale S] [--format png|jpeg|pdf] -o OUTDIR|OUT.pdf
     xenon open FILE [--json]
     xenon version
 
     FILE           path to a .pptx package
     --slide N      1-based slide index (default: 1, the first slide)
-    --all          render every slide to OUTDIR/slideNNN.png (mutually
-                   exclusive with --slide)
+    --all          render every slide (mutually exclusive with --slide);
+                   with --format pdf, combines every slide into ONE
+                   multi-page PDF at -o (a file, not a directory);
+                   otherwise renders OUTDIR/slideNNN.{png,jpeg}
     --fail-fast    with --all, stop at the first slide that fails to
                    render instead of continuing past it (ignored without
-                   --all)
+                   --all; has no additional effect with --format pdf,
+                   which already always stops at the first failure --
+                   see crates/xenon-cli/src/main.rs's own doc comment)
     --scale S      render-scale k as a decimal string, e.g. \"1.5\" (default: \"1.0\")
-    -o, --out P    output PNG path (single-slide mode) or output
-                   directory (--all mode, created if missing); required
+    --format F     output encode format, \"png\", \"jpeg\", or \"pdf\" (default:
+                   \"png\" -- every invocation that never passes this flag
+                   renders exactly as before this flag existed)
+    -o, --out P    output path (single-slide mode, or --all --format pdf:
+                   exactly the file named, whatever its extension --
+                   --format controls the actual bytes written, not this
+                   path) or output directory (--all mode without
+                   --format pdf, created if missing); required
     --json         (open only) print the {slides,parts,variant} summary as
                    one JSON object on stdout instead of a human line
 
@@ -258,6 +293,7 @@ struct RenderArgs {
     all: bool,
     fail_fast: bool,
     scale: Option<String>,
+    format: Option<String>,
     out: String,
 }
 
@@ -270,6 +306,7 @@ fn parse_render_args(args: &[String]) -> Result<RenderArgs, String> {
     let mut all = false;
     let mut fail_fast = false;
     let mut scale: Option<String> = None;
+    let mut format: Option<String> = None;
     let mut out: Option<String> = None;
 
     let mut i = 0;
@@ -297,6 +334,13 @@ fn parse_render_args(args: &[String]) -> Result<RenderArgs, String> {
                     .get(i)
                     .ok_or_else(|| "--scale requires a value".to_string())?;
                 scale = Some(v.clone());
+            }
+            "--format" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--format requires a value".to_string())?;
+                format = Some(v.clone());
             }
             "-o" | "--out" => {
                 i += 1;
@@ -332,6 +376,7 @@ fn parse_render_args(args: &[String]) -> Result<RenderArgs, String> {
         all,
         fail_fast,
         scale,
+        format,
         out,
     })
 }
@@ -375,7 +420,16 @@ fn run_render_dispatch(args: &[String]) -> u8 {
     };
 
     if parsed.all {
-        run_render_all(&parsed, &bytes)
+        // `--all --format pdf` is the one combination that produces a
+        // single combined file rather than one file per slide (see this
+        // module's own doc comment) -- routed to its own function rather
+        // than folded into `run_render_all`'s own directory-of-files
+        // shape, which does not apply here.
+        if parsed.format.as_deref() == Some("pdf") {
+            run_render_all_pdf(&parsed, &bytes)
+        } else {
+            run_render_all(&parsed, &bytes)
+        }
     } else {
         run_render_single(&parsed, &bytes)
     }
@@ -389,9 +443,9 @@ fn run_render_dispatch(args: &[String]) -> u8 {
 /// where it does).
 fn cli_render_error_exit_code(e: &CliRenderError) -> u8 {
     match e {
-        // A malformed --scale value, caught before any engine work
-        // happens, is a usage error, not an engine finding.
-        CliRenderError::InvalidScale(_) => 3,
+        // A malformed --scale/--format value, caught before any engine
+        // work happens, is a usage error, not an engine finding.
+        CliRenderError::InvalidScale(_) | CliRenderError::InvalidFormat(_) => 3,
         // Everything else here is the engine looking at real
         // package/slide-selection content and saying no.
         CliRenderError::Package(_)
@@ -402,7 +456,12 @@ fn cli_render_error_exit_code(e: &CliRenderError) -> u8 {
 }
 
 fn run_render_single(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
-    let png_bytes = match render_slide_by_index(bytes, parsed.slide, parsed.scale.as_deref()) {
+    let out_bytes = match render_slide_by_index(
+        bytes,
+        parsed.slide,
+        parsed.scale.as_deref(),
+        parsed.format.as_deref(),
+    ) {
         Ok(bytes) => bytes,
         Err(e) => {
             let code = cli_render_error_exit_code(&e);
@@ -411,13 +470,13 @@ fn run_render_single(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
         }
     };
 
-    match fs::write(&parsed.out, &png_bytes) {
+    match fs::write(&parsed.out, &out_bytes) {
         Ok(()) => {
             println!(
                 "rendered {} -> {} ({} bytes)",
                 parsed.file,
                 parsed.out,
-                png_bytes.len()
+                out_bytes.len()
             );
             0
         }
@@ -429,12 +488,13 @@ fn run_render_single(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
 }
 
 /// SPEC-11's `xenon render --all` batch mode: every slide-typed part
-/// renders to `OUTDIR/slideNNN.png` (zero-padded to 3 digits, the
-/// `slide%03d.png` citation); a per-slide failure prints to stderr and
-/// (absent `--fail-fast`) does not stop the remaining slides; the process
-/// exits 1 if *any* slide failed, 0 only if every slide rendered. `-o`
-/// names the output *directory* here, not a file -- created via
-/// `create_dir_all` if it does not already exist.
+/// renders to `OUTDIR/slideNNN.{png,jpeg}` (zero-padded to 3 digits, the
+/// `slide%03d.png` citation, extended to `--format jpeg`'s own
+/// `slide%03d.jpeg`); a per-slide failure prints to stderr and (absent
+/// `--fail-fast`) does not stop the remaining slides; the process exits 1
+/// if *any* slide failed, 0 only if every slide rendered. `-o` names the
+/// output *directory* here, not a file -- created via `create_dir_all` if
+/// it does not already exist.
 fn run_render_all(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
     if let Err(e) = fs::create_dir_all(&parsed.out) {
         eprintln!(
@@ -444,7 +504,12 @@ fn run_render_all(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
         return 4;
     }
 
-    let outcomes = match render_all_slides(bytes, parsed.scale.as_deref(), parsed.fail_fast) {
+    let outcomes = match render_all_slides(
+        bytes,
+        parsed.scale.as_deref(),
+        parsed.format.as_deref(),
+        parsed.fail_fast,
+    ) {
         Ok(outcomes) => outcomes,
         Err(e) => {
             let code = cli_render_error_exit_code(&e);
@@ -453,10 +518,24 @@ fn run_render_all(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
         }
     };
 
+    // `render_all_slides` above already validated `parsed.format` (an
+    // invalid value returns `Err(CliRenderError::InvalidFormat)` before
+    // any `SlideRenderOutcome` ever exists, handled above) -- by this
+    // point it is genuinely `None`/`Some("png")`/`Some("jpeg")`, so a
+    // literal string match here picks the matching file extension without
+    // re-validating anything itself (CLI-INV-1: file *naming* is this
+    // crate's own presentation concern, not a second copy of the engine's
+    // own format-parsing/validation logic).
+    let ext = if parsed.format.as_deref() == Some("jpeg") {
+        "jpeg"
+    } else {
+        "png"
+    };
+
     let mut rendered = 0usize;
     let mut failed = 0usize;
     for outcome in &outcomes {
-        let png_bytes = match &outcome.result {
+        let out_bytes = match &outcome.result {
             Ok(b) => b,
             Err(e) => {
                 failed += 1;
@@ -464,14 +543,14 @@ fn run_render_all(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
                 continue;
             }
         };
-        let out_path = format!("{}/slide{:03}.png", parsed.out, outcome.index_1based);
-        match fs::write(&out_path, png_bytes) {
+        let out_path = format!("{}/slide{:03}.{ext}", parsed.out, outcome.index_1based);
+        match fs::write(&out_path, out_bytes) {
             Ok(()) => {
                 rendered += 1;
                 println!(
                     "rendered slide {} -> {out_path} ({} bytes)",
                     outcome.index_1based,
-                    png_bytes.len()
+                    out_bytes.len()
                 );
             }
             Err(e) => {
@@ -499,5 +578,46 @@ fn run_render_all(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
         1
     } else {
         0
+    }
+}
+
+/// `xenon render --all --format pdf`: combines every slide-typed part
+/// into **one** multi-page PDF (`xenon_core::pdf::render_all_slides_pdf`,
+/// `docs/decisions/pdf-export-001-hand-rolled-writer.md`), written to `-o`
+/// as a single file -- unlike every other `--all` mode, `-o` is never
+/// treated as a directory here (no `create_dir_all` call), the same
+/// "write exactly the path given" contract single-slide mode's own
+/// `run_render_single` already has, since there is exactly one output
+/// file to name either way.
+///
+/// All-or-nothing: the first slide that fails to render aborts the whole
+/// call (mapped through the same [`cli_render_error_exit_code`] every
+/// other `CliRenderError` already uses) -- there is no partial-PDF/
+/// `--fail-fast` concept here, see `xenon_core::pdf::render_all_slides_pdf`'s
+/// own doc comment for why.
+fn run_render_all_pdf(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
+    let pdf_bytes = match render_all_slides_pdf(bytes, parsed.scale.as_deref()) {
+        Ok(b) => b,
+        Err(e) => {
+            let code = cli_render_error_exit_code(&e);
+            eprintln!("xenon render --all: {e}");
+            return code;
+        }
+    };
+
+    match fs::write(&parsed.out, &pdf_bytes) {
+        Ok(()) => {
+            println!(
+                "rendered {} -> {} ({} bytes, multi-page PDF)",
+                parsed.file,
+                parsed.out,
+                pdf_bytes.len()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("xenon render --all: cannot write {:?}: {e}", parsed.out);
+            4
+        }
     }
 }

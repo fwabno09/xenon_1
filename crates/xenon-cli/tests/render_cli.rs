@@ -125,7 +125,7 @@ fn render_defaults_to_slide_1_matching_render_slide_by_index() {
     let via_cli = fs::read(&out).expect("read CLI output PNG");
     let bytes = fs::read(&fixture).expect("read fixture bytes");
     let via_lib =
-        xenon_core::render::render_slide_by_index(&bytes, None, None).expect("library call");
+        xenon_core::render::render_slide_by_index(&bytes, None, None, None).expect("library call");
     assert_eq!(
         via_cli, via_lib,
         "the CLI's default (no --slide) must match the library default exactly"
@@ -155,7 +155,7 @@ fn render_selects_a_specific_slide_by_1_based_index() {
 
     let via_cli = fs::read(&out2).expect("read CLI output PNG");
     let bytes = fs::read(&fixture).expect("read fixture bytes");
-    let via_lib = xenon_core::render::render_slide_by_index(&bytes, Some(2), None)
+    let via_lib = xenon_core::render::render_slide_by_index(&bytes, Some(2), None, None)
         .expect("library call for slide 2");
     assert_eq!(via_cli, via_lib, "--slide 2 must select the same part");
 }
@@ -189,6 +189,133 @@ fn render_accepts_a_scale_flag_and_actually_scales_the_output() {
     let (scaled_w, scaled_h, _) = decode_png_file(&scaled_out);
     assert_eq!(scaled_w, base_w * 2, "--scale 2.0 must double pixel width");
     assert_eq!(scaled_h, base_h * 2, "--scale 2.0 must double pixel height");
+}
+
+// ---------------------------------------------------------------------
+// `--format png|jpeg` (dep-intake-010-jpeg-encoder.md /
+// media-intake-003-jpeg-raster-encode.md): defaults to `png` -- every
+// invocation above this section never passes `--format` at all and must
+// keep behaving exactly as it did before this flag existed.
+// ---------------------------------------------------------------------
+
+/// Decodes a JPEG file's `(width, height, rgba8_pixels)` -- test-side
+/// verification only, same posture as [`decode_png_file`] above, reusing
+/// the already-pinned intake-008 `zune-jpeg` crate (a genuinely different
+/// crate from `jpeg-encoder`, the one the actual binary encodes with --
+/// real cross-implementation verification, not the same crate checking
+/// its own output the way [`decode_png_file`] necessarily does for PNG).
+fn decode_jpeg_file(path: &Path) -> (u32, u32, Vec<u8>) {
+    let bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    // One decoder instance, `decode_headers` then `decode` -- the exact
+    // proven call sequence `xenon_raster::image::decode_jpeg` already
+    // establishes (that function's own `Option`/pixel-budget-checking
+    // wrapper isn't needed here, just its real call order).
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&bytes));
+    decoder.decode_headers().expect("headers decode");
+    let info = decoder.info().expect("info available");
+    let width = u32::from(info.width);
+    let height = u32::from(info.height);
+    let rgb = decoder.decode().expect("full decode");
+    let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
+    for px in rgb.chunks_exact(3) {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    (width, height, rgba)
+}
+
+#[test]
+fn render_accepts_a_format_flag_and_writes_a_real_jpeg() {
+    let dir = scratch_dir("render_accepts_a_format_flag");
+    let out = dir.join("out.jpeg");
+    let fixture = corpus_fixture("ascii-text.pptx");
+
+    let output = run_xenon(&[
+        "render",
+        fixture.to_str().expect("utf8 path"),
+        "--format",
+        "jpeg",
+        "-o",
+        out.to_str().expect("utf8 path"),
+    ]);
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(out.exists(), "the CLI must have written {}", out.display());
+
+    let bytes = fs::read(&out).expect("read the written file");
+    assert_eq!(&bytes[0..2], &[0xFF, 0xD8], "JPEG SOI marker");
+    assert_eq!(&bytes[bytes.len() - 2..], [0xFF, 0xD9], "JPEG EOI marker");
+
+    let (w, h, pixels) = decode_jpeg_file(&out);
+    assert!(w > 0 && h > 0, "decoded a real canvas, got {w}x{h}");
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .any(|p| p[0].abs_diff(255) > 20 || p[1].abs_diff(255) > 20 || p[2].abs_diff(255) > 20),
+        "ascii-text.pptx's one textbox should still paint something after \
+         lossy JPEG encoding, not just compression noise"
+    );
+}
+
+#[test]
+fn render_format_png_is_the_default_and_matches_an_explicit_format_png() {
+    let dir = scratch_dir("render_format_png_is_the_default");
+    let default_out = dir.join("default.png");
+    let explicit_out = dir.join("explicit.png");
+    let fixture = corpus_fixture("ascii-text.pptx");
+    let fixture_str = fixture.to_str().expect("utf8 path");
+
+    let default_run = run_xenon(&["render", fixture_str, "-o", default_out.to_str().unwrap()]);
+    assert_eq!(exit_code(&default_run), 0);
+    let explicit_run = run_xenon(&[
+        "render",
+        fixture_str,
+        "--format",
+        "png",
+        "-o",
+        explicit_out.to_str().unwrap(),
+    ]);
+    assert_eq!(exit_code(&explicit_run), 0);
+
+    let default_bytes = fs::read(&default_out).expect("read default output");
+    let explicit_bytes = fs::read(&explicit_out).expect("read explicit --format png output");
+    assert_eq!(
+        default_bytes, explicit_bytes,
+        "omitting --format must be byte-identical to passing --format png explicitly"
+    );
+    assert_eq!(
+        &default_bytes[0..8],
+        b"\x89PNG\r\n\x1a\n",
+        "still PNG by default"
+    );
+}
+
+#[test]
+fn render_invalid_format_is_a_usage_error_exit_3() {
+    let dir = scratch_dir("render_invalid_format");
+    let out = dir.join("out.png");
+    let fixture = corpus_fixture("ascii-text.pptx");
+    let output = run_xenon(&[
+        "render",
+        fixture.to_str().expect("utf8 path"),
+        "--format",
+        "bmp",
+        "-o",
+        out.to_str().expect("utf8 path"),
+    ]);
+    assert_eq!(
+        exit_code(&output),
+        3,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !out.exists(),
+        "no output file should be written on a usage error"
+    );
 }
 
 #[test]
@@ -347,6 +474,55 @@ fn render_all_writes_one_numbered_png_per_slide() {
         assert!(
             w > 0 && h > 0,
             "slide {n}: a real decoded canvas, got {w}x{h}"
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("3 rendered, 0 failed"),
+        "stdout should summarize the batch, got: {stdout:?}"
+    );
+}
+
+/// `--all`'s own per-slide file extension follows `--format`: `slideNNN.
+/// jpeg`, not `slideNNN.png`, when `--format jpeg` is given -- and no
+/// `.png` file appears at all (the extension genuinely tracks the
+/// selected format, not just an additional file alongside the PNG one).
+#[test]
+fn render_all_with_jpeg_format_writes_one_numbered_jpeg_per_slide() {
+    let dir = scratch_dir("render_all_with_jpeg_format");
+    let out_dir = dir.join("out");
+    let fixture = corpus_fixture("three-slides.pptx");
+
+    let output = run_xenon(&[
+        "render",
+        fixture.to_str().expect("utf8 path"),
+        "--all",
+        "--format",
+        "jpeg",
+        "-o",
+        out_dir.to_str().expect("utf8 path"),
+    ]);
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for n in 1..=3 {
+        let jpeg_path = out_dir.join(format!("slide{n:03}.jpeg"));
+        assert!(
+            jpeg_path.exists(),
+            "expected {} to exist after --all --format jpeg",
+            jpeg_path.display()
+        );
+        assert!(
+            !out_dir.join(format!("slide{n:03}.png")).exists(),
+            "slide {n}: no .png file should exist when --format jpeg was requested"
+        );
+        let (w, h, _pixels) = decode_jpeg_file(&jpeg_path);
+        assert!(
+            w > 0 && h > 0,
+            "slide {n}: a real decoded JPEG canvas, got {w}x{h}"
         );
     }
     let stdout = String::from_utf8_lossy(&output.stdout);

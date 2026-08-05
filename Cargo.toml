@@ -87,3 +87,18 @@ zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] 
 # is declined -- this slice only uses the event!/Level macros, never
 # #[instrument]. No log-facade bridge (the "log" feature) is enabled either.
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] } # xenon-core::obs
+# intake 010 (docs/decisions/dep-intake-010-jpeg-encoder.md): JPEG raster
+# OUTPUT encode (App K B.10's pinned-encoder-settings precedent, extended to
+# a second output format; docs/decisions/media-intake-003-jpeg-raster-encode.md
+# -- a different concern from intake 008's own JPEG *decode* of untrusted
+# embedded picture bytes). default-features = false, features = ["std"]:
+# disables this crate's own optional "simd"/"benchmark" features: with
+# "simd" off, the crate's own lib.rs carries a conditional
+# `forbid(unsafe_code)` attribute that is unconditionally active under this
+# exact feature set (dep-intake-010 sec4) -- compiler-enforced, not just
+# reasoned from cfg gates. Zero transitive dependencies of its own.
+# Renumbered from an original 009 after a same-session collision with the
+# tracing intake above, which also claimed 009 -- resolved in tracing's
+# favor since its own decision doc/Cargo.lock/lib.rs registration had
+# already landed under that number when this conflict was found.
+jpeg-encoder = { version = "=0.7.1", default-features = false, features = ["std"] } # xenon-raster render::encode_jpeg

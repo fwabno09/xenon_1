@@ -9,7 +9,7 @@
 #
 # The [licenses] allow-list below is the exact set of SPDX licence
 # identifiers appearing anywhere in specs/dependencies-v0.1.toml (every
-# dependency intake round through 008, direct + transitive). It is meant to
+# dependency intake round through 010, direct + transitive). It is meant to
 # be a tight allow-list, not permissive-by-default:
 # crates/xenon-core/tests/license_gate.rs cross-checks this file against
 # specs/dependencies-v0.1.toml on every `cargo test --workspace` run, so a
@@ -36,6 +36,18 @@ no-default-features = false
 [licenses]
 version = 2
 confidence-threshold = 0.8
+# "IJG" (dep-intake-010, jpeg-encoder): its vendored scalar forward-DCT
+# (src/fdct.rs) is IJG-derived and carries a real, distinct attribution
+# requirement ("this software is based in part on the work of the
+# Independent JPEG Group") -- a genuine SPDX identifier
+# (https://spdx.org/licenses/IJG.html), not a typo/variant of MIT.
+# Satisfied by this repo's own top-level NOTICE file. Kept as a comment
+# ABOVE the array, not inside it: crates/xenon-core/tests/license_gate.rs's
+# own parse_deny_allow_list reads every line inside the array's brackets
+# verbatim with no comment syntax awareness at all, so any "# ..." line
+# placed between the brackets is misread as a literal allow-list entry
+# (caught by that same test's own deny_toml_allow_list_has_no_unused_entries
+# check when this comment was first tried inline).
 allow = [
     "MIT",
     "Apache-2.0",
@@ -45,6 +57,7 @@ allow = [
     "0BSD",
     "Unlicense",
     "Unicode-3.0",
+    "IJG",
 ]
 
 [bans]

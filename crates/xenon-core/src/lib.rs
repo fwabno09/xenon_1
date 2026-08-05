@@ -34,6 +34,7 @@ pub mod fonts;
 pub mod image;
 pub mod obs;
 pub mod open;
+pub mod pdf;
 pub mod presentation;
 pub mod render;
 pub mod shape_kind;

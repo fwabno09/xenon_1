@@ -19,6 +19,10 @@ png = { workspace = true }
 # intake 008 (docs/decisions/dep-intake-008-zune-jpeg.md): JPEG raster-image
 # decode (crate::image::decode_jpeg) -- media-intake-002-jpeg-raster-decode.md.
 zune-jpeg = { workspace = true }
+# intake 010 (docs/decisions/dep-intake-010-jpeg-encoder.md): JPEG raster
+# OUTPUT encode (crate::render::encode_jpeg) -- pinned settings recorded in
+# docs/decisions/media-intake-003-jpeg-raster-encode.md.
+jpeg-encoder = { workspace = true }
 # intake 004 (docs/decisions/dep-intake-004-fonts.md): font parsing +
 # glyph-outline extraction feeding blit_glyphs (App K B.1 "skrifa/
 # read-fonts" row, RN-REQ-18). Feature set is fixed at the

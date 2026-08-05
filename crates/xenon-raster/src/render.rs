@@ -13,7 +13,7 @@ use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    GlyphRunPaint, LinearGradient, QuadPath, RasterBackend, RectPath, Rgba8, StrokeStyle,
+    GlyphRunPaint, LinearGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf, StrokeStyle,
     TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
@@ -488,8 +488,26 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     )
 }
 
+/// The direct JPEG sibling of
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`]
+/// — identical parameters, identical paint pipeline (geometry, fills,
+/// strokes, gradients, glyph runs, images all resolve and paint exactly
+/// the same way; [`paint_scene`] is the one shared implementation both
+/// this function and that one call), diverging only at the final encode
+/// call: [`encode_jpeg`]'s pinned settings (App K B.10-analogous engine
+/// policy, `docs/decisions/dep-intake-010-jpeg-encoder.md` /
+/// `docs/decisions/media-intake-003-jpeg-raster-encode.md`) instead of
+/// [`encode_png`]'s. Since JPEG has no alpha channel, the shared
+/// [`RgbaBuf`]'s straight-alpha RGBA8 pixels reach `encode_jpeg` with
+/// their alpha byte simply dropped per pixel — every pixel this pipeline
+/// ever produces is fully opaque already (every canvas starts from an
+/// opaque `background` fill, source-over composited throughout, same
+/// "alpha is always 255 in practice" posture
+/// [`crate::backend::TinySkiaBackend::end`]'s own doc comment already
+/// establishes for the PNG path), so this is a lossless truncation, not
+/// a silent alpha-blending approximation.
 #[allow(clippy::too_many_arguments)]
-fn render_scene_png_core(
+pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
@@ -503,6 +521,37 @@ fn render_scene_png_core(
     font_bytes: &[u8],
     images: &[(ObjectId, Vec<u8>)],
 ) -> Result<Vec<u8>, RasterError> {
+    render_scene_jpeg_core(
+        resolved, fills, kinds, strokes, widths, styles, scale_fx, background, gradients,
+        glyph_runs, font_bytes, images,
+    )
+}
+
+/// Runs the whole paint pipeline (geometry resolution through every
+/// shape's own fill/gradient/stroke/glyph-run/image paint, RN-REQ-17
+/// z-order) and hands back the finalized straight-alpha RGBA8 pixel
+/// buffer — the exact point "pixels are finalized"
+/// [`render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`]'s
+/// own doc comment names as where the PNG and JPEG paths diverge.
+/// Factored out of what used to be `render_scene_png_core`'s own body so
+/// [`render_scene_png_core`]/[`render_scene_jpeg_core`] share this one
+/// real implementation (not two copies that could silently drift apart)
+/// and differ only in which encoder they call on the result.
+#[allow(clippy::too_many_arguments)]
+fn paint_scene(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>)],
+) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
 
@@ -643,8 +692,55 @@ fn render_scene_png_core(
             current_line = Some(run.line_index);
         }
     }
-    let buf = backend.end()?;
+    backend.end()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scene_png_core(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>)],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved, fills, kinds, strokes, widths, styles, scale_fx, background, gradients,
+        glyph_runs, font_bytes, images,
+    )?;
     encode_png(buf.width, buf.height, &buf.pixels)
+}
+
+/// [`render_scene_png_core`]'s JPEG sibling — same [`paint_scene`] call,
+/// diverging only at the final [`encode_jpeg`] call. See
+/// [`render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`]'s
+/// own doc comment for the full account.
+#[allow(clippy::too_many_arguments)]
+fn render_scene_jpeg_core(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>)],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved, fills, kinds, strokes, widths, styles, scale_fx, background, gradients,
+        glyph_runs, font_bytes, images,
+    )?;
+    encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
 
 /// Paint one shape's own resolved [`GlyphRunPaint`] — see
@@ -1095,6 +1191,97 @@ fn encode_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>, RasterEr
     Ok(out)
 }
 
+/// This engine's own fixed JPEG output quality (`docs/decisions/
+/// dep-intake-010-jpeg-encoder.md` §5 / `docs/decisions/
+/// media-intake-003-jpeg-raster-encode.md`) — "engine policy, not a
+/// per-shape/spec-derived value" posture, same as
+/// [`FAUX_BOLD_WIDTH_RATIO`]'s own fixed constant (no caller knob exists
+/// to vary this; RN-INV-1 byte-determinism requires one fixed value, not
+/// a range). `90` sits at/above `jpeg_encoder::Encoder::new`'s own
+/// quality>=90 threshold for disabling chroma subsampling — chosen
+/// explicitly below ([`encode_jpeg`] sets 4:4:4 sampling itself rather
+/// than relying on that library default, see its own doc comment), so
+/// this value's only remaining effect is the luma/chroma quantization
+/// table scale (`jpeg_encoder::quantization`'s own Annex K tables,
+/// scaled by quality): high enough to keep sharp text/shape edges (the
+/// overwhelmingly common content on a rendered slide, and JPEG's own
+/// worst case — the format was designed for photographic content) free
+/// of visible blocking/ringing artifacts at ordinary render scales, at
+/// the cost of a larger file than a lower-quality encode would produce.
+const JPEG_QUALITY: u8 = 90;
+
+/// The pinned JPEG encoder call site — `encode_png`'s direct sibling,
+/// same "fixed settings, no per-call knob" contract, using the
+/// `jpeg-encoder` crate pinned by `docs/decisions/
+/// dep-intake-010-jpeg-encoder.md` (crate audit: licence, maintenance,
+/// unsafe surface, determinism) and adopted for this exact use by
+/// `docs/decisions/media-intake-003-jpeg-raster-encode.md` (why encoding
+/// this engine's own already-rasterized pixel buffer is safe and
+/// byte-deterministic — a different question from decoding untrusted
+/// embedded picture bytes, which MEDIA-REQ-4 governs and this call site
+/// does not touch at all).
+///
+/// **Fixed settings, spelled out (every one an explicit call, none left
+/// to rely on a library default that could silently change under a
+/// future crate version bump)**: quality [`JPEG_QUALITY`] (baseline,
+/// non-progressive — `set_progressive(false)`); standard, non-optimized
+/// Huffman tables (`set_optimized_huffman_tables(false)` — the well-known
+/// fixed Annex K tables, not a second content-dependent entropy-coding
+/// pass); no chroma subsampling (`SamplingFactor::F_1_1`, 4:4:4 — every
+/// pixel's own chroma is preserved, not box-averaged/decimated); the
+/// crate's own fixed `PixelDensity::default()` (a pixel-aspect-ratio of
+/// 1:1, not a real DPI — `set_density` called explicitly rather than
+/// left implicit, same defensiveness as every other setter here). No
+/// call to `add_app_segment`/`add_icc_profile`/`add_exif_metadata`/
+/// `set_restart_interval` — the output therefore carries exactly one
+/// fixed-content APP0/JFIF segment (16 bytes: `"JFIF\0"`, version 1.02,
+/// the fixed density above, zero thumbnail) and nothing else: no COM
+/// marker, no EXIF, no ICC profile, no DRI restart-interval marker —
+/// metadata-free in the same spirit as `encode_png`'s own "no ancillary
+/// chunks" contract, so output bytes are a pure function of `width`/
+/// `height`/`rgba8` alone. Verified empirically, not just reasoned from
+/// the call sequence: a disposable scratch build with this exact call
+/// sequence was run and its output byte-scanned for stray `0xFFFE` (COM)
+/// or extra `0xFFEn` (APPn) markers before this crate's own committed
+/// tests (below) pinned the same property.
+///
+/// **No alpha channel**: `rgba8` is straight RGBA8 (this crate's shared
+/// [`RgbaBuf`] contract); `ColorType::Rgba` tells `jpeg_encoder` to read
+/// R/G/B from each 4-byte pixel and simply ignore the 4th (alpha) byte
+/// when converting to YCbCr (`jpeg_encoder::image_buffer`'s own
+/// `RgbaImage` — read directly from its source, not assumed), producing
+/// a standard 3-component (Y/Cb/Cr) baseline JPEG. Every pixel this
+/// engine's own paint pipeline ever hands to this function is already
+/// fully opaque in practice (see the caller's own doc comment,
+/// [`render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`]),
+/// so this drop is a lossless truncation for real output, not a
+/// silent alpha-blending approximation.
+///
+/// `width`/`height` are converted to the `u16` JPEG's own frame header
+/// requires (`write_frame_header`'s own two `write_u16` calls) —
+/// `Err(RasterError::InvalidDimensions)` (REL-REQ-5: fail closed, never
+/// panic) if either exceeds `u16::MAX`, the one dimension constraint
+/// `encode_png` does not itself have (PNG's IHDR carries full `u32`
+/// width/height fields); RN-INV-2's own 16384x16384 output cap already
+/// keeps every real render far under this ceiling, but a future,
+/// currently-unenforced larger `scale`/`sldSz` combination should not
+/// panic here regardless.
+fn encode_jpeg(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>, RasterError> {
+    use jpeg_encoder::{ColorType, Encoder, PixelDensity, SamplingFactor};
+    let width_u16 = u16::try_from(width).map_err(|_| RasterError::InvalidDimensions)?;
+    let height_u16 = u16::try_from(height).map_err(|_| RasterError::InvalidDimensions)?;
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out, JPEG_QUALITY);
+    encoder.set_progressive(false);
+    encoder.set_optimized_huffman_tables(false);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.set_density(PixelDensity::default());
+    encoder
+        .encode(rgba8, width_u16, height_u16, ColorType::Rgba)
+        .map_err(|_| RasterError::JpegEncode)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1132,6 +1319,182 @@ mod tests {
         assert_eq!(reader.info().height, 720);
         assert_eq!(reader.info().color_type, png::ColorType::Rgba);
         assert_eq!(reader.info().bit_depth, png::BitDepth::Eight);
+    }
+
+    /// [`render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`]'s
+    /// own direct sibling proof to
+    /// [`renders_a_valid_png_with_correct_dimensions`] above: same scene,
+    /// same canvas dimensions, decoded via this crate's own already-pinned
+    /// [`crate::image::decode_jpeg`] instead of `png::Decoder` -- proves
+    /// the new JPEG top-rung entry point is actually wired end to end
+    /// (paints through the shared [`paint_scene`], then really encodes),
+    /// not just that `encode_jpeg` itself works in isolation (the tests
+    /// below cover that).
+    #[test]
+    fn renders_a_valid_jpeg_with_correct_dimensions() {
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![shape("a#1", (914_400, 914_400), (1_828_800, 914_400))],
+            notes: vec![],
+        };
+        let jpeg_bytes = render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+            &resolved,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            SCALE_FX_ONE,
+            Rgba8::WHITE,
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .expect("render succeeds");
+        assert_eq!(&jpeg_bytes[0..2], &[0xFF, 0xD8], "JPEG SOI marker");
+
+        let image =
+            crate::image::decode_jpeg(&jpeg_bytes).expect("a real, well-formed JPEG must decode");
+        assert_eq!(image.width, 1280);
+        assert_eq!(image.height, 720);
+    }
+
+    /// A small, non-trivial straight RGBA8 test image: a two-axis
+    /// gradient (not a flat color -- exercises real DCT/quantization
+    /// across varied coefficients rather than a single, trivially
+    /// DC-only-compressed block), alpha always 255 (this pipeline's own
+    /// real-world invariant, see
+    /// [`render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`]'s
+    /// own doc comment).
+    fn gradient_rgba8(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let r = (x * 255 / width.max(1)) as u8;
+                let g = (y * 255 / height.max(1)) as u8;
+                let b = ((x + y) * 255 / (width + height).max(1)) as u8;
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        out
+    }
+
+    /// `encode_jpeg`'s own decode-what-we-encode round trip, through this
+    /// crate's own already-pinned [`crate::image::decode_jpeg`] (not a
+    /// second, independent decoder) -- the same "reuse this workspace's
+    /// own already-vetted decoder for the round trip" posture
+    /// `image.rs`'s own JPEG-decode tests establish for their PNG
+    /// counterpart. Approximate, not byte-exact, since JPEG is lossy:
+    /// average per-channel difference must stay small at
+    /// [`JPEG_QUALITY`]'s fixed setting.
+    #[test]
+    fn encode_jpeg_round_trips_through_the_already_pinned_jpeg_decoder() {
+        let (w, h) = (48u32, 32u32);
+        let original = gradient_rgba8(w, h);
+        let jpeg_bytes = encode_jpeg(w, h, &original).expect("encodes");
+        assert_eq!(&jpeg_bytes[0..2], &[0xFF, 0xD8], "JPEG SOI marker");
+        assert_eq!(
+            &jpeg_bytes[jpeg_bytes.len() - 2..],
+            [0xFF, 0xD9],
+            "JPEG EOI marker"
+        );
+
+        let image = crate::image::decode_jpeg(&jpeg_bytes).expect(
+            "this crate's own already-pinned JPEG decoder must decode what encode_jpeg wrote",
+        );
+        assert_eq!(image.width, w);
+        assert_eq!(image.height, h);
+        assert_eq!(image.premultiplied_rgba.len(), original.len());
+
+        let mut total_diff: i64 = 0;
+        let mut n: i64 = 0;
+        for (orig, decoded) in original
+            .chunks_exact(4)
+            .zip(image.premultiplied_rgba.chunks_exact(4))
+        {
+            for c in 0..3 {
+                total_diff += (i64::from(orig[c]) - i64::from(decoded[c])).abs();
+                n += 1;
+            }
+            // Alpha survives the round trip too (JPEG has none of its
+            // own; decode_jpeg fabricates a constant 255, matching this
+            // pipeline's own always-opaque real output).
+            assert_eq!(decoded[3], 255);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let avg_diff = total_diff as f64 / n as f64;
+        assert!(
+            avg_diff < 10.0,
+            "round-trip average per-channel diff should be small at \
+             JPEG_QUALITY=90 on a smooth gradient, got {avg_diff}"
+        );
+    }
+
+    /// RN-INV-1 at `encode_jpeg`'s own level: identical input, byte-
+    /// identical output. Odd (non-8-aligned) dimensions deliberately, so
+    /// this also exercises MCU-boundary padding, not just the aligned
+    /// case [`renders_a_valid_jpeg_with_correct_dimensions`] already
+    /// covers via a 16:9 canvas.
+    #[test]
+    fn encode_jpeg_is_deterministic_across_repeated_encodes_of_the_same_input() {
+        let (w, h) = (33u32, 17u32);
+        let rgba = gradient_rgba8(w, h);
+        let first = encode_jpeg(w, h, &rgba).expect("encodes");
+        let second = encode_jpeg(w, h, &rgba).expect("encodes");
+        assert_eq!(
+            first, second,
+            "RN-INV-1: encoding identical input twice must produce byte-identical output"
+        );
+    }
+
+    /// The "fixed settings, no stray metadata" contract `encode_jpeg`'s
+    /// own doc comment states: exactly one APP0 (JFIF) segment, no COM
+    /// marker, no other APPn segment anywhere in the stream.
+    #[test]
+    fn encode_jpeg_carries_exactly_one_app0_segment_and_no_comment_marker() {
+        let (w, h) = (16u32, 16u32);
+        let rgba = gradient_rgba8(w, h);
+        let jpeg_bytes = encode_jpeg(w, h, &rgba).expect("encodes");
+
+        let mut appn_markers = Vec::new();
+        let mut i = 0usize;
+        while i + 1 < jpeg_bytes.len() {
+            if jpeg_bytes[i] == 0xFF {
+                let marker = jpeg_bytes[i + 1];
+                assert_ne!(
+                    marker, 0xFE,
+                    "no COM (comment) marker anywhere in the stream"
+                );
+                if (0xE0..=0xEF).contains(&marker) {
+                    appn_markers.push(marker);
+                }
+            }
+            i += 1;
+        }
+        assert_eq!(
+            appn_markers,
+            vec![0xE0],
+            "exactly one APP0 (JFIF) segment, no other APPn segment"
+        );
+    }
+
+    /// `encode_jpeg`'s own dimension ceiling PNG's `encode_png` does not
+    /// have: JPEG's frame header carries `u16` width/height fields, so a
+    /// canvas exceeding `u16::MAX` on either axis must fail closed
+    /// (REL-REQ-5), never panic on the `u16::try_from` conversion.
+    #[test]
+    fn encode_jpeg_rejects_dimensions_that_overflow_jpegs_own_u16_frame_header() {
+        let rgba = vec![0u8; 4]; // never actually read: the dimension check runs first
+        assert_eq!(
+            encode_jpeg(u32::from(u16::MAX) + 1, 1, &rgba),
+            Err(RasterError::InvalidDimensions)
+        );
+        assert_eq!(
+            encode_jpeg(1, u32::from(u16::MAX) + 1, &rgba),
+            Err(RasterError::InvalidDimensions)
+        );
     }
 
     /// App K B.52's own worked example: scale "1.5" on the 16:9 default

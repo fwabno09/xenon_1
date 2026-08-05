@@ -10,9 +10,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use xenon_core::render::{
-    render_all_slides, render_slide_by_index, render_slide_png, render_slide_png_with_chain,
-    render_slide_png_with_theme, resolve_slide_scene, resolve_slide_scene_with_chain,
-    resolve_slide_scene_with_theme, slide_part_names, CliRenderError,
+    render_all_slides, render_slide_by_index, render_slide_jpeg_with_theme, render_slide_png,
+    render_slide_png_with_chain, render_slide_png_with_theme, resolve_slide_scene,
+    resolve_slide_scene_with_chain, resolve_slide_scene_with_theme, slide_part_names,
+    CliRenderError,
 };
 use xenon_core::text::resolve_slide_run_styles;
 use xenon_layout::math::SCALE_FX_ONE;
@@ -3264,7 +3265,8 @@ fn render_all_slides_renders_every_slide_of_a_real_multi_slide_deck() {
     else {
         return;
     };
-    let outcomes = render_all_slides(&bytes, None, false).expect("opens and has slide-typed parts");
+    let outcomes =
+        render_all_slides(&bytes, None, None, false).expect("opens and has slide-typed parts");
     assert_eq!(outcomes.len(), 5, "this fixture's own name: 5 slides");
     for (i, outcome) in outcomes.iter().enumerate() {
         let expected_index = u32::try_from(i + 1).expect("small index");
@@ -3282,7 +3284,8 @@ fn render_all_slides_renders_every_slide_of_a_real_multi_slide_deck() {
 #[test]
 fn render_all_slides_continues_past_a_failing_slide_without_fail_fast() {
     let bytes = three_slides_with_slide2_corrupted();
-    let outcomes = render_all_slides(&bytes, None, false).expect("opens, has slide-typed parts");
+    let outcomes =
+        render_all_slides(&bytes, None, None, false).expect("opens, has slide-typed parts");
     assert_eq!(outcomes.len(), 3, "all three slides attempted");
     assert!(
         outcomes[0].result.is_ok(),
@@ -3304,7 +3307,8 @@ fn render_all_slides_continues_past_a_failing_slide_without_fail_fast() {
 #[test]
 fn render_all_slides_stops_at_the_first_failure_with_fail_fast() {
     let bytes = three_slides_with_slide2_corrupted();
-    let outcomes = render_all_slides(&bytes, None, true).expect("opens, has slide-typed parts");
+    let outcomes =
+        render_all_slides(&bytes, None, None, true).expect("opens, has slide-typed parts");
     assert_eq!(
         outcomes.len(),
         2,
@@ -3377,7 +3381,7 @@ fn render_slide_by_index_default_selects_first_slide() {
         .next()
         .expect("three-slides.pptx has at least one slide part");
 
-    let via_index = render_slide_by_index(&bytes, None, None).expect("renders via index");
+    let via_index = render_slide_by_index(&bytes, None, None, None).expect("renders via index");
     let via_name =
         render_slide_png_with_theme(&bytes, &first, SCALE_FX_ONE).expect("renders via name");
     assert_eq!(
@@ -3398,7 +3402,7 @@ fn render_slide_by_index_selects_the_requested_1_based_slide() {
         names.len()
     );
 
-    let via_index = render_slide_by_index(&bytes, Some(2), None).expect("renders slide 2");
+    let via_index = render_slide_by_index(&bytes, Some(2), None, None).expect("renders slide 2");
     let via_name =
         render_slide_png_with_theme(&bytes, &names[1], SCALE_FX_ONE).expect("renders via name");
     assert_eq!(
@@ -3413,7 +3417,7 @@ fn render_slide_by_index_out_of_range_names_requested_and_available() {
     let package = open_package(&bytes);
     let available = slide_part_names(&package).len();
 
-    let err = render_slide_by_index(&bytes, Some(999), None)
+    let err = render_slide_by_index(&bytes, Some(999), None, None)
         .expect_err("slide 999 must be out of range for a 3-slide deck");
     match err {
         CliRenderError::SlideIndexOutOfRange {
@@ -3430,7 +3434,7 @@ fn render_slide_by_index_out_of_range_names_requested_and_available() {
 #[test]
 fn render_slide_by_index_zero_is_out_of_range_not_silently_slide_one() {
     let bytes = corpus_pptx("three-slides.pptx");
-    let err = render_slide_by_index(&bytes, Some(0), None)
+    let err = render_slide_by_index(&bytes, Some(0), None, None)
         .expect_err("a 1-based index of 0 must not silently mean 'first slide'");
     assert!(
         matches!(
@@ -3444,7 +3448,7 @@ fn render_slide_by_index_zero_is_out_of_range_not_silently_slide_one() {
 #[test]
 fn render_slide_by_index_rejects_invalid_scale_grammar() {
     let bytes = corpus_pptx("three-slides.pptx");
-    let err = render_slide_by_index(&bytes, None, Some("not-a-number"))
+    let err = render_slide_by_index(&bytes, None, Some("not-a-number"), None)
         .expect_err("garbage scale string must be rejected");
     assert!(
         matches!(err, CliRenderError::InvalidScale(s) if s == "not-a-number"),
@@ -3455,10 +3459,11 @@ fn render_slide_by_index_rejects_invalid_scale_grammar() {
 #[test]
 fn render_slide_by_index_accepts_a_valid_scale_string_and_actually_scales() {
     let bytes = corpus_pptx("three-slides.pptx");
-    let base = render_slide_by_index(&bytes, None, None).expect("renders at default scale");
+    let base = render_slide_by_index(&bytes, None, None, None).expect("renders at default scale");
     let (base_w, base_h, _) = decode_png(&base);
 
-    let scaled = render_slide_by_index(&bytes, None, Some("2.0")).expect("renders at 2x scale");
+    let scaled =
+        render_slide_by_index(&bytes, None, Some("2.0"), None).expect("renders at 2x scale");
     let (scaled_w, scaled_h, _) = decode_png(&scaled);
 
     assert_eq!(
@@ -3471,6 +3476,161 @@ fn render_slide_by_index_accepts_a_valid_scale_string_and_actually_scales() {
         base_h * 2,
         "2.0 scale must double the pixel height"
     );
+}
+
+// ---------------------------------------------------------------------
+// `--format`/`RenderFormat` (dep-intake-010-jpeg-encoder.md /
+// media-intake-003-jpeg-raster-encode.md): `render_slide_by_index`/
+// `render_all_slides` gained a new required `format: Option<&str>`
+// parameter this run, dispatching to `render_slide_jpeg_with_theme` (the
+// direct JPEG sibling of `render_slide_png_with_theme`, sharing every
+// resolve/paint step via `resolve_slide_render_inputs`, diverging only at
+// the final encode call) when `Some("jpeg")`. `None`/`Some("png")` must
+// stay exactly the pre-existing PNG behavior, byte for byte.
+// ---------------------------------------------------------------------
+
+/// Decodes real JPEG bytes to `(width, height, rgba8_pixels)` for test
+/// verification -- reusing `xenon_raster::image::decode_jpeg`, this
+/// workspace's own already-pinned decoder (`dep-intake-008-zune-jpeg.md`)
+/// and, notably, a genuinely *different* crate from the one
+/// `encode_jpeg` itself uses (`jpeg-encoder`) -- a real cross-
+/// implementation check, not the same crate verifying its own output the
+/// way this file's own `decode_png` helper (necessarily) does for PNG.
+fn decode_jpeg_test(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let image = xenon_raster::image::decode_jpeg(bytes).expect("a real, well-formed JPEG");
+    (image.width, image.height, image.premultiplied_rgba)
+}
+
+/// `true` iff at least one pixel's RGB differs from opaque white by more
+/// than `tolerance` on some channel -- a lossy-JPEG-tolerant analogue of
+/// this file's own exact `all_pixels_white`/`non_white_bbox` (JPEG's own
+/// DCT/quantization can nudge a pixel that was originally exactly
+/// `(255,255,255)` by a few levels even far from real content, so an
+/// exact-equality check would be too strict for a lossy format; a real
+/// painted stroke still differs by far more than compression noise ever
+/// does).
+fn has_a_clearly_non_white_pixel(pixels: &[u8], tolerance: u8) -> bool {
+    pixels.chunks_exact(4).any(|p| {
+        p[0].abs_diff(255) > tolerance
+            || p[1].abs_diff(255) > tolerance
+            || p[2].abs_diff(255) > tolerance
+    })
+}
+
+/// The real-file end-to-end proof: `ascii-text.pptx` (the same corpus
+/// fixture `ascii_text_resolves_its_one_textbox_at_the_authored_position`
+/// already renders to PNG above) rendered through
+/// `render_slide_jpeg_with_theme` directly -- real JPEG magic bytes, the
+/// same declared pixel dimensions the PNG path reports, the shape's own
+/// stroked outline still visible as real (lossy-tolerant) non-white
+/// content, and RN-INV-1 byte-determinism across two calls.
+#[test]
+fn render_slide_jpeg_with_theme_renders_a_real_fixture_to_a_real_jpeg() {
+    let bytes = corpus_pptx("ascii-text.pptx");
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let jpeg_bytes =
+        render_slide_jpeg_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders to JPEG");
+    assert_eq!(&jpeg_bytes[0..2], &[0xFF, 0xD8], "JPEG SOI marker");
+    assert_eq!(
+        &jpeg_bytes[jpeg_bytes.len() - 2..],
+        [0xFF, 0xD9],
+        "JPEG EOI marker"
+    );
+
+    let (w, h, pixels) = decode_jpeg_test(&jpeg_bytes);
+    assert_eq!(
+        (w, h),
+        (1280, 720),
+        "same declared pixel dimensions the PNG path reports for this fixture"
+    );
+    assert!(
+        has_a_clearly_non_white_pixel(&pixels, 20),
+        "ascii-text.pptx's one stroked textbox outline should still show up as \
+         real non-white content after lossy JPEG encoding, not just vanish or \
+         be indistinguishable from compression noise"
+    );
+
+    let second_call = render_slide_jpeg_with_theme(&bytes, &names[0], SCALE_FX_ONE)
+        .expect("renders a second time");
+    assert_eq!(
+        jpeg_bytes, second_call,
+        "RN-INV-1 (byte-determinism) applies to every render path, JPEG included"
+    );
+}
+
+#[test]
+fn render_slide_by_index_accepts_jpeg_format_and_dispatches_to_the_jpeg_entry_point() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let package = open_package(&bytes);
+    let first = slide_part_names(&package)
+        .into_iter()
+        .next()
+        .expect("at least one slide");
+
+    let via_format_flag = render_slide_by_index(&bytes, None, None, Some("jpeg"))
+        .expect("renders JPEG via the format flag");
+    assert_eq!(&via_format_flag[0..2], &[0xFF, 0xD8], "JPEG SOI marker");
+
+    let via_direct_entry_point =
+        render_slide_jpeg_with_theme(&bytes, &first, SCALE_FX_ONE).expect("renders directly");
+    assert_eq!(
+        via_format_flag, via_direct_entry_point,
+        "--format \"jpeg\" must select render_slide_jpeg_with_theme exactly, \
+         same bytes as calling it directly"
+    );
+}
+
+#[test]
+fn render_slide_by_index_none_and_explicit_png_format_are_byte_identical() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let via_none = render_slide_by_index(&bytes, None, None, None).expect("renders (default)");
+    let via_explicit_png =
+        render_slide_by_index(&bytes, None, None, Some("png")).expect("renders (explicit png)");
+    assert_eq!(
+        via_none, via_explicit_png,
+        "format: None must mean exactly the same thing as format: Some(\"png\") -- \
+         zero behavior change for every pre-existing caller that never passes this \
+         new parameter"
+    );
+    assert_eq!(
+        &via_none[0..8],
+        b"\x89PNG\r\n\x1a\n",
+        "still PNG by default"
+    );
+}
+
+#[test]
+fn render_slide_by_index_rejects_an_invalid_format_string() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let err = render_slide_by_index(&bytes, None, None, Some("bmp"))
+        .expect_err("an unrecognized format string must be rejected, not silently defaulted");
+    assert!(
+        matches!(err, CliRenderError::InvalidFormat(ref s) if s == "bmp"),
+        "expected InvalidFormat(\"bmp\"), got {err}"
+    );
+}
+
+#[test]
+fn render_all_slides_accepts_jpeg_format_for_every_slide() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let outcomes =
+        render_all_slides(&bytes, None, Some("jpeg"), false).expect("renders all slides as JPEG");
+    assert_eq!(outcomes.len(), 3);
+    for outcome in &outcomes {
+        let slide_bytes = outcome
+            .result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("slide {}: {e}", outcome.index_1based));
+        assert_eq!(
+            &slide_bytes[0..2],
+            &[0xFF, 0xD8],
+            "slide {}: JPEG SOI marker",
+            outcome.index_1based
+        );
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -5247,7 +5407,7 @@ fn synthetic_same_text_paints_genuinely_different_ink_under_cousine_than_under_c
 #[test]
 fn render_slide_by_index_rejects_a_corrupt_package() {
     let garbage = b"this is not a zip/opc container".to_vec();
-    let err = render_slide_by_index(&garbage, None, None)
+    let err = render_slide_by_index(&garbage, None, None, None)
         .expect_err("garbage bytes must not open as a package");
     assert!(
         matches!(err, CliRenderError::Package(_)),
