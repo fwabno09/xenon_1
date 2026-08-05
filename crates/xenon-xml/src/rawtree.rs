@@ -167,6 +167,14 @@ impl RawTree {
     /// text at references, so the materialized count can exceed the guard's
     /// run-level count).
     pub fn parse(bytes: &[u8], limits: &XmlLimits) -> Result<RawTree, XmlError> {
+        // XML 1.0 Appendix F: a leading UTF-8 BOM is a valid encoding
+        // signature, not part of the document's own character stream --
+        // real-world files (e.g. Apache POI's own test corpus) emit one.
+        // Stripped once, here, before anything else sees `bytes`, so the
+        // guard scan, quick-xml's byte offsets, and `src` all stay aligned
+        // to the same (stripped) slice.
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+
         let report = guard_scan(bytes, limits)?;
 
         let mut reader = Reader::from_reader(bytes);

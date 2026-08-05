@@ -316,6 +316,25 @@ fn comment_cdata_pi_and_decl_spans_are_verbatim() {
 }
 
 #[test]
+fn leading_utf8_bom_is_stripped_before_parsing() {
+    // XML 1.0 Appendix F: a leading UTF-8 BOM is a valid encoding signature,
+    // not document content. Real-world files carry one (e.g. Apache POI's
+    // own bug60499 fixture) directly before the `<?xml` declaration.
+    let doc: &[u8] = b"<?xml version=\"1.0\"?><r><a/></r>";
+    let mut bom_doc = vec![0xEF, 0xBB, 0xBF];
+    bom_doc.extend_from_slice(doc);
+
+    let tree = RawTree::parse(&bom_doc, &XmlLimits::default())
+        .expect("leading BOM must not be treated as text outside the root element");
+
+    // The strip must happen once, up front -- every span (guard scan,
+    // quick-xml offsets, `src`) has to agree on the same de-BOM'd bytes, or
+    // splicing would silently reintroduce (or misalign around) the BOM.
+    assert!(!tree.src().starts_with(&[0xEF, 0xBB, 0xBF]));
+    assert_eq!(splice(&tree), doc);
+}
+
+#[test]
 fn guard_is_the_enforced_front_door() {
     // SEC-REQ-2: hostile constructs die at the guard with the SAME typed
     // violations the guard suite pins — quick-xml never sees these bytes.

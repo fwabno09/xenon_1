@@ -4,6 +4,42 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Ninety-second run**: the user's own "make sure our software can read
+  all of the files" request, discharged via a new parallel smoke-test
+  harness (`crates/xenon-core/examples/zz_corpus_smoke.rs`, throwaway,
+  `std::thread::scope`, up to 16 workers, `catch_unwind`-wrapped) run
+  across all 236 real `.pptx` files under `Test_Examples/` (`pptx/` +
+  `google_slides/`; `keynote/`/`legacy_ppt/` confirmed empty). First pass:
+  231/236 ok, 0 panics, 5 errors — 4 individually confirmed correct
+  rejections (a truncated ZIP, two legitimately zero-slide fixtures, one
+  Microsoft-Office `~$`-prefixed lock file), but the 5th
+  (`poi_bug60499.pptx`) a **real, newly-discovered bug**: its
+  `ppt/slides/slide1.xml` opens with a genuine UTF-8 BOM (`EF BB BF`)
+  directly before `<?xml…?>` — legal per XML 1.0 Appendix F, and a
+  real-world convention Apache POI's own test corpus exercises — that
+  nothing in `xenon-xml` stripped anywhere, so the SEC-REQ-2 guard's own
+  `scan_text` (`crates/xenon-xml/src/guard.rs`) saw the three raw BOM
+  bytes as non-whitespace text before the root element and rejected the
+  whole part with `Malformed { what: "non-whitespace text outside root
+  element" }`. **Fix**: `RawTree::parse`
+  (`crates/xenon-xml/src/rawtree.rs`) — confirmed by grep to be the
+  *single* XML-parsing choke point in the entire codebase (content-types,
+  rels, slides, themes, masters, the write-path re-parse in `edit.rs`,
+  and the new loss-detector's before/after compare in `loss.rs` all route
+  through it; `xenon-opc` itself has zero XML handling of its own) —
+  strips a recognized 3-byte BOM once, at entry, before `guard_scan`,
+  quick-xml, and the stored `src` all see the bytes, so every span
+  recorded downstream stays aligned to the same de-BOM'd slice. New test
+  `leading_utf8_bom_is_stripped_before_parsing`
+  (`crates/xenon-xml/tests/rawtree.rs`) proven red first (fails against
+  the pre-fix code with the identical guard violation the corpus run
+  surfaced), then green. Corpus re-run after the fix: **232/236 ok, 4
+  errors (the same 4 pre-confirmed non-bugs), 0 panics** — every
+  legitimate real `.pptx` file in the corpus now opens and renders.
+  `cargo test --workspace`/`clippy --workspace --all-targets -- -D
+  warnings`/`fmt` all clean. The throwaway harness is deleted after use
+  per this project's own convention, since `Test_Examples/` is untracked
+  and local-only — no permanent committed test can depend on it.
 - **Ninety-first run**: closed the rotated-text-not-painted rendering gap
   the eighty-seventh/eighty-ninth runs' own entries flagged honestly
   ("the rotated shape's own text run is not visible anywhere in the
@@ -4761,6 +4797,110 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-05 ninety-second run — real-world corpus
+## read/render verification across all 236 Test_Examples/ files; found and
+## fixed a genuine UTF-8-BOM parsing bug)
+- User request: "make sure that our software can read all of the files."
+  Located the real-world corpus (236 `.pptx` files: 194 under
+  `Test_Examples/pptx/`, 42 under `Test_Examples/google_slides/`;
+  `Test_Examples/keynote/` and `Test_Examples/legacy_ppt/` both confirmed
+  empty of `.pptx` files). Per the user's own follow-up ("do the same in
+  parallel"), built a throwaway parallel smoke-test harness rather than a
+  serial loop or a bare claim of coverage.
+- **Harness**: `crates/xenon-core/examples/zz_corpus_smoke.rs` (not
+  committed, deleted after use). `std::thread::scope` with
+  `min(available_parallelism, 16)` workers round-robin over the file
+  list; each file goes through `Package::open` ->
+  `xenon_core::render::slide_part_names` ->
+  `render_slide_png_with_theme` for its first slide, with the whole call
+  wrapped in `catch_unwind(AssertUnwindSafe(...))` so a panic is recorded
+  as a labeled failure instead of aborting the run (REL-REQ-5: real found
+  files are exactly the adversarial-in-spirit corpus that requirement is
+  supposed to hold up against).
+- **First run**: 236 total, 231 ok, 5 errors, 0 panics. Each of the 5
+  errors individually investigated via direct `unzip`/`xxd` inspection,
+  not assumed:
+  - `poi_Divino_Revelado.pptx` — `Container(NotOpc { "no
+    end-of-central-directory" })`: genuinely truncated ZIP. Correct
+    rejection.
+  - `python-pptx_no-slides.pptx`, `python-pptx_minimal.pptx` — "no
+    slide-typed part found": legitimately zero-slide fixtures (by name
+    and by content). Correct rejection (the harness's own
+    `slide_part_names().next()` requirement, not an engine defect).
+  - `~$poi_tika-2605.pptx` — a Microsoft Office lock file (the `~$`
+    prefix), not a real presentation. Correct rejection.
+  - `poi_bug60499.pptx` — **a real bug**, see below.
+- **Root cause**: `xxd` on `poi_bug60499.pptx`'s `ppt/slides/slide1.xml`
+  showed it opens with the exact bytes `ef bb bf 3c 3f 78 6d 6c` — a
+  UTF-8 byte-order mark immediately before `<?xml`. XML 1.0 Appendix F
+  treats a leading BOM as a valid encoding signature, not part of the
+  document's own character stream, and real tooling (this fixture is
+  from Apache POI's own test corpus) emits one. `grep` across
+  `crates/xenon-xml/src/*.rs` for any BOM handling (`BOM`, `feff`,
+  `EF BB BF`, `strip_bom`, …) came back with zero hits anywhere in the
+  crate. Traced the actual rejection point by reading
+  `crates/xenon-xml/src/rawtree.rs`'s `RawTree::parse` (its first line is
+  `guard_scan(bytes, limits)?`) and then `crates/xenon-xml/src/guard.rs`:
+  `Scanner::scan_text` runs before the root element is seen, and its
+  `c.is_ascii_whitespace()` check is false for all three raw BOM bytes,
+  so `non_ws` goes true and the whole part is rejected with
+  `GuardViolation::Malformed { what: "non-whitespace text outside root
+  element" }` — the exact message the corpus run surfaced.
+- **Confirmed single choke point before fixing**: grepped every call site
+  of `RawTree::parse` across the workspace and grepped `xenon-opc` for
+  any XML handling of its own. `xenon-opc` (container/ZIP layer only,
+  crate-layering leaf, no internal deps) has none — content-types and
+  rels parsing both live in `xenon-model` (`content_types.rs`/`rels.rs`)
+  and route through the same `xenon_model::package::Package::open` ->
+  `RawTree::parse` call (`crates/xenon-model/src/package.rs:111`), as do
+  the write-path re-parse-after-edit calls in `edit.rs` (3 call sites)
+  and the new loss-detector's before/after compare in `loss.rs` (2 call
+  sites). One fix point covers every part kind and every read/write path
+  uniformly.
+- **Fix**: `crates/xenon-xml/src/rawtree.rs`, `RawTree::parse` — first
+  line now `let bytes = bytes.strip_prefix(&[0xEF, 0xBB,
+  0xBF]).unwrap_or(bytes);`, shadowing the parameter so `guard_scan`,
+  `Reader::from_reader`, and the final `src: bytes.to_vec()` all
+  consistently see (and store) the same de-BOM'd slice — no span, once
+  recorded, can point at bytes `src` no longer has.
+- **Verification, red then green**: added
+  `leading_utf8_bom_is_stripped_before_parsing` to
+  `crates/xenon-xml/tests/rawtree.rs` (prepends a real 3-byte BOM to a
+  minimal doc, asserts `RawTree::parse` succeeds, `tree.src()` no longer
+  starts with the BOM, and `splice(&tree)` — the suite's own existing
+  byte-identity reassembly helper — reproduces the original *non-BOM*
+  bytes exactly). Temporarily reverted just the `rawtree.rs` source fix
+  (via `Edit`, not `git stash`, to stay clear of the other concurrent
+  instances' own stash-sensitive state) and reran: failed with the
+  identical `Malformed { what: "non-whitespace text outside root
+  element" }` violation the corpus run hit — proving the test actually
+  discriminates — then restored the fix and reran green.
+- **Full verification**: `cargo test -p xenon-xml --test rawtree` (12/12,
+  including the new test); `cargo test --workspace` (green across every
+  crate — one earlier run in the same session hit a spurious `%1 is not
+  a valid Win32 application` failure from a concurrent instance's own
+  simultaneous build writing the same shared `target/` dir, not a real
+  failure, confirmed by an immediate clean retry); `cargo fmt -p
+  xenon-xml --check` clean; `cargo clippy --workspace --all-targets --
+  -D warnings` clean.
+- **Corpus re-run after the fix**: 236 total, **232 ok**, 4 errors (the
+  same 4 pre-confirmed non-bugs above, unchanged), 0 panics —
+  `poi_bug60499.pptx` moved from Err to Ok and nothing else's outcome
+  changed, the exact red-then-green result at the corpus level. Every
+  legitimate real `.pptx` file in this 236-file corpus now opens and
+  renders its first slide.
+- **Not done / explicitly out of scope**: no image-diff comparison
+  against a reference renderer — neither LibreOffice nor Microsoft
+  Office is installed on this machine, and "the internal Claude
+  PowerPoint renderer" the user asked about is a document-*reading*
+  capability (Claude.ai/Desktop/API can extract text/content from an
+  uploaded `.pptx`), not a pixel-rendering engine that could produce a
+  ground-truth bitmap to diff against — flagged back to the user rather
+  than fabricated. The smoke harness itself is throwaway (deleted after
+  this entry was written) since `Test_Examples/` is untracked and
+  local-only; no permanent committed test can depend on it existing on
+  another machine.
 
 ## Done (this iteration, 2026-08-04 ninety-first run — rotated-text-not-
 ## painted rendering gap closed: RN-REQ-16 extended from shape outlines/
