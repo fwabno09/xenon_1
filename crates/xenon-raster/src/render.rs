@@ -554,6 +554,13 @@ fn paint_scene(
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
+    // SPEC-14 "render pixels" ceiling (16384px/edge, 2^28px area,
+    // `pixel_cap`) — checked against the *resolved* device-pixel size,
+    // before the scene is even built, let alone before
+    // `TinySkiaBackend::begin` allocates the real pixel buffer. See
+    // `crate::raster::check_pixel_cap`'s own doc comment for the full
+    // account of why this was previously unguarded (App H A10).
+    crate::raster::check_pixel_cap(w, h)?;
 
     let scene = build_scene_with_kinds_and_scale(resolved, kinds, scale_fx);
     let mut backend = TinySkiaBackend::default();
@@ -1573,6 +1580,31 @@ mod tests {
             render_scene_png(&resolved),
             Err(RasterError::InvalidDimensions)
         );
+    }
+
+    /// The gap this run closes, through the exact live entry point
+    /// `xenon_core::render::render_slide_png_with_theme` calls
+    /// (`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_
+    /// background_gradients_glyph_runs_and_images` -> this function's own
+    /// `render_scene_png_core`): a `p:sldSz` resolving to a valid (not
+    /// zero/negative/`u32`-overflowing) but wildly oversized canvas
+    /// reached zero ceiling before this run — `InvalidDimensions` never
+    /// fires here (20000/720 are perfectly valid `u32`s), so nothing
+    /// stood between a hostile slide size and `TinySkiaBackend::begin`'s
+    /// real `Pixmap::new(20000, 720)` allocation attempt. 20000x720's
+    /// *area* (14.4M px) is nowhere near `MAX_RENDER_AREA_PX` (268.4M) —
+    /// this fixture is caught only by the per-edge half of
+    /// `check_pixel_cap`, which is the point: an area-only guard would
+    /// have let it straight through.
+    #[test]
+    fn oversized_canvas_is_rejected_at_the_pixel_cap_before_any_allocation() {
+        let resolved = ResolvedScene {
+            slide_w_emu: 20_000 * xenon_layout::math::EMU_PER_PX_AT_SCALE_1, // 20000px
+            slide_h_emu: 720 * xenon_layout::math::EMU_PER_PX_AT_SCALE_1,    // 720px
+            shapes: vec![],
+            notes: vec![],
+        };
+        assert_eq!(render_scene_png(&resolved), Err(RasterError::PixelCap));
     }
 
     #[test]
