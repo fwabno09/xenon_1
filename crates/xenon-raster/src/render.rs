@@ -454,17 +454,31 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
 /// (decoded here, at paint time, per shape — the same "resolve bytes
 /// upstream, decode/paint at this layer" split `glyph_runs`/
 /// `font_bytes` already establish for glyph outlines) — no format
-/// sniffing/magic-byte detection, just "try PNG, then try JPEG," the
-/// exact dispatch shape `media-intake-002-jpeg-raster-decode.md`'s own
-/// "Not yet wired" section named as this round's concrete choice. A
-/// shape's own entry that fails to decode under *either* format (not a
-/// well-formed PNG or JPEG, or exceeds
-/// [`crate::image::MAX_DECODED_PIXELS`]) simply paints nothing for that
-/// shape — never a panic, never a fabricated placeholder. Always the
-/// image's own full rectangular source rect mapped onto the shape's own
-/// resolved quad, regardless of `PathKind`/any `a:srcRect` crop — see
-/// [`RasterBackend::fill_quad_image`]'s own doc comment for that scope
-/// note. A shape absent from `images` renders exactly as
+/// sniffing/magic-byte detection for the PNG/JPEG attempts themselves,
+/// just "try PNG, then try JPEG," the exact dispatch shape
+/// `media-intake-002-jpeg-raster-decode.md`'s own "Not yet wired"
+/// section named as that round's concrete choice.
+///
+/// **SPEC-17 MEDIA-REQ-3 (added this round)**: if *both* PNG and JPEG
+/// decode fail, the same raw bytes are checked against
+/// [`crate::placeholder::sniff_metafile`] — a small, fixed, bounded
+/// header read (never a decode attempt) recognizing the EMF/WMF
+/// container signatures. When recognized, [`crate::placeholder::
+/// metafile_placeholder`]'s deterministic hatch paints instead of
+/// nothing, closing the "poster honesty" gap MEDIA-REQ-3 names: before
+/// this addition, an EMF/WMF-backed `p:pic` was byte-for-byte
+/// indistinguishable, in the rendered output, from a `p:pic` with no
+/// resolvable image at all — both painted a fully blank interior. Any
+/// other still-genuinely-unrecognized bytes (a truncated file, a GIF/
+/// BMP/TIFF/WebP raster sub-format not yet promoted past MEDIA-REQ-1's
+/// "not decoded" posture, or anything else) fall through exactly as
+/// before: nothing painted, never a panic, never a fabricated
+/// placeholder for a format this function does not actually recognize.
+/// Always the resulting image's own full rectangular source rect mapped
+/// onto the shape's own resolved quad, regardless of `PathKind`/any
+/// `a:srcRect` crop — see [`RasterBackend::fill_quad_image`]'s own doc
+/// comment for that scope note. A shape absent from `images` renders
+/// exactly as
 /// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs`]
 /// would, so this is behavior-identical whenever `images` is empty.
 #[allow(clippy::too_many_arguments)]
@@ -606,23 +620,35 @@ fn paint_scene(
         // this function's own sibling entry point's doc comment for why
         // decode happens at this layer, not upstream). Tries PNG first,
         // then, only on PNG failure, JPEG on the same raw bytes — no
-        // format sniffing/magic-byte detection, just the two decoders in
-        // sequence (`media-intake-002-jpeg-raster-decode.md`'s own
-        // named dispatch choice). `image_painted` then gates `fill`/
-        // `gradient` below out entirely: today a shape's `images`/
-        // `fills`/`gradients` entries never actually coexist in practice
-        // (`xenon-core::theme`'s own fill/gradient collectors explicitly
-        // skip `ShapeNode::Picture`), but that is an invariant enforced
-        // in a *different crate*, not by this function's own logic —
-        // this explicit skip makes "an image, if resolved, always wins
-        // over a fill/gradient for the same shape" a real property of
-        // this code, not merely an accident of what today's only caller
-        // happens to ever supply.
+        // format sniffing/magic-byte detection for either of those two,
+        // just the two decoders in sequence (`media-intake-002-jpeg-
+        // raster-decode.md`'s own named dispatch choice). Only if *both*
+        // fail does a third, distinct check run: SPEC-17 MEDIA-REQ-3's
+        // metafile placeholder (see this function's own sibling entry
+        // point's doc comment for the full account) — a recognized EMF/
+        // WMF signature paints the fixed deterministic hatch instead of
+        // leaving the shape blank; anything still unrecognized falls
+        // through to `None`, painting nothing, exactly as before this
+        // addition. `image_painted` then gates `fill`/`gradient` below
+        // out entirely: today a shape's `images`/`fills`/`gradients`
+        // entries never actually coexist in practice (`xenon-core::
+        // theme`'s own fill/gradient collectors explicitly skip
+        // `ShapeNode::Picture`), but that is an invariant enforced in a
+        // *different crate*, not by this function's own logic — this
+        // explicit skip makes "an image (real or placeholder), if
+        // resolved, always wins over a fill/gradient for the same shape"
+        // a real property of this code, not merely an accident of what
+        // today's only caller happens to ever supply.
         let image_painted = images
             .iter()
             .find(|(id, _)| *id == src.id)
             .and_then(|(_, raw_bytes)| {
-                crate::image::decode_png(raw_bytes).or_else(|| crate::image::decode_jpeg(raw_bytes))
+                crate::image::decode_png(raw_bytes)
+                    .or_else(|| crate::image::decode_jpeg(raw_bytes))
+                    .or_else(|| {
+                        crate::placeholder::sniff_metafile(raw_bytes)
+                            .map(|_kind| crate::placeholder::metafile_placeholder())
+                    })
             })
             .is_some_and(|image| {
                 backend.fill_quad_image(&quad, &image);
@@ -4367,6 +4393,314 @@ mod tests {
             255,
             "the painted pixel must be fully opaque, matching JPEG's own \
              no-alpha contract"
+        );
+    }
+
+    /// A real, structurally self-consistent minimal EMF (`ENHMETAHEADER`
+    /// plus `EMR_EOF`, nothing else) — the exact same construction
+    /// `crate::placeholder`'s own unit tests use, duplicated here per
+    /// this workspace's established "no shared `tests/common` module
+    /// across separate compilation units" posture (`xenon_core::image`'s
+    /// own test module doc comment states the identical reasoning for
+    /// its `build_zip` helper).
+    fn build_minimal_emf() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u32.to_le_bytes()); // iType = EMR_HEADER
+        out.extend_from_slice(&88u32.to_le_bytes()); // nSize
+        out.extend_from_slice(&[0u8; 16]); // rclBounds
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&2540i32.to_le_bytes());
+        out.extend_from_slice(&2540i32.to_le_bytes()); // rclFrame
+        out.extend_from_slice(b" EMF"); // dSignature
+        out.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // nVersion
+        out.extend_from_slice(&108u32.to_le_bytes()); // nBytes
+        out.extend_from_slice(&2u32.to_le_bytes()); // nRecords
+        out.extend_from_slice(&[0u8; 4]); // nHandles + sReserved
+        out.extend_from_slice(&[0u8; 12]); // nDescription/offDescription/nPalEntries
+        out.extend_from_slice(&[0u8; 16]); // szlDevice + szlMillimeters
+        assert_eq!(out.len(), 88);
+        out.extend_from_slice(&14u32.to_le_bytes()); // iType = EMR_EOF
+        out.extend_from_slice(&20u32.to_le_bytes()); // nSize
+        out.extend_from_slice(&0u32.to_le_bytes()); // nPalEntries
+        out.extend_from_slice(&16u32.to_le_bytes()); // offPalEntries
+        out.extend_from_slice(&20u32.to_le_bytes()); // nSizeLast
+        assert_eq!(out.len(), 108);
+        out
+    }
+
+    /// A real, extracted WMF header prefix — see `crate::placeholder`'s
+    /// own `REAL_BARE_WMF_PREFIX` doc comment for provenance (the exact
+    /// first bytes of a real `.wmf` part found in this project's own
+    /// `Test_Examples` corpus).
+    const REAL_BARE_WMF_PREFIX: [u8; 8] = [0x01, 0x00, 0x09, 0x00, 0x00, 0x03, 0xbc, 0x01];
+
+    /// Coarse per-channel rounding (floor to the nearest 16), applied
+    /// identically by [`distinct_interior_colors`] and by any test that
+    /// needs to compare a *literal* expected color against that
+    /// function's own rounded output — a hand-typed "what I expect the
+    /// rounded value to be" is exactly the kind of easy-to-get-wrong
+    /// arithmetic this shared helper exists to avoid (255 rounds down to
+    /// 240, not 255 — a mistake this module's own tests caught making
+    /// once already; see `git log`/`docs/PROGRESS.md` for this run's own
+    /// account of the sabotage-then-revert check that surfaced it).
+    fn round16(px: [u8; 4]) -> [u8; 4] {
+        px.map(|c| (c / 16) * 16)
+    }
+
+    /// Distinct (coarsely rounded via [`round16`], to tolerate anti-
+    /// aliasing/bilinear rounding noise) colors sampled along one
+    /// interior horizontal scanline of a decoded RGBA8 buffer, `margin`
+    /// pixels in from every edge (clear of the shape's own default
+    /// hairline stroke border — the same margin discipline
+    /// [`image_reaches_the_backend_through_the_richest_entry_point_and_paints_real_pixels`]'s
+    /// own comment already documents needing). **16 is coarse enough**
+    /// to collapse AA/bilinear noise around a stripe boundary into one of
+    /// the two real stripe colors, and fine enough that the hatch's own
+    /// two colors (amber `[224,150,40,255]` vs. light gray
+    /// `[232,232,232,255]`) never collapse into each other (rounded:
+    /// `[224,144,32,240]` vs. `[224,224,224,240]` — still distinct in
+    /// every channel that differs between the two source colors).
+    fn distinct_interior_colors(
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        margin: u32,
+    ) -> std::collections::BTreeSet<[u8; 4]> {
+        let y = h / 2;
+        let mut set = std::collections::BTreeSet::new();
+        for x in margin..(w - margin) {
+            let i = ((y * w + x) * 4) as usize;
+            set.insert(round16([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]));
+        }
+        set
+    }
+
+    /// The core discriminating test for SPEC-17 MEDIA-REQ-3's own
+    /// addition this round: bytes that decode as *neither* PNG nor JPEG
+    /// but *are* a real, recognized EMF must paint a genuinely structured
+    /// placeholder — not a flat single color (which could be confused
+    /// with an ordinary resolved fill) and not nothing at all (the
+    /// pre-existing, now-superseded-for-this-class behavior).
+    #[test]
+    fn emf_bytes_paint_a_structured_placeholder_instead_of_nothing() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 381_000, // 40px
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let emf_bytes = build_minimal_emf();
+        assert!(
+            crate::image::decode_png(&emf_bytes).is_none()
+                && crate::image::decode_jpeg(&emf_bytes).is_none(),
+            "sanity: a real EMF must not decode as either PNG or JPEG -- \
+             otherwise this test could not tell the placeholder path from \
+             an accidental real decode"
+        );
+        let without =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[], &[],
+            )
+            .expect("renders with no images");
+        let with =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[(id, emf_bytes)],
+            )
+            .expect("renders with a resolved EMF-backed image entry");
+        let decode = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let (w, h) = (reader.info().width, reader.info().height);
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            (w, h, buf)
+        };
+        let (w, h, without_buf) = decode(&without);
+        let (_, _, with_buf) = decode(&with);
+        let without_colors = distinct_interior_colors(w, h, &without_buf, 4);
+        let with_colors = distinct_interior_colors(w, h, &with_buf, 4);
+        assert_eq!(
+            without_colors.len(),
+            1,
+            "sanity: with no image resolved, the interior stays one flat \
+             color (the white background): {without_colors:?}"
+        );
+        assert_ne!(
+            with_colors, without_colors,
+            "an EMF-backed image entry must paint *something* different \
+             from the plain white background"
+        );
+        assert!(
+            with_colors.len() >= 2,
+            "MEDIA-REQ-3: the placeholder must be a genuinely structured \
+             hatch (at least two distinct colors along one interior \
+             scanline), not a flat single-color placeholder: {with_colors:?}"
+        );
+    }
+
+    /// The WMF sibling of the EMF test above — SPEC-17's own table row
+    /// covers both container formats identically ("EMF/WMF/EMF+: not
+    /// interpreted; placeholder"), so both must reach the same code path.
+    #[test]
+    fn wmf_signature_bytes_also_trigger_the_placeholder() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let wmf_bytes = REAL_BARE_WMF_PREFIX.to_vec();
+        let with =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[(id, wmf_bytes)],
+            )
+            .expect("renders with a resolved WMF-backed image entry");
+        let decoder = png::Decoder::new(std::io::Cursor::new(with.as_slice()));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let (w, h) = (reader.info().width, reader.info().height);
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        let colors = distinct_interior_colors(w, h, &buf, 4);
+        assert!(
+            colors.len() >= 2,
+            "a real WMF header must also paint the structured placeholder: \
+             {colors:?}"
+        );
+    }
+
+    /// The regression guard this addition must not break: bytes that are
+    /// *not* PNG, JPEG, EMF, or WMF (a still-genuinely-unhandled format,
+    /// or plain garbage) must keep painting nothing at all — this
+    /// function must never grow into a general "unknown bytes get a
+    /// placeholder" catch-all, only the two container formats SPEC-17
+    /// names. Proven by the strongest available equality, not a coarse
+    /// color sample: a shape whose `images` entry fails every recognized
+    /// path (PNG, JPEG, and now the metafile sniff) must render
+    /// **byte-for-byte identical** PNG output to the exact same scene
+    /// with no `images` entry at all — anything else would mean some
+    /// code path treated the unrecognized bytes as meaningfully
+    /// different from "absent."
+    #[test]
+    fn bytes_matching_no_recognized_format_still_paint_nothing() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        // A plausible-looking but unrecognized blob: a BMP-style "BM"
+        // prefix (still out of MEDIA-REQ-1's decode scope) plus filler --
+        // sanity-checked below to genuinely not match any recognized
+        // format at all, so this test cannot pass by accident.
+        let bmp_like: Vec<u8> = b"BM".iter().chain([0u8; 32].iter()).copied().collect();
+        assert!(crate::image::decode_png(&bmp_like).is_none());
+        assert!(crate::image::decode_jpeg(&bmp_like).is_none());
+        assert!(crate::placeholder::sniff_metafile(&bmp_like).is_none());
+        let without =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[], &[],
+            )
+            .expect("renders with no images entry at all");
+        let with =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[(id, bmp_like)],
+            )
+            .expect("renders with an unrecognized images entry");
+        assert_eq!(
+            with, without,
+            "an unrecognized images entry must render byte-identical output \
+             to having no images entry at all -- it must never be treated \
+             as a recognized-but-undecodable metafile"
+        );
+    }
+
+    /// The "overwriting an already-populated value" case this project's
+    /// own standing test-coverage discipline calls for: a shape with a
+    /// *pre-existing* resolved `fills` entry, not just an absent one —
+    /// the placeholder must still win, the same "image always wins over
+    /// fill" property
+    /// [`image_wins_over_a_same_shape_fill_entry_even_though_no_real_caller_supplies_both`]
+    /// already pins for a real decoded image, now re-checked for the
+    /// placeholder path specifically (a genuinely different code branch,
+    /// not exercised by that test).
+    #[test]
+    fn metafile_placeholder_wins_over_an_already_populated_fill_entry() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let green = Rgba8 {
+            r: 0,
+            g: 255,
+            b: 0,
+            a: 255,
+        };
+        // The "fill alone, no image" baseline: what this same shape
+        // renders as with *only* the green fill populated -- a flat
+        // single color, computed from the real render rather than
+        // hand-typed (hand-typing this module's own coarse-rounded
+        // literal is exactly the mistake this run's own sabotage-then-
+        // revert check caught once already, in a sibling test).
+        let fill_only =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[(id, green)], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[],
+                &[], &[], &[],
+            )
+            .expect("renders with only the fill, no image entry");
+        let with =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[(id, green)], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[],
+                &[], &[], &[(id, build_minimal_emf())],
+            )
+            .expect("renders with both a pre-populated fill and an EMF image entry");
+        let decode = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let (w, h) = (reader.info().width, reader.info().height);
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            (w, h, buf)
+        };
+        let (w, h, fill_only_buf) = decode(&fill_only);
+        let (_, _, with_buf) = decode(&with);
+        let fill_only_colors = distinct_interior_colors(w, h, &fill_only_buf, 4);
+        let colors = distinct_interior_colors(w, h, &with_buf, 4);
+        assert_eq!(
+            fill_only_colors.len(),
+            1,
+            "sanity: the fill-only baseline is a flat single green: \
+             {fill_only_colors:?}"
+        );
+        let rounded_green = round16([green.r, green.g, green.b, green.a]);
+        assert!(
+            fill_only_colors.contains(&rounded_green),
+            "sanity: the fill-only baseline's one color really is the \
+             (rounded) resolved green fill: {fill_only_colors:?}"
+        );
+        assert!(
+            !colors.contains(&rounded_green),
+            "the placeholder hatch must overwrite the pre-populated green \
+             fill entirely, not blend with or defer to it: {colors:?}"
+        );
+        assert_ne!(
+            colors, fill_only_colors,
+            "an already-populated fill entry must not survive once an EMF \
+             image entry is also present for the same shape"
+        );
+        assert!(
+            colors.len() >= 2,
+            "the overwriting placeholder must still be the genuine \
+             structured hatch, not a flat color: {colors:?}"
         );
     }
 }

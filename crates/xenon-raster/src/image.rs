@@ -217,7 +217,15 @@ fn to_straight_rgba8(data: &[u8], color_type: png::ColorType) -> Option<Vec<u8>>
 
 /// Straight RGBA8 -> premultiplied RGBA8: `c' = c * a / 255` per RGB
 /// channel (integer division, rounds down), alpha unchanged.
-fn premultiply(straight_rgba: &[u8]) -> Vec<u8> {
+///
+/// `pub(crate)`, not private: [`crate::placeholder::metafile_placeholder`]
+/// (SPEC-17 MEDIA-REQ-3's deterministic hatch placeholder for recognized-
+/// but-undecodable metafile bytes) reuses this exact helper too, keeping
+/// "one premultiplication policy for the whole crate" a real property
+/// rather than a per-module accident, the same posture this module's own
+/// doc comment already claims for [`decode_png`]/[`decode_jpeg`] sharing
+/// it.
+pub(crate) fn premultiply(straight_rgba: &[u8]) -> Vec<u8> {
     straight_rgba
         .chunks_exact(4)
         .flat_map(|p| {
