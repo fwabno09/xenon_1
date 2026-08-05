@@ -53,12 +53,24 @@ fn workspace_root() -> PathBuf {
 /// Splits on every one of " OR ", " AND ", and a bare "/" so both the
 /// modern SPDX form ("MIT OR Apache-2.0") and the legacy pre-SPDX
 /// slash-separated form a few older crates still carry ("MIT/Apache-2.0",
-/// e.g. `version_check`) land on the same identifier set.
+/// e.g. `version_check`) land on the same identifier set. Also strips outer
+/// parentheses from each split token (`"(MIT OR Apache-2.0) AND IJG"` ->
+/// `["MIT", "Apache-2.0", "IJG"]`, not `["(MIT", "Apache-2.0)", "IJG"]`) --
+/// grouping parens carry precedence, not identifier content, and this
+/// function already discards precedence by treating AND/OR as equivalent
+/// flat separators, so dropping the parens is the same simplification
+/// applied consistently, not a new one.
 fn split_license_expr(expr: &str) -> Vec<String> {
     expr.replace(" OR ", "/")
         .replace(" AND ", "/")
         .split('/')
-        .map(|s| s.trim().to_string())
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -149,6 +161,21 @@ fn parse_deny_allow_list(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
+        // Full-line `#` comments (this project's own convention for
+        // explaining a specific allow-list entry, e.g. dep-intake-010's
+        // IJG justification) must never reach the tokenizer below --
+        // without this, a comment word list like "real, distinct" would
+        // itself split on the comma and get misread as bogus allow-list
+        // entries. A trailing inline `# ...` after real content is
+        // stripped the same way; no real SPDX identifier or TOML token in
+        // this file ever contains a literal `#`.
+        let line = match line.find('#') {
+            Some(idx) => line[..idx].trim(),
+            None => line,
+        };
+        if line.is_empty() {
+            continue;
+        }
         if line.starts_with('[') && !line.starts_with("[[") {
             in_licenses = line.trim_start_matches('[').trim_end_matches(']') == "licenses";
             continue;
@@ -350,6 +377,13 @@ fn split_license_expr_handles_every_shape_in_the_real_manifest() {
     assert_eq!(
         split_license_expr("MIT/Apache-2.0"),
         vec!["MIT", "Apache-2.0"]
+    );
+    // Parenthesized OR-group combined with a top-level AND (jpeg-encoder's
+    // real manifest field, dep-intake-010) -- the grouping parens must not
+    // leak into the split identifiers themselves.
+    assert_eq!(
+        split_license_expr("(MIT OR Apache-2.0) AND IJG"),
+        vec!["MIT", "Apache-2.0", "IJG"]
     );
 }
 
