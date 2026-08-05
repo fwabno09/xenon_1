@@ -34,6 +34,9 @@ xenon-anim = { path = "../xenon-anim" }
 # same "recompute, don't just trust" posture every intake note in this
 # repo already takes for its own checksums.
 sha2 = { workspace = true }
+# intake 009 (docs/decisions/dep-intake-009-tracing.md): SPEC-19 OBS-REQ-3/4
+# structured-logging facade behind `xenon_core::obs`.
+tracing = { workspace = true }
 
 [dev-dependencies]
 # Tests decode the PNGs this crate's own render path produces to check

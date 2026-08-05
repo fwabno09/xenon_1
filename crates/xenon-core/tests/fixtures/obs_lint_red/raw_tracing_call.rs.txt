@@ -1,0 +1,9 @@
+// RED FIXTURE (SPEC-19 OBS-REQ-2). NEVER compiled (see bad_field_key.rs.txt
+// for why). Checked-in source text the OBS-REQ-2 chokepoint check must
+// flag: a raw `tracing::` call bypassing `xenon_core::obs::log_event!`
+// entirely, so none of the allowlist/schema machinery in `obs.rs` ever
+// runs on it.
+
+fn totally_not_real(run_text: &str) {
+    tracing::info!(shape_text = run_text, "leaked document content");
+}

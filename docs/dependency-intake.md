@@ -63,6 +63,22 @@
 > `unicode-segmentation` remains on the "still pending" list below for its
 > own, different reason (itemization, not line-breaking) — see the intake
 > note's own "Scope" section for the full correction.
+>
+> Status note (2026-08-05, round 9 executed): intake 009 accepted `tracing`
+> 0.1.44 (xenon-core, direct — `default-features = false, features =
+> ["std"]`, declining the `attributes`/`log` features) plus its two
+> mandatory dependencies `tracing-core` 0.1.36 and `pin-project-lite`
+> 0.2.17, for SPEC-19 OBS-REQ-3/4's structured NDJSON logging schema and
+> trace ids (`xenon_core::obs`); see `docs/decisions/dep-intake-009-
+> tracing.md`. **Not a pre-named v1.9 candidate**: unlike most prior
+> rounds, no logging/tracing crate appears anywhere in this file's own
+> "Intake-approved candidate set" list, and no App K B.1 row for
+> "structured logging" was found either — the same "genuinely new crate
+> evaluated from scratch" posture round 8 (`zune-jpeg`) was in; a
+> registry-disciplined spec edit should add a "Logging" row to App K B.1.
+> `once_cell` (already pinned since round 4) gains a second `used_by` entry
+> for `tracing-core`'s own `std` feature — same already-resolved `1.21.4`
+> pin, no version change.
 
 ## The rule
 

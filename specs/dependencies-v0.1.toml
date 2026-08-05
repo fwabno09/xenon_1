@@ -33,6 +33,12 @@
 # `unicode-segmentation` to the separate "Script, segmentation" /
 # itemization row instead. See dep-intake-007's own note for the full
 # correction.
+# Amended by dep-intake-009 (2026-08-05): tracing (+ tracing-core,
+# pin-project-lite) tree for SPEC-19 OBS-REQ-3/4 structured logging
+# (xenon-core::obs). Not a pre-named v1.9 candidate -- see the intake
+# note's own "A gap, stated up front, plainly" section (same posture
+# dep-intake-008's zune-jpeg addition took). once_cell (already pinned
+# since dep-intake-004) gains a second used_by entry, no version change.
 
 schema = 1
 
@@ -515,10 +521,10 @@ version = "1.21.4"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 license = "MIT OR Apache-2.0"
 kind = "transitive"
-used_by = ["read-fonts"]
+used_by = ["read-fonts", "tracing-core (std feature, dep-intake-009)"]
 features = []
 concern = "lazy-initialization helper (zero unsafe)"
-intake = "docs/decisions/dep-intake-004-fonts.md"
+intake = "docs/decisions/dep-intake-004-fonts.md; used_by extended by dep-intake-009-tracing.md"
 
 [[dependency]]
 name = "bytemuck_derive"
@@ -596,3 +602,36 @@ used_by = ["zune-jpeg"]
 features = ["std"]
 concern = "zune-jpeg's own one dependency: shared DecoderOptions/ColorSpace types across the wider zune-image project"
 intake = "docs/decisions/dep-intake-008-zune-jpeg.md"
+
+[[dependency]]
+name = "tracing"
+version = "0.1.44"
+checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+license = "MIT"
+kind = "direct"
+used_by = ["xenon-core"]
+features = ["std"] # default-features = false: "attributes" (tracing-attributes proc-macro) and "log" bridge both declined -- this slice only uses bare tracing::event!, no #[instrument]
+concern = "SPEC-19 OBS-REQ-3/4 structured-logging facade (no App K B.1 row exists yet -- see dep-intake-009's own 'A gap, stated up front' section); xenon_core::obs::log_event!"
+intake = "docs/decisions/dep-intake-009-tracing.md"
+
+[[dependency]]
+name = "tracing-core"
+version = "0.1.36"
+checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
+license = "MIT"
+kind = "transitive"
+used_by = ["tracing"]
+features = ["std"] # via tracing's own std = ["tracing-core/std"] forwarding
+concern = "tracing's mandatory core primitives (Subscriber/Metadata/Field); 28 real unsafe usages -- static-callsite-registry internals (genuinely exercised), a spin-lock/Once fallback (not compiled in on this workspace's std-backed target), and Subscriber::downcast_raw type-erasure support (recorded in the intake note)"
+intake = "docs/decisions/dep-intake-009-tracing.md"
+
+[[dependency]]
+name = "pin-project-lite"
+version = "0.2.17"
+checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+license = "Apache-2.0 OR MIT"
+kind = "transitive"
+used_by = ["tracing"]
+features = []
+concern = "tracing's own pin-projection helper for its async Instrumented<T> future wrapper; 9 real unsafe usages, all inside a declarative macro template this workspace's own code never invokes directly (recorded in the intake note)"
+intake = "docs/decisions/dep-intake-009-tracing.md"
