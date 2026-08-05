@@ -23,6 +23,7 @@ use crate::rels::{self, RelGraph};
 use xenon_opc::container::{
     read_inventory, read_member_bytes, ContainerError, ContainerNote, OpcLimits, QuarantineReason,
 };
+use xenon_opc::fingerprint::input_sha256_hex;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree, XmlError};
 
@@ -212,6 +213,13 @@ pub struct Package {
     /// LH/CD discrepancy notes per member (SPEC-03 `risk_notes` feed),
     /// keyed by part name, member order.
     container_notes: Vec<(String, ContainerNote)>,
+    /// IO-REQ-23: SHA-256 of the *entire* input byte stream exactly as
+    /// given to `open`, hashed before any ZIP/OPC interpretation — the
+    /// value a report envelope's `input_sha256` field (Appendix E) would
+    /// carry verbatim. Computed once, over the same `bytes` slice every
+    /// other step below interprets, never over anything decoded/rebuilt
+    /// from it.
+    input_sha256: String,
 }
 
 impl Package {
@@ -222,6 +230,15 @@ impl Package {
         opc_limits: &OpcLimits,
         xml_limits: &XmlLimits,
     ) -> Result<Package, PackageError> {
+        // IO-REQ-23: fingerprint the raw input first, over the exact same
+        // `bytes` slice every step below reads from — before any
+        // ZIP/OPC interpretation, so a malformed/fatal-class container
+        // still gets hashed correctly if a future caller wants the
+        // fingerprint alongside a failed-open report (not wired to one
+        // yet: `open` currently returns it only on success, via the
+        // `Package` it builds).
+        let input_sha256 = input_sha256_hex(bytes);
+
         let inventory = read_inventory(bytes, opc_limits)?;
 
         let mut parts: Vec<Part> = Vec::new();
@@ -397,6 +414,7 @@ impl Package {
             rels,
             diagnostics,
             container_notes,
+            input_sha256,
         })
     }
 
@@ -444,6 +462,13 @@ impl Package {
     /// LH/CD discrepancy notes per part (the `risk_notes` feed).
     pub fn container_notes(&self) -> &[(String, ContainerNote)] {
         &self.container_notes
+    }
+
+    /// IO-REQ-23: SHA-256 of the entire input byte stream, as 64
+    /// lowercase hex characters — the `input_sha256` report-envelope
+    /// field (Appendix E), hashed before any ZIP/OPC interpretation.
+    pub fn input_sha256(&self) -> &str {
+        &self.input_sha256
     }
 }
 

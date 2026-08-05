@@ -509,3 +509,101 @@ fn role_outside_p0_table_is_not_checked() {
         pkg.diagnostics()
     );
 }
+
+// ------------------------------------------------- IO-REQ-23 fingerprint
+
+/// `sha256sum` (GNU coreutils -- a wholly separate implementation from the
+/// RustCrypto `sha2` crate `Package::open` uses under the hood) run
+/// directly against the checked-in fixture file, independent of anything
+/// in this repo's own Rust code. If `Package::open`'s fingerprint ever
+/// drifted from "SHA-256 of the exact bytes on disk" -- say, hashing the
+/// inflated/reassembled parts instead of the original stream, or a
+/// truncated slice of it -- this is the value that would catch it, since
+/// it was never derived from this codebase's own hashing path.
+#[test]
+fn fingerprint_matches_independently_computed_sha256_of_the_real_file() {
+    let minimal = open(&corpus_deck("minimal.pptx")).expect("minimal opens");
+    assert_eq!(
+        minimal.input_sha256(),
+        "2ccc090242bcb411a1960cfda3b461e0e32226434fd04bba482bd8e542058a7c",
+        "must match `sha256sum corpus/00_smoke/minimal.pptx` exactly"
+    );
+
+    let one_title = open(&corpus_deck("one-title.pptx")).expect("one-title opens");
+    assert_eq!(
+        one_title.input_sha256(),
+        "d9a734fdc5fff9f5944657f52fab858b6504aa468aca688dda6ff6c2f4dad89b",
+        "must match `sha256sum corpus/00_smoke/one-title.pptx` exactly"
+    );
+}
+
+/// The rendered field is always 64 lowercase hex characters -- the exact
+/// shape Appendix E's `input_sha256` report field expects, and the same
+/// canonical-hex convention `ObjectId::to_hex` already uses elsewhere in
+/// this codebase.
+#[test]
+fn fingerprint_is_64_lowercase_hex_chars() {
+    let pkg = open(&corpus_deck("minimal.pptx")).expect("minimal opens");
+    let fp = pkg.input_sha256();
+    assert_eq!(fp.len(), 64, "expected 64 hex chars, got {fp:?}");
+    assert!(
+        fp.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "expected lowercase hex only, got {fp:?}"
+    );
+}
+
+/// D19/SPEC-12 idempotency: opening the identical bytes twice (two
+/// independent `Package::open` calls, not a cached/reused `Package`)
+/// always yields the same fingerprint.
+#[test]
+fn fingerprint_is_deterministic_across_independent_opens() {
+    let bytes = corpus_deck("minimal.pptx");
+    let first = open(&bytes).expect("minimal opens");
+    let second = open(&bytes).expect("minimal opens");
+    assert_eq!(first.input_sha256(), second.input_sha256());
+}
+
+/// Different real files fingerprint differently (the ordinary
+/// discriminating case a report envelope relies on to tell inputs apart).
+#[test]
+fn fingerprint_differs_across_distinct_real_files() {
+    let minimal = open(&corpus_deck("minimal.pptx")).expect("minimal opens");
+    let one_title = open(&corpus_deck("one-title.pptx")).expect("one-title opens");
+    assert_ne!(minimal.input_sha256(), one_title.input_sha256());
+}
+
+/// SPEC-03's own edge-case row says a 60 KB EOCD comment is "ignored for
+/// content; not reproduced (container identity not promised)" (IO-INV-4)
+/// -- the ZIP/OPC layer deliberately does not treat trailing comment
+/// bytes as part of "the package". IO-REQ-23's fingerprint is a different,
+/// stricter promise: the *literal input bytes*, not a canonical/reproduced
+/// form of them. This appends a few harmless bytes after a real fixture's
+/// EOCD record (simulating an EOCD comment; nothing else about the file
+/// changes) and checks both halves of that distinction on the same input:
+/// `Package::open` still parses it identically (same part count -- the
+/// comment truly doesn't affect package content), while the fingerprint
+/// still changes (it hashes the bytes actually given to it, comment
+/// included) -- catching an implementation that fingerprinted some
+/// "canonical" reconstruction instead of the raw input.
+#[test]
+fn fingerprint_is_sensitive_to_a_trailing_eocd_comment_that_open_itself_ignores() {
+    let original = corpus_deck("minimal.pptx");
+    let mut with_comment = original.clone();
+    // Filler with no accidental "PK\x05\x06" (EOCD signature) substring,
+    // short enough to stay inside the 66,560-byte backward-scan bound.
+    with_comment.extend_from_slice(b"\x00\x00\x00\x00hello-comment\x00\x00\x00\x00");
+
+    let base = open(&original).expect("original opens");
+    let commented = open(&with_comment).expect("original + trailing comment still opens");
+    assert_eq!(
+        base.parts().len(),
+        commented.parts().len(),
+        "appending an EOCD comment must not change package content (IO-INV-4)"
+    );
+    assert_ne!(
+        base.input_sha256(),
+        commented.input_sha256(),
+        "the fingerprint must still change even though package content did not"
+    );
+}
