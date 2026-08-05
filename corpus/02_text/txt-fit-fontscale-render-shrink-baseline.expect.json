@@ -1,0 +1,31 @@
+{
+  "expect_version": "0.1",
+  "fixture": "02_text/txt-fit-fontscale-render-shrink-baseline",
+  "capture": null,
+  "capture_note": "No PowerPoint-captured oracle exists for this claim (SPEC-13 CO-REQ-11 capture infrastructure does not exist in this environment). See the sibling txt-fit-fontscale-shape-scope-baseline.expect.json's own capture_note for the full standing statement; this file repeats the same posture rather than re-deriving it.",
+  "schema_note": "Uses the existing closed-set 'stored_font_scale' claim kind (SPEC-13's own \"Closed claim kinds\" list) for the autofit shape, plus 'box_delta' repurposed here in its most literal reading -- a pixel bounding-box comparison between two rendered regions of the same PNG -- to record the qualitative (not measurement-noise-calibrated; there is no CO-REQ-11 probe-rect calibration run here) claim that the scaled region's ink footprint is smaller than the control region's. This is a looser use of box_delta than SPEC-13's own calibrated-measurement definition (Measurement calibration section) -- flagged honestly via the 'uncalibrated' field on the claim rather than silently borrowing the calibrated claim's implied precision.",
+  "claims": [
+    {
+      "kind": "stored_font_scale",
+      "object": "TextBox Scaled",
+      "value": 55500
+    },
+    {
+      "kind": "line_count",
+      "object": "TextBox Scaled",
+      "value": 1
+    },
+    {
+      "kind": "line_count",
+      "object": "TextBox Unscaled Control",
+      "value": 1
+    },
+    {
+      "kind": "box_delta",
+      "object": "rendered PNG, left half (x in [0,640)) vs right half (x in [640,1280))",
+      "uncalibrated": true,
+      "value": "left (autofit-scaled, sz 4400 -> 2442 centipt) non-white ink bounding box must be strictly smaller in both height and width than right (unscaled, sz 4400) bounding box",
+      "derivation_note": "2442 = round_half_away_from_zero(4400 * 55500 / 100000) = round_half_away_from_zero(2442.0), an exact quotient -- the shape-scope-baseline fixture's own expect.json already exercises the one non-exact rounding case, so this fixture reuses a clean value to keep the render-proof's own arithmetic uncomplicated."
+    }
+  ]
+}

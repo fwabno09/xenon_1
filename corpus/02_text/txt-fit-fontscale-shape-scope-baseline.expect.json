@@ -1,0 +1,60 @@
+{
+  "expect_version": "0.1",
+  "fixture": "02_text/txt-fit-fontscale-shape-scope-baseline",
+  "capture": null,
+  "capture_note": "No PowerPoint-captured oracle exists for this claim (SPEC-13 CO-REQ-11 capture infrastructure -- licensed pinned PowerPoint runner, capture VM -- does not exist in this environment; docs/PROGRESS.md's own standing 'CI has never run' note). Unlike corpus/07_i18n/txt-gly-latin-digits-baseline.expect.json (which had to introduce a brand-new claim kind), this file uses the existing closed-set 'stored_font_scale' claim kind (SPEC-13's own \"Closed claim kinds\" list, self-contained-capture-reference section) for the first time in this repository -- no schema extension needed here, only a first real fixture + consuming test (crates/xenon-core/tests/font_conformance.rs) per SPEC-13's own 'adding one is a harness PR with schema + at least one consuming test' rule, which for an *existing* kind means just the fixture + test. The 'value' below is hand-authored (see the manifest's own notes field for why), not read off a real re-saved PowerPoint deck -- honestly, this exercises the engine's relay-and-scale arithmetic and per-shape scoping, not a genuine PowerPoint-observed scale decision.",
+  "schema_note": "stored_font_scale's shape per SPEC-13 spec13.tex's own worked example: { kind, object, value } where value is the a:normAutofit/@fontScale Pct1000 integer. This file adds line_count (paragraph count, no wrapping model exists yet so line count == paragraph count for these short single-run paragraphs) and attr_value entries for the two control-shape sizes, both already-closed claim kinds, purely for human-readable completeness alongside the one stored_font_scale claim.",
+  "claims": [
+    {
+      "kind": "stored_font_scale",
+      "object": "TextBox Autofit",
+      "value": 55500
+    },
+    {
+      "kind": "line_count",
+      "object": "TextBox Autofit",
+      "value": 2
+    },
+    {
+      "kind": "line_count",
+      "object": "TextBox Control",
+      "value": 2
+    },
+    {
+      "kind": "attr_value",
+      "object": "TextBox Autofit/paragraph0/run0",
+      "text": "Falcon",
+      "attr": "resolved_sz_centipt",
+      "original_sz_centipt": 3300,
+      "value": 1832,
+      "derivation_note": "round_half_away_from_zero(3300 * 55500 / 100000) = round_half_away_from_zero(1831.5) = 1832 -- the one genuinely non-exact quotient in this fixture, independently recomputed in the consuming test without calling the engine's own round_emu function."
+    },
+    {
+      "kind": "attr_value",
+      "object": "TextBox Autofit/paragraph1/run0",
+      "text": "Heavy",
+      "attr": "resolved_sz_centipt",
+      "original_sz_centipt": 1800,
+      "value": 999,
+      "derivation_note": "round_half_away_from_zero(1800 * 55500 / 100000) = round_half_away_from_zero(999.0) = 999 -- exact quotient, no rounding needed."
+    },
+    {
+      "kind": "attr_value",
+      "object": "TextBox Control/paragraph0/run0",
+      "text": "Falcon",
+      "attr": "resolved_sz_centipt",
+      "original_sz_centipt": 3300,
+      "value": 3300,
+      "derivation_note": "no a:normAutofit on this shape -- the authored a:rPr@sz passes through completely unscaled, despite being resolved in the very same resolve_slide_text_runs call as the autofit shape above (the shape-scoping proof: shape A's fontScale must never leak into shape B)."
+    },
+    {
+      "kind": "attr_value",
+      "object": "TextBox Control/paragraph1/run0",
+      "text": "Heavy",
+      "attr": "resolved_sz_centipt",
+      "original_sz_centipt": 1800,
+      "value": 1800,
+      "derivation_note": "same shape-scoping proof, second run."
+    }
+  ]
+}

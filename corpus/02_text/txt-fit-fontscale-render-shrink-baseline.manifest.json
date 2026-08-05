@@ -1,0 +1,21 @@
+{
+  "id": "02_text/txt-fit-fontscale-render-shrink-baseline",
+  "sha256": "55ee0c178488b6637cc17ce18e58b659a2679bcf1dbfa5a6a5bad91b1929cfc2",
+  "bucket": "02_text",
+  "source": { "kind": "synthetic", "ref": "tools/fixture-src/02_text/txt-fit-fontscale-render-shrink-baseline (hand-authored per App K B.31; built by tools/build_smoke_fixtures.ps1 -Bucket 02_text)" },
+  "licence": { "spdx": "Apache-2.0", "terms_ref": "workspace licence (Cargo.toml [workspace.package])" },
+  "redistributable": true,
+  "sensitivity": "none",
+  "oracle": "invariant",
+  "feature_tags": ["txBox", "explicit-xfrm", "prstGeom.rect", "noFill", "txBody", "a:normAutofit", "fontScale", "two-shapes-one-slide", "left-right-split", "render-visual-proof"],
+  "expected": { "behavior_ref": "SPEC-16 FONT-REQ-5/TXT-FIT-1 (partial): the real render pipeline must paint a shape whose a:normAutofit@fontScale shrinks its run to a smaller measurable ink footprint than an identical sibling shape with no autofit, and render must remain byte-identical on repeat invocation" },
+  "added": "2026-08-05",
+  "intake": { "reviewer": "pending (authored-for-project synthetic; human intake sign-off outstanding per CORPUS-REQ-1, same standing posture as every other 00_smoke/07_i18n/02_text fixture)", "date": "2026-08-05" },
+  "intent": {
+    "question": "Two identical-text (\"MM\", sz=4400/44pt) shapes side by side on one slide, one with a:normAutofit fontScale=\"55500\" and one without -- does the real CLI render entry point (render_slide_by_index, the exact function xenon render's CLI calls) paint the autofit shape's glyphs with a strictly smaller non-white ink bounding box (both height and width) than the unscaled control shape's, and does repeat rendering stay byte-identical?",
+    "observable": "non-white ink bounding box within the left half of the rendered PNG (the autofit shape's own region) is strictly smaller in both height and width than the bounding box within the right half (the control shape's own region); five repeat renders are byte-identical to the first",
+    "anchor": "SPEC-16 S9 TXT-FIT-1 (autofit scale agreement, partial -- see this fixture's own consuming test doc comment for exactly what is and is not claimed); SPEC-16 FONT-REQ-5; RN-INV-1 (render determinism)",
+    "expect": []
+  },
+  "notes": "Shape geometry is chosen so each shape's own box sits entirely within its half of the slide with wide margins either side of the x=640px midline (left shape's box spans px [48,520], right shape's spans px [735,1207], out of a 1280px-wide render at the default 12192000 EMU slide width -- see xenon_layout::math's own B.52 worked constants) -- the ink-region split by image half is robust to any anti-aliasing bleed and does not depend on knowing the render backend's exact EMU-per-pixel constant beyond the one already-pinned, documented value. fontScale=55500 is hand-authored (no CO-REQ-11 capture infrastructure in this environment), same honesty posture as the sibling txt-fit-fontscale-shape-scope-baseline fixture's own manifest notes -- what's proven here is that a real, already-cached autofit scale has a real, physically smaller rendered footprint through the entire pipeline (open -> lift -> resolve -> shape -> rasterize -> PNG), not that 55.5% is what PowerPoint itself would have chosen for this specific text. Validation status 2026-08-05: XML well-formedness (DTD prohibited), same-machine double-build byte-identity, and zip round-open byte-comparison verified by tools/build_smoke_fixtures.ps1 -Bucket 02_text. NOT yet validated: ECMA-376 schema conformance, PowerPoint acceptance."
+}
