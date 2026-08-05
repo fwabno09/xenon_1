@@ -60,13 +60,29 @@
 //! not the deck's fault"`) frames a file the engine never even opened as
 //! an invocation/IO problem, not an engine-level finding -- also recorded
 //! under flag (k).
+//!
+//! **SPEC-19 OBS-REQ-3/4 structured logging (new)**: `main` installs a
+//! `xenon_core::obs` JSON-line subscriber for the process (stderr) iff
+//! `XENON_LOG` names a recognized level (CLI-REQ-9's one env var; see
+//! `xenon_core::obs::parse_xenon_log_level` for the exact set) -- absent or
+//! unrecognized, nothing is installed and every `log_event!` call below is
+//! a few cheap no-op atomic loads (OBS-REQ-1's default-off posture). `xenon
+//! render` emits exactly one `op:"render", stage:"api.dispatch"` line per
+//! invocation (`dur_us`/`code` fields; see `xenon_core::obs`'s own module
+//! doc comment for why `api.dispatch` is this slice's chosen stage tag).
+//! `run_render_single`/`run_render_all` return a plain `u8` exit code
+//! (rather than the opaque `std::process::ExitCode`, which stable Rust
+//! provides no accessor to read back) so the wrapping `run_render` can log
+//! the real outcome code before converting to `ExitCode` at the very end.
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::env;
 use std::fs;
 use std::process::ExitCode;
+use std::time::Instant;
 
+use xenon_core::obs::{self, Level, TraceId};
 use xenon_core::render::{render_all_slides, render_slide_by_index, CliRenderError};
 
 const USAGE: &str = "\
@@ -91,6 +107,7 @@ see crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11 subset
 this covers.";
 
 fn main() -> ExitCode {
+    let _obs_guard = obs::install_from_env(env!("CARGO_PKG_VERSION"));
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("render") => run_render(&args[1..]),
@@ -208,12 +225,33 @@ fn parse_render_args(args: &[String]) -> Result<RenderArgs, String> {
     })
 }
 
+/// SPEC-19 OBS-REQ-3/4 wrapper: times the whole `render` invocation, runs
+/// it via [`run_render_dispatch`], emits exactly one structured log line
+/// (op `"render"`, stage `"api.dispatch"` -- see this module's own top doc
+/// comment) with the elapsed microseconds and the real numeric exit code,
+/// then converts to the opaque [`ExitCode`] `main`'s dispatcher expects.
 fn run_render(args: &[String]) -> ExitCode {
+    let trace = TraceId::new_random();
+    let started = Instant::now();
+    let code = run_render_dispatch(args);
+    let dur_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    xenon_core::log_event!(
+        Level::INFO,
+        &trace,
+        "render",
+        "api.dispatch",
+        dur_us = dur_us,
+        code = u64::from(code),
+    );
+    ExitCode::from(code)
+}
+
+fn run_render_dispatch(args: &[String]) -> u8 {
     let parsed = match parse_render_args(args) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("xenon render: {e}\n{USAGE}");
-            return ExitCode::from(3);
+            return 3;
         }
     };
 
@@ -221,7 +259,7 @@ fn run_render(args: &[String]) -> ExitCode {
         Ok(b) => b,
         Err(e) => {
             eprintln!("xenon render: cannot read {:?}: {e}", parsed.file);
-            return ExitCode::from(4);
+            return 4;
         }
     };
 
@@ -252,13 +290,13 @@ fn cli_render_error_exit_code(e: &CliRenderError) -> u8 {
     }
 }
 
-fn run_render_single(parsed: &RenderArgs, bytes: &[u8]) -> ExitCode {
+fn run_render_single(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
     let png_bytes = match render_slide_by_index(bytes, parsed.slide, parsed.scale.as_deref()) {
         Ok(bytes) => bytes,
         Err(e) => {
             let code = cli_render_error_exit_code(&e);
             eprintln!("xenon render: {e}");
-            return ExitCode::from(code);
+            return code;
         }
     };
 
@@ -270,11 +308,11 @@ fn run_render_single(parsed: &RenderArgs, bytes: &[u8]) -> ExitCode {
                 parsed.out,
                 png_bytes.len()
             );
-            ExitCode::SUCCESS
+            0
         }
         Err(e) => {
             eprintln!("xenon render: cannot write {:?}: {e}", parsed.out);
-            ExitCode::from(4)
+            4
         }
     }
 }
@@ -286,13 +324,13 @@ fn run_render_single(parsed: &RenderArgs, bytes: &[u8]) -> ExitCode {
 /// exits 1 if *any* slide failed, 0 only if every slide rendered. `-o`
 /// names the output *directory* here, not a file -- created via
 /// `create_dir_all` if it does not already exist.
-fn run_render_all(parsed: &RenderArgs, bytes: &[u8]) -> ExitCode {
+fn run_render_all(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
     if let Err(e) = fs::create_dir_all(&parsed.out) {
         eprintln!(
             "xenon render --all: cannot create output directory {:?}: {e}",
             parsed.out
         );
-        return ExitCode::from(4);
+        return 4;
     }
 
     let outcomes = match render_all_slides(bytes, parsed.scale.as_deref(), parsed.fail_fast) {
@@ -300,7 +338,7 @@ fn run_render_all(parsed: &RenderArgs, bytes: &[u8]) -> ExitCode {
         Err(e) => {
             let code = cli_render_error_exit_code(&e);
             eprintln!("xenon render --all: {e}");
-            return ExitCode::from(code);
+            return code;
         }
     };
 
@@ -347,8 +385,8 @@ fn run_render_all(parsed: &RenderArgs, bytes: &[u8]) -> ExitCode {
     }
 
     if failed > 0 {
-        ExitCode::from(1)
+        1
     } else {
-        ExitCode::SUCCESS
+        0
     }
 }

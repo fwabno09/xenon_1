@@ -80,3 +80,9 @@ unicode-linebreak = "=0.1.5" # xenon-layout linebreak::enumerate_break_opportuni
 # feature-flag-contingent safety property, re-check before ever enabling
 # either feature.
 zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] } # xenon-raster image::decode_jpeg
+# intake 009 (docs/decisions/dep-intake-009-tracing.md): SPEC-19 OBS-REQ-3
+# structured logging facade. default-features = false, features = ["std"]:
+# the "attributes" default feature (tracing-attributes, a proc-macro crate)
+# is declined -- this slice only uses the event!/Level macros, never
+# #[instrument]. No log-facade bridge (the "log" feature) is enabled either.
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] } # xenon-core::obs

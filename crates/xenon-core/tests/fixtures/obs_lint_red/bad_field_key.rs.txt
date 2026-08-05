@@ -1,0 +1,17 @@
+// RED FIXTURE (SPEC-19 OBS-REQ-2). NEVER compiled -- `.rs.txt`, and even a
+// bare `.rs` here would sit under `tests/fixtures/`, outside Cargo's
+// `tests/*.rs` auto-discovery. This is deliberately bad, checked-in source
+// text the OBS-REQ-2 grep-lint (`crates/xenon-core/tests/obs_lint.rs`) must
+// flag: a `log_event!` call site passing a field key that is not in
+// `xenon_core::obs::FIELD_KEY_ALLOWLIST` -- exactly the "leaked user
+// document content" shape OBS-REQ-2 exists to forbid.
+
+fn totally_not_real(trace: &xenon_core::obs::TraceId, shape_text: &str) {
+    xenon_core::log_event!(
+        Level::INFO,
+        trace,
+        "render",
+        "api.dispatch",
+        text = shape_text,
+    );
+}

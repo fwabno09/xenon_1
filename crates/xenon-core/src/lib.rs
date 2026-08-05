@@ -18,6 +18,7 @@
 
 pub mod fonts;
 pub mod image;
+pub mod obs;
 pub mod presentation;
 pub mod render;
 pub mod shape_kind;
