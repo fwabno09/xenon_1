@@ -49,6 +49,23 @@
   concurrent instances' own in-flight JPEG-encoder/PDF-export work in
   the same shared tree — confirmed via a clean, unrelated full
   `cargo test --workspace` pass).
+- **Small follow-up to the ninety-fourth run (same day)**: a second,
+  concurrent session was independently reviewing/fixing the identical
+  loss-detector false-negative at the same time — confirmed by diff
+  after the fact, every line of functional difference (the
+  `emit_inserted_subtree` fix itself, the new adversarial test, even its
+  name) had already converged to byte-identical content by the time
+  both sessions reached `git status`. Nothing to land there. The one
+  real remaining delta: a second reviewer finding the landed commit
+  didn't address — `loss.rs`/`tests/loss.rs` used ASCII `--` where the
+  rest of the codebase's own em-dash convention applies (1529
+  occurrences across 67 other files, zero in these two) and six literal
+  `//! # Heading` markdown sections where this codebase uses an inline
+  bold lead-in instead. Fixed both, comment-lines-only (grepped first to
+  confirm `loss.rs`'s own `Display` impl, which literally prints `" -- "`
+  as a runtime output separator, was never touched). `cargo test
+  --workspace`/`clippy --workspace --all-targets -- -D warnings`/`fmt`
+  all re-confirmed clean afterward.
 - **Ninety-third run**: item 7 of the user's own "work on 4-10, your own
   recommendation for each" list — UAX #9 Rule L2 BiDi visual reordering
   (SPEC-04 LR-A3 step 5's "BiDi reorder per line" clause) — landed via a
