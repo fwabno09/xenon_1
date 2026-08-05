@@ -6,12 +6,26 @@
 #                                     [lints] ticket (PROGRESS "Next")
 #   (a) DAG lint                    — via cargo test (layer_check.rs, ARCH-REQ-6)
 #   registry-diff (F7a / DEV-REQ-2) — projections regenerated + byte-diffed
+#   DCO sign-off (DEV-REQ-9)        — tools/check_dco.py, added SPEC-21 slice;
+#                                     see that job's own comment below
 # Deferred until their subjects exist: cargo-deny (no deps yet), feature-matrix
 # (no features yet), cbindgen header golden (no ABI surface yet), grep-lints
 # with red fixtures (lint-fixture ticket), fuzz smoke (W2 fuzz targets).
+# (g)'s `#![forbid(unsafe_code)]` presence check is not its own CI step here:
+# the root Cargo.toml's `[workspace.lints.rust] unsafe_code = "forbid"`
+# already makes `cargo build`/`cargo clippy` above fail on any `unsafe` block
+# workspace-wide, which is a stronger, always-on version of a presence grep —
+# recorded here so this comment keeps matching what actually runs, not an
+# aspirational list (SPEC-21 DEV-REQ-2's own "documentation expectations").
 #
-# STATUS: UNVERIFIED locally — no CI runner on the dev machine; this file has
-# not executed anywhere yet. See docs/PROGRESS.md.
+# STATUS: UNVERIFIED on GitHub itself — no CI runner on the dev machine; this
+# file has not executed on GitHub's own runners yet. The `rust` and
+# `registry-freshness` jobs' own commands, and the new `dco-check` job's own
+# `tools/check_dco.py`, are each independently exercised locally (`cargo
+# test --workspace`, the registry generators' byte-diffs, and
+# `tools/test_check_dco.py` respectively — see docs/PROGRESS.md for exact
+# counts) — this file's own YAML/trigger wiring around them is what remains
+# unverified end-to-end. See docs/PROGRESS.md.
 name: ci
 
 on:
@@ -59,3 +73,28 @@ jobs:
         run: |
           python3 tools/gen_registry_table.py
           git diff --exit-code -- appendix/appB-registry-table.tex
+
+  dco-check:
+    name: DCO sign-off enforced (DEV-REQ-9)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: tools/check_dco.py walks base..head by SHA, both
+          # of which must already be present as real commit objects.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # DEV-REQ-9: "Every commit carries Signed-off-by (DCO 1.1); CI
+      # enforces." Uses the PR event's own base/head SHAs (not a branch
+      # name) so this is exact regardless of how many commits master has
+      # gained since the PR was opened. See tools/check_dco.py's own module
+      # doc for the merge-commit exemption and matching rules, and
+      # tools/test_check_dco.py for the sabotage-then-revert-proven test
+      # suite backing this gate.
+      - name: every non-merge commit in this PR is signed off (DCO 1.1)
+        run: |
+          python3 tools/check_dco.py \
+            "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
