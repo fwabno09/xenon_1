@@ -1,9 +1,13 @@
-//! App K B.9's 187-preset table, this slice's tiny opening corner: which
-//! `p:spPr/a:prstGeom@prst` a shape declares, mapped to the
+//! App K B.9's 187-preset table, this slice's still-tiny opening corner:
+//! which `p:spPr/a:prstGeom@prst` a shape declares, mapped to the
 //! [`xenon_raster::scene::PathKind`] the raster backend can actually
-//! paint distinctly (currently: `rect`/`ellipse` only — see that type's
-//! own doc comment for the full scope statement). Everything else
-//! (`custGeom`, any of the other 185 presets, or no `prstGeom` at all)
+//! paint distinctly (currently five preset names — see that type's own
+//! doc comment for the full scope statement and, in particular, why
+//! `flowChartConnector`/`flowChartDecision` map onto the identical
+//! `Ellipse`/`Diamond` geometry `ellipse`/`diamond` already use rather
+//! than getting their own `PathKind` variants: ECMA-376 defines those
+//! two flowchart presets as literally the same path). Everything else
+//! (`custGeom`, any of the other 180 presets, or no `prstGeom` at all)
 //! resolves to `PathKind::Rect` — the bounding box, an honest under-
 //! approximation, never a fabricated outline.
 //!
@@ -33,7 +37,14 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
     let text = std::str::from_utf8(prst_geom_bytes).ok()?;
     let prst = extract_own_attr(text, 0, "prst")?;
     Some(match prst.as_str() {
-        "ellipse" => PathKind::Ellipse,
+        // `flowChartConnector`'s own ECMA-376 preset-geometry definition
+        // is the identical inscribed-circle path as `ellipse`.
+        "ellipse" | "flowChartConnector" => PathKind::Ellipse,
+        // `flowChartDecision`'s own definition is the identical
+        // edge-midpoint rhombus path as `diamond`.
+        "diamond" | "flowChartDecision" => PathKind::Diamond,
+        "rtTriangle" => PathKind::RightTriangle,
+        "triangle" => PathKind::Triangle,
         _ => PathKind::Rect,
     })
 }
@@ -179,6 +190,36 @@ mod tests {
     }
 
     #[test]
+    fn prst_geom_kind_reads_diamond() {
+        let bag = bag_with(br#"<a:prstGeom prst="diamond"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&bag), Some(PathKind::Diamond));
+    }
+
+    #[test]
+    fn prst_geom_kind_reads_right_triangle() {
+        let bag = bag_with(br#"<a:prstGeom prst="rtTriangle"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&bag), Some(PathKind::RightTriangle));
+    }
+
+    #[test]
+    fn prst_geom_kind_reads_triangle() {
+        let bag = bag_with(br#"<a:prstGeom prst="triangle"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&bag), Some(PathKind::Triangle));
+    }
+
+    /// `flowChartConnector`/`flowChartDecision` reuse `ellipse`/`diamond`'s
+    /// own geometry verbatim (see this module's own doc comment) rather
+    /// than getting a dedicated `PathKind` variant each.
+    #[test]
+    fn prst_geom_kind_reads_flow_chart_synonyms_onto_their_shared_geometry() {
+        let connector =
+            bag_with(br#"<a:prstGeom prst="flowChartConnector"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&connector), Some(PathKind::Ellipse));
+        let decision = bag_with(br#"<a:prstGeom prst="flowChartDecision"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&decision), Some(PathKind::Diamond));
+    }
+
+    #[test]
     fn prst_geom_kind_none_without_a_prst_geom_element() {
         let bag = bag_with(br#"<a:custGeom><a:avLst/></a:custGeom>"#);
         assert_eq!(prst_geom_kind(&bag), None);
@@ -223,6 +264,48 @@ mod tests {
         };
         let kinds = slide_path_kinds(&tree);
         assert_eq!(kinds, vec![(ObjectId::from_key("a#2"), PathKind::Ellipse)]);
+    }
+
+    /// STRUCTURE/ORDER, not just presence: five shapes, five *distinct*
+    /// non-default kinds (including both `flowChart*` synonyms) in
+    /// document order, interleaved with rect/no-`prstGeom` shapes that
+    /// must be excluded -- a bug that e.g. always returned the first
+    /// distinct kind it found for every subsequent shape too (an
+    /// "overwriting" bug in the sense this project's own standing rules
+    /// name: a later shape's own real, different value silently getting
+    /// clobbered by an earlier one that happened to already be resolved)
+    /// would still pass a test that only checked "the vector is
+    /// non-empty" or "contains at least one Diamond".
+    #[test]
+    fn slide_path_kinds_distinguishes_every_new_kind_at_its_own_document_position() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("a#1", Some(br#"<a:prstGeom prst="triangle"/>"#)),
+                shape_node("a#2", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                shape_node("a#3", Some(br#"<a:prstGeom prst="diamond"/>"#)),
+                shape_node("a#4", Some(br#"<a:prstGeom prst="rtTriangle"/>"#)),
+                shape_node("a#5", None),
+                shape_node("a#6", Some(br#"<a:prstGeom prst="flowChartConnector"/>"#)),
+                shape_node("a#7", Some(br#"<a:prstGeom prst="flowChartDecision"/>"#)),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let kinds = slide_path_kinds(&tree);
+        assert_eq!(
+            kinds,
+            vec![
+                (ObjectId::from_key("a#1"), PathKind::Triangle),
+                (ObjectId::from_key("a#3"), PathKind::Diamond),
+                (ObjectId::from_key("a#4"), PathKind::RightTriangle),
+                (ObjectId::from_key("a#6"), PathKind::Ellipse),
+                (ObjectId::from_key("a#7"), PathKind::Diamond),
+            ],
+            "each shape must keep its own document position and its own \
+             specific, distinct kind -- rect/no-prstGeom shapes excluded, \
+             every other shape's own value distinct and correct"
+        );
     }
 
     fn graphic_frame_node(id_key: &str) -> ShapeNode {

@@ -574,6 +574,36 @@ pub trait RasterBackend {
     /// AABB (not the ellipse's own bounds specifically), same scope note
     /// as [`Self::fill_quad_gradient`].
     fn fill_quad_ellipse_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient);
+    /// Fill the straight-edge polygon described by `local_points` (the
+    /// shared centered `[-1,1]^2` local frame [`Self::fill_quad_ellipse`]'s
+    /// own doc comment establishes), affine-mapped onto `quad`'s true
+    /// device-space parallelogram — the shared entry point for
+    /// `crate::scene::PathKind::{Diamond,RightTriangle,Triangle}` (RN-REQ-16
+    /// extended to these three presets the same way it already covers
+    /// `Ellipse`). `local_points` with fewer than 3 vertices paints
+    /// nothing (a malformed caller input this trait method does not
+    /// itself validate against, same posture as [`Self::fill_quad_gradient`]'s
+    /// fewer-than-two-stops case).
+    fn fill_quad_polygon(&mut self, quad: &QuadPath, local_points: &[(f32, f32)], paint: Rgba8);
+    /// [`Self::fill_quad_polygon`]'s stroke sibling, same hairline-default
+    /// posture as [`Self::stroke_quad`]/[`Self::stroke_quad_ellipse`].
+    fn stroke_quad_polygon(
+        &mut self,
+        quad: &QuadPath,
+        local_points: &[(f32, f32)],
+        paint: Rgba8,
+        width_px: f32,
+        style: StrokeStyle,
+    );
+    /// [`Self::fill_quad_polygon`]'s gradient-paint sibling, same
+    /// relationship as [`Self::fill_quad_ellipse_gradient`] to
+    /// [`Self::fill_quad_ellipse`].
+    fn fill_quad_polygon_gradient(
+        &mut self,
+        quad: &QuadPath,
+        local_points: &[(f32, f32)],
+        gradient: &LinearGradient,
+    );
     /// Paint `image` mapped onto `quad`'s true (possibly rotated/
     /// flipped) device-space parallelogram — `image`'s own `(0, 0)`..
     /// `(width, height)` pixel rect maps onto `quad`'s own `[TL, TR, BR,
@@ -761,6 +791,34 @@ fn quad_ellipse_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
     let mut pb = PathBuilder::new();
     pb.push_oval(Rect::from_xywh(-1.0, -1.0, 2.0, 2.0)?);
     pb.finish()?.transform(quad_ellipse_transform(quad))
+}
+
+/// A closed straight-edge polygon inscribed in `quad`'s true
+/// parallelogram: `local_points` (`crate::scene::PathKind`'s shared
+/// centered `[-1,1]^2` local frame — the *same* frame/transform
+/// [`quad_ellipse_path`] uses) mapped through [`quad_ellipse_transform`]
+/// and connected in order. Unlike the ellipse case this needs no curve
+/// fitting at all — an affine map sends straight line segments to
+/// straight line segments exactly, so this is exact for the identical
+/// reason [`quad_ellipse_path`]'s Bezier control-point mapping is exact
+/// (affine-invariance), just without even needing a curve representation.
+/// `None` if `local_points` has fewer than 3 vertices (nothing to
+/// fill/stroke) or the finished path is otherwise degenerate.
+fn quad_polygon_path(quad: &QuadPath, local_points: &[(f32, f32)]) -> Option<tiny_skia::Path> {
+    let (&(x0, y0), rest) = local_points.split_first()?;
+    if rest.len() < 2 {
+        return None; // fewer than 3 vertices total
+    }
+    let transform = quad_ellipse_transform(quad);
+    let mut pb = PathBuilder::new();
+    let (dx0, dy0) = map_point(transform, x0, y0);
+    pb.move_to(dx0, dy0);
+    for &(lx, ly) in rest {
+        let (dx, dy) = map_point(transform, lx, ly);
+        pb.line_to(dx, dy);
+    }
+    pb.close();
+    pb.finish()
 }
 
 /// The affine map from an image's own local pixel-index frame (`(0, 0)`
@@ -1134,6 +1192,68 @@ impl RasterBackend for TinySkiaBackend {
         };
         paint.anti_alias = true;
         if let Some(sk_path) = quad_ellipse_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_polygon(&mut self, quad: &QuadPath, local_points: &[(f32, f32)], paint: Rgba8) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        if let Some(sk_path) = quad_polygon_path(quad, local_points) {
+            pixmap.fill_path(
+                &sk_path,
+                &sk_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn stroke_quad_polygon(
+        &mut self,
+        quad: &QuadPath,
+        local_points: &[(f32, f32)],
+        paint: Rgba8,
+        width_px: f32,
+        style: StrokeStyle,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        let stroke = sk_stroke(width_px, style);
+        if let Some(sk_path) = quad_polygon_path(quad, local_points) {
+            pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    fn fill_quad_polygon_gradient(
+        &mut self,
+        quad: &QuadPath,
+        local_points: &[(f32, f32)],
+        gradient: &LinearGradient,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(shader) = linear_gradient_shader(quad, gradient) else {
+            return;
+        };
+        let mut paint = Paint {
+            shader,
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        if let Some(sk_path) = quad_polygon_path(quad, local_points) {
             pixmap.fill_path(
                 &sk_path,
                 &paint,
@@ -2176,6 +2296,239 @@ mod tests {
             px(&buf, 1, 1),
             [255, 255, 255, 255],
             "the quad's corner, outside the inscribed ellipse, stays unpainted"
+        );
+    }
+
+    const DIAMOND_POINTS: [(f32, f32); 4] = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
+    const RIGHT_TRIANGLE_POINTS: [(f32, f32); 3] = [(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+    const TRIANGLE_POINTS: [(f32, f32); 3] = [(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+
+    /// The discriminating property that `fill_quad_polygon` paints an
+    /// actual diamond, not the full quad under a different name: the
+    /// bounding box's own corner, *and* a point well inside the corner
+    /// region diagonally (`(2,2)`, Manhattan distance 16 from the
+    /// diamond's own center at radius 10 — comfortably outside the
+    /// diamond's edge, unlike a naive "just check the exact pixel
+    /// corner" test a slightly-too-generous wrong shape could still
+    /// pass), stay unpainted, while the true center is painted.
+    #[test]
+    fn fill_quad_polygon_diamond_paints_the_rhombus_not_the_bounding_rect() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        let axis_aligned = QuadPath {
+            corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)],
+        };
+        backend.fill_quad_polygon(&axis_aligned, &DIAMOND_POINTS, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        assert_eq!(
+            px(&buf, 0, 0),
+            [255, 255, 255, 255],
+            "the bounding box's corner is outside the diamond"
+        );
+        assert_eq!(
+            px(&buf, 2, 2),
+            [255, 255, 255, 255],
+            "well inside the top-left corner region, still outside the \
+             diamond's own edge"
+        );
+        assert_eq!(
+            px(&buf, 10, 10),
+            [0, 0, 0, 255],
+            "the diamond's center must be filled"
+        );
+    }
+
+    #[test]
+    fn stroke_quad_polygon_darkens_the_outline_but_not_the_corner() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        let axis_aligned = QuadPath {
+            corners: [(1.0, 1.0), (19.0, 1.0), (19.0, 19.0), (1.0, 19.0)],
+        };
+        backend.stroke_quad_polygon(
+            &axis_aligned,
+            &DIAMOND_POINTS,
+            Rgba8::BLACK,
+            1.0,
+            StrokeStyle::default(),
+        );
+        let buf = backend.end().expect("end ok");
+        assert_eq!(
+            px(&buf, 0, 0),
+            [255, 255, 255, 255],
+            "the corner sits outside even the stroked diamond's outline"
+        );
+        let has_non_white = buf
+            .pixels
+            .chunks_exact(4)
+            .any(|p| p != [255, 255, 255, 255]);
+        assert!(has_non_white, "stroking should darken at least one pixel");
+    }
+
+    /// RN-REQ-16 extended to the new polygon kinds: a diamond-shaped quad
+    /// (the quad itself already rotated 45 degrees) must produce a
+    /// genuinely different result than the same local points mapped onto
+    /// that quad's own unrotated AABB — same posture as `fill_quad_ellipse_
+    /// uses_the_quads_own_basis_not_its_aabb`.
+    #[test]
+    fn fill_quad_polygon_uses_the_quads_own_basis_not_its_aabb() {
+        let rotated = QuadPath {
+            corners: [(4.0, 10.0), (10.0, 4.0), (16.0, 10.0), (10.0, 16.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_polygon(&rotated, &RIGHT_TRIANGLE_POINTS, Rgba8::BLACK);
+        let buf_rotated = backend.end().expect("end ok");
+
+        let aabb = QuadPath {
+            corners: [(4.0, 4.0), (16.0, 4.0), (16.0, 16.0), (4.0, 16.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_polygon(&aabb, &RIGHT_TRIANGLE_POINTS, Rgba8::BLACK);
+        let buf_aabb = backend.end().expect("end ok");
+
+        assert_ne!(
+            buf_rotated.pixels, buf_aabb.pixels,
+            "a rotated quad's polygon must differ from the identical local \
+             points mapped onto its own unrotated bounding box"
+        );
+    }
+
+    /// The discriminating property for `PathKind::RightTriangle`: half of
+    /// the bounding box (the corner diagonally opposite the right angle)
+    /// must stay unpainted, proving a genuine triangle rather than the
+    /// full quad.
+    #[test]
+    fn fill_quad_polygon_right_triangle_leaves_the_far_corner_unpainted() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        let axis_aligned = QuadPath {
+            corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)],
+        };
+        backend.fill_quad_polygon(&axis_aligned, &RIGHT_TRIANGLE_POINTS, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        // RIGHT_TRIANGLE_POINTS = top-left, bottom-left, bottom-right --
+        // the top-right corner is the one corner outside the triangle.
+        assert_eq!(
+            px(&buf, 19, 0),
+            [255, 255, 255, 255],
+            "the top-right corner, opposite the triangle's hypotenuse, must \
+             stay unpainted"
+        );
+        assert_eq!(
+            px(&buf, 1, 18),
+            [0, 0, 0, 255],
+            "near the bottom-left (inside the triangle) must be painted"
+        );
+    }
+
+    /// The discriminating property for `PathKind::Triangle` (apex-center):
+    /// both top corners (outside the triangle — only the apex touches the
+    /// top edge) stay unpainted, while the apex area and the base are.
+    #[test]
+    fn fill_quad_polygon_triangle_leaves_both_top_corners_unpainted() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        let axis_aligned = QuadPath {
+            corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)],
+        };
+        backend.fill_quad_polygon(&axis_aligned, &TRIANGLE_POINTS, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        assert_eq!(
+            px(&buf, 0, 0),
+            [255, 255, 255, 255],
+            "the top-left corner is outside the apex-centered triangle"
+        );
+        assert_eq!(
+            px(&buf, 19, 0),
+            [255, 255, 255, 255],
+            "the top-right corner is outside the apex-centered triangle"
+        );
+        assert_eq!(
+            px(&buf, 10, 18),
+            [0, 0, 0, 255],
+            "the base's own center (near the bottom edge) must be painted"
+        );
+    }
+
+    #[test]
+    fn fill_quad_polygon_gradient_paints_only_inside_the_polygon() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+        };
+        let gradient = LinearGradient {
+            stops: vec![
+                GradientStop {
+                    pos: 0,
+                    color: Rgba8::BLACK,
+                },
+                GradientStop {
+                    pos: 100_000,
+                    color: Rgba8 {
+                        r: 128,
+                        g: 128,
+                        b: 128,
+                        a: 255,
+                    },
+                },
+            ],
+            angle_60000ths: 0,
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_polygon_gradient(&quad, &DIAMOND_POINTS, &gradient);
+        let buf = backend.end().expect("end ok");
+
+        assert_ne!(
+            px(&buf, 20, 20),
+            [255, 255, 255, 255],
+            "the diamond's own center must be painted"
+        );
+        assert_eq!(
+            px(&buf, 1, 1),
+            [255, 255, 255, 255],
+            "the quad's corner, outside the diamond, stays unpainted"
+        );
+    }
+
+    /// The "overwriting an already-populated value" test-coverage
+    /// discipline this project's own standing rules require, applied here:
+    /// paint the *full quad* a distinct color first (simulating some
+    /// earlier paint step this shape's own polygon fill must correctly
+    /// composite over), then fill the inscribed diamond in a second
+    /// color — the region *inside* the diamond must show the new color
+    /// (a real overwrite, not merely "paints onto a blank/background
+    /// canvas"), while the region *outside* the diamond but still inside
+    /// the quad must keep showing the first color untouched.
+    #[test]
+    fn fill_quad_polygon_overwrites_already_painted_pixels_inside_but_not_outside() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)],
+        };
+        let red = Rgba8 {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        backend.fill_quad(&quad, red);
+        backend.fill_quad_polygon(&quad, &DIAMOND_POINTS, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        assert_eq!(
+            px(&buf, 10, 10),
+            [0, 0, 0, 255],
+            "inside the diamond, the second fill must overwrite the first \
+             (red) fill with black, not leave the old color showing through"
+        );
+        assert_eq!(
+            px(&buf, 0, 0),
+            [255, 0, 0, 255],
+            "the corner, outside the diamond but inside the quad, must \
+             keep showing the first fill's red — the polygon fill must not \
+             touch pixels outside its own true outline"
         );
     }
 }

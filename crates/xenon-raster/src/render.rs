@@ -73,11 +73,11 @@ pub fn render_scene_png_with_fills(
 }
 
 /// Like [`render_scene_png_with_fills`], but shapes whose `ObjectId`
-/// appears in `kinds` paint as that [`PathKind`] (currently: a true
-/// inscribed ellipse for `PathKind::Ellipse`) instead of a rectangle —
-/// see [`crate::scene::build_scene_with_kinds`]'s docs for the exact
-/// (tiny, honest) scope: only `rect`/`ellipse` `prstGeom` presets are
-/// distinguished, everything else still renders as its bounding box.
+/// appears in `kinds` paint as that [`PathKind`] (an inscribed ellipse,
+/// diamond, right triangle, or apex-centered triangle) instead of a
+/// rectangle — see [`crate::scene::build_scene_with_kinds`]'s docs for
+/// the exact (still tiny, honest) scope: only five `prstGeom` presets
+/// are distinguished, everything else still renders as its bounding box.
 pub fn render_scene_png_with_fills_and_kinds(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
@@ -656,6 +656,25 @@ fn paint_scene(
                     backend.fill_quad_ellipse(&quad, fill);
                 }
                 backend.stroke_quad_ellipse(&quad, stroke, width_px, style);
+            }
+            PathKind::Diamond | PathKind::RightTriangle | PathKind::Triangle => {
+                // The straight-edge polygon inscribed in `quad`'s true
+                // parallelogram (RN-REQ-16 extended to these three
+                // presets the same way it already covers `Ellipse`) —
+                // `polygon_points` is `None` only for `Rect`/`Ellipse`,
+                // both handled by their own arms above, so this is
+                // always `Some` here; an empty slice degrades to
+                // painting nothing rather than panicking.
+                let points = kind.polygon_points().unwrap_or(&[]);
+                if image_painted {
+                    // Already painted above; an image always wins over
+                    // a fill/gradient for the same shape.
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, points, fill);
+                }
+                backend.stroke_quad_polygon(&quad, points, stroke, width_px, style);
             }
         }
         // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
@@ -1737,6 +1756,9 @@ mod tests {
         let ellipse_png =
             render_scene_png_with_fills_and_kinds(&resolved, &fills, &[(id, PathKind::Ellipse)])
                 .expect("renders");
+        let diamond_png =
+            render_scene_png_with_fills_and_kinds(&resolved, &fills, &[(id, PathKind::Diamond)])
+                .expect("renders");
 
         let corner_pixel = |png_bytes: &[u8]| -> [u8; 4] {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -1744,6 +1766,20 @@ mod tests {
             let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
             reader.next_frame(&mut buf).expect("decode frame");
             [buf[0], buf[1], buf[2], buf[3]]
+        };
+        // The 20x20 shape's own center pixel (10, 10) -- distinct from
+        // `corner_pixel` so a bug that painted *nothing at all* for a new
+        // `PathKind` (leaving the corner correctly white by coincidence,
+        // not by actually painting a diamond) still gets caught: it
+        // would leave this pixel wrongly white too, instead of painted.
+        let center_pixel = |png_bytes: &[u8]| -> [u8; 4] {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let width = reader.info().width;
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            let i = ((10 * width + 10) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
         };
 
         assert_eq!(
@@ -1755,6 +1791,17 @@ mod tests {
             corner_pixel(&ellipse_png),
             [255, 255, 255, 255],
             "the ellipse path leaves the corner outside the inscribed ellipse"
+        );
+        assert_eq!(
+            corner_pixel(&diamond_png),
+            [255, 255, 255, 255],
+            "the diamond path leaves the corner outside the inscribed rhombus"
+        );
+        assert_eq!(
+            center_pixel(&diamond_png),
+            [0, 0, 0, 255],
+            "the diamond's own center must actually be painted, not just \
+             leave the corner unpainted by painting nothing at all"
         );
     }
 
