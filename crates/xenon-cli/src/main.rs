@@ -28,13 +28,33 @@
 //!   "Streaming commands" paragraph, is `--json`-gated and so is out of
 //!   scope along with the rest of that surface -- this module's `--all`
 //!   is human-output-only).
-//! - **No `verify`/`open`/`inspect`/`edit`/`serialize`/`timeline`/
-//!   `schema` commands** -- only `render` and `version` (CLI-REQ-6) exist;
+//! - **No `verify`/`inspect`/`edit`/`serialize`/`timeline`/`schema`
+//!   commands** -- only `render`, `open`, and `version` (CLI-REQ-6) exist;
 //!   the engine itself has no verify/model-view/IR/changeset surface for
 //!   those commands to wrap yet (SPEC-07's real public API -- handles,
 //!   transactions, the frozen error catalog -- is still a future ticket,
 //!   same posture `xenon-core::render`'s own module doc has stated since
 //!   the first rendering slice).
+//!
+//! **`xenon open FILE [--json]` landed this run** (SPEC-11's own command
+//! reference: `xenon open <file>` -- "validates; summary line or JSON
+//! {slides, parts, variant}; exit 0/2"): opens the package via
+//! [`xenon_core::open::open_summary`] (the composition itself lives in
+//! `xenon-core` for the same ARCH-REQ-1 reason `render`'s own module doc
+//! comment already states -- this crate cannot reach `xenon-model`
+//! directly) and reports the three-fact summary, human-readable by default
+//! or as a single JSON object with `--json`. Narrower than SPEC-11's own
+//! "Self-contained machine-output contract" section in one documented way:
+//! that section says a failed operation's error record belongs on
+//! **stdout** as its own JSON document under `--json` (`"the error-0.1
+//! record on exit 2"`), but this codebase has no published `error-0.1`
+//! schema anywhere yet (CLI-REQ-10 forbids inventing CLI-private JSON
+//! shapes, and the engine itself has no error-record surface to wrap, the
+//! same honest gap this module's doc comment already records for
+//! `render`'s own missing `--json`) -- so `open`'s own error path prints a
+//! human-readable message to stderr in both modes, `--json` or not, rather
+//! than fabricate a schema. No stdin (`-` for `FILE`) support yet either
+//! (CLI-REQ-9), the same omission `render` already has.
 //!
 //! **Exit codes.** SPEC-11 has two textually different exit-code
 //! descriptions: CLI-REQ-2's "v1.5 retained" paragraph names only three
@@ -67,12 +87,14 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
+use xenon_core::open::open_summary;
 use xenon_core::render::{render_all_slides, render_slide_by_index, CliRenderError};
 
 const USAGE: &str = "\
 usage:
     xenon render FILE [--slide N] [--scale S] -o OUT.png
     xenon render FILE --all [--fail-fast] [--scale S] -o OUTDIR
+    xenon open FILE [--json]
     xenon version
 
     FILE           path to a .pptx package
@@ -85,15 +107,18 @@ usage:
     --scale S      render-scale k as a decimal string, e.g. \"1.5\" (default: \"1.0\")
     -o, --out P    output PNG path (single-slide mode) or output
                    directory (--all mode, created if missing); required
+    --json         (open only) print the {slides,parts,variant} summary as
+                   one JSON object on stdout instead of a human line
 
-Only `render` (single-slide or --all batch) and `version` exist so far --
-see crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11 subset
-this covers.";
+Only `render` (single-slide or --all batch), `open`, and `version` exist so
+far -- see crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11
+subset this covers.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("render") => run_render(&args[1..]),
+        Some("open") => run_open(&args[1..]),
         Some("version") => run_version(),
         Some("--help") | Some("-h") => {
             eprintln!("{USAGE}");
@@ -121,6 +146,92 @@ fn run_version() -> ExitCode {
         "xenon {} (engine only; no published JSON schema surface yet, see CLI-REQ-10)",
         env!("CARGO_PKG_VERSION")
     );
+    ExitCode::SUCCESS
+}
+
+struct OpenArgs {
+    file: String,
+    json: bool,
+}
+
+/// Hand-rolled flag parsing, same posture as [`parse_render_args`]'s own
+/// doc comment (no `clap` without its own dependency intake first).
+fn parse_open_args(args: &[String]) -> Result<OpenArgs, String> {
+    let mut file: Option<String> = None;
+    let mut json = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            positional if file.is_none() => file = Some(positional.to_string()),
+            extra => return Err(format!("unexpected extra argument {extra:?}")),
+        }
+    }
+
+    let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
+    Ok(OpenArgs { file, json })
+}
+
+/// `xenon open FILE [--json]` (SPEC-11's own command reference row) --
+/// see this module's own top-of-file doc comment for the exact scope this
+/// covers and does not. Exit codes: 0 (opens cleanly), 2
+/// (`Package::open` failed -- an `E_*`-named engine finding), 3 (usage:
+/// missing/extra args, unrecognized flag), 4 (the input file itself could
+/// not be read -- an invocation/IO problem the engine never got to look
+/// at, same v1.9-exit-code-matrix precedent `run_render`'s own
+/// `cli_render_error_exit_code` doc comment already applies for a
+/// not-found `FILE`).
+fn run_open(args: &[String]) -> ExitCode {
+    let parsed = match parse_open_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon open: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let bytes = match fs::read(&parsed.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xenon open: cannot read {:?}: {e}", parsed.file);
+            return ExitCode::from(4);
+        }
+    };
+
+    let summary = match open_summary(&bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            // CLI-REQ-2: exit-2 failures name an E_* code on stderr --
+            // `CliOpenError`'s own `Display` already does this (it wraps
+            // `PackageError`, whose `Display` emits `E_MALFORMED_REQUIRED`
+            // or the container layer's own `E_NOT_OPC`/`E_ENCRYPTED`/
+            // `E_RESOURCE`).
+            eprintln!("xenon open: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if parsed.json {
+        // Hand-rolled, not a `serde_json` value: every field here is
+        // either a plain integer or one of `PackageVariant`'s three fixed
+        // strings, so there is no untrusted text needing escaping, and a
+        // new JSON dependency needs its own ARCH-REQ-9/18 intake first
+        // (same posture this crate's own `Cargo.toml` doc comment already
+        // states for `clap`). CLI-INV-2: identical input bytes always
+        // produce this exact same string.
+        println!(
+            "{{\"slides\":{},\"parts\":{},\"variant\":\"{}\"}}",
+            summary.slides, summary.parts, summary.variant
+        );
+    } else {
+        println!(
+            "opened {}: {} slide(s), {} part(s), variant {}",
+            parsed.file, summary.slides, summary.parts, summary.variant
+        );
+    }
     ExitCode::SUCCESS
 }
 
