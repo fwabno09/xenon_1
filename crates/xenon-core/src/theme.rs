@@ -163,12 +163,42 @@
 //! self-closing `<a:objectDefaults/>` (LibreOffice's own exporter's
 //! convention) â€” [`resolve_object_defaults_fill`] returns `None` for both,
 //! so this tier can only ever turn a previously-`None` fill result into
-//! `Some`, never change one that already resolved. **Scope, deliberately
-//! narrow**: only the fill sub-category (`a:spDef`) is wired; `a:lnDef`
-//! (connector-shape line defaults) and `a:txDef` (text-box body/list-style
-//! defaults), and the no-placeholder-chain [`resolve_slide_fills`]/
-//! [`resolve_shape_fill_full`] entry points, are left for a follow-up
-//! slice.
+//! `Some`, never change one that already resolved.
+//!
+//! **`a:objectDefaults/a:lnDef` (LR-REQ-21's line/stroke sibling), this
+//! run**: the fill sub-category's `a:spDef` tier just above has a
+//! structural sibling for the line/stroke sub-category -- `a:lnDef`,
+//! ECMA's identical `CT_DefaultShapeDefinition` shape, one level down
+//! under `a:objectDefaults` -- resolved the same two-tier way
+//! ([`resolve_object_defaults_line_color`]: [`object_defaults_direct_line_
+//! fill`]'s own `a:spPr/a:ln/a:solidFill` first, falling through to
+//! [`object_defaults_style_line_ref`]'s `a:style/a:lnRef` style-matrix
+//! indirection composed with [`line_style_slot_phclr_ops`], identical
+//! substitution math to [`resolve_shape_line_color_full`]'s own style-ref
+//! branch). Wired into [`collect_strokes_with_chain`] ([`resolve_slide_
+//! strokes_with_chain`]) as the same whole-chain-final fallback the fill
+//! category's tier already is -- tried once per shape, after its own
+//! direct/style-ref line color and (when it has one) its whole
+//! placeholder chain have failed, guarded by the identical `shape_ln_has_
+//! any_direct_fill` check so an authored-but-unresolved direct line-fill
+//! kind is never overridden. **A real scan of this project's own
+//! `Test_Examples/{pptx,google_slides}` corpus (375 theme parts, the same
+//! corpus the fill-category note above scanned) found `a:lnDef` present,
+//! with real non-empty content, in 50 files -- every single one the
+//! identical shape**: a bare `<a:spPr/>` (no direct fill) plus
+//! `<a:style><a:lnRef idx="2">...</a:lnRef>...</a:style>`
+//! (`lo_oox_connectorConnection.pptx` and its siblings, verbatim) -- the
+//! style-matrix-reference tier is therefore the one that actually matters
+//! in practice, not the direct-fill one, the identical finding
+//! [`object_defaults_style_fill_ref`]'s own doc comment already recorded
+//! for `a:spDef`.
+//!
+//! **Scope, deliberately narrow, still**: only the fill and line/stroke
+//! sub-categories (`a:spDef`/`a:lnDef`) are wired; `a:txDef` (text-box
+//! body/list-style defaults), and the no-placeholder-chain
+//! [`resolve_slide_fills`]/[`resolve_shape_fill_full`]/[`resolve_slide_
+//! strokes`]/[`resolve_shape_line_color_full`] entry points, are left for
+//! a follow-up slice.
 //!
 //! **Deliberately out of scope, still**: `a:pattFill`/`a:blipFill` shape
 //! fills (only `a:solidFill` is read directly here; `a:gradFill` is
@@ -1280,6 +1310,110 @@ pub fn resolve_shape_line_color_full(
     Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops))
 }
 
+// ------------------------------------------------------- a:lnDef (SPEC-04
+// LR-A1 step 4, LR-REQ-21's line/stroke sibling -- see the module docs'
+// "a:objectDefaults/a:lnDef" section)
+
+/// `a:theme/a:objectDefaults/a:lnDef` -- [`object_defaults_sp_def_node`]'s
+/// line-category sibling: `a:lnDef` is `a:spDef`'s documented sibling
+/// under the same `a:objectDefaults` parent (ECMA's
+/// `CT_ObjectStyleDefaults`), read the identical way --
+/// [`find_first_by_local_name`] locates `a:objectDefaults` itself, then
+/// [`direct_child_by_local_name`] its strict *direct* `a:lnDef` child
+/// (never confused with `a:spDef`/`a:txDef`, its own documented
+/// siblings).
+fn object_defaults_ln_def_node(theme_tree: &RawTree) -> Option<usize> {
+    let root = theme_tree.root_index();
+    let object_defaults = find_first_by_local_name(theme_tree, root, b"objectDefaults")?;
+    direct_child_by_local_name(theme_tree, object_defaults, b"lnDef")
+}
+
+/// [`object_defaults_ln_def_node`]'s own `a:spPr/a:ln`'s **direct**
+/// `a:solidFill` child -- [`object_defaults_direct_fill`]'s line-category
+/// sibling, same "one recognized color child, plus its own transform
+/// ops" extraction via the node's own exact byte span. Guards against
+/// `a:ln`'s fill choice being `a:gradFill`/`a:pattFill`/`a:noFill` ahead
+/// of a real `a:solidFill` exactly the way [`shape_line_solid_fill`]'s own
+/// real-file-caught fix already does one level down (`a:ln`'s
+/// `EG_LineFillProperties` choice group is the identical grammar wherever
+/// `a:ln` appears, objectDefaults included).
+#[must_use]
+fn object_defaults_direct_line_fill(theme_tree: &RawTree) -> Option<FillRef> {
+    let ln_def = object_defaults_ln_def_node(theme_tree)?;
+    let sp_pr = direct_child_by_local_name(theme_tree, ln_def, b"spPr")?;
+    let ln = direct_child_by_local_name(theme_tree, sp_pr, b"ln")?;
+    let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(ln).span)).ok()?;
+    let solid_start = find_tag_start(text, "solidFill")?;
+    for other in ["gradFill", "pattFill", "noFill"] {
+        if find_tag_start(text, other).is_some_and(|p| p < solid_start) {
+            return None; // a:ln's real fill choice is not a:solidFill
+        }
+    }
+    let solid_end = find_tag_close(text, solid_start, "solidFill")?;
+    color_ref_in(&text[solid_start..solid_end])
+}
+
+/// [`object_defaults_ln_def_node`]'s own `a:style/a:lnRef` --
+/// [`object_defaults_style_fill_ref`]'s line-category sibling: the
+/// style-matrix index + `phClr`-substitute color reference a shape/
+/// connector without any resolvable direct/style-ref line color of its
+/// own (and, once its placeholder chain -- if it has one -- is also
+/// exhausted) falls back to. This project's own corpus scan
+/// (`Test_Examples/{pptx,google_slides}`, 375 theme parts) found every
+/// real, non-empty `a:lnDef` (50 files) takes exactly this shape -- a
+/// bare `<a:spPr/>` plus `<a:style><a:lnRef idx="2">...</a:lnRef>...
+/// </a:style>` -- never a bare direct fill, the identical convention
+/// [`object_defaults_style_fill_ref`] already found for `a:spDef`.
+#[must_use]
+fn object_defaults_style_line_ref(theme_tree: &RawTree) -> Option<StyleLineRef> {
+    let ln_def = object_defaults_ln_def_node(theme_tree)?;
+    let style = direct_child_by_local_name(theme_tree, ln_def, b"style")?;
+    let ln_ref = direct_child_by_local_name(theme_tree, style, b"lnRef")?;
+    let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(ln_ref).span)).ok()?;
+    let ln_ref_start = find_tag_start(text, "lnRef")?;
+    let idx: u32 = extract_own_attr(text, ln_ref_start, "idx").and_then(|s| s.parse().ok())?;
+    let ln_ref_end = find_tag_close(text, ln_ref_start, "lnRef")?;
+    let fill = color_ref_in(&text[ln_ref_start..ln_ref_end])?;
+    Some(StyleLineRef { idx, fill })
+}
+
+/// SPEC-04 LR-A1 step 4 (LR-REQ-21), fill/line/effect category's line/
+/// stroke sub-category: the theme's own `a:objectDefaults/a:lnDef`
+/// default line color, resolved with exactly the same two-tier
+/// composition [`resolve_object_defaults_fill`] uses for the fill
+/// sub-category -- direct color first ([`object_defaults_direct_line_
+/// fill`]), falling through (not just on absence but also on an
+/// unresolvable base color, same "keep trying the next tier" behavior)
+/// to `a:style/a:lnRef`'s style-matrix indirection
+/// ([`object_defaults_style_line_ref`] composed with [`line_style_slot_
+/// phclr_ops`]'s own `phClr`-placeholder ops, identical substitution math
+/// to [`resolve_shape_line_color_full`]'s own style-ref branch). Called
+/// once per shape by [`collect_strokes_with_chain`], only after every
+/// earlier LR-A1 tier (direct, style-ref, and -- when applicable -- the
+/// whole placeholder chain) has already failed to resolve a line color;
+/// `None` when the theme carries no usable `a:objectDefaults/a:lnDef` at
+/// all (this module's own doc comment records how common that still is),
+/// in which case that shape simply draws no stroke at all, exactly as
+/// before this tier existed.
+#[must_use]
+pub fn resolve_object_defaults_line_color(
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    if let Some(FillRef { base, transforms }) = object_defaults_direct_line_fill(theme_tree) {
+        if let Some(rgb) = resolve_fill_color_ref(&base, clr_map, scheme) {
+            return Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms));
+        }
+    }
+    let style_ref = object_defaults_style_line_ref(theme_tree)?;
+    let entry_ops = line_style_slot_phclr_ops(theme_tree, style_ref.idx)?;
+    let rgb = resolve_fill_color_ref(&style_ref.fill.base, clr_map, scheme)?;
+    let mut ops = style_ref.fill.transforms;
+    ops.extend(entry_ops);
+    Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops))
+}
+
 /// Every shape's (id, resolved line/stroke color) pair in `tree` that
 /// resolves to a color, own `a:ln/a:solidFill` first then `p:style/
 /// a:lnRef` ([`resolve_shape_line_color_full`]) â€” descends into groups,
@@ -1772,7 +1906,28 @@ fn collect_strokes_with_chain(
                     )
                     .map(|(rgb, _level)| rgb)
                 });
-                if let Some(rgb) = inherited {
+                // LR-A1 step 4 (LR-REQ-21): once direct, style-ref, *and*
+                // (when this shape has one) its whole placeholder chain
+                // have all failed to resolve a line color, fall to the
+                // theme's own `a:objectDefaults/a:lnDef` default
+                // (`resolve_object_defaults_line_color`) before leaving
+                // this shape strokeless -- the fill category's own
+                // `collect_fills_with_chain` tier, mirrored for line/
+                // stroke. Same `has_own_direct_line_fill` guard as the
+                // placeholder-chain step immediately above: an authored-
+                // but-unresolved direct line-fill kind must not be
+                // overridden by a theme-wide default either. Tried once
+                // per shape here, at the end of the whole chain, never
+                // per placeholder-candidate level inside the closure
+                // above -- LR-A1 lists ObjectDefaults as its own single
+                // tier, not part of the placeholder walk itself.
+                let with_object_defaults = inherited.or_else(|| {
+                    if has_own_direct_line_fill {
+                        return None;
+                    }
+                    resolve_object_defaults_line_color(theme_tree, clr_map, scheme)
+                });
+                if let Some(rgb) = with_object_defaults {
                     out.push((s.id, rgb));
                 }
             }
@@ -1818,7 +1973,18 @@ fn collect_strokes_with_chain(
                     )
                     .map(|(rgb, _level)| rgb)
                 });
-                if let Some(rgb) = inherited {
+                // Same LR-A1 step 4 fallback as the Shape/Connector arm
+                // just above -- see its own comment for the full
+                // rationale; `Picture` gets the identical own/inherited/
+                // objectDefaults resolution shape throughout this
+                // category (`resolve_slide_strokes`'s own doc comment).
+                let with_object_defaults = inherited.or_else(|| {
+                    if has_own_direct_line_fill {
+                        return None;
+                    }
+                    resolve_object_defaults_line_color(theme_tree, clr_map, scheme)
+                });
+                if let Some(rgb) = with_object_defaults {
                     out.push((p.id, rgb));
                 }
             }
@@ -4403,6 +4569,319 @@ mod tests {
         );
     }
 
+    // ---- a:objectDefaults/a:lnDef (SPEC-04 LR-A1 step 4, LR-REQ-21's ---
+    // line/stroke sibling to the a:spDef fill tier just above)
+
+    /// [`OBJECT_DEFAULTS_STYLE_REF_THEME`]'s exact `a:clrScheme`/`a:spDef`
+    /// (kept, so this theme also proves `a:lnDef` is never confused with
+    /// its own `a:spDef` sibling), plus a real `a:lnStyleLst` (idx 1..4,
+    /// same slot shape [`FMT_SCHEME_THEME`]'s own `a:lnStyleLst` uses) and
+    /// an `a:objectDefaults/a:lnDef` whose `a:spPr` is present but empty
+    /// (no direct fill of its own) and whose `a:style/a:lnRef` points at
+    /// idx-4's slot (a phClr solid fill with its own `a:tint`) with its
+    /// own `a:shade` op -- this project's own corpus scan (see the module
+    /// docs) found this exact shape (bare `a:spPr` + style-matrix
+    /// `a:lnRef`) is the only one real `a:lnDef`s in the wild ever take.
+    const OBJECT_DEFAULTS_LN_STYLE_REF_THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fmtScheme name="t">
+      <a:lnStyleLst>
+        <a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+        <a:ln w="12700"><a:solidFill><a:schemeClr val="accent3"/></a:solidFill></a:ln>
+        <a:ln w="19050"><a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"/></a:gs></a:gsLst></a:gradFill></a:ln>
+        <a:ln w="25400"><a:solidFill><a:schemeClr val="phClr"><a:tint val="50000"/></a:schemeClr></a:solidFill></a:ln>
+      </a:lnStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+  <a:objectDefaults>
+    <a:spDef>
+      <a:spPr/>
+      <a:bodyPr/>
+      <a:lstStyle/>
+      <a:style>
+        <a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef>
+      </a:style>
+    </a:spDef>
+    <a:lnDef>
+      <a:spPr/>
+      <a:bodyPr/>
+      <a:lstStyle/>
+      <a:style>
+        <a:lnRef idx="4"><a:schemeClr val="accent1"><a:shade val="30000"/></a:schemeClr></a:lnRef>
+      </a:style>
+    </a:lnDef>
+  </a:objectDefaults>
+</a:theme>"#;
+
+    fn object_defaults_ln_style_ref_theme_tree() -> RawTree {
+        RawTree::parse(OBJECT_DEFAULTS_LN_STYLE_REF_THEME, &XmlLimits::default()).expect("parses")
+    }
+
+    /// [`OBJECT_DEFAULTS_LN_STYLE_REF_THEME`] plus a real direct
+    /// `a:lnDef/a:spPr/a:ln/a:solidFill` alongside its own `a:style/
+    /// a:lnRef` -- both present at once, to prove precedence (direct
+    /// wins), not just that either one alone resolves -- the line-
+    /// category mirror of [`OBJECT_DEFAULTS_DIRECT_AND_STYLE_REF_THEME`].
+    const OBJECT_DEFAULTS_LN_DIRECT_AND_STYLE_REF_THEME: &[u8] =
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fmtScheme name="t">
+      <a:lnStyleLst>
+        <a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+      </a:lnStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+  <a:objectDefaults>
+    <a:lnDef>
+      <a:spPr><a:ln><a:solidFill><a:srgbClr val="AABBCC"/></a:solidFill></a:ln></a:spPr>
+      <a:bodyPr/>
+      <a:lstStyle/>
+      <a:style>
+        <a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef>
+      </a:style>
+    </a:lnDef>
+  </a:objectDefaults>
+</a:theme>"#;
+
+    fn object_defaults_ln_direct_and_style_ref_theme_tree() -> RawTree {
+        RawTree::parse(
+            OBJECT_DEFAULTS_LN_DIRECT_AND_STYLE_REF_THEME,
+            &XmlLimits::default(),
+        )
+        .expect("parses")
+    }
+
+    /// [`OBJECT_DEFAULTS_LN_STYLE_REF_THEME`] with its `a:lnDef/a:spPr`
+    /// replaced by a direct outline whose own `EG_LineFillProperties`
+    /// choice is a *gradient*, not a plain `a:solidFill` -- the
+    /// objectDefaults-level analogue of the real bug
+    /// [`shape_line_solid_fill`]'s own doc comment names
+    /// (`lo_sd_tdf114848.pptx`'s gradient-stroked outline): the gradient's
+    /// own stops are real `a:schemeClr` elements, and naively scanning
+    /// `a:ln`'s whole span for *any* color child would find one and
+    /// misreport a gradient outline as a direct solid color.
+    const OBJECT_DEFAULTS_LN_GRADIENT_THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fmtScheme name="t">
+      <a:lnStyleLst>
+        <a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+      </a:lnStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+  <a:objectDefaults>
+    <a:lnDef>
+      <a:spPr><a:ln><a:gradFill><a:gsLst><a:gs pos="0"><a:schemeClr val="accent2"/></a:gs></a:gsLst></a:gradFill></a:ln></a:spPr>
+      <a:bodyPr/>
+      <a:lstStyle/>
+    </a:lnDef>
+  </a:objectDefaults>
+</a:theme>"#;
+
+    fn object_defaults_ln_gradient_theme_tree() -> RawTree {
+        RawTree::parse(OBJECT_DEFAULTS_LN_GRADIENT_THEME, &XmlLimits::default()).expect("parses")
+    }
+
+    #[test]
+    fn object_defaults_ln_def_node_none_when_absent_or_only_spdef_present() {
+        // Bare `<a:objectDefaults/>` (no children at all).
+        assert_eq!(
+            object_defaults_ln_def_node(&object_defaults_empty_theme_tree()),
+            None
+        );
+        // No `a:objectDefaults` element at all.
+        assert_eq!(object_defaults_ln_def_node(&fmt_scheme_theme_tree()), None);
+        // A real `a:objectDefaults/a:spDef` but no `a:lnDef` sibling --
+        // must not mistake `a:spDef` for `a:lnDef` (structural, not just
+        // presence/absence).
+        assert_eq!(
+            object_defaults_ln_def_node(&object_defaults_style_ref_theme_tree()),
+            None
+        );
+    }
+
+    #[test]
+    fn object_defaults_ln_def_node_found_alongside_its_own_spdef_sibling() {
+        // OBJECT_DEFAULTS_LN_STYLE_REF_THEME carries *both* a:spDef and
+        // a:lnDef under the same a:objectDefaults -- proves the direct-
+        // child lookup finds a:lnDef specifically, not just "some child".
+        let theme = object_defaults_ln_style_ref_theme_tree();
+        assert!(object_defaults_ln_def_node(&theme).is_some());
+        assert!(object_defaults_sp_def_node(&theme).is_some());
+    }
+
+    #[test]
+    fn object_defaults_style_line_ref_reads_the_style_matrix_index_and_color() {
+        let theme = object_defaults_ln_style_ref_theme_tree();
+        assert_eq!(
+            object_defaults_style_line_ref(&theme),
+            Some(StyleLineRef {
+                idx: 4,
+                fill: FillRef {
+                    base: FillColorRef::Scheme("accent1".to_string()),
+                    transforms: vec![ColorTransformOp::Shade(30_000)],
+                },
+            })
+        );
+        // No `a:lnDef` at all -- must not fabricate one.
+        assert_eq!(
+            object_defaults_style_line_ref(&object_defaults_empty_theme_tree()),
+            None
+        );
+    }
+
+    #[test]
+    fn object_defaults_direct_line_fill_reads_the_lns_own_color() {
+        let theme = object_defaults_ln_direct_and_style_ref_theme_tree();
+        assert_eq!(
+            object_defaults_direct_line_fill(&theme),
+            Some(FillRef {
+                base: FillColorRef::Srgb(Rgb {
+                    r: 0xAA,
+                    g: 0xBB,
+                    b: 0xCC
+                }),
+                transforms: vec![],
+            })
+        );
+        // An empty `<a:spPr/>` (no `a:ln` child at all) must not
+        // fabricate a color.
+        let style_ref_only = object_defaults_ln_style_ref_theme_tree();
+        assert_eq!(object_defaults_direct_line_fill(&style_ref_only), None);
+    }
+
+    #[test]
+    fn object_defaults_direct_line_fill_none_for_a_gradient_outline() {
+        // Real-bug-shaped guard, one level up from shape_line_solid_
+        // fill's own -- a:ln's fill choice being a:gradFill (whose own
+        // gsLst stops are real a:schemeClr elements) must not be mistaken
+        // for a direct solid color.
+        let theme = object_defaults_ln_gradient_theme_tree();
+        assert_eq!(object_defaults_direct_line_fill(&theme), None);
+    }
+
+    #[test]
+    fn resolve_object_defaults_line_color_none_when_object_defaults_is_empty_or_absent() {
+        let (scheme, map) = scheme_and_map();
+        assert_eq!(
+            resolve_object_defaults_line_color(&object_defaults_empty_theme_tree(), &map, &scheme),
+            None
+        );
+        assert_eq!(
+            resolve_object_defaults_line_color(&fmt_scheme_theme_tree(), &map, &scheme),
+            None
+        );
+        // a:spDef present, but no a:lnDef sibling.
+        assert_eq!(
+            resolve_object_defaults_line_color(
+                &object_defaults_style_ref_theme_tree(),
+                &map,
+                &scheme
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_object_defaults_line_color_resolves_via_the_style_matrix_when_no_direct_fill_exists()
+    {
+        let (scheme, map) = scheme_and_map();
+        let theme = object_defaults_ln_style_ref_theme_tree();
+        let resolved = resolve_object_defaults_line_color(&theme, &map, &scheme)
+            .expect("resolves via a:lnRef");
+
+        // Same composition rule as resolve_object_defaults_fill's own
+        // fillRef/entry-ops test: the lnRef's own shade (30000) applies
+        // first (substituting for phClr), then idx-4's own entry tint
+        // (50000) on top -- order, not just presence, is what this test
+        // proves.
+        let composed_in_authored_order = apply_color_transforms(
+            (0x44, 0x72, 0xC4),
+            &[
+                ColorTransformOp::Shade(30_000),
+                ColorTransformOp::Tint(50_000),
+            ],
+        );
+        let composed_in_reverse_order = apply_color_transforms(
+            (0x44, 0x72, 0xC4),
+            &[
+                ColorTransformOp::Tint(50_000),
+                ColorTransformOp::Shade(30_000),
+            ],
+        );
+        assert_ne!(
+            (composed_in_authored_order.r, composed_in_authored_order.g, composed_in_authored_order.b),
+            (composed_in_reverse_order.r, composed_in_reverse_order.g, composed_in_reverse_order.b),
+            "sanity check: order must actually matter for this pair of ops, or this test proves nothing"
+        );
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (
+                composed_in_authored_order.r,
+                composed_in_authored_order.g,
+                composed_in_authored_order.b
+            )
+        );
+    }
+
+    #[test]
+    fn resolve_object_defaults_line_color_prefers_the_direct_fill_over_the_style_matrix_ref() {
+        let (scheme, map) = scheme_and_map();
+        let theme = object_defaults_ln_direct_and_style_ref_theme_tree();
+        let resolved = resolve_object_defaults_line_color(&theme, &map, &scheme).expect("resolves");
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (0xAA, 0xBB, 0xCC),
+            "a:lnDef's own direct a:spPr/a:ln/a:solidFill must win over its own a:style/a:lnRef, \
+             not the reverse and not a fabricated blend of both -- an overwrite-of-an-already-\
+             populated-value case, not just presence/absence"
+        );
+    }
+
     // ---- a:ln/a:solidFill (direct line color) --------------------------
 
     #[test]
@@ -6760,6 +7239,232 @@ mod tests {
             (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b),
             (0, 255, 0),
             "the picture's own a:ln solidFill must win over the inherited placeholder line color"
+        );
+    }
+
+    // ---- resolve_slide_strokes_with_chain: LR-A1 step 4, a:lnDef -------
+    // (the fill category's own "falls back to object defaults" block
+    // above, mirrored for line/stroke -- same four cases: no-ph fallback,
+    // placeholder-chain precedence, chain-exhausted fallback, and the
+    // direct-unsupported-fill suppression guard, plus one Picture-
+    // specific case the fill category has no counterpart for at all.)
+
+    #[test]
+    fn resolve_slide_strokes_with_chain_falls_back_to_object_defaults_for_a_non_placeholder_shape_with_no_line_color(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        // Has a real a:objectDefaults/a:lnDef/a:style/a:lnRef (idx 4,
+        // accent1+shade30000, composed with the lnStyleLst entry's own
+        // tint50000) -- see the pure-function tests above for the exact
+        // expected math.
+        let theme = object_defaults_ln_style_ref_theme_tree();
+
+        // A plain shape, no p:ph link at all, no line color of its own --
+        // before this run, this always resolved to nothing (LR-A1 step 3
+        // does not apply to a shape without a placeholder link, and there
+        // was no step 4 for the line/stroke category at all).
+        let plain_shape = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("slide#plain"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::new(),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let slide = tree_of_shapes(vec![plain_shape]);
+
+        let strokes = resolve_slide_strokes_with_chain(&slide, None, None, &theme, &map, &scheme);
+        assert_eq!(
+            strokes.len(),
+            1,
+            "the theme's own objectDefaults/lnDef must now supply a line color: {strokes:?}"
+        );
+        assert_eq!(strokes[0].0, ObjectId::from_key("slide#plain"));
+
+        let expected = apply_color_transforms(
+            (0x44, 0x72, 0xC4),
+            &[
+                ColorTransformOp::Shade(30_000),
+                ColorTransformOp::Tint(50_000),
+            ],
+        );
+        assert_eq!(
+            (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b),
+            (expected.r, expected.g, expected.b)
+        );
+    }
+
+    #[test]
+    fn resolve_slide_strokes_with_chain_prefers_the_placeholder_chain_over_object_defaults_line_color(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        let theme = object_defaults_ln_style_ref_theme_tree();
+
+        // Slide: a title placeholder with no line color of its own.
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+        // Layout: the matching placeholder, with its own direct line
+        // color -- LR-A1 step 3, which must still win over step 4's
+        // objectDefaults.
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            Some(br#"<a:ln><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:ln>"#),
+        )]);
+
+        let strokes =
+            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(
+            (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b),
+            (0, 255, 0),
+            "the placeholder chain (LR-A1 step 3) must win over the theme's own \
+             objectDefaults/lnDef (step 4), not the reverse: {strokes:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_strokes_with_chain_falls_to_object_defaults_line_color_once_the_whole_placeholder_chain_is_exhausted(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        let theme = object_defaults_ln_style_ref_theme_tree();
+
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+        // Layout has the matching placeholder, but it has no line color
+        // of its own either -- no master supplied at all, so the whole
+        // slide->layout->master chain is exhausted with nothing found.
+        let layout = tree_of_shapes(vec![shape_node_with_ph(
+            "layout#title",
+            Some("title"),
+            None,
+            None,
+        )]);
+
+        let strokes =
+            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        assert_eq!(
+            strokes.len(),
+            1,
+            "objectDefaults/lnDef must still apply once the placeholder chain itself resolves \
+             nothing: {strokes:?}"
+        );
+        let expected = apply_color_transforms(
+            (0x44, 0x72, 0xC4),
+            &[
+                ColorTransformOp::Shade(30_000),
+                ColorTransformOp::Tint(50_000),
+            ],
+        );
+        assert_eq!(
+            (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b),
+            (expected.r, expected.g, expected.b)
+        );
+    }
+
+    #[test]
+    fn resolve_slide_strokes_with_chain_object_defaults_line_color_never_overrides_a_direct_unsupported_line_fill(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        let theme = object_defaults_ln_style_ref_theme_tree();
+
+        // A direct gradient-stroked a:ln (present but unsupported) must
+        // suppress *every* fallback tier, including the new objectDefaults
+        // one -- the same rule `resolve_slide_strokes_with_chain_a_direct_
+        // unsupported_line_fill_suppresses_inheritance` already proves for
+        // the placeholder-chain tier.
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#body",
+            None,
+            Some(1),
+            Some(
+                concat!(
+                    r#"<a:ln><a:gradFill><a:gsLst>"#,
+                    r#"<a:gs pos="0"><a:schemeClr val="accent1"/></a:gs>"#,
+                    r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                    r#"</a:gsLst><a:lin ang="0"/></a:gradFill></a:ln>"#,
+                )
+                .as_bytes(),
+            ),
+        )]);
+
+        let strokes = resolve_slide_strokes_with_chain(&slide, None, None, &theme, &map, &scheme);
+        assert!(
+            strokes.is_empty(),
+            "a direct (gradient-stroked, unsupported) a:ln fill must suppress objectDefaults \
+             too, not just placeholder inheritance: {strokes:?}"
+        );
+    }
+
+    /// The fill category has no `Picture` arm at all ([`collect_fills_
+    /// with_chain`] only matches `Shape`/`Connector`), so it has no
+    /// analogous case -- but the line/stroke category's own
+    /// `collect_strokes_with_chain` treats `Picture` identically to
+    /// `Shape`/`Connector` throughout (own, then placeholder chain, per
+    /// [`resolve_slide_strokes`]'s own doc comment), so the new
+    /// objectDefaults tier must reach a non-placeholder picture too, not
+    /// just plain shapes -- a real structural difference from the fill
+    /// category worth its own explicit proof, not assumed by analogy.
+    #[test]
+    fn resolve_slide_strokes_with_chain_object_defaults_line_color_also_reaches_a_non_placeholder_picture(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        let theme = object_defaults_ln_style_ref_theme_tree();
+
+        let plain_picture = ShapeNode::Picture(Picture {
+            id: ObjectId::from_key("slide#pic_plain"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            image_rel: None,
+            image_link: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::new(),
+                at: cr(),
+            }),
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let slide = tree_of_shapes(vec![plain_picture]);
+
+        let strokes = resolve_slide_strokes_with_chain(&slide, None, None, &theme, &map, &scheme);
+        assert_eq!(
+            strokes.len(),
+            1,
+            "a plain, non-placeholder picture must also fall back to objectDefaults/lnDef: \
+             {strokes:?}"
+        );
+        assert_eq!(strokes[0].0, ObjectId::from_key("slide#pic_plain"));
+        let expected = apply_color_transforms(
+            (0x44, 0x72, 0xC4),
+            &[
+                ColorTransformOp::Shade(30_000),
+                ColorTransformOp::Tint(50_000),
+            ],
+        );
+        assert_eq!(
+            (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b),
+            (expected.r, expected.g, expected.b)
         );
     }
 }
