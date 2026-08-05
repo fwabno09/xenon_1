@@ -59,6 +59,30 @@ use crate::object_id::ObjectId;
 // instead of quietly depending on transitive visibility.
 pub use xenon_xml::emit::UnknownBag;
 use xenon_xml::rawtree::RawAttr;
+// Same posture, same reason, one new tenant (SPEC-08's first slice):
+// `xenon-anim`'s own ARCH-REQ-1 edge is `xenon-anim -> xenon-model` only
+// ("Pure model consumer", spec02.tex's crate-by-crate reference) — no
+// direct `xenon-xml` edge at all, in either its `[dependencies]` or its
+// own `tests/`' `[dev-dependencies]` (`layer_check.rs` scans both). A
+// `LiftedPart::root_unknown`/`csld_unknown` bag entry (e.g. `p:timing`,
+// captured verbatim per B.5/AC-INV-2) is exactly raw bytes today — nothing
+// in this crate's own typed tree lifts it — so the only way a restricted
+// consumer can walk *into* that entry's own structure at all is the same
+// SEC-REQ-2-hardened front door this crate's own `lift`/`package` modules
+// already run every part through (spec08.tex's own "no new parsing
+// surface beyond the already-hardened XML layer" directive: a second,
+// bespoke, un-hardened scanner in `xenon-anim` would be strictly worse,
+// not a neutral alternative). Re-exporting `RawTree`/`XmlError`/
+// `XmlLimits`/`attr_value` here changes nothing about how any of them
+// behave — it only makes an already-public-facing type (`Part::xml`'s own
+// return type is `Result<&RawTree, XmlError>`; `Part::xml` itself takes
+// `&XmlLimits`) nameable by a caller this project's own layering rule
+// restricts to a single `xenon-model` edge, the identical shape of
+// concession the `UnknownBag` re-export above already made for
+// `xenon-layout`.
+pub use xenon_xml::guard::XmlLimits;
+pub use xenon_xml::rawtree::{RawKind, RawTree, XmlError};
+pub use xenon_xml::text::attr_value;
 
 /// A point in EMU (integer EMU everywhere — B.2/B.46 posture; no floats).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
