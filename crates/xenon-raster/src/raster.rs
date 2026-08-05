@@ -32,6 +32,12 @@ pub enum RasterError {
     /// `u32`-overflowing pixel size (RN-INV-2's output caps are a later
     /// ticket; this is the degenerate-input floor).
     InvalidDimensions,
+    /// The resolved render target exceeds SPEC-14's "render pixels"
+    /// ceiling (16384 px per edge / 2^28 px total area, error-detail key
+    /// `pixel_cap`) — checked and rejected *before* any pixel buffer is
+    /// allocated. See [`check_pixel_cap`]'s own doc comment for the full
+    /// SEC-REQ-1/A10 account of why this exists.
+    PixelCap,
     /// tiny-skia refused to allocate a pixmap of the requested size.
     PixmapAllocation,
     /// The `png` crate reported an encode failure.
@@ -42,6 +48,11 @@ impl core::fmt::Display for RasterError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RasterError::InvalidDimensions => write!(f, "slide dimensions resolve to 0x0 px"),
+            RasterError::PixelCap => write!(
+                f,
+                "E_RESOURCE: pixel_cap (render target exceeds {MAX_RENDER_EDGE_PX}px/edge \
+                 or {MAX_RENDER_AREA_PX}px total area)"
+            ),
             RasterError::PixmapAllocation => write!(f, "pixmap allocation failed"),
             RasterError::Encode => write!(f, "PNG encode failed"),
         }
@@ -49,6 +60,71 @@ impl core::fmt::Display for RasterError {
 }
 
 impl std::error::Error for RasterError {}
+
+/// SPEC-14 "Ceiling quick-reference (consolidated)" table, "render pixels"
+/// row: `16384^2 edge / 2^28 area`, error-detail key `pixel_cap`. This is
+/// the *default limits profile*'s value (same posture as
+/// `xenon_opc::container::OpcLimits`/`xenon_xml::guard::XmlLimits`: a
+/// reviewable constant today, ready to become a profile-driven field once
+/// a real limits-merge system exists — SPEC-14 \S "Limits-profile merge &
+/// hosted diff" — no such system exists anywhere in this codebase yet, so
+/// inventing one here would be scope creep past this one ceiling).
+pub const MAX_RENDER_EDGE_PX: u32 = 16_384;
+/// See [`MAX_RENDER_EDGE_PX`]. `2^28`, exactly `MAX_RENDER_EDGE_PX^2` —
+/// see [`check_pixel_cap`]'s own doc comment for what that coincidence
+/// means for which branch can actually reject anything.
+pub const MAX_RENDER_AREA_PX: u64 = 1 << 28;
+
+/// The SPEC-14 "render pixels" ceiling, checked against the *resolved*
+/// device-pixel canvas size — never against the untrusted declared EMU
+/// slide size directly — and always **before** any pixel buffer is
+/// allocated (`tiny_skia::Pixmap::new` / the legacy `Vec`-backed encoder
+/// path alike).
+///
+/// **Why this exists**: nothing in the call chain from a hostile
+/// `p:sldSz` (or an extreme `k` render-scale argument, App K B.52) to
+/// `Pixmap::new(w, h)` checked *anything* before this change —
+/// `RasterBackend::begin`'s own doc comment states plainly that "RN-INV-2
+/// output caps / pre-alloc `E_RESOURCE` checks are `xenon-core`'s job at
+/// the public API boundary", but no such check existed anywhere in
+/// `xenon-core` either (confirmed by grep across the workspace before
+/// writing this fix): a `p:sldSz` whose `cx`/`cy` resolve to, say,
+/// 20000x720 px sailed straight past the pre-existing
+/// `InvalidDimensions` floor (which only catches zero/negative/
+/// `u32`-overflowing results, not merely-oversized-but-valid ones) and
+/// into a real allocation attempt — exactly App H's A10 "allocation
+/// storms / ceiling probing" abuse case, unmitigated. Declared EMU sizes
+/// are untrusted per SEC-REQ-1 the same way declared ZIP sizes are; this
+/// is that same discipline applied to the one remaining unguarded
+/// allocation site this crate owns.
+///
+/// **Both the edge and area checks are enforced, but given the specific
+/// values SPEC-14 names, only the edge check can ever independently
+/// reject anything**: `MAX_RENDER_EDGE_PX^2 == MAX_RENDER_AREA_PX`
+/// exactly (`16384^2 == 2^28`), so any `(w, h)` with both `w <=
+/// MAX_RENDER_EDGE_PX` and `h <= MAX_RENDER_EDGE_PX` already satisfies
+/// the area ceiling by construction (pigeonhole: violating the area
+/// ceiling while both edges are within their own ceiling would require a
+/// product exceeding `MAX_RENDER_EDGE_PX^2`, which is impossible once
+/// both factors are individually bounded by `MAX_RENDER_EDGE_PX`). The
+/// area check stays in, matching the spec table's own two named rows and
+/// as defense-in-depth against a future limits-profile override that
+/// tunes the two ceilings independently — but honestly: an extreme
+/// aspect ratio (e.g. a 1-px-tall, 20000-px-wide canvas — small area,
+/// huge edge) is exactly the case the edge check alone catches and a
+/// area-only check would miss, which is *why* both rows exist in the
+/// spec table in the first place, even though today's exact constants
+/// happen to make the area row's own rejection branch unreachable in
+/// isolation.
+pub(crate) fn check_pixel_cap(width_px: u32, height_px: u32) -> Result<(), RasterError> {
+    if width_px > MAX_RENDER_EDGE_PX || height_px > MAX_RENDER_EDGE_PX {
+        return Err(RasterError::PixelCap);
+    }
+    if u64::from(width_px) * u64::from(height_px) > MAX_RENDER_AREA_PX {
+        return Err(RasterError::PixelCap);
+    }
+    Ok(())
+}
 
 fn px_dimension(emu: i64) -> Option<u32> {
     let px = emu_to_px(emu);
@@ -76,6 +152,7 @@ pub fn render_shape_boxes_png(
 ) -> Result<Vec<u8>, RasterError> {
     let w = px_dimension(slide_w_emu).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(slide_h_emu).ok_or(RasterError::InvalidDimensions)?;
+    check_pixel_cap(w, h)?;
     let mut pixmap = Pixmap::new(w, h).ok_or(RasterError::PixmapAllocation)?;
     pixmap.fill(Color::WHITE);
 
@@ -175,6 +252,62 @@ mod tests {
         assert_eq!(
             render_shape_boxes_png(-100, 6_858_000, &[]),
             Err(RasterError::InvalidDimensions)
+        );
+    }
+
+    /// SPEC-14 "render pixels" ceiling: both edges exactly at
+    /// `MAX_RENDER_EDGE_PX` (area exactly `MAX_RENDER_AREA_PX` too — the
+    /// two coincide at this boundary, see `check_pixel_cap`'s own doc
+    /// comment) is a legal, un-rejected size — the ceiling is a "must not
+    /// exceed" bound, not a "must stay strictly under" one, the same
+    /// `>` (not `>=`) convention every other ceiling in this workspace
+    /// uses (`xenon_opc::container`, `xenon_xml::guard`).
+    #[test]
+    fn pixel_cap_boundary_is_inclusive_not_rejected() {
+        assert_eq!(
+            check_pixel_cap(MAX_RENDER_EDGE_PX, MAX_RENDER_EDGE_PX),
+            Ok(())
+        );
+    }
+
+    /// One edge one pixel past the ceiling, the other tiny: this is the
+    /// case an area-only check would miss entirely (area = 16385, far
+    /// under `MAX_RENDER_AREA_PX`) — it is caught here only because the
+    /// per-edge check is independent of the area check, exactly the
+    /// "thin, absurdly long canvas" shape App H's A10 abuse case names.
+    /// Checked on *both* axes so neither `width_px`/`height_px` parameter
+    /// is silently exempt from the ceiling.
+    #[test]
+    fn pixel_cap_rejects_one_edge_past_the_ceiling_even_with_tiny_area() {
+        assert_eq!(
+            check_pixel_cap(MAX_RENDER_EDGE_PX + 1, 1),
+            Err(RasterError::PixelCap)
+        );
+        assert_eq!(
+            check_pixel_cap(1, MAX_RENDER_EDGE_PX + 1),
+            Err(RasterError::PixelCap)
+        );
+    }
+
+    /// The real, previously-missing gap this run closes: a hostile
+    /// `p:sldSz` resolving to an oversized-but-otherwise-valid canvas
+    /// (not zero/negative/`u32`-overflowing — `InvalidDimensions` already
+    /// caught those) must be rejected with the named `pixel_cap` ceiling
+    /// **before** `Pixmap::new` ever runs, through this crate's own
+    /// legacy P0 entry point (the live `xenon-core` render path is
+    /// covered separately in `render.rs`'s own test module and, real end
+    /// to end, in `xenon-core/tests/pixel_cap_e2e.rs`). 20000x720 px: an
+    /// extreme aspect ratio whose *area* (14.4M px) sits far under
+    /// `MAX_RENDER_AREA_PX` (268.4M) — this specific fixture is only ever
+    /// caught by the per-edge check, proving that check load-bearing on
+    /// its own, not merely redundant with the area check.
+    #[test]
+    fn render_shape_boxes_png_rejects_an_oversized_canvas_before_allocating() {
+        let cx = 20_000i64 * 9525; // 20000px
+        let cy = 720i64 * 9525; // 720px
+        assert_eq!(
+            render_shape_boxes_png(cx, cy, &[]),
+            Err(RasterError::PixelCap)
         );
     }
 
