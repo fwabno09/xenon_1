@@ -395,8 +395,8 @@ use crate::emit::{
     emit_part_with_paragraph_op, emit_part_with_reordered_shape, emit_part_with_run_op,
     emit_part_with_ungrouped_group, shape_or_subtree_contains, synthesize_bg_pr_xml,
     synthesize_new_paragraph_xml, synthesize_new_run_xml, synthesize_new_shape_xml, ColorEdit,
-    EditKind, FillEdit, FillWrite, LnFillEdit, LnWrite, ParagraphOp, RunOp, TextEdit,
-    XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
+    EditKind, FillWrite, LnWrite, ParagraphOp, RunOp, TextEdit, XfrmAttrsEdit, XfrmChildEdit,
+    XfrmEdit,
 };
 use crate::lift::{lift_part, LiftError};
 use crate::object_id::ObjectId;
@@ -3888,30 +3888,35 @@ pub enum ShapeFillEdit {
 /// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
 /// the named part (the same [`read_inventory`]/[`read_member_bytes`]/
 /// [`RawTree::parse`]/[`lift_part`] pipeline every other entry point in
-/// this module already uses), reads (never mutates) the target shape's
-/// [`crate::tree::SpPr::fill`] to decide whether the fill slot is being
-/// freshly inserted or replacing an already-recognized prior choice
-/// ([`crate::emit::FillEdit`]), and re-emits via
+/// this module already uses), then calls
+/// [`crate::lift::scan_sp_pr_fill_and_ln`] against the target shape's own
+/// `p:spPr` node purely to REJECT an already-recognized-as-unsupported
+/// existing fill choice up front -- see that function's own doc comment
+/// for why this is a throwaway, on-demand scan rather than a permanent
+/// [`crate::tree::SpPr`] field the way `a:xfrm` is: typing the fill choice
+/// permanently would silently blind `xenon_core::theme`'s own already-
+/// shipped direct-fill resolver, which independently scans `p:spPr`'s own
+/// bag for it, to every shape's own real, already-authored fill --
+/// discovered by this crate's own real-file render verification, not a
+/// compiler error. `write` (the new value) then re-emits via
 /// [`crate::emit::emit_edited_part`] with [`crate::emit::EditKind::ShapeFill`]
 /// -- see [`crate::emit::emit_sp_pr_fill`]'s own doc comment for the exact
-/// splice mechanics, including its own honestly-stated "unmodeled content
+/// splice mechanics (which independently re-runs the identical scan to
+/// decide placement -- safe, since both calls see the same immutable
+/// `tree`), including its own honestly-stated "unmodeled content
 /// schema-following the fill slot" limitation.
 ///
 /// **Deliberate difference from [`set_run_style_and_reserialize`]'s own
 /// "mutate the model, then let emit read the mutated value back" posture**
 /// ([`crate::tree::RunProps::set_solid_fill_rgb`], read back by
-/// [`crate::emit::emit_run_props`] via `props.color`): this function
-/// never mutates [`crate::tree::SpPr::fill`] at all. `write` (the new
-/// value) is threaded straight from this function's own already-validated
-/// `fill` parameter, through [`crate::emit::EditKind::ShapeFill`], down to
-/// [`crate::emit::emit_sp_pr_fill`] -- there is nothing to "read back"
-/// from the model that this function's own caller does not already know,
-/// since [`crate::tree::FillChoiceKind`] is recorded by identity only
-/// (never a resolved color -- that type's own doc comment) and this write
-/// is always a wholesale replace, never an incremental merge against
-/// multiple independently-settable fields the way
-/// [`crate::tree::RunProps::set_solid_fill_rgb`]/`set_bold`/`set_italic`
-/// combine in one [`RunStyleEdit`] call.
+/// [`crate::emit::emit_run_props`] via `props.color`): this function never
+/// mutates the lifted model at all -- there is no model-level fill setter
+/// to call in the first place, precisely because the fill choice is never
+/// lifted as a permanent, mutable field (this function's own paragraph
+/// above). `write` is threaded straight from this function's own
+/// already-validated `fill` parameter, through
+/// [`crate::emit::EditKind::ShapeFill`], down to
+/// [`crate::emit::emit_sp_pr_fill`].
 ///
 /// # Errors
 ///
@@ -3968,40 +3973,43 @@ pub fn set_shape_fill_and_reserialize(
             name: part_name.to_string(),
         })?;
 
-    let fill_edit = {
+    {
         let shape = find_shape(&lifted.tree.shapes, shape_id)
             .ok_or(EditError::ShapeNotFound { shape_id })?;
         let sp_pr = shape
             .sp_pr
             .as_ref()
             .ok_or(EditError::ShapeHasNoSpPr { shape_id })?;
-        match &sp_pr.fill {
-            None => FillEdit::Inserted,
-            Some(existing) => match existing.kind {
-                FillChoiceKind::NoFill | FillChoiceKind::Solid => FillEdit::Replaced {
-                    ordinal: existing.at.ordinal,
-                },
+        // Read-only, on-demand scan (crate::lift::scan_sp_pr_fill_and_ln's
+        // own doc comment: p:spPr's typed/bag split stays exactly what it
+        // always was -- this is purely for THIS call's own reject-check,
+        // never mutates or caches anything). emit_edited_part's own
+        // EditKind::ShapeFill handler independently re-runs this same
+        // scan against this same tree to decide placement -- see that
+        // function's own doc comment for why calling it twice is safe
+        // (deterministic over the same immutable tree) and deliberate
+        // (keeps EditKind free of a threaded scan result).
+        let (existing_fill, _existing_ln) =
+            crate::lift::scan_sp_pr_fill_and_ln(&tree, sp_pr.at.node);
+        if let Some(existing) = existing_fill {
+            match existing.kind {
+                FillChoiceKind::NoFill | FillChoiceKind::Solid => {}
                 other => {
                     return Err(EditError::UnsupportedExistingFill {
                         shape_id,
                         kind: other,
                     });
                 }
-            },
+            }
         }
     };
 
-    let new_part_bytes = emit_edited_part(
-        &tree,
-        &lifted,
-        shape_id,
-        EditKind::ShapeFill { write, fill_edit },
-    )
-    .ok_or_else(|| EditError::Internal {
-        detail: format!(
-            "{part_name}: shape identity resolved during lookup but not during re-emit"
-        ),
-    })?;
+    let new_part_bytes = emit_edited_part(&tree, &lifted, shape_id, EditKind::ShapeFill { write })
+        .ok_or_else(|| EditError::Internal {
+            detail: format!(
+                "{part_name}: shape identity resolved during lookup but not during re-emit"
+            ),
+        })?;
 
     reassemble_with_edited_part(
         pptx_bytes,
@@ -4058,15 +4066,21 @@ impl ShapeLineEdit {
 /// sequence this is a part of).
 ///
 /// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
-/// the named part, reads (never mutates) the target shape's
-/// [`crate::tree::SpPr::ln`] to decide (a) whether `a:ln` itself is
-/// pre-existing or being freshly inserted, and (b), when `rgb_hex` is
-/// `Some`, whether `a:ln`'s own nested fill child is being freshly
-/// inserted or is replacing an already-recognized prior choice
-/// ([`crate::emit::LnFillEdit`] -- "up to 2 levels of fresh-vs-replace
-/// nesting", this primitive's own defining shape), and re-emits via
-/// [`crate::emit::emit_edited_part`] with [`crate::emit::EditKind::ShapeLine`]
-/// -- see [`crate::emit::emit_sp_pr_ln`]/[`crate::emit::emit_ln`]'s own
+/// the named part, then calls [`crate::lift::scan_sp_pr_fill_and_ln`]
+/// against the target shape's own `p:spPr` node -- purely, when `rgb_hex`
+/// is `Some`, to REJECT an already-recognized-as-unsupported existing
+/// nested fill choice up front (see
+/// [`set_shape_fill_and_reserialize`]'s own doc comment for why this is a
+/// throwaway, on-demand scan, never a permanent model field, one schema
+/// level up). "Up to 2 levels of fresh-vs-replace nesting" (this
+/// primitive's own defining shape) -- whether `a:ln` itself is pre-
+/// existing or freshly inserted, and, independently, whether ITS OWN
+/// nested fill child is -- is instead resolved entirely inside
+/// [`crate::emit::emit_sp_pr_ln`]/[`crate::emit::emit_ln`]
+/// ([`crate::emit::LnFillEdit`]'s own doc comment), which re-run the
+/// identical scan against the same immutable `tree` to decide it (safe,
+/// deterministic); re-emits via [`crate::emit::emit_edited_part`] with
+/// [`crate::emit::EditKind::ShapeLine`] -- see those two functions' own
 /// doc comments for the exact splice mechanics.
 ///
 /// A pre-existing `a:ln` whose own nested fill choice is
@@ -4146,44 +4160,33 @@ pub fn set_shape_line_and_reserialize(
             name: part_name.to_string(),
         })?;
 
-    let (ln_ordinal, fill_edit) = {
+    {
         let shape = find_shape(&lifted.tree.shapes, shape_id)
             .ok_or(EditError::ShapeNotFound { shape_id })?;
         let sp_pr = shape
             .sp_pr
             .as_ref()
             .ok_or(EditError::ShapeHasNoSpPr { shape_id })?;
-        match &sp_pr.ln {
-            None => {
-                let fill_edit = if rgb_hex_bytes_opt.is_some() {
-                    LnFillEdit::Inserted
-                } else {
-                    LnFillEdit::Untouched
-                };
-                (None, fill_edit)
-            }
-            Some(existing_ln) => {
-                let fill_edit = if rgb_hex_bytes_opt.is_none() {
-                    LnFillEdit::Untouched
-                } else {
-                    match &existing_ln.fill {
-                        None => LnFillEdit::Inserted,
-                        Some(existing_fill) => match existing_fill.kind {
-                            FillChoiceKind::NoFill | FillChoiceKind::Solid => {
-                                LnFillEdit::Replaced {
-                                    ordinal: existing_fill.at.ordinal,
-                                }
-                            }
-                            other => {
-                                return Err(EditError::UnsupportedExistingLineFill {
-                                    shape_id,
-                                    kind: other,
-                                });
-                            }
-                        },
+        // Read-only, on-demand scan -- see set_shape_fill_and_reserialize's
+        // own identical comment for why calling this here AND again inside
+        // emit_edited_part's own EditKind::ShapeLine handler is safe and
+        // deliberate (crate::lift::scan_sp_pr_fill_and_ln's own doc
+        // comment has the full story). Only reached when rgb_hex is
+        // actually being set -- a width-only edit never inspects, and
+        // therefore never rejects on, a:ln's own existing fill child at
+        // all (this function's own doc comment states this explicitly).
+        if rgb_hex_bytes_opt.is_some() {
+            let (_, existing_ln) = crate::lift::scan_sp_pr_fill_and_ln(&tree, sp_pr.at.node);
+            if let Some(existing_fill) = existing_ln.and_then(|ln| ln.fill) {
+                match existing_fill.kind {
+                    FillChoiceKind::NoFill | FillChoiceKind::Solid => {}
+                    other => {
+                        return Err(EditError::UnsupportedExistingLineFill {
+                            shape_id,
+                            kind: other,
+                        });
                     }
-                };
-                (Some(existing_ln.at.ordinal), fill_edit)
+                }
             }
         }
     };
@@ -4207,12 +4210,7 @@ pub fn set_shape_line_and_reserialize(
         &tree,
         &lifted,
         shape_id,
-        EditKind::ShapeLine {
-            write,
-            w_touched,
-            fill_edit,
-            ln_ordinal,
-        },
+        EditKind::ShapeLine { write, w_touched },
     )
     .ok_or_else(|| EditError::Internal {
         detail: format!(

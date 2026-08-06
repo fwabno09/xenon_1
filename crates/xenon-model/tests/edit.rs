@@ -26,7 +26,7 @@ use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{
     ChildRef, ColorSpec, ColorValue, FillChoiceKind, GroupShape, LiftedPart, RunProps, Shape,
-    ShapeNode, SpPr, UnderlineKind, UnknownBag, Xfrm,
+    ShapeNode, UnderlineKind, UnknownBag, Xfrm,
 };
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
@@ -5858,11 +5858,19 @@ fn tiny_pkg_with_fill_line_slide() -> Vec<u8> {
 }
 
 /// Re-open `pptx_bytes` through the engine's own real read path (same
-/// oracle [`resolve_shape_xfrm_via_engine`] already uses) and return the
-/// target shape's own complete, freshly-lifted [`SpPr`] -- so a test can
-/// check resolved `fill`/`ln` against one real re-lift, not a
-/// special-cased check of this writer's own output.
-fn resolve_shape_sp_pr_via_engine(pptx_bytes: &[u8], part_name: &str, shape_id: ObjectId) -> SpPr {
+/// oracle [`resolve_shape_xfrm_via_engine`] already uses), asserting a
+/// clean lift (no diagnostics -- these fixtures are always well-formed),
+/// and return the target part's own complete text. `set_shape_fill_and_reserialize`/
+/// `set_shape_line_and_reserialize` deliberately never lift the fill
+/// choice/`a:ln` as permanent, mutable [`crate::tree::SpPr`] fields at all
+/// (see [`crate::lift::scan_sp_pr_fill_and_ln`]'s own doc comment for the
+/// real-file-render regression that established design), so unlike
+/// [`resolve_shape_xfrm_via_engine`]'s own typed return, there is no
+/// [`crate::tree::SpPr::fill`]/`::ln` to hand back — every test in this
+/// section verifies the writer's own output through the part's real,
+/// re-parsed text instead ([`shape_span`] narrows it to one shape's own
+/// span when a test needs that).
+fn part_text_via_engine(pptx_bytes: &[u8], part_name: &str) -> String {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
     let package =
@@ -5875,20 +5883,31 @@ fn resolve_shape_sp_pr_via_engine(pptx_bytes: &[u8], part_name: &str, shape_id: 
     let part = package.part(part_name).expect("part present");
     let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
     let mut diags = Vec::new();
-    let lifted = lift_part(&tree, part_name, &mut diags)
+    lift_part(&tree, part_name, &mut diags)
         .expect("lift_part must not hit E_INTERNAL")
         .expect("part must still be shape-bearing after the edit");
     assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
-    let shape = lifted
-        .tree
-        .shapes
-        .iter()
-        .find_map(|n| match n {
-            ShapeNode::Shape(s) if s.id == shape_id => Some(s),
-            _ => None,
-        })
-        .expect("target shape still present after the edit");
-    shape.sp_pr.clone().expect("shape still has p:spPr")
+    String::from_utf8(part.bytes().to_vec()).expect("valid utf8")
+}
+
+/// Narrow `part_text` (as [`part_text_via_engine`] returns it) down to
+/// exactly one `<p:sp>...</p:sp>` span, identified by its own
+/// `p:cNvPr@name` -- [`SLIDE_FILL_LINE_XML`]'s own fixture shapes never
+/// nest (no `p:grpSp` in this fixture), so "the nearest preceding
+/// `<p:sp>` through the next `</p:sp>`" around the name marker is exact.
+fn shape_span<'a>(part_text: &'a str, cnvpr_name: &str) -> &'a str {
+    let name_marker = format!(r#"name="{cnvpr_name}""#);
+    let name_pos = part_text
+        .find(&name_marker)
+        .unwrap_or_else(|| panic!("shape named {cnvpr_name:?} not found in: {part_text}"));
+    let start = part_text[..name_pos]
+        .rfind("<p:sp>")
+        .expect("enclosing <p:sp> start tag");
+    let end = part_text[name_pos..]
+        .find("</p:sp>")
+        .map(|rel| name_pos + rel + "</p:sp>".len())
+        .expect("closing </p:sp>");
+    &part_text[start..end]
 }
 
 #[test]
@@ -5906,9 +5925,12 @@ fn round_trip_shape_fill_inserts_a_fresh_solid_fill_when_absent() {
     )
     .expect("edit must succeed");
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    let fill = sp_pr.fill.expect("fill must now be present");
-    assert_eq!(fill.kind, FillChoiceKind::Solid);
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "NoFillNoLn");
+    assert!(
+        span.contains(r#"<a:solidFill><a:srgbClr val="112233"/></a:solidFill>"#),
+        "fill must now be present: {span}"
+    );
     assert_only_named_part_changed(&original, &edited, SLIDE_PART);
 }
 
@@ -5952,11 +5974,14 @@ fn round_trip_shape_fill_fresh_insert_lands_before_an_already_existing_a_ln() {
          after -- fill at {fill_pos}, ln at {ln_pos} in: {text}"
     );
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    assert!(sp_pr.fill.is_some());
+    let span = shape_span(&text, "FillBeforeExistingLn");
     assert!(
-        sp_pr.ln.is_some(),
-        "the pre-existing a:ln must survive the fill edit"
+        span.contains("solidFill"),
+        "fill must now be present: {span}"
+    );
+    assert!(
+        span.contains(r#"<a:ln w="12700""#),
+        "the pre-existing a:ln must survive the fill edit: {span}"
     );
     assert_only_named_part_changed(&original, &edited, SLIDE_PART);
 }
@@ -6012,10 +6037,15 @@ fn round_trip_shape_fill_replaces_an_already_authored_no_fill_with_solid() {
     )
     .expect("edit must succeed");
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    assert_eq!(
-        sp_pr.fill.expect("fill present").kind,
-        FillChoiceKind::Solid
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "ExistingNoFill");
+    assert!(
+        span.contains(r#"<a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>"#),
+        "the a:noFill must now be a solid fill: {span}"
+    );
+    assert!(
+        !span.contains("noFill"),
+        "the old a:noFill must not survive: {span}"
     );
     assert_only_named_part_changed(&original, &edited, SLIDE_PART);
 }
@@ -6029,10 +6059,15 @@ fn round_trip_shape_fill_writes_an_explicit_no_fill() {
         set_shape_fill_and_reserialize(&original, SLIDE_PART, shape_id, ShapeFillEdit::None)
             .expect("edit must succeed");
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    assert_eq!(
-        sp_pr.fill.expect("fill present").kind,
-        FillChoiceKind::NoFill
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "ExistingSolidFill");
+    assert!(
+        span.contains("<a:noFill/>"),
+        "fill must now be explicit noFill: {span}"
+    );
+    assert!(
+        !span.contains("0000FF"),
+        "the old color must not survive: {span}"
     );
     assert_only_named_part_changed(&original, &edited, SLIDE_PART);
 }
@@ -6118,7 +6153,6 @@ fn set_shape_fill_and_reserialize_unknown_shape_id_is_a_clean_error_not_a_panic(
 fn round_trip_shape_fill_leaves_sibling_shape_on_the_same_part_untouched() {
     let original = tiny_pkg_with_fill_line_slide();
     let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
-    let sibling_id = ObjectId::derive_shape(SLIDE_PART, 12);
 
     let edited = set_shape_fill_and_reserialize(
         &original,
@@ -6130,32 +6164,18 @@ fn round_trip_shape_fill_leaves_sibling_shape_on_the_same_part_untouched() {
     )
     .expect("edit must succeed");
 
-    // Field-level comparison, not whole-struct `PartialEq`: inserting the
-    // target shape's own fresh a:solidFill shifts every LATER shape's own
-    // `RawTree` arena node indices by however many nodes the insert added
-    // -- `ChildRef.node` is explicitly "meaningless after the raw tree is
-    // dropped" (its own doc comment), so comparing it across two
-    // INDEPENDENT re-lifts (original bytes vs. edited bytes) is comparing
-    // ephemeral provenance, not observable content. What actually matters
-    // -- the sibling's own resolved fill/line/transform VALUES -- must
-    // still match exactly.
-    let sibling_before = resolve_shape_sp_pr_via_engine(&original, SLIDE_PART, sibling_id);
-    let sibling_after = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, sibling_id);
+    // An untouched sibling's own span must be byte-for-byte identical --
+    // this crate's own "every sibling not on the edit path is wrapped
+    // verbatim" contract ([`crate::emit`]'s own module doc comment), the
+    // strongest possible check (a byte-identical span implies every
+    // resolved field is also identical, without needing per-field
+    // comparisons).
+    let before_text = part_text_via_engine(&original, SLIDE_PART);
+    let after_text = part_text_via_engine(&edited, SLIDE_PART);
     assert_eq!(
-        sibling_before.fill.map(|f| f.kind),
-        sibling_after.fill.map(|f| f.kind)
-    );
-    assert_eq!(
-        sibling_before.ln.as_ref().and_then(|l| l.w_emu),
-        sibling_after.ln.as_ref().and_then(|l| l.w_emu)
-    );
-    assert_eq!(
-        sibling_before.ln.and_then(|l| l.fill).map(|f| f.kind),
-        sibling_after.ln.and_then(|l| l.fill).map(|f| f.kind)
-    );
-    assert_eq!(
-        sibling_before.xfrm.map(|x| x.off_emu()),
-        sibling_after.xfrm.map(|x| x.off_emu())
+        shape_span(&before_text, "Sibling"),
+        shape_span(&after_text, "Sibling"),
+        "an untouched sibling's own p:spPr must be byte-for-byte identical"
     );
 
     assert_only_named_part_changed(&original, &edited, SLIDE_PART);
@@ -6179,12 +6199,13 @@ fn round_trip_shape_line_inserts_a_fresh_a_ln_with_width_and_color() {
     )
     .expect("edit must succeed");
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    let ln = sp_pr.ln.expect("a:ln must now be present");
-    assert_eq!(ln.w_emu, Some(38100));
-    assert_eq!(
-        ln.fill.expect("ln fill present").kind,
-        FillChoiceKind::Solid
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "NoFillNoLn");
+    assert!(
+        span.contains(
+            r#"<a:ln w="38100"><a:solidFill><a:srgbClr val="FF8800"/></a:solidFill></a:ln>"#
+        ),
+        "a:ln with the new width and color must now be present: {span}"
     );
     assert_only_named_part_changed(&original, &edited, SLIDE_PART);
 }
@@ -6205,12 +6226,11 @@ fn round_trip_shape_line_fresh_insert_width_only_omits_at_w_default_no_color_chi
     )
     .expect("edit must succeed");
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    let ln = sp_pr.ln.expect("a:ln must now be present");
-    assert_eq!(ln.w_emu, Some(50800));
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "NoFillNoLn");
     assert!(
-        ln.fill.is_none(),
-        "no color was requested, so a:ln must carry no fill child at all"
+        span.contains(r#"<a:ln w="50800"/>"#),
+        "a:ln must carry only the new width, self-closing, no color child at all: {span}"
     );
 }
 
@@ -6273,23 +6293,15 @@ fn round_trip_shape_line_width_only_edit_leaves_existing_color_byte_identical() 
     )
     .expect("edit must succeed");
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    let ln = sp_pr.ln.expect("a:ln present");
-    assert_eq!(ln.w_emu, Some(25400));
-    assert_eq!(ln.fill.expect("fill present").kind, FillChoiceKind::Solid);
-
-    let opc_limits = OpcLimits::default();
-    let package =
-        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
-    let bytes = package
-        .part(SLIDE_PART)
-        .expect("part present")
-        .bytes()
-        .to_vec();
-    let text = String::from_utf8(bytes).expect("valid utf8");
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "ExistingLnWidthAndFill");
     assert!(
-        text.contains(r#"<a:srgbClr val="FF0000"/>"#),
-        "the untouched color's own original bytes must survive verbatim: {text}"
+        span.contains(r#"<a:ln w="25400">"#),
+        "the width must be updated: {span}"
+    );
+    assert!(
+        span.contains(r#"<a:srgbClr val="FF0000"/>"#),
+        "the untouched color's own original bytes must survive verbatim: {span}"
     );
 }
 
@@ -6309,31 +6321,19 @@ fn round_trip_shape_line_color_only_edit_leaves_existing_width_byte_identical() 
     )
     .expect("edit must succeed");
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    let ln = sp_pr.ln.expect("a:ln present");
-    assert_eq!(
-        ln.w_emu,
-        Some(9525),
-        "the untouched width must survive exactly"
-    );
-    assert_eq!(ln.fill.expect("fill present").kind, FillChoiceKind::Solid);
-
-    let opc_limits = OpcLimits::default();
-    let package =
-        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
-    let bytes = package
-        .part(SLIDE_PART)
-        .expect("part present")
-        .bytes()
-        .to_vec();
-    let text = String::from_utf8(bytes).expect("valid utf8");
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "ExistingLnWidthAndFill");
     assert!(
-        text.contains("00AAFF"),
-        "the new color must be present: {text}"
+        span.contains(r#"<a:ln w="9525">"#),
+        "the untouched width must survive exactly: {span}"
     );
     assert!(
-        !text.contains("FF0000"),
-        "the old color must not survive: {text}"
+        span.contains("00AAFF"),
+        "the new color must be present: {span}"
+    );
+    assert!(
+        !span.contains("FF0000"),
+        "the old color must not survive: {span}"
     );
 }
 
@@ -6353,10 +6353,14 @@ fn round_trip_shape_line_replaces_no_fill_with_solid_and_adds_width_on_an_a_ln_w
     )
     .expect("edit must succeed");
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    let ln = sp_pr.ln.expect("a:ln present");
-    assert_eq!(ln.w_emu, Some(6350));
-    assert_eq!(ln.fill.expect("fill present").kind, FillChoiceKind::Solid);
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "ExistingLnNoFillNoWidth");
+    assert!(
+        span.contains(
+            r#"<a:ln w="6350"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:ln>"#
+        ),
+        "a:ln must now have both the new width and the new solid color, noFill replaced: {span}"
+    );
     assert_only_named_part_changed(&original, &edited, SLIDE_PART);
 }
 
@@ -6404,21 +6408,15 @@ fn round_trip_shape_line_width_only_edit_succeeds_even_when_the_existing_line_fi
     )
     .expect("a width-only edit must succeed even with an unrecognized existing line fill");
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    assert_eq!(sp_pr.ln.expect("a:ln present").w_emu, Some(2000));
-
-    let opc_limits = OpcLimits::default();
-    let package =
-        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
-    let bytes = package
-        .part(SLIDE_PART)
-        .expect("part present")
-        .bytes()
-        .to_vec();
-    let text = String::from_utf8(bytes).expect("valid utf8");
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "ExistingLnGradFill");
     assert!(
-        text.contains("gradFill"),
-        "the unrecognized existing a:gradFill must survive untouched: {text}"
+        span.contains(r#"<a:ln w="2000">"#),
+        "the width must be updated: {span}"
+    );
+    assert!(
+        span.contains("gradFill"),
+        "the unrecognized existing a:gradFill must survive untouched: {span}"
     );
 }
 
@@ -6531,13 +6529,12 @@ fn round_trip_shape_line_on_a_totally_bare_sppr_inserts_xfrm_less_fresh_a_ln() {
     )
     .expect("edit must succeed even with a bare p:spPr");
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    let ln = sp_pr.ln.expect("a:ln must now be present");
-    assert_eq!(ln.w_emu, Some(1234));
-    assert_eq!(ln.fill.expect("fill present").kind, FillChoiceKind::Solid);
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "BareSpPr");
     assert!(
-        sp_pr.xfrm.is_none(),
-        "no a:xfrm was ever present or requested"
+        span.contains(r#"<p:spPr><a:ln w="1234"><a:solidFill><a:srgbClr val="777777"/></a:solidFill></a:ln></p:spPr>"#),
+        "a totally bare p:spPr must gain exactly the fresh a:ln, nothing else (no a:xfrm was \
+         ever present or requested): {span}"
     );
 }
 
@@ -6556,20 +6553,18 @@ fn round_trip_shape_fill_on_a_totally_bare_sppr_inserts_fresh_solid_fill() {
     )
     .expect("edit must succeed even with a bare p:spPr");
 
-    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
-    assert_eq!(
-        sp_pr.fill.expect("fill present").kind,
-        FillChoiceKind::Solid
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "BareSpPr");
+    assert!(
+        span.contains(r#"<p:spPr><a:solidFill><a:srgbClr val="334455"/></a:solidFill></p:spPr>"#),
+        "a totally bare p:spPr must gain exactly the fresh fill, nothing else: {span}"
     );
-    assert!(sp_pr.xfrm.is_none());
-    assert!(sp_pr.ln.is_none());
 }
 
 #[test]
 fn round_trip_shape_line_leaves_sibling_shape_on_the_same_part_untouched() {
     let original = tiny_pkg_with_fill_line_slide();
     let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
-    let sibling_id = ObjectId::derive_shape(SLIDE_PART, 12);
 
     let edited = set_shape_line_and_reserialize(
         &original,
@@ -6582,29 +6577,14 @@ fn round_trip_shape_line_leaves_sibling_shape_on_the_same_part_untouched() {
     )
     .expect("edit must succeed");
 
-    // Field-level comparison, not whole-struct `PartialEq` -- see the
-    // shape-fill sibling test's own comment for why (`ChildRef.node`'s own
-    // "meaningless after the raw tree is dropped" doc comment: inserting
-    // the target shape's fresh a:ln shifts every LATER shape's arena node
-    // indices, so comparing them across two independent re-lifts is
-    // comparing ephemeral provenance, not observable content).
-    let sibling_before = resolve_shape_sp_pr_via_engine(&original, SLIDE_PART, sibling_id);
-    let sibling_after = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, sibling_id);
+    // An untouched sibling's own span must be byte-for-byte identical --
+    // see the shape-fill sibling test's own identical comment.
+    let before_text = part_text_via_engine(&original, SLIDE_PART);
+    let after_text = part_text_via_engine(&edited, SLIDE_PART);
     assert_eq!(
-        sibling_before.fill.map(|f| f.kind),
-        sibling_after.fill.map(|f| f.kind)
-    );
-    assert_eq!(
-        sibling_before.ln.as_ref().and_then(|l| l.w_emu),
-        sibling_after.ln.as_ref().and_then(|l| l.w_emu)
-    );
-    assert_eq!(
-        sibling_before.ln.and_then(|l| l.fill).map(|f| f.kind),
-        sibling_after.ln.and_then(|l| l.fill).map(|f| f.kind)
-    );
-    assert_eq!(
-        sibling_before.xfrm.map(|x| x.off_emu()),
-        sibling_after.xfrm.map(|x| x.off_emu())
+        shape_span(&before_text, "Sibling"),
+        shape_span(&after_text, "Sibling"),
+        "an untouched sibling's own p:spPr must be byte-for-byte identical"
     );
 
     assert_only_named_part_changed(&original, &edited, SLIDE_PART);

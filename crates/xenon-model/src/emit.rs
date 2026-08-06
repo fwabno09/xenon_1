@@ -617,26 +617,6 @@ pub enum FillWrite {
     Solid([u8; 6]),
 }
 
-/// What [`crate::edit::set_shape_fill_and_reserialize`] did to `p:spPr`'s
-/// own fill-choice slot's ORDINAL bookkeeping — narrower than
-/// [`ColorEdit`]/[`XfrmChildEdit`]'s own three-variant shape: that
-/// function ALWAYS writes a fill (`Solid` or an explicit `None` — see
-/// [`crate::edit::ShapeFillEdit`]'s own doc comment), so there is no
-/// "untouched" case to model here, the same "always touches, only WHICH
-/// splice shape applies is in question" reasoning [`TextEdit`]'s own doc
-/// comment already gives for `a:t`.
-#[derive(Debug, Clone, Copy)]
-pub enum FillEdit {
-    /// The fill choice slot was `None` before this edit.
-    Inserted,
-    /// The fill choice slot already held a recognized choice
-    /// (`a:noFill`/`a:solidFill`) at this captured ordinal.
-    Replaced {
-        /// The prior fill choice's own captured ordinal.
-        ordinal: u32,
-    },
-}
-
 /// New value for `a:ln`'s own two independently-settable fields
 /// ([`crate::edit::ShapeLineEdit`]'s own doc comment): `w_emu` maps to
 /// `a:ln`'s own `@w` ATTRIBUTE (ECMA `ST_LineWidth`, an alias of
@@ -662,16 +642,27 @@ pub struct LnWrite {
 /// What [`crate::edit::set_shape_line_and_reserialize`] did to `a:ln`'s
 /// own nested fill-choice CHILD — [`XfrmChildEdit`]'s own three-variant
 /// "untouched / freshly inserted / replacing a known prior ordinal" shape,
-/// mirrored one schema level deeper (`a:ln`'s own child, not `p:spPr`'s
-/// direct one — see [`FillEdit`]'s own doc comment for why THAT slot's own
-/// edit signal needs only two variants, unlike this one: unlike shape
-/// fill, [`crate::edit::ShapeLineEdit::rgb_hex`] is independently
-/// optional, so a line-width-only edit genuinely never touches this child
-/// at all). Kept as its own separately-named type rather than reusing
-/// [`XfrmChildEdit`] directly — the same "one small duplicated definition,
-/// not a shared generic name, so each type stays legible against its own
-/// concern" reasoning [`XfrmChildEdit`]'s own doc comment already gives
-/// for not reusing [`ColorEdit`].
+/// mirrored one schema level deeper (`a:ln`'s own child). This one
+/// genuinely needs `Untouched` (unlike `p:spPr`'s own direct fill slot,
+/// which [`emit_sp_pr_fill`] derives implicitly from whether
+/// [`crate::lift::scan_sp_pr_fill_and_ln`] found an existing one — that
+/// slot is always written, never independently optional):
+/// [`crate::edit::ShapeLineEdit::rgb_hex`] IS independently optional, so a
+/// line-width-only edit genuinely never touches this child at all. Kept
+/// as its own separately-named type rather than reusing [`XfrmChildEdit`]
+/// directly — the same "one small duplicated definition, not a shared
+/// generic name, so each type stays legible against its own concern"
+/// reasoning [`XfrmChildEdit`]'s own doc comment already gives for not
+/// reusing [`ColorEdit`]. `ordinal`, when it appears here, is a REAL,
+/// meaningful ordinal (unlike `crate::tree::FillChoice::at`'s/
+/// `crate::tree::LnProps::at`'s own filler one) — `a:ln`'s own nested fill
+/// child is spliced through the
+/// normal typed/[`emit_children`] merge, scoped entirely to `a:ln`'s own
+/// [`LnProps::unknown`] bag, which nothing outside this crate's own
+/// write-time JIT scan ever reads (see
+/// [`crate::lift::scan_sp_pr_fill_and_ln`]'s own doc comment) — only
+/// `p:spPr`'s own TOP-level splice needed to abandon the typed/bag system
+/// entirely, one level up.
 #[derive(Debug, Clone, Copy)]
 pub enum LnFillEdit {
     /// This edit did not touch `a:ln`'s own fill child at all.
@@ -747,36 +738,32 @@ pub enum EditKind {
         /// The `a:xfrm`-level edit signal.
         xfrm_edit: XfrmEdit,
     },
-    /// Edit one shape's own `p:spPr`'s direct fill-choice slot —
-    /// `write` is the new value; `fill_edit` says whether the slot was
-    /// freshly inserted or replaced an already-recognized prior choice
-    /// (see [`FillWrite`]/[`FillEdit`]'s own doc comments).
+    /// Edit one shape's own `p:spPr`'s direct fill-choice slot — `write`
+    /// is the new value (see [`FillWrite`]'s own doc comment). Unlike
+    /// [`EditKind::ShapeTransform`]'s own `xfrm_edit`, there is no
+    /// "pre-existing vs. freshly inserted" signal carried here at all:
+    /// [`crate::emit::emit_sp_pr_fill`] (this variant's own handler)
+    /// re-derives that fact itself, on the spot, via
+    /// [`crate::lift::scan_sp_pr_fill_and_ln`] — see that function's own
+    /// doc comment for why `p:spPr`'s own fill/line state is a JIT scan
+    /// here, never a field threaded down through this enum the way
+    /// `a:xfrm`'s own state is.
     ShapeFill {
         /// The new fill value.
         write: FillWrite,
-        /// The fill-slot-level edit signal.
-        fill_edit: FillEdit,
     },
     /// Edit one shape's own `p:spPr/a:ln` — `write` carries whichever of
     /// `@w`/the nested color this edit sets; `w_touched` says whether
-    /// `@w` itself was touched by this call; `fill_edit` says whether/how
-    /// `a:ln`'s own nested fill child was touched; `ln_ordinal` says
-    /// whether `a:ln` itself was pre-existing or is being freshly
-    /// inserted (see [`LnWrite`]/[`LnFillEdit`]'s own doc comments, and
-    /// [`XfrmEdit::xfrm_ordinal`]'s own doc comment for the identical
-    /// "`Some` = pre-existing at this ordinal, `None` = freshly inserted"
-    /// shape one schema level up).
+    /// `@w` itself was touched by this call. Same "no threaded pre-
+    /// existing-state signal" posture as [`EditKind::ShapeFill`]'s own
+    /// doc comment states — [`crate::emit::emit_sp_pr_ln`] re-derives
+    /// `a:ln`'s own current state itself via
+    /// [`crate::lift::scan_sp_pr_fill_and_ln`].
     ShapeLine {
         /// The new `a:ln` value.
         write: LnWrite,
         /// Whether this edit touched `a:ln`'s own `@w` attribute.
         w_touched: bool,
-        /// The nested-fill-child-level edit signal.
-        fill_edit: LnFillEdit,
-        /// `Some(prior a:ln's own captured ordinal)` when `a:ln` already
-        /// existed on this shape's `p:spPr`; `None` when it is being
-        /// freshly inserted.
-        ln_ordinal: Option<u32>,
     },
 }
 
@@ -1749,117 +1736,108 @@ fn render_solid_fill_bytes(hex: [u8; 6]) -> Vec<u8> {
     out
 }
 
+/// `p:spPr`'s own direct children, exactly as `tree` itself already orders
+/// them — the raw counterpart of [`elem_parts`](crate::lift)'s own
+/// `(attrs, children)` pair, reimplemented locally rather than exposed
+/// from `lift.rs` (this module's own established "every ancestor's own
+/// attributes/child order untouched" posture never needed a `lift.rs`
+/// dependency before; see [`emit_sp_pr_fill`]/[`emit_sp_pr_ln`]'s own doc
+/// comments for why THESE two functions, uniquely in this module, work
+/// directly off raw children instead of the typed/[`emit_children`]
+/// merge). Includes EVERY child node — elements, text (whitespace
+/// included), comments — since a position-preserving verbatim replay
+/// needs all of them, not just elements.
+fn sp_pr_children(tree: &RawTree, sp_pr_node: usize) -> &[usize] {
+    match &tree.node(sp_pr_node).kind {
+        RawKind::Element { children, .. } => children,
+        _ => &[],
+    }
+}
+
 /// `p:spPr`'s own direct fill-choice child ([`EditKind::ShapeFill`]) —
 /// the fill-level counterpart of [`emit_sp_pr`]'s own `a:xfrm` splice, one
 /// `CT_ShapeProperties` slot over (ECMA-376 §20.1.2.2.35's fixed sequence:
 /// `xfrm?, (custGeom|prstGeom)?, EG_FillProperties?, ln?,
 /// EG_EffectProperties?, …` — verified against the schema directly, not
 /// assumed; see [`crate::edit::set_shape_fill_and_reserialize`]'s own doc
-/// comment). `a:xfrm`/`a:ln`, when present, are always reproduced verbatim
-/// on this path — a fill edit never touches either.
+/// comment).
 ///
-/// [`FillEdit::Replaced`]: the fill choice already occupied a real,
-/// schema-valid position among `p:spPr`'s typed children — the generic
-/// [`merged_content`]/[`emit_children`] merge alone reproduces every
-/// sibling (`a:xfrm` before it, `a:ln` after it, any bag content anchored
-/// to either) correctly, exactly the same reasoning [`emit_sp_pr`]'s own
-/// doc comment gives for `a:xfrm`'s own already-existing case.
+/// **Deliberately bypasses `p:spPr`'s own typed/bag partition entirely**
+/// ([`SpPr::unknown`]/[`merged_content`]/[`emit_children`]) — unlike every
+/// other splice in this module. A first version of this function (and this
+/// whole cluster) instead promoted the fill choice/`a:ln` into two more
+/// [`SpPr`] fields, mirroring `a:xfrm`'s own established shape exactly;
+/// that version passed every unit test in this crate but was caught,
+/// before landing, by this crate's own mandatory real-file render
+/// verification step: typing them permanently REMOVES them from
+/// [`SpPr::unknown`] for every part this crate ever lifts (`capture_children`'s
+/// partition is binary, typed XOR bag), silently blinding
+/// `xenon_core::theme::resolve_shape_fill` (an independent, already-shipped
+/// consumer that scans that exact bag, by element name, for rendering) —
+/// not a compile error, a silent loss of already-authored `a:solidFill`/
+/// `a:noFill` fidelity in every render. See
+/// [`crate::lift::scan_sp_pr_fill_and_ln`]'s own doc comment for the full
+/// story and the fix: `p:spPr`'s typed/bag split now stays **exactly**
+/// what `a:xfrm`-only `build_sppr` always produced; this function instead
+/// walks `sp_pr_node`'s own raw children directly
+/// ([`sp_pr_children`]), reproducing every one of them — `a:xfrm`,
+/// geometry, `a:ln`, effects, even interleaved whitespace/comments —
+/// **verbatim, in their own exact original relative position**, except
+/// the ONE slot this call is editing.
 ///
-/// [`FillEdit::Inserted`]: **bypasses the generic merge**, the same
-/// necessity [`emit_sp_pr`]'s own doc comment documents for a freshly
-/// inserted `a:xfrm` (a brand-new, `ordinal: None` typed child cannot be
-/// placed *before* `Anchor::AtStart` bag content through the generic merge
-/// alone) — but unlike `a:xfrm` (always schema-FIRST, so "prepend, then
-/// replay everything else verbatim" is exact), the fill choice sits in the
-/// *middle* of `p:spPr`'s own sequence, with real content that can
-/// legitimately precede it (`a:xfrm`, and whatever of `p:spPr`'s own
-/// unmodeled content — `a:prstGeom`/`a:custGeom` in every realistic case —
-/// is anchored to `a:xfrm` or to `Anchor::AtStart`) and real content that
-/// can legitimately follow it (`a:ln`, and whatever unmodeled content is
-/// anchored *to it*). This function therefore explicitly partitions
-/// `sp_pr.unknown`'s own entries into two groups by their recorded anchor
-/// alone (never by inspecting bag byte content — this module's own
-/// established "bag content is opaque, position-only" posture, unchanged):
-/// `Anchor::AtStart`, or `Anchor::AfterTyped(k)` where `k` equals
-/// `a:xfrm`'s own captured ordinal (when `a:xfrm` exists), join the
-/// "precedes the fill slot" group; everything else joins the "follows it"
-/// group, re-merged against `a:ln` (if present) through one more, nested
-/// [`merged_content`] call so `a:ln`'s own `Anchor::AfterTyped(ln's
-/// ordinal)` content still resolves correctly.
+/// [`crate::lift::scan_sp_pr_fill_and_ln`] locates the existing fill
+/// choice (if any) and `a:ln` (if any) among those same raw children.
+/// Already exists: this walk substitutes `new_fill_bytes` for that one
+/// child's own original span, leaving every other child (`a:ln` included)
+/// exactly where it already was — trivially correct, the same "already
+/// schema-valid position" reasoning [`emit_sp_pr`]'s own doc comment gives
+/// for `a:xfrm`'s already-existing case, just reached by direct position
+/// matching instead of ordinal comparison. Freshly inserted: this walk
+/// splices `new_fill_bytes` in immediately before `a:ln`'s own child (when
+/// `a:ln` exists — ECMA's own fill-before-ln sequencing, exact, since
+/// EVERY other child keeps its own already-correct original position
+/// regardless), or appends it at the very end of `p:spPr`'s own children
+/// otherwise.
 ///
 /// **Known limitation, stated honestly (not silently claimed correct,
 /// matching this module's own established posture for run-color's
-/// `a:effectLst` gap):** when `p:spPr` carries unmodeled content that
-/// schema-follows the fill slot (`a:effectLst`/`a:effectDag`/`a:scene3d`/
-/// `a:sp3d`/`a:extLst`) but has **no typed sibling of its own between it
-/// and whatever precedes the fill slot** (i.e. `a:ln` is *also* absent),
-/// that content shares the exact same anchor as genuinely-preceding
-/// content (`a:prstGeom`) and this function cannot tell the two apart from
-/// the anchor alone — it lands in the "precedes" group, i.e. *before* the
-/// freshly-inserted fill, which is schema-backwards. Out of scope to close
-/// in this slice (closing it fully would mean typing `a:prstGeom`/
-/// `a:custGeom` and every `EG_EffectProperties` alternative too, well
-/// beyond this cluster's own fill/line scope); every test this function
-/// ships avoids exercising that specific combination.
-fn emit_sp_pr_fill(
-    tree: &RawTree,
-    sp_pr: &SpPr,
-    write: FillWrite,
-    fill_edit: FillEdit,
-) -> Option<Vec<u8>> {
+/// `a:effectLst` gap):** when the fill choice is being freshly inserted,
+/// `a:ln` is ALSO absent, and `p:spPr` nonetheless carries unmodeled
+/// content that schema-FOLLOWS the fill slot (`a:effectLst`/`a:effectDag`/
+/// `a:scene3d`/`a:sp3d`/`a:extLst`), that content has no `a:ln` marker for
+/// this function to splice ahead of, so appending at the very end places
+/// the fresh fill BEFORE it (correct) but also before nothing else stands
+/// in the way — wait, more precisely: appending at the end is only WRONG
+/// when such trailing content exists, since the fresh fill would then land
+/// AFTER it, schema-backwards. Out of scope to close in this slice
+/// (closing it fully would mean this function also recognizing
+/// `a:prstGeom`/`a:custGeom`/every `EG_EffectProperties` alternative by
+/// name, well beyond this cluster's own fill/line scope); every test this
+/// function ships avoids exercising that specific combination.
+fn emit_sp_pr_fill(tree: &RawTree, sp_pr_node: usize, write: FillWrite) -> Option<Vec<u8>> {
+    let (existing_fill, existing_ln) = crate::lift::scan_sp_pr_fill_and_ln(tree, sp_pr_node);
     let new_fill_bytes = render_fill_bytes(write);
-    let content = match fill_edit {
-        FillEdit::Replaced { ordinal } => {
-            let mut items: Vec<RawTypedChild> = Vec::with_capacity(3);
-            if let Some(xfrm) = &sp_pr.xfrm {
-                items.push(raw_typed(tree, xfrm.at));
-            }
-            items.push(RawTypedChild {
-                ordinal: Some(ordinal),
-                bytes: new_fill_bytes,
-            });
-            if let Some(ln) = &sp_pr.ln {
-                items.push(raw_typed(tree, ln.at));
-            }
-            items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
-            merged_content(&items, &sp_pr.unknown)
-        }
-        FillEdit::Inserted => {
-            let boundary = sp_pr.xfrm.as_ref().map(|x| x.at.ordinal);
-            let mut before = Vec::new();
-            let mut after_bag = UnknownBag::new();
-            for entry in sp_pr.unknown.entries() {
-                let precedes = match entry.anchor {
-                    Anchor::AtStart => true,
-                    Anchor::AfterTyped(k) => boundary == Some(k),
-                    Anchor::AtEnd => false,
-                };
-                if precedes {
-                    before.extend_from_slice(&entry.bytes);
-                } else {
-                    after_bag.push(entry.anchor, entry.bytes.clone());
-                }
-            }
-            let mut out = Vec::with_capacity(new_fill_bytes.len() + before.len() + 64);
-            if let Some(xfrm) = &sp_pr.xfrm {
-                out.extend_from_slice(&raw_bytes(tree, xfrm.at.node));
-            }
-            out.extend_from_slice(&before);
+    let replace_node = existing_fill.as_ref().map(|f| f.at.node);
+    let insert_before_node = existing_ln.as_ref().map(|l| l.at.node);
+
+    let mut out = Vec::with_capacity(new_fill_bytes.len() + 128);
+    let mut placed = false;
+    for &child in sp_pr_children(tree, sp_pr_node) {
+        if Some(child) == replace_node {
             out.extend_from_slice(&new_fill_bytes);
-            match &sp_pr.ln {
-                Some(ln) => {
-                    let items = [RawTypedChild {
-                        ordinal: Some(ln.at.ordinal),
-                        bytes: raw_bytes(tree, ln.at.node),
-                    }];
-                    out.extend_from_slice(&merged_content(&items, &after_bag));
-                }
-                None => out.extend_from_slice(&merged_content(&[], &after_bag)),
-            }
-            out
+            placed = true;
+            continue;
         }
-    };
-    Some(wrap_element(tree, sp_pr.at.node, &content))
+        if !placed && replace_node.is_none() && Some(child) == insert_before_node {
+            out.extend_from_slice(&new_fill_bytes);
+            placed = true;
+        }
+        out.extend_from_slice(&raw_bytes(tree, child));
+    }
+    if !placed {
+        out.extend_from_slice(&new_fill_bytes);
+    }
+    Some(wrap_element(tree, sp_pr_node, &out))
 }
 
 // -------------------------------------------------------- shape-line splice
@@ -1904,8 +1882,9 @@ fn build_ln_start_tag(tree: &RawTree, elem_node: usize, w_emu: i64) -> Vec<u8> {
     out
 }
 
-/// An already-existing `a:ln` ([`EditKind::ShapeLine`] with
-/// `ln_ordinal: Some(_)`) — mirrors [`emit_run_props`]'s own shape one
+/// An already-existing `a:ln` ([`crate::lift::scan_sp_pr_fill_and_ln`]'s
+/// own second return value is `Some`, per [`emit_sp_pr_ln`]'s own call
+/// site) — mirrors [`emit_run_props`]'s own shape one
 /// level down: content (the nested fill child, [`LnFillEdit`]'s own three
 /// cases) and the start tag (around `@w`, only rebuilt when `w_touched`)
 /// are each independently rebuilt-or-reused-verbatim.
@@ -1963,13 +1942,14 @@ fn emit_ln(
     }
 }
 
-/// A brand-new `a:ln`, synthesized from scratch ([`EditKind::ShapeLine`]
-/// with `ln_ordinal: None`) — [`emit_sp_pr_ln`]'s own fresh-insert
-/// counterpart of [`emit_ln`]'s "already existed" rebuild, reached only
-/// after that function's own caller has already replayed every one of
-/// `p:spPr`'s OTHER content verbatim (see [`emit_sp_pr_ln`]'s own doc
-/// comment for why appending at the very end is exact — no
-/// [`emit_sp_pr_fill`]-style split needed here).
+/// A brand-new `a:ln`, synthesized from scratch
+/// ([`crate::lift::scan_sp_pr_fill_and_ln`]'s own second return value is
+/// `None`, per [`emit_sp_pr_ln`]'s own call site) — [`emit_sp_pr_ln`]'s
+/// own fresh-insert counterpart of [`emit_ln`]'s "already existed"
+/// rebuild, reached only after that function's own caller has already
+/// replayed every one of `p:spPr`'s OTHER children verbatim, in their own
+/// original relative position (see [`emit_sp_pr_ln`]'s own doc comment for
+/// why appending at the very end is exact).
 ///
 /// `w`, when [`w_touched`](LnFillEdit), is written explicitly (`@w="..."`);
 /// a caller inserting a fresh `a:ln` with `width_emu: None` (only setting
@@ -2016,75 +1996,83 @@ fn emit_fresh_ln(write: LnWrite, w_touched: bool, fill_edit: LnFillEdit) -> Opti
 /// `CT_ShapeProperties` slot this crate's write primitives reach (ECMA's
 /// own sequence: `xfrm?, geometry?, fill?, ln?, effects?, …` — `a:ln` is
 /// this crate's own last typed `p:spPr` slot, though not ECMA's own last
-/// possible child; see this function's own `None` branch for what that
-/// means for a fresh insert).
+/// possible child; see this function's own doc comment below for what
+/// that means for a fresh insert). **Bypasses `p:spPr`'s own typed/bag
+/// partition entirely**, walking [`sp_pr_children`] directly, for the
+/// identical reason [`emit_sp_pr_fill`]'s own doc comment gives in full —
+/// this function's own short version: typing `a:ln` permanently on
+/// [`SpPr`] would silently blind `xenon_core::theme`'s own already-shipped
+/// direct-stroke-color/-width/-style resolvers, which scan
+/// [`SpPr::unknown`] for it independently of this crate's write
+/// primitives.
 ///
-/// `Some(ordinal)`: `a:ln` already existed — [`emit_ln`] rebuilds it in
-/// place, and the generic [`merged_content`]/[`emit_children`] merge alone
-/// reproduces every sibling correctly, exactly [`emit_sp_pr`]'s own
-/// reasoning for `a:xfrm`'s already-existing case.
-///
-/// `None`: `a:ln` is being freshly inserted. Unlike [`emit_sp_pr_fill`]'s
-/// own fresh-insert case, **no explicit before/after bag split is
-/// needed**: `a:xfrm`/`p:spPr`'s own fill slot (this crate's other two
-/// typed `p:spPr` children) and `p:spPr`'s own remaining bag content are
-/// simply replayed through the ordinary generic merge first, in full, and
-/// the freshly-synthesized `a:ln` bytes ([`emit_fresh_ln`]) are appended
-/// immediately after.
+/// [`crate::lift::scan_sp_pr_fill_and_ln`]'s own second return value says
+/// whether `a:ln` already exists (and, if so, its own current `w_emu`/
+/// nested-fill state, needed to build [`LnFillEdit`] correctly — see the
+/// call site in [`emit_shape`]) — [`emit_ln`] rebuilds it in place
+/// unchanged; [`emit_fresh_ln`] synthesizes a brand-new one when it does
+/// not. Either way, the resulting bytes replace `a:ln`'s own original span
+/// (already-existing case) or are appended once, verbatim, at the very
+/// end of `p:spPr`'s own children (fresh-insert case) — every other
+/// child, [`sp_pr_children`]'s own full raw list, is otherwise reproduced
+/// exactly in its own original relative position, precisely mirroring
+/// [`emit_sp_pr_fill`]'s own walk one slot over.
 ///
 /// **Known limitation, stated honestly (the same class of gap
-/// [`emit_sp_pr_fill`]'s own doc comment already flags, one schema slot
-/// over):** ECMA's own sequence does not end at `a:ln` —
-/// `EG_EffectProperties`/`a:scene3d`/`a:sp3d`/`a:extLst` schema-follow it.
-/// Any such unmodeled content already present on `p:spPr` is, by
-/// construction, part of "`p:spPr`'s own remaining bag content" replayed
-/// BEFORE the freshly-appended `a:ln` by this straightforward approach —
-/// schema-backwards, since it should render AFTER `a:ln`. Out of scope to
+/// [`emit_sp_pr_fill`]'s own doc comment already flags):** ECMA's own
+/// sequence does not end at `a:ln` — `EG_EffectProperties`/`a:scene3d`/
+/// `a:sp3d`/`a:extLst` schema-follow it. When `a:ln` is being freshly
+/// inserted and any such unmodeled content is ALSO already present on
+/// `p:spPr`, appending the fresh `a:ln` at the very end places it AFTER
+/// that content instead of before — schema-backwards. Out of scope to
 /// close in this slice for the identical reason
 /// [`emit_sp_pr_fill`]'s own doc comment already gives; every test this
 /// function ships avoids exercising that specific combination.
 fn emit_sp_pr_ln(
     tree: &RawTree,
-    sp_pr: &SpPr,
+    sp_pr_node: usize,
     write: LnWrite,
     w_touched: bool,
-    fill_edit: LnFillEdit,
-    ln_ordinal: Option<u32>,
 ) -> Option<Vec<u8>> {
-    let content = match ln_ordinal {
-        Some(ordinal) => {
-            let ln = sp_pr.ln.as_ref()?;
-            let ln_bytes = emit_ln(tree, ln, write, w_touched, fill_edit)?;
-            let mut items: Vec<RawTypedChild> = Vec::with_capacity(3);
-            if let Some(xfrm) = &sp_pr.xfrm {
-                items.push(raw_typed(tree, xfrm.at));
-            }
-            if let Some(fill) = &sp_pr.fill {
-                items.push(raw_typed(tree, fill.at));
-            }
-            items.push(RawTypedChild {
-                ordinal: Some(ordinal),
-                bytes: ln_bytes,
-            });
-            items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
-            merged_content(&items, &sp_pr.unknown)
+    let (_, existing_ln) = crate::lift::scan_sp_pr_fill_and_ln(tree, sp_pr_node);
+    let ln_bytes = match &existing_ln {
+        Some(ln) => {
+            let fill_edit = match write.rgb_hex {
+                None => LnFillEdit::Untouched,
+                Some(_) => match &ln.fill {
+                    None => LnFillEdit::Inserted,
+                    Some(f) => LnFillEdit::Replaced {
+                        ordinal: f.at.ordinal,
+                    },
+                },
+            };
+            emit_ln(tree, ln, write, w_touched, fill_edit)?
         }
         None => {
-            let ln_bytes = emit_fresh_ln(write, w_touched, fill_edit)?;
-            let mut items: Vec<RawTypedChild> = Vec::with_capacity(2);
-            if let Some(xfrm) = &sp_pr.xfrm {
-                items.push(raw_typed(tree, xfrm.at));
-            }
-            if let Some(fill) = &sp_pr.fill {
-                items.push(raw_typed(tree, fill.at));
-            }
-            items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
-            let mut out = merged_content(&items, &sp_pr.unknown);
-            out.extend_from_slice(&ln_bytes);
-            out
+            let fill_edit = if write.rgb_hex.is_some() {
+                LnFillEdit::Inserted
+            } else {
+                LnFillEdit::Untouched
+            };
+            emit_fresh_ln(write, w_touched, fill_edit)?
         }
     };
-    Some(wrap_element(tree, sp_pr.at.node, &content))
+
+    let replace_node = existing_ln.as_ref().map(|l| l.at.node);
+    let mut out = Vec::with_capacity(ln_bytes.len() + 128);
+    let mut placed = false;
+    for &child in sp_pr_children(tree, sp_pr_node) {
+        if Some(child) == replace_node {
+            out.extend_from_slice(&ln_bytes);
+            placed = true;
+            continue;
+        }
+        out.extend_from_slice(&raw_bytes(tree, child));
+    }
+    if !placed {
+        out.extend_from_slice(&ln_bytes);
+    }
+    Some(wrap_element(tree, sp_pr_node, &out))
 }
 
 /// `p:spPr` verbatim (if present) plus `p:txBody` recursed via
@@ -2176,9 +2164,9 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
                 &merged_content(&items, &shape.unknown),
             ))
         }
-        EditKind::ShapeFill { write, fill_edit } => {
+        EditKind::ShapeFill { write } => {
             let sp_pr = shape.sp_pr.as_ref()?;
-            let sp_pr_bytes = emit_sp_pr_fill(tree, sp_pr, write, fill_edit)?;
+            let sp_pr_bytes = emit_sp_pr_fill(tree, sp_pr.at.node, write)?;
             let mut items = vec![RawTypedChild {
                 ordinal: Some(sp_pr.at.ordinal),
                 bytes: sp_pr_bytes,
@@ -2192,14 +2180,9 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
                 &merged_content(&items, &shape.unknown),
             ))
         }
-        EditKind::ShapeLine {
-            write,
-            w_touched,
-            fill_edit,
-            ln_ordinal,
-        } => {
+        EditKind::ShapeLine { write, w_touched } => {
             let sp_pr = shape.sp_pr.as_ref()?;
-            let sp_pr_bytes = emit_sp_pr_ln(tree, sp_pr, write, w_touched, fill_edit, ln_ordinal)?;
+            let sp_pr_bytes = emit_sp_pr_ln(tree, sp_pr.at.node, write, w_touched)?;
             let mut items = vec![RawTypedChild {
                 ordinal: Some(sp_pr.at.ordinal),
                 bytes: sp_pr_bytes,
