@@ -19,7 +19,8 @@
 //! children and `a:bodyPr`'s autofit child. A typed [`ColorSpec`]/
 //! [`FontFace`] joined next: `a:rPr`'s `a:solidFill`/`a:highlight`
 //! ([`ColorSpec`]), `a:latin`/`a:ea`/`a:cs` ([`FontFace`]), and
-//! `a:hlinkClick@r:id` (mined copy), plus `a:pPr`'s `a:buClr`
+//! `a:hlinkClick` ([`HlinkClick`], originally a mined `@r:id`-only copy,
+//! later promoted to a full typed child), plus `a:pPr`'s `a:buClr`
 //! ([`ColorSpec`]) — closing SPEC-01's `a:rPr`/`a:pPr` tables in full.
 //! Every typed element carries its own [`UnknownBag`] (unmodeled
 //! children, recorded anchors, byte-verbatim) and its unmodeled
@@ -28,9 +29,12 @@
 //! own table declares this row unmodeled — an "A" grid state, not a gap),
 //! `p:cxnSp`, foreign-namespace elements, … — stays in its parent's bag,
 //! byte-verbatim; fields the model still wants from those regions
-//! (`cnvpr_id`, `name`, `p:ph`, `r:embed`, `a:hlinkClick@r:id`) are
+//! (`cnvpr_id`, `name`, `p:ph`, `r:embed`) are
 //! **mined copies**: read out for the model, never a serialization source
-//! (the bag bytes are; no v0.1 op rewrites them).
+//! (the bag bytes are; no v0.1 op rewrites them) — `a:hlinkClick@r:id` was
+//! also mined-copy-only originally, then promoted to a full typed child
+//! ([`HlinkClick`]) once a write primitive needed to reposition it, not
+//! merely read it.
 //!
 //! Absent-vs-empty decisions of record (SPEC-01 §18): `xfrm: None` =
 //! inherit/degenerate rule, never a zero transform; `ph: None` = not a
@@ -789,6 +793,50 @@ pub struct FontFace {
     pub at: ChildRef,
 }
 
+/// `a:rPr/a:hlinkClick` (SPEC-01 `a:rPr` table's hyperlink row, ECMA
+/// `CT_Hyperlink`), promoted from a mined-`@r:id`-only copy to a real
+/// typed, positioned child (as of the slice that added
+/// [`crate::edit::set_run_hyperlink_and_reserialize`]) — the write
+/// primitive needs a [`ChildRef`] to know where among `a:rPr`'s own typed
+/// children a replaced/freshly-inserted `a:hlinkClick` belongs, the exact
+/// same requirement [`ColorSpec`]'s own doc comment already establishes
+/// for `a:solidFill`/`a:highlight`. A childless leaf with a required
+/// `@r:id`, the same shape [`FontFace`]'s own doc comment states for
+/// `@typeface` — [`crate::lift::hlink_click_fields`]'s own trial requires
+/// BOTH: `@r:id` is itself OPTIONAL on ECMA's own `CT_Hyperlink` (an
+/// action-only hyperlink, e.g. `action="ppaction://hlinksldjump"`, carries
+/// no relationship at all), and `CT_Hyperlink` additionally allows two
+/// optional children (`a:snd`, `a:extLst`) this crate does not model — an
+/// `a:hlinkClick` missing `@r:id`, or carrying either child, fails the
+/// trial and stays raw in [`RunProps::unknown`] instead, same "preserve
+/// authored value beats a lossy guess" posture every other typed leaf
+/// here follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlinkClick {
+    /// `@r:id`, verbatim — a relationship id, resolved via the rel graph
+    /// against the OWNING PART's own `.rels` file, never interpreted here
+    /// (RT class V, same posture [`Picture::image_rel`]'s own doc comment
+    /// already takes for its own mined relationship id).
+    pub r_id: String,
+    /// Unmodeled attributes (`@invalidUrl`, `@action`, `@tgtFrame`,
+    /// `@tooltip`, `@history`, `@highlightClick`, `@endSnd`), recorded
+    /// order. **Not** reproduced by
+    /// [`crate::edit::set_run_hyperlink_and_reserialize`]'s own Insert/
+    /// Replace path — that primitive always writes a fresh `a:hlinkClick`
+    /// carrying `@r:id` alone (a stated, wholesale-replace limitation, the
+    /// same posture [`crate::edit::SlideBackgroundEdit`]'s own doc comment
+    /// already takes for `p:bg`'s own wholesale content replacement) —
+    /// this field still exists for READ-side fidelity (a caller inspecting
+    /// an untouched, mined [`RunProps::hlink_click`] can see what else was
+    /// authored) and because an UNTOUCHED `a:hlinkClick` still round-trips
+    /// its own complete original bytes verbatim regardless (via its own
+    /// captured [`ChildRef`], never reconstructed from these fields at
+    /// all).
+    pub unknown_attrs: Vec<RawAttr>,
+    /// Provenance.
+    pub at: ChildRef,
+}
+
 /// `a:rPr` (SPEC-01 §16 attribute-lift table), the subset of attributes
 /// this run's own scope covers: scalar attributes only. Every field is
 /// `Option` even where the table's own "Default" column names a fixed
@@ -809,16 +857,14 @@ pub struct FontFace {
 /// judgement call, not asserted as the only possible one.
 ///
 /// `a:latin`/`a:ea`/`a:cs@typeface` ([`FontFace`]), `a:solidFill`/
-/// `a:highlight` ([`ColorSpec`]), and `a:hlinkClick@r:id` (the table's
-/// remaining four rows) are typed **as of this slice**, closing out
-/// SPEC-01's `a:rPr` table in full: the first two needed a typed
-/// `FontFace`/`ColorSpec` representation this crate now has (see those
-/// types' own doc comments); `hlinkClick`'s `@r:id` is a mined copy (RT
-/// class V, same posture [`crate::tree::Picture::image_rel`] already
-/// takes for its own relationship id) — the `a:hlinkClick` element itself
-/// stays in [`RunProps::unknown`] wholesale, only its `@r:id` is mined
-/// out. Full resolution of a resolved hyperlink target is the rel graph's
-/// job, never this crate's.
+/// `a:highlight` ([`ColorSpec`]), and `a:hlinkClick` ([`HlinkClick`], the
+/// table's remaining four rows) are typed, closing out SPEC-01's `a:rPr`
+/// table in full: all three needed a typed representation this crate now
+/// has (see those types' own doc comments) — `hlinkClick` originally
+/// landed as a mined-`@r:id`-only copy, then was promoted to a full
+/// [`HlinkClick`] child ([`HlinkClick`]'s own doc comment states exactly
+/// why/when). Full resolution of a resolved hyperlink target is the rel
+/// graph's job, never this crate's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunProps {
     /// `@sz` in centipoints (hundredths of a point).
@@ -852,17 +898,17 @@ pub struct RunProps {
     pub color: Option<ColorSpec>,
     /// `a:highlight`.
     pub highlight: Option<ColorSpec>,
-    /// `a:hlinkClick@r:id`, verbatim; mined copy (RT class V) — the
-    /// `a:hlinkClick` element itself is not otherwise decomposed and stays
-    /// in [`RunProps::unknown`].
-    pub hlink_rel: Option<String>,
+    /// `a:hlinkClick`, typed — see [`HlinkClick`]'s own doc comment for
+    /// exactly which authored shapes lift into this field vs. stay raw in
+    /// [`RunProps::unknown`] instead.
+    pub hlink_click: Option<HlinkClick>,
     /// Unmodeled attributes, recorded order.
     pub unknown_attrs: Vec<RawAttr>,
     /// Unmodeled children (`a:ln`, the non-solid fill choices, `a:effectLst`/
-    /// `a:effectDag`, `a:uLnTx`/`a:uLn`, `a:uFillTx`/`a:uFill`, `a:sym`,
-    /// `a:hlinkClick` (its `@r:id` mined into [`RunProps::hlink_rel`] but
-    /// the element itself preserved here), `a:hlinkMouseOver`, `a:extLst`,
-    /// …), anchored.
+    /// `a:effectDag`, `a:uLnTx`/`a:uLn`, `a:uFillTx`/`a:uFill`, `a:sym`, an
+    /// `a:hlinkClick` that failed [`HlinkClick`]'s own trial (missing
+    /// `@r:id`, or carrying `a:snd`/`a:extLst`), `a:hlinkMouseOver`,
+    /// `a:extLst`, …), anchored.
     pub unknown: UnknownBag,
     /// Provenance.
     pub at: ChildRef,
@@ -901,6 +947,33 @@ impl RunProps {
         let at = self.color.as_ref().map_or(self.at, |c| c.at);
         self.color = Some(ColorSpec {
             value: ColorValue::Srgb(hex),
+            at,
+        });
+    }
+
+    /// Sets this run's `a:hlinkClick@r:id` to `r_id` — the hyperlink
+    /// counterpart of [`RunProps::set_solid_fill_rgb`] one field over
+    /// (identical "reuse prior [`ChildRef`], only the addressed value
+    /// changes" posture — see that method's own doc comment for the full
+    /// reasoning, which applies here unchanged). `r_id` is a bare
+    /// relationship id string (e.g. `"rId7"`); this method neither mints
+    /// nor validates it — [`crate::edit::set_run_hyperlink_and_reserialize`]
+    /// owns minting a fresh, collision-free id against the target part's
+    /// own `.rels` file before ever calling this method, a concern this
+    /// crate's read/mutate-only [`crate::tree`] module has no business
+    /// owning (relationship ids are minted and resolved entirely against
+    /// `.rels` XML / the rel graph, never interpreted here — the same
+    /// "mined copy… never interpreted here" posture [`HlinkClick::r_id`]'s
+    /// own doc comment already takes for the READ side). Always starts a
+    /// fresh [`HlinkClick::unknown_attrs`] (`vec![]`) even when replacing
+    /// an already-authored one — [`HlinkClick::unknown_attrs`]'s own doc
+    /// comment states why the write side never attempts to carry those
+    /// forward.
+    pub fn set_hlink_click(&mut self, r_id: String) {
+        let at = self.hlink_click.as_ref().map_or(self.at, |h| h.at);
+        self.hlink_click = Some(HlinkClick {
+            r_id,
+            unknown_attrs: Vec::new(),
             at,
         });
     }

@@ -7595,8 +7595,9 @@ fn add_title_creates_a_fresh_placeholder_with_no_xfrm_when_slide_has_none() {
     // p:ph) -- proves the new title lands AFTER them, untouched.
     let original = tiny_pkg_with_slide_layout(SLIDE1_XML, TITLE_SLIDE_LAYOUT_XML);
 
-    let (edited, shape_id) = add_title_and_reserialize(&original, SLIDE_PART, "Hello Title".to_string())
-        .expect("layout has a title placeholder; slide has none yet -- must succeed");
+    let (edited, shape_id) =
+        add_title_and_reserialize(&original, SLIDE_PART, "Hello Title".to_string())
+            .expect("layout has a title placeholder; slide has none yet -- must succeed");
 
     assert_eq!(
         shape_id,
@@ -7668,8 +7669,9 @@ fn add_title_fills_an_existing_empty_title_in_place_not_a_duplicate() {
     let original = tiny_pkg_with_slide_layout(SLIDE_WITH_EMPTY_TITLE_XML, TITLE_SLIDE_LAYOUT_XML);
     let existing_id = ObjectId::derive_shape(SLIDE_PART, 2);
 
-    let (edited, shape_id) = add_title_and_reserialize(&original, SLIDE_PART, "New Title".to_string())
-        .expect("must succeed");
+    let (edited, shape_id) =
+        add_title_and_reserialize(&original, SLIDE_PART, "New Title".to_string())
+            .expect("must succeed");
 
     assert_eq!(
         shape_id, existing_id,
@@ -7702,8 +7704,9 @@ fn add_title_replaces_existing_title_text_rather_than_appending_a_second_run() {
     let original = tiny_pkg_with_slide_layout(SLIDE_WITH_TEXT_TITLE_XML, TITLE_SLIDE_LAYOUT_XML);
     let existing_id = ObjectId::derive_shape(SLIDE_PART, 2);
 
-    let (edited, shape_id) = add_title_and_reserialize(&original, SLIDE_PART, "New Title".to_string())
-        .expect("must succeed");
+    let (edited, shape_id) =
+        add_title_and_reserialize(&original, SLIDE_PART, "New Title".to_string())
+            .expect("must succeed");
     assert_eq!(shape_id, existing_id);
 
     let lifted = lift_edited(&edited, SLIDE_PART);
@@ -7718,7 +7721,11 @@ fn add_title_replaces_existing_title_text_rather_than_appending_a_second_run() {
         1,
         "must still be exactly one paragraph -- the old one replaced, not a second appended"
     );
-    let text: String = body.paragraphs[0].runs.iter().map(|r| r.text.as_str()).collect();
+    let text: String = body.paragraphs[0]
+        .runs
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect();
     assert_eq!(
         text, "New Title",
         "the old \"Old Title\" text must be completely gone, not merely appended to"
@@ -8361,15 +8368,23 @@ fn set_hlink_click_inserts_fresh_when_none_before() {
     let mut props = bare_run_props(0);
     assert!(props.hlink_click.is_none());
     props.set_hlink_click("rId7".to_string());
-    let h = props.hlink_click.expect("hlink_click must be Some after set_hlink_click");
+    let h = props
+        .hlink_click
+        .expect("hlink_click must be Some after set_hlink_click");
     assert_eq!(h.r_id, "rId7");
-    assert_eq!(h.at, props.at, "a freshly-inserted hlink reuses the rPr's own ChildRef as filler");
+    assert_eq!(
+        h.at, props.at,
+        "a freshly-inserted hlink reuses the rPr's own ChildRef as filler"
+    );
 }
 
 #[test]
 fn set_hlink_click_replaces_existing_preserving_its_captured_position() {
     let mut props = bare_run_props(0);
-    let original_at = ChildRef { ordinal: 3, node: 99 };
+    let original_at = ChildRef {
+        ordinal: 3,
+        node: 99,
+    };
     props.hlink_click = Some(HlinkClick {
         r_id: "rId1".to_string(),
         unknown_attrs: Vec::new(),
@@ -8488,8 +8503,13 @@ fn round_trip_hyperlink_insert_creates_rels_file_when_none_existed() {
     .expect("insert against a part with no prior .rels file must succeed");
 
     let props = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
-    let h = props.hlink_click.expect("run must now have a typed hlink_click");
-    assert_eq!(h.r_id, "rId1", "first-ever mint against an empty/absent .rels file is rId1");
+    let h = props
+        .hlink_click
+        .expect("run must now have a typed hlink_click");
+    assert_eq!(
+        h.r_id, "rId1",
+        "first-ever mint against an empty/absent .rels file is rId1"
+    );
 
     let package = Package::open(&edited, &OpcLimits::default(), &XmlLimits::default())
         .expect("edited bytes must open");
@@ -8517,19 +8537,28 @@ fn round_trip_hyperlink_insert_appends_to_existing_rels_file_preserving_prior_ro
     .expect("insert against a part with an existing, unrelated .rels file must succeed");
 
     let props = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
-    let h = props.hlink_click.expect("run must now have a typed hlink_click");
-    assert_eq!(h.r_id, "rId3", "rId1/rId2 already taken -- fresh mint must be rId3");
+    let h = props
+        .hlink_click
+        .expect("run must now have a typed hlink_click");
+    assert_eq!(
+        h.r_id, "rId3",
+        "rId1/rId2 already taken -- fresh mint must be rId3"
+    );
 
     let package = Package::open(&edited, &OpcLimits::default(), &XmlLimits::default())
         .expect("edited bytes must open");
     let graph = package.rel_graph();
     assert_eq!(
-        graph.edge(SLIDE_PART, "rId1").map(|e| e.target_raw.as_str()),
+        graph
+            .edge(SLIDE_PART, "rId1")
+            .map(|e| e.target_raw.as_str()),
         Some("https://example.com/unrelated"),
         "the pre-existing, unrelated relationship must survive untouched"
     );
     assert_eq!(
-        graph.edge(SLIDE_PART, "rId2").map(|e| e.target_raw.as_str()),
+        graph
+            .edge(SLIDE_PART, "rId2")
+            .map(|e| e.target_raw.as_str()),
         Some("https://example.com/original"),
         "shape 2's own pre-existing hyperlink relationship must survive untouched"
     );
@@ -8556,8 +8585,13 @@ fn round_trip_hyperlink_replace_mints_fresh_id_and_prunes_old_relationship() {
     .expect("replace must succeed");
 
     let props = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
-    let h = props.hlink_click.expect("run must still have a typed hlink_click");
-    assert_eq!(h.r_id, "rId3", "replace always mints a fresh id, never reuses rId2");
+    let h = props
+        .hlink_click
+        .expect("run must still have a typed hlink_click");
+    assert_eq!(
+        h.r_id, "rId3",
+        "replace always mints a fresh id, never reuses rId2"
+    );
 
     let package = Package::open(&edited, &OpcLimits::default(), &XmlLimits::default())
         .expect("edited bytes must open");
@@ -8567,9 +8601,11 @@ fn round_trip_hyperlink_replace_mints_fresh_id_and_prunes_old_relationship() {
         "the prior relationship rId2 pointed at must be pruned on replace"
     );
     assert_eq!(
-        graph.edge(SLIDE_PART, "rId1").map(|e| e.target_raw.as_str()),
-        Some("../slideLayouts/slideLayout1.xml"),
-        "the unrelated slideLayout relationship must survive untouched"
+        graph
+            .edge(SLIDE_PART, "rId1")
+            .map(|e| e.target_raw.as_str()),
+        Some("https://example.com/unrelated"),
+        "the unrelated relationship must survive untouched"
     );
     let new_edge = graph.edge(SLIDE_PART, "rId3").expect("rId3 must resolve");
     assert_eq!(new_edge.mode, RelMode::External);
@@ -8600,9 +8636,11 @@ fn round_trip_hyperlink_remove_clears_element_and_prunes_relationship() {
         "the now-unreferenced relationship rId2 must be pruned"
     );
     assert_eq!(
-        graph.edge(SLIDE_PART, "rId1").map(|e| e.target_raw.as_str()),
-        Some("../slideLayouts/slideLayout1.xml"),
-        "the unrelated slideLayout relationship must survive untouched"
+        graph
+            .edge(SLIDE_PART, "rId1")
+            .map(|e| e.target_raw.as_str()),
+        Some("https://example.com/unrelated"),
+        "the unrelated relationship must survive untouched"
     );
 
     assert_only_named_parts_changed(&original, &edited, &[SLIDE_PART, SLIDE_RELS_PART]);
@@ -8625,7 +8663,11 @@ fn round_trip_hyperlink_edit_preserves_the_parts_own_xml_declaration_byte_for_by
 
     let package = Package::open(&edited, &OpcLimits::default(), &XmlLimits::default())
         .expect("edited bytes must open");
-    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes().to_vec();
+    let edited_part_bytes = package
+        .part(SLIDE_PART)
+        .expect("part present")
+        .bytes()
+        .to_vec();
     let original_declaration = SLIDE_HLINK_XML
         .split(|&b| b == b'\n')
         .next()
@@ -8696,7 +8738,10 @@ fn set_run_hyperlink_and_reserialize_rejects_unsupported_existing_hyperlink_on_i
         Some("https://example.com/should-not-write".to_string()),
     )
     .expect_err("an action-only a:hlinkClick with no @r:id must not be silently duplicated");
-    assert!(matches!(err, EditError::UnsupportedExistingHyperlink { .. }));
+    assert!(matches!(
+        err,
+        EditError::UnsupportedExistingHyperlink { .. }
+    ));
 }
 
 #[test]
@@ -8709,7 +8754,10 @@ fn set_run_hyperlink_and_reserialize_rejects_unsupported_existing_hyperlink_on_r
             "removal must not silently report NoHyperlinkChangeRequested when an unsupported \
              a:hlinkClick genuinely is present",
         );
-    assert!(matches!(err, EditError::UnsupportedExistingHyperlink { .. }));
+    assert!(matches!(
+        err,
+        EditError::UnsupportedExistingHyperlink { .. }
+    ));
 }
 
 #[test]
