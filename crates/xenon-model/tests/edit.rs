@@ -10,14 +10,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use xenon_model::edit::{
-    add_shape_and_reserialize, delete_paragraph_and_reserialize, delete_shape_and_reserialize,
-    duplicate_shape_and_reserialize, group_shapes_and_reserialize,
+    add_shape_and_reserialize, add_title_and_reserialize, delete_paragraph_and_reserialize,
+    delete_shape_and_reserialize, duplicate_shape_and_reserialize, group_shapes_and_reserialize,
     insert_paragraph_and_reserialize, reorder_shape_z_order_and_reserialize,
-    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
-    set_shape_fill_and_reserialize, set_shape_line_and_reserialize,
+    set_paragraph_alignment_and_reserialize, set_run_color_and_reserialize,
+    set_run_style_and_reserialize, set_run_text_and_reserialize, set_shape_fill_and_reserialize,
+    set_shape_line_and_reserialize, set_shape_shadow_and_reserialize,
     set_shape_transform_and_reserialize, set_slide_background_and_reserialize,
     ungroup_shapes_and_reserialize, EditError, NewShapeKind, NewShapeSpec, RunStyleEdit,
-    ShapeFillEdit, ShapeLineEdit, ShapeTransformEdit, SlideBackgroundEdit, ZOrderMove,
+    ShapeFillEdit, ShapeLineEdit, ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit,
+    ZOrderMove,
 };
 use xenon_model::index::ModelIndex;
 use xenon_model::lift::lift_part;
@@ -25,12 +27,23 @@ use xenon_model::loss::detect_losses;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{
-    ChildRef, ColorSpec, ColorValue, FillChoiceKind, GroupShape, LiftedPart, RunProps, Shape,
-    ShapeNode, UnderlineKind, UnknownBag, Xfrm,
+    AlignKind, ChildRef, ColorSpec, ColorValue, FillChoiceKind, GroupShape, LiftedPart, ParaProps,
+    RunProps, Shape, ShapeNode, UnderlineKind, UnknownBag, Xfrm,
 };
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
+// Separate use block (own cluster, own line) -- avoids editing the existing,
+// actively shared import blocks above while several other clusters extend
+// this same test file concurrently.
+use xenon_model::edit::{set_paragraph_bullet_and_reserialize, ParagraphBulletEdit};
+use xenon_model::tree::BulletKind;
+// Same posture as the bullet cluster's own separate block immediately
+// above: hyperlink cluster's own new imports, own lines.
+use xenon_model::edit::set_run_hyperlink_and_reserialize;
+use xenon_model::rels::RelMode;
+use xenon_model::tree::HlinkClick;
+use xenon_opc::container::{read_inventory, read_member_raw_bytes};
 
 // ------------------------------------------------------- setter unit tests
 
@@ -51,7 +64,7 @@ fn bare_run_props(at_node: usize) -> RunProps {
         cs: None,
         color: None,
         highlight: None,
-        hlink_rel: None,
+        hlink_click: None,
         unknown_attrs: Vec::new(),
         unknown: UnknownBag::default(),
         at: ChildRef {
@@ -6621,4 +6634,2114 @@ fn round_trip_shape_line_preserves_the_parts_own_xml_declaration_byte_for_byte()
          got: {:?}",
         String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
     );
+}
+
+// ----------------------------------------------- shape-shadow round trip
+
+/// A slide with several shapes, each set up to exercise one distinct
+/// shape-shadow scenario: `id="2"` `a:xfrm`+`a:prstGeom` only, no fill, no
+/// `a:ln`, no `a:effectLst` (the "fresh-insert, nothing else present"
+/// case, and separately the "`None` against an already-absent
+/// `a:effectLst` is a byte-identical no-op" case); `id="3"` adds an
+/// already-authored `a:effectLst` wrapping one `a:outerShdw`
+/// (`336699`/50% alpha) (the "replace an existing shadow" case, and
+/// separately the "remove an existing shadow via `None`" case); `id="4"`
+/// `a:xfrm`+`a:prstGeom`+an already-authored `a:ln w="12700"` with NO fill
+/// and NO `a:effectLst` (the "fresh-insert shadow must land AFTER an
+/// already-existing `a:ln`" placement-order proof); `id="5"`
+/// `a:xfrm`+`a:prstGeom`+an already-authored `a:solidFill` (`00FF00`), no
+/// `a:ln`, no `a:effectLst` (the "fresh-insert shadow must land AFTER an
+/// already-existing fill when there is no `a:ln`" placement-order proof);
+/// `id="6"` an already-authored `a:effectDag` (the "existing effect choice
+/// this primitive does not recognize" reject case, exercised both for a
+/// `Some(shadow)` write and a `None` removal); `id="7"` a `p:sp` with no
+/// `p:spPr` at all (the `EditError::ShapeHasNoSpPr` path, same adversarial-
+/// but-real fixture shape [`SLIDE_FILL_LINE_XML`]'s own `id="11"` already
+/// establishes); `id="8"` an untouched sibling with its own real fill/
+/// line/shadow, used only to prove isolation; `id="9"` a totally empty
+/// self-closing `<p:spPr/>` (no `a:xfrm`, no `a:prstGeom`, nothing) -- the
+/// "fresh-insert shadow with absolutely nothing else present" baseline
+/// case.
+const SLIDE_SHADOW_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="NoEffectAtAll"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="ExistingShadow"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:effectLst><a:outerShdw blurRad="40000" dist="20000" dir="2700000"><a:srgbClr val="336699"><a:alpha val="50000"/></a:srgbClr></a:outerShdw></a:effectLst></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="EffectAfterExistingLn"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="12700"/></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="EffectAfterExistingFillNoLn"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="ExistingEffectDag"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:effectDag><a:outerShdw blurRad="1" dist="1" dir="1"><a:srgbClr val="000000"/></a:outerShdw></a:effectDag></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="NoSpPrAtAll"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="8" name="Sibling"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="ABCDEF"/></a:solidFill><a:ln w="555"><a:solidFill><a:srgbClr val="123456"/></a:solidFill></a:ln><a:effectLst><a:outerShdw blurRad="5" dist="5" dir="5"><a:srgbClr val="111111"/></a:outerShdw></a:effectLst></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="9" name="BareSpPr"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_shadow_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_SHADOW_XML),
+    ])
+}
+
+fn sample_shadow_edit() -> ShapeShadowEdit {
+    ShapeShadowEdit {
+        rgb_hex: "112233".to_string(),
+        alpha_pct1000: 60_000,
+        blur_emu: 40_000,
+        dist_emu: 23_000,
+        direction_60kdeg: 2_700_000,
+    }
+}
+
+#[test]
+fn round_trip_shape_shadow_inserts_a_fresh_outer_shdw_when_absent() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(sample_shadow_edit()),
+    )
+    .expect("edit must succeed");
+
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "NoEffectAtAll");
+    assert!(
+        span.contains(
+            r#"<a:effectLst><a:outerShdw blurRad="40000" dist="23000" dir="2700000"><a:srgbClr val="112233"><a:alpha val="60000"/></a:srgbClr></a:outerShdw></a:effectLst>"#
+        ),
+        "the fresh a:effectLst/a:outerShdw must now be present: {span}"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_shadow_fresh_insert_lands_after_an_already_existing_a_ln() {
+    // id="4": a:xfrm + a:prstGeom + an already-existing a:ln, no fill and
+    // no effectLst at all -- proves emit_sp_pr_effect's own fresh-insert
+    // path places the new a:effectLst AFTER the pre-existing a:ln, per
+    // ECMA's own EG_FillProperties?, ln?, EG_EffectProperties? sequence.
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 4);
+
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(sample_shadow_edit()),
+    )
+    .expect("edit must succeed");
+
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "EffectAfterExistingLn");
+    let ln_pos = span
+        .find(r#"<a:ln w="12700""#)
+        .expect("the pre-existing a:ln must still be present, byte-for-byte");
+    let effect_pos = span
+        .find("<a:effectLst>")
+        .expect("the new a:effectLst must appear");
+    assert!(
+        ln_pos < effect_pos,
+        "the pre-existing a:ln must stay BEFORE the freshly-inserted a:effectLst, not after -- \
+         ln at {ln_pos}, effect at {effect_pos} in: {span}"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_shadow_fresh_insert_lands_after_an_already_existing_fill_when_no_ln() {
+    // id="5": a:xfrm + a:prstGeom + an already-existing a:solidFill, no
+    // a:ln and no effectLst at all -- proves the fresh-insert path still
+    // lands correctly (after the fill) when a:ln itself is absent.
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 5);
+
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(sample_shadow_edit()),
+    )
+    .expect("edit must succeed");
+
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "EffectAfterExistingFillNoLn");
+    let fill_pos = span
+        .find("00FF00")
+        .expect("the pre-existing fill's own hex value must still be present, byte-for-byte");
+    let effect_pos = span
+        .find("<a:effectLst>")
+        .expect("the new a:effectLst must appear");
+    assert!(
+        fill_pos < effect_pos,
+        "the pre-existing a:solidFill must stay BEFORE the freshly-inserted a:effectLst, not \
+         after -- fill at {fill_pos}, effect at {effect_pos} in: {span}"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_shadow_replaces_an_already_authored_shadow() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(ShapeShadowEdit {
+            rgb_hex: "ff8800".to_string(),
+            alpha_pct1000: 75_000,
+            blur_emu: 12_700,
+            dist_emu: 6_350,
+            direction_60kdeg: 5_400_000,
+        }),
+    )
+    .expect("edit must succeed -- lowercase hex is accepted and normalized");
+
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "ExistingShadow");
+    assert!(
+        span.contains(
+            r#"<a:effectLst><a:outerShdw blurRad="12700" dist="6350" dir="5400000"><a:srgbClr val="FF8800"><a:alpha val="75000"/></a:srgbClr></a:outerShdw></a:effectLst>"#
+        ),
+        "the new shadow must replace the old one: {span}"
+    );
+    assert!(
+        !span.contains("336699"),
+        "the old shadow color must not survive: {span}"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_shadow_removes_an_already_authored_shadow() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let edited = set_shape_shadow_and_reserialize(&original, SLIDE_PART, shape_id, None)
+        .expect("edit must succeed");
+
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "ExistingShadow");
+    assert!(
+        !span.contains("effectLst") && !span.contains("outerShdw"),
+        "the a:effectLst must be gone entirely: {span}"
+    );
+    assert!(
+        span.contains(r#"<a:prstGeom prst="rect">"#),
+        "sibling content must survive the removal: {span}"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn set_shape_shadow_and_reserialize_none_against_an_absent_shadow_is_a_byte_identical_no_op() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_shadow_and_reserialize(&original, SLIDE_PART, shape_id, None)
+        .expect("None against a shape with no existing a:effectLst must succeed as a no-op, \
+                 the same documented-no-op posture reorder_shape_z_order_and_reserialize's own \
+                 already-first/last case establishes");
+
+    let before_text = part_text_via_engine(&original, SLIDE_PART);
+    let after_text = part_text_via_engine(&edited, SLIDE_PART);
+    assert_eq!(
+        shape_span(&before_text, "NoEffectAtAll"),
+        shape_span(&after_text, "NoEffectAtAll"),
+        "a no-op shadow removal must leave the shape's own p:spPr byte-for-byte identical"
+    );
+}
+
+#[test]
+fn set_shape_shadow_and_reserialize_rejects_an_unrecognized_existing_effect_on_a_write() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 6);
+
+    let result = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(sample_shadow_edit()),
+    );
+    assert_eq!(
+        result,
+        Err(EditError::UnsupportedExistingEffect { shape_id }),
+        "an existing a:effectDag must be rejected, never silently overwritten"
+    );
+}
+
+#[test]
+fn set_shape_shadow_and_reserialize_rejects_an_unrecognized_existing_effect_on_a_removal() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 6);
+
+    let result = set_shape_shadow_and_reserialize(&original, SLIDE_PART, shape_id, None);
+    assert_eq!(
+        result,
+        Err(EditError::UnsupportedExistingEffect { shape_id }),
+        "an existing a:effectDag must be rejected on a None removal too, never silently dropped"
+    );
+}
+
+#[test]
+fn set_shape_shadow_and_reserialize_rejects_an_invalid_hex_before_writing_anything() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(ShapeShadowEdit {
+            rgb_hex: "not-a-color".to_string(),
+            ..sample_shadow_edit()
+        }),
+    );
+    assert_eq!(
+        result,
+        Err(EditError::InvalidShadowColor {
+            shape_id,
+            rgb_hex: "not-a-color".to_string(),
+        })
+    );
+}
+
+#[test]
+fn set_shape_shadow_and_reserialize_rejects_alpha_above_100_000() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(ShapeShadowEdit {
+            alpha_pct1000: 100_001,
+            ..sample_shadow_edit()
+        }),
+    );
+    assert_eq!(
+        result,
+        Err(EditError::InvalidShadowAlpha {
+            shape_id,
+            alpha_pct1000: 100_001,
+        })
+    );
+}
+
+#[test]
+fn set_shape_shadow_and_reserialize_rejects_a_negative_blur() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(ShapeShadowEdit {
+            blur_emu: -1,
+            ..sample_shadow_edit()
+        }),
+    );
+    assert_eq!(
+        result,
+        Err(EditError::InvalidShadowBlur {
+            shape_id,
+            blur_emu: -1,
+        })
+    );
+}
+
+#[test]
+fn set_shape_shadow_and_reserialize_rejects_a_negative_distance() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(ShapeShadowEdit {
+            dist_emu: -1,
+            ..sample_shadow_edit()
+        }),
+    );
+    assert_eq!(
+        result,
+        Err(EditError::InvalidShadowDistance {
+            shape_id,
+            dist_emu: -1,
+        })
+    );
+}
+
+#[test]
+fn set_shape_shadow_and_reserialize_rejects_a_direction_at_a_full_circle() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(ShapeShadowEdit {
+            direction_60kdeg: 21_600_000,
+            ..sample_shadow_edit()
+        }),
+    );
+    assert_eq!(
+        result,
+        Err(EditError::InvalidShadowDirection {
+            shape_id,
+            direction_60kdeg: 21_600_000,
+        })
+    );
+}
+
+#[test]
+fn set_shape_shadow_and_reserialize_rejects_a_shape_with_no_sppr_at_all() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 7);
+
+    let result = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(sample_shadow_edit()),
+    );
+    assert_eq!(result, Err(EditError::ShapeHasNoSpPr { shape_id }));
+}
+
+#[test]
+fn set_shape_shadow_and_reserialize_unknown_shape_id_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_shadow_slide();
+    let bogus = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let result =
+        set_shape_shadow_and_reserialize(&original, SLIDE_PART, bogus, Some(sample_shadow_edit()));
+    assert_eq!(result, Err(EditError::ShapeNotFound { shape_id: bogus }));
+}
+
+#[test]
+fn round_trip_shape_shadow_leaves_sibling_shape_on_the_same_part_untouched() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(sample_shadow_edit()),
+    )
+    .expect("edit must succeed");
+
+    // An untouched sibling's own span must be byte-for-byte identical --
+    // the shape-fill/shape-line sections' own identical comment.
+    let before_text = part_text_via_engine(&original, SLIDE_PART);
+    let after_text = part_text_via_engine(&edited, SLIDE_PART);
+    assert_eq!(
+        shape_span(&before_text, "Sibling"),
+        shape_span(&after_text, "Sibling"),
+        "an untouched sibling's own p:spPr must be byte-for-byte identical"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_shadow_on_a_totally_bare_sppr_inserts_fresh_effect_lst() {
+    // id="9": a self-closing <p:spPr/> with nothing at all -- proves the
+    // fresh-insert path degrades correctly with no a:xfrm/a:prstGeom/fill/
+    // a:ln to place relative to.
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 9);
+
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(sample_shadow_edit()),
+    )
+    .expect("edit must succeed even with a bare p:spPr");
+
+    let text = part_text_via_engine(&edited, SLIDE_PART);
+    let span = shape_span(&text, "BareSpPr");
+    assert!(
+        span.contains(
+            r#"<p:spPr><a:effectLst><a:outerShdw blurRad="40000" dist="23000" dir="2700000"><a:srgbClr val="112233"><a:alpha val="60000"/></a:srgbClr></a:outerShdw></a:effectLst></p:spPr>"#
+        ),
+        "a totally bare p:spPr must gain exactly the fresh effect list, nothing else: {span}"
+    );
+}
+
+#[test]
+fn round_trip_shape_shadow_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_shadow_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        Some(sample_shadow_edit()),
+    )
+    .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_SHADOW_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_SHADOW_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte -- \
+         got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+// -------------------------------------------- paragraph-alignment edit tests
+//
+// `set_paragraph_alignment_and_reserialize`'s own round-trip coverage: the
+// write-side counterpart of the already-shipped, already-tested `a:pPr@algn`
+// READ side (`xenon_core::text::resolve_slide_paragraph_aligns`). Every
+// fixture/helper above this section is untouched by this addition.
+
+/// A slide proving the "`a:pPr` already exists, and is well-formed" shapes
+/// [`tiny_pkg_with_para_slide`]'s own fixture cannot (none of ITS
+/// paragraphs author `a:pPr` at all -- exactly the "no existing a:pPr"
+/// shape this cluster's own fresh-insert tests below reuse it for
+/// instead). Deliberately **excludes** the unparseable-`a:pPr`/no-`p:txBody`
+/// shapes [`SLIDE_PARA_ALIGN_INVALID_XML`] below covers instead -- kept
+/// separate so a re-lift of THIS part, after editing `Styled`/`Bare`, never
+/// re-encounters an unrelated, pre-existing "unparseable" diagnostic from a
+/// sibling shape that was never touched by the edit under test.
+///
+/// - `id="2"` `Styled`: one paragraph with an already-authored
+///   `<a:pPr algn="l" marL="457200"><a:buNone/></a:pPr>` -- `@algn` to
+///   replace/remove, plus a non-`@algn` attribute and a bullet child that
+///   must both survive untouched (this primitive's own single-attribute
+///   scope, module doc comment of `xenon_model::edit`).
+/// - `id="3"` `Bare`: one paragraph with an attribute-EMPTY `<a:pPr/>` --
+///   proves inserting `@algn` as a genuinely NEW attribute onto an
+///   existing element is handled distinctly from both the "replace an
+///   already-authored `@algn`" and "no `a:pPr` element at all" cases.
+/// - `id="4"` `Sibling`: a plain paragraph with no `a:pPr`, for the
+///   blast-radius checks.
+const SLIDE_PARA_ALIGN_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Styled"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr algn="l" marL="457200"><a:buNone/></a:pPr><a:r><a:t>Styled</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Bare"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr/><a:r><a:t>Bare</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="Sibling"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Untouched</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"#;
+
+fn tiny_pkg_with_para_align_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_PARA_ALIGN_XML),
+    ])
+}
+
+/// A second, separate slide holding only the two DELIBERATELY-invalid
+/// shapes [`SLIDE_PARA_ALIGN_XML`] above excludes -- see that constant's
+/// own doc comment for why they must not share a part with the
+/// well-formed fixture.
+///
+/// - `id="2"` `BadAlgn`: one paragraph with `<a:pPr algn="bogus" .../>` --
+///   an unrecognized `@algn` value fails [`xenon_model::lift`]'s own
+///   attribute trial for the WHOLE `a:pPr` (not just that one attribute),
+///   so [`ParaProps`] reads `None` here despite a real `a:pPr` element
+///   being present in the source -- exactly the
+///   [`EditError::ParagraphHasUnparseableProperties`] guard this fixture
+///   exists to exercise.
+/// - `id="3"` `NoBody`: no `p:txBody` at all.
+const SLIDE_PARA_ALIGN_INVALID_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="BadAlgn"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr algn="bogus" marL="123456"/><a:r><a:t>BadAlgn</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="NoBody"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"#;
+
+fn tiny_pkg_with_para_align_invalid_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_PARA_ALIGN_INVALID_XML),
+    ])
+}
+
+/// Re-open `pptx_bytes` through the engine's own real read path
+/// (`Package::open` + `lift_part`) and return the target TOP-LEVEL shape's
+/// own `paragraph_index` paragraph's fully lifted `a:pPr` -- `None` when
+/// the paragraph has none (or [`lift_part`]'s own attribute trial failed
+/// on it) -- enough to assert `@algn` alongside every other attribute/
+/// child this primitive must leave untouched (`@marL`, `a:buNone`, …) in
+/// one call.
+fn resolve_paragraph_props_via_engine(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: usize,
+) -> Option<ParaProps> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected package-open diagnostics: {:?}",
+        package.diagnostics()
+    );
+    let part = package.part(part_name).expect("part present");
+    let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, part_name, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("part must still be shape-bearing after the edit");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    let shape = lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(|n| match n {
+            ShapeNode::Shape(s) if s.id == shape_id => Some(s),
+            _ => None,
+        })
+        .expect("target shape still present after the edit");
+    shape
+        .body
+        .as_ref()
+        .expect("shape still has a text body")
+        .paragraphs[paragraph_index]
+        .props
+        .clone()
+}
+
+/// The group-nested counterpart of [`resolve_paragraph_props_via_engine`],
+/// via [`resolve_shape_node_at_any_depth`] (the same `ModelIndex`-backed
+/// any-depth lookup the group-nested run-style/run-text/shape-transform/
+/// paragraph-lifecycle tests above already use).
+fn resolve_nested_paragraph_props_via_engine(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: usize,
+) -> Option<ParaProps> {
+    let node = resolve_shape_node_at_any_depth(pptx_bytes, part_name, shape_id);
+    let ShapeNode::Shape(shape) = &node else {
+        panic!("shape {shape_id:?}: expected ShapeNode::Shape, got a different variant");
+    };
+    shape
+        .body
+        .as_ref()
+        .expect("shape still has a text body")
+        .paragraphs[paragraph_index]
+        .props
+        .clone()
+}
+
+/// Extract one named part's decompressed bytes via the engine's own real
+/// read path -- used by the true byte-level no-op tests below (an
+/// `align: None` request against a paragraph with no `@algn` reachable at
+/// all must not touch a single byte of the part).
+fn part_bytes_via_engine(pptx_bytes: &[u8], part_name: &str) -> Vec<u8> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package = Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("bytes must open");
+    package
+        .part(part_name)
+        .expect("part present")
+        .bytes()
+        .to_vec()
+}
+
+#[test]
+fn set_paragraph_alignment_inserts_a_fresh_ppr_when_none_existed() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let centered = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        1,
+        Some(AlignKind::Center),
+    )
+    .expect("setting alignment on a paragraph with no existing a:pPr must succeed");
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&centered, SLIDE_PART, shape_id, 1)
+            .and_then(|p| p.align),
+        Some(AlignKind::Center)
+    );
+    // Every other paragraph of the same shape survives untouched -- the
+    // fresh a:pPr lands on paragraph 1 alone.
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&centered, SLIDE_PART, shape_id),
+        vec!["First", "Second", "Third"]
+    );
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&centered, SLIDE_PART, shape_id, 0)
+            .and_then(|p| p.align),
+        None
+    );
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&centered, SLIDE_PART, shape_id, 2)
+            .and_then(|p| p.align),
+        None
+    );
+    // A wholly separate sibling shape is untouched.
+    let sibling_id = ObjectId::derive_shape(SLIDE_PART, 4);
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&centered, SLIDE_PART, sibling_id, 0)
+            .and_then(|p| p.align),
+        None
+    );
+    assert_only_named_part_changed(&original, &centered, SLIDE_PART);
+
+    // A second, independent call against the solo-paragraph shape proves
+    // this isn't specific to AlignKind::Center or to a multi-paragraph
+    // shape.
+    let solo_id = ObjectId::derive_shape(SLIDE_PART, 3);
+    let righted = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        solo_id,
+        0,
+        Some(AlignKind::Right),
+    )
+    .expect("setting alignment on a solo paragraph must succeed");
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&righted, SLIDE_PART, solo_id, 0).and_then(|p| p.align),
+        Some(AlignKind::Right)
+    );
+    assert_only_named_part_changed(&original, &righted, SLIDE_PART);
+}
+
+#[test]
+fn set_paragraph_alignment_none_on_a_ppr_less_paragraph_is_a_byte_level_noop() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_paragraph_alignment_and_reserialize(&original, SLIDE_PART, shape_id, 0, None)
+        .expect("clearing alignment that was never set must still succeed");
+
+    assert_eq!(
+        part_bytes_via_engine(&edited, SLIDE_PART),
+        part_bytes_via_engine(&original, SLIDE_PART),
+        "align: None against a paragraph with no a:pPr at all must not change a single byte"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn set_paragraph_alignment_replaces_an_existing_algn_preserving_other_attrs_and_children() {
+    let original = tiny_pkg_with_para_align_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        Some(AlignKind::Right),
+    )
+    .expect("replacing an existing algn must succeed");
+
+    let props = resolve_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+        .expect("a:pPr must still be present and typed after the edit");
+    assert_eq!(props.align, Some(AlignKind::Right));
+    assert_eq!(
+        props.margin_l,
+        Some(457_200),
+        "marL must survive untouched -- this primitive only ever rewrites @algn"
+    );
+    assert!(
+        props.bullet.is_some(),
+        "the a:buNone child must survive untouched"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn set_paragraph_alignment_none_removes_an_existing_algn_preserving_other_attrs_and_children() {
+    let original = tiny_pkg_with_para_align_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_paragraph_alignment_and_reserialize(&original, SLIDE_PART, shape_id, 0, None)
+        .expect("removing an existing algn must succeed");
+
+    let props = resolve_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+        .expect("a:pPr must still be present and typed after the edit");
+    assert_eq!(props.align, None);
+    assert_eq!(props.margin_l, Some(457_200));
+    assert!(props.bullet.is_some());
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn set_paragraph_alignment_sets_algn_onto_an_existing_attribute_empty_ppr() {
+    let original = tiny_pkg_with_para_align_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let edited = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        Some(AlignKind::Justify),
+    )
+    .expect("setting algn onto an attribute-empty a:pPr must succeed");
+
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0).and_then(|p| p.align),
+        Some(AlignKind::Justify)
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn set_paragraph_alignment_rejects_an_unparseable_existing_ppr_when_setting_a_value() {
+    let original = tiny_pkg_with_para_align_invalid_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        Some(AlignKind::Center),
+    );
+
+    assert_eq!(
+        result,
+        Err(EditError::ParagraphHasUnparseableProperties {
+            shape_id,
+            paragraph_index: 0,
+        })
+    );
+}
+
+#[test]
+fn set_paragraph_alignment_none_against_an_unparseable_existing_ppr_is_still_a_harmless_noop() {
+    let original = tiny_pkg_with_para_align_invalid_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_paragraph_alignment_and_reserialize(&original, SLIDE_PART, shape_id, 0, None)
+        .expect(
+            "align: None must never need the ParagraphHasUnparseableProperties guard -- there \
+             is nothing for this primitive to insert",
+        );
+
+    assert_eq!(
+        part_bytes_via_engine(&edited, SLIDE_PART),
+        part_bytes_via_engine(&original, SLIDE_PART),
+        "align: None must not touch a single byte, even against an unparseable a:pPr"
+    );
+}
+
+#[test]
+fn set_paragraph_alignment_rejects_a_shape_with_no_text_body() {
+    let original = tiny_pkg_with_para_align_invalid_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let result = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        Some(AlignKind::Left),
+    );
+
+    assert_eq!(result, Err(EditError::ShapeHasNoTextBody { shape_id }));
+}
+
+#[test]
+fn set_paragraph_alignment_rejects_an_out_of_range_paragraph_index() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let result = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        5,
+        Some(AlignKind::Left),
+    );
+
+    assert_eq!(
+        result,
+        Err(EditError::ParagraphIndexOutOfRange {
+            shape_id,
+            paragraph_index: 5,
+        })
+    );
+}
+
+#[test]
+fn set_paragraph_alignment_rejects_an_unknown_shape_id() {
+    let original = tiny_pkg_with_para_slide();
+    let bogus_id = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let result = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        bogus_id,
+        0,
+        Some(AlignKind::Left),
+    );
+
+    assert_eq!(result, Err(EditError::ShapeNotFound { shape_id: bogus_id }));
+}
+
+#[test]
+fn round_trip_group_nested_two_levels_deep_paragraph_alignment_edit() {
+    let original = tiny_pkg_with_group_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 14);
+
+    let edited = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        Some(AlignKind::Distribute),
+    )
+    .expect("a paragraph-alignment edit on a shape two p:grpSp levels deep must succeed");
+
+    assert_eq!(
+        resolve_nested_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+            .and_then(|p| p.align),
+        Some(AlignKind::Distribute)
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+// ------------------------------------------------------- title-placeholder tests
+
+/// A layout carrying its own title placeholder, `cNvPr id="2"`, no `idx`
+/// attribute at all -- mirrors `corpus/00_smoke/one-title.pptx`'s own
+/// `ppt/slideLayouts/slideLayout1.xml` (confirmed against the real fixture
+/// before writing this), trimmed to the minimum this crate's own lift
+/// cares about. `a:xfrm` is real and non-degenerate (unlike
+/// `tiny_pkg_with_slide`'s own bare `<p:spPr/>` shapes) so a future test
+/// could assert inherited position numerically, the same reason
+/// `GROUP_SLIDE_XML`'s own doc comment already gives for its shapes.
+const TITLE_SLIDE_LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="914400" y="457200"/><a:ext cx="10363200" cy="1143000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#;
+
+/// A layout with no shapes at all -- mirrors every OTHER real
+/// `corpus/00_smoke/*.pptx` fixture's own "Blank"-named layout (confirmed
+/// against `ascii-text.pptx`/`minimal.pptx`/`three-slides.pptx` before
+/// writing this): [`add_title_and_reserialize`]'s own
+/// [`EditError::LayoutHasNoTitlePlaceholder`] fixture.
+const BLANK_SLIDE_LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sldLayout>"#;
+
+/// `ppt/slides/_rels/slide1.xml.rels`: slide 1's own `slideLayout`
+/// relationship, pointing at whichever `ppt/slideLayouts/slideLayout1.xml`
+/// [`tiny_pkg_with_slide_layout`] is handed.
+const SLIDE1_RELS_TO_LAYOUT1_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#;
+
+/// Slide 1 already carrying its OWN title placeholder, `cNvPr id="2"`,
+/// with an EMPTY paragraph (`a:endParaRPr` only, no `a:r`) -- mirrors a
+/// title placeholder a real authoring tool leaves untouched on an unfilled
+/// slide. [`add_title_and_reserialize`]'s own "already has a title, fill
+/// it" branch, the no-existing-run sub-case.
+const SLIDE_WITH_EMPTY_TITLE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+/// Slide 1 already carrying a title placeholder WITH existing text `Old
+/// Title` -- [`add_title_and_reserialize`]'s own "already has a title,
+/// REPLACE its text" sub-case (not fill-empty).
+const SLIDE_WITH_TEXT_TITLE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US"/><a:t>Old Title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+/// Like [`CT_XML`], plus an `Override` for
+/// `ppt/slideLayouts/slideLayout1.xml`'s own real content type -- needed
+/// here (unlike every OTHER fixture in this file) because
+/// [`tiny_pkg_with_slide_layout`]'s own layout part is the first, in this
+/// whole test file, to be the NAVIGABLE TARGET of a `slideLayout`-typed
+/// relationship: `xenon_model::package::Package::open`'s own A14 role
+/// check (`role_of`/`expected_content_type`) cross-checks a navigable
+/// part's role (derived from the relationship `Type` that reaches it)
+/// against its OWN declared content type, and [`CT_XML`]'s blanket
+/// `<Default Extension="xml" ContentType="application/xml"/>` -- fine for
+/// every part nothing else's own rels ever points AT -- fails that check
+/// for this one part alone, surfacing as an `InvalidValue` diagnostic
+/// [`lift_edited`]/[`part_text_via_engine`]'s own `diagnostics().is_empty()`
+/// assertion would otherwise (correctly) catch.
+const CT_XML_WITH_SLIDE_LAYOUT: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+</Types>"#;
+
+/// Like [`tiny_pkg_with_slide`], but with a slide-layout relationship
+/// chain attached: slide 1 -> `ppt/slides/_rels/slide1.xml.rels` ->
+/// `ppt/slideLayouts/slideLayout1.xml` -- the multi-part shape
+/// [`add_title_and_reserialize`] is the first entry point in this module
+/// to actually need (its own doc comment: "reads up to THREE parts").
+fn tiny_pkg_with_slide_layout(slide_xml: &[u8], layout_xml: &[u8]) -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML_WITH_SLIDE_LAYOUT),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", slide_xml),
+        (
+            "ppt/slides/_rels/slide1.xml.rels",
+            SLIDE1_RELS_TO_LAYOUT1_XML,
+        ),
+        ("ppt/slideLayouts/slideLayout1.xml", layout_xml),
+    ])
+}
+
+#[test]
+fn add_title_creates_a_fresh_placeholder_with_no_xfrm_when_slide_has_none() {
+    // SLIDE1_XML already carries two plain shapes (cNvPr id 2/3, no
+    // p:ph) -- proves the new title lands AFTER them, untouched.
+    let original = tiny_pkg_with_slide_layout(SLIDE1_XML, TITLE_SLIDE_LAYOUT_XML);
+
+    let (edited, shape_id) = add_title_and_reserialize(&original, SLIDE_PART, "Hello Title".to_string())
+        .expect("layout has a title placeholder; slide has none yet -- must succeed");
+
+    assert_eq!(
+        shape_id,
+        ObjectId::derive_shape(SLIDE_PART, 4),
+        "minted id must be one past the highest existing cNvPr id (3)"
+    );
+
+    let lifted = lift_edited(&edited, SLIDE_PART);
+    assert_eq!(
+        lifted.tree.shapes.len(),
+        3,
+        "the two original shapes plus the freshly-appended title, nothing more"
+    );
+    let title = lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(|n| match n {
+            ShapeNode::Shape(s) if s.id == shape_id => Some(s),
+            _ => None,
+        })
+        .expect("freshly-minted title shape must resolve after re-lift");
+
+    assert_eq!(
+        title.ph.as_ref().map(|p| p.ph_type.as_deref()),
+        Some(Some("title")),
+        "must carry p:ph type=\"title\""
+    );
+    assert_eq!(
+        title.ph.as_ref().and_then(|p| p.idx),
+        None,
+        "a fresh title placeholder must carry no idx at all"
+    );
+    assert!(
+        title.sp_pr.is_none() || title.sp_pr.as_ref().unwrap().xfrm.is_none(),
+        "a fresh title placeholder must author NO a:xfrm at all -- position must come from \
+         the layout chain at render time, not be authored on the slide shape"
+    );
+    let text: String = title
+        .body
+        .as_ref()
+        .expect("fresh title has a p:txBody")
+        .paragraphs[0]
+        .runs
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(text, "Hello Title");
+
+    // The two pre-existing shapes must be completely untouched.
+    let before_text = part_text_via_engine(&original, SLIDE_PART);
+    let after_text = part_text_via_engine(&edited, SLIDE_PART);
+    assert_eq!(
+        shape_span(&before_text, "TextBox 1"),
+        shape_span(&after_text, "TextBox 1"),
+        "shape id=2's own span must be byte-for-byte identical"
+    );
+    assert_eq!(
+        shape_span(&before_text, "TextBox 2"),
+        shape_span(&after_text, "TextBox 2"),
+        "shape id=3's own span must be byte-for-byte identical"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn add_title_fills_an_existing_empty_title_in_place_not_a_duplicate() {
+    let original = tiny_pkg_with_slide_layout(SLIDE_WITH_EMPTY_TITLE_XML, TITLE_SLIDE_LAYOUT_XML);
+    let existing_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let (edited, shape_id) = add_title_and_reserialize(&original, SLIDE_PART, "New Title".to_string())
+        .expect("must succeed");
+
+    assert_eq!(
+        shape_id, existing_id,
+        "the EXISTING shape's own id must be returned, not a freshly-minted one"
+    );
+
+    let lifted = lift_edited(&edited, SLIDE_PART);
+    assert_eq!(
+        lifted.tree.shapes.len(),
+        1,
+        "exactly one shape -- the existing title updated in place, never a second, \
+         duplicate title placeholder"
+    );
+    let title = match &lifted.tree.shapes[0] {
+        ShapeNode::Shape(s) => s,
+        other => panic!("expected a Shape, got {other:?}"),
+    };
+    let text: String = title.body.as_ref().unwrap().paragraphs[0]
+        .runs
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(text, "New Title");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn add_title_replaces_existing_title_text_rather_than_appending_a_second_run() {
+    let original = tiny_pkg_with_slide_layout(SLIDE_WITH_TEXT_TITLE_XML, TITLE_SLIDE_LAYOUT_XML);
+    let existing_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let (edited, shape_id) = add_title_and_reserialize(&original, SLIDE_PART, "New Title".to_string())
+        .expect("must succeed");
+    assert_eq!(shape_id, existing_id);
+
+    let lifted = lift_edited(&edited, SLIDE_PART);
+    assert_eq!(lifted.tree.shapes.len(), 1);
+    let title = match &lifted.tree.shapes[0] {
+        ShapeNode::Shape(s) => s,
+        other => panic!("expected a Shape, got {other:?}"),
+    };
+    let body = title.body.as_ref().unwrap();
+    assert_eq!(
+        body.paragraphs.len(),
+        1,
+        "must still be exactly one paragraph -- the old one replaced, not a second appended"
+    );
+    let text: String = body.paragraphs[0].runs.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(
+        text, "New Title",
+        "the old \"Old Title\" text must be completely gone, not merely appended to"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn add_title_errors_when_the_layout_has_no_title_placeholder_at_all() {
+    let original = tiny_pkg_with_slide_layout(SLIDE1_XML, BLANK_SLIDE_LAYOUT_XML);
+
+    let result = add_title_and_reserialize(&original, SLIDE_PART, "Hello".to_string());
+
+    assert_eq!(
+        result,
+        Err(EditError::LayoutHasNoTitlePlaceholder {
+            part_name: SLIDE_PART.to_string(),
+            layout_part_name: "/ppt/slideLayouts/slideLayout1.xml".to_string(),
+        }),
+        "a Blank layout with no p:ph type=\"title\" shape must be a clean, named error, never \
+         a fabricated placeholder position"
+    );
+}
+
+#[test]
+fn add_title_errors_when_the_slide_has_no_layout_relationship_at_all() {
+    // tiny_pkg_with_slide() has no slide _rels part and no layout part at
+    // all -- the pre-existing 4-part fixture every earlier primitive in
+    // this module already uses.
+    let original = tiny_pkg_with_slide();
+
+    let result = add_title_and_reserialize(&original, SLIDE_PART, "Hello".to_string());
+
+    assert_eq!(
+        result,
+        Err(EditError::SlideLayoutNotFound {
+            part_name: SLIDE_PART.to_string(),
+        })
+    );
+}
+
+#[test]
+fn add_title_rejects_illegal_xml_control_char_before_opening_pptx_bytes() {
+    // Garbage bytes -- proves the text check runs before the container is
+    // ever opened, the same "checked before pptx_bytes is even opened"
+    // idiom the other create/insert-path validation tests in this module
+    // already establish (see add_shape's own InvalidShapeText test).
+    let garbage_bytes = b"not a zip file at all".to_vec();
+
+    let result = add_title_and_reserialize(&garbage_bytes, SLIDE_PART, "bad\u{0}text".to_string());
+
+    assert_eq!(result, Err(EditError::InvalidTitleText));
+}
+
+#[test]
+fn add_title_unknown_part_name_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_slide_layout(SLIDE1_XML, TITLE_SLIDE_LAYOUT_XML);
+
+    let result = add_title_and_reserialize(&original, "/ppt/slides/slide99.xml", "Hi".to_string());
+
+    assert_eq!(
+        result,
+        Err(EditError::PartNotFound {
+            name: "/ppt/slides/slide99.xml".to_string()
+        })
+    );
+}
+
+// ------------------------------------------------------- paragraph-bullet path
+
+/// Slide for [`set_paragraph_bullet_and_reserialize`].
+///
+/// - `id="2"` `NoPPr`: one paragraph, no `a:pPr` at all -- the fresh-insert
+///   case ([`crate::emit::synthesize_fresh_p_pr_xml`]'s own target).
+/// - `id="3"` `WithSpacingFontTabs`: an already-existing `a:pPr` with
+///   `a:lnSpc`/`a:buFont`/`a:tabLst` but NO bullet-choice child yet -- the
+///   load-bearing schema-ORDER case: a freshly-inserted bullet child must
+///   land strictly between `a:buFont` and `a:tabLst`, neither pushed to the
+///   front nor the back of `a:pPr`'s other typed children.
+/// - `id="4"` `WithExistingBuChar`: an already-existing `a:pPr` with
+///   `@marL`, an `a:spcBef` child, AND an existing `<a:buChar char="-"/>`
+///   -- the REPLACE case: `@marL`/`a:spcBef` must survive untouched while
+///   only the bullet child itself changes.
+/// - `id="5"` `Sibling`: a plain paragraph with no `a:pPr`, for blast-radius
+///   checks.
+const SLIDE_BULLET_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="NoPPr"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>NoPPr</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="WithSpacingFontTabs"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr><a:lnSpc><a:spcPct val="150000"/></a:lnSpc><a:buFont typeface="Arial"/><a:tabLst><a:tab pos="914400" algn="l"/></a:tabLst></a:pPr><a:r><a:t>Styled</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="WithExistingBuChar"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr marL="228600"><a:spcBef><a:spcPts val="600"/></a:spcBef><a:buChar char="-"/></a:pPr><a:r><a:t>Bulleted</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="Sibling"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Untouched</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"#;
+
+fn tiny_pkg_with_bullet_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_BULLET_XML),
+    ])
+}
+
+/// A second, separate slide holding the deliberately-invalid shape
+/// [`SLIDE_BULLET_XML`] above excludes -- kept separate for the identical
+/// reason [`SLIDE_PARA_ALIGN_INVALID_XML`]'s own doc comment states: a
+/// re-lift of an untouched sibling must never surface an unrelated,
+/// pre-existing "unparseable" diagnostic.
+///
+/// `id="2"` `BadPPr`: `<a:pPr algn="bogus"/>` -- the exact same
+/// unrecognized-`@algn` trick [`SLIDE_PARA_ALIGN_INVALID_XML`] already
+/// proved fails [`xenon_model::lift`]'s own attribute trial for the WHOLE
+/// `a:pPr` (not just `@algn`), leaving [`ParaProps`] `None` despite a real
+/// `a:pPr` element being present in the source -- exactly the
+/// [`EditError::ParagraphBulletHasUnparseableProperties`] guard this
+/// fixture exists to exercise.
+const SLIDE_BULLET_INVALID_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="BadPPr"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr algn="bogus"/><a:r><a:t>BadPPr</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"#;
+
+fn tiny_pkg_with_bullet_invalid_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_BULLET_INVALID_XML),
+    ])
+}
+
+/// Extract one named part's decompressed bytes as a UTF-8 `String` via the
+/// engine's own real read path -- used by this section's own byte-position
+/// (schema-order) assertions, the same ad hoc pattern
+/// `round_trip_shape_line_fresh_insert_lands_after_an_already_existing_fill`
+/// already establishes for the identical concern one primitive over.
+fn part_text_via_engine_owned(pptx_bytes: &[u8], part_name: &str) -> String {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package = Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("bytes must open");
+    let bytes = package.part(part_name).expect("part present").bytes().to_vec();
+    String::from_utf8(bytes).expect("valid utf8")
+}
+
+#[test]
+fn set_paragraph_bullet_inserts_a_fresh_ppr_when_none_existed() {
+    let original = tiny_pkg_with_bullet_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2); // NoPPr
+
+    let edited = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::Char { ch: '\u{2022}' },
+    )
+    .expect("setting a bullet on a paragraph with no existing a:pPr must succeed");
+
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+            .and_then(|p| p.bullet)
+            .map(|b| b.kind),
+        Some(BulletKind::Char("\u{2022}".to_string()))
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn set_paragraph_bullet_none_on_a_ppr_less_paragraph_writes_an_explicit_bu_none_marker() {
+    let original = tiny_pkg_with_bullet_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2); // NoPPr
+
+    let edited = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::None,
+    )
+    .expect("must succeed");
+
+    let text = part_text_via_engine_owned(&edited, SLIDE_PART);
+    assert!(
+        text.contains("<a:buNone/>"),
+        "an explicit <a:buNone/> marker must be authored, not merely 'no a:pPr at all': {text}"
+    );
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+            .and_then(|p| p.bullet)
+            .map(|b| b.kind),
+        Some(BulletKind::None)
+    );
+}
+
+#[test]
+fn set_paragraph_bullet_autonum_writes_the_correct_type_attribute() {
+    let original = tiny_pkg_with_bullet_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2); // NoPPr
+
+    let edited = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::AutoNum {
+            scheme: "arabicPeriod".to_string(),
+        },
+    )
+    .expect("must succeed");
+
+    let text = part_text_via_engine_owned(&edited, SLIDE_PART);
+    assert!(
+        text.contains(r#"<a:buAutoNum type="arabicPeriod"/>"#),
+        "got: {text}"
+    );
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+            .and_then(|p| p.bullet)
+            .map(|b| b.kind),
+        Some(BulletKind::AutoNum {
+            scheme: "arabicPeriod".to_string(),
+            start_at: None
+        })
+    );
+}
+
+#[test]
+fn set_paragraph_bullet_fresh_insert_into_an_existing_ppr_lands_between_bu_font_and_tab_lst() {
+    // id="3": a:pPr already has a:lnSpc + a:buFont + a:tabLst, but no
+    // bullet-choice child at all -- proves emit_para_props_with_bullet's
+    // own "before"/bullet/"after" split places the fresh bullet strictly
+    // between the bullet-font choice group and a:tabLst, matching ECMA
+    // CT_TextParagraphProperties's own fixed sequence -- neither pushed to
+    // the very front (ahead of a:lnSpc/a:buFont, wrong) nor the very back
+    // via a naive ordinal sort (ordinal: None sorts last, also wrong).
+    let original = tiny_pkg_with_bullet_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3); // WithSpacingFontTabs
+
+    let edited = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::Char { ch: '*' },
+    )
+    .expect("must succeed");
+
+    let text = part_text_via_engine_owned(&edited, SLIDE_PART);
+    let lnspc_pos = text
+        .find("<a:lnSpc>")
+        .expect("the pre-existing a:lnSpc must still be present");
+    let bufont_pos = text
+        .find(r#"<a:buFont typeface="Arial"/>"#)
+        .expect("the pre-existing a:buFont must still be present, byte-for-byte");
+    let bullet_pos = text
+        .find(r#"<a:buChar char="*"/>"#)
+        .expect("the freshly-inserted a:buChar must appear");
+    let tablst_pos = text
+        .find("<a:tabLst>")
+        .expect("the pre-existing a:tabLst must still be present");
+    assert!(
+        lnspc_pos < bufont_pos && bufont_pos < bullet_pos && bullet_pos < tablst_pos,
+        "expected order lnSpc < buFont < buChar < tabLst -- got lnSpc={lnspc_pos} \
+         buFont={bufont_pos} buChar={bullet_pos} tabLst={tablst_pos} in: {text}"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn set_paragraph_bullet_replaces_an_existing_char_bullet_preserving_marl_and_spcbef() {
+    // id="4": a:pPr already has @marL, a:spcBef, and an existing
+    // <a:buChar char="-"/> -- proves the REPLACE path (bullet_ordinal:
+    // Some) leaves everything else in a:pPr completely untouched, only the
+    // bullet-choice child itself changing, and never leaves TWO bullet
+    // children behind.
+    let original = tiny_pkg_with_bullet_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 4); // WithExistingBuChar
+
+    let edited = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::AutoNum {
+            scheme: "romanUcPeriod".to_string(),
+        },
+    )
+    .expect("must succeed");
+
+    let text = part_text_via_engine_owned(&edited, SLIDE_PART);
+    assert!(text.contains(r#"marL="228600""#), "got: {text}");
+    assert!(text.contains("<a:spcBef>"), "got: {text}");
+    assert!(
+        !text.contains("a:buChar"),
+        "the old a:buChar must be gone entirely, not left alongside the new choice: {text}"
+    );
+    assert!(
+        text.contains(r#"<a:buAutoNum type="romanUcPeriod"/>"#),
+        "got: {text}"
+    );
+
+    let props = resolve_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+        .expect("a:pPr must still be present and parseable");
+    assert_eq!(props.margin_l, Some(228_600));
+    assert_eq!(
+        props.bullet.map(|b| b.kind),
+        Some(BulletKind::AutoNum {
+            scheme: "romanUcPeriod".to_string(),
+            start_at: None
+        })
+    );
+}
+
+#[test]
+fn set_paragraph_bullet_none_replaces_an_existing_char_bullet() {
+    let original = tiny_pkg_with_bullet_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 4); // WithExistingBuChar
+
+    let edited = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::None,
+    )
+    .expect("must succeed");
+
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+            .and_then(|p| p.bullet)
+            .map(|b| b.kind),
+        Some(BulletKind::None),
+        "the bullet glyph must now be gone (a:buNone), replacing the prior a:buChar"
+    );
+}
+
+#[test]
+fn set_paragraph_bullet_char_escapes_and_round_trips_a_quote_ampersand_and_lt() {
+    for ch in ['"', '&', '<', '\''] {
+        let original = tiny_pkg_with_bullet_slide();
+        let shape_id = ObjectId::derive_shape(SLIDE_PART, 2); // NoPPr
+
+        let edited = set_paragraph_bullet_and_reserialize(
+            &original,
+            SLIDE_PART,
+            shape_id,
+            0,
+            ParagraphBulletEdit::Char { ch },
+        )
+        .unwrap_or_else(|e| panic!("ch={ch:?} must be accepted: {e}"));
+
+        assert_eq!(
+            resolve_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+                .and_then(|p| p.bullet)
+                .map(|b| b.kind),
+            Some(BulletKind::Char(ch.to_string())),
+            "ch={ch:?} must round-trip through the real read path exactly"
+        );
+    }
+}
+
+#[test]
+fn set_paragraph_bullet_char_escapes_and_round_trips_tab_lf_and_cr() {
+    // XML 1.0 section 3.3.3's own attribute-value normalization silently
+    // collapses a LITERAL tab/LF/CR in an attribute value to a plain space
+    // -- proves push_escaped_attr_char's own numeric-character-reference
+    // fallback for these three actually prevents that corruption.
+    for ch in ['\t', '\n', '\r'] {
+        let original = tiny_pkg_with_bullet_slide();
+        let shape_id = ObjectId::derive_shape(SLIDE_PART, 2); // NoPPr
+
+        let edited = set_paragraph_bullet_and_reserialize(
+            &original,
+            SLIDE_PART,
+            shape_id,
+            0,
+            ParagraphBulletEdit::Char { ch },
+        )
+        .unwrap_or_else(|e| panic!("ch={ch:?} must be accepted: {e}"));
+
+        assert_eq!(
+            resolve_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+                .and_then(|p| p.bullet)
+                .map(|b| b.kind),
+            Some(BulletKind::Char(ch.to_string())),
+            "ch={ch:?} must round-trip through the real read path exactly, not degrade to a space"
+        );
+    }
+}
+
+#[test]
+fn set_paragraph_bullet_char_rejects_an_illegal_control_character_before_opening_pptx_bytes() {
+    let garbage_bytes = b"not a zip file at all".to_vec();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_paragraph_bullet_and_reserialize(
+        &garbage_bytes,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::Char { ch: '\u{0}' },
+    );
+
+    assert_eq!(
+        result,
+        Err(EditError::InvalidBulletChar {
+            shape_id,
+            paragraph_index: 0,
+            ch: '\u{0}',
+        })
+    );
+}
+
+#[test]
+fn set_paragraph_bullet_autonum_rejects_an_unknown_scheme_before_opening_pptx_bytes() {
+    let garbage_bytes = b"not a zip file at all".to_vec();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_paragraph_bullet_and_reserialize(
+        &garbage_bytes,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::AutoNum {
+            scheme: "bogusScheme".to_string(),
+        },
+    );
+
+    assert_eq!(
+        result,
+        Err(EditError::InvalidAutoNumScheme {
+            shape_id,
+            paragraph_index: 0,
+            scheme: "bogusScheme".to_string(),
+        })
+    );
+}
+
+#[test]
+fn set_paragraph_bullet_autonum_is_case_sensitive_and_rejects_a_wrong_case_variant() {
+    let garbage_bytes = b"not a zip file at all".to_vec();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_paragraph_bullet_and_reserialize(
+        &garbage_bytes,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::AutoNum {
+            scheme: "ArabicPeriod".to_string(),
+        },
+    );
+
+    assert_eq!(
+        result,
+        Err(EditError::InvalidAutoNumScheme {
+            shape_id,
+            paragraph_index: 0,
+            scheme: "ArabicPeriod".to_string(),
+        })
+    );
+}
+
+#[test]
+fn set_paragraph_bullet_autonum_accepts_a_representative_sample_of_the_41_named_schemes() {
+    // Not exhaustive over all 41 (AUTONUM_SCHEMES is a private edit.rs
+    // constant, not reachable from this external test crate) -- spot-checks
+    // the first, last, a common, and an obscure member instead.
+    for scheme in [
+        "alphaLcParenBoth",
+        "hindiAlpha1Period",
+        "arabicPeriod",
+        "ea1JpnKorPeriod",
+    ] {
+        let original = tiny_pkg_with_bullet_slide();
+        let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+        let edited = set_paragraph_bullet_and_reserialize(
+            &original,
+            SLIDE_PART,
+            shape_id,
+            0,
+            ParagraphBulletEdit::AutoNum {
+                scheme: scheme.to_string(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("scheme={scheme:?} must be accepted: {e}"));
+
+        assert_eq!(
+            resolve_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+                .and_then(|p| p.bullet)
+                .map(|b| b.kind),
+            Some(BulletKind::AutoNum {
+                scheme: scheme.to_string(),
+                start_at: None
+            })
+        );
+    }
+}
+
+#[test]
+fn set_paragraph_bullet_rejects_an_out_of_range_paragraph_index() {
+    let original = tiny_pkg_with_bullet_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2); // NoPPr has exactly 1 paragraph
+
+    let result = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        1,
+        ParagraphBulletEdit::None,
+    );
+
+    assert_eq!(
+        result,
+        Err(EditError::ParagraphIndexOutOfRange {
+            shape_id,
+            paragraph_index: 1,
+        })
+    );
+}
+
+#[test]
+fn set_paragraph_bullet_unknown_shape_id_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_bullet_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let result = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::None,
+    );
+
+    assert_eq!(result, Err(EditError::ShapeNotFound { shape_id }));
+}
+
+#[test]
+fn set_paragraph_bullet_rejects_an_unparseable_existing_ppr() {
+    let original = tiny_pkg_with_bullet_invalid_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2); // BadPPr
+
+    let result = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::Char { ch: '-' },
+    );
+
+    assert_eq!(
+        result,
+        Err(EditError::ParagraphBulletHasUnparseableProperties {
+            shape_id,
+            paragraph_index: 0,
+        })
+    );
+}
+
+#[test]
+fn set_paragraph_bullet_leaves_sibling_shapes_untouched() {
+    let original = tiny_pkg_with_bullet_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2); // NoPPr
+
+    let edited = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::Char { ch: '\u{2022}' },
+    )
+    .expect("must succeed");
+
+    let sibling_id = ObjectId::derive_shape(SLIDE_PART, 5); // Sibling
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&edited, SLIDE_PART, sibling_id, 0),
+        None,
+        "the untouched sibling paragraph must still have no a:pPr at all"
+    );
+    let other_id = ObjectId::derive_shape(SLIDE_PART, 4); // WithExistingBuChar
+    assert_eq!(
+        resolve_paragraph_props_via_engine(&edited, SLIDE_PART, other_id, 0)
+            .and_then(|p| p.bullet)
+            .map(|b| b.kind),
+        Some(BulletKind::Char("-".to_string())),
+        "an entirely different shape's own pre-existing bullet must be untouched"
+    );
+}
+
+#[test]
+fn set_paragraph_bullet_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_bullet_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::Char { ch: '\u{2022}' },
+    )
+    .expect("must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes().to_vec();
+    let original_declaration = SLIDE_BULLET_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_BULLET_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte -- \
+         got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+#[test]
+fn set_paragraph_bullet_reaches_a_shape_nested_inside_a_group() {
+    let original = tiny_pkg_with_group_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 11); // NestedTarget, one p:grpSp deep, no a:pPr
+
+    let edited = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        ParagraphBulletEdit::Char { ch: '\u{2022}' },
+    )
+    .expect("must succeed against a shape nested inside a group");
+
+    assert_eq!(
+        resolve_nested_paragraph_props_via_engine(&edited, SLIDE_PART, shape_id, 0)
+            .and_then(|p| p.bullet)
+            .map(|b| b.kind),
+        Some(BulletKind::Char("\u{2022}".to_string()))
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+// -------------------------------------------------------- hyperlink path
+
+#[test]
+fn set_hlink_click_inserts_fresh_when_none_before() {
+    let mut props = bare_run_props(0);
+    assert!(props.hlink_click.is_none());
+    props.set_hlink_click("rId7".to_string());
+    let h = props.hlink_click.expect("hlink_click must be Some after set_hlink_click");
+    assert_eq!(h.r_id, "rId7");
+    assert_eq!(h.at, props.at, "a freshly-inserted hlink reuses the rPr's own ChildRef as filler");
+}
+
+#[test]
+fn set_hlink_click_replaces_existing_preserving_its_captured_position() {
+    let mut props = bare_run_props(0);
+    let original_at = ChildRef { ordinal: 3, node: 99 };
+    props.hlink_click = Some(HlinkClick {
+        r_id: "rId1".to_string(),
+        unknown_attrs: Vec::new(),
+        at: original_at,
+    });
+    props.set_hlink_click("rId9".to_string());
+    let h = props.hlink_click.expect("still Some");
+    assert_eq!(h.r_id, "rId9");
+    assert_eq!(
+        h.at, original_at,
+        "replacing an existing hlink must reuse its own captured ChildRef, not the rPr's"
+    );
+}
+
+/// Slide 1: shape `cNvPr id="2"` ("Linked") has one run whose `a:rPr`
+/// already carries a real, typeable `<a:hlinkClick r:id="rId2"/>`
+/// (rId2 resolving, via this same fixture's own `SLIDE_HLINK_RELS`, to a
+/// real `TargetMode="External"` hyperlink relationship) -- the
+/// replace/remove path. Shape `cNvPr id="3"` ("Plain") has a bare,
+/// self-closing `<a:rPr lang="en-US"/>` with no hyperlink at all -- the
+/// fresh-insert path. Shape `cNvPr id="4"` ("ActionOnly") has an
+/// `a:hlinkClick` with `@action` but deliberately NO `@r:id` at all -- a
+/// real, legal ECMA `CT_Hyperlink` shape
+/// [`xenon_model::lift::hlink_click_fields`]'s own trial does not type
+/// (that function's own doc comment), exercising
+/// `EditError::UnsupportedExistingHyperlink`. Shape `cNvPr id="5"`
+/// ("NoProps") has a run with NO `a:rPr` element at all, exercising
+/// `EditError::RunHasNoProperties` (the same shared guard every other
+/// run-level primitive in this module already reuses).
+const SLIDE_HLINK_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Linked"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"><a:hlinkClick r:id="rId2"/></a:rPr><a:t>Linked</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Plain"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US"/><a:t>Plain</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="ActionOnly"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US"><a:hlinkClick action="ppaction://hlinksldjump"/></a:rPr><a:t>ActionOnly</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="NoProps"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>NoProps</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"#;
+
+/// `rId1` an unrelated, pre-existing EXTERNAL relationship (deliberately
+/// not an internal `slideLayout` reference: this fixture's own package
+/// carries no real `ppt/slideLayouts/slideLayout1.xml` part, and an
+/// internal reference to a part that does not actually exist would earn
+/// its own `BrokenReference` diagnostic on every `Package::open` this
+/// suite's own tests perform -- an External target is never resolved/
+/// fetched at all, so it carries no such requirement), so pruning/minting
+/// tests can tell "the unrelated row survived" apart from "the hyperlink
+/// row survived"; `rId2` the real external hyperlink shape `cNvPr id="2"`'s
+/// own `a:hlinkClick` already references.
+const SLIDE_HLINK_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/unrelated" TargetMode="External"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/original" TargetMode="External"/>
+</Relationships>"#;
+
+const SLIDE_RELS_PART: &str = "/ppt/slides/_rels/slide1.xml.rels";
+
+fn tiny_pkg_with_hyperlink_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_HLINK_XML),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_HLINK_RELS),
+    ])
+}
+
+/// The multi-part generalization of [`assert_only_named_part_changed`],
+/// needed since [`set_run_hyperlink_and_reserialize`] may touch up to TWO
+/// parts in one call (the slide part, always; its own `.rels` part,
+/// whenever a relationship was minted or pruned -- that primitive's own
+/// doc comment). Works at the raw ZIP-member level directly (compressed
+/// bytes/method/CRC32) rather than through `detect_losses`: that
+/// detector's own `touched_part` is singular and additionally requires
+/// the part to already exist on the BEFORE side
+/// (`LossDetectError::PartNotFound`), which a freshly-created `.rels`
+/// part (this primitive's own "no prior `.rels` file" case) would
+/// violate -- a direct member comparison has no such restriction.
+fn assert_only_named_parts_changed(before: &[u8], after: &[u8], changed_parts: &[&str]) {
+    let opc_limits = OpcLimits::default();
+    let before_inv = read_inventory(before, &opc_limits).expect("before package opens");
+    let after_inv = read_inventory(after, &opc_limits).expect("after package opens");
+    for entry in &before_inv.members {
+        let Some(name) = entry.part_name() else {
+            continue;
+        };
+        if changed_parts.contains(&name.as_str()) {
+            continue;
+        }
+        let after_entry = after_inv
+            .members
+            .iter()
+            .find(|m| m.part_name().as_deref() == Some(name.as_str()))
+            .unwrap_or_else(|| panic!("part {name} present before must still be present after"));
+        let before_raw =
+            read_member_raw_bytes(before, entry, &opc_limits).expect("before member reads");
+        let after_raw =
+            read_member_raw_bytes(after, after_entry, &opc_limits).expect("after member reads");
+        assert_eq!(
+            before_raw.bytes, after_raw.bytes,
+            "part {name} must be byte-identical (compressed bytes) but changed"
+        );
+        assert_eq!(
+            entry.crc32, after_entry.crc32,
+            "part {name}: CRC32 changed but this part is not in changed_parts"
+        );
+    }
+}
+
+#[test]
+fn round_trip_hyperlink_insert_creates_rels_file_when_none_existed() {
+    let original = tiny_pkg_with_slide(); // no ppt/slides/_rels/slide1.xml.rels at all
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3); // "TextBox 2", bare rPr
+
+    let edited = set_run_hyperlink_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        Some("https://example.com/fresh".to_string()),
+    )
+    .expect("insert against a part with no prior .rels file must succeed");
+
+    let props = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    let h = props.hlink_click.expect("run must now have a typed hlink_click");
+    assert_eq!(h.r_id, "rId1", "first-ever mint against an empty/absent .rels file is rId1");
+
+    let package = Package::open(&edited, &OpcLimits::default(), &XmlLimits::default())
+        .expect("edited bytes must open");
+    let edge = package
+        .rel_graph()
+        .edge(SLIDE_PART, "rId1")
+        .expect("rId1 must resolve in the freshly-created .rels file");
+    assert_eq!(edge.mode, RelMode::External);
+    assert_eq!(edge.target_raw, "https://example.com/fresh");
+}
+
+#[test]
+fn round_trip_hyperlink_insert_appends_to_existing_rels_file_preserving_prior_rows() {
+    let original = tiny_pkg_with_hyperlink_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3); // "Plain", bare rPr, no hlink yet
+
+    let edited = set_run_hyperlink_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        Some("https://example.com/plain".to_string()),
+    )
+    .expect("insert against a part with an existing, unrelated .rels file must succeed");
+
+    let props = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    let h = props.hlink_click.expect("run must now have a typed hlink_click");
+    assert_eq!(h.r_id, "rId3", "rId1/rId2 already taken -- fresh mint must be rId3");
+
+    let package = Package::open(&edited, &OpcLimits::default(), &XmlLimits::default())
+        .expect("edited bytes must open");
+    let graph = package.rel_graph();
+    assert_eq!(
+        graph.edge(SLIDE_PART, "rId1").map(|e| e.target_raw.as_str()),
+        Some("https://example.com/unrelated"),
+        "the pre-existing, unrelated relationship must survive untouched"
+    );
+    assert_eq!(
+        graph.edge(SLIDE_PART, "rId2").map(|e| e.target_raw.as_str()),
+        Some("https://example.com/original"),
+        "shape 2's own pre-existing hyperlink relationship must survive untouched"
+    );
+    let new_edge = graph.edge(SLIDE_PART, "rId3").expect("rId3 must resolve");
+    assert_eq!(new_edge.mode, RelMode::External);
+    assert_eq!(new_edge.target_raw, "https://example.com/plain");
+
+    assert_only_named_parts_changed(&original, &edited, &[SLIDE_PART, SLIDE_RELS_PART]);
+}
+
+#[test]
+fn round_trip_hyperlink_replace_mints_fresh_id_and_prunes_old_relationship() {
+    let original = tiny_pkg_with_hyperlink_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2); // "Linked", already hlinkClick r:id=rId2
+
+    let edited = set_run_hyperlink_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        Some("https://example.com/replaced".to_string()),
+    )
+    .expect("replace must succeed");
+
+    let props = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    let h = props.hlink_click.expect("run must still have a typed hlink_click");
+    assert_eq!(h.r_id, "rId3", "replace always mints a fresh id, never reuses rId2");
+
+    let package = Package::open(&edited, &OpcLimits::default(), &XmlLimits::default())
+        .expect("edited bytes must open");
+    let graph = package.rel_graph();
+    assert!(
+        graph.edge(SLIDE_PART, "rId2").is_none(),
+        "the prior relationship rId2 pointed at must be pruned on replace"
+    );
+    assert_eq!(
+        graph.edge(SLIDE_PART, "rId1").map(|e| e.target_raw.as_str()),
+        Some("../slideLayouts/slideLayout1.xml"),
+        "the unrelated slideLayout relationship must survive untouched"
+    );
+    let new_edge = graph.edge(SLIDE_PART, "rId3").expect("rId3 must resolve");
+    assert_eq!(new_edge.mode, RelMode::External);
+    assert_eq!(new_edge.target_raw, "https://example.com/replaced");
+
+    assert_only_named_parts_changed(&original, &edited, &[SLIDE_PART, SLIDE_RELS_PART]);
+}
+
+#[test]
+fn round_trip_hyperlink_remove_clears_element_and_prunes_relationship() {
+    let original = tiny_pkg_with_hyperlink_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2); // "Linked"
+
+    let edited = set_run_hyperlink_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, None)
+        .expect("remove must succeed");
+
+    let props = resolve_run_props_via_engine(&edited, SLIDE_PART, shape_id, 0, 0);
+    assert!(
+        props.hlink_click.is_none(),
+        "hlink_click must be None after removal"
+    );
+
+    let package = Package::open(&edited, &OpcLimits::default(), &XmlLimits::default())
+        .expect("edited bytes must open");
+    let graph = package.rel_graph();
+    assert!(
+        graph.edge(SLIDE_PART, "rId2").is_none(),
+        "the now-unreferenced relationship rId2 must be pruned"
+    );
+    assert_eq!(
+        graph.edge(SLIDE_PART, "rId1").map(|e| e.target_raw.as_str()),
+        Some("../slideLayouts/slideLayout1.xml"),
+        "the unrelated slideLayout relationship must survive untouched"
+    );
+
+    assert_only_named_parts_changed(&original, &edited, &[SLIDE_PART, SLIDE_RELS_PART]);
+}
+
+#[test]
+fn round_trip_hyperlink_edit_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_hyperlink_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let edited = set_run_hyperlink_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        Some("https://example.com/decl".to_string()),
+    )
+    .expect("must succeed");
+
+    let package = Package::open(&edited, &OpcLimits::default(), &XmlLimits::default())
+        .expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes().to_vec();
+    let original_declaration = SLIDE_HLINK_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_HLINK_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte -- \
+         got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+#[test]
+fn set_run_hyperlink_and_reserialize_rejects_empty_url() {
+    let original = tiny_pkg_with_hyperlink_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let err = set_run_hyperlink_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        Some(String::new()),
+    )
+    .expect_err("an empty url must be rejected before writing anything");
+    assert!(matches!(err, EditError::InvalidHyperlinkUrl { .. }));
+}
+
+#[test]
+fn set_run_hyperlink_and_reserialize_rejects_illegal_control_char_in_url() {
+    let original = tiny_pkg_with_hyperlink_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let err = set_run_hyperlink_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        Some("https://example.com/\u{0}bad".to_string()),
+    )
+    .expect_err("a raw NUL byte must be rejected before writing anything");
+    assert!(matches!(err, EditError::InvalidHyperlinkUrl { .. }));
+}
+
+#[test]
+fn set_run_hyperlink_and_reserialize_remove_with_no_existing_hyperlink_is_named_error() {
+    let original = tiny_pkg_with_hyperlink_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3); // "Plain", no hlink at all
+
+    let err = set_run_hyperlink_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, None)
+        .expect_err("removing a hyperlink that does not exist must be a named error");
+    assert!(matches!(err, EditError::NoHyperlinkChangeRequested { .. }));
+}
+
+#[test]
+fn set_run_hyperlink_and_reserialize_rejects_unsupported_existing_hyperlink_on_insert() {
+    let original = tiny_pkg_with_hyperlink_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 4); // "ActionOnly", hlinkClick w/ no @r:id
+
+    let err = set_run_hyperlink_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        Some("https://example.com/should-not-write".to_string()),
+    )
+    .expect_err("an action-only a:hlinkClick with no @r:id must not be silently duplicated");
+    assert!(matches!(err, EditError::UnsupportedExistingHyperlink { .. }));
+}
+
+#[test]
+fn set_run_hyperlink_and_reserialize_rejects_unsupported_existing_hyperlink_on_remove_too() {
+    let original = tiny_pkg_with_hyperlink_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 4); // "ActionOnly"
+
+    let err = set_run_hyperlink_and_reserialize(&original, SLIDE_PART, shape_id, 0, 0, None)
+        .expect_err(
+            "removal must not silently report NoHyperlinkChangeRequested when an unsupported \
+             a:hlinkClick genuinely is present",
+        );
+    assert!(matches!(err, EditError::UnsupportedExistingHyperlink { .. }));
+}
+
+#[test]
+fn set_run_hyperlink_and_reserialize_errors_on_run_with_no_rpr() {
+    let original = tiny_pkg_with_hyperlink_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 5); // "NoProps", a:r with no a:rPr at all
+
+    let err = set_run_hyperlink_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        Some("https://example.com/no-props".to_string()),
+    )
+    .expect_err("a run with no a:rPr at all is out of scope, same as every other run-style edit");
+    assert!(matches!(err, EditError::RunHasNoProperties { .. }));
+}
+
+#[test]
+fn set_run_hyperlink_and_reserialize_errors_on_unknown_shape_id() {
+    let original = tiny_pkg_with_hyperlink_slide();
+    let bogus_id = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let err = set_run_hyperlink_and_reserialize(
+        &original,
+        SLIDE_PART,
+        bogus_id,
+        0,
+        0,
+        Some("https://example.com/nope".to_string()),
+    )
+    .expect_err("an unknown shape id must be a clean error, not a panic");
+    assert!(matches!(err, EditError::ShapeNotFound { .. }));
 }

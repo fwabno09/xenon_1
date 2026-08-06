@@ -388,6 +388,39 @@
 //! [`xenon_xml::emit::emit_children`]'s own anchor merge alone. See
 //! [`emit_part_with_bg`]'s own doc comment for the full case-by-case
 //! reasoning.
+//!
+//! **This module's own PARAGRAPH-BULLET path** (as of this slice), one
+//! schema level down from the `p:cSld`-level path immediately above and a
+//! sibling of the "first PARAGRAPH-lifecycle path"/run-list path further
+//! up: [`ParagraphBulletOp`]/[`emit_part_with_paragraph_bullet_op`]/
+//! [`paragraph_bullet_op_sp_tree`]/[`paragraph_bullet_op_group`]/
+//! [`paragraph_bullet_op_shape`]/[`emit_txbody_with_bullet_op`]/
+//! [`emit_paragraph_with_bullet_op`] splice one paragraph's own `a:pPr`
+//! bullet-choice-group child (`a:buNone`/`a:buChar`/`a:buAutoNum`) for
+//! [`crate::edit::set_paragraph_bullet_and_reserialize`] — mirrors
+//! [`ParagraphOp`]'s own "small, `Copy`, lifetime-parameterized type,
+//! threaded through its own parallel group-aware descent rather than one
+//! more [`EditKind`] variant" shape (reusing [`shape_or_subtree_contains`]
+//! unchanged), for the identical reason: a genuinely fresh byte buffer
+//! payload with no permanent model object behind it in the general case.
+//! Splicing INTO an already-existing `a:pPr` ([`emit_para_props_with_bullet`])
+//! needed its own new technique, different from both `a:xfrm`-in-`p:spPr`
+//! (the bullet-choice slot is not schema-first or schema-last among
+//! `a:pPr`'s OTHER typed children, so neither "prepend" nor "append,
+//! sort by ordinal" places it correctly) and `p:spPr`'s own direct fill
+//! choice (`a:pPr`'s sibling typed fields are already cleanly typed, not
+//! deliberately bag-only the way fill/`a:ln` are, so no JIT raw-children
+//! scan was needed here) — see that function's own doc comment for the
+//! "before"/bullet/"after" three-way split this splice uses instead.
+//! [`synthesize_fresh_p_pr_xml`] is this path's own fresh-insert case,
+//! mirroring [`synthesize_new_paragraph_xml`]'s "genuinely new bytes, no
+//! source span" shape one level up. [`render_bullet_xml`]/[`BulletWrite`]
+//! render the caller's already-validated edit request to bytes before any
+//! of the above ever runs — the first write path in this crate to splice a
+//! caller-supplied Unicode value into an XML ATTRIBUTE rather than element
+//! content, needing its own small attribute-value escaper
+//! ([`push_escaped_attr_char`]) `xenon_xml::text::escape_text`'s own
+//! element-content-only rules do not cover.
 
 use xenon_xml::emit::{emit_children, Anchor, RawTypedChild, UnknownBag};
 use xenon_xml::rawtree::{RawKind, RawTree, Span};
@@ -395,8 +428,8 @@ use xenon_xml::text::escape_text;
 
 use crate::object_id::ObjectId;
 use crate::tree::{
-    ChildRef, ColorValue, GroupShape, LiftedPart, LnProps, Paragraph, Run, RunProps, Shape,
-    ShapeNode, ShapeTree, SpPr, TextBody, UnderlineKind, Xfrm,
+    AlignKind, ChildRef, ColorValue, GroupShape, LiftedPart, LnProps, ParaProps, Paragraph, Run,
+    RunProps, Shape, ShapeNode, ShapeTree, SpPr, TextBody, UnderlineKind, Xfrm,
 };
 
 /// What (if anything) one edit did to a run's `RunProps::color` --
@@ -427,6 +460,49 @@ pub enum ColorEdit {
     },
 }
 
+/// What (if anything) one edit did to a run's `RunProps::hlink_click` --
+/// threaded down through [`RunEdit::Style`]/[`EditKind::RunStyle`]
+/// alongside [`ColorEdit`] for the identical reason that enum's own doc
+/// comment states (lets a call that touches only bold/italic/underline/
+/// size/color reuse `a:rPr`'s original CONTENT bytes verbatim when hlink
+/// is ALSO untouched -- see [`emit_run_props`]'s own combined condition).
+/// Unlike [`ColorEdit`], this enum has a FOURTH variant,
+/// [`HlinkEdit::Removed`]: [`crate::edit::set_run_hyperlink_and_reserialize`]'s
+/// `url: None` case actually DELETES the `a:hlinkClick` element outright --
+/// a capability no color-editing primitive has needed yet (no earlier
+/// `a:rPr`-level edit primitive ever removed a child it did not also
+/// replace).
+#[derive(Debug, Clone, Copy)]
+pub enum HlinkEdit {
+    /// This edit did not touch `RunProps::hlink_click` at all -- it is
+    /// exactly whatever it was before the edit (`None`, or a pre-existing
+    /// [`crate::tree::HlinkClick`] untouched by this call).
+    Untouched,
+    /// This edit set a fresh hyperlink; `RunProps::hlink_click` was `None`
+    /// before.
+    Inserted,
+    /// This edit replaced an already-authored hyperlink's own `@r:id`;
+    /// carries that prior `a:hlinkClick`'s own captured ordinal (same
+    /// meaning [`ColorEdit::Replaced`]'s own `ordinal`).
+    Replaced {
+        /// The prior `a:hlinkClick`'s own captured ordinal among `a:rPr`'s
+        /// typed children.
+        ordinal: u32,
+    },
+    /// This edit removed an already-authored hyperlink outright --
+    /// `RunProps::hlink_click` is `None` AFTER this edit but (unlike
+    /// every [`ColorEdit`] variant, which has no removal case at all) WAS
+    /// `Some` before it. No ordinal payload: the removed child contributes
+    /// no [`xenon_xml::emit::RawTypedChild`] to the re-emitted content at
+    /// all -- it is simply omitted, the same "deletion is omission, let
+    /// `emit_children`'s anchor-projection rule re-anchor whatever bag
+    /// entry had been anchored to it" posture
+    /// [`crate::edit::delete_run_and_reserialize`]/
+    /// [`crate::edit::delete_paragraph_and_reserialize`] already establish
+    /// one level up.
+    Removed,
+}
+
 /// Which of a run's own two edit kinds a single [`emit_run`]/
 /// [`emit_paragraph`]/[`emit_txbody`] descent is threading down to its one
 /// target run — the generalization of what those three functions used to
@@ -446,9 +522,14 @@ pub enum RunEdit {
     /// underline/size are read straight back out of the already-mutated
     /// `RunProps` by [`build_run_props_start_tag`]; only the color signal
     /// needs threading down separately, unchanged from before this slice).
+    /// `hlink_edit` is [`HlinkEdit`]'s own identical-purpose signal for
+    /// `RunProps::hlink_click`, threaded down alongside it (that enum's
+    /// own doc comment).
     Style {
         /// Whether/how this edit touched `RunProps::color`.
         color_edit: ColorEdit,
+        /// Whether/how this edit touched `RunProps::hlink_click`.
+        hlink_edit: HlinkEdit,
     },
     /// Edit the target run's own `a:t` text content — see [`TextEdit`]'s
     /// own doc comment.
@@ -681,17 +762,46 @@ pub enum LnFillEdit {
     },
 }
 
-/// Which of this module's five edit kinds a single [`emit_edited_part`]
+/// New value for `p:spPr`'s own `EG_EffectProperties` slot
+/// ([`crate::edit::set_shape_shadow_and_reserialize`]'s own payload,
+/// threaded through [`EditKind::ShapeShadow`] down to
+/// [`render_effect_lst_bytes`]/[`emit_sp_pr_effect`]) — `Copy`, the same
+/// "fixed-width fields only, never a `String`" reason [`FillWrite`]'s own
+/// doc comment already gives, so [`EditKind`] itself keeps its own
+/// established `Copy` derive. `rgb_hex` is a validated `[u8; 6]`, never a
+/// `String` — see [`crate::edit::rgb_hex_bytes`]'s own doc comment for the
+/// upstream guarantee making this conversion lossless.
+#[derive(Debug, Clone, Copy)]
+pub struct ShadowWrite {
+    /// `a:outerShdw`'s own color choice child, `a:srgbClr@val`.
+    pub rgb_hex: [u8; 6],
+    /// `a:srgbClr/a:alpha@val` — thousandths of a percent (ECMA
+    /// `ST_PositiveFixedPercentage`, `0..=100_000`), always written (this
+    /// primitive's `alpha_pct1000` is a required field, never independently
+    /// optional the way [`LnWrite::rgb_hex`] is — see
+    /// [`crate::edit::ShapeShadowEdit::alpha_pct1000`]'s own doc comment).
+    pub alpha_pct1000: u32,
+    /// `a:outerShdw@blurRad`, EMU (ECMA `ST_PositiveCoordinate`).
+    pub blur_emu: i64,
+    /// `a:outerShdw@dist`, EMU (ECMA `ST_PositiveCoordinate`).
+    pub dist_emu: i64,
+    /// `a:outerShdw@dir`, 60,000ths of a degree (ECMA
+    /// `ST_PositiveFixedAngle`).
+    pub direction_60kdeg: u32,
+}
+
+/// Which of this module's six edit kinds a single [`emit_edited_part`]
 /// call is performing — run-style (`RunStyleEdit`'s own splice), run-text
 /// (`a:t`), shape-transform (`a:xfrm`), shape-fill (`p:spPr`'s own direct
-/// fill choice — this slice's own addition), or shape-line (`a:ln`, this
-/// slice's other addition). Exactly one
+/// fill choice), shape-line (`a:ln`), or shape-shadow (`p:spPr`'s own
+/// `EG_EffectProperties` slot — this slice's own addition). Exactly one
 /// variant is active per call, mirroring `edit.rs`'s own separate
 /// top-level orchestrators ([`crate::edit::set_run_style_and_reserialize`]
 /// / [`crate::edit::set_run_text_and_reserialize`] /
 /// [`crate::edit::set_shape_transform_and_reserialize`] /
 /// [`crate::edit::set_shape_fill_and_reserialize`] /
-/// [`crate::edit::set_shape_line_and_reserialize`]), each of which
+/// [`crate::edit::set_shape_line_and_reserialize`] /
+/// [`crate::edit::set_shape_shadow_and_reserialize`]), each of which
 /// only ever knows how to build the one variant it needs — never a single
 /// struct carrying every edit kind's fields side by side as unused
 /// `Option`s, which would let a caller accidentally populate (or a future
@@ -709,7 +819,9 @@ pub enum EditKind {
     /// Edit one run's own `a:rPr` — `paragraph_index`/`run_index` identify
     /// it within the target shape (unchanged meaning from every version of
     /// this module before this slice); `color_edit` says whether/how this
-    /// touched `RunProps::color` (see [`ColorEdit`]'s own doc comment).
+    /// touched `RunProps::color` (see [`ColorEdit`]'s own doc comment);
+    /// `hlink_edit` is [`HlinkEdit`]'s own identical-purpose signal for
+    /// `RunProps::hlink_click`.
     RunStyle {
         /// The target paragraph's index within the shape's `p:txBody`.
         paragraph_index: u32,
@@ -717,6 +829,8 @@ pub enum EditKind {
         run_index: u32,
         /// Whether/how this edit touched `RunProps::color`.
         color_edit: ColorEdit,
+        /// Whether/how this edit touched `RunProps::hlink_click`.
+        hlink_edit: HlinkEdit,
     },
     /// Edit one run's own `a:t` text content — same `paragraph_index`/
     /// `run_index` identity shape as `RunStyle`; `text_edit` says whether
@@ -764,6 +878,44 @@ pub enum EditKind {
         write: LnWrite,
         /// Whether this edit touched `a:ln`'s own `@w` attribute.
         w_touched: bool,
+    },
+    /// Edit one shape's own `p:spPr`'s `EG_EffectProperties` slot —
+    /// `Some(write)` replaces it wholesale with a fresh `a:effectLst`
+    /// wrapping exactly one `a:outerShdw`; `None` removes any existing
+    /// `a:effectLst` entirely (this primitive never WRITES an empty marker
+    /// the way [`EditKind::ShapeFill`]'s own `FillWrite::NoFill` does —
+    /// there is no ECMA `EG_EffectProperties` choice meaning "explicitly no
+    /// effects", so "no shadow" is the slot's own ABSENCE, not a value —
+    /// see [`crate::edit::ShapeShadowEdit`]'s own doc comment). Same
+    /// "no threaded pre-existing-state signal" posture as
+    /// [`EditKind::ShapeFill`]/[`EditKind::ShapeLine`]'s own doc comments
+    /// state — [`crate::emit::emit_sp_pr_effect`] re-derives `a:effectLst`'s
+    /// own current state itself via [`crate::lift::scan_sp_pr_effect`].
+    ShapeShadow {
+        /// The new `EG_EffectProperties` value, or `None` to remove it.
+        write: Option<ShadowWrite>,
+    },
+    /// Edit one paragraph's own `a:pPr@algn` — `paragraph_index` identifies
+    /// it within the target shape's `p:txBody`; `align` is the new target
+    /// value (`None` removes `@algn` entirely, reverting to inherited/
+    /// default alignment). Unlike every other variant above, this one
+    /// carries no extra "was there a prior value" signal at all:
+    /// [`emit_paragraph_align`] re-derives "existing `a:pPr` to rebuild"
+    /// vs. "none at all, fresh-insert-or-no-op" directly from
+    /// [`crate::tree::Paragraph::props`] itself (`Some`/`None`) — unlike
+    /// `a:rPr`'s `sz`/`b`/`i`/`u` (several independent attributes, only
+    /// some of which any one call might touch —
+    /// [`build_run_props_start_tag`]'s own doc comment) there is exactly
+    /// ONE attribute in play here, so there is no "which of several
+    /// fields did THIS call touch" ambiguity a model mutation would
+    /// otherwise be needed to resolve — see
+    /// [`crate::edit::set_paragraph_alignment_and_reserialize`]'s own doc
+    /// comment for the full reasoning.
+    ParagraphAlign {
+        /// The target paragraph's index within the shape's `p:txBody`.
+        paragraph_index: u32,
+        /// The new `@algn` value; `None` removes the attribute.
+        align: Option<AlignKind>,
     },
 }
 
@@ -1091,82 +1243,156 @@ fn wrap_run_props(tree: &RawTree, elem_node: usize, start_tag: &[u8], content: &
     out
 }
 
+/// Hand-synthesizes one fresh `<a:hlinkClick r:id="..."/>` element's
+/// complete bytes -- [`crate::edit::set_run_hyperlink_and_reserialize`]'s
+/// own Insert/Replace path, one `a:rPr`-child level down from
+/// [`synthesize_new_shape_xml`]'s own "genuinely new bytes" posture.
+/// Deliberately WHOLESALE, matching
+/// [`crate::edit::SlideBackgroundEdit`]'s own documented "every call
+/// replaces content wholesale, never a partial edit" posture: even a
+/// REPLACE of an already-authored `a:hlinkClick` that carried other
+/// attributes (`@tooltip`, `@action`, `@history`, …) drops all of that --
+/// the fresh element always carries `@r:id` alone (see
+/// [`crate::tree::HlinkClick::unknown_attrs`]'s own doc comment for the
+/// same limitation stated at the model level). Inlines its own
+/// `xmlns:r="..."` declaration rather than relying on whatever the rest of
+/// the document happens to already bind: unlike `p:`/`a:` (used by the
+/// document's own root element, so trivially always in scope for anything
+/// this crate ever splices into a slide part), a slide with zero existing
+/// `r:`-namespaced attributes anywhere could in principle never bind the
+/// prefix at all -- rare in practice (every real, PowerPoint-authored
+/// slide declares it regardless of use) but not assumed, the same
+/// REL-REQ-5 "don't depend on an unstated fact" posture this module
+/// already takes throughout. `r_id` is escaped via [`escape_attr_value`]
+/// even though a mint id is always ASCII alnum by construction (the
+/// `rId{N}` scheme every real call site actually uses) -- defense in
+/// depth, not load-bearing today.
+fn build_hlink_click_bytes(r_id: &str) -> Vec<u8> {
+    format!(
+        r#"<a:hlinkClick xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="{}"/>"#,
+        escape_attr_value(r_id)
+    )
+    .into_bytes()
+}
+
 /// `a:rPr` (the leaf): rebuild both its own START TAG (around mutated
 /// `b`/`i`/`u`, via [`build_run_props_start_tag`]) and, when `color_edit`
-/// says this edit actually touched `RunProps::color`, its CONTENT (around
-/// a mutated `a:solidFill`) from the run's own (already mutated)
+/// and/or `hlink_edit` says this edit actually touched `RunProps::color`/
+/// `RunProps::hlink_click`, its CONTENT (around a mutated `a:solidFill`
+/// and/or `a:hlinkClick`) from the run's own (already mutated)
 /// [`RunProps`] — superseding the color-only version this module shipped
-/// with commit c01b897, now combinable with bold/italic/underline in one
-/// call. When `color_edit` is [`ColorEdit::Untouched`], content is reused
+/// with commit c01b897, now combinable with bold/italic/underline/hyperlink
+/// in one call. When BOTH `color_edit` and `hlink_edit` are
+/// [`ColorEdit::Untouched`]/[`HlinkEdit::Untouched`], content is reused
 /// verbatim via [`original_run_props_content`] instead ([`emit_run_props`]
-/// doesn't so much as look at `props.color`, `props.highlight`,
-/// `props.latin`, `props.ea`, or `props.cs` on that path) — see this
-/// function's own field-by-field reasoning below for the touched path,
-/// unchanged from the color-only feature.
-fn emit_run_props(tree: &RawTree, props: &RunProps, color_edit: ColorEdit) -> Option<Vec<u8>> {
+/// doesn't so much as look at `props.color`/`props.hlink_click`/
+/// `props.highlight`/`props.latin`/`props.ea`/`props.cs` on that path) —
+/// see this function's own field-by-field reasoning below for the touched
+/// path.
+///
+/// Either signal alone (or both together) enters the rebuild path. Each of
+/// `color`/`hlink_click`'s own resulting [`RawTypedChild`] (`Some` when
+/// untouched-but-present, freshly built when Inserted/Replaced, absent
+/// entirely when `hlink_edit` is [`HlinkEdit::Removed`] or the field was
+/// simply never present) is bucketed by whether it carries a REAL captured
+/// ordinal: a `None`-ordinal (freshly Inserted) item has no true document
+/// position to sort by, so it is placed directly at this level's own
+/// front (`a:solidFill` — ECMA `CT_TextCharacterProperties`'s own fill
+/// group sits before `effectLst`/`highlight`/`latin`/`ea`/`cs`/`hlinkClick`
+/// entirely) or back (`a:hlinkClick` — that same sequence's own last-typed
+/// slot here, after `cs`) by construction; every item that DOES carry a
+/// real ordinal (untouched-verbatim, or Replaced-in-place) — `highlight`/
+/// `latin`/`ea`/`cs` always fall in this bucket, never being a target of
+/// any edit this module knows about yet — is collected into one middle
+/// group and sorted by that ordinal, the same defensive "correct even
+/// against a non-schema-order-authored file" posture the original
+/// color-only `Replaced` arm already established.
+fn emit_run_props(
+    tree: &RawTree,
+    props: &RunProps,
+    color_edit: ColorEdit,
+    hlink_edit: HlinkEdit,
+) -> Option<Vec<u8>> {
     let elem_node = props.at.node;
     let start_tag = build_run_props_start_tag(tree, elem_node, props);
 
-    let content = match color_edit {
-        ColorEdit::Untouched => original_run_props_content(tree, elem_node),
-        ColorEdit::Inserted | ColorEdit::Replaced { .. } => {
-            let ColorValue::Srgb(hex) = &props.color.as_ref()?.value else {
-                // set_solid_fill_rgb only ever produces ColorValue::Srgb;
-                // anything else here means this was called against an
-                // unmutated RunProps -- a caller bug, degraded rather than
-                // panicked (REL-REQ-5).
-                return None;
-            };
-            let solid_fill_bytes =
-                format!(r#"<a:solidFill><a:srgbClr val="{hex}"/></a:solidFill>"#).into_bytes();
+    let color_untouched = matches!(color_edit, ColorEdit::Untouched);
+    let hlink_untouched = matches!(hlink_edit, HlinkEdit::Untouched);
 
-            // The run's other rPr-typed children (latin/ea/cs/highlight),
-            // each still verbatim, sorted by their own original ordinal
-            // (schema/document order).
-            let mut others: Vec<RawTypedChild> = Vec::with_capacity(4);
-            if let Some(highlight) = &props.highlight {
-                others.push(raw_typed(tree, highlight.at));
+    let content = if color_untouched && hlink_untouched {
+        original_run_props_content(tree, elem_node)
+    } else {
+        let color_item: Option<RawTypedChild> = match color_edit {
+            ColorEdit::Untouched => props.color.as_ref().map(|c| raw_typed(tree, c.at)),
+            ColorEdit::Inserted | ColorEdit::Replaced { .. } => {
+                let ColorValue::Srgb(hex) = &props.color.as_ref()?.value else {
+                    // set_solid_fill_rgb only ever produces ColorValue::Srgb;
+                    // anything else here means this was called against an
+                    // unmutated RunProps -- a caller bug, degraded rather
+                    // than panicked (REL-REQ-5).
+                    return None;
+                };
+                let bytes =
+                    format!(r#"<a:solidFill><a:srgbClr val="{hex}"/></a:solidFill>"#).into_bytes();
+                let ordinal = match color_edit {
+                    ColorEdit::Replaced { ordinal } => Some(ordinal),
+                    _ => None,
+                };
+                Some(RawTypedChild { ordinal, bytes })
             }
-            if let Some(latin) = &props.latin {
-                others.push(raw_typed(tree, latin.at));
-            }
-            if let Some(ea) = &props.ea {
-                others.push(raw_typed(tree, ea.at));
-            }
-            if let Some(cs) = &props.cs {
-                others.push(raw_typed(tree, cs.at));
-            }
-            others.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
+        };
 
-            let mut items = Vec::with_capacity(others.len() + 1);
-            match color_edit {
-                ColorEdit::Replaced { ordinal } => {
-                    items.push(RawTypedChild {
-                        ordinal: Some(ordinal),
-                        bytes: solid_fill_bytes,
-                    });
-                    items.extend(others);
-                    items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
-                }
-                ColorEdit::Inserted | ColorEdit::Untouched => {
-                    // Fresh insert: schema-first among latin/ea/cs/highlight
-                    // (ECMA CT_TextCharacterProperties orders the
-                    // fill-choice group before effectLst/highlight/uLn/
-                    // uFill/latin/ea/cs), so this always belongs at the
-                    // front of this level's typed array. (`Untouched` is
-                    // unreachable in this match arm -- the outer match
-                    // already excluded it -- listed only so this inner
-                    // match stays exhaustive without a wildcard, REL-REQ-5
-                    // "total, not silently-wildcarded" posture.)
-                    items.push(RawTypedChild {
-                        ordinal: None,
-                        bytes: solid_fill_bytes,
-                    });
-                    items.extend(others);
-                }
+        let hlink_item: Option<RawTypedChild> = match hlink_edit {
+            HlinkEdit::Untouched => props.hlink_click.as_ref().map(|h| raw_typed(tree, h.at)),
+            HlinkEdit::Removed => None,
+            HlinkEdit::Inserted | HlinkEdit::Replaced { .. } => {
+                let bytes = build_hlink_click_bytes(&props.hlink_click.as_ref()?.r_id);
+                let ordinal = match hlink_edit {
+                    HlinkEdit::Replaced { ordinal } => Some(ordinal),
+                    _ => None,
+                };
+                Some(RawTypedChild { ordinal, bytes })
             }
-            merged_content(&items, &props.unknown)
+        };
+
+        let mut front: Vec<RawTypedChild> = Vec::with_capacity(1);
+        let mut middle: Vec<RawTypedChild> = Vec::with_capacity(4);
+        let mut back: Vec<RawTypedChild> = Vec::with_capacity(1);
+
+        if let Some(item) = color_item {
+            if item.ordinal.is_some() {
+                middle.push(item);
+            } else {
+                front.push(item);
+            }
         }
+        if let Some(highlight) = &props.highlight {
+            middle.push(raw_typed(tree, highlight.at));
+        }
+        if let Some(latin) = &props.latin {
+            middle.push(raw_typed(tree, latin.at));
+        }
+        if let Some(ea) = &props.ea {
+            middle.push(raw_typed(tree, ea.at));
+        }
+        if let Some(cs) = &props.cs {
+            middle.push(raw_typed(tree, cs.at));
+        }
+        if let Some(item) = hlink_item {
+            if item.ordinal.is_some() {
+                middle.push(item);
+            } else {
+                back.push(item);
+            }
+        }
+        middle.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
+
+        let mut items = Vec::with_capacity(front.len() + middle.len() + back.len());
+        items.extend(front);
+        items.extend(middle);
+        items.extend(back);
+
+        merged_content(&items, &props.unknown)
     };
 
     Some(wrap_run_props(tree, elem_node, &start_tag, &content))
@@ -1206,9 +1432,12 @@ fn emit_run_props(tree: &RawTree, props: &RunProps, color_edit: ColorEdit) -> Op
 /// [`wrap_element`] against it).
 fn emit_run(tree: &RawTree, run: &Run, run_edit: RunEdit) -> Option<Vec<u8>> {
     match run_edit {
-        RunEdit::Style { color_edit } => {
+        RunEdit::Style {
+            color_edit,
+            hlink_edit,
+        } => {
             let props = run.r_pr.as_ref()?;
-            let rpr_bytes = emit_run_props(tree, props, color_edit)?;
+            let rpr_bytes = emit_run_props(tree, props, color_edit, hlink_edit)?;
             let mut items = vec![RawTypedChild {
                 ordinal: Some(props.at.ordinal),
                 bytes: rpr_bytes,
@@ -2075,6 +2304,147 @@ fn emit_sp_pr_ln(
     Some(wrap_element(tree, sp_pr_node, &out))
 }
 
+// ------------------------------------------------------ shape-shadow splice
+
+/// `<a:outerShdw blurRad="…" dist="…" dir="…"><a:srgbClr val="…"><a:alpha
+/// val="…"/></a:srgbClr></a:outerShdw>` — ECMA-376 `CT_OuterShadowEffect`'s
+/// own attribute order (`blurRad`, `dist`, `dir`), one `EG_ColorChoice`
+/// child (always `a:srgbClr` here — this primitive's only writable color
+/// choice, the same "one flat color, no theme/scheme/system choice" scope
+/// [`render_solid_fill_bytes`]'s own doc comment already states one schema
+/// level over) wrapping an unconditional `a:alpha` — see
+/// [`ShadowWrite::alpha_pct1000`]'s own doc comment for why this is never
+/// omitted the way [`render_fill_bytes`]'s sibling fields sometimes are:
+/// `alpha_pct1000` is a required field on
+/// [`crate::edit::ShapeShadowEdit`], not an independently optional one, so
+/// there is no "caller never asked for this" case to distinguish from "the
+/// caller asked for the ECMA default" — every call writes the child.
+fn render_outer_shdw_bytes(write: ShadowWrite) -> Vec<u8> {
+    let mut out = Vec::with_capacity(112);
+    out.extend_from_slice(b"<a:outerShdw");
+    push_attr(&mut out, b"blurRad", write.blur_emu.to_string().as_bytes());
+    push_attr(&mut out, b"dist", write.dist_emu.to_string().as_bytes());
+    push_attr(
+        &mut out,
+        b"dir",
+        write.direction_60kdeg.to_string().as_bytes(),
+    );
+    out.push(b'>');
+    out.extend_from_slice(br#"<a:srgbClr val=""#);
+    out.extend_from_slice(&write.rgb_hex);
+    out.extend_from_slice(br#""><a:alpha val=""#);
+    out.extend_from_slice(write.alpha_pct1000.to_string().as_bytes());
+    out.extend_from_slice(br#""/></a:srgbClr></a:outerShdw>"#);
+    out
+}
+
+/// `<a:effectLst>` wrapping [`render_outer_shdw_bytes`], or nothing at all
+/// — [`crate::edit::set_shape_shadow_and_reserialize`]'s own `Option`
+/// dichotomy ([`crate::edit::ShapeShadowEdit`]'s own doc comment: `None`
+/// means the `EG_EffectProperties` slot's own ABSENCE, not a written
+/// value) realized as bytes: `None` in, empty `Vec` out. [`emit_sp_pr_effect`]
+/// relies on this emptiness directly — splicing zero bytes at a "replace"
+/// position deletes that child from the output, and splicing zero bytes at
+/// an "insert" position is a true no-op, so one splice walk handles every
+/// one of "replace with a shadow", "remove an existing one", "insert a
+/// fresh one", and "nothing to do" without a separate branch per case (see
+/// that function's own doc comment).
+fn render_effect_lst_bytes(write: Option<ShadowWrite>) -> Vec<u8> {
+    match write {
+        None => Vec::new(),
+        Some(w) => {
+            let shdw = render_outer_shdw_bytes(w);
+            let mut out = Vec::with_capacity(shdw.len() + 28);
+            out.extend_from_slice(b"<a:effectLst>");
+            out.extend_from_slice(&shdw);
+            out.extend_from_slice(b"</a:effectLst>");
+            out
+        }
+    }
+}
+
+/// `p:spPr`'s own `EG_EffectProperties` slot ([`EditKind::ShapeShadow`]) —
+/// the effect-level counterpart of [`emit_sp_pr_fill`]/[`emit_sp_pr_ln`]'s
+/// own splices, the schema slot immediately after `a:ln` (ECMA's own fixed
+/// sequence, [`emit_sp_pr_fill`]'s own doc comment: `xfrm?, geometry?,
+/// fill?, ln?, EG_EffectProperties?, …`). **Bypasses `p:spPr`'s own
+/// typed/bag partition entirely**, walking [`sp_pr_children`] directly, the
+/// identical reason [`emit_sp_pr_fill`]/[`emit_sp_pr_ln`]'s own doc
+/// comments each give in full: typing `a:effectLst` permanently on
+/// [`crate::tree::SpPr`] would remove it from [`crate::tree::SpPr::unknown`]
+/// for every part this crate ever lifts, not just the ones this primitive
+/// touches.
+///
+/// [`crate::lift::scan_sp_pr_effect`] locates the existing `a:effectLst`
+/// (if any) among `sp_pr_node`'s own raw children; this function substitutes
+/// [`render_effect_lst_bytes`]'s own output for that one child's original
+/// span when found, or splices it in immediately after `a:ln`'s own child —
+/// or, when `a:ln` itself is absent, immediately after the fill choice's own
+/// child (both located via the same [`crate::lift::scan_sp_pr_fill_and_ln`]
+/// scan [`emit_sp_pr_fill`] already uses one slot over) — when not found.
+/// `write: None` against an absent `a:effectLst` degrades to splicing in
+/// zero bytes at that same computed position: a true byte-for-byte no-op,
+/// not a special case ([`render_effect_lst_bytes`]'s own doc comment).
+///
+/// **Known limitation, stated honestly (the same class of gap
+/// [`emit_sp_pr_fill`]/[`emit_sp_pr_ln`]'s own doc comments already flag one
+/// slot each up the sequence):** when a fresh `a:effectLst` is being
+/// inserted, `a:ln` AND the fill choice are BOTH absent, and `p:spPr`
+/// nonetheless carries unmodeled trailing content that schema-follows
+/// `EG_EffectProperties` (`a:scene3d`/`a:sp3d`/`a:extLst`), this function
+/// has no marker to splice ahead of and falls back to appending at the very
+/// end of `p:spPr`'s own children — schema-backwards exactly when that
+/// specific trailing content exists. Out of scope to close in this slice
+/// for the identical reason already given one level up; every test this
+/// function ships avoids exercising that specific combination.
+///
+/// A pre-existing `a:effectDag` in this same slot is never reached here at
+/// all — [`crate::edit::set_shape_shadow_and_reserialize`] rejects that
+/// case with [`crate::edit::EditError::UnsupportedExistingEffect`] before
+/// ever calling [`emit_edited_part`], for both `Some`/`None` requests alike
+/// (that function's own doc comment). This function stays total rather than
+/// re-deriving that guard (REL-REQ-5): were it somehow reached anyway
+/// (a caller-invariant violation, never expected in practice), an
+/// `a:effectDag` child is simply replayed verbatim like any other untouched
+/// sibling — [`crate::lift::scan_sp_pr_effect`]'s own second return value is
+/// deliberately not even threaded into this function's own signature, since
+/// nothing here needs to branch on it.
+fn emit_sp_pr_effect(
+    tree: &RawTree,
+    sp_pr_node: usize,
+    write: Option<ShadowWrite>,
+) -> Option<Vec<u8>> {
+    let (existing_effect_lst, _existing_effect_dag) =
+        crate::lift::scan_sp_pr_effect(tree, sp_pr_node);
+    let new_bytes = render_effect_lst_bytes(write);
+    let replace_node = existing_effect_lst.map(|e| e.node);
+
+    let (existing_fill, existing_ln) = crate::lift::scan_sp_pr_fill_and_ln(tree, sp_pr_node);
+    let insert_after_node = existing_ln
+        .as_ref()
+        .map(|l| l.at.node)
+        .or_else(|| existing_fill.as_ref().map(|f| f.at.node));
+
+    let mut out = Vec::with_capacity(new_bytes.len() + 128);
+    let mut placed = false;
+    for &child in sp_pr_children(tree, sp_pr_node) {
+        if Some(child) == replace_node {
+            out.extend_from_slice(&new_bytes);
+            placed = true;
+            continue;
+        }
+        out.extend_from_slice(&raw_bytes(tree, child));
+        if !placed && replace_node.is_none() && Some(child) == insert_after_node {
+            out.extend_from_slice(&new_bytes);
+            placed = true;
+        }
+    }
+    if !placed {
+        out.extend_from_slice(&new_bytes);
+    }
+    Some(wrap_element(tree, sp_pr_node, &out))
+}
+
 /// `p:spPr` verbatim (if present) plus `p:txBody` recursed via
 /// [`emit_txbody`] — the one subtree shape BOTH [`EditKind::RunStyle`] and
 /// [`EditKind::RunText`] take (this module's own doc comment: `RunText`
@@ -2130,12 +2500,16 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
             paragraph_index,
             run_index,
             color_edit,
+            hlink_edit,
         } => emit_shape_run_edit(
             tree,
             shape,
             paragraph_index,
             run_index,
-            RunEdit::Style { color_edit },
+            RunEdit::Style {
+                color_edit,
+                hlink_edit,
+            },
         ),
         EditKind::RunText {
             paragraph_index,
@@ -2190,6 +2564,42 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
             if let Some(body) = &shape.body {
                 items.push(raw_typed(tree, body.at));
             }
+            Some(wrap_element(
+                tree,
+                shape.at.node,
+                &merged_content(&items, &shape.unknown),
+            ))
+        }
+        EditKind::ShapeShadow { write } => {
+            let sp_pr = shape.sp_pr.as_ref()?;
+            let sp_pr_bytes = emit_sp_pr_effect(tree, sp_pr.at.node, write)?;
+            let mut items = vec![RawTypedChild {
+                ordinal: Some(sp_pr.at.ordinal),
+                bytes: sp_pr_bytes,
+            }];
+            if let Some(body) = &shape.body {
+                items.push(raw_typed(tree, body.at));
+            }
+            Some(wrap_element(
+                tree,
+                shape.at.node,
+                &merged_content(&items, &shape.unknown),
+            ))
+        }
+        EditKind::ParagraphAlign {
+            paragraph_index,
+            align,
+        } => {
+            let mut items = Vec::with_capacity(2);
+            if let Some(sp_pr) = &shape.sp_pr {
+                items.push(raw_typed(tree, sp_pr.at));
+            }
+            let body = shape.body.as_ref()?;
+            let body_bytes = emit_txbody_paragraph_align(tree, body, paragraph_index, align)?;
+            items.push(RawTypedChild {
+                ordinal: Some(body.at.ordinal),
+                bytes: body_bytes,
+            });
             Some(wrap_element(
                 tree,
                 shape.at.node,
@@ -4652,5 +5062,858 @@ pub fn emit_part_with_ungrouped_group(
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes =
         emit_sp_tree_with_ungrouped_group(tree, &lifted.tree, group_id, child_edits)?;
+    Some(wrap_part_root(tree, lifted, sp_tree_bytes))
+}
+
+// -------------------------------------------------- paragraph-alignment path
+
+/// `@algn`'s ECMA `ST_TextAlignType` lexical space, WRITE direction — the
+/// exact reverse of `xenon_model::lift`'s own (private) `align_kind`
+/// read-side match arms (that function's own doc comment: 7 named values,
+/// `justLow` included, the table's own "enum(l,ctr,r,just,dist,...)"
+/// undercount already flagged there). Kept as its own independent
+/// transcription of the same ECMA string table rather than a shared
+/// helper, the same read/write-never-share posture [`underline_kind_str`]'s
+/// own doc comment already states for `@u`.
+fn align_kind_str(kind: AlignKind) -> &'static str {
+    match kind {
+        AlignKind::Left => "l",
+        AlignKind::Center => "ctr",
+        AlignKind::Right => "r",
+        AlignKind::Justify => "just",
+        AlignKind::JustifyLow => "justLow",
+        AlignKind::Distribute => "dist",
+        AlignKind::ThaiDistribute => "thaiDist",
+    }
+}
+
+/// Rebuild `a:pPr`'s own START-TAG bytes around a mutated `@algn` —
+/// [`build_run_props_start_tag`]'s own single-pass unordered-attribute
+/// rebuild shape (see that function's own doc comment for the full
+/// reasoning: XML attributes are unordered, so no placement care is
+/// needed, and `RawAttr`'s own "no per-attribute span" limitation applies
+/// identically here — a pass-through attribute is re-serialized as
+/// `name="value"`, double-quoted, rather than copied byte-for-byte),
+/// narrowed to `algn` alone — this cluster's own single-attribute scope
+/// (module doc comment). Every other original attribute (`lvl`/`marL`/
+/// `marR`/`indent`/`rtl`/`defTabSz`, or any residual/unrecognized one)
+/// passes through unchanged, in its original position — this primitive
+/// never reads or touches any of them. Always produces a tag ending in a
+/// bare `>` (never self-closing `/>`), same posture as
+/// [`build_run_props_start_tag`] — the caller ([`emit_para_props_align`])
+/// has its own separate, correct answer for self-closing vs. expanded via
+/// [`wrap_run_props`].
+fn build_para_align_start_tag(
+    tree: &RawTree,
+    elem_node: usize,
+    align: Option<AlignKind>,
+) -> Vec<u8> {
+    let RawKind::Element { attrs, name, .. } = &tree.node(elem_node).kind else {
+        // Not an element -- unreachable on any node index this module is
+        // ever handed (same defensive posture as build_run_props_start_tag's
+        // own branch), but total rather than panicking (REL-REQ-5).
+        return Vec::new();
+    };
+    let mut seen_algn = false;
+    let mut out = Vec::with_capacity(48);
+    out.push(b'<');
+    out.extend_from_slice(name);
+    for attr in attrs {
+        if attr.name.as_slice() == b"algn" {
+            seen_algn = true;
+            if let Some(a) = align {
+                push_attr(&mut out, b"algn", align_kind_str(a).as_bytes());
+            }
+        } else {
+            push_attr(&mut out, &attr.name, &attr.value_raw);
+        }
+    }
+    if !seen_algn {
+        if let Some(a) = align {
+            push_attr(&mut out, b"algn", align_kind_str(a).as_bytes());
+        }
+    }
+    out.push(b'>');
+    out
+}
+
+/// `a:pPr`, the alignment leaf's own leaf (mirrors [`emit_run_props`]'s own
+/// shape one level up, narrowed to the single `@algn` attribute this
+/// cluster's own scope covers — module doc comment): rebuilds the
+/// element's own START TAG via [`build_para_align_start_tag`] and reuses
+/// its CONTENT (children, if any — `a:lnSpc`/`a:spcBef`/`a:spcAft`/bullet/
+/// `a:tabLst`) 100% verbatim via [`original_run_props_content`]/
+/// [`wrap_run_props`] — both despite their own `run_props`-flavored names
+/// generic over any already-existing element handed a freshly-rebuilt
+/// start tag (see [`wrap_run_props`]'s own doc comment: [`emit_xfrm`]
+/// already reuses it unchanged for `a:xfrm`'s own attribute rewrite; this
+/// is the identical reuse shape, one more call site rather than a third
+/// near-identical function under a new name).
+fn emit_para_props_align(tree: &RawTree, props: &ParaProps, align: Option<AlignKind>) -> Vec<u8> {
+    let elem_node = props.at.node;
+    let start_tag = build_para_align_start_tag(tree, elem_node, align);
+    let content = original_run_props_content(tree, elem_node);
+    wrap_run_props(tree, elem_node, &start_tag, &content)
+}
+
+/// Hand-synthesizes one brand-new `<a:pPr algn="..."/>` element's complete
+/// byte sequence from scratch, for [`emit_paragraph_align`]'s own
+/// fresh-insert case ([`crate::edit::set_paragraph_alignment_and_reserialize`]
+/// against a paragraph with no existing `a:pPr` at all) — the paragraph-
+/// properties counterpart of [`synthesize_new_paragraph_xml`]/
+/// [`synthesize_new_run_xml`] (this module's own top-of-file doc comment:
+/// genuinely new bytes, no source span to slice). Always self-closing,
+/// exactly one attribute — this cluster's own single-attribute scope
+/// (module doc comment) means there is never anything else to author onto
+/// a freshly-synthesized `a:pPr`.
+fn synthesize_para_props_xml(align: AlignKind) -> Vec<u8> {
+    format!(r#"<a:pPr algn="{}"/>"#, align_kind_str(align)).into_bytes()
+}
+
+/// `a:p`, alignment leaf (mirrors [`emit_paragraph`]'s own shape one level
+/// down, for [`EditKind::ParagraphAlign`] instead of a run edit): rebuilds
+/// ONLY this one paragraph's own `a:pPr` — existing, via
+/// [`emit_para_props_align`] (start-tag-only rebuild, exactly
+/// [`emit_run_props`]'s own shape one level up); absent, via a freshly
+/// hand-synthesized `<a:pPr algn="..."/>` ([`synthesize_para_props_xml`]),
+/// but ONLY when `align` is actually `Some` — when `align` is `None` and
+/// there is no existing `a:pPr` either, the target state ("no `@algn`")
+/// already holds, so nothing is inserted at all (a genuine, byte-level
+/// no-op for this one paragraph, not a synthesized empty `<a:pPr/>` that
+/// would change nothing semantically but add authoring noise). Every run
+/// stays 100% verbatim ([`raw_typed`]) either way — this edit kind never
+/// touches run content.
+///
+/// **Deliberately no defensive `sort_by_key` the way [`emit_paragraph`]'s
+/// own (already-redundant, given that function's own push order — `a:pPr`
+/// unconditionally first, then runs in their own stored, already-document-
+/// ordered, sequence — already matches ordinal order) sort is.** Here it
+/// would be actively WRONG, not merely redundant: a freshly-synthesized
+/// `a:pPr` carries `ordinal: None`, which [`emit_children`] never uses to
+/// PLACE a typed child at all — array position alone does that (this
+/// module's own top-of-file doc comment, the reorder-path paragraph) — but
+/// a naive `.unwrap_or(u32::MAX)`-keyed sort would push it to the very
+/// END, after every run: exactly backwards from ECMA's own
+/// `CT_TextParagraph` content model (`pPr?, (br|fld|r)*, endParaRPr?`),
+/// which places `a:pPr` strictly FIRST when present. Pushing it first,
+/// unconditionally, and simply never sorting afterward is what actually
+/// keeps it first.
+fn emit_paragraph_align(tree: &RawTree, para: &Paragraph, align: Option<AlignKind>) -> Vec<u8> {
+    let mut items = Vec::with_capacity(para.runs.len() + 1);
+    match &para.props {
+        Some(props) => {
+            items.push(RawTypedChild {
+                ordinal: Some(props.at.ordinal),
+                bytes: emit_para_props_align(tree, props, align),
+            });
+        }
+        None => {
+            if let Some(align) = align {
+                items.push(RawTypedChild {
+                    ordinal: None,
+                    bytes: synthesize_para_props_xml(align),
+                });
+            }
+        }
+    }
+    for run in &para.runs {
+        items.push(raw_typed(tree, run.at));
+    }
+    wrap_element(tree, para.at.node, &merged_content(&items, &para.unknown))
+}
+
+/// `p:txBody`, alignment leaf (mirrors [`emit_txbody`]'s own shape one
+/// level up, for [`EditKind::ParagraphAlign`] instead of a run edit):
+/// `a:bodyPr` (verbatim, if present) plus every paragraph, the target
+/// paragraph recursed via [`emit_paragraph_align`] and every other
+/// paragraph verbatim, in original document order — same "every item's
+/// own ordinal is already `Some` and already in array order, nothing to
+/// sort" posture [`emit_txbody`]'s own body already takes (only the ONE
+/// level further down, [`emit_paragraph_align`] itself, ever has a
+/// `None`-ordinal item to place).
+fn emit_txbody_paragraph_align(
+    tree: &RawTree,
+    body: &TextBody,
+    paragraph_index: u32,
+    align: Option<AlignKind>,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(body.paragraphs.len() + 1);
+    if let Some(bp) = &body.body_pr {
+        items.push(raw_typed(tree, bp.at));
+    }
+    let mut found = false;
+    for (idx, para) in body.paragraphs.iter().enumerate() {
+        if !found && idx as u32 == paragraph_index {
+            found = true;
+            let bytes = emit_paragraph_align(tree, para, align);
+            items.push(RawTypedChild {
+                ordinal: Some(para.at.ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, para.at));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        body.at.node,
+        &merged_content(&items, &body.unknown),
+    ))
+}
+
+// ------------------------------------------------------- title-placeholder path
+
+/// One freshly-synthesized `<p:txBody>...</p:txBody>`, exactly one
+/// paragraph holding exactly one plain run (`CT_TextBody`: `a:bodyPr`
+/// required, `a:p+` required -- the same minimal legal shape
+/// [`synthesize_new_shape_xml`]'s own `text: Some(_)` branch already
+/// builds inline). Factored out into its own small function since
+/// [`crate::edit::add_title_and_reserialize`] needs the identical bytes
+/// twice over: once nested inside a freshly-synthesized `<p:sp>`
+/// ([`synthesize_new_title_placeholder_xml`], below) when the slide has no
+/// title placeholder of its own yet, and once standalone, replacing an
+/// EXISTING shape's own `p:txBody` wholesale
+/// ([`emit_shape_with_replaced_txbody`], below) when it does -- see that
+/// function's own doc comment for why REPLACE, not a run/paragraph-level
+/// splice. `text` is escaped via [`xenon_xml::text::escape_text`], the
+/// same TEXT-CONTENT escape rules every other fresh `<a:t>` in this crate
+/// already uses ([`emit_run`]'s own [`RunEdit::Text`] arm,
+/// [`synthesize_new_shape_xml`]'s own `<a:t>`) -- deliberately NOT shared
+/// by calling out to [`synthesize_new_shape_xml`] itself, which this
+/// slice leaves completely untouched (this crate's own "small, additive,
+/// minimal-diff insertion, not a refactor of already-shipped, already-
+/// tested code" discipline, [`wrap_part_root`]'s own doc comment).
+pub(crate) fn synthesize_new_txbody_xml(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + text.len());
+    out.extend_from_slice(b"<p:txBody><a:bodyPr/><a:p><a:r><a:t>");
+    out.extend_from_slice(escape_text(text).as_bytes());
+    out.extend_from_slice(b"</a:t></a:r></a:p></p:txBody>");
+    out
+}
+
+/// Hand-synthesizes one brand-new `<p:sp>...</p:sp>` element's complete
+/// byte sequence for a fresh TITLE PLACEHOLDER --
+/// [`crate::edit::add_title_and_reserialize`]'s own CREATE branch (the
+/// slide has no `p:ph@type="title"` shape of its own yet). Deliberately
+/// NOT [`synthesize_new_shape_xml`] with a title `p:ph` bolted on: a real
+/// PowerPoint-authored placeholder with no explicit position on the slide
+/// carries NO `a:xfrm`/`a:prstGeom` at all -- bare `<p:spPr/>` -- so
+/// position/size come from the slide's own layout chain at RENDER time
+/// (`xenon_layout::scene::resolve_scene_with_chain`'s own placeholder-
+/// inheritance walk), never authored on the slide shape itself.
+/// [`synthesize_new_shape_xml`]'s own contract is the opposite: `off`/
+/// `ext` are BOTH REQUIRED there (that function's own doc comment) --
+/// genuinely incompatible shapes, not two configurations of one function.
+///
+/// ECMA-376 `CT_Shape`'s own child order (`p:nvSpPr`, `p:spPr`, `p:txBody`)
+/// is followed exactly, `p:style` omitted (no style-matrix reference for a
+/// freshly-synthesized placeholder, the same "v1 leaves this out" posture
+/// [`synthesize_new_shape_xml`]'s own doc comment states for its own
+/// shapes); within `p:nvSpPr`, `p:cNvPr`/`p:cNvSpPr`/`p:nvPr`, in that
+/// order (`CT_ShapeNonVisual`) -- `p:cNvSpPr` carries a bare
+/// `<a:spLocks noGrp="1"/>`, matching the real PowerPoint-authored
+/// convention for a title placeholder's own non-visual locks (confirmed
+/// against this repo's own `corpus/00_smoke/one-title.pptx` fixture before
+/// writing this function, not assumed); `p:nvPr` holds exactly
+/// `<p:ph type="title"/>` -- no `idx` attribute at all, matching both that
+/// same fixture's own layout AND slide, and confirmed against
+/// `xenon_layout::placeholder`'s own LR-REQ-23 matching code
+/// (`match_placeholder_shape`: idx present is the ECMA `Some(u32)` case,
+/// distinct from absent -- a title placeholder conventionally omits `idx`
+/// entirely, it is not merely `idx="0"`).
+///
+/// `text` is spliced via [`synthesize_new_txbody_xml`] -- see that
+/// function's own doc comment. `name` is always `"Title 1"` --
+/// PowerPoint's own actual auto-name for a freshly-inserted title
+/// placeholder (confirmed against `corpus/00_smoke/one-title.pptx`), not a
+/// caller-configurable field -- [`crate::edit::add_title_and_reserialize`]
+/// takes no `NewShapeSpec`-style name override (see that function's own
+/// "Scope, precisely" section).
+pub(crate) fn synthesize_new_title_placeholder_xml(cnvpr_id: u32, text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(160 + text.len());
+    out.extend_from_slice(b"<p:sp><p:nvSpPr><p:cNvPr");
+    push_attr(&mut out, b"id", cnvpr_id.to_string().as_bytes());
+    push_attr(&mut out, b"name", b"Title 1");
+    out.extend_from_slice(
+        b"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr>\
+          </p:nvSpPr><p:spPr/>",
+    );
+    out.extend_from_slice(&synthesize_new_txbody_xml(text));
+    out.extend_from_slice(b"</p:sp>");
+    out
+}
+
+/// One EXISTING `p:sp`'s own bytes with `p:txBody` replaced wholesale --
+/// [`crate::edit::add_title_and_reserialize`]'s "slide already has its own
+/// title placeholder" branch (see that function's own doc comment for why
+/// REPLACE rather than a run/paragraph-level splice). `p:nvSpPr`
+/// (captured in `shape.unknown`, never a typed field any entry point in
+/// this module tracks -- the exact same "not itself an edit target on any
+/// path in this module" reach [`emit_shape_run_edit`]'s own doc comment
+/// already establishes) and `p:spPr` (verbatim, when present) are both
+/// left completely untouched; `p:txBody` is the ONLY child this function
+/// ever changes.
+///
+/// Unlike [`emit_shape_run_edit`], this never fails: there is no run/
+/// paragraph identity to resolve, only a whole-body substitution, so
+/// `p:txBody`'s own ORIGINAL ordinal is reused when the shape already had
+/// one (a like-for-like swap, not a new sibling -- any bag content
+/// anchored to it stays correctly anchored) and `ordinal: None` when it
+/// did not (`CT_Shape`'s own `txBody` is `minOccurs="0"` -- the "just
+/// maybe empty" case this whole branch exists for almost always still HAS
+/// a `p:txBody` wrapping an empty paragraph, but a real, schema-legal
+/// `p:sp` with none at all is handled the same "new children never
+/// attract anchors" way [`emit_sp_tree_with_appended_shape`]'s own doc
+/// comment already establishes -- `p:txBody` is `CT_Shape`'s own LAST
+/// child position, so appending it last via `ordinal: None` is correct
+/// schema order regardless).
+pub(crate) fn emit_shape_with_replaced_txbody(
+    tree: &RawTree,
+    shape: &Shape,
+    new_txbody_bytes: Vec<u8>,
+) -> Vec<u8> {
+    let mut items = Vec::with_capacity(2);
+    if let Some(sp_pr) = &shape.sp_pr {
+        items.push(raw_typed(tree, sp_pr.at));
+    }
+    items.push(RawTypedChild {
+        ordinal: shape.body.as_ref().map(|b| b.at.ordinal),
+        bytes: new_txbody_bytes,
+    });
+    wrap_element(tree, shape.at.node, &merged_content(&items, &shape.unknown))
+}
+
+/// `p:spTree` (title-placeholder update-in-place path): every existing
+/// top-level shape verbatim EXCEPT the one at `target_index`, whose bytes
+/// are replaced wholesale by `new_shape_bytes`
+/// ([`emit_shape_with_replaced_txbody`]'s own output). Same top-level-only
+/// reach as [`emit_sp_tree_with_appended_shape`]/
+/// [`emit_sp_tree_with_duplicated_shape`]: title placeholders are always
+/// direct `p:spTree` children (ECMA `CT_GroupShape`'s own
+/// `EG_ShapeGroupElements` choice carries no `p:nvPr`/`p:ph` at all --
+/// confirmed against `xenon_layout::placeholder`'s own module doc comment,
+/// "placeholders are direct p:spTree children ... never nested inside a
+/// p:grpSp", before writing this), so no `p:grpSp` descent is needed here.
+///
+/// The replaced child keeps its ORIGINAL ordinal ([`raw_typed`]'s own
+/// `Some(at.ordinal)`, left untouched by the `.bytes` overwrite below) --
+/// a like-for-like substitution at the position the target shape already
+/// occupies, not a new sibling, so any bag entry anchored to that exact
+/// ordinal still re-anchors correctly ([`merged_content`]'s own anchor-
+/// preserving contract). `target_index` out of range for
+/// `shape_tree.shapes` is a caller-invariant violation, never expected in
+/// practice (the same "already resolved before this call" contract
+/// [`clone_shape_with_new_id`]'s own caller already keeps) -- handled as a
+/// total no-op ([`Vec::get_mut`]'s own `None` case) rather than panicking
+/// (REL-REQ-5), not surfaced as an `Option`/`Result` the way a caller-
+/// facing identity lookup would be, since `target_index` is never itself a
+/// caller-supplied value on this path (unlike every OTHER top-level entry
+/// point's own `shape_id`) -- [`crate::edit::add_title_and_reserialize`]
+/// derives it from ITS OWN locate step immediately before this call.
+fn emit_sp_tree_with_replaced_top_level_shape(
+    tree: &RawTree,
+    shape_tree: &ShapeTree,
+    target_index: usize,
+    new_shape_bytes: Vec<u8>,
+) -> Vec<u8> {
+    let mut items: Vec<RawTypedChild> = shape_tree
+        .shapes
+        .iter()
+        .map(|node| raw_typed(tree, node.at()))
+        .collect();
+    if let Some(slot) = items.get_mut(target_index) {
+        slot.bytes = new_shape_bytes;
+    }
+    wrap_element(
+        tree,
+        shape_tree.at.node,
+        &merged_content(&items, &shape_tree.unknown),
+    )
+}
+
+/// The title-placeholder update-in-place path's own top-level entry point
+/// -- mirrors [`emit_part_with_new_group`]/[`emit_part_with_ungrouped_group`]'s
+/// own identical wrap-up ([`wrap_part_root`]).
+///
+/// `lifted` must be the [`LiftedPart`] `lift_part` produced from `tree`
+/// itself, same caller invariant every other top-level entry point in
+/// this module already states.
+pub fn emit_part_with_replaced_top_level_shape(
+    tree: &RawTree,
+    lifted: &LiftedPart,
+    target_index: usize,
+    new_shape_bytes: Vec<u8>,
+) -> Vec<u8> {
+    let sp_tree_bytes = emit_sp_tree_with_replaced_top_level_shape(
+        tree,
+        &lifted.tree,
+        target_index,
+        new_shape_bytes,
+    );
+    wrap_part_root(tree, lifted, sp_tree_bytes)
+}
+
+// ------------------------------------------------------- paragraph-bullet path
+
+/// New value for `a:pPr`'s own bullet-choice-group slot (ECMA
+/// `EG_TextBullet`: `a:buNone` / `a:buAutoNum` / `a:buChar` / `a:buBlip` --
+/// [`crate::edit::ParagraphBulletEdit`]'s own doc comment states why
+/// `a:buBlip` is never written by this v1 primitive) -- the resolved,
+/// already-validated payload
+/// [`crate::edit::set_paragraph_bullet_and_reserialize`] threads through to
+/// [`render_bullet_xml`], mirroring [`FillWrite`]'s own doc comment: this
+/// module's own consistent "validation happens in `edit.rs`; this module
+/// only ever renders an already-legal payload, never re-validates" split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BulletWrite {
+    /// `<a:buNone/>`.
+    None,
+    /// `<a:buChar char="..."/>`; written attribute-escaped by
+    /// [`render_bullet_xml`] -- see that function's own doc comment for why
+    /// a bullet glyph, unlike every other caller-supplied value this crate
+    /// ever writes, needs its own attribute-value escaper.
+    Char(char),
+    /// `<a:buAutoNum type="..."/>`; `scheme` is already confirmed to be one
+    /// of ECMA `ST_TextAutonumberScheme`'s 41 named values
+    /// (`crate::edit::AUTONUM_SCHEMES`) by the time this variant is
+    /// constructed -- written byte-for-byte, no further validation or
+    /// escaping needed (every legal value is a plain ASCII identifier, no
+    /// XML-special character among any of the 41).
+    AutoNum(String),
+}
+
+/// Append one already-XML-legal-C0 Unicode scalar
+/// (`crate::edit::EditError::InvalidBulletChar`'s own pre-flight check, run
+/// before this function is ever reached) to `out` as a legal, round-trip-
+/// safe double-quoted XML ATTRIBUTE-value byte sequence -- the attribute-
+/// value counterpart of [`xenon_xml::text::escape_text`]'s own element-
+/// CONTENT-only rules (that function's own doc comment: exactly `<`/`>`/
+/// `&`, nothing else, "should only be used for escaping text content").
+/// This crate has no direct `quick_xml` dependency of its own (only
+/// `xenon-opc`/`xenon-xml`/`sha2` -- this crate's own `Cargo.toml`) and
+/// `xenon_xml::text` exposes no attribute-value escaper at all, so this is
+/// a small, local, hand-rolled equivalent rather than a new dependency
+/// (CLAUDE.md: "never invent a new dependency") -- this primitive is the
+/// first write path in this crate to splice a caller-supplied,
+/// unconstrained Unicode value into an XML ATTRIBUTE rather than element
+/// content, so no existing helper covers this need.
+///
+/// Escapes `&`/`<`/`>`/`'`/`"` -- the same five characters
+/// `quick_xml::escape::escape` itself escapes for attribute values
+/// (`escape_text`'s own doc comment names that upstream sibling function
+/// without using it: `partial_escape` "should only be used for escaping
+/// text content", unlike `escape`, which "also escapes the two quote
+/// characters, a requirement specific to attribute values"). Also escapes
+/// tab/LF/CR (`\u{9}`/`\u{A}`/`\u{D}`) as numeric character references: XML
+/// 1.0 section 3.3.3's own attribute-value normalization rule replaces a
+/// LITERAL occurrence of any of these three with a plain space when a
+/// conformant processor re-reads the file, silently corrupting a bullet
+/// character that happened to be one of them, UNLESS it is written as a
+/// character reference instead (normalization explicitly exempts
+/// references, appending the referenced character as-is) -- element TEXT
+/// content has no such rule, which is why `escape_text` never needed this.
+fn push_escaped_attr_char(out: &mut Vec<u8>, ch: char) {
+    match ch {
+        '&' => out.extend_from_slice(b"&amp;"),
+        '<' => out.extend_from_slice(b"&lt;"),
+        '>' => out.extend_from_slice(b"&gt;"),
+        '\'' => out.extend_from_slice(b"&apos;"),
+        '"' => out.extend_from_slice(b"&quot;"),
+        '\t' => out.extend_from_slice(b"&#9;"),
+        '\n' => out.extend_from_slice(b"&#10;"),
+        '\r' => out.extend_from_slice(b"&#13;"),
+        _ => {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+}
+
+/// `<a:buNone/>` / `<a:buChar char="..."/>` / `<a:buAutoNum type="..."/>`
+/// -- this primitive's own complete `EG_TextBullet` write surface.
+/// `pub(crate)`: called from
+/// `crate::edit::set_paragraph_bullet_and_reserialize` to render
+/// `bullet_bytes` once, up front, before any file is opened -- the same
+/// "render once, thread the finished bytes down" division of labor
+/// [`synthesize_bg_pr_xml`]/[`render_fill_bytes`] already establish.
+pub(crate) fn render_bullet_xml(write: &BulletWrite) -> Vec<u8> {
+    match write {
+        BulletWrite::None => b"<a:buNone/>".to_vec(),
+        BulletWrite::Char(ch) => {
+            let mut out = Vec::with_capacity(24);
+            out.extend_from_slice(br#"<a:buChar char=""#);
+            push_escaped_attr_char(&mut out, *ch);
+            out.extend_from_slice(br#""/>"#);
+            out
+        }
+        BulletWrite::AutoNum(scheme) => format!(r#"<a:buAutoNum type="{scheme}"/>"#).into_bytes(),
+    }
+}
+
+/// One paragraph's own `a:pPr` bullet-choice-group edit for
+/// [`crate::edit::set_paragraph_bullet_and_reserialize`] -- mirrors
+/// [`ParagraphOp`]'s own shape (a small, `Copy`, lifetime-parameterized
+/// struct threaded BY VALUE through its own small parallel descent, rather
+/// than one more [`EditKind`] variant) for the identical reason that type's
+/// own doc comment states, one schema level further down: `bullet_bytes`
+/// is a genuinely fresh, already-rendered byte buffer with no
+/// [`crate::tree::Bullet`] object behind it in the general case (unlike
+/// [`ColorEdit`]'s own "mutate the model field, thread only the ordinal
+/// signal" shape) -- and giving [`EditKind`] itself a lifetime parameter
+/// purely to carry a borrowed slice through one new variant would touch
+/// every other existing [`EditKind`]-typed signature in this module, a far
+/// more invasive change than one small, independent sibling type.
+///
+/// Unlike [`ParagraphOp`]/[`RunOp`], this carries no "pre-existing vs.
+/// fresh" signal for `a:pPr`/its own bullet child at all -- the identical
+/// "no threaded existing-state signal, re-derive it on the spot" posture
+/// [`EditKind::ShapeFill`]/[`EditKind::ShapeLine`]'s own doc comments
+/// already establish one struct over, and this exact tree level's own
+/// `EditKind::ParagraphAlign`/[`emit_paragraph_align`] pair just
+/// established too: [`emit_paragraph_with_bullet_op`] reads
+/// [`crate::tree::Paragraph::props`]/[`crate::tree::ParaProps::bullet`]
+/// directly, since this primitive never mutates the lifted model at all
+/// (unlike [`crate::edit::set_run_style_and_reserialize`]'s own
+/// mutate-then-thread-the-ordinal pattern) -- the model this function
+/// reads IS the same immutable snapshot
+/// [`crate::edit::set_paragraph_bullet_and_reserialize`] itself already
+/// validated against, so a second, independent read here can never
+/// disagree with it.
+#[derive(Debug, Clone, Copy)]
+pub struct ParagraphBulletOp<'a> {
+    /// The target paragraph's index within the shape's `p:txBody`.
+    pub paragraph_index: u32,
+    /// The new bullet child's own already-rendered, already-escaped bytes
+    /// (`<a:buNone/>`/`<a:buChar char="..."/>`/`<a:buAutoNum type="..."/>`
+    /// -- [`render_bullet_xml`]), no `a:pPr` wrapper.
+    pub bullet_bytes: &'a [u8],
+}
+
+/// Rebuilds an ALREADY-EXISTING `a:pPr`'s own content, replacing or
+/// inserting its bullet-choice-group child (`a:buNone`/`a:buChar`/
+/// `a:buAutoNum`) while preserving every other typed child verbatim at its
+/// own original position, and `a:pPr`'s own start/end tag (attributes
+/// included) completely untouched -- this primitive never touches `a:pPr`'s
+/// own attributes (`@marL`/`@lvl`/`@algn`/...) at all.
+///
+/// ECMA `CT_TextParagraphProperties`'s own fixed sequence (verified against
+/// the real schema, `dml-textParagraph.xsd`/`dml-textBullet.xsd`, not
+/// assumed) places the bullet-choice group AFTER `lnSpc?/spcBef?/spcAft?`
+/// and the bullet-color/size/typeface choice groups (`buClr(Tx)?`,
+/// `buSz*(Tx)?`, `buFont(Tx)?`), but BEFORE `tabLst?/defRPr?/extLst?` -- so
+/// a freshly-inserted bullet child (`bullet_ordinal: None`, no prior one of
+/// the three existed) cannot simply be pushed to the front or back of
+/// `a:pPr`'s other typed children the way [`emit_run_props`]'s own
+/// solidFill insertion does (schema-first among ITS OWN typed subset --
+/// this module's own top-of-file doc comment). Instead, this function
+/// splits `a:pPr`'s own typed siblings into a "before" group
+/// (`line_spacing`/`space_before`/`space_after`/`bullet_clr`/`bullet_size`/
+/// `bullet_font`, each individually optional, sorted back into their own
+/// original relative order -- defensive, REL-REQ-5-motivated, the same
+/// posture [`emit_run_props`]'s own `others.sort_by_key` already takes for
+/// well-formed input that is already expected to be in this order) and an
+/// "after" slot (`tab_lst`, at most one item so no sort is needed), and
+/// always places the bullet slot strictly between the two -- correct
+/// regardless of which of the six "before" fields and the one "after"
+/// field are actually present, and whether the bullet child itself is a
+/// REPLACE (`bullet_ordinal: Some`, reusing that captured ordinal so any
+/// trailing bag content anchored to it keeps resolving correctly) or a
+/// fresh INSERT (`bullet_ordinal: None`).
+///
+/// **Known limitation, stated honestly (this module's own established
+/// posture -- top-of-file doc comment -- not new to this primitive)**: a
+/// freshly-inserted bullet child is not guaranteed correctly ordered
+/// against `a:pPr`'s own UNTYPED children recorded only in the bag
+/// (`a:buClrTx`/`a:buSzTx`/`a:buFontTx` -- the "follow text"/inherit
+/// alternative at each of those three choice slots, not itself typed here
+/// -- or `a:defRPr`/`a:extLst`) whenever such a bag entry's own anchor
+/// happens to resolve to [`Anchor::AtStart`] (no typed sibling precedes it
+/// at all) while its TRUE schema position is after the freshly-inserted
+/// bullet slot -- the exact same [`xenon_xml::emit::emit_children`]
+/// merge-algorithm gap this module's own top-of-file doc comment already
+/// documents for [`emit_run_props`]'s own solidFill insertion. Every test
+/// this primitive ships avoids exercising that combination; a general
+/// writer would need to close it.
+fn emit_para_props_with_bullet(
+    tree: &RawTree,
+    props: &ParaProps,
+    bullet_ordinal: Option<u32>,
+    bullet_bytes: &[u8],
+) -> Vec<u8> {
+    let mut before: Vec<RawTypedChild> = Vec::with_capacity(6);
+    if let Some(v) = &props.line_spacing {
+        before.push(raw_typed(tree, v.at));
+    }
+    if let Some(v) = &props.space_before {
+        before.push(raw_typed(tree, v.at));
+    }
+    if let Some(v) = &props.space_after {
+        before.push(raw_typed(tree, v.at));
+    }
+    if let Some(v) = &props.bullet_clr {
+        before.push(raw_typed(tree, v.at));
+    }
+    if let Some(v) = &props.bullet_size {
+        before.push(raw_typed(tree, v.at));
+    }
+    if let Some(v) = &props.bullet_font {
+        before.push(raw_typed(tree, v.at));
+    }
+    before.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
+
+    let mut items = Vec::with_capacity(before.len() + 2);
+    items.extend(before);
+    items.push(RawTypedChild {
+        ordinal: bullet_ordinal,
+        bytes: bullet_bytes.to_vec(),
+    });
+    if let Some(v) = &props.tab_lst {
+        items.push(raw_typed(tree, v.at));
+    }
+
+    wrap_element(tree, props.at.node, &merged_content(&items, &props.unknown))
+}
+
+/// Hand-synthesizes a whole new `<a:pPr>...</a:pPr>` element containing
+/// ONLY the bullet-choice child, for a target paragraph whose own
+/// [`crate::tree::Paragraph::props`] was `None` before this edit -- the
+/// `a:pPr`-level counterpart of [`synthesize_new_paragraph_xml`]'s own
+/// "genuinely new bytes, no source span to slice" shape one level up. A
+/// freshly-inserted `a:pPr` carries no OTHER content (no lnSpc/spcBef/
+/// spcAft/bullet-color/size/font/tabLst/defRPr/extLst -- there was no
+/// `a:pPr` at all for any of those to have been captured against), so
+/// `bullet_bytes` alone is its complete content -- schema-valid, since
+/// ECMA `CT_TextParagraphProperties` makes every one of its ten sequence
+/// slots `minOccurs="0"`.
+fn synthesize_fresh_p_pr_xml(bullet_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bullet_bytes.len() + "<a:pPr></a:pPr>".len());
+    out.extend_from_slice(b"<a:pPr>");
+    out.extend_from_slice(bullet_bytes);
+    out.extend_from_slice(b"</a:pPr>");
+    out
+}
+
+/// `a:p`, bullet-choice leaf (mirrors [`emit_paragraph_align`]'s own shape
+/// at this exact tree level -- same "match on `para.props`, decide
+/// existing-rebuild vs. fresh-synthesize" split -- but rebuilding a CHILD
+/// ELEMENT within `a:pPr`, not just its start tag, so it delegates to
+/// [`emit_para_props_with_bullet`]/[`synthesize_fresh_p_pr_xml`] instead of
+/// `emit_para_props_align`/`synthesize_para_props_xml`). Unlike
+/// [`emit_paragraph_align`], this primitive has no "genuine no-op" branch:
+/// every [`crate::edit::ParagraphBulletEdit`] variant, `None` included,
+/// writes something into `a:pPr` ([`crate::edit::ParagraphBulletEdit::None`]'s
+/// own doc comment: an explicit `<a:buNone/>` marker, not "leave `a:pPr`
+/// alone") -- so `bullet_bytes` is unconditionally spliced in, either into
+/// an already-existing `a:pPr` (replacing/inserting its own bullet-choice
+/// child, [`emit_para_props_with_bullet`]) or as a freshly-synthesized
+/// `a:pPr`'s own sole content ([`synthesize_fresh_p_pr_xml`]).
+///
+/// Every run stays 100% verbatim ([`raw_typed`]) either way -- this edit
+/// kind never touches run content, the same posture every sibling
+/// paragraph-level leaf in this module already takes.
+///
+/// **Deliberately no defensive `sort_by_key` across this function's own
+/// top-level `items` array** (only [`emit_para_props_with_bullet`]'s own
+/// narrower internal "before" group gets one) -- see
+/// [`emit_paragraph_align`]'s own doc comment for why a top-level sort here
+/// would be actively wrong: the freshly-synthesized `a:pPr` case carries
+/// `ordinal: None`, and [`xenon_xml::emit::emit_children`] never uses
+/// `ordinal` to PLACE a typed child at all -- array position alone does
+/// that. Pushing `a:pPr` first, unconditionally, and never sorting
+/// afterward is what actually keeps it first, matching ECMA
+/// `CT_TextParagraph`'s own `pPr?, (br|fld|r)*, endParaRPr?` sequence.
+fn emit_paragraph_with_bullet_op(tree: &RawTree, para: &Paragraph, bullet_bytes: &[u8]) -> Vec<u8> {
+    let p_pr_bytes = match &para.props {
+        Some(props) => {
+            let bullet_ordinal = props.bullet.as_ref().map(|b| b.at.ordinal);
+            emit_para_props_with_bullet(tree, props, bullet_ordinal, bullet_bytes)
+        }
+        None => synthesize_fresh_p_pr_xml(bullet_bytes),
+    };
+    let mut items = Vec::with_capacity(para.runs.len() + 1);
+    items.push(RawTypedChild {
+        ordinal: para.props.as_ref().map(|p| p.at.ordinal),
+        bytes: p_pr_bytes,
+    });
+    for run in &para.runs {
+        items.push(raw_typed(tree, run.at));
+    }
+    wrap_element(tree, para.at.node, &merged_content(&items, &para.unknown))
+}
+
+/// `p:txBody`, bullet-choice leaf's own parent (mirrors
+/// [`emit_txbody_paragraph_align`]'s own shape at this exact tree level):
+/// `a:bodyPr` (verbatim, if present) plus every paragraph, the target
+/// paragraph recursed via [`emit_paragraph_with_bullet_op`] and every other
+/// paragraph verbatim. `None` when `op.paragraph_index` is out of range for
+/// `body.paragraphs` -- a caller-invariant safety net in practice
+/// ([`crate::edit::set_paragraph_bullet_and_reserialize`] already confirms
+/// this same index in range during its own pre-flight check, before `op`
+/// is ever constructed), the same REL-REQ-5 "total, not panicking" posture
+/// every other leaf in this module already takes.
+fn emit_txbody_with_bullet_op(
+    tree: &RawTree,
+    body: &TextBody,
+    op: ParagraphBulletOp<'_>,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(body.paragraphs.len() + 1);
+    if let Some(bp) = &body.body_pr {
+        items.push(raw_typed(tree, bp.at));
+    }
+    let mut found = false;
+    for (idx, para) in body.paragraphs.iter().enumerate() {
+        if !found && idx as u32 == op.paragraph_index {
+            found = true;
+            let bytes = emit_paragraph_with_bullet_op(tree, para, op.bullet_bytes);
+            items.push(RawTypedChild {
+                ordinal: Some(para.at.ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, para.at));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        body.at.node,
+        &merged_content(&items, &body.unknown),
+    ))
+}
+
+/// `p:sp`/`p:cxnSp`, bullet-choice path (mirrors [`paragraph_op_shape`]'s
+/// own shape one primitive over): `p:spPr` verbatim, `p:txBody` recursed
+/// via [`emit_txbody_with_bullet_op`]. `None` for every other [`ShapeNode`]
+/// variant, or a shape with no `p:txBody` at all -- the same scope every
+/// paragraph/run-level entry point in this module already states.
+fn paragraph_bullet_op_shape(
+    tree: &RawTree,
+    node: &ShapeNode,
+    op: ParagraphBulletOp<'_>,
+) -> Option<Vec<u8>> {
+    let shape = match node {
+        ShapeNode::Shape(s) | ShapeNode::Connector(s) => s,
+        ShapeNode::Picture(_) | ShapeNode::Group(_) | ShapeNode::GraphicFrame(_) => return None,
+    };
+    let body = shape.body.as_ref()?;
+    let body_bytes = emit_txbody_with_bullet_op(tree, body, op)?;
+    let mut items = Vec::with_capacity(2);
+    if let Some(sp_pr) = &shape.sp_pr {
+        items.push(raw_typed(tree, sp_pr.at));
+    }
+    items.push(RawTypedChild {
+        ordinal: Some(body.at.ordinal),
+        bytes: body_bytes,
+    });
+    Some(wrap_element(
+        tree,
+        shape.at.node,
+        &merged_content(&items, &shape.unknown),
+    ))
+}
+
+/// `p:grpSp`, bullet-choice path (mirrors [`paragraph_op_group`]'s own
+/// group-aware descent, reusing [`shape_or_subtree_contains`] unchanged).
+fn paragraph_bullet_op_group(
+    tree: &RawTree,
+    group: &GroupShape,
+    shape_id: ObjectId,
+    op: ParagraphBulletOp<'_>,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(group.children.len() + 1);
+    if let Some(grp_sp_pr) = &group.grp_sp_pr {
+        items.push(raw_typed(tree, grp_sp_pr.at));
+    }
+    let mut found = false;
+    for child in &group.children {
+        if !found && shape_or_subtree_contains(child, shape_id) {
+            found = true;
+            let bytes = match child {
+                ShapeNode::Group(nested) => paragraph_bullet_op_group(tree, nested, shape_id, op)?,
+                _ => paragraph_bullet_op_shape(tree, child, op)?,
+            };
+            items.push(RawTypedChild {
+                ordinal: Some(child.at().ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, child.at()));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        group.at.node,
+        &merged_content(&items, &group.unknown),
+    ))
+}
+
+/// `p:spTree`, bullet-choice path (mirrors [`paragraph_op_sp_tree`]'s own
+/// top-level group-aware descent).
+fn paragraph_bullet_op_sp_tree(
+    tree: &RawTree,
+    shape_tree: &ShapeTree,
+    shape_id: ObjectId,
+    op: ParagraphBulletOp<'_>,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(shape_tree.shapes.len());
+    let mut found = false;
+    for node in &shape_tree.shapes {
+        let at = node.at();
+        if !found && shape_or_subtree_contains(node, shape_id) {
+            found = true;
+            let bytes = match node {
+                ShapeNode::Group(group) => paragraph_bullet_op_group(tree, group, shape_id, op)?,
+                _ => paragraph_bullet_op_shape(tree, node, op)?,
+            };
+            items.push(RawTypedChild {
+                ordinal: Some(at.ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, at));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        shape_tree.at.node,
+        &merged_content(&items, &shape_tree.unknown),
+    ))
+}
+
+/// The paragraph-bullet path's own top-level entry point -- the same
+/// `p:spTree` -> `p:cSld` -> root `p:sld` wrap-up every sibling top-level
+/// entry point in this module already establishes, via [`wrap_part_root`]
+/// (this primitive is new enough to use that shared tail directly rather
+/// than its own inline copy -- [`wrap_part_root`]'s own doc comment).
+/// `lifted` must be the [`LiftedPart`] `lift_part` produced from `tree`
+/// itself, same caller contract every sibling top-level entry point in
+/// this module already states.
+///
+/// Returns `None` when `shape_id` does not resolve inside `lifted.tree`
+/// (not found anywhere, at any `p:grpSp` nesting depth; not a
+/// `Shape`/`Connector` node; has no `p:txBody`; or `op.paragraph_index` is
+/// out of range for that `p:txBody`'s own paragraphs) -- the same total,
+/// no-panic contract every sibling top-level entry point in this module
+/// already states; callers that already validated this same identity
+/// during their own pre-flight check should treat a `None` here as an
+/// internal-invariant failure.
+pub fn emit_part_with_paragraph_bullet_op(
+    tree: &RawTree,
+    lifted: &LiftedPart,
+    shape_id: ObjectId,
+    op: ParagraphBulletOp<'_>,
+) -> Option<Vec<u8>> {
+    let sp_tree_bytes = paragraph_bullet_op_sp_tree(tree, &lifted.tree, shape_id, op)?;
     Some(wrap_part_root(tree, lifted, sp_tree_bytes))
 }

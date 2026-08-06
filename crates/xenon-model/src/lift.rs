@@ -75,7 +75,7 @@ use crate::object_id::ObjectId;
 use crate::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, Bullet, BulletFont, BulletKind,
     BulletSize, CapsKind, ChildRef, ColorSpec, ColorValue, FillChoice, FillChoiceKind, FontFace,
-    GraphicFrame, GraphicRef, GroupShape, LiftedPart, LiftedPresentation, LnProps,
+    GraphicFrame, GraphicRef, GroupShape, HlinkClick, LiftedPart, LiftedPresentation, LnProps,
     NotesMasterIdRef, ParaProps, Paragraph, PctOrPts, PhRef, Picture, PointEl, Run, RunKind,
     RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SizeEmu, SlideIdRef, SlideMasterIdRef, SpPr,
     SpacingSpec, StrikeKind, TabAlignKind, TabList, TabStop, TextBody, UnderlineKind, VertKind,
@@ -989,18 +989,51 @@ fn color_choice_fields(tree: &RawTree, ns: &NsIndex, node: usize) -> Option<Colo
     None
 }
 
-/// Mine `a:hlinkClick@r:id` out of the (bag-preserved) `a:hlinkClick`
-/// child of `a:rPr` (mined copy; the authored bytes stay in `a:rPr`'s own
-/// bag — same posture [`mine_blip_rels`] already takes for `p:blipFill`).
-fn mine_hlink_rel(tree: &RawTree, ns: &NsIndex, rpr: usize) -> Option<String> {
-    let hlink = find_child(tree, ns, rpr, Family::Dml, b"hlinkClick")?;
-    let (attrs, _) = elem_parts(tree, hlink)?;
-    for attr in attrs {
-        if let Some((Family::Rel, b"id")) = ns.attr_family(hlink, &attr.name) {
-            return attr_value(&attr.value_raw).ok();
-        }
+/// `a:hlinkClick` (SPEC-01 `a:rPr` table's hyperlink row, ECMA
+/// `CT_Hyperlink`): [`crate::tree::HlinkClick`]'s own trial — `None` when
+/// the element has element children of its own (`a:snd`/`a:extLst`,
+/// `CT_Hyperlink`'s only two, neither modeled — same "trial fails on
+/// unmodeled children" posture [`font_face_fields`]'s own doc comment
+/// already takes) or `@r:id` (Family::Rel, local name `id`) is absent —
+/// `CT_Hyperlink`'s own `@r:id` is itself OPTIONAL (an action-only
+/// hyperlink, e.g. `action="ppaction://hlinksldjump"`, carries no
+/// relationship at all), so an element genuinely present but carrying no
+/// relationship id is a real, legal ECMA shape this crate does not type —
+/// it stays raw in [`crate::tree::RunProps::unknown`], same "preserve
+/// authored value beats a lossy guess" posture every other typed leaf
+/// here follows. Namespace-resolved via `ns.attr_family` (not a hardcoded
+/// `b"r:id"` byte match) since XML does not require the relationships
+/// namespace be bound to literally the `r` prefix, even though every real
+/// corpus fixture does so — the same posture this function's own
+/// predecessor, `mine_hlink_rel`, already took.
+fn hlink_click_fields(tree: &RawTree, ns: &NsIndex, node: usize) -> Option<(String, Vec<RawAttr>)> {
+    let (attrs, children) = elem_parts(tree, node)?;
+    if !children.is_empty() {
+        return None;
     }
-    None
+    let r_id_attr = attrs
+        .iter()
+        .find(|a| matches!(ns.attr_family(node, &a.name), Some((Family::Rel, b"id"))))?;
+    let r_id = attr_value(&r_id_attr.value_raw).ok()?;
+    Some((r_id, residual_attrs(attrs, &[r_id_attr.name.as_slice()])))
+}
+
+/// Write-time JIT existence check, mirroring
+/// [`scan_sp_pr_fill_and_ln`]'s own "throwaway [`NsIndex`], on-demand
+/// scan" idiom (that function's own doc comment) one level down: true
+/// when `rpr_node`'s own direct children include a namespace-resolved
+/// `a:hlinkClick`, regardless of whether [`build_run_props`]'s own trial
+/// actually typed it into [`crate::tree::RunProps::hlink_click`] (a
+/// non-childless `a:hlinkClick`, or one missing `@r:id` —
+/// [`hlink_click_fields`]'s own doc comment — fails that trial and stays
+/// in [`crate::tree::RunProps::unknown`] instead).
+/// [`crate::edit::set_run_hyperlink_and_reserialize`]'s own defensive
+/// guard against silently inserting a SECOND `a:hlinkClick` alongside one
+/// already present but untyped — see that primitive's own
+/// `EditError::UnsupportedExistingHyperlink` doc comment.
+pub(crate) fn scan_rpr_has_hlink_click(tree: &RawTree, rpr_node: usize) -> bool {
+    let ns = NsIndex::build(tree);
+    find_child(tree, &ns, rpr_node, Family::Dml, b"hlinkClick").is_some()
 }
 
 /// `a:tabLst` (SPEC-01 §16 `a:pPr` table): every `a:tab` child must itself
@@ -1715,22 +1748,92 @@ pub(crate) fn scan_sp_pr_fill_and_ln(
     (fill, ln)
 }
 
+/// **Not part of `lift_part`'s own permanent output** -- the identical
+/// "throwaway, on-demand scan" idiom [`scan_sp_pr_fill_and_ln`]'s own doc
+/// comment establishes in full, one `CT_ShapeProperties` slot further along
+/// ECMA-376's own fixed sequence: `xfrm?, (custGeom|prstGeom)?,
+/// EG_FillProperties?, ln?, EG_EffectProperties?, …` -- `EG_EffectProperties`
+/// is `p:spPr`'s own two-way `a:effectLst` (`CT_EffectList`) vs. `a:effectDag`
+/// (`CT_EffectContainer`) choice, the schema slot
+/// [`crate::edit::set_shape_shadow_and_reserialize`] writes into. `pub(crate)`
+/// for that one caller, plus [`crate::emit::emit_sp_pr_effect`] (re-running
+/// this same scan, against the same immutable `tree`, purely to decide
+/// splice placement -- deterministic and safe, the identical "call it twice"
+/// posture [`scan_sp_pr_fill_and_ln`]'s own doc comment already justifies).
+///
+/// Identity-only, by construction, for BOTH children -- unlike
+/// [`scan_sp_pr_fill_and_ln`]'s own `a:ln` half (which additionally builds a
+/// [`LnProps`] one level deep via [`build_ln`]), this function never
+/// descends into either match: `a:effectLst`'s own children (`a:outerShdw`
+/// and up to seven further effect kinds, `CT_EffectList`'s own fixed
+/// sequence) are never read back out by this crate at all --
+/// [`crate::edit::set_shape_shadow_and_reserialize`] only ever WRITES a
+/// whole fresh `a:effectLst` (exactly one `a:outerShdw`) or removes one
+/// wholesale, the same "every call replaces the slot's entire content,
+/// never a partial edit of whatever was there" posture
+/// [`crate::edit::SlideBackgroundEdit`]'s own doc comment already commits
+/// `p:bg` to, one schema level over -- so there is nothing to type-and-
+/// return here beyond "which of the two choices is present, and at which
+/// node". `a:effectDag`'s own node is returned for the identical reason
+/// `a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill` are recognized (never
+/// parsed) by [`is_fill_choice_name`]: so the write primitive can detect
+/// and REJECT an existing choice it does not understand
+/// ([`crate::edit::EditError::UnsupportedExistingEffect`]) rather than
+/// silently destroy an effect-composition tree this crate has no model for
+/// at all.
+///
+/// Returns `(effect_lst, effect_dag)` -- at most one of the two is ever
+/// `Some` (`EG_EffectProperties` is an exclusive choice; a document
+/// authoring both would be schema-invalid, and this scan does not attempt
+/// to detect or repair that, the same "trust well-formed input, degrade
+/// rather than validate schema-conformance beyond what this crate's own
+/// writes depend on" posture every JIT scan in this module already takes).
+/// `ChildRef::ordinal` is the same well-defined-but-meaningless `0` filler
+/// [`FillChoice::at`]/[`LnProps::at`]'s own doc comments already establish
+/// for this exact scan family -- nothing downstream ever reads it, since
+/// neither match routes through [`xenon_xml::emit::emit_children`]'s
+/// typed/bag merge at all ([`crate::emit::emit_sp_pr_effect`]'s own doc
+/// comment).
+pub(crate) fn scan_sp_pr_effect(
+    tree: &RawTree,
+    sp_pr_node: usize,
+) -> (Option<ChildRef>, Option<ChildRef>) {
+    let ns = NsIndex::build(tree);
+    let filler_at = |node: usize| ChildRef { ordinal: 0, node };
+
+    let (_, children) = elem_parts(tree, sp_pr_node).unwrap_or((&[], &[]));
+    let mut effect_lst = None;
+    let mut effect_dag = None;
+    for &child in children {
+        if effect_lst.is_none() && ns.is_elem(tree, child, Family::Dml, b"effectLst") {
+            effect_lst = Some(filler_at(child));
+            continue;
+        }
+        if effect_dag.is_none() && ns.is_elem(tree, child, Family::Dml, b"effectDag") {
+            effect_dag = Some(filler_at(child));
+        }
+    }
+    (effect_lst, effect_dag)
+}
+
 /// Build `a:rPr` (SPEC-01 §16): the typed attribute subset plus the
-/// font-face/color children (`a:hlinkClick@r:id` mined separately, see
-/// [`mine_hlink_rel`]); everything else (`a:ln`, non-solid fill choices,
-/// effects, underline/fill-of-underline, `a:sym`, `a:hlinkClick` itself,
-/// `a:hlinkMouseOver`, `a:extLst`, out-of-subset attributes) stays in the
-/// bag. `None` only if the attribute trial itself now fails (deterministic
-/// over the same bytes — a genuine drift would be a lift-time bug, same
-/// posture [`build_xfrm`] takes on its own re-trial).
+/// font-face/color/hyperlink children ([`hlink_click_fields`]'s own doc
+/// comment for exactly which authored `a:hlinkClick` shapes join this set
+/// vs. stay raw); everything else (`a:ln`, non-solid fill choices,
+/// effects, underline/fill-of-underline, `a:sym`, an `a:hlinkClick` that
+/// failed its own trial, `a:hlinkMouseOver`, `a:extLst`, out-of-subset
+/// attributes) stays in the bag. `None` only if the attribute trial itself
+/// now fails (deterministic over the same bytes — a genuine drift would be
+/// a lift-time bug, same posture [`build_xfrm`] takes on its own
+/// re-trial).
 fn build_run_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<RunProps> {
     let fields = run_props_attr_fields(tree, at.node)?;
-    let hlink_rel = mine_hlink_rel(tree, &ctx.ns, at.node);
     let mut seen_latin = false;
     let mut seen_ea = false;
     let mut seen_cs = false;
     let mut seen_solid_fill = false;
     let mut seen_highlight = false;
+    let mut seen_hlink_click = false;
     let cap = {
         let ns = &ctx.ns;
         capture_children(tree, at.node, &mut |t, n| {
@@ -1746,6 +1849,10 @@ fn build_run_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Ru
                     color_choice_fields(t, ns, n).is_some(),
                 ),
                 b"highlight" => (&mut seen_highlight, color_choice_fields(t, ns, n).is_some()),
+                b"hlinkClick" => (
+                    &mut seen_hlink_click,
+                    hlink_click_fields(t, ns, n).is_some(),
+                ),
                 _ => return false,
             };
             if *seen || !ok {
@@ -1761,6 +1868,7 @@ fn build_run_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Ru
     let mut cs = None;
     let mut color = None;
     let mut highlight = None;
+    let mut hlink_click = None;
     for ct in &cap.typed {
         let leaf_at = child_ref(ct);
         match ctx.ns.elem_name(tree, ct.node) {
@@ -1793,6 +1901,14 @@ fn build_run_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Ru
                 highlight = color_choice_fields(tree, &ctx.ns, ct.node)
                     .map(|value| ColorSpec { value, at: leaf_at });
             }
+            Some((Family::Dml, b"hlinkClick")) => {
+                hlink_click =
+                    hlink_click_fields(tree, &ctx.ns, ct.node).map(|(r_id, ua)| HlinkClick {
+                        r_id,
+                        unknown_attrs: ua,
+                        at: leaf_at,
+                    });
+            }
             _ => {}
         }
     }
@@ -1812,7 +1928,7 @@ fn build_run_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Ru
         cs,
         color,
         highlight,
-        hlink_rel,
+        hlink_click,
         unknown_attrs: fields.residual,
         unknown: cap.bag,
         at,
@@ -1948,6 +2064,28 @@ fn build_para_props(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<P
 /// (mirrors [`run_rpr_node`]'s own split).
 fn para_ppr_node(tree: &RawTree, ns: &NsIndex, para: usize) -> Option<usize> {
     find_child(tree, ns, para, Family::Dml, b"pPr")
+}
+
+/// On-demand re-check: does `para` (an `a:p` node) have a genuine `a:pPr`
+/// child element in the raw XML, independent of whether
+/// [`build_para_props`]'s own attribute trial succeeded on it --
+/// [`crate::edit::set_paragraph_alignment_and_reserialize`]'s own guard
+/// against the exact ambiguity [`crate::tree::Paragraph::props`]'s own doc
+/// comment states plainly: `None` there means EITHER "no `a:pPr` at all"
+/// OR "`a:pPr` present but its typed attributes failed the trial,
+/// preserved verbatim in [`crate::tree::Paragraph::unknown`]"
+/// ([`build_paragraph`]'s own `ppr_ok` branch) -- the two need different
+/// treatment on a fresh-insert path: the former is safe to synthesize a
+/// brand-new `<a:pPr algn="..."/>` into, the latter is NOT, since the
+/// source already has one, just not reachable through the typed field --
+/// inserting a second would be schema-invalid duplicate `a:pPr` output.
+/// A throwaway [`NsIndex`] rebuild, the same on-demand-scan-at-edit-time
+/// posture [`scan_sp_pr_fill_and_ln`]'s own doc comment already
+/// establishes for the identical "an existing model field can't tell me
+/// this" shape, one level up (`p:spPr`'s fill/line).
+pub(crate) fn paragraph_has_ppr_element(tree: &RawTree, para_node: usize) -> bool {
+    let ns = NsIndex::build(tree);
+    para_ppr_node(tree, &ns, para_node).is_some()
 }
 
 /// Build `a:bodyPr` (SPEC-01 §16): the typed attribute subset plus the

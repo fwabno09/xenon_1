@@ -381,29 +381,117 @@
 //! [`crate::tree::LiftedPart::bg`]/[`crate::emit::emit_part_with_bg`]'s
 //! own doc comments for how `p:bg` was promoted into this crate's typed
 //! subset and spliced/synthesized at the `p:cSld` level.
+//!
+//! [`add_slide_and_reserialize`] is architecturally different again, and
+//! more so than any entry point above it: every one of them touches
+//! exactly ONE existing part. This one touches FIVE at once — it creates
+//! TWO brand-new package members (a fresh `ppt/slides/slideN.xml` and its
+//! own `_rels/slideN.xml.rels`) and rewrites THREE existing ones
+//! simultaneously (`ppt/presentation.xml`'s own `p:sldIdLst`,
+//! `ppt/_rels/presentation.xml.rels`, and `[Content_Types].xml`) — the
+//! first primitive in this crate to WRITE a relationships part or a
+//! content-types part at all (`crate::rels::append_relationship`/
+//! `crate::content_types::append_override`, each that module's own first
+//! write path; every function there above it only ever reads an
+//! already-parsed map/graph). None of the three rewritten parts goes
+//! through [`lift_part`]/[`crate::emit`]'s `LiftedPart`/typed-child/
+//! `UnknownBag` machinery at all — `p:presentation`/`Relationships`/
+//! `Types` are not shape-bearing parts that machinery understands, and a
+//! plain "append one new child element at the end" edit needs no
+//! anchor-projection merge in the first place — instead each is a direct,
+//! self-contained splice over its own freshly-parsed [`RawTree`] (this
+//! module's own [`append_last_child`]/[`root_ns_prefix`]/[`max_sldid`]/
+//! [`find_child_by_local_name`], plus [`crate::rels::append_relationship`]/
+//! [`crate::content_types::append_override`] for the two dedicated write
+//! modules), and [`reassemble_with_new_slide`] — the multi-part sibling of
+//! [`reassemble_with_edited_part`]'s own single-part contract — is what
+//! finally reassembles all five into one package: three rewritten parts
+//! freshly compressed, the two brand-new parts appended after every
+//! original member in document order (matching
+//! `xenon_opc::writer`'s own pinned "original slots, then any new parts in
+//! document order" member-order rule), every other existing part
+//! raw-copied at the ZIP-member level, byte for byte, completely
+//! untouched.
+//!
+//! Takes no parameters beyond `pptx_bytes` in v1 — three real decisions
+//! are fixed rather than caller-chosen, each a stated, deliberate
+//! boundary, not an oversight: the new slide always reuses SLIDE 1's own
+//! `slideLayout` relationship verbatim ([`EditError::Slide1HasNoLayoutRelationship`]
+//! if slide 1 itself somehow has none); the new `p:sldId` is always
+//! APPENDED at the end of `p:sldIdLst` (never inserted at a caller-chosen
+//! position); the new slide's own content is always the bootstrap-empty
+//! shape [`NEW_SLIDE_BOOTSTRAP_XML`]'s own doc comment describes (no
+//! initial shapes/text — a caller wanting content calls
+//! [`add_shape_and_reserialize`]/[`insert_paragraph_and_reserialize`]
+//! against the returned part name afterward, the same "layer an existing
+//! primitive on top" composability this module's own doc comment already
+//! promises throughout). Returns the new slide's own part name (e.g.
+//! `"/ppt/slides/slide4.xml"`) alongside the new package bytes — the same
+//! "caller has nothing to address until this call returns" shape
+//! [`add_shape_and_reserialize`]'s own doc comment already establishes for
+//! its own CREATE primitive, one level up (a whole slide instead of one
+//! shape).
+//!
+//! [`set_paragraph_bullet_and_reserialize`] targets `a:pPr`'s own
+//! bullet-choice-group slot (`a:buNone`/`a:buChar`/`a:buAutoNum`, ECMA
+//! `EG_TextBullet`) — the same `(shape_id, paragraph_index)` identity
+//! [`set_paragraph_alignment_and_reserialize`] uses one primitive above,
+//! but a CHILD ELEMENT choice group rather than a single attribute, so it
+//! additionally needs that primitive's own "fresh-insert `a:pPr` vs.
+//! rebuild an existing one" split PLUS a choice-group replacement within
+//! it (only one of `a:buNone`/`a:buChar`/`a:buAutoNum`/`a:buBlip` may be
+//! present at a time). Read-only against the lifted model, like
+//! [`set_paragraph_alignment_and_reserialize`] (no setter mutates
+//! [`crate::tree::Paragraph`]/[`crate::tree::ParaProps`] here either) —
+//! routed through its own small [`crate::emit::ParagraphBulletOp`] and
+//! parallel descent rather than one more [`crate::emit::EditKind`]
+//! variant, since its own `bullet_bytes` payload is a fresh, non-`Copy`
+//! byte buffer (see that type's own doc comment for the fuller reasoning,
+//! the same [`crate::emit::ParagraphOp`]/[`crate::emit::RunOp`] precedent
+//! this module's own doc comment already establishes twice above). Shares
+//! [`set_paragraph_alignment_and_reserialize`]'s own
+//! `a:pPr`-may-exist-but-be-unparseable guard
+//! ([`EditError::ParagraphBulletHasUnparseableProperties`]), reached
+//! unconditionally here (unlike that primitive's `align: None` exemption)
+//! since every [`ParagraphBulletEdit`] variant writes something into
+//! `a:pPr`.
 
 use xenon_opc::container::{
     read_inventory, read_member_bytes, read_member_raw_bytes, ContainerError, OpcLimits,
 };
 use xenon_opc::writer::{compress_member, write_zip, RawMember, WriteError};
 use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::{RawTree, XmlError};
+use xenon_xml::rawtree::{RawKind, RawTree, XmlError};
 
 use crate::emit::{
     clone_shape_with_new_id, emit_edited_part, emit_part_with_appended_shape, emit_part_with_bg,
     emit_part_with_deleted_shape, emit_part_with_duplicated_shape, emit_part_with_new_group,
-    emit_part_with_paragraph_op, emit_part_with_reordered_shape, emit_part_with_run_op,
-    emit_part_with_ungrouped_group, shape_or_subtree_contains, synthesize_bg_pr_xml,
-    synthesize_new_paragraph_xml, synthesize_new_run_xml, synthesize_new_shape_xml, ColorEdit,
-    EditKind, FillWrite, LnWrite, ParagraphOp, RunOp, TextEdit, XfrmAttrsEdit, XfrmChildEdit,
-    XfrmEdit,
+    emit_part_with_paragraph_op, emit_part_with_reordered_shape,
+    emit_part_with_replaced_top_level_shape, emit_part_with_run_op,
+    emit_part_with_ungrouped_group, emit_shape_with_replaced_txbody, shape_or_subtree_contains,
+    synthesize_bg_pr_xml, synthesize_new_paragraph_xml, synthesize_new_run_xml,
+    synthesize_new_shape_xml, synthesize_new_title_placeholder_xml, synthesize_new_txbody_xml,
+    ColorEdit, EditKind, FillWrite, LnWrite, ParagraphOp, RunOp, ShadowWrite, TextEdit,
+    XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
 };
-use crate::lift::{lift_part, LiftError};
+use crate::content_types;
+use crate::lift::{lift_part, LiftError, NS_PML, NS_REL};
 use crate::object_id::ObjectId;
+use crate::rels;
 use crate::tree::{
-    FillChoiceKind, Paragraph, PointEmu, Run, RunProps, Shape, ShapeNode, ShapeTree, SizeEmu, Xfrm,
+    AlignKind, FillChoiceKind, Paragraph, PointEmu, Run, RunProps, Shape, ShapeNode, ShapeTree,
+    SizeEmu, Xfrm,
 };
-use xenon_opc::container::PartInventory;
+// Separate use block (own cluster, own line) rather than folded into the
+// block above -- avoids editing an existing, actively shared import list
+// mid-line while several other clusters extend this same file concurrently.
+use crate::emit::{
+    emit_part_with_paragraph_bullet_op, render_bullet_xml, BulletWrite, ParagraphBulletOp,
+};
+// Same posture as the bullet cluster's own separate block immediately
+// above: hyperlink cluster's own single new import, own line.
+use crate::emit::HlinkEdit;
+use xenon_opc::container::{MemberEntry, PartInventory};
 
 /// Failures from [`set_run_style_and_reserialize`]/
 /// [`set_run_color_and_reserialize`]. Distinct from every
@@ -811,11 +899,322 @@ pub enum EditError {
         shape_id: ObjectId,
         kind: FillChoiceKind,
     },
+    /// [`ShapeShadowEdit::rgb_hex`] failed [`parse_rgb_hex`] -- the
+    /// shadow-color counterpart of [`EditError::InvalidFillColor`]/
+    /// [`EditError::InvalidLineColor`].
+    InvalidShadowColor { shape_id: ObjectId, rgb_hex: String },
+    /// [`ShapeShadowEdit::alpha_pct1000`] was `> 100_000` -- ECMA
+    /// `a:alpha@val` is `ST_PositiveFixedPercentage`, `0..=100_000`
+    /// thousandths of a percent (100`000` = 100%); `u32` already excludes
+    /// negative, so this is the only bound left to reject, the same
+    /// "reject a nonsensical value cleanly rather than write malformed XML"
+    /// posture (REL-REQ-5) every numeric guard in this module already
+    /// takes.
+    InvalidShadowAlpha {
+        shape_id: ObjectId,
+        alpha_pct1000: u32,
+    },
+    /// [`ShapeShadowEdit::blur_emu`] was negative -- `a:outerShdw@blurRad`
+    /// is ECMA `ST_PositiveCoordinate`, matching
+    /// [`EditError::InvalidExtent`]/[`EditError::InvalidLineWidth`]'s own
+    /// established "reject negative only, no narrower upper bound"
+    /// precedent -- see [`EditError::InvalidLineWidth`]'s own doc comment
+    /// for the full reasoning, which applies here unchanged.
+    InvalidShadowBlur { shape_id: ObjectId, blur_emu: i64 },
+    /// [`ShapeShadowEdit::dist_emu`] was negative -- `a:outerShdw@dist` is
+    /// also ECMA `ST_PositiveCoordinate`; same reasoning as
+    /// [`EditError::InvalidShadowBlur`], the other of `a:outerShdw`'s two
+    /// coordinate attributes.
+    InvalidShadowDistance { shape_id: ObjectId, dist_emu: i64 },
+    /// [`ShapeShadowEdit::direction_60kdeg`] was `>= 21_600_000`
+    /// (`360 * 60000`, [`FULL_CIRCLE_60K_LOCAL`]) -- `a:outerShdw@dir` is
+    /// ECMA `ST_PositiveFixedAngle`, a genuinely NARROWER type than
+    /// `a:xfrm@rot`'s own `ST_Angle` (any `i32`, unbounded --
+    /// [`crate::tree::Xfrm::set_rotation`]'s own doc comment) despite both
+    /// sharing the same 60,000ths-of-a-degree unit -- so this primitive
+    /// does NOT mirror `set_rotation`'s own unbounded-accept posture here
+    /// (checked and rejected honestly per REL-REQ-5, rather than silently
+    /// writing a `dir` value ECMA's own schema does not admit); `u32`
+    /// already excludes negative, so `0..21_600_000` is the accepted range.
+    InvalidShadowDirection {
+        shape_id: ObjectId,
+        direction_60kdeg: u32,
+    },
+    /// [`set_shape_shadow_and_reserialize`]'s target shape's `p:spPr`
+    /// already has an `a:effectDag` occupying the `EG_EffectProperties`
+    /// slot this primitive writes into -- ECMA's OTHER `EG_EffectProperties`
+    /// choice (`CT_EffectContainer`, a general effect-composition tree),
+    /// which this crate does not parse at all (unlike `a:effectLst`, whose
+    /// identity alone is exactly what this primitive understands and
+    /// replaces). Rejected -- for both a `Some(shadow)` write AND a `None`
+    /// removal request alike -- rather than silently destroyed, the same
+    /// REL-REQ-5 posture [`EditError::UnsupportedExistingFill`]/
+    /// [`EditError::UnsupportedExistingLineFill`] already establish one
+    /// schema slot each earlier; unlike those two, there is no `kind` field
+    /// here to distinguish -- `EG_EffectProperties` is a strict two-way
+    /// choice and this primitive already understands the other one, so
+    /// "unsupported" only ever means `a:effectDag`.
+    UnsupportedExistingEffect { shape_id: ObjectId },
+    /// [`add_slide_and_reserialize`]'s own target `/ppt/presentation.xml`
+    /// has no `p:sldIdLst` element at all among its root's own direct
+    /// children -- v1 scope, stated plainly (that function's own doc
+    /// comment): ECMA's `CT_Presentation` makes `p:sldIdLst` itself
+    /// optional (`minOccurs="0"`), and synthesizing a brand-new one in the
+    /// schema-correct position among `p:presentation`'s own other optional
+    /// children (`p:sldMasterIdLst`, `p:notesMasterIdLst?`,
+    /// `p:handoutMasterIdLst?`, then `p:sldIdLst?`) is a real, separate
+    /// concern this primitive does not attempt -- every deck this
+    /// primitive is actually meant for (one already carrying at least one
+    /// slide, the whole "add ANOTHER slide" scenario) already has a real
+    /// `p:sldIdLst` housing that existing slide's own entry, so this is a
+    /// defensive guard against adversarial/degenerate input, not an
+    /// expected real-world case, the same posture
+    /// [`EditError::ShapeHasNoSpPr`]'s own doc comment already states for
+    /// its own analogous guard one level down.
+    PresentationHasNoSldIdLst { part_name: String },
+    /// [`add_slide_and_reserialize`]'s own target `/ppt/presentation.xml`
+    /// root has no `xmlns`/`xmlns:*` declaration at all for the
+    /// presentationml namespace, or (checked separately, same variant) for
+    /// the relationships namespace ([`crate::lift::NS_PML`]/
+    /// [`crate::lift::NS_REL`], either the Transitional or Strict
+    /// spelling) -- this primitive needs the file's OWN chosen prefix for
+    /// each to author a namespace-consistent new `p:sldId`/`r:id`, and
+    /// refuses to fabricate a substitute (REL-REQ-5: "never fabricate a
+    /// substitute", the same posture [`EditError::InvalidFontSize`]'s own
+    /// doc comment already establishes) rather than guess `"p"`/`"r"` and
+    /// risk emitting a reference to an undeclared prefix. Every real
+    /// `p:presentation` part declares both (confirmed against every
+    /// `corpus/00_smoke/*.pptx` fixture before writing this primitive), so
+    /// this is a defensive guard against adversarial/malformed input, not
+    /// an expected real-world case.
+    PresentationMissingNamespaceDeclaration { part_name: String },
+    /// [`add_slide_and_reserialize`]'s own `/ppt/slides/_rels/slide1.xml.rels`
+    /// parses, but none of its own `Relationship` rows has a `Type` whose
+    /// last `/`-separated path segment is `slideLayout` -- this primitive
+    /// always reuses slide 1's own layout relationship for the freshly
+    /// created slide (v1 scope, stated plainly in that function's own doc
+    /// comment: choosing a *different* layout is out of scope), so it has
+    /// nothing to copy when slide 1 itself has none. Every real,
+    /// schema-valid slide has exactly one (`CT_Slide`'s own required
+    /// `p:sld` -> layout relationship), so this is a defensive guard
+    /// against adversarial/malformed input, not an expected real-world
+    /// case.
+    Slide1HasNoLayoutRelationship,
+    /// [`add_slide_and_reserialize`]'s own freshly-minted part name (or its
+    /// own `.rels` sibling) already names an existing package member --
+    /// believed UNREACHABLE against any package this crate's own
+    /// primitives could have produced (this primitive's own
+    /// [`mint_next_slide_number`] always mints one past the highest
+    /// existing `/ppt/slides/slideN.xml`, and no primitive in this crate
+    /// deletes a slide part yet, so no gap-then-reuse scenario a future
+    /// delete-slide primitive might introduce can arise today) -- checked
+    /// and reported rather than silently overwriting a real, unrelated
+    /// existing part, the same REL-REQ-5 "checked rather than assumed"
+    /// posture this crate's read side already takes throughout
+    /// `xenon_model::lift` for facts just as apparently obvious.
+    NewPartNameCollision { name: String },
+    /// [`set_paragraph_alignment_and_reserialize`]'s target paragraph has a
+    /// real `a:pPr` element in the source XML, but [`crate::lift::lift_part`]'s
+    /// own attribute trial failed on it (an unrecognized `@algn`, or a
+    /// non-numeric `@lvl`/`@marL`/`@marR`/`@indent`/`@defTabSz`, or a
+    /// non-boolean `@rtl`) -- [`crate::tree::Paragraph::props`] reads
+    /// `None` in this case too, the SAME value a genuinely `a:pPr`-less
+    /// paragraph produces (that struct's own doc comment states the
+    /// ambiguity plainly), so this primitive re-checks the raw XML
+    /// directly ([`crate::lift::paragraph_has_ppr_element`]) before ever
+    /// treating `None` as "safe to fresh-insert into". Synthesizing a
+    /// brand-new `<a:pPr algn="..."/>` here regardless would produce a
+    /// second, schema-invalid `a:pPr` sibling to the one already preserved
+    /// verbatim in [`crate::tree::Paragraph::unknown`] -- rejected outright
+    /// instead (REL-REQ-5: preserve the authored value, never write
+    /// malformed XML around it). Only ever raised when `align` is actually
+    /// `Some` -- a `None` request (clear/ensure-absent) is satisfied by
+    /// leaving the preserved-verbatim `a:pPr` alone, so it never needs this
+    /// guard (see [`set_paragraph_alignment_and_reserialize`]'s own doc
+    /// comment).
+    ParagraphHasUnparseableProperties {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+    },
+    /// `text` passed to [`add_title_and_reserialize`] contains an XML 1.0
+    /// `Char`-illegal character -- the title-path counterpart of
+    /// [`EditError::InvalidShapeText`]/[`EditError::InvalidParagraphText`]
+    /// (identical guard, identical citation; see
+    /// [`EditError::InvalidRunText`]'s own doc comment rather than
+    /// repeating it again). No shape identity carried -- checked before
+    /// `pptx_bytes` is even opened, before either the existing-title
+    /// lookup or a fresh id could exist to name, the same earliest-
+    /// possible "reject before writing anything" point every other
+    /// create/insert path in this module already establishes.
+    InvalidTitleText,
+    /// [`add_title_and_reserialize`]'s target slide's own `slideLayout`
+    /// relationship could not be resolved to a real, shape-bearing layout
+    /// part -- collapses every mechanical sub-failure into one named
+    /// condition (no `.rels` part for the slide at all; the `.rels` part
+    /// has no `slideLayout`-typed relationship; the relationship's own
+    /// `Target` does not resolve to a real member of this package; the
+    /// resolved part has no `p:cSld/p:spTree` spine), the same "collapse
+    /// defensive sub-cases a caller cannot usefully act on differently"
+    /// posture [`EditError::PartNotShapeBearing`]'s own doc comment
+    /// already takes for its own "or `lift_part` otherwise returned
+    /// `None`" clause. A real container/XML-parse failure reading either
+    /// part instead surfaces as [`EditError::Container`]/
+    /// [`EditError::Xml`]/[`EditError::Lift`] (via `?`, unchanged, generic,
+    /// undifferentiated-by-part meaning) -- this variant means "no usable
+    /// layout could be identified at all", not "a part's bytes were
+    /// corrupt".
+    SlideLayoutNotFound { part_name: String },
+    /// [`add_title_and_reserialize`]'s target slide's own layout WAS
+    /// resolved (unlike [`EditError::SlideLayoutNotFound`]) and lifted
+    /// successfully, but its top-level `p:spTree` has no shape carrying
+    /// `p:nvSpPr/p:nvPr/p:ph[@type="title"]` at all -- this primitive
+    /// never fabricates a placeholder position with nothing in the layout
+    /// chain to inherit from (see that function's own doc comment).
+    /// `layout_part_name` names the layout actually checked, so a caller
+    /// can go look at exactly the part this error is about, not just the
+    /// slide that references it.
+    LayoutHasNoTitlePlaceholder {
+        part_name: String,
+        layout_part_name: String,
+    },
     /// [`crate::emit::emit_edited_part`] returned `None` against the same
     /// identity [`locate_run_props_mut`]/`set_shape_transform_and_reserialize`'s
     /// own shape lookup just successfully mutated — a detected internal
     /// inconsistency between the two path-walks, never expected to fire;
     /// reported rather than panicked (REL-REQ-5).
+    /// [`ParagraphBulletEdit::Char`] passed to
+    /// [`set_paragraph_bullet_and_reserialize`] contains a character XML
+    /// 1.0's own `Char` production (<https://www.w3.org/TR/xml/#charsets>)
+    /// excludes from content entirely -- the same C0-control-range test
+    /// [`EditError::InvalidRunText`]'s own doc comment fully cites, applied
+    /// to a single `char` rather than a `String` (every legal `char` value
+    /// outside that excluded range, tab/LF/CR included, is written
+    /// attribute-escaped by [`crate::emit::render_bullet_xml`] instead of
+    /// rejected -- see that function's own doc comment for why an
+    /// ATTRIBUTE value, unlike `a:t`'s own element content, additionally
+    /// needs `&`/`<`/`>`/quote escaping and a numeric-character-reference
+    /// fallback for literal tab/LF/CR). Checked *before* `pptx_bytes` is
+    /// even opened, the same earliest-possible "reject before writing
+    /// anything" point [`EditError::InvalidRunText`]'s own doc comment
+    /// already establishes.
+    InvalidBulletChar {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        ch: char,
+    },
+    /// [`ParagraphBulletEdit::AutoNum`]'s own `scheme` is not one of ECMA
+    /// `ST_TextAutonumberScheme`'s 41 named values (`a:buAutoNum@type`'s
+    /// own closed vocabulary -- see [`AUTONUM_SCHEMES`]'s own doc comment
+    /// for where that list is transcribed and cross-checked) -- rejected
+    /// outright rather than written verbatim (REL-REQ-5: this attribute's
+    /// own ECMA type is a closed enumeration, not an open lexical space
+    /// like [`parse_rgb_hex`]'s six-hex-digit pattern, so anything outside
+    /// the 41 named values would be schema-invalid output). Checked, and
+    /// reported here as a named error, *before* `pptx_bytes` is even
+    /// opened, the same earliest-possible "reject before writing anything"
+    /// point [`EditError::InvalidRunText`]'s own doc comment already
+    /// establishes. Case-sensitive, exact-match only -- ECMA's own
+    /// `xsd:token`/`xsd:enumeration` base gives no case-insensitivity rule,
+    /// so `"ArabicPeriod"` is rejected exactly like any other non-member
+    /// string, not silently folded to `"arabicPeriod"`.
+    InvalidAutoNumScheme {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        scheme: String,
+    },
+    /// [`set_paragraph_bullet_and_reserialize`]'s target paragraph has a
+    /// real `a:pPr` element in the source XML, but [`crate::lift::lift_part`]'s
+    /// own attribute trial failed on it -- [`crate::tree::Paragraph::props`]
+    /// reads `None` in this case too, the SAME value a genuinely
+    /// `a:pPr`-less paragraph produces, so this primitive re-checks the raw
+    /// XML directly ([`crate::lift::paragraph_has_ppr_element`]) before
+    /// ever treating `None` as "safe to fresh-insert into" -- the identical
+    /// ambiguity, identical guard, and identical citation
+    /// [`EditError::ParagraphHasUnparseableProperties`]'s own doc comment
+    /// already gives for [`set_paragraph_alignment_and_reserialize`]'s own
+    /// analogous case one primitive over; kept as this primitive's own
+    /// separate variant rather than reusing that one directly -- matching
+    /// this catalog's own established "one variant per call site" posture
+    /// even for a structurally identical check (e.g.
+    /// [`EditError::InvalidRunText`]/[`EditError::InvalidParagraphText`]/
+    /// [`EditError::InvalidShapeText`], three separate variants for the
+    /// same [`contains_illegal_xml_char`] guard at three call sites).
+    /// Unlike that align-path guard, this one fires UNCONDITIONALLY
+    /// whenever it applies -- [`ParagraphBulletEdit`] has no "leave `a:pPr`
+    /// alone" variant the way `align: None` is for that primitive; every
+    /// one of this primitive's three variants writes something into
+    /// `a:pPr`, so there is no edit shape here that stays safe merely by
+    /// leaving a preserved-verbatim, unparseable `a:pPr` untouched.
+    ParagraphBulletHasUnparseableProperties {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+    },
+    /// [`set_run_hyperlink_and_reserialize`]'s own `url` was `Some(u)` with
+    /// `u` empty, or containing a character XML 1.0's own `Char`
+    /// production excludes (the same C0-control-character set
+    /// [`EditError::InvalidRunText`]'s own doc comment cites in full —
+    /// that production applies equally to attribute values, not just text
+    /// content, and `u` becomes `a:Relationship@Target`, an attribute
+    /// value). Checked, and reported here as a named error, *before*
+    /// `pptx_bytes` is even opened — the same earliest-possible
+    /// "reject before writing anything" point every other fresh-string
+    /// validation in this module already establishes. **Full URL syntax
+    /// validation is explicitly out of scope** — stated plainly, not
+    /// silently assumed: this check only guards against a value that
+    /// would corrupt the surrounding XML or violate XML 1.0's own
+    /// character set; a syntactically well-formed-XML-safe string that is
+    /// nonetheless not a real, resolvable URL (`"not a url"`, `"@@@"`,
+    /// …) is accepted as-is, matching REL-REQ-5's "preserve the caller's
+    /// authored value, never second-guess it beyond what correctness
+    /// requires" posture.
+    InvalidHyperlinkUrl {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+    },
+    /// [`set_run_hyperlink_and_reserialize`]'s own `url` was `None` but
+    /// the target run already has no `a:hlinkClick` at all (neither typed
+    /// into [`crate::tree::RunProps::hlink_click`] nor present-but-
+    /// unsupported — [`EditError::UnsupportedExistingHyperlink`] fires
+    /// first for that second case) — no actual change requested. Same
+    /// REL-REQ-5 "report a real, named condition, not a silent no-op
+    /// `Ok`" posture [`EditError::NoStyleChangeRequested`]/
+    /// [`EditError::NoTransformChangeRequested`]/
+    /// [`EditError::NoLineChangeRequested`] already establish. Unlike
+    /// those three, only the REMOVE direction (`url: None`) can ever
+    /// trigger this — a `url: Some(...)` call always mints a fresh `r:id`
+    /// and writes, even when the new URL string happens to equal an
+    /// already-authored one (this primitive never compares URL text, the
+    /// same "always writes, never diffs against the prior value" posture
+    /// [`set_run_color_and_reserialize`]'s own repeated-color call already
+    /// takes).
+    NoHyperlinkChangeRequested {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+    },
+    /// [`set_run_hyperlink_and_reserialize`]'s target run's `a:rPr` has a
+    /// real `a:hlinkClick` child in the source XML, but
+    /// [`crate::lift::hlink_click_fields`]'s own trial failed on it
+    /// (missing `@r:id`, or carrying an `a:snd`/`a:extLst` child neither
+    /// this primitive nor the read side decomposes) — so
+    /// [`crate::tree::RunProps::hlink_click`] reads `None`, the SAME value
+    /// a genuinely hyperlink-less run produces. Detected via
+    /// [`crate::lift::scan_rpr_has_hlink_click`]'s own raw re-check before
+    /// EITHER a `url: Some(...)` insert (which would otherwise splice in a
+    /// SECOND, schema-invalid `a:hlinkClick` sibling to the one already
+    /// preserved verbatim in [`crate::tree::RunProps::unknown`]) or a
+    /// `url: None` "remove" request (which would otherwise misreport
+    /// [`EditError::NoHyperlinkChangeRequested`] when a hyperlink-shaped
+    /// element genuinely IS present, just not one this primitive
+    /// understands) is attempted — rejected outright instead (REL-REQ-5:
+    /// preserve the authored value, never write malformed XML around it,
+    /// never silently misreport what is actually there).
+    UnsupportedExistingHyperlink {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+    },
     Internal { detail: String },
     /// The final ZIP assembly failed (format-limit class — see
     /// [`WriteError`]).
@@ -1035,6 +1434,153 @@ impl core::fmt::Display for EditError {
                 f,
                 "shape {}: a:ln already has a nested fill choice ({kind:?}) this primitive does \
                  not recognize/replace in v1 -- only a:noFill/a:solidFill are supported",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidShadowColor { shape_id, rgb_hex } => write!(
+                f,
+                "shape {}: rgb_hex {rgb_hex:?} invalid -- must be exactly six ASCII hex digits \
+                 (ECMA ST_HexColorRGB), no '#' prefix",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidShadowAlpha {
+                shape_id,
+                alpha_pct1000,
+            } => write!(
+                f,
+                "shape {}: shadow alpha {alpha_pct1000} invalid -- a:alpha@val is ECMA \
+                 ST_PositiveFixedPercentage, must be <= 100000",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidShadowBlur { shape_id, blur_emu } => write!(
+                f,
+                "shape {}: shadow blur {blur_emu} invalid -- a:outerShdw@blurRad is ECMA \
+                 ST_PositiveCoordinate, must be >= 0",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidShadowDistance { shape_id, dist_emu } => write!(
+                f,
+                "shape {}: shadow distance {dist_emu} invalid -- a:outerShdw@dist is ECMA \
+                 ST_PositiveCoordinate, must be >= 0",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidShadowDirection {
+                shape_id,
+                direction_60kdeg,
+            } => write!(
+                f,
+                "shape {}: shadow direction {direction_60kdeg} invalid -- a:outerShdw@dir is \
+                 ECMA ST_PositiveFixedAngle, must be in 0..21600000",
+                shape_id.to_hex()
+            ),
+            EditError::UnsupportedExistingEffect { shape_id } => write!(
+                f,
+                "shape {}: p:spPr already has an a:effectDag this primitive does not \
+                 recognize/replace -- only a:effectLst is supported",
+                shape_id.to_hex()
+            ),
+            EditError::PresentationHasNoSldIdLst { part_name } => write!(
+                f,
+                "{part_name}: no p:sldIdLst among p:presentation's own direct children"
+            ),
+            EditError::PresentationMissingNamespaceDeclaration { part_name } => write!(
+                f,
+                "{part_name}: root is missing an xmlns/xmlns:* declaration for the \
+                 presentationml or relationships namespace"
+            ),
+            EditError::Slide1HasNoLayoutRelationship => write!(
+                f,
+                "/ppt/slides/_rels/slide1.xml.rels: no Relationship with a slideLayout Type"
+            ),
+            EditError::NewPartNameCollision { name } => write!(
+                f,
+                "{name}: a package member with this name already exists"
+            ),
+            EditError::ParagraphHasUnparseableProperties {
+                shape_id,
+                paragraph_index,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index} has an a:pPr this crate could not type -- \
+                 refusing to fresh-insert a second one",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidTitleText => write!(
+                f,
+                "add_title: text contains an illegal XML C0 control character (only tab/LF/CR \
+                 are legal among U+0000..U+001F)"
+            ),
+            EditError::SlideLayoutNotFound { part_name } => write!(
+                f,
+                "add_title: {part_name}'s own slideLayout relationship could not be resolved to \
+                 a usable, shape-bearing layout part"
+            ),
+            EditError::LayoutHasNoTitlePlaceholder {
+                part_name,
+                layout_part_name,
+            } => write!(
+                f,
+                "add_title: {part_name}'s own layout {layout_part_name} has no \
+                 p:ph@type=\"title\" placeholder to inherit position/size from"
+            ),
+            EditError::InvalidBulletChar {
+                shape_id,
+                paragraph_index,
+                ch,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index}: bullet char {ch:?} is an illegal XML C0 \
+                 control character (only tab/LF/CR are legal among U+0000..U+001F)",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidAutoNumScheme {
+                shape_id,
+                paragraph_index,
+                scheme,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index}: autonum scheme {scheme:?} is not one of \
+                 ECMA ST_TextAutonumberScheme's 41 named values",
+                shape_id.to_hex()
+            ),
+            EditError::ParagraphBulletHasUnparseableProperties {
+                shape_id,
+                paragraph_index,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index} has an a:pPr this crate could not type -- \
+                 refusing to fresh-insert a second one",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidHyperlinkUrl {
+                shape_id,
+                paragraph_index,
+                run_index,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index}, run {run_index}: url is empty or \
+                 contains an illegal XML C0 control character (only tab/LF/CR are legal among \
+                 U+0000..U+001F)",
+                shape_id.to_hex()
+            ),
+            EditError::NoHyperlinkChangeRequested {
+                shape_id,
+                paragraph_index,
+                run_index,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index}, run {run_index}: url was None but this \
+                 run already has no hyperlink -- nothing to do",
+                shape_id.to_hex()
+            ),
+            EditError::UnsupportedExistingHyperlink {
+                shape_id,
+                paragraph_index,
+                run_index,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index}, run {run_index}: a:rPr already has an \
+                 a:hlinkClick this primitive does not recognize/replace (missing @r:id, or \
+                 carrying a:snd/a:extLst)",
                 shape_id.to_hex()
             ),
             EditError::Internal { detail } => write!(f, "E_INTERNAL: {detail}"),
@@ -1352,6 +1898,7 @@ pub fn set_run_style_and_reserialize(
             paragraph_index,
             run_index,
             color_edit,
+            hlink_edit: HlinkEdit::Untouched,
         },
     )
     .ok_or_else(|| EditError::Internal {
@@ -4225,4 +4772,1964 @@ pub fn set_shape_line_and_reserialize(
         part_name,
         &new_part_bytes,
     )
+}
+
+// -------------------------------------------------- paragraph-alignment path
+
+/// **Paragraph-alignment WRITE primitive** -- the write-side counterpart of
+/// the already-shipped, already-tested READ side
+/// (`xenon_core::text::resolve_slide_paragraph_aligns`, `xenon_core::render`'s
+/// own `apply_paragraph_alignment`/`justify_line` -- confirmed against
+/// `xenon-core/src/render.rs`'s own `"algn"`-tagged doc comments before
+/// designing this primitive, so [`AlignKind`] reuses the read side's own
+/// `xenon_model::tree::AlignKind` type directly, matching its vocabulary
+/// exactly rather than drifting) -- the last missing half of SPEC-01 §16's
+/// `a:pPr@algn` row.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same pipeline every other entry point in this
+/// module uses), walks its shape tree (at any nesting depth inside zero or
+/// more `p:grpSp` ancestors, [`find_shape`]'s own doc comment) to the
+/// `p:sp`/`p:cxnSp` identified by `shape_id`, confirms it has a `p:txBody`
+/// ([`EditError::ShapeHasNoTextBody`] otherwise), and validates
+/// `paragraph_index` against `0..body.paragraphs.len()`
+/// ([`EditError::ParagraphIndexOutOfRange`] otherwise) -- a purely
+/// READ-ONLY validation walk, mirroring
+/// [`insert_paragraph_and_reserialize`]/[`delete_paragraph_and_reserialize`]'s
+/// own posture (module doc comment): this primitive never mutates any
+/// EXISTING model field either. `align` -- the new target `@algn` value,
+/// `None` meaning "remove the attribute entirely, reverting to inherited/
+/// default alignment" -- is threaded straight through to
+/// [`emit_edited_part`] as [`crate::emit::EditKind::ParagraphAlign`]'s own
+/// payload, unchanged; [`crate::emit::emit_paragraph_align`] (that
+/// variant's own handler) re-derives "existing `a:pPr` to rebuild" vs.
+/// "none at all" by reading [`crate::tree::Paragraph::props`] itself at
+/// emit time -- see [`crate::emit::EditKind::ParagraphAlign`]'s own doc
+/// comment for why no model mutation is needed here the way
+/// [`set_run_style_and_reserialize`]'s own `sz`/`b`/`i`/`u` rebuild needs
+/// one.
+///
+/// When the target paragraph's `a:pPr` is present in the raw XML but
+/// [`lift_part`]'s own attribute trial failed on it,
+/// [`crate::tree::Paragraph::props`] reads `None` -- indistinguishable,
+/// from the lifted model alone, from a genuinely `a:pPr`-less paragraph
+/// (that field's own doc comment states the ambiguity plainly).
+/// Fresh-inserting a brand-new `<a:pPr algn="..."/>` in that case would
+/// produce a second, schema-invalid `a:pPr` sibling to the one already
+/// preserved verbatim in the paragraph's own unknown-child bag. This
+/// primitive guards against exactly that: when `align` is `Some` and the
+/// lifted model says `props: None`, it re-checks the RAW XML directly
+/// ([`crate::lift::paragraph_has_ppr_element`]) and fails with
+/// [`EditError::ParagraphHasUnparseableProperties`] rather than risk
+/// corrupting the output. An `align: None` request never needs this
+/// guard: leaving an unparseable-but-preserved `a:pPr` exactly as authored
+/// already satisfies "no explicit `@algn` reachable through the typed
+/// field" -- there is nothing for this primitive to insert, so nothing
+/// can collide.
+///
+/// # Scope, precisely
+///
+/// Single attribute, no nested elements, no choice groups -- this
+/// primitive reads and writes `a:pPr@algn` alone.
+/// [`crate::tree::ParaProps`]'s own other scalar attributes (`@lvl`/
+/// `@marL`/`@marR`/`@indent`/`@rtl`/`@defTabSz`) and its spacing/bullet/
+/// tab-stop children are untouched, passed through 100% verbatim
+/// regardless of which branch this call takes (existing-`a:pPr` rebuild:
+/// [`crate::emit::build_para_align_start_tag`]'s own attribute-by-
+/// attribute passthrough; fresh insert: nothing else to author onto a
+/// brand-new element in the first place).
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name`; [`EditError::ShapeNotFound`] when
+/// `shape_id` does not resolve anywhere in the part's shape tree, at any
+/// `p:grpSp` nesting depth; [`EditError::ShapeHasNoTextBody`] when the
+/// found shape has no `p:txBody` at all;
+/// [`EditError::ParagraphIndexOutOfRange`] when `paragraph_index` is not a
+/// valid index into the shape's paragraphs;
+/// [`EditError::ParagraphHasUnparseableProperties`] per the guard stated
+/// above.
+pub fn set_paragraph_alignment_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    align: Option<AlignKind>,
+) -> Result<Vec<u8>, EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let shape =
+        find_shape(&lifted.tree.shapes, shape_id).ok_or(EditError::ShapeNotFound { shape_id })?;
+    let body = shape
+        .body
+        .as_ref()
+        .ok_or(EditError::ShapeHasNoTextBody { shape_id })?;
+    let para = body.paragraphs.get(paragraph_index as usize).ok_or(
+        EditError::ParagraphIndexOutOfRange {
+            shape_id,
+            paragraph_index,
+        },
+    )?;
+
+    // Read-only, on-demand raw-XML re-check -- see
+    // EditError::ParagraphHasUnparseableProperties's own doc comment for
+    // why this is needed at all, and set_shape_line_and_reserialize's own
+    // identical JIT-scan comment above for why calling this here (rather
+    // than inside emit_edited_part's own EditKind::ParagraphAlign handler)
+    // is safe and deliberate. Only reached when align is actually Some --
+    // a None request is satisfied by leaving whatever a:pPr already
+    // exists exactly as authored, so it never needs this guard.
+    if align.is_some()
+        && para.props.is_none()
+        && crate::lift::paragraph_has_ppr_element(&tree, para.at.node)
+    {
+        return Err(EditError::ParagraphHasUnparseableProperties {
+            shape_id,
+            paragraph_index,
+        });
+    }
+
+    let new_part_bytes = emit_edited_part(
+        &tree,
+        &lifted,
+        shape_id,
+        EditKind::ParagraphAlign {
+            paragraph_index,
+            align,
+        },
+    )
+    .ok_or_else(|| EditError::Internal {
+        detail: format!(
+            "{part_name}: shape identity resolved during validation but not during re-emit"
+        ),
+    })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+// ---------------------------------------------------- shape-shadow edit path
+
+/// One shape's outer-shadow edit request for
+/// [`set_shape_shadow_and_reserialize`] -- unlike [`ShapeFillEdit`]'s own
+/// two-variant "value vs. explicit none-marker" shape, this type is always
+/// wrapped in an `Option` at the call site (`shadow: Option<ShapeShadowEdit>`,
+/// not a third `ShapeShadowEdit::None` variant): `a:outerShdw` is `p:spPr`'s
+/// own `EG_EffectProperties` slot's only writable content
+/// ([`set_shape_shadow_and_reserialize`]'s own "Scope, precisely" section),
+/// and unlike `a:noFill` (an explicit, still-WRITTEN ECMA choice), "no
+/// shadow" has no ECMA element to write at all -- the slot's own ABSENCE
+/// *is* "no shadow", so `None` here means "remove the slot entirely", not
+/// "write an explicit empty marker". Every field is required (no `Option`s,
+/// no partial-edit combining the way [`ShapeLineEdit`]'s two independently-
+/// optional fields work) -- like [`SlideBackgroundEdit`], every `Some` call
+/// replaces the ENTIRE `EG_EffectProperties` slot's content wholesale, so
+/// there is no meaningful "touch only the color, leave blur alone" partial
+/// shape to support, and (matching [`SlideBackgroundEdit`]'s own doc
+/// comment) no `is_empty`/`NoChangeRequested` guard either -- calling this
+/// function with `Some(_)` OR `None` is itself always the requested change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapeShadowEdit {
+    /// `a:outerShdw`'s own color choice, `a:srgbClr@val` -- six-hex-digit
+    /// RGB, case-insensitive on input ([`parse_rgb_hex`], the identical
+    /// validation rule [`ShapeFillEdit::Solid`]/[`ShapeLineEdit::rgb_hex`]
+    /// already commit to). Invalid hex fails the whole call with
+    /// [`EditError::InvalidShadowColor`].
+    pub rgb_hex: String,
+    /// `a:srgbClr/a:alpha@val` -- thousandths of a percent (ECMA
+    /// `ST_PositiveFixedPercentage`), `0..=100_000` (`100_000` = fully
+    /// opaque). Always written (this struct's own doc comment: there is no
+    /// independently-optional "leave alpha untouched" case the way
+    /// [`ShapeLineEdit::rgb_hex`]/`width_emu` each have). `> 100_000` fails
+    /// the whole call with [`EditError::InvalidShadowAlpha`].
+    pub alpha_pct1000: u32,
+    /// `a:outerShdw@blurRad`, EMU (ECMA `ST_PositiveCoordinate`). Negative
+    /// fails the whole call with [`EditError::InvalidShadowBlur`] -- no
+    /// narrower upper bound is enforced, matching
+    /// [`EditError::InvalidExtent`]/[`EditError::InvalidLineWidth`]'s own
+    /// established precedent (each variant's own doc comment carries the
+    /// full reasoning).
+    pub blur_emu: i64,
+    /// `a:outerShdw@dist`, EMU (ECMA `ST_PositiveCoordinate`). Negative
+    /// fails the whole call with [`EditError::InvalidShadowDistance`], same
+    /// reasoning as [`ShapeShadowEdit::blur_emu`].
+    pub dist_emu: i64,
+    /// `a:outerShdw@dir`, 60,000ths of a degree (ECMA
+    /// `ST_PositiveFixedAngle`, `0..21_600_000`) -- see
+    /// [`EditError::InvalidShadowDirection`]'s own doc comment for why this
+    /// primitive validates this bound honestly rather than mirroring
+    /// [`crate::tree::Xfrm::set_rotation`]'s own unbounded `rot` posture
+    /// despite the shared unit. Out-of-range fails the whole call with that
+    /// variant.
+    pub direction_60kdeg: u32,
+}
+
+/// **Shape-shadow write primitive.** See this module's own doc comment for
+/// the general "mutate a value, then re-save a valid .pptx" posture every
+/// entry point in this module shares. Targets `p:spPr`'s own
+/// `EG_EffectProperties` slot (ECMA-376 `CT_ShapeProperties`'s fixed
+/// sequence: `xfrm?, (custGeom|prstGeom)?, EG_FillProperties?, ln?,
+/// EG_EffectProperties?, scene3d?, sp3d?, extLst?` -- see
+/// [`set_shape_fill_and_reserialize`]'s own doc comment for the fuller
+/// sequence this is a part of, one slot further along), writing or removing
+/// exactly one `a:outerShdw` (`CT_OuterShadowEffect`) wrapped in a fresh
+/// `a:effectLst` (`CT_EffectList`) -- the common "drop shadow" case, and the
+/// only `EG_EffectProperties` content this primitive ever produces.
+///
+/// Scope, precisely: one part, one shape, identified by `shape_id` alone
+/// (no `paragraph_index`/`run_index` -- a shadow edit never descends into
+/// `p:txBody`, the same "shape-level only" reach
+/// [`set_shape_fill_and_reserialize`]/[`set_shape_line_and_reserialize`]
+/// already establish); the target shape must be a `p:sp`/`p:cxnSp` on the
+/// named part's own `p:spTree`, at any nesting depth inside zero or more
+/// `p:grpSp` ancestors, the same reach every MUTATE-in-place entry point in
+/// this module already has ([`find_shape`]'s own recursive walk). Every
+/// `Some(shadow)` call REPLACES the entire `EG_EffectProperties` slot's
+/// content wholesale -- any OTHER effect that happened to already be present
+/// inside an existing `a:effectLst` (`a:glow`/`a:reflection`/`a:softEdge`/…
+/// -- `CT_EffectList`'s own seven other optional children, none of which
+/// this crate parses or types at all) is discarded, not merged with; a
+/// `None` call removes the slot entirely, including any such content.
+/// Stated plainly rather than silently assumed safe (this module's own
+/// established honesty posture): a caller wanting to combine this
+/// primitive's own shadow with a hand-authored glow/reflection already on
+/// the shape should apply this edit FIRST, against a shape with no
+/// pre-existing `a:effectLst` at all, if preserving those other effects
+/// matters -- once any `a:effectLst` exists, this primitive's own next call
+/// against the same shape replaces it wholesale like every other call.
+///
+/// An existing `a:effectDag` (ECMA's OTHER `EG_EffectProperties` choice, a
+/// general effect-composition tree this crate does not parse) is rejected
+/// with [`EditError::UnsupportedExistingEffect`] -- checked for both
+/// `Some`/`None` requests alike, unlike
+/// [`set_shape_line_and_reserialize`]'s own analogous
+/// [`EditError::UnsupportedExistingLineFill`] guard (only checked when a
+/// color is actually being written): there is no "this specific request
+/// never touches that content anyway" case here the way a width-only line
+/// edit has, since `Some`/`None` BOTH resolve to a whole-slot write/removal
+/// that would destroy an `a:effectDag` this crate cannot understand well
+/// enough to judge safe.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part, then calls [`crate::lift::scan_sp_pr_effect`] against the
+/// target shape's own `p:spPr` node purely to run the `a:effectDag` reject
+/// check above (see [`set_shape_fill_and_reserialize`]'s own doc comment for
+/// why this is a throwaway, on-demand scan, never a permanent model field);
+/// re-emits via [`emit_edited_part`] with
+/// [`crate::emit::EditKind::ShapeShadow`] -- see
+/// [`crate::emit::emit_sp_pr_effect`]'s own doc comment for the exact
+/// fresh-vs-replace-vs-remove splice mechanics (re-running the identical
+/// scan against the same immutable `tree`, safe and deterministic, the same
+/// "call it twice" posture every fill/line entry point in this module
+/// already establishes).
+///
+/// # Errors
+///
+/// [`EditError::InvalidShadowColor`]/[`EditError::InvalidShadowAlpha`]/
+/// [`EditError::InvalidShadowBlur`]/[`EditError::InvalidShadowDistance`]/
+/// [`EditError::InvalidShadowDirection`] when `shadow` is `Some` and any one
+/// field fails its own stated validation ([`ShapeShadowEdit`]'s own doc
+/// comment) -- ALL five checked before `pptx_bytes` is even opened, the
+/// earliest possible "reject before writing anything" point
+/// [`EditError::InvalidRunText`]'s own doc comment already establishes as
+/// this module's standing discipline (a stricter, more uniform positioning
+/// than [`set_shape_line_and_reserialize`]'s own `width_emu` check, which
+/// waits until after the shape is found only because it happens to fall out
+/// of that function's own control flow, not by design -- this function has
+/// no such constraint, since it never mutates an in-memory typed field
+/// step-by-step the way [`set_shape_transform_and_reserialize`] does).
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`]/
+/// [`EditError::ShapeNotFound`]/[`EditError::ShapeHasNoSpPr`] for the usual
+/// identity-resolution failures (unchanged meaning from every other entry
+/// point in this module). [`EditError::UnsupportedExistingEffect`] per this
+/// function's own doc comment above.
+pub fn set_shape_shadow_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    shadow: Option<ShapeShadowEdit>,
+) -> Result<Vec<u8>, EditError> {
+    let write = match &shadow {
+        None => None,
+        Some(edit) => {
+            let rgb_hex = match parse_rgb_hex(&edit.rgb_hex) {
+                Some(normalized) => rgb_hex_bytes(&normalized),
+                None => {
+                    return Err(EditError::InvalidShadowColor {
+                        shape_id,
+                        rgb_hex: edit.rgb_hex.clone(),
+                    });
+                }
+            };
+            if edit.alpha_pct1000 > 100_000 {
+                return Err(EditError::InvalidShadowAlpha {
+                    shape_id,
+                    alpha_pct1000: edit.alpha_pct1000,
+                });
+            }
+            if edit.blur_emu < 0 {
+                return Err(EditError::InvalidShadowBlur {
+                    shape_id,
+                    blur_emu: edit.blur_emu,
+                });
+            }
+            if edit.dist_emu < 0 {
+                return Err(EditError::InvalidShadowDistance {
+                    shape_id,
+                    dist_emu: edit.dist_emu,
+                });
+            }
+            if i64::from(edit.direction_60kdeg) >= FULL_CIRCLE_60K_LOCAL {
+                return Err(EditError::InvalidShadowDirection {
+                    shape_id,
+                    direction_60kdeg: edit.direction_60kdeg,
+                });
+            }
+            Some(ShadowWrite {
+                rgb_hex,
+                alpha_pct1000: edit.alpha_pct1000,
+                blur_emu: edit.blur_emu,
+                dist_emu: edit.dist_emu,
+                direction_60kdeg: edit.direction_60kdeg,
+            })
+        }
+    };
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    {
+        let shape = find_shape(&lifted.tree.shapes, shape_id)
+            .ok_or(EditError::ShapeNotFound { shape_id })?;
+        let sp_pr = shape
+            .sp_pr
+            .as_ref()
+            .ok_or(EditError::ShapeHasNoSpPr { shape_id })?;
+        // Read-only, on-demand scan -- see set_shape_fill_and_reserialize's
+        // own identical comment for why calling this here AND again inside
+        // emit_edited_part's own EditKind::ShapeShadow handler is safe and
+        // deliberate.
+        let (_, existing_effect_dag) = crate::lift::scan_sp_pr_effect(&tree, sp_pr.at.node);
+        if existing_effect_dag.is_some() {
+            return Err(EditError::UnsupportedExistingEffect { shape_id });
+        }
+    };
+
+    let new_part_bytes =
+        emit_edited_part(&tree, &lifted, shape_id, EditKind::ShapeShadow { write }).ok_or_else(
+            || EditError::Internal {
+                detail: format!(
+                    "{part_name}: shape identity resolved during lookup but not during re-emit"
+                ),
+            },
+        )?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+// ------------------------------------------------------- title-placeholder path
+
+/// OPC convention (ECMA-376 Part 2 / ISO-29500-2, "Relationships Markup"):
+/// a part's own relationships live at `{part's own directory}/_rels/
+/// {part's own file name}.rels` -- e.g. `/ppt/slides/slide1.xml` ->
+/// `/ppt/slides/_rels/slide1.xml.rels`. No existing helper in this crate
+/// computes this FORWARD direction (owner name -> rels-part name);
+/// `xenon_model::package`'s own private `rels_owner` goes the opposite way
+/// (rels-part name -> owner) and is not `pub(crate)` besides -- confirmed
+/// by reading it before writing this, not assumed reusable.
+fn rels_part_name(part_name: &str) -> String {
+    match part_name.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part_name}.rels"),
+    }
+}
+
+/// Relationship-type URI leaf [`resolve_slide_layout_part_name`] matches
+/// on -- both the Transitional and Strict URI bases share this leaf
+/// segment (ISO/IEC-29500 Strict changes only the host+path prefix, never
+/// the leaf name -- the identical fact [`rels::OFFICE_DOCUMENT_TYPE`]/
+/// [`rels::OFFICE_DOCUMENT_TYPE_STRICT`]'s own doc comments already state
+/// for the officeDocument relationship). A suffix match rather than two
+/// full URI constants for the same reason `xenon_core::render`'s own
+/// `SLIDE_LAYOUT_REL_SUFFIX` already does the identical slide-to-layout
+/// lookup one layer up -- that constant cannot be reused directly from
+/// this crate (SPEC-02's layering: `xenon-core` sits ABOVE `xenon-model`,
+/// never the reverse), so this is a deliberate, minimal, same-value local
+/// copy, not a rediscovery of a different fact.
+const SLIDE_LAYOUT_REL_SUFFIX: &str = "/slideLayout";
+
+/// Resolve `slide_part_name`'s own `slideLayout` relationship to a real
+/// part name present in `inventory` -- step 1 of
+/// [`add_title_and_reserialize`]'s own precondition (its own doc comment).
+/// Reads `slide_part_name`'s own `.rels` part ([`rels_part_name`]) and,
+/// from it, the first relationship row whose `Type` ends in
+/// [`SLIDE_LAYOUT_REL_SUFFIX`] ([`rels::parse_rels_tree`] -- the same
+/// low-level, single-rels-part parse [`rels::RelGraph`]'s own
+/// `build_graph` is itself built from, used directly here rather than
+/// through that full graph: this call needs exactly one edge on exactly
+/// one rels part, not the whole package's own cross-part cycle/duplicate-
+/// id analysis `build_graph` additionally performs), then
+/// [`rels::resolve_target`] to turn its `Target` into a normalized part
+/// name. Every sub-step that can fail collapses to
+/// [`EditError::SlideLayoutNotFound`] -- see that variant's own doc
+/// comment for exactly which sub-failures it covers, and why a real
+/// container/XML-parse failure reading the `.rels` part instead surfaces
+/// as [`EditError::Container`]/[`EditError::Xml`] (via `?`, unchanged,
+/// generic meaning).
+fn resolve_slide_layout_part_name(
+    pptx_bytes: &[u8],
+    inventory: &PartInventory,
+    opc_limits: &OpcLimits,
+    xml_limits: &XmlLimits,
+    slide_part_name: &str,
+) -> Result<String, EditError> {
+    let not_found = || EditError::SlideLayoutNotFound {
+        part_name: slide_part_name.to_string(),
+    };
+
+    let rels_name = rels_part_name(slide_part_name);
+    let rels_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(rels_name.as_str()))
+        .ok_or_else(not_found)?;
+    let rels_member = read_member_bytes(pptx_bytes, rels_entry, opc_limits)?;
+    let rels_tree = RawTree::parse(&rels_member.bytes, xml_limits)?;
+
+    let mut diags = Vec::new();
+    let rows = rels::parse_rels_tree(&rels_tree, slide_part_name, &mut diags);
+    let target_raw = rows
+        .iter()
+        .find(|r| {
+            r.mode == rels::RelMode::Internal && r.type_uri.ends_with(SLIDE_LAYOUT_REL_SUFFIX)
+        })
+        .map(|r| r.target_raw.as_str())
+        .ok_or_else(not_found)?;
+    rels::resolve_target(slide_part_name, target_raw).ok_or_else(not_found)
+}
+
+/// Step 2 of [`add_title_and_reserialize`]'s own precondition (its own doc
+/// comment): resolve `slide_part_name`'s own layout
+/// ([`resolve_slide_layout_part_name`]), read/parse/lift it, and confirm
+/// its top-level `p:spTree` has at least one shape carrying
+/// `p:nvSpPr/p:nvPr/p:ph[@type="title"]` (exact-string match -- see
+/// [`add_title_and_reserialize`]'s own "Scope, precisely" section for why
+/// `ctrTitle` -- LR-REQ-23's own type-equivalence PEER of `title`,
+/// `xenon_layout::placeholder::types_equivalent`'s own doc comment -- is a
+/// deliberately separate, out-of-v1-scope case, not folded in here).
+/// Read-only: every part this function opens is only ever consulted, never
+/// written back -- [`add_title_and_reserialize`]'s own reassembly step
+/// only ever substitutes `slide_part_name`'s own bytes, so a successful
+/// call here has zero effect on the bytes that whole primitive returns,
+/// only on whether it proceeds at all.
+fn ensure_layout_has_title_placeholder(
+    pptx_bytes: &[u8],
+    inventory: &PartInventory,
+    opc_limits: &OpcLimits,
+    xml_limits: &XmlLimits,
+    slide_part_name: &str,
+) -> Result<(), EditError> {
+    let layout_part_name = resolve_slide_layout_part_name(
+        pptx_bytes,
+        inventory,
+        opc_limits,
+        xml_limits,
+        slide_part_name,
+    )?;
+
+    let not_found = || EditError::SlideLayoutNotFound {
+        part_name: slide_part_name.to_string(),
+    };
+    let layout_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(layout_part_name.as_str()))
+        .ok_or_else(not_found)?;
+    let layout_member = read_member_bytes(pptx_bytes, layout_entry, opc_limits)?;
+    let layout_tree = RawTree::parse(&layout_member.bytes, xml_limits)?;
+    let mut diags = Vec::new();
+    let layout_lifted =
+        lift_part(&layout_tree, &layout_part_name, &mut diags)?.ok_or_else(not_found)?;
+
+    let has_title = layout_lifted.tree.shapes.iter().any(|node| {
+        matches!(
+            node,
+            ShapeNode::Shape(s)
+                if s.ph.as_ref().is_some_and(|p| p.ph_type.as_deref() == Some("title"))
+        )
+    });
+
+    if has_title {
+        Ok(())
+    } else {
+        Err(EditError::LayoutHasNoTitlePlaceholder {
+            part_name: slide_part_name.to_string(),
+            layout_part_name,
+        })
+    }
+}
+
+/// Another CREATE-family entry point in this module, alongside
+/// [`add_shape_and_reserialize`] -- the "title-placeholder convenience"
+/// stage of that function's own "three-stage plan" doc comment (bare
+/// shape insertion, a title-placeholder convenience, a whole-new-slide
+/// primitive). Unlike [`add_shape_and_reserialize`], the shape this
+/// function inserts is not caller-positioned at all: a TITLE PLACEHOLDER
+/// (`<p:ph type="title"/>`) authored with NO `a:xfrm` -- the real,
+/// structural distinction a real PowerPoint-authored title carries against
+/// a plain text box, and the whole reason this is its own primitive rather
+/// than a call to [`add_shape_and_reserialize`] with different text:
+/// position/size come from the slide's own `slideLayout`/`slideMaster`
+/// chain at RENDER time (`xenon_layout::scene::resolve_scene_with_chain`'s
+/// own placeholder-inheritance walk), never authored on the slide shape
+/// itself.
+///
+/// Reads (never writes) up to THREE parts to decide what to write to the
+/// ONE part it ever actually changes (`part_name` itself, unchanged
+/// meaning from every other entry point in this module) -- a genuinely new
+/// shape for this module (every earlier entry point reads/writes exactly
+/// one part):
+///
+/// 1. `part_name` itself -- opened, decompressed, and lifted the same way
+///    every other entry point in this module already does.
+/// 2. `part_name`'s own `.rels` part, to find its `slideLayout`
+///    relationship ([`resolve_slide_layout_part_name`]).
+/// 3. The resolved layout part, to confirm it actually HAS a title
+///    placeholder to inherit from ([`ensure_layout_has_title_placeholder`])
+///    -- checked and enforced BEFORE this function ever synthesizes a
+///    placeholder with nothing in the chain to inherit from;
+///    [`EditError::LayoutHasNoTitlePlaceholder`] otherwise, never a
+///    silently-mispositioned placeholder (REL-REQ-5: reject a nonsensical
+///    request cleanly, never fabricate a substitute position -- the same
+///    posture [`EditError::InvalidExtent`]'s own doc comment already takes
+///    for its own out-of-range value, applied here to an absent
+///    INHERITANCE target instead of an invalid literal one).
+///
+/// This precondition is checked UNCONDITIONALLY -- even on the "slide
+/// already has its own title" branch below, whose own text-only edit
+/// creates no NEW inheritance dependency. A conditional check (layout
+/// required only on the create branch) was considered and rejected: it
+/// would make this primitive's own contract branch-dependent and harder to
+/// state plainly, and a slide whose own title placeholder's layout has no
+/// title concept at all is already in an unusual state this primitive
+/// would rather refuse outright than touch further -- the same
+/// conservative "reject rather than proceed against a structurally
+/// doubtful state" posture [`EditError::ShapeHasNoSpPr`]/
+/// [`EditError::UngroupGroupHasNoXfrm`]'s own doc comments already take.
+///
+/// **"Already has a title" -- update in place, not a duplicate (decision,
+/// documented as asked for):** if `part_name`'s own TOP-LEVEL `p:spTree`
+/// already has a shape carrying `p:ph[@type="title"]` (found by the same
+/// exact-string match [`ensure_layout_has_title_placeholder`] uses one
+/// level up -- see this function's own "Scope, precisely" section for why
+/// this is narrower than `xenon_layout::placeholder`'s own idx-first-then-
+/// type-equivalence LR-REQ-23 matching), this call REPLACES that shape's
+/// own `p:txBody` wholesale with `text`
+/// ([`crate::emit::emit_shape_with_replaced_txbody`]) rather than
+/// inserting a second, duplicate title. Rejected alternative, stated
+/// honestly: erroring out (an `AlreadyHasTitle`-style variant) instead.
+/// Update-in-place was chosen because (a) ECMA-376 places no cardinality
+/// limit on `p:ph@type="title"` shapes the way it does on, say, `a:p`
+/// within `p:txBody` (`minOccurs="1"`), but real PowerPoint itself
+/// enforces "exactly one title" as an AUTHORING-TOOL convention, not a
+/// schema rule -- silently letting a second title placeholder accumulate
+/// on repeated calls would produce a technically-valid but never-real-
+/// world-seen document shape; (b) the natural caller of a convenience
+/// primitive named "add title" calling it twice almost always means "set/
+/// change the title", the identical intent
+/// [`set_slide_background_and_reserialize`]'s own "every call replaces
+/// `p:bg`'s entire content wholesale" convention already commits to one
+/// schema sibling over; erroring on the second call would make this
+/// primitive strictly less convenient than composing
+/// [`set_run_text_and_reserialize`] by hand, defeating its own purpose.
+/// The replaced shape's own EXISTING [`ObjectId`] is returned (unchanged
+/// identity -- no new shape was created), not a freshly-minted one.
+///
+/// Otherwise (no existing title placeholder), this function hand-
+/// synthesizes a fresh `<p:sp>`
+/// ([`crate::emit::synthesize_new_title_placeholder_xml`]) carrying a
+/// freshly-minted `p:cNvPr@id` ([`mint_next_cnvpr_id`], the same minting
+/// rule [`add_shape_and_reserialize`] already uses) and appends it as
+/// `part_name`'s own `p:spTree`'s new LAST top-level child
+/// ([`crate::emit::emit_part_with_appended_shape`] -- reused directly,
+/// unchanged, the same append mechanism [`add_shape_and_reserialize`]
+/// itself uses), returning the newly-minted shape's own [`ObjectId`]
+/// alongside the new package bytes, the same "caller has nothing to
+/// address until this call returns" shape [`add_shape_and_reserialize`]'s
+/// own doc comment already establishes for its own CREATE primitive.
+///
+/// # Scope, precisely (v1 boundaries, stated plainly)
+///
+/// - **Exact-string `p:ph@type="title"` match only**, both when looking
+///   for the layout's own title placeholder and the slide's own. NOT
+///   `xenon_layout::placeholder`'s own LR-REQ-23 idx-first-then-type-
+///   equivalence matching (that module's own doc comment: `{title,
+///   ctrTitle}` is a type-equivalence class for INHERITANCE resolution) --
+///   a `ctrTitle` placeholder (the "Title Slide" layout's own center-title
+///   variant) is never found by either check this function makes. Fully
+///   reusing that matching logic is impossible from this crate in any case
+///   (SPEC-02 layering: `xenon-layout` depends on `xenon-model`, never the
+///   reverse), and re-deriving its own type-equivalence table a second,
+///   independently-maintained time here -- for a case this slice never
+///   needed -- was rejected as scope creep, not an oversight.
+/// - **No `idx`-based matching at all.** A title placeholder conventionally
+///   carries no `idx` (confirmed against `corpus/00_smoke/one-title.pptx`'s
+///   own layout AND slide, and against
+///   `xenon_layout::placeholder::match_placeholder_shape`'s own idx-vs-
+///   absent distinction, before writing this), so this function's own
+///   type-only match is the common case in practice; an authored deck that
+///   unusually puts an `idx` on a title-typed placeholder still matches
+///   here (this function never inspects `idx` either direction), a
+///   deliberately looser rule than LR-REQ-23's own idx-first primacy.
+/// - **Top-level insertion/lookup only**, the identical reach every
+///   top-level-scoped entry point in this module already states (e.g.
+///   [`duplicate_shape_and_reserialize`]'s own doc comment) -- ECMA-376
+///   places placeholders as direct `p:spTree` children only, never nested
+///   in a `p:grpSp`, so this is the FULL reach the format itself allows,
+///   not an arbitrary narrowing.
+/// - **No style/fill/line/geometry on a freshly-created placeholder** --
+///   narrower even than [`add_shape_and_reserialize`]'s own "bare
+///   `p:spPr`, nothing else" boundary: here `p:spPr` itself is completely
+///   empty, not even `a:prstGeom` -- a real PowerPoint-authored title
+///   placeholder with no direct position override carries no `p:spPr`
+///   content at all.
+/// - **At most one paragraph, one run, of plain text**, unstyled -- same
+///   "layer [`set_run_style_and_reserialize`] on top afterward" posture
+///   [`add_shape_and_reserialize`]'s own doc comment already states.
+///
+/// # Errors
+///
+/// [`EditError::InvalidTitleText`] when `text` contains an XML-illegal
+/// character, checked before `pptx_bytes` is even opened (this module's
+/// standing earliest-possible-rejection discipline).
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name` itself (unchanged meaning from every
+/// other entry point in this module). [`EditError::SlideLayoutNotFound`]/
+/// [`EditError::LayoutHasNoTitlePlaceholder`] per this function's own
+/// precondition, above.
+pub fn add_title_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    text: String,
+) -> Result<(Vec<u8>, ObjectId), EditError> {
+    if contains_illegal_xml_char(&text) {
+        return Err(EditError::InvalidTitleText);
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    ensure_layout_has_title_placeholder(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        &xml_limits,
+        part_name,
+    )?;
+
+    let existing = lifted
+        .tree
+        .shapes
+        .iter()
+        .enumerate()
+        .find_map(|(idx, node)| match node {
+            ShapeNode::Shape(s)
+                if s.ph.as_ref().is_some_and(|p| p.ph_type.as_deref() == Some("title")) =>
+            {
+                Some((idx, s))
+            }
+            _ => None,
+        });
+
+    let (new_part_bytes, shape_id) = match existing {
+        Some((idx, shape)) => {
+            let shape_id = shape.id;
+            let new_txbody_bytes = synthesize_new_txbody_xml(&text);
+            let new_shape_bytes = emit_shape_with_replaced_txbody(&tree, shape, new_txbody_bytes);
+            let new_part_bytes =
+                emit_part_with_replaced_top_level_shape(&tree, &lifted, idx, new_shape_bytes);
+            (new_part_bytes, shape_id)
+        }
+        None => {
+            let minted_id = mint_next_cnvpr_id(&lifted.tree.shapes);
+            let new_shape_bytes = synthesize_new_title_placeholder_xml(minted_id, &text);
+            let new_part_bytes = emit_part_with_appended_shape(&tree, &lifted, new_shape_bytes);
+            (new_part_bytes, ObjectId::derive_shape(part_name, minted_id))
+        }
+    };
+
+    let final_bytes = reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )?;
+
+    Ok((final_bytes, shape_id))
+}
+
+// ----------------------------------------------------- new-slide path
+
+/// [`add_slide_and_reserialize`]'s own fixed bootstrap slide body -- the
+/// exact bytes of `corpus/00_smoke/minimal.pptx`'s own real
+/// `ppt/slides/slide1.xml` (its own only slide, and confirmed
+/// byte-identical to `corpus/00_smoke/three-slides.pptx`'s own
+/// `ppt/slides/slide1.xml` too -- both read directly, byte for byte,
+/// before writing this constant, not guessed): a `p:sld` with a
+/// completely empty `p:spTree` (just the required `p:nvGrpSpPr`/
+/// `p:grpSpPr` shell, no shapes at all) and a `p:clrMapOvr/
+/// a:masterClrMapping` inheriting the slide master's own color map -- the
+/// smallest real, schema-valid, PowerPoint-authored empty slide this
+/// engine's own checked-in corpus has. `tests/edit_add_slide.rs`'s own
+/// `new_slide_bootstrap_matches_the_real_minimal_pptx_fixture_exactly`
+/// test re-reads that same fixture at test time and asserts byte equality
+/// against this constant, so any future transcription drift is caught
+/// automatically, not merely claimed correct here.
+const NEW_SLIDE_BOOTSTRAP_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr>
+        <p:cNvPr id="1" name=""/>
+        <p:cNvGrpSpPr/>
+        <p:nvPr/>
+      </p:nvGrpSpPr>
+      <p:grpSpPr/>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr>
+    <a:masterClrMapping/>
+  </p:clrMapOvr>
+</p:sld>
+"#;
+
+/// [`add_slide_and_reserialize`]'s own fixed content-type string for a
+/// slide part -- must stay in sync with `crate::package::ROLE_CONTENT_TYPES`'s
+/// own private `"slide"` row (that table is private to `package`, so this
+/// is an independently-duplicated copy of the same ECMA-fixed string, not
+/// a shared symbol -- the same small-fixed-constant duplication posture
+/// `xenon_model::emit::underline_kind_str`'s own doc comment already takes
+/// elsewhere in this crate).
+const SLIDE_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
+
+/// **This module's biggest, most novel primitive**: every entry point
+/// above this one touches exactly ONE existing part (this module's own
+/// top-of-file doc comment, [`add_slide_and_reserialize`]'s own paragraph
+/// there). This one touches FIVE at once -- see that paragraph for the
+/// full architectural picture; this doc comment covers the algorithm and
+/// v1 scope.
+///
+/// Algorithm, in order:
+///
+/// 1. **New part-name allocation**: [`mint_next_slide_number`] scans every
+///    currently-inventoried `ppt/slides/slideN.xml` member and mints
+///    `max(N) + 1` (never `count + 1` -- see that function's own doc
+///    comment).
+/// 2. **presentation.xml**: [`find_child_by_local_name`] locates
+///    `p:sldIdLst` among the root's own direct children
+///    ([`EditError::PresentationHasNoSldIdLst`] if absent -- v1 scope,
+///    stated plainly, see that variant's own doc comment);
+///    [`max_sldid`] mints the new `p:sldId@id` (`max + 1`, or `256` --
+///    ECMA-376's own convention, real-world observed -- when
+///    `p:sldIdLst` is present but genuinely empty); [`root_ns_prefix`]
+///    resolves this file's OWN chosen prefix for the presentationml and
+///    relationships namespaces (never hardcoded `"p"`/`"r"` --
+///    [`EditError::PresentationMissingNamespaceDeclaration`] if either is
+///    undeclared).
+/// 3. **presentation.xml.rels**: reuses [`rels::parse_rels_tree`] (this
+///    crate's own existing read-side rels-row parser) to scan every
+///    existing `Relationship@Id` and mint the next `rIdN` (this part's own
+///    independent id space -- relationship ids are scoped per-part, never
+///    global, ECMA-376's own construction).
+/// 4. **`[Content_Types].xml`**: read and parsed, ready for
+///    [`content_types::append_override`] below.
+/// 5. **`/ppt/slides/_rels/slide1.xml.rels`**: v1 always reuses SLIDE 1's
+///    own `slideLayout` relationship (never a caller-chosen layout --
+///    stated out-of-scope plainly, this module's own top-of-file doc
+///    comment) -- its `Type`/`Target` attribute values are read out
+///    **verbatim** (already-escaped raw bytes, [`rels::RawRel`]'s own
+///    doc comment) and reused byte-for-byte in the brand-new slide's own
+///    `.rels` file, needing no re-escaping at all
+///    ([`EditError::Slide1HasNoLayoutRelationship`] if slide 1 itself has
+///    none).
+/// 6. Every changed/new part's bytes are built:
+///    [`append_last_child`] splices the new `p:sldId` into
+///    `p:sldIdLst`; [`rels::append_relationship`] splices the new
+///    `Relationship` into `presentation.xml.rels`;
+///    [`content_types::append_override`] splices the new `Override` into
+///    `[Content_Types].xml`; the brand-new slide's own two parts are
+///    built from scratch ([`NEW_SLIDE_BOOTSTRAP_XML`] verbatim, and a
+///    freshly-formatted `.rels` file around the verbatim-copied layout
+///    relationship).
+/// 7. [`reassemble_with_new_slide`] reassembles the whole package.
+///
+/// # Scope, precisely (v1 boundaries -- stated plainly, matching every
+/// other entry point's own "narrower than the full addressable surface"
+/// posture)
+///
+/// - **No parameters beyond `pptx_bytes`.** Three real decisions are
+///   fixed, not caller-chosen: the new slide always reuses SLIDE 1's own
+///   layout; the new `p:sldId` is always APPENDED at the end of
+///   `p:sldIdLst` (never inserted at a caller-chosen position); the new
+///   slide's own content is always [`NEW_SLIDE_BOOTSTRAP_XML`] (no initial
+///   shapes/text at all -- a caller wanting content composes
+///   [`add_shape_and_reserialize`]/[`insert_paragraph_and_reserialize`] on
+///   top of the returned part name afterward, the same "layer an existing
+///   primitive on top" composability this module's own doc comment
+///   already promises throughout).
+/// - **`p:sldIdLst` must already exist** on `presentation.xml`'s own root
+///   -- this primitive never synthesizes one from nothing (ECMA makes it
+///   optional; every real deck this primitive is actually for -- one that
+///   already has a slide to add another one alongside -- already has a
+///   real one). See [`EditError::PresentationHasNoSldIdLst`]'s own doc
+///   comment.
+/// - **Namespace-prefix-aware, not namespace-URI-agnostic**: this
+///   function reads the file's own `xmlns`/`xmlns:*` declarations rather
+///   than hardcoding `"p"`/`"r"`, but does not defend against the
+///   (vanishingly unlikely, never observed) case of the relationships
+///   namespace declared as the UNPREFIXED DEFAULT namespace on
+///   `p:presentation`'s own root while the numeric `p:sldId@id` attribute
+///   also stays unprefixed -- a real file doing this would already
+///   collide `id`/`r:id` into the same bare attribute name on every
+///   OTHER `r:id`-bearing element it has too, so this is believed
+///   unreachable in practice, flagged here rather than silently assumed
+///   impossible.
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`] if `/ppt/presentation.xml`,
+/// `/ppt/_rels/presentation.xml.rels`, `/[Content_Types].xml`, or
+/// `/ppt/slides/_rels/slide1.xml.rels` is missing;
+/// [`EditError::PresentationHasNoSldIdLst`]/
+/// [`EditError::PresentationMissingNamespaceDeclaration`]/
+/// [`EditError::Slide1HasNoLayoutRelationship`] for the three v1-boundary
+/// checks above; [`EditError::NewPartNameCollision`] for the defensive,
+/// believed-unreachable freshly-minted-name-collision guard (see that
+/// variant's own doc comment).
+pub fn add_slide_and_reserialize(pptx_bytes: &[u8]) -> Result<(Vec<u8>, String), EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+
+    // ---- 1. New part-name allocation.
+    let slide_num = mint_next_slide_number(&inventory);
+    let new_slide_part = format!("/ppt/slides/slide{slide_num}.xml");
+    let new_slide_member = format!("ppt/slides/slide{slide_num}.xml");
+    let new_slide_rels_member = format!("ppt/slides/_rels/slide{slide_num}.xml.rels");
+    if inventory.contains_member(&new_slide_member)
+        || inventory.contains_member(&new_slide_rels_member)
+    {
+        return Err(EditError::NewPartNameCollision { name: new_slide_part });
+    }
+
+    // ---- 2. presentation.xml: locate p:sldIdLst, mint the new p:sldId,
+    // resolve this file's own namespace-prefix convention.
+    let pres_entry = find_part_entry(&inventory, "/ppt/presentation.xml").ok_or_else(|| {
+        EditError::PartNotFound {
+            name: "/ppt/presentation.xml".to_string(),
+        }
+    })?;
+    let pres_member = read_member_bytes(pptx_bytes, pres_entry, &opc_limits)?;
+    let pres_tree = RawTree::parse(&pres_member.bytes, &xml_limits)?;
+    let sldidlst_node = find_child_by_local_name(&pres_tree, pres_tree.root_index(), b"sldIdLst")
+        .ok_or_else(|| EditError::PresentationHasNoSldIdLst {
+            part_name: "/ppt/presentation.xml".to_string(),
+        })?;
+    let new_sldid = max_sldid(&pres_tree, sldidlst_node).map_or(256, |m| m.saturating_add(1));
+    let p_prefix = root_ns_prefix(&pres_tree, NS_PML).ok_or_else(|| {
+        EditError::PresentationMissingNamespaceDeclaration {
+            part_name: "/ppt/presentation.xml".to_string(),
+        }
+    })?;
+    let r_prefix = root_ns_prefix(&pres_tree, NS_REL).ok_or_else(|| {
+        EditError::PresentationMissingNamespaceDeclaration {
+            part_name: "/ppt/presentation.xml".to_string(),
+        }
+    })?;
+
+    // ---- 3. presentation.xml.rels: mint the new rId (this part's own
+    // independent id space).
+    let pres_rels_entry = find_part_entry(&inventory, "/ppt/_rels/presentation.xml.rels")
+        .ok_or_else(|| EditError::PartNotFound {
+            name: "/ppt/_rels/presentation.xml.rels".to_string(),
+        })?;
+    let pres_rels_member = read_member_bytes(pptx_bytes, pres_rels_entry, &opc_limits)?;
+    let pres_rels_tree = RawTree::parse(&pres_rels_member.bytes, &xml_limits)?;
+    let mut diags = Vec::new();
+    let pres_rels_rows =
+        rels::parse_rels_tree(&pres_rels_tree, "/ppt/presentation.xml", &mut diags);
+    let new_pres_rid = max_numeric_rid(&pres_rels_rows).map_or(1, |m| m.saturating_add(1));
+    let new_pres_rid_str = format!("rId{new_pres_rid}");
+
+    // ---- 4. [Content_Types].xml.
+    let ct_entry = find_part_entry(&inventory, "/[Content_Types].xml").ok_or_else(|| {
+        EditError::PartNotFound {
+            name: "/[Content_Types].xml".to_string(),
+        }
+    })?;
+    let ct_member = read_member_bytes(pptx_bytes, ct_entry, &opc_limits)?;
+    let ct_tree = RawTree::parse(&ct_member.bytes, &xml_limits)?;
+
+    // ---- 5. slide1.xml.rels: reuse slide 1's own slideLayout relationship
+    // verbatim (v1 boundary: always slide 1 -- this module's own doc
+    // comment).
+    let slide1_rels_entry = find_part_entry(&inventory, "/ppt/slides/_rels/slide1.xml.rels")
+        .ok_or_else(|| EditError::PartNotFound {
+            name: "/ppt/slides/_rels/slide1.xml.rels".to_string(),
+        })?;
+    let slide1_rels_member = read_member_bytes(pptx_bytes, slide1_rels_entry, &opc_limits)?;
+    let slide1_rels_tree = RawTree::parse(&slide1_rels_member.bytes, &xml_limits)?;
+    let slide1_rels_rows =
+        rels::parse_rels_tree(&slide1_rels_tree, "/ppt/slides/slide1.xml", &mut diags);
+    let layout_rel = slide1_rels_rows
+        .iter()
+        .find(|r| r.type_uri.rsplit('/').next() == Some("slideLayout"))
+        .ok_or(EditError::Slide1HasNoLayoutRelationship)?;
+
+    // ---- 6. Build every new/changed part's bytes.
+    let sldid_tag = if p_prefix.is_empty() {
+        "sldId".to_string()
+    } else {
+        format!("{p_prefix}:sldId")
+    };
+    let rid_attr = if r_prefix.is_empty() {
+        "id".to_string()
+    } else {
+        format!("{r_prefix}:id")
+    };
+    // "\n    " (4-space indent): cosmetic only, matching p:sldIdLst's own
+    // real one-p:sldId-per-line indent depth in every corpus/00_smoke
+    // fixture (one level deeper than presentation.xml.rels'/
+    // [Content_Types].xml's own 2-space rows, since p:sldIdLst itself
+    // already sits one level inside p:presentation) -- see
+    // rels::append_relationship's own doc comment for why this is purely
+    // cosmetic, never required for well-formedness.
+    let sldid_elem =
+        format!("\n    <{sldid_tag} id=\"{new_sldid}\" {rid_attr}=\"{new_pres_rid_str}\"/>");
+    let new_pres_xml = append_last_child(&pres_tree, sldidlst_node, sldid_elem.as_bytes());
+
+    let new_pres_rels_xml = rels::append_relationship(
+        &pres_rels_tree,
+        &new_pres_rid_str,
+        rels::SLIDE_RELATIONSHIP_TYPE,
+        &format!("slides/slide{slide_num}.xml"),
+    );
+
+    let new_ct_xml = content_types::append_override(&ct_tree, &new_slide_part, SLIDE_CONTENT_TYPE);
+
+    let new_slide_rels_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  \
+         <Relationship Id=\"rId1\" Type=\"{}\" Target=\"{}\"/>\n\
+         </Relationships>\n",
+        layout_rel.type_uri, layout_rel.target_raw
+    );
+
+    // ---- 7. Reassemble.
+    let final_bytes = reassemble_with_new_slide(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        [
+            ("/ppt/presentation.xml", new_pres_xml.as_slice()),
+            (
+                "/ppt/_rels/presentation.xml.rels",
+                new_pres_rels_xml.as_slice(),
+            ),
+            ("/[Content_Types].xml", new_ct_xml.as_slice()),
+        ],
+        [
+            (new_slide_member.as_str(), NEW_SLIDE_BOOTSTRAP_XML),
+            (new_slide_rels_member.as_str(), new_slide_rels_xml.as_bytes()),
+        ],
+    )?;
+
+    Ok((final_bytes, new_slide_part))
+}
+
+/// The next unused `/ppt/slides/slideN.xml` part-name number: `max(N) + 1`
+/// among every CURRENTLY-INVENTORIED `ppt/slides/slideN.xml` member (never
+/// `count + 1` -- a deck could have gaps from a prior delete-slide
+/// operation once one exists, the exact same "gaps are real, count+1 would
+/// risk colliding with a surviving higher id" reasoning
+/// [`mint_next_cnvpr_id`]'s own doc comment already gives for shape ids,
+/// applied here to slide PART NAMES instead). Scans `inventory` directly
+/// (ZIP member names via [`MemberEntry::part_name`]), not `p:sldIdLst` --
+/// a deliberately different scan from [`max_sldid`]'s own: a slide part
+/// can exist in the package without (yet) being linked into `p:sldIdLst`
+/// at all (this function's own output, on every call PRIOR to this one's
+/// own caller reassembling the package, is proof of that), so the two
+/// numbering spaces (slide PART names vs. `p:sldId@id` VALUES) are
+/// independent and must be scanned independently -- conflating them could
+/// silently skip a legitimate part-name slot or collide with an orphaned
+/// one. Returns `1` when no `ppt/slides/slideN.xml` member exists at all
+/// (a package with zero slide parts -- degenerate, but handled rather than
+/// panicking, REL-REQ-5).
+fn mint_next_slide_number(inventory: &PartInventory) -> u32 {
+    let mut max: Option<u32> = None;
+    for member in &inventory.members {
+        let Some(name) = member.part_name() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("/ppt/slides/slide") else {
+            continue;
+        };
+        let Some(digits) = rest.strip_suffix(".xml") else {
+            continue;
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(n) = digits.parse::<u32>() {
+            max = Some(max.map_or(n, |m| m.max(n)));
+        }
+    }
+    max.map_or(1, |m| m.saturating_add(1))
+}
+
+/// Part lookup by lookup-form name against `inventory` -- the same
+/// `.find(|m| m.part_name().as_deref() == Some(name))` pattern every
+/// other entry point in this module already inlines once each; factored
+/// out here since [`add_slide_and_reserialize`] alone needs it four times
+/// (`presentation.xml`, its own `.rels`, `[Content_Types].xml`, and
+/// `slide1.xml.rels`) -- the same "factor out once >= 2 call sites need
+/// the identical lookup" precedent [`reassemble_with_edited_part`]'s own
+/// doc comment already states for itself.
+fn find_part_entry<'a>(inventory: &'a PartInventory, name: &str) -> Option<&'a MemberEntry> {
+    inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(name))
+}
+
+/// Find the first direct child of `parent` whose local name (bytes after
+/// the last `:` in its own tag name, prefix stripped) equals `local` --
+/// used to locate `p:sldIdLst` among `presentation.xml`'s own root
+/// children. Matched by LOCAL NAME only, the same simple, deliberately
+/// non-namespace-resolving match `xenon_model::rels`/
+/// `xenon_model::content_types`'s own `local_name` helpers already use for
+/// OPC/presentation-level infrastructure elements -- **not**
+/// `xenon_model::lift`'s own heavier `NsIndex`/`Family` true-namespace
+/// resolution. Reasonable here for the same reason it already is in those
+/// two modules: a real-world `p:presentation` element declares exactly one
+/// namespace alias for the presentationml namespace and uses it
+/// consistently throughout the one part, so a colon-stripped local-name
+/// match is unambiguous in practice, and this function only ever needs to
+/// locate ONE specific, well-known element, not resolve arbitrary
+/// DrawingML content the way `xenon_model::lift` genuinely must.
+fn find_child_by_local_name(tree: &RawTree, parent: usize, local: &[u8]) -> Option<usize> {
+    let RawKind::Element { children, .. } = &tree.node(parent).kind else {
+        return None;
+    };
+    children.iter().copied().find(|&c| {
+        matches!(&tree.node(c).kind, RawKind::Element { name, .. } if local_name(name) == local)
+    })
+}
+
+/// Element-local name: bytes after the last `:` (prefix stripped) --
+/// independently duplicated from `xenon_model::rels`/
+/// `xenon_model::content_types`'s own identical private helpers (a third
+/// copy, not a shared one -- the same "small fixed helper, independently
+/// duplicated per module" posture `xenon_model::emit::underline_kind_str`'s
+/// own doc comment already takes elsewhere in this crate).
+fn local_name(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|&b| b == b':') {
+        Some(colon) => name.get(colon + 1..).unwrap_or(b""),
+        None => name,
+    }
+}
+
+/// Highest existing `p:sldId@id` numeric value among `sldidlst_node`'s own
+/// `p:sldId` children, or `None` when it has none (either genuinely empty,
+/// or every child's own `id` is absent/unparseable) -- this primitive's
+/// own minimal, single-purpose scan. Deliberately NOT
+/// `crate::lift::lift_presentation`, which mines the WHOLE presentation
+/// part (slide size, master ids, notes-master id, the full `r:id`
+/// namespace-family resolution) -- none of which this primitive needs,
+/// and mining it would still leave this function needing its own separate
+/// walk anyway, since [`crate::tree::LiftedPresentation`] does not expose
+/// `p:sldIdLst`'s own node index at all (`p:sldId@id` is a bare,
+/// unprefixed attribute -- always literally named `id`, no namespace
+/// alias ever renames it -- so no namespace-family resolution is needed
+/// to read it correctly, unlike `r:id`, see [`root_ns_prefix`]'s own doc
+/// comment for where that same file's `r:id` convention IS resolved
+/// properly).
+fn max_sldid(tree: &RawTree, sldidlst_node: usize) -> Option<u32> {
+    let RawKind::Element { children, .. } = &tree.node(sldidlst_node).kind else {
+        return None;
+    };
+    let mut max: Option<u32> = None;
+    for &child in children {
+        let RawKind::Element { name, attrs, .. } = &tree.node(child).kind else {
+            continue;
+        };
+        if local_name(name) != b"sldId" {
+            continue;
+        }
+        let Some(id) = attrs
+            .iter()
+            .find(|a| a.name == b"id")
+            .and_then(|a| core::str::from_utf8(&a.value_raw).ok())
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        max = Some(max.map_or(id, |m| m.max(id)));
+    }
+    max
+}
+
+/// The prefix a `xmlns`/`xmlns:*` declaration on `tree`'s own ROOT element
+/// binds to one of `candidates` (always [`NS_PML`]/[`NS_REL`]'s own
+/// `[Transitional, Strict]` pair at the one real call site) -- `Some("")`
+/// for the unprefixed DEFAULT namespace (`xmlns="…"`, no colon at all),
+/// `Some(prefix)` for a `xmlns:prefix="…"` declaration, `None` when
+/// neither spelling is declared on the root at all. Used instead of
+/// hardcoding `"p"`/`"r"` so [`add_slide_and_reserialize`]'s own freshly
+/// authored `p:sldId`/`r:id` stay consistent with whatever alias THIS
+/// file actually chose -- see [`EditError::PresentationMissingNamespaceDeclaration`]'s
+/// own doc comment for why an absent declaration is a hard error rather
+/// than a guessed fallback (REL-REQ-5: never fabricate a substitute).
+fn root_ns_prefix(tree: &RawTree, candidates: &[&[u8]]) -> Option<String> {
+    tree.root_ns_decls().into_iter().find_map(|a| {
+        if !candidates.contains(&a.value_raw.as_slice()) {
+            return None;
+        }
+        if a.name == b"xmlns" {
+            return Some(String::new());
+        }
+        let prefix = a.name.strip_prefix(b"xmlns:")?;
+        core::str::from_utf8(prefix).ok().map(str::to_string)
+    })
+}
+
+/// Highest existing numeric suffix among `rows`' own `Relationship@Id`
+/// values matching the canonical `"rId" + digits` convention (ECMA-376's
+/// own real-world observed convention -- every writer this engine has
+/// ever seen, PowerPoint/LibreOffice/python-pptx alike, uses exactly this
+/// shape), or `None` when no row matches it at all. An id NOT matching
+/// this convention (a custom non-numeric relationship id, legal per OPC's
+/// own `ST_RelationshipId` -- any `xsd:ID` token -- but never actually
+/// observed in this engine's own corpus) is simply ignored when computing
+/// the floor, the same tolerant "best-effort against a real-world
+/// convention, not the full legal grammar" posture this crate's read side
+/// already takes in several places (e.g. [`parse_rgb_hex`]'s own six-hex-
+/// digit acceptance, narrower than every legal CSS color spelling).
+fn max_numeric_rid(rows: &[rels::RawRel]) -> Option<u32> {
+    rows.iter()
+        .filter_map(|r| r.id.strip_prefix("rId"))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|s| s.parse::<u32>().ok())
+        .max()
+}
+
+/// Splice `insert_bytes` in as a new LAST child of the element at
+/// `elem_node`, operating directly on `tree`'s own original whole-document
+/// byte buffer at a single insertion offset rather than reconstructing the
+/// document level by level -- the identical technique (and identical
+/// reasoning) as `crate::content_types`/`crate::rels`'s own private
+/// copies of this same function (independently duplicated a third time
+/// here rather than newly shared across modules -- see either of their
+/// own doc comments for the full explanation); correct here for the exact
+/// same reason: `p:sldIdLst` has no lifted/typed model in this crate, so a
+/// plain "one new child appended at the end" edit has nothing to merge or
+/// re-anchor.
+fn append_last_child(tree: &RawTree, elem_node: usize, insert_bytes: &[u8]) -> Vec<u8> {
+    let src = tree.src();
+    let RawKind::Element {
+        start_tag,
+        end_tag,
+        empty_form,
+        name,
+        ..
+    } = &tree.node(elem_node).kind
+    else {
+        // Unreachable on any node index this function is ever handed (its
+        // one caller always passes a node index resolved by
+        // `find_child_by_local_name`, which only ever returns element
+        // indices) -- total rather than panicking (REL-REQ-5).
+        return src.to_vec();
+    };
+    if *empty_form {
+        let tag_bytes = tree.bytes(*start_tag);
+        let close_at = start_tag.start + tag_bytes.len().saturating_sub(2);
+        let mut out = Vec::with_capacity(src.len() + insert_bytes.len() + name.len() + 3);
+        out.extend_from_slice(&src[..close_at]);
+        out.push(b'>');
+        out.extend_from_slice(insert_bytes);
+        out.extend_from_slice(b"</");
+        out.extend_from_slice(name);
+        out.push(b'>');
+        out.extend_from_slice(&src[start_tag.start + tag_bytes.len()..]);
+        out
+    } else {
+        let end = end_tag.unwrap_or(*start_tag);
+        // Trim trailing whitespace-only bytes off the "before" slice
+        // (e.g. the "\n  " every real fixture authors right before its
+        // own closing tag) and let them follow `insert_bytes` instead of
+        // precede it -- purely a relocation of already-present bytes
+        // (nothing fabricated, nothing dropped), but it means
+        // `insert_bytes`' own leading `"\n    "` (see
+        // `add_slide_and_reserialize`'s own `sldid_elem` comment) lands
+        // directly after the PREVIOUS `p:sldId`'s own closing `/>` rather
+        // than after an orphaned blank line, so the appended row reads as
+        // a normally-indented line, and the ORIGINAL pre-closing-tag
+        // whitespace still ends up exactly where it always was:
+        // immediately before the closing tag.
+        let trimmed_end = {
+            let mut i = end.start;
+            while i > start_tag.end && src[i - 1].is_ascii_whitespace() {
+                i -= 1;
+            }
+            i
+        };
+        let mut out = Vec::with_capacity(src.len() + insert_bytes.len());
+        out.extend_from_slice(&src[..trimmed_end]);
+        out.extend_from_slice(insert_bytes);
+        out.extend_from_slice(&src[trimmed_end..]);
+        out
+    }
+}
+
+/// Reassemble a whole `.pptx` ZIP for [`add_slide_and_reserialize`]: THREE
+/// existing parts rewritten (`replaced`, each a `(part name, new bytes)`
+/// pair), TWO brand-new parts appended (`appended`, each a `(ZIP member
+/// name -- no leading slash, new bytes)` pair, in document order per
+/// `xenon_opc::writer`'s own pinned member-order rule -- this function's
+/// own chosen order, slide part before its own `.rels`, matches every
+/// existing slide/rels pair's own relative member order in every real
+/// `corpus/00_smoke` fixture, checked directly before writing this), every
+/// other existing part raw-copied at the ZIP-member level, byte for byte
+/// -- the multi-part sibling of [`reassemble_with_edited_part`]'s own
+/// single-part contract (see this module's own top-of-file doc comment
+/// for exactly how the two differ).
+fn reassemble_with_new_slide(
+    pptx_bytes: &[u8],
+    inventory: &PartInventory,
+    opc_limits: &OpcLimits,
+    replaced: [(&str, &[u8]); 3],
+    appended: [(&str, &[u8]); 2],
+) -> Result<Vec<u8>, EditError> {
+    let mut members = Vec::with_capacity(inventory.members.len() + appended.len());
+    for entry in &inventory.members {
+        let entry_name = entry.part_name();
+        let new_bytes = entry_name
+            .as_deref()
+            .and_then(|n| replaced.iter().find(|pair| pair.0 == n).map(|pair| pair.1));
+        if let Some(new_bytes) = new_bytes {
+            members.push(compress_member(entry.name_raw.clone(), new_bytes));
+        } else {
+            let raw = read_member_raw_bytes(pptx_bytes, entry, opc_limits)?;
+            members.push(RawMember {
+                name: entry.name_raw.clone(),
+                method: entry.method,
+                crc32: entry.crc32,
+                compressed: raw.bytes,
+                uncompressed_size: entry.uncompressed_size,
+            });
+        }
+    }
+    for pair in appended {
+        members.push(compress_member(pair.0.as_bytes().to_vec(), pair.1));
+    }
+    Ok(write_zip(&members)?)
+}
+
+// ------------------------------------------------------- paragraph-bullet path
+
+/// ECMA-376 `ST_TextAutonumberScheme`'s complete, closed enumeration -- 41
+/// named values, `a:buAutoNum@type`'s own lexical space (ECMA-376 Part 1
+/// 20.1.10.55, `dml-textBullet.xsd`'s own `ST_TextAutonumberScheme`
+/// `xsd:enumeration`; the schema's own `EG_TextBullet` group -- `buNone` /
+/// `buAutoNum` / `buChar` / `buBlip` -- is the same choice group
+/// [`ParagraphBulletEdit`]'s own doc comment cites). Cross-checked against
+/// two independent sources before transcribing (a mirrored copy of the
+/// real `dml-textBullet.xsd` schema file, and `openpyxl`'s own
+/// independently-authored `AutonumberBullet.type` enumeration -- an
+/// unrelated OOXML implementation, not derived from this crate or from
+/// each other); both agree on this exact 41-member set (in different
+/// orderings), cross-checked member-for-member before transcribing here.
+/// This is a CLOSED vocabulary [`ParagraphBulletEdit::AutoNum`] must reject
+/// anything outside of -- unlike [`parse_rgb_hex`]'s own OPEN, six-hex-digit
+/// LEXICAL SPACE (any value matching a pattern is legal), this is closed
+/// MEMBERSHIP (a value must be exactly one of these 41 strings, verbatim,
+/// case-sensitive -- ECMA's own `xsd:token`/`xsd:enumeration` base gives no
+/// case-insensitivity rule).
+const AUTONUM_SCHEMES: &[&str] = &[
+    "alphaLcParenBoth",
+    "alphaUcParenBoth",
+    "alphaLcParenR",
+    "alphaUcParenR",
+    "alphaLcPeriod",
+    "alphaUcPeriod",
+    "arabicParenBoth",
+    "arabicParenR",
+    "arabicPeriod",
+    "arabicPlain",
+    "romanLcParenBoth",
+    "romanUcParenBoth",
+    "romanLcParenR",
+    "romanUcParenR",
+    "romanLcPeriod",
+    "romanUcPeriod",
+    "circleNumDbPlain",
+    "circleNumWdBlackPlain",
+    "circleNumWdWhitePlain",
+    "arabicDbPeriod",
+    "arabicDbPlain",
+    "ea1ChsPeriod",
+    "ea1ChsPlain",
+    "ea1ChtPeriod",
+    "ea1ChtPlain",
+    "ea1JpnChsDbPeriod",
+    "ea1JpnKorPlain",
+    "ea1JpnKorPeriod",
+    "arabic1Minus",
+    "arabic2Minus",
+    "hebrew2Minus",
+    "thaiAlphaPeriod",
+    "thaiAlphaParenR",
+    "thaiAlphaParenBoth",
+    "thaiNumPeriod",
+    "thaiNumParenR",
+    "thaiNumParenBoth",
+    "hindiAlphaPeriod",
+    "hindiNumPeriod",
+    "hindiNumParenR",
+    "hindiAlpha1Period",
+];
+
+/// Membership test against [`AUTONUM_SCHEMES`] -- see that constant's own
+/// doc comment for the closed-vocabulary reasoning.
+fn is_valid_autonum_scheme(s: &str) -> bool {
+    AUTONUM_SCHEMES.contains(&s)
+}
+
+/// One paragraph's bullet-choice-group edit request for
+/// [`set_paragraph_bullet_and_reserialize`] -- ECMA `EG_TextBullet`'s own
+/// choice of exactly one (`a:buNone`/`a:buAutoNum`/`a:buChar`/`a:buBlip`),
+/// narrowed to the first three -- `a:buBlip` (a picture bullet) is out of
+/// v1 scope, the same "narrower than the full addressable surface, stated
+/// honestly" posture every other primitive in this module already takes.
+/// Deliberately a plain three-variant enum, not an all-`Option` struct like
+/// [`RunStyleEdit`]/[`ShapeTransformEdit`] -- the same "no partial edit to
+/// combine, a single ECMA choice-group slot" reasoning
+/// [`ShapeFillEdit`]/[`SlideBackgroundEdit`]'s own doc comments already
+/// give one schema level up: calling this function at all is itself the
+/// requested change, so there is no all-`None`/`is_empty` state and no
+/// matching [`EditError`] variant for "nothing was requested" the way
+/// [`RunStyleEdit`]/[`ShapeLineEdit`] each have one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParagraphBulletEdit {
+    /// `a:buNone` -- an EXPLICIT "this paragraph has no bullet", written as
+    /// a real, authored `<a:buNone/>` marker. **Not** the same thing as
+    /// leaving `a:pPr` without any bullet-choice child at all (which means
+    /// "inherit from the paragraph/list-style/placeholder/layout/master
+    /// chain" -- [`crate::tree::ParaProps::bullet`]'s own doc comment):
+    /// this variant is the one v1 write shape for a paragraph that
+    /// currently shows an inherited bullet and should show none, an
+    /// explicit override this primitive can express but never removes on
+    /// its own (there is no "clear the bullet-choice child entirely, fall
+    /// back to inherited" primitive in this crate yet, the same "v1 has no
+    /// primitive for removing this choice-group slot entirely" posture
+    /// [`SlideBackgroundEdit::None`]'s own doc comment already states one
+    /// schema level up for `p:bg`'s fill choice).
+    None,
+    /// `a:buChar@char` -- a literal bullet glyph, the common bullet-point
+    /// case (e.g. `'\u{2022}'`, `'-'`, `'*'`). A single [`char`] (one
+    /// Unicode scalar value) rather than [`crate::tree::BulletKind::Char`]'s
+    /// own richer `String` (which that type's own doc comment states is
+    /// deliberately wider, "an authored glyph may be more than one Unicode
+    /// scalar, e.g. a combining sequence") -- a deliberate v1 narrowing,
+    /// the same "real, disciplined, unrepresentable-by-construction input
+    /// shape over a fully general one" posture
+    /// [`crate::tree::RunProps::set_solid_fill_rgb`]'s own `r`/`g`/`b: u8`
+    /// channels already take over a pre-formatted hex string. `ch` outside
+    /// XML 1.0's own `Char` production fails the whole call with
+    /// [`EditError::InvalidBulletChar`]; every other `char` value,
+    /// including `'&'`/`'<'`/`'"'`/tab/LF/CR, is legal and written
+    /// attribute-escaped ([`crate::emit::render_bullet_xml`]'s own doc
+    /// comment).
+    Char {
+        /// The bullet glyph.
+        ch: char,
+    },
+    /// `a:buAutoNum@type` -- an auto-numbered bullet (e.g. `"1."`, `"2."`,
+    /// ... for `"arabicPeriod"`). `scheme` must be exactly one of ECMA
+    /// `ST_TextAutonumberScheme`'s 41 named values
+    /// ([`AUTONUM_SCHEMES`], case-sensitive) or the whole call fails with
+    /// [`EditError::InvalidAutoNumScheme`] -- REL-REQ-5: this attribute's
+    /// own ECMA type is a closed enumeration, so anything else would be
+    /// schema-invalid output, rejected rather than written. `@startAt` is
+    /// never written by this primitive (always absent, ECMA's own default
+    /// of `1` applies) -- out of v1 scope, the same "narrower than the full
+    /// addressable surface" posture
+    /// [`crate::tree::BulletKind::AutoNum`]'s own `start_at` field doc
+    /// comment already states is a real, legal, but here-unexposed field.
+    AutoNum {
+        /// The auto-number scheme name, verbatim.
+        scheme: String,
+    },
+}
+
+/// **Paragraph-level CHOICE-GROUP primitive** -- see this module's own doc
+/// comment for the general "mutate a value, then re-save" posture every
+/// entry point in this module shares, and for how this one fits alongside
+/// [`set_paragraph_alignment_and_reserialize`] (same `(shape_id,
+/// paragraph_index)` identity, same `a:pPr` target, but a CHILD ELEMENT
+/// choice group rather than a single attribute) and
+/// [`insert_paragraph_and_reserialize`]/[`delete_paragraph_and_reserialize`]
+/// (siblings one tree level up, whole `a:p` lifecycle rather than one
+/// paragraph's own `a:pPr` content).
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same pipeline every other entry point in this
+/// module uses), walks its shape tree (at any nesting depth inside zero or
+/// more `p:grpSp` ancestors, [`find_shape`]'s own doc comment) to the
+/// `p:sp`/`p:cxnSp` identified by `shape_id`, confirms it has a `p:txBody`
+/// ([`EditError::ShapeHasNoTextBody`] otherwise), and validates
+/// `paragraph_index` against `0..body.paragraphs.len()`
+/// ([`EditError::ParagraphIndexOutOfRange`] otherwise) -- a purely
+/// READ-ONLY validation walk, the identical posture
+/// [`set_paragraph_alignment_and_reserialize`]'s own doc comment already
+/// states for its own analogous walk: this primitive never mutates any
+/// EXISTING model field either. `bullet` is rendered to `bullet_bytes` --
+/// the new bullet child's own complete bytes -- by
+/// [`crate::emit::render_bullet_xml`] up front, before `pptx_bytes` is even
+/// opened, then threaded straight through to
+/// [`crate::emit::emit_part_with_paragraph_bullet_op`] as
+/// [`crate::emit::ParagraphBulletOp::bullet_bytes`]; that function's own
+/// leaf, `crate::emit::emit_paragraph_with_bullet_op`, re-derives "existing
+/// `a:pPr` to rebuild" vs. "none at all" by reading
+/// [`crate::tree::Paragraph::props`] itself at emit time -- see that
+/// function's own doc comment for why no model mutation, and no threaded
+/// pre-existing-state signal, is needed here.
+///
+/// Routed through [`crate::emit::ParagraphBulletOp`] and its own
+/// group-aware descent ([`crate::emit::emit_part_with_paragraph_bullet_op`])
+/// rather than one more [`crate::emit::EditKind`] variant reusing
+/// [`crate::emit::emit_edited_part`] directly (the path
+/// [`set_paragraph_alignment_and_reserialize`] itself takes one primitive
+/// over) -- see [`crate::emit::ParagraphBulletOp`]'s own doc comment for
+/// why: `bullet_bytes` is a genuinely fresh byte buffer with no
+/// [`crate::tree::Bullet`] object behind it in the general case, and giving
+/// [`crate::emit::EditKind`] a lifetime parameter purely to carry a
+/// borrowed slice through this one new variant would touch every other
+/// existing [`crate::emit::EditKind`]-typed signature in this module, a far
+/// more invasive change than one small, independent sibling type -- the
+/// same [`crate::emit::ParagraphOp`]/[`crate::emit::RunOp`] precedent this
+/// module's own doc comment already establishes twice.
+///
+/// **The same `a:pPr`-ambiguity guard
+/// [`set_paragraph_alignment_and_reserialize`] already established**:
+/// [`crate::tree::Paragraph::props`] reads `None` both when the source
+/// genuinely has no `a:pPr` at all AND when a real `a:pPr` element exists
+/// but [`lift_part`]'s own attribute trial failed on it (preserved
+/// verbatim in [`crate::tree::Paragraph::unknown`] instead) -- fresh-
+/// inserting a brand-new `a:pPr` in the second case would produce a
+/// second, schema-invalid `a:pPr` sibling to the one already there. This
+/// primitive re-checks the raw XML directly
+/// ([`crate::lift::paragraph_has_ppr_element`]) and fails with
+/// [`EditError::ParagraphBulletHasUnparseableProperties`] rather than risk
+/// it. **Unlike** that align-path guard (only reached when `align` is
+/// `Some`), this one fires UNCONDITIONALLY whenever it applies: every
+/// [`ParagraphBulletEdit`] variant, `None` included, writes something into
+/// `a:pPr` (this primitive has no "leave `a:pPr` alone" edit shape at all
+/// -- [`ParagraphBulletEdit::None`]'s own doc comment), so there is no
+/// request this primitive can satisfy merely by leaving a preserved-
+/// verbatim, unparseable `a:pPr` untouched.
+///
+/// # Errors
+///
+/// [`EditError::InvalidBulletChar`]/[`EditError::InvalidAutoNumScheme`] for
+/// an invalid [`ParagraphBulletEdit::Char`]/[`ParagraphBulletEdit::AutoNum`]
+/// value, checked *before* `pptx_bytes` is even opened -- the same
+/// earliest-possible "reject before writing anything" point
+/// [`EditError::InvalidRunText`]'s own doc comment already establishes.
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name`; [`EditError::ShapeNotFound`] when
+/// `shape_id` does not resolve anywhere in the part's shape tree, at any
+/// `p:grpSp` nesting depth; [`EditError::ShapeHasNoTextBody`] when the
+/// found shape has no `p:txBody` at all;
+/// [`EditError::ParagraphIndexOutOfRange`] when `paragraph_index` is not a
+/// valid index into the shape's paragraphs;
+/// [`EditError::ParagraphBulletHasUnparseableProperties`] per the guard
+/// stated above.
+pub fn set_paragraph_bullet_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    bullet: ParagraphBulletEdit,
+) -> Result<Vec<u8>, EditError> {
+    let write = match &bullet {
+        ParagraphBulletEdit::None => BulletWrite::None,
+        ParagraphBulletEdit::Char { ch } => {
+            let mut buf = [0u8; 4];
+            if contains_illegal_xml_char(ch.encode_utf8(&mut buf)) {
+                return Err(EditError::InvalidBulletChar {
+                    shape_id,
+                    paragraph_index,
+                    ch: *ch,
+                });
+            }
+            BulletWrite::Char(*ch)
+        }
+        ParagraphBulletEdit::AutoNum { scheme } => {
+            if !is_valid_autonum_scheme(scheme) {
+                return Err(EditError::InvalidAutoNumScheme {
+                    shape_id,
+                    paragraph_index,
+                    scheme: scheme.clone(),
+                });
+            }
+            BulletWrite::AutoNum(scheme.clone())
+        }
+    };
+    let bullet_bytes = render_bullet_xml(&write);
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let shape =
+        find_shape(&lifted.tree.shapes, shape_id).ok_or(EditError::ShapeNotFound { shape_id })?;
+    let body = shape
+        .body
+        .as_ref()
+        .ok_or(EditError::ShapeHasNoTextBody { shape_id })?;
+    let para = body.paragraphs.get(paragraph_index as usize).ok_or(
+        EditError::ParagraphIndexOutOfRange {
+            shape_id,
+            paragraph_index,
+        },
+    )?;
+
+    // Read-only, on-demand raw-XML re-check -- see
+    // EditError::ParagraphBulletHasUnparseableProperties's own doc comment
+    // for why this is needed at all, and
+    // set_paragraph_alignment_and_reserialize's own identical guard above
+    // for why calling this here (rather than inside the emit-side descent)
+    // is safe and deliberate. Unlike that guard, reached UNCONDITIONALLY --
+    // every ParagraphBulletEdit variant writes something into a:pPr, this
+    // primitive's own doc comment states why.
+    if para.props.is_none() && crate::lift::paragraph_has_ppr_element(&tree, para.at.node) {
+        return Err(EditError::ParagraphBulletHasUnparseableProperties {
+            shape_id,
+            paragraph_index,
+        });
+    }
+
+    let op = ParagraphBulletOp {
+        paragraph_index,
+        bullet_bytes: &bullet_bytes,
+    };
+
+    let new_part_bytes =
+        emit_part_with_paragraph_bullet_op(&tree, &lifted, shape_id, op).ok_or_else(|| {
+            EditError::Internal {
+                detail: format!(
+                    "{part_name}: paragraph identity resolved during validation but not during \
+                     re-emit"
+                ),
+            }
+        })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+// -------------------------------------------------------- hyperlink path
+
+/// A minimal, schema-valid, brand-new `.rels` part body carrying no
+/// relationships yet -- [`set_run_hyperlink_and_reserialize`]'s own base
+/// case when the target part has no `.rels` member in the package at all
+/// (OPC's own "a part with zero relationships may omit its own `.rels`
+/// part entirely" convention). No `[Content_Types].xml` edit is needed
+/// alongside a freshly-created one: every real `corpus/00_smoke/*.pptx`
+/// fixture's own `[Content_Types].xml` already carries a package-wide
+/// `<Default Extension="rels" .../>` covering every `.rels`-suffixed
+/// member regardless of which part it belongs to (confirmed by reading a
+/// real fixture directly before writing this primitive, not assumed).
+const EMPTY_RELS_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+
+/// Mints a fresh, collision-free relationship id for a `.rels` part whose
+/// existing rows are `rows` -- the OOXML-conventional `rId{N}` scheme
+/// every real authoring tool uses (not itself REQUIRED by OPC, which only
+/// requires `Id` to be unique per `.rels` part -- ECMA-376 Part 2 -- but
+/// universal in practice, and the only scheme this crate's own reader
+/// special-cases nowhere, so there is no reason to deviate): scans every
+/// existing `Id` matching exactly `rId` followed by one or more ASCII
+/// digits, takes the largest such N, and returns `rId{N+1}` -- `rId1` when
+/// no existing row matches that shape at all (an empty `rows`, or a
+/// `.rels` part whose own ids happen to use some other convention
+/// entirely -- a collision with a non-conventional existing id spelled
+/// some other way is structurally impossible, since this scan's own
+/// lexical match is exact).
+fn mint_fresh_relationship_id(rows: &[rels::RawRel]) -> String {
+    let max_seen = rows
+        .iter()
+        .filter_map(|r| r.id.strip_prefix("rId"))
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|digits| digits.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("rId{}", max_seen + 1)
+}
+
+/// Reassemble a whole `.pptx` ZIP with the given parts replaced OR (when
+/// no existing member matches) ADDED as brand-new members -- the plural
+/// generalization of [`reassemble_with_edited_part`] that
+/// [`set_run_hyperlink_and_reserialize`] needs since it may touch up to
+/// two parts in one call (the target slide part, always; its own `.rels`
+/// part, whenever this edit minted or pruned a relationship -- see that
+/// function's own doc comment). Every part named in `edits` is freshly
+/// Deflate-6-compressed ([`compress_member`]); every other existing
+/// member is **raw-copied at the ZIP-member level**, unchanged from
+/// [`reassemble_with_edited_part`]'s own IO-REQ-7 clean-part rule. A
+/// member in `edits` with NO matching existing inventory entry is
+/// appended as a brand-new ZIP member after every pre-existing one, in
+/// the order given in `edits` -- `xenon_opc::writer::write_zip`'s own
+/// documented "original slots, then any new parts" member-order
+/// convention (that module's own doc comment).
+fn reassemble_with_edited_parts(
+    pptx_bytes: &[u8],
+    inventory: &PartInventory,
+    opc_limits: &OpcLimits,
+    edits: &[(&str, &[u8])],
+) -> Result<Vec<u8>, EditError> {
+    let mut matched = vec![false; edits.len()];
+    let mut members = Vec::with_capacity(inventory.members.len() + edits.len());
+    for entry in &inventory.members {
+        let hit = entry
+            .part_name()
+            .and_then(|name| edits.iter().position(|(n, _)| *n == name));
+        if let Some(i) = hit {
+            matched[i] = true;
+            members.push(compress_member(entry.name_raw.clone(), edits[i].1));
+        } else {
+            let raw = read_member_raw_bytes(pptx_bytes, entry, opc_limits)?;
+            members.push(RawMember {
+                name: entry.name_raw.clone(),
+                method: entry.method,
+                crc32: entry.crc32,
+                compressed: raw.bytes,
+                uncompressed_size: entry.uncompressed_size,
+            });
+        }
+    }
+    for (i, (name, bytes)) in edits.iter().enumerate() {
+        if !matched[i] {
+            let zip_name = name.trim_start_matches('/').as_bytes().to_vec();
+            members.push(compress_member(zip_name, bytes));
+        }
+    }
+    Ok(write_zip(&members)?)
+}
+
+/// **Hyperlink WRITE primitive** -- sets, replaces, or removes a run's own
+/// `a:rPr/a:hlinkClick@r:id`, the last of SPEC-01 §16's `a:rPr` table rows
+/// to gain a write path (its own read side, [`crate::tree::HlinkClick`],
+/// already types it as a real, positioned child -- see that struct's own
+/// doc comment). Architecturally distinct from every entry point above it
+/// in a way only `add_slide_and_reserialize` otherwise shares in this
+/// module: `a:hlinkClick@r:id` is not the URL itself, only a relationship
+/// id -- the actual URL lives in the PART'S OWN `.rels` file as a fresh
+/// `<Relationship TargetMode="External">` row
+/// ([`crate::rels::append_relationship_external`]), so this primitive
+/// touches up to TWO parts in one call: the target slide part (always)
+/// and its own `.rels` part (whenever `url` is `Some`, or `url` is `None`
+/// and a prior relationship needs pruning) -- confirmed against how this
+/// codebase's own EXISTING `r:embed` resolution already works before
+/// designing this (`Package::rel_graph`'s own `edge(part_name, rid)`
+/// lookup, `xenon_core::image::resolve_picture_bytes`'s own real call
+/// site): a part's own `r:id` attributes always resolve against THAT SAME
+/// part's own `.rels` file (`{dir}/_rels/{file}.rels`,
+/// [`rels_part_name`]), a completely separate id space from
+/// `presentation.xml`'s own `.rels` -- never the latter, regardless of
+/// which part the id happens to be read from.
+///
+/// `url: None` removes the run's existing `a:hlinkClick` outright
+/// ([`EditError::NoHyperlinkChangeRequested`] if it has none already) and
+/// prunes the relationship row its own prior `@r:id` pointed at from the
+/// part's own `.rels` file ([`crate::rels::remove_relationship`]) --
+/// **always attempted**, not merely "probably": leaving an unreferenced
+/// relationship behind is at worst inert ([`crate::rels::RelGraph`] never
+/// treats an orphaned `Relationship` row as an error, only as simply never
+/// navigated to), but this primitive prefers not to leave litter behind
+/// when the cleanup is this cheap and this primitive is the only thing in
+/// this crate that ever mints a hyperlink relationship in the first
+/// place. `url: Some(u)` sets or replaces the hyperlink: `u` is validated
+/// non-empty and free of XML 1.0 `Char`-illegal characters
+/// ([`EditError::InvalidHyperlinkUrl`] -- full URL syntax validation is
+/// explicitly out of scope, that variant's own doc comment states the
+/// boundary precisely), a FRESH `rId{N}` is always minted
+/// ([`mint_fresh_relationship_id`], scanning the part's own current
+/// `.rels` rows) -- **never** reused, even when replacing an
+/// already-authored hyperlink -- and, when replacing, the PRIOR
+/// relationship row is pruned first, the identical cleanup the `None`
+/// path performs, applied symmetrically: after this call, nothing
+/// references the old `r:id` any more either way, so both cases get the
+/// same treatment rather than only one of them being special-cased.
+///
+/// **Scope, precisely**: the target run must already have `a:rPr`
+/// ([`EditError::RunHasNoProperties`], via [`locate_run_props_mut`] --
+/// unchanged reach/meaning from every other run-level entry point in this
+/// module; this primitive does not synthesize a fresh `a:rPr` for a run
+/// that has none). A target run whose `a:rPr` already carries an
+/// `a:hlinkClick` this primitive cannot type (missing `@r:id`, or bearing
+/// `a:snd`/`a:extLst`) is rejected outright, in EITHER direction
+/// ([`EditError::UnsupportedExistingHyperlink`] -- that variant's own doc
+/// comment states why both directions need the guard). A REPLACE's own
+/// fresh `a:hlinkClick` carries `@r:id` alone -- no other attribute the
+/// prior one may have authored (`@tooltip`, `@action`, …) is preserved, a
+/// stated wholesale-replace limitation
+/// ([`crate::tree::HlinkClick::unknown_attrs`]'s own doc comment). A
+/// `.rels` part that does not exist yet at all (a target part with zero
+/// prior relationships -- unusual for a real slide, which almost always
+/// already references its own layout, but not assumed) is synthesized
+/// fresh, minimal, and schema-valid on a `url: Some(...)` call
+/// ([`EMPTY_RELS_XML`]); a `url: None` call against a part with no `.rels`
+/// file simply has nothing to prune, a no-op on that side (the run-level
+/// removal itself still proceeds).
+///
+/// # Errors
+///
+/// [`EditError::InvalidHyperlinkUrl`] before `pptx_bytes` is even opened;
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name` (unchanged meaning); every run-locate
+/// failure [`locate_run_props_mut`] already raises
+/// ([`EditError::ShapeNotFound`]/[`EditError::ShapeHasNoTextBody`]/
+/// [`EditError::ParagraphIndexOutOfRange`]/
+/// [`EditError::RunIndexOutOfRange`]/[`EditError::RunHasNoProperties`]);
+/// [`EditError::UnsupportedExistingHyperlink`]/
+/// [`EditError::NoHyperlinkChangeRequested`] per this function's own doc
+/// comment above; [`EditError::Internal`] on a detected mismatch between
+/// this function's own locate step and [`emit_edited_part`]'s own
+/// independent re-walk, never expected to fire in practice.
+pub fn set_run_hyperlink_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+    url: Option<String>,
+) -> Result<Vec<u8>, EditError> {
+    if let Some(u) = &url {
+        if u.is_empty() || contains_illegal_xml_char(u) {
+            return Err(EditError::InvalidHyperlinkUrl {
+                shape_id,
+                paragraph_index,
+                run_index,
+            });
+        }
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let mut lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let run_props = locate_run_props_mut(&mut lifted.tree, shape_id, paragraph_index, run_index)?;
+    let rpr_node = run_props.at.node;
+    let prior = run_props
+        .hlink_click
+        .as_ref()
+        .map(|h| (h.r_id.clone(), h.at.ordinal));
+
+    if prior.is_none() && crate::lift::scan_rpr_has_hlink_click(&tree, rpr_node) {
+        return Err(EditError::UnsupportedExistingHyperlink {
+            shape_id,
+            paragraph_index,
+            run_index,
+        });
+    }
+
+    let rels_name = rels_part_name(part_name);
+    let existing_rels_bytes: Option<Vec<u8>> = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(rels_name.as_str()))
+        .map(|entry| read_member_bytes(pptx_bytes, entry, &opc_limits))
+        .transpose()?
+        .map(|m| m.bytes);
+
+    let hlink_edit: HlinkEdit;
+    let new_rels_bytes: Option<Vec<u8>>;
+
+    match &url {
+        None => {
+            let Some((old_rid, _)) = &prior else {
+                return Err(EditError::NoHyperlinkChangeRequested {
+                    shape_id,
+                    paragraph_index,
+                    run_index,
+                });
+            };
+            run_props.hlink_click = None;
+            hlink_edit = HlinkEdit::Removed;
+            new_rels_bytes = match &existing_rels_bytes {
+                Some(bytes) => {
+                    let rels_tree = RawTree::parse(bytes, &xml_limits)?;
+                    Some(rels::remove_relationship(&rels_tree, old_rid))
+                }
+                None => None,
+            };
+        }
+        Some(new_url) => {
+            let base_bytes = existing_rels_bytes
+                .clone()
+                .unwrap_or_else(|| EMPTY_RELS_XML.to_vec());
+            let base_tree = RawTree::parse(&base_bytes, &xml_limits)?;
+            let mut mint_diags = Vec::new();
+            let rows = rels::parse_rels_tree(&base_tree, part_name, &mut mint_diags);
+            let fresh_rid = mint_fresh_relationship_id(&rows);
+
+            hlink_edit = match &prior {
+                Some((_, ordinal)) => HlinkEdit::Replaced { ordinal: *ordinal },
+                None => HlinkEdit::Inserted,
+            };
+            run_props.set_hlink_click(fresh_rid.clone());
+
+            let pruned_bytes = match &prior {
+                Some((old_rid, _)) => rels::remove_relationship(&base_tree, old_rid),
+                None => base_bytes,
+            };
+            let pruned_tree = RawTree::parse(&pruned_bytes, &xml_limits)?;
+            let appended = rels::append_relationship_external(
+                &pruned_tree,
+                &fresh_rid,
+                rels::HYPERLINK_RELATIONSHIP_TYPE,
+                new_url,
+            );
+            new_rels_bytes = Some(appended);
+        }
+    }
+
+    let new_part_bytes = emit_edited_part(
+        &tree,
+        &lifted,
+        shape_id,
+        EditKind::RunStyle {
+            paragraph_index,
+            run_index,
+            color_edit: ColorEdit::Untouched,
+            hlink_edit,
+        },
+    )
+    .ok_or_else(|| EditError::Internal {
+        detail: format!(
+            "{part_name}: run identity resolved during mutation but not during re-emit"
+        ),
+    })?;
+
+    let mut edits: Vec<(&str, &[u8])> = vec![(part_name, &new_part_bytes)];
+    if let Some(bytes) = &new_rels_bytes {
+        edits.push((rels_name.as_str(), bytes.as_slice()));
+    }
+    reassemble_with_edited_parts(pptx_bytes, &inventory, &opc_limits, &edits)
 }
