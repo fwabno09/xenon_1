@@ -7858,7 +7858,11 @@ fn part_text_via_engine_owned(pptx_bytes: &[u8], part_name: &str) -> String {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
     let package = Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("bytes must open");
-    let bytes = package.part(part_name).expect("part present").bytes().to_vec();
+    let bytes = package
+        .part(part_name)
+        .expect("part present")
+        .bytes()
+        .to_vec();
     String::from_utf8(bytes).expect("valid utf8")
 }
 
@@ -8325,7 +8329,11 @@ fn set_paragraph_bullet_preserves_the_parts_own_xml_declaration_byte_for_byte() 
     let opc_limits = OpcLimits::default();
     let package =
         Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
-    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes().to_vec();
+    let edited_part_bytes = package
+        .part(SLIDE_PART)
+        .expect("part present")
+        .bytes()
+        .to_vec();
     let original_declaration = SLIDE_BULLET_XML
         .split(|&b| b == b'\n')
         .next()

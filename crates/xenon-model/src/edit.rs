@@ -5815,11 +5815,11 @@ pub fn add_slide_and_reserialize(pptx_bytes: &[u8]) -> Result<(Vec<u8>, String),
             ("/[Content_Types].xml", new_ct_xml.as_slice()),
         ],
         [
-            (new_slide_member.as_str(), NEW_SLIDE_BOOTSTRAP_XML),
             (
                 new_slide_rels_member.as_str(),
                 new_slide_rels_xml.as_bytes(),
             ),
+            (new_slide_member.as_str(), NEW_SLIDE_BOOTSTRAP_XML),
         ],
     )?;
 
@@ -6075,13 +6075,25 @@ fn append_last_child(tree: &RawTree, elem_node: usize, insert_bytes: &[u8]) -> V
 /// pair), TWO brand-new parts appended (`appended`, each a `(ZIP member
 /// name -- no leading slash, new bytes)` pair, in document order per
 /// `xenon_opc::writer`'s own pinned member-order rule -- this function's
-/// own chosen order, slide part before its own `.rels`, matches every
-/// existing slide/rels pair's own relative member order in every real
-/// `corpus/00_smoke` fixture, checked directly before writing this), every
-/// other existing part raw-copied at the ZIP-member level, byte for byte
-/// -- the multi-part sibling of [`reassemble_with_edited_part`]'s own
-/// single-part contract (see this module's own top-of-file doc comment
-/// for exactly how the two differ).
+/// own chosen order, the new slide's own `.rels` BEFORE the slide part
+/// itself, matches every existing part/`.rels` pair's own relative member
+/// order in every real `corpus/00_smoke` fixture (re-checked directly via
+/// `unzip -l` against all four checked-in fixtures while fixing this
+/// comment: every single one, slides/layouts/masters alike, stores the
+/// `_rels/*.rels` entry immediately before the part it describes, never
+/// the reverse -- an earlier revision of this comment asserted the
+/// opposite order from an unverified assumption rather than a real check;
+/// this function's own `appended` argument order was corrected to match
+/// once the real fixtures were actually inspected). Purely cosmetic
+/// either way -- ZIP member physical order carries no OPC semantic
+/// weight, parts are located by name via the central directory, never by
+/// position (proven by [`add_slide_and_reserialize`]'s own re-parse tests
+/// passing regardless of this order) -- but matching real authoring
+/// convention is free and closer to what a real PowerPoint save produces.
+/// Every other existing part is raw-copied at the ZIP-member level, byte
+/// for byte -- the multi-part sibling of [`reassemble_with_edited_part`]'s
+/// own single-part contract (see this module's own top-of-file doc
+/// comment for exactly how the two differ).
 fn reassemble_with_new_slide(
     pptx_bytes: &[u8],
     inventory: &PartInventory,
@@ -6420,14 +6432,12 @@ pub fn set_paragraph_bullet_and_reserialize(
         bullet_bytes: &bullet_bytes,
     };
 
-    let new_part_bytes =
-        emit_part_with_paragraph_bullet_op(&tree, &lifted, shape_id, op).ok_or_else(|| {
-            EditError::Internal {
-                detail: format!(
-                    "{part_name}: paragraph identity resolved during validation but not during \
-                     re-emit"
-                ),
-            }
+    let new_part_bytes = emit_part_with_paragraph_bullet_op(&tree, &lifted, shape_id, op)
+        .ok_or_else(|| EditError::Internal {
+            detail: format!(
+                "{part_name}: paragraph identity resolved during validation but not during \
+                 re-emit"
+            ),
         })?;
 
     reassemble_with_edited_part(
