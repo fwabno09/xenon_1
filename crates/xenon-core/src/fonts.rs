@@ -46,11 +46,34 @@
 //! four bundled Croscore families next, host candidates last and only
 //! when explicitly requested), LR-REQ-25/LR-REQ-30's embedding-rights
 //! gating ([`classify_fs_type`] — restricted (`0x0002`) faces are never
-//! activated; the module does **not** parse a face's own `OS/2` table
-//! itself, so callers hand in already-extracted `fsType` bits), and
-//! LR-REQ-26's ordered SHA-256 fingerprint ([`FontSet::fingerprint`],
-//! ordered per FONT-A1 step 5: sorted-by-content, so candidate *input*
-//! order never perturbs it even though *resolution* order still does).
+//! activated), and LR-REQ-26's ordered SHA-256 fingerprint
+//! ([`FontSet::fingerprint`], ordered per FONT-A1 step 5: sorted-by-
+//! content, so candidate *input* order never perturbs it even though
+//! *resolution* order still does).
+//!
+//! **Round 2 (SPEC-04-r2) closes the "does not parse a face's own `OS/2`
+//! table itself" half of the LR-REQ-25 gap the previous paragraph used to
+//! name in full**: [`read_fs_type_from_font_bytes`] does real font-byte
+//! parsing (`skrifa`/`read-fonts`, the same vetted stack `dep-intake-004`
+//! already sanctioned, promoted from a dev-only to a real dependency of
+//! this crate this round) to read a candidate's actual `OS/2.fsType`
+//! field directly from its own bytes — under SEC-REQ-8's containment,
+//! never panicking on adversarial/truncated/non-font bytes — and
+//! [`FontCandidate::embedded_with_parsed_fs_type`] is the real
+//! constructor a future `p:embeddedFont`-ingestion caller should use
+//! instead of asserting a caller-supplied `fs_type`. The plain
+//! `FontCandidate { fs_type, .. }` struct-literal path (used by this
+//! module's own precedence/gating tests, and available to any caller
+//! that already has bits from elsewhere) is unchanged and still valid —
+//! this is an additive closing of the *byte-parsing* half of the gap,
+//! not a narrowing of the existing gating contract. **Still open**: no
+//! real `p:embeddedFont` ingestion call site exists yet anywhere in the
+//! engine (nothing yet extracts embedded font parts from a `.pptx` and
+//! hands their bytes to this module at all), so this closes the parsing
+//! primitive, not the end-to-end pipeline; FONT-A1's own 32MB/face size
+//! ceiling is likewise not enforced here yet, with no real ingestion
+//! caller to enforce it in front of.
+//!
 //! [`FontSet::resolve`] implements three of LR-REQ-28's six resolution
 //! steps (exact family match; fontmap substitution via the existing
 //! [`family_for_typeface`]; last-resort fallback) reusing LR-REQ-27's
@@ -362,9 +385,11 @@ pub struct FsTypeDecision {
 }
 
 /// Apply the fsType rights matrix (LR-REQ-25/LR-REQ-30) to one face's
-/// already-extracted `OS/2.fsType` bits. This module does no font-byte
-/// parsing itself (SEC-REQ-8's vetted-rasterizer-stack containment owns
-/// that); callers hand in bits already read elsewhere.
+/// already-extracted `OS/2.fsType` bits. A pure bit-level classifier,
+/// deliberately kept independent of *how* the bits were obtained — a
+/// caller-asserted value and a value read from real bytes via
+/// [`read_fs_type_from_font_bytes`] both flow through this exact same
+/// function.
 #[must_use]
 pub const fn classify_fs_type(fs_type: u16) -> FsTypeDecision {
     FsTypeDecision {
@@ -372,6 +397,36 @@ pub const fn classify_fs_type(fs_type: u16) -> FsTypeDecision {
         bitmap_only: fs_type & FS_TYPE_BITMAP_ONLY != 0,
         no_subsetting: fs_type & FS_TYPE_NO_SUBSETTING != 0,
     }
+}
+
+/// Read a face's real `OS/2.fsType` bits directly from its own font-file
+/// bytes (LR-REQ-25/FONT-A1 step 2: "read `OS/2.fsType` before
+/// activation") — the real font-byte parsing half of LR-REQ-25 this
+/// module's doc comment previously named as missing entirely. Parses
+/// under the same vetted `skrifa`/`read-fonts` stack SEC-REQ-8 names as
+/// this engine's one font-byte-parsing containment boundary
+/// (`dep-intake-004`); a face's `fsType` field sits at a fixed offset
+/// inside the `OS/2` table present in every OS/2 table version since v0,
+/// so no version-gating is needed to read it.
+///
+/// Returns `None`, never panics, for: bytes that do not parse as a valid
+/// sfnt at all (truncated, corrupt, or simply not font data); and bytes
+/// that parse but carry no `OS/2` table (a legal, if unusual, sfnt —
+/// `OS/2` is not present in every possible font file, e.g. some bare
+/// glyph-only collections). Both cases are indistinguishable from "no
+/// rights information available" to a caller, which is the correct
+/// posture — `FontSet::build`'s [`classify_fs_type`] call already treats
+/// `fs_type: None` as unrestricted (no unenforceable rights claim ⇒ no
+/// activation veto), so a caller that cannot determine real rights bits
+/// gets the same permissive default a caller that never bothered to
+/// check would have gotten under the pre-existing (round-1) contract —
+/// this function only ever *adds* real information, never fabricates a
+/// negative result into a false restriction.
+#[must_use]
+pub fn read_fs_type_from_font_bytes(bytes: &[u8]) -> Option<u16> {
+    use skrifa::raw::TableProvider;
+    let font = skrifa::FontRef::new(bytes).ok()?;
+    font.os2().ok().map(|os2| os2.fs_type())
 }
 
 /// Which precedence tier a [`FontCandidate`] belongs to (LR-REQ-24):
@@ -412,6 +467,40 @@ pub struct FontCandidate {
     /// cleared OFL faces are not subject to an embedding-rights check —
     /// there is no third-party embedding permission to check).
     pub fs_type: Option<u16>,
+}
+
+impl FontCandidate {
+    /// Build an [`Embedded`](FontSource::Embedded) candidate from a real
+    /// embedded font part's own bytes, deriving `fs_type` via
+    /// [`read_fs_type_from_font_bytes`] rather than trusting a
+    /// caller-asserted value — the real, end-to-end LR-REQ-25 path a
+    /// future `p:embeddedFont`-ingestion caller should use: real bytes
+    /// in, a real parsed `OS/2.fsType` out, feeding
+    /// [`classify_fs_type`]'s activation decision downstream in
+    /// [`FontSet::build`] unchanged. `family`/`bold`/`italic` still come
+    /// from the caller (SPEC-16's "Embedded font part formats" section
+    /// documents that PowerPoint itself trusts the `p:embeddedFont`
+    /// slot, not a re-derivation from the face's own `name`/`OS/2`
+    /// tables, for bold/italic classification) — only the *rights* bits
+    /// are read from the bytes themselves, matching FONT-A1 step 2's own
+    /// scope exactly, not a general metadata-from-bytes constructor.
+    #[must_use]
+    pub fn embedded_with_parsed_fs_type(
+        family: String,
+        bold: bool,
+        italic: bool,
+        bytes: Cow<'static, [u8]>,
+    ) -> Self {
+        let fs_type = read_fs_type_from_font_bytes(&bytes);
+        Self {
+            family,
+            bold,
+            italic,
+            bytes,
+            source: FontSource::Embedded,
+            fs_type,
+        }
+    }
 }
 
 /// Why [`FontSet::build`] excluded a candidate — recorded in
@@ -1022,6 +1111,184 @@ mod tests {
         assert!(bitmap_only.may_activate);
         assert!(bitmap_only.bitmap_only);
         assert!(!bitmap_only.no_subsetting);
+    }
+
+    // -- read_fs_type_from_font_bytes (LR-REQ-25 real byte parsing, new
+    //    this round) --
+
+    /// Locate the `OS/2` table's `(offset, length)` within raw sfnt bytes
+    /// via a small, dependency-free binary parse of the sfnt table
+    /// directory (offset 4: `numTables:u16`; records start at offset 12,
+    /// 16 bytes each: `tag:[u8;4]`, `checksum:u32`, `offset:u32`,
+    /// `length:u32`) — used only to *locate* the table at a verified real
+    /// offset (not a guessed one) so the sabotage/overwrite tests below
+    /// can patch a genuine copy of real font bytes, mirroring the
+    /// "hand-rolled binary parse, independently cross-checked" posture
+    /// `font_conformance.rs`'s own doc comment already establishes for
+    /// cmap format-4.
+    fn locate_os2_table(bytes: &[u8]) -> (usize, usize) {
+        let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            if &bytes[rec..rec + 4] == b"OS/2" {
+                let offset = u32::from_be_bytes([
+                    bytes[rec + 8],
+                    bytes[rec + 9],
+                    bytes[rec + 10],
+                    bytes[rec + 11],
+                ]) as usize;
+                let length = u32::from_be_bytes([
+                    bytes[rec + 12],
+                    bytes[rec + 13],
+                    bytes[rec + 14],
+                    bytes[rec + 15],
+                ]) as usize;
+                return (offset, length);
+            }
+        }
+        panic!("OS/2 table not found in real bundled font bytes -- test fixture assumption broken");
+    }
+
+    /// `fsType` is a big-endian `u16` at relative offset 8 within `OS/2`
+    /// (after `version:u16`@0, `xAvgCharWidth:i16`@2,
+    /// `usWeightClass:u16`@4, `usWidthClass:u16`@6 — OS/2 spec field
+    /// order, matching `read-fonts`'s own generated field order).
+    fn patch_fs_type(buf: &mut [u8], new_fs_type: u16) {
+        let (os2_offset, os2_len) = locate_os2_table(buf);
+        assert!(os2_len >= 10, "OS/2 table too short to contain fsType");
+        let fs_type_offset = os2_offset + 8;
+        buf[fs_type_offset..fs_type_offset + 2].copy_from_slice(&new_fs_type.to_be_bytes());
+    }
+
+    #[test]
+    fn read_fs_type_from_font_bytes_reads_the_real_installable_value_from_every_bundled_regular_face(
+    ) {
+        // Every bundled Croscore face is a real, open-license,
+        // installable font -- its own genuine, unmodified `OS/2.fsType`
+        // must read back as 0 (no restriction bits set), independently
+        // confirming the bundled assets themselves carry no embedding
+        // restriction, not just asserting it.
+        for bytes in [
+            CARLITO_REGULAR,
+            TINOS_REGULAR,
+            COUSINE_REGULAR,
+            CALADEA_REGULAR,
+        ] {
+            assert_eq!(read_fs_type_from_font_bytes(bytes), Some(0));
+        }
+    }
+
+    #[test]
+    fn read_fs_type_from_font_bytes_returns_none_never_panics_on_unparseable_bytes() {
+        assert_eq!(read_fs_type_from_font_bytes(&[]), None);
+        assert_eq!(read_fs_type_from_font_bytes(b"not a font at all"), None);
+        // A real sfnt header truncated well before its own table
+        // directory even finishes -- a realistic "partial download"
+        // shape, not just an empty slice.
+        assert_eq!(read_fs_type_from_font_bytes(&CARLITO_REGULAR[0..20]), None);
+    }
+
+    #[test]
+    fn read_fs_type_from_font_bytes_reads_a_real_patched_restricted_value_from_genuine_bytes() {
+        // A real, byte-level sabotage of a genuine font file (patch the
+        // one real `OS/2.fsType` field inside an actual copy of Carlito's
+        // own bytes), not a hand-fabricated fake struct -- proves the
+        // read function actually walks the real sfnt table directory and
+        // reads the real field, rather than e.g. always returning a
+        // hardcoded value.
+        let mut patched = CARLITO_REGULAR.to_vec();
+        patch_fs_type(&mut patched, FS_TYPE_RESTRICTED);
+        assert_eq!(
+            read_fs_type_from_font_bytes(&patched),
+            Some(FS_TYPE_RESTRICTED)
+        );
+        // The original constant itself must be untouched (patching a
+        // owned copy, never mutating the embedded `&'static [u8]`).
+        assert_eq!(read_fs_type_from_font_bytes(CARLITO_REGULAR), Some(0));
+    }
+
+    #[test]
+    fn read_fs_type_from_font_bytes_reflects_the_latest_patch_not_a_stale_earlier_one() {
+        // The standing "overwriting an already-populated value" test
+        // discipline, applied to real bytes: patch the *same* buffer
+        // twice with two different fsType values in sequence and confirm
+        // each read reflects the latest write, not the first -- proves
+        // the function re-reads the bytes fresh every call rather than
+        // caching a first-seen value anywhere.
+        let mut buf = CARLITO_REGULAR.to_vec();
+        patch_fs_type(&mut buf, FS_TYPE_PREVIEW_PRINT);
+        assert_eq!(
+            read_fs_type_from_font_bytes(&buf),
+            Some(FS_TYPE_PREVIEW_PRINT)
+        );
+        patch_fs_type(&mut buf, FS_TYPE_RESTRICTED);
+        assert_eq!(
+            read_fs_type_from_font_bytes(&buf),
+            Some(FS_TYPE_RESTRICTED),
+            "second patch must overwrite, not merge with or fall back to, the first"
+        );
+    }
+
+    // -- FontCandidate::embedded_with_parsed_fs_type + FontSet::build
+    //    end-to-end (real bytes -> real parse -> real gating) --
+
+    #[test]
+    fn embedded_with_parsed_fs_type_derives_fs_type_from_real_bytes_not_a_caller_assertion() {
+        let candidate = FontCandidate::embedded_with_parsed_fs_type(
+            "RealEmbedded".to_string(),
+            false,
+            false,
+            Cow::Borrowed(CARLITO_REGULAR),
+        );
+        assert_eq!(candidate.fs_type, Some(0));
+        assert_eq!(candidate.source, FontSource::Embedded);
+        assert!(!candidate.bold && !candidate.italic);
+    }
+
+    #[test]
+    fn font_set_build_rejects_an_embedded_candidate_whose_real_bytes_are_actually_restricted() {
+        let mut patched = CARLITO_REGULAR.to_vec();
+        patch_fs_type(&mut patched, FS_TYPE_RESTRICTED);
+        let candidate = FontCandidate::embedded_with_parsed_fs_type(
+            "RealRestrictedEmbedded".to_string(),
+            false,
+            false,
+            Cow::Owned(patched),
+        );
+        let set = FontSet::build(&[candidate], false, &[]);
+        assert!(
+            !set.faces
+                .iter()
+                .any(|f| f.family == "RealRestrictedEmbedded"),
+            "a face whose real, freshly-parsed OS/2.fsType is actually restricted must never \
+             activate, end to end from real bytes"
+        );
+        assert_eq!(set.diagnostics.len(), 1);
+        assert_eq!(set.diagnostics[0].family, "RealRestrictedEmbedded");
+        assert_eq!(
+            set.diagnostics[0].reason,
+            FontRejectReason::EmbeddingRestricted
+        );
+    }
+
+    #[test]
+    fn font_set_build_activates_an_embedded_candidate_whose_real_bytes_are_actually_installable() {
+        let candidate = FontCandidate::embedded_with_parsed_fs_type(
+            "RealInstallableEmbedded".to_string(),
+            false,
+            false,
+            Cow::Borrowed(CARLITO_REGULAR),
+        );
+        let set = FontSet::build(&[candidate], false, &[]);
+        assert!(set.diagnostics.is_empty());
+        // Structural/order check: still first in precedence order
+        // (embedded before the 16 bundled faces), matching the plain
+        // fake-candidate precedence test above -- the real-bytes
+        // constructor does not change precedence semantics.
+        assert_eq!(set.faces[0].family, "RealInstallableEmbedded");
+        assert!(!set.faces[0].bitmap_only);
+        assert!(!set.faces[0].no_subsetting);
+        assert_eq!(set.faces.len(), 1 + 16);
     }
 
     // -- FontSet::build: precedence order (LR-REQ-24) --
