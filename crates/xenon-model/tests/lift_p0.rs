@@ -273,9 +273,20 @@ fn all_checkpoints(lp: &LiftedPart) -> Vec<Checkpoint<'_>> {
         typed: vec![lp.csld],
         bag: &lp.root_unknown,
     });
+    // p:cSld's own typed children: p:spTree always, plus p:bg when this
+    // part has one (LiftedPart::bg's own doc comment) -- both must be
+    // listed here for the B.5 identity check below to hold at this level;
+    // omitting a present p:bg would understate what capture actually
+    // claimed as typed, so the merge could never reproduce the original
+    // content region (the missing p:bg's own bytes are no longer
+    // duplicated in csld_unknown once claimed, so replaying only the bag
+    // plus spTree would silently drop them).
     out.push(Checkpoint {
         element: lp.csld.node,
-        typed: vec![lp.tree.at],
+        typed: match lp.bg {
+            Some(bg) => vec![bg, lp.tree.at],
+            None => vec![lp.tree.at],
+        },
         bag: &lp.csld_unknown,
     });
     let mut shape_refs: Vec<ChildRef> = Vec::new();
@@ -2000,4 +2011,103 @@ fn placeholder_idx_duplicated_only_inside_a_nested_group_is_not_flagged() {
             .any(|d| matches!(d, Diagnostic::DuplicatePlaceholder { .. })),
         "top-level-only scope must not flag a group-nested duplicate: {diags:?}"
     );
+}
+
+// ---------------------------------------------------- p:cSld/p:bg lift tests
+//
+// `LiftedPart::bg` -- promoted out of `csld_unknown` into its own typed
+// `ChildRef` slot for `set_slide_background_and_reserialize`. None of the
+// four real 00_smoke decks author a `p:bg` at all (confirmed directly
+// against each fixture before writing this section), so
+// `emit_identity_across_all_smoke_decks` above never previously exercised
+// this field at all -- these are this crate's first p:bg-bearing lift
+// fixtures.
+
+/// `p:bg`, when present, must be captured as `p:cSld`'s own FIRST typed
+/// child (ordinal 0), with `p:spTree` shifted to ordinal 1 -- ECMA's own
+/// `CT_CommonSlideData` fixed sequence (`bg?, spTree, ...`). Also proves
+/// the B.5 capture-identity contract holds at the `p:cSld` level with a
+/// real `p:bg` present (`all_checkpoints`'s own updated `p:cSld` entry,
+/// this section's own reason for existing).
+#[test]
+fn bg_present_is_captured_as_csld_first_typed_child_ordinal_shifted() {
+    let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sld>"#;
+    let tree = parse(xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+
+    let bg = lp.bg.expect("p:bg must be captured as typed, not left in the bag");
+    assert_eq!(bg.ordinal, 0, "p:bg must be ordinal 0 -- ECMA's own first-child position");
+    assert_eq!(
+        lp.tree.at.ordinal, 1,
+        "p:spTree must shift to ordinal 1 once p:bg joins the typed set"
+    );
+    assert_eq!(
+        lp.csld_unknown.len(),
+        0,
+        "p:bg must be fully claimed out of the bag, not merely duplicated into it"
+    );
+
+    assert_emit_identity(&tree, &lp, "p:bg present, solid fill");
+}
+
+/// The common real-world case: no `p:bg` at all on this part (every real
+/// 00_smoke fixture). `LiftedPart::bg` must be `None`, and `p:spTree`
+/// must keep its own pre-existing ordinal 0 -- unaffected by `p:bg`
+/// joining this crate's typed subset in the case where a part simply
+/// never authors one.
+#[test]
+fn bg_absent_leaves_sptree_at_ordinal_zero_unaffected() {
+    let xml = slide_xml("");
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert!(diags.is_empty());
+
+    assert!(lp.bg.is_none(), "fixture authors no p:bg at all");
+    assert_eq!(lp.tree.at.ordinal, 0, "p:spTree stays ordinal 0 when p:bg is absent");
+
+    assert_emit_identity(&tree, &lp, "p:bg absent");
+}
+
+/// `p:bgRef` (a style-matrix reference, no direct color at all) must
+/// still be captured the same way `p:bgPr` is -- `LiftedPart::bg` only
+/// ever records `p:bg`'s own provenance, never which of the two
+/// `CT_Background` choice-group alternatives it holds, so this must be
+/// indistinguishable from the `p:bgPr` case at the lift layer.
+#[test]
+fn bg_ref_variant_is_captured_identically_to_bg_pr() {
+    let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg showMasterBg="0"><p:bgRef idx="1001"><a:schemeClr val="accent1"/></p:bgRef></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sld>"#;
+    let tree = parse(xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert!(diags.is_empty());
+
+    let bg = lp.bg.expect("p:bg must be captured as typed even for the bgRef variant");
+    assert_eq!(bg.ordinal, 0);
+
+    assert_emit_identity(&tree, &lp, "p:bg present, bgRef variant, showMasterBg=\"0\"");
+}
+
+/// `p:cSld`-level content AFTER `p:spTree` (`p:custDataLst`/`p:controls`/
+/// `p:extLst`) must still round-trip correctly once `p:bg` has shifted
+/// `p:spTree`'s own ordinal from 0 to 1 -- the concrete B.5 proof that
+/// every `AfterTyped` bag anchor at this level was recomputed against the
+/// NEW ordinal, not left pointing at the old one.
+#[test]
+fn bg_present_preserves_trailing_csld_content_after_the_ordinal_shift() {
+    let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg><p:bgPr><a:noFill/></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree><p:custDataLst/></p:cSld></p:sld>"#;
+    let tree = parse(xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert!(diags.is_empty());
+
+    assert!(lp.bg.is_some());
+    assert_eq!(lp.csld_unknown.len(), 1, "p:custDataLst stays in the bag, unclaimed");
+
+    assert_emit_identity(&tree, &lp, "p:bg present, trailing p:custDataLst after p:spTree");
 }

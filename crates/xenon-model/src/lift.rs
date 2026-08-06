@@ -57,11 +57,12 @@ use crate::diag::Diagnostic;
 use crate::object_id::ObjectId;
 use crate::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, Bullet, BulletFont, BulletKind,
-    BulletSize, CapsKind, ChildRef, ColorSpec, ColorValue, FontFace, GraphicFrame, GraphicRef,
-    GroupShape, LiftedPart, LiftedPresentation, NotesMasterIdRef, ParaProps, Paragraph, PctOrPts,
-    PhRef, Picture, PointEl, Run, RunKind, RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SizeEmu,
-    SlideIdRef, SlideMasterIdRef, SpPr, SpacingSpec, StrikeKind, TabAlignKind, TabList, TabStop,
-    TextBody, UnderlineKind, VertKind, WrapKind, Xfrm,
+    BulletSize, CapsKind, ChildRef, ColorSpec, ColorValue, FillChoice, FillChoiceKind, FontFace,
+    GraphicFrame, GraphicRef, GroupShape, LiftedPart, LiftedPresentation, LnProps,
+    NotesMasterIdRef, ParaProps, Paragraph, PctOrPts, PhRef, Picture, PointEl, Run, RunKind,
+    RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SizeEmu, SlideIdRef, SlideMasterIdRef, SpPr,
+    SpacingSpec, StrikeKind, TabAlignKind, TabList, TabStop, TextBody, UnderlineKind, VertKind,
+    WrapKind, Xfrm,
 };
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 use xenon_xml::text::{attr_value, element_text};
@@ -1426,9 +1427,101 @@ fn build_xfrm(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Xfrm> {
     })
 }
 
-/// Build `p:spPr` / `p:grpSpPr`: the first liftable `a:xfrm` is typed,
-/// everything else (geometry, fills, line — not in the P0 subset) stays
-/// in the bag.
+/// `noFill`/`solidFill`/`gradFill`/`blipFill`/`pattFill`/`grpFill`'s local
+/// name -> [`FillChoiceKind`] (ECMA-376 `EG_FillProperties`/
+/// `EG_LineFillProperties`'s shared six-vs-five-way choice — see that
+/// enum's own doc comment). Callers only ever invoke this against a local
+/// name one of `is_fill_choice_name`'s own six arms already matched, so
+/// the fallback arm is unreachable in practice — degrades to
+/// [`FillChoiceKind::Group`] rather than panicking (REL-REQ-5), the same
+/// defensive posture [`emit_run_props`]'s own "unreachable in this match
+/// arm" comment already takes elsewhere in this crate.
+fn fill_choice_kind(local: &[u8]) -> FillChoiceKind {
+    match local {
+        b"noFill" => FillChoiceKind::NoFill,
+        b"solidFill" => FillChoiceKind::Solid,
+        b"gradFill" => FillChoiceKind::Gradient,
+        b"blipFill" => FillChoiceKind::Picture,
+        b"pattFill" => FillChoiceKind::Pattern,
+        _ => FillChoiceKind::Group,
+    }
+}
+
+/// True for any of the six `EG_FillProperties` local names (five of which
+/// -- everything but `blipFill` -- also cover `a:ln`'s own
+/// `EG_LineFillProperties` choice, [`FillChoiceKind`]'s own doc comment).
+/// `blipFill` is still matched here even under `a:ln` (never valid there
+/// per ECMA, but recognized-and-rejected defensively rather than silently
+/// misread as unknown content on malformed input — REL-REQ-5).
+fn is_fill_choice_name(local: &[u8]) -> bool {
+    matches!(
+        local,
+        b"noFill" | b"solidFill" | b"gradFill" | b"blipFill" | b"pattFill" | b"grpFill"
+    )
+}
+
+/// Trial + typed attribute of `a:ln` (ECMA-376 §20.1.2.2.24
+/// `CT_LineProperties`): `@w` alone -- see [`LnProps`]'s own doc comment
+/// for why `@cap`/`@cmpd`/`@algn` stay unmodeled. Same "preserve authored
+/// value beats a lossy guess" rule [`xfrm_attr_fields`]/
+/// [`run_props_attr_fields`] already follow: an authored-but-unparseable
+/// `@w` fails the *whole* `a:ln` back to `p:spPr`'s bag rather than
+/// silently dropping just that one attribute.
+fn ln_attr_fields(tree: &RawTree, node: usize) -> Option<(Option<i64>, Vec<RawAttr>)> {
+    let (attrs, _) = elem_parts(tree, node)?;
+    let w_emu = match parse_num::<i64>(attrs, b"w") {
+        None => None,
+        Some(Some(v)) => Some(v),
+        Some(None) => return None,
+    };
+    Some((w_emu, residual_attrs(attrs, &[b"w" as &[u8]])))
+}
+
+/// Build `a:ln`: `@w` and its own nested fill choice ([`FillChoice`]) are
+/// typed; everything else stays in [`LnProps::unknown`]/
+/// [`LnProps::unknown_attrs`] -- see [`LnProps`]'s own doc comment.
+fn build_ln(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<LnProps> {
+    let (w_emu, unknown_attrs) = ln_attr_fields(tree, at.node)?;
+    let mut seen_fill = false;
+    let cap = {
+        let ns = &ctx.ns;
+        capture_children(tree, at.node, &mut |t, n| {
+            let Some((Family::Dml, local)) = ns.elem_name(t, n) else {
+                return false;
+            };
+            if seen_fill || local == b"blipFill" || !is_fill_choice_name(local) {
+                return false;
+            }
+            seen_fill = true;
+            true
+        })
+    };
+    ctx.note_bag(&cap);
+    let mut fill = None;
+    for ct in &cap.typed {
+        if let Some((Family::Dml, local)) = ctx.ns.elem_name(tree, ct.node) {
+            fill = Some(FillChoice {
+                kind: fill_choice_kind(local),
+                at: child_ref(ct),
+            });
+        }
+    }
+    Some(LnProps {
+        w_emu,
+        fill,
+        unknown_attrs,
+        unknown: cap.bag,
+        at,
+    })
+}
+
+/// Build `p:spPr` / `p:grpSpPr`: `a:xfrm`, `p:spPr`'s own direct fill
+/// choice, and `a:ln` are jointly typed (one [`capture_children`] pass,
+/// same "several different child kinds captured together, one shared
+/// ordinal space" shape [`build_run_props`]'s own `latin`/`ea`/`cs`/
+/// `solidFill`/`highlight` capture already establishes) -- geometry
+/// (`a:prstGeom`/`a:custGeom`) and effects are not in the P0 subset and
+/// stay in the bag.
 fn build_sppr(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> SpPr {
     let mut claimed = false;
     let cap = {
@@ -1463,6 +1556,103 @@ fn build_sppr(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> SpPr {
         unknown: cap.bag,
         at,
     }
+}
+
+/// **Not part of `lift_part`'s own permanent output** — a throwaway,
+/// on-demand scan of one already-lifted `p:spPr`'s DIRECT children for
+/// its own fill choice ([`FillChoice`]) and `a:ln` ([`LnProps`]),
+/// `pub(crate)` for exactly two callers:
+/// [`crate::edit::set_shape_fill_and_reserialize`]/
+/// [`crate::edit::set_shape_line_and_reserialize`].
+///
+/// **Why this is a JIT scan, not two more [`SpPr`] fields the way
+/// `a:xfrm`/[`Xfrm`] already is** — the design this crate's own
+/// established idiom would suggest first, and the one this slice
+/// originally shipped, until real-file render verification caught a
+/// regression it caused (this crate's own "Iron discipline" step, doing
+/// exactly the job it exists to do): [`capture_children`]'s partition is
+/// binary — a child is typed XOR it lands in the parent's own
+/// [`crate::tree::UnknownBag`], never both. Typing the fill choice/`a:ln`
+/// on `p:spPr` permanently would therefore REMOVE them from
+/// [`SpPr::unknown`] for every part this crate ever lifts, not just the
+/// ones a write primitive touches — and `xenon_core::theme::resolve_shape_fill`
+/// (plus its stroke-color/-width/-style siblings) independently scans
+/// exactly that same bag, by element name, to resolve a shape's own direct
+/// fill/line for RENDERING — a completely different, already-shipped
+/// consumer with no reason to know this crate's own write-primitive work
+/// was in flight. Promoting fill/`a:ln` out of the bag would silently
+/// blind every one of those resolvers to real, already-authored
+/// `a:solidFill`/`a:noFill`/`a:ln` content — not a compile error (every
+/// affected function's own signature is unchanged, `&UnknownBag` in,
+/// `Option<ResolvedColor>` out), a silent rendering regression, caught
+/// only by actually rendering a real fixture before/after and looking
+/// (`corpus/00_smoke/ascii-text.pptx`, the shape's own already-authored
+/// `<a:noFill/>` simply never resolving to the new color at all). This
+/// function instead reproduces the identical "which fill/`a:ln` is here"
+/// answer [`build_sppr`]'s own (reverted) extension computed, entirely
+/// out-of-band from the real lift — [`SpPr`]/[`SpPr::unknown`] stay
+/// **exactly** as `build_sppr` (its own original, `a:xfrm`-only form)
+/// always produced them, so every existing bag-scanning consumer keeps
+/// working completely unchanged.
+///
+/// Reuses [`fill_choice_kind`]/[`is_fill_choice_name`]/[`build_ln`]
+/// unchanged (they only ever needed a node index + a fresh [`NsIndex`]/
+/// [`Ctx`], never anything [`build_sppr`]-specific) — only the CALL SITE
+/// and the (deliberately unused) [`ChildRef::ordinal`] this function
+/// stamps onto its own results differ: `0`, a well-defined but
+/// meaningless filler (see [`FillChoice::at`]/[`LnProps::at`]'s own doc
+/// comments) — nothing downstream of this function ever reads it, since
+/// neither `p:spPr`'s own top-level splice nor `a:ln`'s own nested one
+/// route back through [`crate::emit`]'s typed/[`xenon_xml::emit::emit_children`]
+/// merge machinery for these two elements at all (see
+/// [`crate::emit::emit_sp_pr_fill`]/[`crate::emit::emit_sp_pr_ln`]'s own
+/// doc comments for the direct, position-based splice they use instead).
+///
+/// A throwaway [`Ctx`] (`part: ""`, a fresh [`NsIndex`], a discarded
+/// diagnostics sink) backs the one nested [`build_ln`] call this function
+/// may make — this is a WRITE-time utility, not a real lift, so there is
+/// no real part name or diagnostics channel to thread through, and no
+/// harm in discarding whatever [`build_ln`] would have reported (its own
+/// `dup`/`seen`/`internal`/`breach` bookkeeping is meaningless here too:
+/// nothing this function returns is an [`ObjectId`], and this scan never
+/// runs across a whole part, only one `p:spPr`'s own direct children).
+pub(crate) fn scan_sp_pr_fill_and_ln(
+    tree: &RawTree,
+    sp_pr_node: usize,
+) -> (Option<FillChoice>, Option<LnProps>) {
+    let ns = NsIndex::build(tree);
+    let mut diags = Vec::new();
+    let mut ctx = Ctx {
+        part: "",
+        ns,
+        dup: BTreeMap::new(),
+        seen: BTreeSet::new(),
+        internal: None,
+        breach: false,
+        diags: &mut diags,
+    };
+    let filler_at = |node: usize| ChildRef { ordinal: 0, node };
+
+    let (_, children) = elem_parts(tree, sp_pr_node).unwrap_or((&[], &[]));
+    let mut fill = None;
+    let mut ln = None;
+    for &child in children {
+        if fill.is_none() {
+            if let Some((Family::Dml, local)) = ctx.ns.elem_name(tree, child) {
+                if is_fill_choice_name(local) {
+                    fill = Some(FillChoice {
+                        kind: fill_choice_kind(local),
+                        at: filler_at(child),
+                    });
+                    continue;
+                }
+            }
+        }
+        if ln.is_none() && ctx.ns.is_elem(tree, child, Family::Dml, b"ln") {
+            ln = build_ln(tree, &mut ctx, filler_at(child));
+        }
+    }
+    (fill, ln)
 }
 
 /// Build `a:rPr` (SPEC-01 §16): the typed attribute subset plus the
@@ -2218,6 +2408,11 @@ pub fn lift_part(
     let Some(sp_tree) = find_child(tree, &ns, csld, Family::Pml, b"spTree") else {
         return Ok(None);
     };
+    // p:bg (CT_Background), when authored, is p:cSld's own other typed
+    // child besides p:spTree -- see LiftedPart::bg's own doc comment.
+    // Looked up here, ahead of the csld-level capture below, so its node
+    // index (if any) is available to the capture predicate.
+    let bg_node = find_child(tree, &ns, csld, Family::Pml, b"bg");
 
     let mut ctx = Ctx {
         part: part_name,
@@ -2233,8 +2428,14 @@ pub fn lift_part(
     // node-index equality is inherently first-only).
     let root_cap = capture_children(tree, root, &mut |_, n| n == csld);
     ctx.note_bag(&root_cap);
-    // cSld level: p:spTree is the single typed child.
-    let csld_cap = capture_children(tree, csld, &mut |_, n| n == sp_tree);
+    // cSld level: p:spTree and (when present) p:bg are the typed
+    // children -- ECMA orders p:bg strictly before p:spTree
+    // (CT_CommonSlideData's fixed sequence), so document order alone
+    // gives p:bg ordinal 0 and p:spTree ordinal 1 whenever both are
+    // present; when p:bg is absent this predicate is exactly the
+    // pre-existing single-typed-child capture (`Some(n) == bg_node` is
+    // never true when `bg_node` is `None`).
+    let csld_cap = capture_children(tree, csld, &mut |_, n| n == sp_tree || Some(n) == bg_node);
     ctx.note_bag(&csld_cap);
 
     // spTree level: shape candidates at depth 1.
@@ -2267,9 +2468,27 @@ pub fn lift_part(
         ordinal: 0,
         node: csld,
     });
-    let sp_tree_ref = csld_cap.typed.first().map(child_ref).unwrap_or(ChildRef {
-        ordinal: 0,
-        node: sp_tree,
+    // Found by NODE, not `.first()`: as of p:bg joining this level's own
+    // typed set above, p:spTree is no longer necessarily the first typed
+    // child captured (p:bg, when present, sorts first in document order,
+    // per ECMA's own CT_CommonSlideData sequence) -- `.first()` would
+    // silently mis-derive p:spTree's own ordinal as 0 instead of 1
+    // whenever a real p:bg is present.
+    let sp_tree_ref = csld_cap
+        .typed
+        .iter()
+        .find(|ct| ct.node == sp_tree)
+        .map(child_ref)
+        .unwrap_or(ChildRef {
+            ordinal: 0,
+            node: sp_tree,
+        });
+    let bg_ref = bg_node.and_then(|bn| {
+        csld_cap
+            .typed
+            .iter()
+            .find(|ct| ct.node == bn)
+            .map(child_ref)
     });
     let (csld_attrs, _) = elem_parts(tree, csld).unwrap_or((&[], &[]));
     let (st_attrs, _) = elem_parts(tree, sp_tree).unwrap_or((&[], &[]));
@@ -2281,6 +2500,7 @@ pub fn lift_part(
         csld: csld_ref,
         csld_unknown_attrs: csld_attrs.to_vec(),
         csld_unknown: csld_cap.bag,
+        bg: bg_ref,
         tree: ShapeTree {
             shapes,
             unknown_attrs: st_attrs.to_vec(),

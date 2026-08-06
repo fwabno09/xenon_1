@@ -79,13 +79,14 @@ use xenon_core::render::{
     render_slide_png_with_theme, resolve_slide_scene_with_theme, slide_part_names,
 };
 use xenon_core::text::{resolve_slide_run_styles, resolve_slide_text_runs};
-use xenon_core::theme::{ClrMap, ColorScheme};
+use xenon_core::theme::{bg_solid_fill, ClrMap, ColorScheme, FillColorRef};
 use xenon_layout::color::ResolvedColor;
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_model::edit::{
-    add_shape_and_reserialize, set_run_color_and_reserialize, set_run_style_and_reserialize,
-    set_run_text_and_reserialize, set_shape_transform_and_reserialize, NewShapeKind, NewShapeSpec,
-    RunStyleEdit, ShapeTransformEdit,
+    add_shape_and_reserialize, delete_shape_and_reserialize, duplicate_shape_and_reserialize,
+    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
+    set_shape_transform_and_reserialize, set_slide_background_and_reserialize, NewShapeKind,
+    NewShapeSpec, RunStyleEdit, ShapeTransformEdit, SlideBackgroundEdit,
 };
 use xenon_model::lift::lift_part;
 use xenon_model::loss::{detect_losses, EditOpKind, EditTarget};
@@ -1973,5 +1974,401 @@ fn real_file_add_shape_then_set_run_text_and_reserialize_renders_the_replacement
     assert_ne!(
         created_pixels, retyped_pixels,
         "the rendered pixels must actually change after the follow-up text edit"
+    );
+}
+
+// -------------------------------------------- slide-background real-file e2e test
+//
+// `xenon_model::edit::set_slide_background_and_reserialize` -- this
+// crate's first write primitive to touch `p:cSld`'s OWN direct children
+// (`p:bg`, a SIBLING of `p:spTree`) rather than reaching into `p:spTree`
+// itself. Same real-file, two-independent-read-path discipline every test
+// above this section already uses: (a) `xenon_core::theme::bg_solid_fill`,
+// the engine's own already-existing, completely independent
+// slide-background color reader (predates this task, proven directly
+// against a real `p:bgPr/a:solidFill` in `theme.rs`'s own test suite
+// already), unaware this file was ever edited; (b) a real render, pixel
+// evidence that the canvas's own background actually changed, with the
+// pre-existing shape's own text ink still painting on top of it.
+
+/// `corpus/00_smoke/ascii-text.pptx` (D19, always present) has no `p:bg`
+/// at all on its own slide1 (hand-verified directly against the
+/// fixture's raw `ppt/slides/slide1.xml`, and confirmed live below) --
+/// so this exercises the FRESH-INSERT path specifically (the trickier of
+/// this cluster's two splice shapes -- see
+/// `xenon_model::emit::emit_part_with_bg`'s own doc comment) on a real,
+/// already-used-elsewhere-in-this-suite fixture, not just a synthetic
+/// one.
+#[test]
+fn real_file_background_edit_resolves_and_renders_the_new_color_over_existing_ink() {
+    let original = corpus_pptx("ascii-text.pptx");
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    // Fixture precondition, checked live: genuinely no p:bg yet.
+    let original_tree = xenon_xml::rawtree::RawTree::parse(
+        package.part(&slide1).expect("slide1 part present").bytes(),
+        &XmlLimits::default(),
+    )
+    .expect("slide1 parses");
+    let mut diags = Vec::new();
+    let original_lifted = lift_part(&original_tree, &slide1, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("shape-bearing");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    assert!(
+        original_lifted.bg.is_none(),
+        "fixture precondition: ascii-text.pptx's own slide1 must have no p:bg yet"
+    );
+
+    const NEW_HEX: &str = "7F3FBF";
+    const NEW_RGB: (u8, u8, u8) = (0x7F, 0x3F, 0xBF);
+
+    let original_render = render_slide_png_with_theme(&original, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("original render must succeed: {e}"));
+    let (orig_w, orig_h, original_pixels) = decode_png(&original_render);
+    assert_eq!(
+        count_pixels_matching(&original_pixels, NEW_RGB),
+        0,
+        "sanity: this unusual color must not already occur anywhere in the original render"
+    );
+
+    let edited = set_slide_background_and_reserialize(
+        &original,
+        &slide1,
+        SlideBackgroundEdit::Solid {
+            rgb_hex: NEW_HEX.to_string(),
+        },
+    )
+    .unwrap_or_else(|e| panic!("set_slide_background_and_reserialize must succeed: {e}"));
+
+    // -------------------------------------------------------- proof (a)
+    // The model-level read path: xenon_core::theme's own already-existing,
+    // completely independent slide-background reader, unaware this file
+    // was ever edited.
+    let edited_package = open_package(&edited);
+    assert!(
+        edited_package.diagnostics().is_empty(),
+        "unexpected diagnostics opening the edited package: {:?}",
+        edited_package.diagnostics()
+    );
+    let edited_tree = xenon_xml::rawtree::RawTree::parse(
+        edited_package
+            .part(&slide1)
+            .expect("slide1 part present")
+            .bytes(),
+        &XmlLimits::default(),
+    )
+    .expect("edited slide1 parses");
+    let resolved_fill = bg_solid_fill(&edited_tree)
+        .expect("bg_solid_fill must resolve a direct color after the edit");
+    assert_eq!(
+        resolved_fill.base,
+        FillColorRef::Srgb(xenon_core::theme::Rgb {
+            r: 0x7F,
+            g: 0x3F,
+            b: 0xBF,
+        }),
+        "the engine's own independent background reader must see exactly the color this \
+         primitive wrote"
+    );
+
+    let mut diags = Vec::new();
+    let edited_lifted = lift_part(&edited_tree, &slide1, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("still shape-bearing");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    assert!(
+        edited_lifted.bg.is_some(),
+        "p:bg must now resolve as a typed child of the re-lifted part"
+    );
+
+    // The pre-existing shape's own text must resolve completely
+    // unaffected, through the SAME model-level text resolver every
+    // earlier test in this file uses.
+    let text_runs = resolve_slide_text_runs(
+        &edited_lifted.tree,
+        &ClrMap::default(),
+        &ColorScheme::default(),
+    );
+    let pre_existing = text_runs
+        .iter()
+        .find(|r| r.shape_id == ObjectId::derive_shape(&slide1, 2))
+        .expect("pre-existing shape's own run still resolves");
+    assert_eq!(
+        pre_existing.text, "The quick brown fox jumps over the lazy dog 0123456789.",
+        "the pre-existing shape's own text must be completely unchanged"
+    );
+
+    // -------------------------------------------------------- proof (b)
+    let edited_render = render_slide_png_with_theme(&edited, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("edited render must succeed: {e}"));
+    let (edited_w, edited_h, edited_pixels) = decode_png(&edited_render);
+    assert_eq!(
+        (edited_w, edited_h),
+        (orig_w, orig_h),
+        "changing the background must not change the rendered slide's own pixel dimensions"
+    );
+
+    let bg_pixel_count = count_pixels_matching(&edited_pixels, NEW_RGB);
+    let total_pixels = (edited_w as usize) * (edited_h as usize);
+    assert!(
+        bg_pixel_count > total_pixels / 2,
+        "the new background color must cover most of the canvas; got {bg_pixel_count} of \
+         {total_pixels} pixels"
+    );
+    assert!(
+        bg_pixel_count < total_pixels,
+        "the pre-existing shape's own text must still paint SOME ink on top of the new \
+         background -- not every pixel can be the flat background color; got {bg_pixel_count} \
+         of {total_pixels}"
+    );
+    assert_ne!(
+        original_pixels, edited_pixels,
+        "the rendered pixels must actually change after the edit"
+    );
+
+    // Reverting to None must remove the direct fill again -- proving
+    // SlideBackgroundEdit::None genuinely clears it, not merely a
+    // stuck-on-the-last-color no-op.
+    let reverted =
+        set_slide_background_and_reserialize(&edited, &slide1, SlideBackgroundEdit::None)
+            .unwrap_or_else(|e| panic!("revert to None must succeed: {e}"));
+    let reverted_render = render_slide_png_with_theme(&reverted, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("reverted render must succeed: {e}"));
+    let (_, _, reverted_pixels) = decode_png(&reverted_render);
+    assert_eq!(
+        count_pixels_matching(&reverted_pixels, NEW_RGB),
+        0,
+        "after reverting to None, the custom background color must be completely gone from \
+         the render"
+    );
+}
+
+// --------------------------------------------- delete/duplicate real-file e2e
+
+/// `corpus/00_smoke/ascii-text.pptx` slide 1's only shape ("TextBox 1",
+/// `p:cNvPr id="2"`) deleted via [`delete_shape_and_reserialize`], proven
+/// through two independent, completely unmodified, real engine read
+/// paths:
+///
+/// (a) `Package::open` + `lift_part` + `xenon_model::index::ModelIndex` --
+///     the deleted shape's own id must no longer resolve anywhere in the
+///     re-lifted part, nor in the resolved scene;
+/// (b) `xenon_core::render::render_slide_png_with_theme` -- a real
+///     render, proven changed by the shape's own resolved bounding box
+///     (measured from the ORIGINAL scene, since the deleted shape no
+///     longer resolves in the edited one to measure it from) going from
+///     real painted ink to ZERO painted ink.
+#[test]
+fn real_file_delete_shape_removes_it_from_the_model_and_the_render() {
+    let original = corpus_pptx("ascii-text.pptx");
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let target_id = ObjectId::derive_shape(&slide1, 2);
+
+    let original_render = render_slide_png_with_theme(&original, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("original render must succeed: {e}"));
+    let (orig_w, orig_h, original_pixels) = decode_png(&original_render);
+    let background = (original_pixels[0], original_pixels[1], original_pixels[2]);
+    let target_box = shape_px_aabb(&original, &slide1, target_id);
+    let ink_before = count_non_background_pixels_in_box(
+        &original_pixels,
+        orig_w,
+        orig_h,
+        background,
+        target_box,
+    );
+    assert!(
+        ink_before > 0,
+        "sanity: the target shape's own text must paint real ink before the edit"
+    );
+
+    let edited = delete_shape_and_reserialize(&original, &slide1, target_id)
+        .unwrap_or_else(|e| panic!("delete_shape_and_reserialize must succeed: {e}"));
+
+    // -------------------------------------------------------- proof (a)
+    let edited_package = open_package(&edited);
+    assert!(
+        edited_package.diagnostics().is_empty(),
+        "unexpected diagnostics opening the edited package: {:?}",
+        edited_package.diagnostics()
+    );
+    let part = edited_package.part(&slide1).expect("slide1 part present");
+    let tree = xenon_xml::rawtree::RawTree::parse(part.bytes(), &XmlLimits::default())
+        .expect("edited slide1 parses");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, &slide1, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("still shape-bearing");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    assert!(
+        xenon_model::index::ModelIndex::build(&lifted)
+            .get(target_id)
+            .is_none(),
+        "the deleted shape must no longer resolve anywhere in the re-lifted part"
+    );
+
+    let edited_scene = resolve_slide_scene_with_theme(&edited, &slide1)
+        .unwrap_or_else(|e| panic!("edited scene resolve must succeed: {e}"));
+    assert!(
+        edited_scene.scene.shapes.iter().all(|s| s.id != target_id),
+        "the deleted shape must not appear in the resolved scene either"
+    );
+
+    // -------------------------------------------------------- proof (b)
+    let edited_render = render_slide_png_with_theme(&edited, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("edited render must succeed: {e}"));
+    let (edited_w, edited_h, edited_pixels) = decode_png(&edited_render);
+    assert_eq!(
+        (edited_w, edited_h),
+        (orig_w, orig_h),
+        "deleting a shape must not change the rendered slide's own pixel dimensions"
+    );
+    let ink_after = count_non_background_pixels_in_box(
+        &edited_pixels,
+        edited_w,
+        edited_h,
+        background,
+        target_box,
+    );
+    assert_eq!(
+        ink_after, 0,
+        "the deleted shape's own former box must now be pure background -- no ink left \
+         painted there"
+    );
+    assert_ne!(
+        original_pixels, edited_pixels,
+        "the rendered pixels must actually change after deleting the shape"
+    );
+}
+
+/// The same fixture's same shape DUPLICATED via
+/// [`duplicate_shape_and_reserialize`], the clone then moved to a
+/// deliberately different position via
+/// [`set_shape_transform_and_reserialize`] against the RETURNED id (the
+/// same "layer an existing primitive on top of a freshly-created id"
+/// composability [`add_shape_and_reserialize`]'s own e2e coverage already
+/// proves, here proven for duplicate's own returned id instead) -- moving
+/// the clone, rather than leaving it stacked exactly on top of the
+/// original (an exact structural copy authors the identical `a:off`/
+/// `a:ext`, by design), is what makes the render-level proof meaningful:
+/// two shapes occupying the identical box would look pixel-identical to
+/// one.
+#[test]
+fn real_file_duplicate_shape_then_move_the_clone_renders_two_separate_shapes() {
+    let original = corpus_pptx("ascii-text.pptx");
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let original_id = ObjectId::derive_shape(&slide1, 2);
+
+    let original_render = render_slide_png_with_theme(&original, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("original render must succeed: {e}"));
+    let (orig_w, orig_h, original_pixels) = decode_png(&original_render);
+    let background = (original_pixels[0], original_pixels[1], original_pixels[2]);
+
+    let (duplicated, new_id) = duplicate_shape_and_reserialize(&original, &slide1, original_id)
+        .unwrap_or_else(|e| panic!("duplicate_shape_and_reserialize must succeed: {e}"));
+    assert_eq!(
+        new_id,
+        ObjectId::derive_shape(&slide1, 3),
+        "this fixture's own existing max cNvPr id is 2, so the minted id must be 3"
+    );
+
+    // A deliberately different box, far from the original shape's own
+    // authored position (914400, 914400) / (6096000, 1143000) -- see
+    // ascii-text.pptx's own slide1.xml, hand-verified before writing this
+    // test.
+    const MOVED_OFF: (i64, i64) = (914_400, 4_500_000);
+    let moved = set_shape_transform_and_reserialize(
+        &duplicated,
+        &slide1,
+        new_id,
+        ShapeTransformEdit {
+            off: Some(MOVED_OFF),
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("moving the clone via its own returned id must succeed: {e}"));
+
+    // -------------------------------------------------------- proof (a)
+    let moved_package = open_package(&moved);
+    assert!(
+        moved_package.diagnostics().is_empty(),
+        "unexpected diagnostics opening the edited package: {:?}",
+        moved_package.diagnostics()
+    );
+    let scene = resolve_slide_scene_with_theme(&moved, &slide1)
+        .unwrap_or_else(|e| panic!("scene resolve must succeed: {e}"));
+    assert_eq!(
+        scene.scene.shapes.len(),
+        2,
+        "exactly one shape must have been added by the duplicate"
+    );
+    let original_still = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == original_id)
+        .expect("original shape still resolves");
+    let clone_now = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == new_id)
+        .expect("cloned shape resolves under its own returned id");
+    assert_ne!(
+        original_still.device_aabb(),
+        clone_now.device_aabb(),
+        "after the move, the clone's own resolved box must differ from the original's"
+    );
+
+    // -------------------------------------------------------- proof (b)
+    let moved_render = render_slide_png_with_theme(&moved, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("moved render must succeed: {e}"));
+    let (moved_w, moved_h, moved_pixels) = decode_png(&moved_render);
+    assert_eq!((moved_w, moved_h), (orig_w, orig_h));
+
+    let original_box = shape_px_aabb(&moved, &slide1, original_id);
+    let clone_box = shape_px_aabb(&moved, &slide1, new_id);
+
+    let ink_before_at_clone_box =
+        count_non_background_pixels_in_box(&original_pixels, orig_w, orig_h, background, clone_box);
+    let ink_after_at_clone_box =
+        count_non_background_pixels_in_box(&moved_pixels, moved_w, moved_h, background, clone_box);
+    assert_eq!(
+        ink_before_at_clone_box, 0,
+        "sanity: nothing occupied the clone's own NEW box before the edit"
+    );
+    assert!(
+        ink_after_at_clone_box > 0,
+        "the moved clone must paint real ink in its own new box"
+    );
+
+    let ink_after_at_original_box = count_non_background_pixels_in_box(
+        &moved_pixels,
+        moved_w,
+        moved_h,
+        background,
+        original_box,
+    );
+    assert!(
+        ink_after_at_original_box > 0,
+        "the ORIGINAL shape's own box must still paint ink too -- duplicating and moving the \
+         clone must not have moved the original itself"
+    );
+
+    assert_ne!(
+        original_pixels, moved_pixels,
+        "the rendered pixels must actually change"
     );
 }

@@ -353,9 +353,112 @@ impl Xfrm {
     }
 }
 
+/// Which single `EG_FillProperties` choice (ECMA-376 §20.1.2.2.35
+/// `CT_ShapeProperties`, `p:spPr`'s own direct fill slot) or
+/// `EG_LineFillProperties` choice (§20.1.2.2.24 `CT_LineProperties`,
+/// `a:ln`'s own NESTED one — [`LnProps::fill`]) is present — six element
+/// names at the shape level, five at the line level (`a:ln` has no
+/// `a:blipFill` choice: a line cannot carry a picture fill). Recorded by
+/// IDENTITY ONLY, never decomposed further: this crate does not parse
+/// `a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill`'s own internals at
+/// all (out of scope for [`crate::edit::set_shape_fill_and_reserialize`]/
+/// [`crate::edit::set_shape_line_and_reserialize`]'s own v1 — see
+/// [`crate::edit::ShapeFillEdit`]'s own doc comment) — this is just enough
+/// to let a write path recognize which choice is already there, so it can
+/// refuse to silently clobber one it does not understand
+/// ([`crate::edit::EditError::UnsupportedExistingFill`]) rather than
+/// replace it wholesale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillChoiceKind {
+    /// `a:noFill` — an explicit "paint nothing here".
+    NoFill,
+    /// `a:solidFill` — this crate's other recognized, replaceable choice.
+    Solid,
+    /// `a:gradFill` — recognized by identity only, never read/replaced.
+    Gradient,
+    /// `a:blipFill` — shape-level only (never valid inside `a:ln`);
+    /// recognized by identity only, never read/replaced.
+    Picture,
+    /// `a:pattFill` — recognized by identity only, never read/replaced.
+    Pattern,
+    /// `a:grpFill` — "inherit the group's own fill"; recognized by
+    /// identity only, never read/replaced.
+    Group,
+}
+
+/// One fill-choice child, typed just enough to say WHICH of the six (or,
+/// nested under `a:ln`, five) `EG_FillProperties`/`EG_LineFillProperties`
+/// choices is present plus its provenance among its own parent's typed
+/// children — see [`FillChoiceKind`]'s own doc comment for why nothing
+/// about the matched element's own content is captured beyond that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FillChoice {
+    /// Which choice this is.
+    pub kind: FillChoiceKind,
+    /// Provenance -- for a [`FillChoice`] produced by
+    /// [`crate::lift::scan_sp_pr_fill_and_ln`] (this type's own only
+    /// producer, as of the slice that added it — see that function's own
+    /// doc comment for why this is a throwaway JIT scan result, never a
+    /// permanent [`SpPr`] field), `ordinal` carries no meaning at all
+    /// (nothing reads it) — only `node` (the raw `RawTree` index) is
+    /// live.
+    pub at: ChildRef,
+}
+
+/// `a:ln` (ECMA-376 §20.1.2.2.24 `CT_LineProperties`): typed just enough
+/// for [`crate::edit::set_shape_line_and_reserialize`]'s own v1 scope —
+/// `@w` (line width, EMU; `ST_LineWidth`, an alias of the 32-bit
+/// `ST_Coordinate32`, narrower than `a:off`/`a:ext`'s own 64-bit
+/// `ST_Coordinate`/`ST_PositiveCoordinate` — [`LnProps::w_emu`] is still
+/// typed `i64` here, matching this crate's own "integer EMU everywhere"
+/// posture rather than introducing a narrower-width field purely to mirror
+/// ECMA's own attribute type) and its own nested fill choice
+/// ([`FillChoice`], `EG_LineFillProperties` — no `a:blipFill` at this
+/// level, [`FillChoiceKind`]'s own doc comment). `@cap`/`@cmpd`/`@algn`
+/// (this element's other ECMA attributes) and every other child
+/// (`a:prstDash`/`a:custDash`, `a:round`/`a:bevel`/`a:miter`, `a:headEnd`/
+/// `a:tailEnd`, `a:extLst`) are not in this primitive's own v1 subset and
+/// stay in [`LnProps::unknown`]/[`LnProps::unknown_attrs`], byte-verbatim.
+///
+/// **Not a permanent [`SpPr`] field** (unlike `a:xfrm`/[`Xfrm`]) —
+/// produced fresh, on demand, by [`crate::lift::scan_sp_pr_fill_and_ln`]
+/// each time [`crate::edit::set_shape_line_and_reserialize`] runs, and
+/// discarded afterward; see that function's own doc comment for the full
+/// reasoning (typing `a:ln`/the fill choice permanently on [`SpPr`] would
+/// remove them from [`SpPr::unknown`], silently breaking every existing
+/// consumer that scans that bag directly for them —
+/// `xenon_core::theme::resolve_shape_fill` and its stroke-color/-width/
+/// -style siblings, discovered by this crate's own real-file render
+/// verification, not by any compiler error). `at.ordinal` carries no
+/// meaning here either, same as [`FillChoice::at`]'s own doc comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LnProps {
+    /// `@w`; `None` = absent in source (ECMA's own default line width
+    /// applies at resolution, never synthesized here).
+    pub w_emu: Option<i64>,
+    /// The nested fill choice, when present.
+    pub fill: Option<FillChoice>,
+    /// Unmodeled attributes (`@cap`/`@cmpd`/`@algn`), recorded order.
+    pub unknown_attrs: Vec<RawAttr>,
+    /// Unmodeled children, anchored.
+    pub unknown: UnknownBag,
+    /// Provenance (`at.node` only -- see this struct's own doc comment).
+    pub at: ChildRef,
+}
+
 /// `p:spPr` / `p:grpSpPr`: the typed container that owns `a:xfrm` (the
 /// `set_shape_transform` write path). Geometry, fills, and line
 /// properties are not in the P0 subset — they stay in this bag.
+///
+/// **Fill/line are deliberately NOT typed here**, even though this crate
+/// ships `set_shape_fill_and_reserialize`/`set_shape_line_and_reserialize`
+/// write primitives for them ([`FillChoice`]/[`LnProps`]'s own doc
+/// comments explain why: those two primitives instead call
+/// [`crate::lift::scan_sp_pr_fill_and_ln`] for a throwaway, on-demand
+/// view, never touching this struct or [`SpPr::unknown`] at all) — this
+/// is a deliberate divergence from the `a:xfrm` precedent, not an
+/// oversight; see [`crate::lift::scan_sp_pr_fill_and_ln`]'s own doc
+/// comment for the full "why not just add two more typed fields" story.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpPr {
     /// The 2D transform; `None` = absent in source (inherit/degenerate
@@ -1565,8 +1668,39 @@ pub struct LiftedPart {
     pub csld: ChildRef,
     /// Unmodeled attributes on `p:cSld` (e.g. `@name` on layouts).
     pub csld_unknown_attrs: Vec<RawAttr>,
-    /// `p:cSld`-level unmodeled children (`p:bg`, …), anchored.
+    /// `p:cSld`-level unmodeled children (`p:custDataLst`, `p:controls`,
+    /// `p:extLst`, …), anchored. `p:bg` itself is no longer among these —
+    /// see [`LiftedPart::bg`]'s own doc comment.
     pub csld_unknown: UnknownBag,
+    /// `p:cSld/p:bg` (ECMA-376 `CT_Background`), when present — a SIBLING
+    /// of `p:spTree` at this same `p:cSld` level (`CT_CommonSlideData`'s
+    /// own fixed sequence: `bg?, spTree, custDataLst?, controls?,
+    /// extLst?` — `p:bg`, when authored, is always `p:cSld`'s own FIRST
+    /// child, strictly before `p:spTree`), not a descendant of it the way
+    /// every shape/run this crate's other typed fields address is.
+    /// Promoted out of [`LiftedPart::csld_unknown`] into this dedicated
+    /// slot for [`crate::edit::set_slide_background_and_reserialize`]:
+    /// this crate's "typed exactly when some part of it must be
+    /// re-writable from the model" rule ([`tree`](self)'s own module doc)
+    /// is satisfied by the first clause alone, the same way `a:xfrm`
+    /// joined the typed subset for [`set_shape_transform_and_reserialize`].
+    ///
+    /// Provenance only — this crate does **not** further type `p:bgPr`'s
+    /// own `EG_FillProperties` fill choice (`a:noFill`/`a:solidFill`/
+    /// `a:gradFill`/`a:blipFill`/`a:pattFill`) or `p:bgRef`'s style-matrix
+    /// `@idx`/color child at all: every write this crate currently offers
+    /// through this field replaces `p:bg`'s entire content wholesale
+    /// (ECMA's own `CT_Background` choice group — `bgPr` XOR `bgRef` —
+    /// makes a partial edit of whichever one was there incoherent), so
+    /// there is no per-field bag/anchor bookkeeping the way [`SpPr`]/
+    /// [`RunProps`] need for their own, genuinely mutable-in-part,
+    /// sub-structure. `None` when this part's `p:cSld` has no `p:bg`
+    /// child at all (ECMA marks it `minOccurs="0"` on
+    /// `CT_CommonSlideData`) — a real, common case (background inherited
+    /// from the layout/master chain, spec04.tex's own "slide `p:bg` ->
+    /// layout `p:bg` -> master `p:bg` -> default (white)" resolution
+    /// order), not an error.
+    pub bg: Option<ChildRef>,
     /// The shape tree.
     pub tree: ShapeTree,
 }
