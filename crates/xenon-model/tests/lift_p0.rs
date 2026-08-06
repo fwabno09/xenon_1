@@ -2180,8 +2180,13 @@ fn bg_present_is_captured_as_csld_first_typed_child_ordinal_shifted() {
     let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
     assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
 
-    let bg = lp.bg.expect("p:bg must be captured as typed, not left in the bag");
-    assert_eq!(bg.ordinal, 0, "p:bg must be ordinal 0 -- ECMA's own first-child position");
+    let bg = lp
+        .bg
+        .expect("p:bg must be captured as typed, not left in the bag");
+    assert_eq!(
+        bg.ordinal, 0,
+        "p:bg must be ordinal 0 -- ECMA's own first-child position"
+    );
     assert_eq!(
         lp.tree.at.ordinal, 1,
         "p:spTree must shift to ordinal 1 once p:bg joins the typed set"
@@ -2209,7 +2214,10 @@ fn bg_absent_leaves_sptree_at_ordinal_zero_unaffected() {
     assert!(diags.is_empty());
 
     assert!(lp.bg.is_none(), "fixture authors no p:bg at all");
-    assert_eq!(lp.tree.at.ordinal, 0, "p:spTree stays ordinal 0 when p:bg is absent");
+    assert_eq!(
+        lp.tree.at.ordinal, 0,
+        "p:spTree stays ordinal 0 when p:bg is absent"
+    );
 
     assert_emit_identity(&tree, &lp, "p:bg absent");
 }
@@ -2228,10 +2236,16 @@ fn bg_ref_variant_is_captured_identically_to_bg_pr() {
     let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
     assert!(diags.is_empty());
 
-    let bg = lp.bg.expect("p:bg must be captured as typed even for the bgRef variant");
+    let bg = lp
+        .bg
+        .expect("p:bg must be captured as typed even for the bgRef variant");
     assert_eq!(bg.ordinal, 0);
 
-    assert_emit_identity(&tree, &lp, "p:bg present, bgRef variant, showMasterBg=\"0\"");
+    assert_emit_identity(
+        &tree,
+        &lp,
+        "p:bg present, bgRef variant, showMasterBg=\"0\"",
+    );
 }
 
 /// `p:cSld`-level content AFTER `p:spTree` (`p:custDataLst`/`p:controls`/
@@ -2249,7 +2263,15 @@ fn bg_present_preserves_trailing_csld_content_after_the_ordinal_shift() {
     assert!(diags.is_empty());
 
     assert!(lp.bg.is_some());
-    assert_eq!(lp.csld_unknown.len(), 1, "p:custDataLst stays in the bag, unclaimed");
+    assert_eq!(
+        lp.csld_unknown.len(),
+        1,
+        "p:custDataLst stays in the bag, unclaimed"
+    );
 
-    assert_emit_identity(&tree, &lp, "p:bg present, trailing p:custDataLst after p:spTree");
+    assert_emit_identity(
+        &tree,
+        &lp,
+        "p:bg present, trailing p:custDataLst after p:spTree",
+    );
 }
