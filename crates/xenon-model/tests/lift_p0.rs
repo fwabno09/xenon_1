@@ -18,7 +18,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use xenon_model::diag::Diagnostic;
-use xenon_model::lift::{lift_part, MAX_GROUP_DEPTH};
+use xenon_model::lift::{lift_part, MAX_GROUP_DEPTH, MAX_SHAPES_PER_SLIDE};
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{
@@ -1839,6 +1839,148 @@ fn bag_ceiling_aborts_part_lift() {
             .any(|d| matches!(d, Diagnostic::ResourceLimit { .. })),
         "resource-limit diagnostic: {diags:?}"
     );
+}
+
+// -------------------------------------------- SPEC-14 max_shapes ceiling
+
+/// One minimal, otherwise-legitimate top-level shape candidate: exactly
+/// what [`shape_liftable`]/`build_sp` need (`p:nvSpPr/p:cNvPr@id`) and
+/// nothing else, so every byte of it is attributable to this helper alone
+/// when a test compares excess shapes against it byte-for-byte.
+fn one_shape_xml(id: u32, i: usize) -> String {
+    format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"s{i}\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr></p:sp>")
+}
+
+/// `n` shapes, ids `base_id..base_id+n` in document order.
+fn many_shapes(n: usize, base_id: u32) -> String {
+    let mut s = String::with_capacity(n * 80);
+    for i in 0..n {
+        s.push_str(&one_shape_xml(base_id + i as u32, i));
+    }
+    s
+}
+
+/// SPEC-14 "Ceiling quick-reference" table, "shapes per slide" row
+/// (default 100,000, error-detail key `max_shapes`): the boundary itself
+/// must still lift in full, no ceiling diagnostic -- the same "boundary is
+/// inclusive" property `xenon_raster::raster::check_pixel_cap`'s own unit
+/// tests pin for the sibling render-pixel row (`crates/xenon-raster/src/
+/// raster.rs`'s `pixel_cap_boundary_is_inclusive_not_rejected`).
+#[test]
+fn shapes_per_slide_ceiling_boundary_is_inclusive_not_rejected() {
+    const BASE_ID: u32 = 5_000;
+    let xml = slide_xml(&many_shapes(MAX_SHAPES_PER_SLIDE, BASE_ID));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+
+    assert!(
+        !diags
+            .iter()
+            .any(|d| matches!(d, Diagnostic::ResourceLimit { .. })),
+        "exactly at the ceiling must not breach it: {diags:?}"
+    );
+    assert_eq!(
+        lp.tree.shapes.len(),
+        MAX_SHAPES_PER_SLIDE,
+        "every shape at the boundary must be typed, none held back early"
+    );
+    assert!(
+        lp.tree.unknown.is_empty(),
+        "no shape should spill to the bag exactly at the boundary"
+    );
+    for (k, node) in lp.tree.shapes.iter().enumerate() {
+        match node {
+            ShapeNode::Shape(sp) => assert_eq!(
+                sp.cnvpr_id,
+                BASE_ID + k as u32,
+                "document order must be preserved at index {k}"
+            ),
+            other => panic!("expected a plain shape at index {k}, got {other:?}"),
+        }
+    }
+    assert_emit_identity(&tree, &lp, "shapes-per-slide boundary");
+}
+
+/// SPEC-14 "shapes per slide" row, breach side. Unlike the DM-REQ-19 bag
+/// ceiling above (whole-part opaque, `Ok(None)`), this ceiling's breach
+/// follows the narrower group-depth-bound precedent instead: a partial
+/// degrade, not a whole-part drop (see `xenon_model::lift`'s own module
+/// doc comment "Ceilings" paragraph). Exactly `MAX_SHAPES_PER_SLIDE`
+/// shapes stay typed, unchanged, in document order; every shape past the
+/// ceiling -- 250 of them here, chosen well clear of both this ceiling and
+/// the unrelated 65,536-entry bag ceiling so only one ceiling is ever in
+/// play -- stays in the shape tree's own `UnknownBag`, byte-verbatim (zero
+/// silent loss), and exactly one `resource-limit` diagnostic is pushed,
+/// not one per excess shape (which would itself be a diagnostics-ceiling-
+/// shaped DoS the table's own next row exists for).
+#[test]
+fn shapes_per_slide_ceiling_breach_caps_typed_shapes_keeps_extras_unknown() {
+    const BASE_ID: u32 = 6_000;
+    const EXTRA: usize = 250;
+    let total = MAX_SHAPES_PER_SLIDE + EXTRA;
+    let xml = slide_xml(&many_shapes(total, BASE_ID));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+
+    let resource_limits: Vec<&Diagnostic> = diags
+        .iter()
+        .filter(|d| matches!(d, Diagnostic::ResourceLimit { .. }))
+        .collect();
+    assert_eq!(
+        resource_limits.len(),
+        1,
+        "exactly one resource-limit diagnostic regardless of how far past \
+         the ceiling the part goes -- no per-shape flood: {diags:?}"
+    );
+    match resource_limits[0] {
+        Diagnostic::ResourceLimit { part, detail } => {
+            assert_eq!(part, "/ppt/slides/slideX.xml");
+            assert!(
+                detail.contains("max_shapes"),
+                "diagnostic must name the SPEC-14 error-detail key: {detail:?}"
+            );
+        }
+        other => panic!("expected ResourceLimit, got {other:?}"),
+    }
+
+    assert_eq!(
+        lp.tree.shapes.len(),
+        MAX_SHAPES_PER_SLIDE,
+        "typed shapes cap at the ceiling, not the authored total"
+    );
+    for (k, node) in lp.tree.shapes.iter().enumerate() {
+        match node {
+            ShapeNode::Shape(sp) => assert_eq!(
+                sp.cnvpr_id,
+                BASE_ID + k as u32,
+                "typed shapes keep document order up to the ceiling, index {k}"
+            ),
+            other => panic!("expected a plain shape at index {k}, got {other:?}"),
+        }
+    }
+
+    // The excess shapes are neither dropped nor reordered: they land in
+    // the shape tree's own bag, in document order, byte-identical to their
+    // authored source -- this checks the *exact* raw bytes of each excess
+    // shape (structure, not just "some bag entries exist").
+    assert_eq!(
+        lp.tree.unknown.len(),
+        EXTRA,
+        "exactly the excess shapes spill to the bag, not more, not fewer"
+    );
+    for (j, entry) in lp.tree.unknown.entries().iter().enumerate() {
+        let expected_i = MAX_SHAPES_PER_SLIDE + j;
+        let expected = one_shape_xml(BASE_ID + expected_i as u32, expected_i);
+        assert_eq!(
+            String::from_utf8_lossy(&entry.bytes),
+            expected,
+            "excess shape at bag position {j} must be preserved byte-verbatim"
+        );
+    }
+
+    assert_emit_identity(&tree, &lp, "shapes-per-slide breach");
 }
 
 /// Non-shape-bearing XML parts (theme, content types, rels) are simply not

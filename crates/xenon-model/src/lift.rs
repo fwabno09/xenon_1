@@ -41,7 +41,24 @@
 //! `resource-limit` diagnostic, no partial model. The group-DFS depth
 //! bound (256; SPEC-01 §11 edge row) makes deeper subtrees opaque with an
 //! `invalid-structure` diagnostic; lift recursion is therefore bounded
-//! regardless of guard configuration.
+//! regardless of guard configuration. **SPEC-14's "shapes per slide" row**
+//! (Ceiling quick-reference table, default 100,000, error-detail key
+//! `max_shapes`) binds in [`shape_liftable`] via [`MAX_SHAPES_PER_SLIDE`]:
+//! this ceiling counts every shape *candidate* [`shape_liftable`] accepts
+//! across the whole part's shape tree (top level plus every nested
+//! `p:grpSp`, the same DFS the depth bound already walks — a slide's
+//! total shape cost is not just its top-level count), independently of
+//! the unrelated per-object bag ceiling above. Unlike that ceiling's
+//! whole-part-opaque breach, this one follows the depth bound's own
+//! narrower precedent (SEC-REQ-7 "bound the work, keep the bytes" read
+//! literally, not maximally): once the ceiling is reached, every further
+//! candidate — at any depth, including ones inside a `p:grpSp` opened
+//! after the ceiling — simply stays unmodeled in its parent's
+//! `UnknownBag` (byte-verbatim, zero silent loss) instead of being typed;
+//! shapes already typed keep their model. Exactly one `resource-limit`
+//! diagnostic is pushed on the breach (not one per excess candidate —
+//! that would itself be a diagnostics-ceiling-shaped DoS surface, the
+//! table's own next row).
 //!
 //! **Identity (DM-A1):** ids allocate in document order of the `cNvPr`
 //! elements; duplicates take `:dup<ordinal>` + `duplicate-id` diagnostic
@@ -70,6 +87,15 @@ use xenon_xml::text::{attr_value, element_text};
 /// Group-DFS depth bound (SPEC-01 §11 edge row): shape candidates nested
 /// deeper than this stay opaque in their group's bag.
 pub const MAX_GROUP_DEPTH: u32 = 256;
+
+/// SPEC-14 "Ceiling quick-reference" table, "shapes per slide" row
+/// (error-detail key `max_shapes`). Total shape *candidates*
+/// [`shape_liftable`] accepts across one part's whole shape tree — top
+/// level plus every nested group, at any depth. See the module doc
+/// comment's "Ceilings" paragraph for the breach behavior (partial
+/// degrade: further candidates stay bag-preserved, not a whole-part
+/// opaque fallback).
+pub const MAX_SHAPES_PER_SLIDE: usize = 100_000;
 
 /// DM-REQ-19: max UnknownBag entries per object (2^16). Breach stops the
 /// part's lift; the part's bytes remain authoritative and opaque.
@@ -266,6 +292,13 @@ struct Ctx<'a> {
     internal: Option<String>,
     /// Set on a DM-REQ-19 bag-ceiling breach (part goes opaque).
     breach: bool,
+    /// Total accepted shape candidates so far, across the whole part's
+    /// shape tree (SPEC-14 `max_shapes`; see [`MAX_SHAPES_PER_SLIDE`]).
+    shape_count: usize,
+    /// Set once the `max_shapes` ceiling has been diagnosed, so exactly
+    /// one `resource-limit` diagnostic is pushed regardless of how many
+    /// further candidates are seen afterward.
+    shapes_breach_diagnosed: bool,
     diags: &'a mut Vec<Diagnostic>,
 }
 
@@ -664,8 +697,27 @@ fn shape_liftable(tree: &RawTree, ctx: &mut Ctx<'_>, node: usize, depth: u32) ->
         });
         return false;
     }
+    // SPEC-14 `max_shapes` ceiling: checked before the (slightly more
+    // expensive) cNvPr@id trial below, cheaply short-circuiting further
+    // work once the ceiling is already hit (Panic-freedom argument (c):
+    // ceilings precede work proportional to untrusted values). One
+    // `resource-limit` diagnostic total, not one per excess candidate.
+    if ctx.shape_count >= MAX_SHAPES_PER_SLIDE {
+        if !ctx.shapes_breach_diagnosed {
+            ctx.shapes_breach_diagnosed = true;
+            ctx.diags.push(Diagnostic::ResourceLimit {
+                part: ctx.part.to_string(),
+                detail: format!(
+                    "shapes in this part's shape tree exceed {MAX_SHAPES_PER_SLIDE} \
+                     (max_shapes); further shapes preserved unknown"
+                ),
+            });
+        }
+        return false;
+    }
     let local_name = String::from_utf8_lossy(local).into_owned();
     if cnvpr_id_parses(tree, ctx, node, nv_local) {
+        ctx.shape_count += 1;
         true
     } else {
         ctx.invalid_value(format!(
@@ -2421,6 +2473,8 @@ pub fn lift_part(
         seen: BTreeSet::new(),
         internal: None,
         breach: false,
+        shape_count: 0,
+        shapes_breach_diagnosed: false,
         diags,
     };
 
