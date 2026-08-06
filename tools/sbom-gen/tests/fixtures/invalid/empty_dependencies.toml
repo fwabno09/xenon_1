@@ -1,0 +1,3 @@
+# empty dependency manifest -- paired with assets_vendored_but_pending_hash.lock
+# to isolate the asset-validation failure path in the CLI tests.
+schema = 1
