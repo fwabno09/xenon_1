@@ -13,6 +13,7 @@ members = [
     "crates/xenon-wasm",
     "crates/xenon-cli",
     "tools/changelog-lint",
+    "tools/sbom-gen",
 ]
 
 [workspace.package]

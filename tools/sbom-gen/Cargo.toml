@@ -1,0 +1,19 @@
+[package]
+name = "xenon-sbom-gen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# SPEC-18 "SBOM & signing detail" / REL-REQ-3: release tooling, not an
+# engine crate -- lives under tools/, not crates/, so it sits outside the
+# ARCH-REQ-1 layer-check DAG (crates/xenon-core/tests/layer_check.rs scans
+# `crates/*` only), the same posture tools/changelog-lint already
+# established for SPEC-18 release tooling written in Rust instead of a
+# shell/Python one-off.
+[[bin]]
+name = "sbom-gen"
+path = "src/main.rs"
+
+[lints]
+workspace = true

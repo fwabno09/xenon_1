@@ -1,0 +1,11 @@
+# invalid fixture: an asset claims status = "vendored" but its sha256 is
+# still the "pending" sentinel -- generation must refuse rather than ship a
+# fabricated checksum.
+schema = "assets-lock-0.1"
+
+[[asset]]
+id = "bundled-fonts"
+version = "pending"
+sha256 = "pending"
+licence_spdx = "OFL-1.1"
+status = "vendored"

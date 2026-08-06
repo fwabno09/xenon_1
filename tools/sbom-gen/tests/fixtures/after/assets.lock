@@ -1,0 +1,27 @@
+# after-snapshot fixture: assets.lock, for sbom-gen diff tests.
+# Relative to before/assets.lock: carlito-regular unchanged; a new vendored
+# font (tinos-regular) is added; presetShapeDefinitions stays pending
+# (still excluded from both sides, so it must contribute nothing to the
+# diff at all).
+schema = "assets-lock-0.1"
+
+[[asset]]
+id = "bundled-font-carlito-regular"
+version = "2026-07-29"
+sha256 = "f6418f70"
+licence_spdx = "OFL-1.1"
+status = "vendored"
+
+[[asset]]
+id = "bundled-font-tinos-regular"
+version = "2026-08-03"
+sha256 = "60a0e8ef"
+licence_spdx = "OFL-1.1"
+status = "vendored"
+
+[[asset]]
+id = "presetShapeDefinitions"
+version = "pending"
+sha256 = "pending"
+licence_spdx = "pending"
+status = "pending-vendor"

@@ -1,0 +1,37 @@
+# before-snapshot fixture: dependency manifest, for sbom-gen diff tests.
+schema = 1
+
+[[dependency]]
+name = "quick-xml"
+version = "0.41.0"
+checksum = "e660451e"
+license = "MIT"
+kind = "direct"
+
+[[dependency]]
+name = "miniz_oxide"
+version = "0.9.1"
+checksum = "b63fbc4a"
+license = "MIT OR Zlib OR Apache-2.0"
+kind = "direct"
+
+[[dependency]]
+name = "miniz_oxide"
+version = "0.8.9"
+checksum = "1fa76a2c"
+license = "MIT OR Zlib OR Apache-2.0"
+kind = "transitive"
+
+[[dependency]]
+name = "old-crate"
+version = "1.0.0"
+checksum = "deadbeef"
+license = "MIT"
+kind = "direct"
+
+[[dependency]]
+name = "png"
+version = "0.18.0"
+checksum = "aaaa"
+license = "MIT OR Apache-2.0"
+kind = "direct"

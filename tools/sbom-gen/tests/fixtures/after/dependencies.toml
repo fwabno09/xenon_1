@@ -1,0 +1,33 @@
+# after-snapshot fixture: dependency manifest, for sbom-gen diff tests.
+# Relative to before/dependencies.toml: quick-xml unchanged; miniz_oxide
+# loses its 0.8.9 transitive row (0.9.1 direct survives); old-crate is
+# dropped entirely; png bumps 0.18.0 -> 0.18.1; tracing is newly added.
+schema = 1
+
+[[dependency]]
+name = "quick-xml"
+version = "0.41.0"
+checksum = "e660451e"
+license = "MIT"
+kind = "direct"
+
+[[dependency]]
+name = "miniz_oxide"
+version = "0.9.1"
+checksum = "b63fbc4a"
+license = "MIT OR Zlib OR Apache-2.0"
+kind = "direct"
+
+[[dependency]]
+name = "png"
+version = "0.18.1"
+checksum = "bbbb"
+license = "MIT OR Apache-2.0"
+kind = "direct"
+
+[[dependency]]
+name = "tracing"
+version = "0.1.44"
+checksum = "63e71662"
+license = "MIT"
+kind = "direct"
