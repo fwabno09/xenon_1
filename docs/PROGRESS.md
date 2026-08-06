@@ -4,6 +4,36 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Ninety-seventh run**: the ninety-sixth run's own 7-cluster wave landed
+  in full — `delete_shape`/`duplicate_shape`, `set_shape_fill`/
+  `set_shape_line`, `reorder_shape_z_order`, `group_shapes`/
+  `ungroup_shapes`, `insert_paragraph`/`delete_paragraph`, `insert_run`/
+  `delete_run`, `set_slide_background`, all `*_and_reserialize`. Every
+  cluster's own logic independently verified correct (ECMA-376
+  conformance, math, red-then-green, real-file rendering) by a dedicated
+  reviewer reading the actual committed diff — **but git attribution is
+  a mess**: with no worktree isolation available in this environment (the
+  session's own root isn't a git repository, so the framework has
+  nothing to branch a worktree from), 7 concurrent agents' own plain
+  `git add <file>` calls each staged the FULL CURRENT CONTENT of
+  `edit.rs`/`emit.rs`/`tests/edit.rs` — including whatever siblings had
+  also written into those same files by that moment. Net effect: 6 of
+  the 7 primitives' real implementations ended up bundled into one
+  commit, `17d2353`, whose own message names only 2 of them
+  (`group_shapes_and_reserialize`/`ungroup_shapes_and_reserialize`) —
+  confirmed independently by every affected cluster's own reviewer via
+  `git show`/`git log -S<symbol>`, not asserted. The code itself is
+  unaffected by this (each reviewer traced their cluster to wherever it
+  actually landed and verified it there), but anyone reading git log
+  alone would misjudge what shipped when. One review pass also caught a
+  **real cross-cluster integration bug**, not a defect in any one
+  cluster's own logic: the fill/line cluster's `scan_sp_pr_fill_and_ln`
+  built a `Ctx{...}` literal that went stale the moment a THIRD,
+  unrelated concurrent feature (SPEC-14's max-shapes ceiling) added two
+  new fields to the shared `Ctx` struct — neither session could have
+  seen the other coming. Fixed and committed (`a29527f`). Full workspace
+  build/test/clippy/fmt reconfirmed clean by me afterward, on the
+  settled tree, once more.
 - **Ninety-sixth run**: `add_shape_and_reserialize` (`crates/xenon-model/
   src/edit.rs`) — the engine's first CREATE write primitive; every prior
   one only mutated something that already existed. Synthesizes a fresh
@@ -4996,6 +5026,116 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-06 ninety-seventh run — the 7-cluster
+## editing-operations wave lands: delete/duplicate shape, fill/line,
+## z-order, group/ungroup, paragraph/run lifecycle, slide background)
+- Direct continuation of the ninety-sixth run's own wave, launched at the
+  user's own explicit, repeated request for continuous, parallel
+  throughput ("using 10 agents at a time add all of the editing
+  operations, once an agent is done... move onto the next one that
+  hasnt been added yet"). All 7 clusters report implemented; this run's
+  own job was verifying that claim was actually true, understanding the
+  genuinely messy git history it produced, and confirming the tree is
+  healthy — not re-implementing anything.
+- **New public write primitives, 12 total** (`crates/xenon-model/src/
+  edit.rs`, all `*_and_reserialize`):
+  - `delete_shape_and_reserialize` / `duplicate_shape_and_reserialize` —
+    reach a `p:sp`/`p:cxnSp`/`p:pic`/`p:grpSp`/`p:graphicFrame` at any
+    depth inside zero or more `p:grpSp`; duplicate is top-level-only in
+    v1 (stated boundary), mints a fresh id via the same
+    `mint_next_cnvpr_id` `add_shape_and_reserialize` already uses.
+  - `set_shape_fill_and_reserialize` / `set_shape_line_and_reserialize`
+    — `p:spPr`'s fill-choice-group and `a:ln`, fresh-vs-replace, same
+    idiom `set_shape_transform_and_reserialize`'s own xfrm handling
+    established; an existing gradient/image/pattern/group fill is
+    correctly refused rather than silently clobbered (v1 only
+    recognizes/replaces `noFill`/`solidFill`).
+  - `reorder_shape_z_order_and_reserialize` — `Forward`/`Backward`/
+    `ToFront`/`ToBack` among one parent's own children (top level or one
+    `p:grpSp`, not across a group boundary). The first primitive that
+    needed to re-emit an existing parent's children in a genuinely
+    *different order* than the source — confirmed against
+    `xenon-xml/src/emit.rs`'s own `emit_children` that ordinal only
+    steers where `UnknownBag` entries anchor, never the `typed` slice's
+    own array order, so a caller-side reorder of that slice is
+    sufficient and correct with no bypass needed.
+  - `group_shapes_and_reserialize` / `ungroup_shapes_and_reserialize` —
+    synthesizes/dissolves a `p:grpSp`, with real `a:chOff`/`a:chExt`
+    transform-composition math (reusing `xenon_layout::affine`'s own
+    `round_emu`/`axis_scale_fx`/`fx_apply_1d` formulas verbatim, not a
+    re-derivation) so a grouped/ungrouped shape's resolved on-screen
+    position is provably unchanged, not just visually eyeballed.
+  - `insert_paragraph_and_reserialize` / `delete_paragraph_and_reserialize`
+    and `insert_run_and_reserialize` / `delete_run_and_reserialize` —
+    the sibling-insertion/removal counterparts to the existing
+    replace-only `set_run_text_and_reserialize`. Deleting a paragraph
+    down to zero is rejected (`CT_TextBody`'s own `a:p` is
+    `minOccurs="1"`); deleting a run down to zero is allowed (`a:r`
+    inside `CT_TextParagraph` is `minOccurs="0"`) — confirmed against
+    the real schema per element, not assumed symmetric.
+  - `set_slide_background_and_reserialize` — the first primitive to
+    touch `p:cSld`'s own direct children (`p:bg`, a sibling of
+    `p:spTree`, not reached through it) rather than reaching in through
+    the shape tree; a pre-existing `p:bgRef` (theme reference) is
+    correctly replaced wholesale by a fresh `p:bgPr`, per `CT_Background`
+    being a choice group, not a sequence.
+- **The git-attribution incident, disclosed plainly rather than
+  smoothed over**: this environment has no way to grant `isolation:
+  'worktree'` (tried first; failed immediately — `Cannot create agent
+  worktree: not in a git repository`, since this session's own root
+  directory is not itself a git repo, only `C:\Code\Xenon` reached via
+  an explicit `cd` is). Relaunched with 7 agents working directly in the
+  shared tree instead, briefed explicitly that siblings were doing the
+  same. Real consequence: plain `git add <file>` stages a file's FULL
+  current content, so whichever agent committed first for a given file
+  swept in whatever its still-uncommitted siblings had already written
+  into that same file. `17d2353` ("group_shapes_and_reserialize +
+  ungroup_shapes_and_reserialize") actually contains 6 of the 7
+  clusters' real implementations — independently confirmed by every
+  affected review agent via `git show`/`git log -S<symbol name>`, not
+  taken on faith. The CODE itself was not corrupted by this (every
+  reviewer found their assigned cluster's logic wherever it actually
+  landed, complete and correct) — only the commit *messages* are
+  misleading about what shipped when. Not rewritten (no history edits;
+  later commits already build on `17d2353` as-is) — recorded here
+  instead so a future reader of `git log` alone isn't misled.
+- **Real bug found and fixed** (not in any one cluster's own logic — a
+  three-way collision none of the three sessions involved could have
+  seen coming): the fill/line cluster's `scan_sp_pr_fill_and_ln`
+  (`crates/xenon-model/src/lift.rs`) built a throwaway `Ctx{...}`
+  literal that was valid when written but went stale the moment a
+  wholly separate, unrelated concurrent feature (SPEC-14's max-shapes
+  ceiling) landed two new fields on the shared `Ctx` struct — a genuine
+  `E0063` compile error at the intersection of two sessions that never
+  touched the same file. Root-caused by comparing against `lift_part`'s
+  own already-correct `Ctx{...}` construction (not guessed), confirmed
+  the two new fields are never read on this call path, fixed with 8
+  lines seeding them at the same zeroed defaults, committed separately
+  (`a29527f`) from a minor pending-`rustfmt` cleanup on unrelated new
+  `p:bg` lift tests (`3d575fb`).
+- **Verification**: every cluster's own reviewer independently re-ran
+  `cargo build/test/clippy/fmt` scoped to `-p xenon-model -p xenon-core`
+  on the tree as they found it (this repo was under very heavy
+  concurrent load throughout — multiple reviewers directly observed and
+  correctly left alone unrelated transient breakages and live merge
+  conflicts from other sessions, all self-resolving) and reported clean
+  every time. I then reconfirmed once more myself, on the fully-settled
+  tree, full `cargo test --workspace` (0 failures), `cargo clippy
+  --workspace --all-targets -- -D warnings` (clean), `cargo fmt --check`
+  (clean).
+- **Not done / explicitly out of scope, named by the clusters' own
+  reviewers, not silently dropped**: `mint_next_cnvpr_id` (shared by
+  every id-minting primitive) only scans typed `ShapeNode` ids, so it is
+  blind to a `p:cNvPr@id` on any unmodeled content sharing that id space
+  (`p:contentPart`, which this crate doesn't type anywhere) — a
+  pre-existing, inherited exposure from `add_shape_and_reserialize`, not
+  new here, and out of any one cluster's own scope to fix. Grouping's
+  own bounding-box computation uses each target's unrotated local
+  extent, not its true rotated visual footprint — causes no rendering
+  defect (the identity remap makes every child paint pixel-identically
+  regardless) but the group's own reported `a:ext` can be smaller than a
+  rotated child's true footprint; undocumented until this entry.
 
 ## Done (this iteration, 2026-08-05 ninety-sixth run — add_shape_and_reserialize,
 ## the engine's first CREATE write primitive)
