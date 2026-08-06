@@ -19,6 +19,14 @@
 #   registry-diff (F7a / DEV-REQ-2) — projections regenerated + byte-diffed
 #   DCO sign-off (DEV-REQ-9)        — tools/check_dco.py, added SPEC-21 slice;
 #                                     see that job's own comment below
+#   PR requirement-id (DEV-REQ-2)   — tools/check_pr_requirement_id.py,
+#                                     added SPEC-21 round-2 slice: the
+#                                     other half of DEV-REQ-2 registry-diff
+#                                     above doesn't cover (a normative diff
+#                                     to crates/*/src/**.rs must have its
+#                                     PR body cite a real XX-REQ-n/XX-INV-n
+#                                     id or an explicit no-normative-change
+#                                     attestation); see that job's comment.
 # Deferred until their subjects exist: feature-matrix (no [features] tables
 # yet, ARCH-REQ-15), cbindgen header golden (no ABI surface yet), grep-lints
 # with red fixtures (lint-fixture ticket), fuzz smoke (W2 fuzz targets).
@@ -31,12 +39,22 @@
 #
 # STATUS: UNVERIFIED on GitHub itself — no CI runner on the dev machine; this
 # file has not executed on GitHub's own runners yet. The `rust` and
-# `registry-freshness` jobs' own commands, and the new `dco-check` job's own
-# `tools/check_dco.py`, are each independently exercised locally (`cargo
-# test --workspace`, the registry generators' byte-diffs, and
-# `tools/test_check_dco.py` respectively — see docs/PROGRESS.md for exact
-# counts) — this file's own YAML/trigger wiring around them is what remains
-# unverified end-to-end. See docs/PROGRESS.md.
+# `registry-freshness` jobs' own commands, and the `dco-check` and
+# `pr-requirement-id` jobs' own `tools/check_dco.py` /
+# `tools/check_pr_requirement_id.py`, are each independently exercised
+# locally (`cargo test --workspace`, the registry generators' byte-diffs,
+# and each script's own `tools/test_*.py` respectively — see
+# docs/PROGRESS.md for exact counts) — this file's own YAML/trigger wiring
+# around them is what remains unverified end-to-end. `pr-requirement-id`
+# specifically has an additional untested seam: `${{
+# github.event.pull_request.body }}` may be null (GitHub allows a PR with
+# no description at all), and this file has never observed what
+# `printf '%s' "$PR_BODY"` does when the env var is unset vs. empty-string
+# on a real Actions runner — locally both produce an empty file, which
+# `check_pr_requirement_id.py` correctly treats as "no citation" (fails
+# the gate on an engine diff, same as any other missing citation), but
+# that specific GitHub Actions env-var-unset-vs-empty behavior is asserted
+# from documentation, not from a run. See docs/PROGRESS.md.
 name: ci
 
 on:
@@ -122,3 +140,42 @@ jobs:
         run: |
           python3 tools/check_dco.py \
             "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+
+  pr-requirement-id:
+    name: PR cites a requirement id or attests no-normative-change (DEV-REQ-2)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: tools/check_pr_requirement_id.py diffs base..head
+          # by SHA, both of which must already be real commit objects.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The PR body is attacker-controlled free text (anyone who can open a
+      # PR controls it). It is written to a file via `env:` indirection,
+      # NEVER interpolated directly into a `run:` script string --- doing
+      # that would let PR body content close a quote and inject arbitrary
+      # shell into this job (a real, documented GitHub Actions pitfall).
+      # base.sha/head.sha below are git commit SHAs from the event payload
+      # (hex, not free text), matching the same interpolation the
+      # `dco-check` job above already does.
+      - name: write PR body to a file (avoids run-script injection from PR-controlled text)
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr_body.txt"
+      # DEV-REQ-2: a diff touching engine-behavior source (crates/*/src/**.rs)
+      # must have its PR body cite a real XX-REQ-n/XX-INV-n id or the
+      # literal no-normative-change attestation (see
+      # .github/PULL_REQUEST_TEMPLATE.md's own Requirement IDs section).
+      # See tools/check_pr_requirement_id.py's own module doc for exactly
+      # what counts as "engine-behavior", and
+      # tools/test_check_pr_requirement_id.py for the sabotage-then-revert-
+      # proven test suite backing this gate.
+      - name: diff touches engine-behavior paths => body must cite a requirement id or attest no-normative-change
+        run: |
+          python3 tools/check_pr_requirement_id.py \
+            "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" \
+            "$RUNNER_TEMP/pr_body.txt"
