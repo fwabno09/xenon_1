@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
-description = "SPEC-13 corpus manifest validator (CO-REQ-8). Oracle-harness tooling: lives outside the engine workspace on purpose (see spec13.tex 'Harness-vs-engine separation') and is NOT a member of the root Cargo workspace, so a clean-room engine build never touches it. Zero third-party dependencies by design -- see docs/decisions/ for this project's dependency-intake requirement, which this crate avoids entirely rather than trigger."
+description = "SPEC-13 corpus manifest validator (CO-REQ-8) + synthetic fixture generator (CO-REQ-9). Oracle-harness tooling: lives outside the engine workspace on purpose (see spec13.tex 'Harness-vs-engine separation') and is NOT a member of the root Cargo workspace, so a clean-room engine build never touches it. Zero third-party dependencies by design -- see docs/decisions/ for this project's dependency-intake requirement, which this crate avoids entirely rather than trigger."
 
 # Deliberately standalone: this crate is NOT listed in the root Cargo.toml
 # workspace `members`, and this table pins it as its own workspace root so
@@ -26,3 +26,7 @@ expect_used = "deny"
 [[bin]]
 name = "xenon-corpus-check"
 path = "src/main.rs"
+
+[[bin]]
+name = "xenon-corpus-gen"
+path = "src/bin/gen.rs"
