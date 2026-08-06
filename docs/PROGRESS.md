@@ -4,6 +4,32 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Ninety-sixth run**: `add_shape_and_reserialize` (`crates/xenon-model/
+  src/edit.rs`) — the engine's first CREATE write primitive; every prior
+  one only mutated something that already existed. Synthesizes a fresh
+  `<p:sp>` (TextBox/Rectangle/Ellipse) from scratch and appends it as a
+  new top-level child of an existing slide's `p:spTree`, minting a
+  collision-safe `cNvPr@id` (recursive scan of every `ShapeNode` variant
+  including nested groups, `max+1`, defaulting to 2 for an empty tree —
+  matching the `id=1`-is-the-root convention) and returning the new
+  shape's own `ObjectId`. `emit_part_with_appended_shape`
+  (`crates/xenon-model/src/emit.rs`) mirrors `emit_edited_part`'s own
+  3-level `p:spTree -> p:cSld -> root` wrap-up, substituting an
+  infallible append for the find-and-mutate search — no `shape_id` to
+  resolve, so no failure mode exists. ECMA-376 `CT_Shape` order
+  (`nvSpPr, spPr, txBody?`) and `CT_ShapeProperties` order (`xfrm`
+  before `prstGeom`) independently verified against the real schema by
+  direct code reading (one of the workflow's own three reviewers died
+  mid-run with a connection error before completing exactly this check,
+  so it did not go unverified — read personally instead of trusted
+  blind). 24 new tests, real-file verification via two corpus fixtures
+  (one already had shapes, one was genuinely empty — proving the id=2
+  mint path end to end). Immediately followed by launching a 7-cluster
+  wave of further write primitives (delete/duplicate shape; shape
+  fill/line; z-order reorder; group/ungroup; paragraph insert/delete;
+  run insert/delete; slide background) at the user's own explicit
+  request for parallel, continuous throughput — see that wave's own
+  entry once it lands.
 - **Ninety-fifth run**: the user's own direct request — "add exporters
   for JPEG and PDF, also add saving for powerpoint keynote and google
   slides" (clarified: means all three input platforms need PNG/JPEG/PDF
@@ -4970,6 +4996,102 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-05 ninety-sixth run — add_shape_and_reserialize,
+## the engine's first CREATE write primitive)
+- User request: "Add all of the editing operations so that i can add
+  slides, title header, shapes, etc." Investigated scope first rather
+  than diving in — every existing write primitive only mutates an
+  EXISTING element; creating new structure from scratch (a shape, a
+  slide) is a genuinely different, unproven capability. Scoped a
+  three-stage plan: (1) add a shape to an existing slide — stays inside
+  the proven one-dirty-part model; (2) add a title as a placeholder-
+  linked shape — builds on (1) plus the already-tested read-side
+  placeholder-matching logic; (3) add a whole new slide — breaks the
+  "exactly one part changes" invariant (needs presentation.xml's
+  sldIdLst, a new relationship, the new part itself, and
+  `[Content_Types].xml` all touched at once; needs new rels/content-
+  types WRITERS, currently 100% read-only). This run landed stage (1).
+- **`add_shape_and_reserialize`** (`crates/xenon-model/src/edit.rs`):
+  `NewShapeSpec { kind: NewShapeKind::{TextBox,Rectangle,Ellipse}, off,
+  ext, text: Option<String>, name: Option<String> }` ->
+  `Result<(Vec<u8>, ObjectId), EditError>`. No `Line` kind — `p:cxnSp`
+  is a structurally different element, out of scope. Three new
+  `EditError` variants (`InvalidShapeExtent`, `InvalidShapeText`,
+  `InvalidShapeName`).
+- **ID minting**, `mint_next_cnvpr_id`: recursively scans every
+  `ShapeNode` variant (`Shape`/`Connector`/`Picture`/`GraphicFrame`'s own
+  `cnvpr_id` field directly, `Group` recursing into its children AND
+  including its own id) for the current max, then `max.saturating_add(1)`
+  — or `2` for a genuinely empty tree, matching the `id=1`-is-the-root
+  convention (verified empirically against all four `corpus/00_smoke/
+  *.pptx` fixtures before writing the doc comment, not assumed). Scoped
+  correctly per-part (ECMA-376 only requires `cNvPr@id` uniqueness
+  within one slide's own tree, not presentation-wide) — confirmed by
+  direct review, not just the implementer's own claim, since one of the
+  workflow's three reviewers (assigned exactly this "schema/render/id-
+  safety" check) died mid-run with a connection error and produced
+  nothing; the gap was closed by reading `synthesize_new_shape_xml` and
+  `mint_next_cnvpr_id` directly against the real ECMA-376 `CT_Shape`/
+  `CT_ShapeNonVisual`/`CT_ShapeProperties`/`CT_TextBody` sequences myself
+  before committing, rather than trusting 2-of-3 review coverage as
+  sufficient for a foundational, first-of-its-kind capability.
+- **`emit_part_with_appended_shape`**/`emit_sp_tree_with_appended_shape`
+  (`crates/xenon-model/src/emit.rs`): the append path's own sibling of
+  `emit_edited_part`/`emit_sp_tree` — every existing top-level shape
+  wrapped verbatim, plus the new shape's bytes pushed as one more
+  `RawTypedChild` with `ordinal: None` at the very end of the `items`
+  slice. Confirmed directly against `xenon-xml/src/emit.rs`'s own
+  `emit_children`: ordinal only affects where UNKNOWN BAG entries anchor
+  — the `typed` slice's own array ORDER (caller-controlled) is what
+  actually determines output order, so pushing last genuinely means
+  emitting last, no special-case bypass needed (unlike the eighty-fourth
+  run's own fresh-`a:xfrm`-ordering bug, which this pattern does not
+  share). Infallible, unlike `emit_edited_part` — appending never needs
+  to "find" an existing target, so there is no `Option`-failure case
+  anywhere in this path.
+- **Schema correctness**, independently verified against the real
+  ECMA-376 sequences (not the implementer's claim alone): `CT_Shape`
+  (`nvSpPr, spPr, txBody?` — `p:style` deliberately absent, a stated v1
+  boundary), `CT_ShapeNonVisual` (`cNvPr, cNvSpPr, nvPr`),
+  `CT_ShapeProperties` (`xfrm` before the geometry choice group, no fill/
+  line choice present at all — legal, both optional), `CT_TextBody`
+  (`bodyPr` required, `p+` required, exactly one `<a:p><a:r><a:t>`
+  satisfies both). `escape_attr_value` (new, `&`/`<`/`>`/`"`) handles the
+  one place this crate ever splices an open, caller-supplied string into
+  an attribute (`p:cNvPr@name`); `text` reuses the existing
+  `xenon_xml::text::escape_text`.
+- **Verification**: 24 new tests (21 synthetic in `xenon-model/tests/
+  edit.rs`, 3 real-file end-to-end in `xenon-core/tests/edit_e2e.rs`,
+  against `corpus/00_smoke/ascii-text.pptx` — already had a shape — and
+  `minimal.pptx` — genuinely empty, proving the id=2 mint path and
+  `prstGeom prst="ellipse"` round-trip through a real render). Red-then-
+  green reproduced independently by a reviewer (disabled the `items.push`
+  append line, got the predicted panic, restored, green again). A second
+  reviewer ran adversarial XML-injection tests directly against the
+  public API (`<script>`/quote/ampersand text and name payloads,
+  NUL/vertical-tab/form-feed/SUB control characters) — all correctly
+  escaped or rejected with the right typed error, package re-opened
+  cleanly afterward via the real read path both times. `cargo build/
+  test/clippy/fmt --workspace` clean.
+- **Immediately followed by**: launching a 7-cluster wave of further
+  write primitives (delete/duplicate shape; shape fill/line; z-order
+  reorder; group/ungroup shapes; paragraph insert/delete; run insert/
+  delete; slide background) at the user's own explicit request for
+  continuous, parallel throughput ("using 10 agents at a time add all of
+  the editing operations"). First attempt used worktree isolation to
+  keep 7 concurrent agents from colliding on `edit.rs`/`emit.rs`
+  directly — failed immediately, this environment's workflow root isn't
+  itself a git repository (`C:\Code\Xenon` is a separate directory
+  reached only via an explicit `cd` in every prompt, not the framework's
+  own notion of "the repo"), so worktree creation has nothing to branch
+  from. Relaunched without isolation, each cluster's own agent working
+  directly in the shared tree with explicit collision-awareness
+  instructions instead (frequent `git status`, small additive diffs,
+  commit promptly) — the same discipline that has held up under heavy
+  unrelated concurrent load all session, now deliberately relied on for
+  planned, not just incidental, concurrency. Results pending as of this
+  entry; see the next run's own entry for outcome.
 
 ## Done (this iteration, 2026-08-05 ninety-fifth run — JPEG encoder + PDF
 ## export landed together; a real dependency-numbering collision and two
