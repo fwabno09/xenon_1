@@ -108,8 +108,13 @@ const ERROR_SCHEMA_VERSION: &str = "0.1";
 /// rolled rather than borrowed — deliberately minimal: this module only
 /// ever needs to escape plain strings into object-literal *values*, never
 /// parse JSON back or escape into a JSON *key* position with special
-/// characters (every key here is a fixed literal).
-fn json_escape_into(s: &str, out: &mut String) {
+/// characters (every key here is a fixed literal). `pub(crate)` (not
+/// private) as of this run: [`crate::model_view`]'s own error-detail
+/// builder (the `"supported"` kind list echoed back on `E_QUERY`, and any
+/// caller-supplied kind string echoed into a message) reuses this exact
+/// escaper rather than a second hand-rolled copy — same crate, same JSON
+/// posture, one escaper.
+pub(crate) fn json_escape_into(s: &str, out: &mut String) {
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -126,7 +131,7 @@ fn json_escape_into(s: &str, out: &mut String) {
 }
 
 /// A JSON string literal (quotes included) for `s`.
-fn json_string(s: &str) -> String {
+pub(crate) fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     json_escape_into(s, &mut out);

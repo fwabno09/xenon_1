@@ -1,16 +1,19 @@
 //! SPEC-07 §"Interfaces (summary; full contracts App. L)" / "Rust surface
 //! listing": the first real slice of the `Engine` facade.
 //!
-//! Only [`Engine::open`] and [`Engine::slide_count`] exist so far — every
-//! other method the spec's "Rust surface listing" section names
-//! (`model_view`, `verify`, `render_png`, `thumbnail_png`,
-//! `compile_timeline`, `apply_transaction`, `last_changeset`,
-//! `reset_mutations`, `serialize`, `cancel_handle`) is still
-//! unimplemented. Handle lifecycle (API-REQ-24: the FFI slot registry,
-//! generations, busy/poisoned/closed states) is out of scope here too —
-//! this `Engine` is a bare Rust value with no interior mutability; the
-//! spec's own text scopes the registry to "handle validation" at the FFI
-//! boundary, not to this crate.
+//! [`Engine::open`], [`Engine::slide_count`], and (this run, round 2)
+//! [`Engine::model_view`] exist so far — `model_view` only answers the
+//! `"meta"` query kind for now (API-REQ-4/5's other five named kinds
+//! parse but return a documented "recognized, not yet implemented"
+//! `E_QUERY`; see `crate::model_view`'s own module doc comment). Every
+//! other method the spec's "Rust surface listing" section names (`verify`,
+//! `render_png`, `thumbnail_png`, `compile_timeline`, `apply_transaction`,
+//! `last_changeset`, `reset_mutations`, `serialize`, `cancel_handle`) is
+//! still unimplemented. Handle lifecycle (API-REQ-24: the FFI slot
+//! registry, generations, busy/poisoned/closed states) is out of scope
+//! here too — this `Engine` is a bare Rust value with no interior
+//! mutability; the spec's own text scopes the registry to "handle
+//! validation" at the FFI boundary, not to this crate.
 //!
 //! **Why this lives in `xenon-core` and not `xenon-ffi`**, despite
 //! `xenon-ffi`'s own stub doc comment describing itself as owning "the
@@ -186,6 +189,59 @@ impl Engine {
             .map_or_else(|| slide_part_names(&self.package).len(), |v| v.len());
         u32::try_from(count).unwrap_or(u32::MAX)
     }
+
+    /// API-REQ-4/5's `model_view`: this run answers exactly one of the six
+    /// named query kinds, the read-only `"meta"` kind ("versions, slide
+    /// size"). `query_json`'s grammar and the other five kinds' handling
+    /// (parsed but reported as recognized-not-yet-implemented, vs. a truly
+    /// unknown kind string) both live in [`crate::model_view`] — see that
+    /// module's own doc comment for the full reasoning. `&mut self` matches
+    /// the Rust surface listing's signature exactly even though this
+    /// slice's `"meta"` handler does not itself need mutable access (no
+    /// lazy layout is triggered by a slide-count/slide-size read) — a
+    /// future kind that does trigger layout (`shape`/`text`) can land
+    /// without a signature break.
+    ///
+    /// # Errors
+    /// `E_QUERY` when `query_json` fails to parse, names no `"kind"`
+    /// field, names a kind outside API-REQ-4/5's six-kind grammar, or names
+    /// a real kind this slice does not yet answer.
+    pub fn model_view(&mut self, query_json: &str) -> Result<String, XnError> {
+        let kind = crate::model_view::parse_query_kind(query_json)?;
+        match kind.as_str() {
+            "meta" => Ok(self.model_view_meta()),
+            other if crate::model_view::SUPPORTED_KINDS.contains(&other) => {
+                Err(crate::model_view::not_yet_implemented_error(other))
+            }
+            other => Err(crate::model_view::unknown_kind_error(other)),
+        }
+    }
+
+    /// The `"meta"` query kind's response body: `modelview_version` (every
+    /// `model_view` response carries one, API-REQ-4/5), the kind echoed
+    /// back, the real slide count ([`Engine::slide_count`] — not
+    /// re-derived, so the two can never silently disagree), and the real
+    /// slide size in EMU (`crate::presentation::slide_size_emu`, falling
+    /// back to the same App K 16:9 default `crate::render`'s own render
+    /// paths already fall back to when `p:sldSz` is absent/unparseable —
+    /// see [`crate::presentation::DEFAULT_SLIDE_W_EMU`]'s doc comment).
+    /// Field order and shape are pinned exactly by this module's own tests
+    /// (no JSON library exists in this workspace to guarantee a stable key
+    /// order for us, so the guarantee has to be a test, same posture
+    /// `crate::error::XnError::record`'s own field-order test already
+    /// established).
+    fn model_view_meta(&self) -> String {
+        let xml_limits = XmlLimits::default();
+        let (cx, cy) = crate::presentation::slide_size_emu(&self.package, &xml_limits).unwrap_or((
+            crate::presentation::DEFAULT_SLIDE_W_EMU,
+            crate::presentation::DEFAULT_SLIDE_H_EMU,
+        ));
+        let slide_count = self.slide_count();
+        format!(
+            "{{\"modelview_version\":\"0.1\",\"kind\":\"meta\",\"slide_count\":{slide_count},\
+             \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}}}}"
+        )
+    }
 }
 
 #[cfg(test)]
@@ -313,5 +369,117 @@ mod tests {
         let err = Engine::open(&blobs, "{}").expect_err("garbage bytes must be rejected");
         assert_eq!(err.code(), 2);
         assert_eq!(err.name(), "E_NOT_OPC");
+    }
+
+    fn open_real_fixture(name: &str) -> Engine {
+        let bytes = fs::read(corpus_path(name)).expect("read fixture");
+        // `bytes` must outlive the `Blob` used to build the `Engine`, but
+        // `Engine::open` copies everything it needs out of the package
+        // during `Package::open`, so a short-lived local `Vec` is fine.
+        let blobs = [Blob {
+            name: "document",
+            bytes: &bytes,
+        }];
+        Engine::open(&blobs, "{}").expect("open real fixture")
+    }
+
+    /// Real end-to-end proof of `model_view`'s `"meta"` query kind
+    /// (API-REQ-4/5): exact JSON shape/field order/values against a real
+    /// three-slide `.pptx`, the same fixture whose `p:sldSz` is
+    /// independently confirmed (this run) to be `cx=12192000,cy=6858000`.
+    /// An exact string match, not a `.contains` check, so field order is
+    /// pinned too (this module's own doc comment names the same posture
+    /// `crate::error`'s `record()` tests already use).
+    #[test]
+    fn model_view_meta_reports_exact_json_for_three_slide_fixture() {
+        let mut engine = open_real_fixture("three-slides.pptx");
+        let json = engine
+            .model_view(r#"{"kind":"meta"}"#)
+            .expect("meta query must succeed");
+        assert_eq!(
+            json,
+            r#"{"modelview_version":"0.1","kind":"meta","slide_count":3,"slide_size_emu":{"cx":12192000,"cy":6858000}}"#
+        );
+    }
+
+    /// Same real-file proof on a second, differently-sized-count fixture
+    /// (1 slide, not 3) — guards against `slide_count` inside the `"meta"`
+    /// response being a copy-pasted constant rather than a genuine call
+    /// through `Engine::slide_count`.
+    #[test]
+    fn model_view_meta_reports_exact_json_for_one_slide_fixture() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let json = engine
+            .model_view(r#"{"kind":"meta"}"#)
+            .expect("meta query must succeed");
+        assert_eq!(
+            json,
+            r#"{"modelview_version":"0.1","kind":"meta","slide_count":1,"slide_size_emu":{"cx":12192000,"cy":6858000}}"#
+        );
+    }
+
+    /// Forward-compatible envelope: extra caller fields alongside `"kind"`
+    /// (API-REQ-28's "Unknown JSON option fields are ignored") must not
+    /// change the `"meta"` response at all.
+    #[test]
+    fn model_view_meta_ignores_unrelated_envelope_fields() {
+        let mut engine = open_real_fixture("minimal.pptx");
+        let json = engine
+            .model_view(r#"{"kind":"meta","future_option":{"nested":[1,2,3]}}"#)
+            .expect("meta query with extra fields must still succeed");
+        assert!(json.starts_with(r#"{"modelview_version":"0.1","kind":"meta""#));
+        assert!(json.contains("\"slide_count\":1"));
+    }
+
+    /// A kind string outside API-REQ-4/5's six-kind grammar entirely is
+    /// `E_QUERY` with the supported list named in the detail.
+    #[test]
+    fn model_view_rejects_an_unknown_kind() {
+        let mut engine = open_real_fixture("minimal.pptx");
+        let err = engine
+            .model_view(r#"{"kind":"bogus"}"#)
+            .expect_err("an unrecognized kind must be rejected");
+        assert_eq!(err.code(), 11);
+        assert_eq!(err.name(), "E_QUERY");
+        assert!(err.record().contains("\"supported\":[\"document\""));
+    }
+
+    /// A kind string that *is* one of the six named in the spec, but that
+    /// this Engine slice does not yet answer, is still `E_QUERY` (the
+    /// catalog has no separate "not implemented" code) but with a message
+    /// distinguishable from the truly-unknown case.
+    #[test]
+    fn model_view_reports_a_recognized_but_unimplemented_kind_distinctly() {
+        let mut engine = open_real_fixture("minimal.pptx");
+        let err = engine
+            .model_view(r#"{"kind":"slide"}"#)
+            .expect_err("an unimplemented kind must still fail, honestly");
+        assert_eq!(err.code(), 11);
+        assert_eq!(err.name(), "E_QUERY");
+        assert!(err.message().contains("not yet implemented"));
+    }
+
+    /// Malformed `query_json` (not valid JSON at all) must not panic —
+    /// real call through `Engine::model_view`, not just the parser's own
+    /// unit tests in `crate::model_view`.
+    #[test]
+    fn model_view_rejects_malformed_query_json_without_panicking() {
+        let mut engine = open_real_fixture("minimal.pptx");
+        let err = engine
+            .model_view("not json at all")
+            .expect_err("malformed query_json must be rejected");
+        assert_eq!(err.code(), 11);
+        assert_eq!(err.name(), "E_QUERY");
+    }
+
+    /// Missing `"kind"` field entirely.
+    #[test]
+    fn model_view_rejects_a_query_object_with_no_kind_field() {
+        let mut engine = open_real_fixture("minimal.pptx");
+        let err = engine
+            .model_view(r#"{"index":0}"#)
+            .expect_err("a query with no kind field must be rejected");
+        assert_eq!(err.code(), 11);
+        assert_eq!(err.name(), "E_QUERY");
     }
 }

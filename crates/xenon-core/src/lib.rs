@@ -26,12 +26,23 @@
 //! wasm`/`xenon-cli` may only depend on this crate, never on `xenon-
 //! model`/`xenon-opc` directly, so the real `Engine` has to live here
 //! (module M6's "one core"), not in any binding crate.
+//!
+//! **Second slice (this run, round 2)**: [`model_view`] gives
+//! `Engine::model_view` its first real query kind, `"meta"` (API-REQ-4/5)
+//! — a hand-rolled JSON query parser (still no `serde_json` in this
+//! workspace) plus a hand-rolled JSON response, following the exact same
+//! no-dependency posture [`error`]'s own record-building already
+//! established. See [`model_view`]'s module doc comment for the parser's
+//! scope and for why the other five named query kinds (`document`,
+//! `slide`, `shape`, `text`, `diagnostics`, `fonts`) parse but are not yet
+//! answered.
 #![forbid(unsafe_code)]
 
 pub mod engine;
 pub mod error;
 pub mod fonts;
 pub mod image;
+pub(crate) mod model_view;
 pub mod obs;
 pub mod open;
 pub mod pdf;
