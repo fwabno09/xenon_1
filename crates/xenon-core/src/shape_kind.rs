@@ -1,15 +1,17 @@
 //! App K B.9's 187-preset table, this slice's still-tiny opening corner:
 //! which `p:spPr/a:prstGeom@prst` a shape declares, mapped to the
 //! [`xenon_raster::scene::PathKind`] the raster backend can actually
-//! paint distinctly (currently five preset names — see that type's own
-//! doc comment for the full scope statement and, in particular, why
-//! `flowChartConnector`/`flowChartDecision` map onto the identical
-//! `Ellipse`/`Diamond` geometry `ellipse`/`diamond` already use rather
-//! than getting their own `PathKind` variants: ECMA-376 defines those
-//! two flowchart presets as literally the same path). Everything else
-//! (`custGeom`, any of the other 180 presets, or no `prstGeom` at all)
-//! resolves to `PathKind::Rect` — the bounding box, an honest under-
-//! approximation, never a fabricated outline.
+//! paint distinctly (currently nine distinct geometries, thirteen
+//! recognized `@prst` strings once aliases are counted — see that type's
+//! own doc comment for the full scope statement and, in particular, why
+//! `flowChartConnector`/`flowChartOr`/`flowChartSummingJunction` map onto
+//! the identical `Ellipse` geometry, and `flowChartDecision` onto
+//! `Diamond`, rather than getting their own `PathKind` variants each:
+//! ECMA-376 defines each of those flowchart presets' own *filled* region
+//! as literally the same path `ellipse`/`diamond` already use).
+//! Everything else (`custGeom`, any of the other ~174 presets, or no
+//! `prstGeom` at all) resolves to `PathKind::Rect` — the bounding box, an
+//! honest under-approximation, never a fabricated outline.
 //!
 //! Same posture as [`crate::theme`]: `a:prstGeom` is not in
 //! `xenon-model`'s P0 typed subset (it stays in `p:spPr`'s
@@ -38,13 +40,36 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
     let prst = extract_own_attr(text, 0, "prst")?;
     Some(match prst.as_str() {
         // `flowChartConnector`'s own ECMA-376 preset-geometry definition
-        // is the identical inscribed-circle path as `ellipse`.
-        "ellipse" | "flowChartConnector" => PathKind::Ellipse,
+        // is the identical inscribed-circle path as `ellipse`. Verified
+        // this round (against a real `presetShapeDefinitions.xml` copy,
+        // see `xenon_raster::scene`'s own module doc comment for the
+        // exact provenance note): `flowChartOr`/`flowChartSummingJunction`
+        // both fill the *identical* inscribed-ellipse path too — each is
+        // three sub-paths (the fill, `stroke="false"`; an internal `+`/
+        // `x` decoration, `fill="none"`; and a stroke-only outline
+        // repeat) and the fill sub-path is four `arcTo`s summing a full
+        // circle, byte-for-byte the same guide-free arc geometry
+        // `ellipse` itself uses — so the alias is exact for the filled
+        // region; only the internal decoration line is honestly omitted
+        // (this crate paints no internal flowchart glyphs, the same
+        // scope this module's own doc comment already states for
+        // `flowChartPredefinedProcess`'s internal bars).
+        "ellipse" | "flowChartConnector" | "flowChartOr" | "flowChartSummingJunction" => {
+            PathKind::Ellipse
+        }
         // `flowChartDecision`'s own definition is the identical
         // edge-midpoint rhombus path as `diamond`.
         "diamond" | "flowChartDecision" => PathKind::Diamond,
         "rtTriangle" => PathKind::RightTriangle,
         "triangle" => PathKind::Triangle,
+        // Four more no-`avLst` flowchart presets, each its own distinct
+        // fixed polygon (verified this round — see
+        // `xenon_raster::scene::PathKind`'s own doc comment for each
+        // one's exact source vertices and provenance).
+        "flowChartInputOutput" => PathKind::FlowChartInputOutput,
+        "flowChartManualOperation" => PathKind::FlowChartManualOperation,
+        "flowChartPreparation" => PathKind::FlowChartPreparation,
+        "flowChartManualInput" => PathKind::FlowChartManualInput,
         _ => PathKind::Rect,
     })
 }
@@ -217,6 +242,55 @@ mod tests {
         assert_eq!(prst_geom_kind(&connector), Some(PathKind::Ellipse));
         let decision = bag_with(br#"<a:prstGeom prst="flowChartDecision"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&decision), Some(PathKind::Diamond));
+    }
+
+    /// Round-2 addition: `flowChartOr`/`flowChartSummingJunction` are two
+    /// *more* flowchart presets whose own filled region is the identical
+    /// inscribed-ellipse arc geometry `ellipse`/`flowChartConnector`
+    /// already paint (verified against a real `presetShapeDefinitions.xml`
+    /// copy this round — see this module's own doc comment on the
+    /// `match` arm itself for the exact provenance).
+    #[test]
+    fn prst_geom_kind_reads_the_second_pair_of_ellipse_synonyms() {
+        let or_bag = bag_with(br#"<a:prstGeom prst="flowChartOr"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&or_bag), Some(PathKind::Ellipse));
+        let summing_junction =
+            bag_with(br#"<a:prstGeom prst="flowChartSummingJunction"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&summing_junction), Some(PathKind::Ellipse));
+    }
+
+    /// Round-2 addition: four more no-`avLst` flowchart presets, each its
+    /// own distinct fixed polygon (see `xenon_raster::scene::PathKind`'s
+    /// own doc comment for each one's verified source vertices) — this
+    /// pins each preset name to its *own specific* `PathKind`, not just
+    /// "some non-`Rect` kind", so a bug that collapsed all four onto one
+    /// variant (or mixed up which name maps to which) would fail here.
+    #[test]
+    fn prst_geom_kind_reads_each_new_flow_chart_polygon_to_its_own_distinct_kind() {
+        let input_output =
+            bag_with(br#"<a:prstGeom prst="flowChartInputOutput"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&input_output),
+            Some(PathKind::FlowChartInputOutput)
+        );
+        let manual_operation =
+            bag_with(br#"<a:prstGeom prst="flowChartManualOperation"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&manual_operation),
+            Some(PathKind::FlowChartManualOperation)
+        );
+        let preparation =
+            bag_with(br#"<a:prstGeom prst="flowChartPreparation"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&preparation),
+            Some(PathKind::FlowChartPreparation)
+        );
+        let manual_input =
+            bag_with(br#"<a:prstGeom prst="flowChartManualInput"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&manual_input),
+            Some(PathKind::FlowChartManualInput)
+        );
     }
 
     #[test]
