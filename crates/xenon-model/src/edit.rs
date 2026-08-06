@@ -6477,6 +6477,24 @@ const EMPTY_RELS_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalon
 /// entirely -- a collision with a non-conventional existing id spelled
 /// some other way is structurally impossible, since this scan's own
 /// lexical match is exact).
+///
+/// `saturating_add`, not a bare `+1` -- REL-REQ-5 (never panic on
+/// adversarial/malformed input), the identical defensive posture this
+/// module's own [`mint_next_slide_number`]/[`max_sldid`]/
+/// [`max_numeric_rid`]'s own call site already take for the structurally
+/// identical "mint the next N" computation one cluster over. Reachable: an
+/// adversarially-crafted (never PowerPoint-authored, but not OPC-illegal --
+/// `Id` is only constrained to be a unique `xsd:ID` token) `.rels` row with
+/// `Id="rId18446744073709551615"` (`u64::MAX`) previously panicked this
+/// function with "attempt to add with overflow" on any debug/
+/// overflow-checks build, confirmed via a throwaway repro against the real
+/// public entry point before writing this fix, not assumed. Saturating
+/// instead means that one specific, already-pathological input (`max_seen
+/// == u64::MAX` exactly) mints a NON-fresh id equal to the existing one --
+/// a real but honestly-inferior-to-panicking fallback, and one call so
+/// far outside any real authored file's reach (a 20-ASCII-digit relationship
+/// id) that this crate's read side would need its own dedicated ceiling to
+/// ever improve on, out of scope for this fix.
 fn mint_fresh_relationship_id(rows: &[rels::RawRel]) -> String {
     let max_seen = rows
         .iter()
@@ -6485,7 +6503,7 @@ fn mint_fresh_relationship_id(rows: &[rels::RawRel]) -> String {
         .filter_map(|digits| digits.parse::<u64>().ok())
         .max()
         .unwrap_or(0);
-    format!("rId{}", max_seen + 1)
+    format!("rId{}", max_seen.saturating_add(1))
 }
 
 /// Reassemble a whole `.pptx` ZIP with the given parts replaced OR (when

@@ -8801,3 +8801,47 @@ fn set_run_hyperlink_and_reserialize_errors_on_unknown_shape_id() {
     .expect_err("an unknown shape id must be a clean error, not a panic");
     assert!(matches!(err, EditError::ShapeNotFound { .. }));
 }
+
+/// Regression: `mint_fresh_relationship_id` (private to `xenon_model::edit`,
+/// exercised here only through this public entry point) must degrade
+/// cleanly rather than panic (REL-REQ-5 -- "never panic on adversarial/
+/// malformed input"), the identical discipline this module's own
+/// `mint_next_slide_number`/`max_sldid`/`max_numeric_rid`'s own call site
+/// already apply via `saturating_add` for the structurally identical
+/// "mint the next N" computation one cluster over. Exercised against a
+/// `.rels` file whose existing `Relationship@Id` is already `"rId" +
+/// u64::MAX` -- an adversarially-crafted (never PowerPoint-authored) row,
+/// but a legal `xsd:ID` token OPC does not forbid. Before this fix,
+/// `max_seen + 1` overflowed and panicked ("attempt to add with overflow")
+/// on any debug/overflow-checks build instead of returning a typed
+/// `Result` -- confirmed via a throwaway repro against this exact public
+/// entry point before the fix landed, not assumed.
+#[test]
+fn set_run_hyperlink_and_reserialize_does_not_panic_when_existing_rid_is_u64_max() {
+    let rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  \
+         <Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com/x\" TargetMode=\"External\"/>\n\
+         </Relationships>",
+        u64::MAX
+    );
+    let original = build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_HLINK_XML),
+        ("ppt/slides/_rels/slide1.xml.rels", rels.as_bytes()),
+    ]);
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3); // "Plain", bare rPr, no hlink yet
+
+    // The only bug under test is an unwinding panic; either a clean Ok or
+    // a clean Err is an acceptable outcome for this pathological input.
+    let _ = set_run_hyperlink_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        0,
+        0,
+        Some("https://example.com/plain".to_string()),
+    );
+}
