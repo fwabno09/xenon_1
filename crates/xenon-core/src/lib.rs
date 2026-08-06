@@ -32,6 +32,7 @@ pub mod engine;
 pub mod error;
 pub mod fonts;
 pub mod image;
+pub mod inspect;
 pub mod obs;
 pub mod open;
 pub mod pdf;
