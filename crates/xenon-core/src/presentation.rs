@@ -507,9 +507,28 @@ pub fn notes_master_part(package: &Package, limits: &XmlLimits) -> Option<String
 // model yet" scope language this continues). Deliberately narrow: each
 // entity below is exactly an [`ObjectId`] plus the part name
 // `slide_order`/`master_order`/`notes_master_part` already resolve —
-// nothing else. No shapes, no notes link, no `theme_by_master` map, no
-// full DM-A2 validation wired to these types. Those remain the still-open,
-// larger remainder of this same ticket.
+// nothing else. No shapes, no notes link, no full DM-A2 validation wired
+// to these types. Those remain the still-open, larger remainder of this
+// same ticket.
+//
+// **Round 2 adds [`Theme`] and wires [`typed_theme_by_master`]** (the
+// `theme_by_master` gap this section's own doc comment used to name —
+// confirmed absent by grepping the whole workspace for `theme_by_master`
+// before starting: the one hit outside this run's own diff is
+// `xenon_model::tree`'s own doc comment naming it as future work, not a
+// definition). SPEC-01's "Core model types" pseudocode sketches
+// `theme_by_master: Map<MasterId, ThemeId>` as an `indexmap`; this crate
+// has no `indexmap` dependency (an unapproved intake per `docs/PROGRESS.md`'s
+// own "each need their own intake round" note) and doesn't need one —
+// `Vec<(SlideMaster, Option<Theme>)>` in master document order already
+// satisfies DM-REQ-14's actual requirement ("must be `Vec` or an ordered
+// map keyed by `ObjectId` byte order"; a `Vec` trivially qualifies) without
+// a new third-party dependency. `Theme` follows the identical narrow shape
+// `SlideLayout`/`SlideMaster`/`NotesMaster` already established (`id` +
+// `part_name`, nothing else), resolved via the same [`find_rel_edge`]
+// recipe as [`typed_layout_ref_for_slide`], applied to each master's own
+// `p:theme` relationship edge instead of a slide's `p:sldLayout` edge — see
+// [`typed_theme_for_master`]/[`typed_theme_by_master`] below.
 //
 // **This run adds [`SlideLayout`] and wires [`Slide::layout_ref`]** (the
 // exact two items this section's own doc comment used to name first in
@@ -578,7 +597,11 @@ pub struct Slide {
 /// object-graph entities" gap `docs/PROGRESS.md`'s own Next list has named
 /// since early in this project — see this module's own doc comment for the
 /// full account). Deliberately narrow: id + the part name [`master_order`]
-/// already resolves, nothing else — no shapes, no `theme_by_master` link.
+/// already resolves, nothing else — no shapes. Its own resolved [`Theme`]
+/// (SPEC-01 `theme_by_master`) is looked up separately by
+/// [`typed_theme_by_master`] rather than stored inline on this struct, to
+/// keep [`typed_master_order`] (used wherever only the master identity is
+/// needed) from paying for a rel-graph lookup its callers may not want.
 /// Those remain the still-open, larger part of this same ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlideMaster {
@@ -674,6 +697,99 @@ pub fn typed_master_order(package: &Package, limits: &XmlLimits) -> Option<Vec<S
             .map(|part_name| SlideMaster {
                 id: ObjectId::derive_part(&part_name),
                 part_name,
+            })
+            .collect(),
+    )
+}
+
+// ---------------------------------------------------------------- theme_by_master
+
+/// Relationship-type URI suffix IO-A1's edges use to find a slide master's
+/// own theme part — same "shared literal, duplicated per call site rather
+/// than threading a new shared-utility module through" posture
+/// [`SLIDE_LAYOUT_REL_SUFFIX`]/[`SLIDE_MASTER_REL_SUFFIX`]'s own doc comment
+/// already states.
+const THEME_REL_SUFFIX: &str = "/theme";
+
+/// A slide master's own resolved theme entity (SPEC-01
+/// `Presentation.theme_by_master: Map<MasterId, ThemeId>`, this run's new
+/// type — see the section-level doc comment above for why no `Theme` type
+/// existed anywhere in this codebase before this run, confirmed by
+/// grepping every crate for `struct Theme` before starting: zero hits).
+/// Deliberately narrow, the identical shape [`SlideLayout`]/[`SlideMaster`]/
+/// [`NotesMaster`] already established: id + the part name a master's own
+/// `p:theme` relationship edge resolves to, nothing else — no color scheme,
+/// no font scheme (`xenon_core::theme::read_color_scheme` already owns
+/// resolving a theme part's *contents*; this type only carries which theme
+/// part a master points at, the identity-resolution half `theme_by_master`
+/// actually asks for).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Theme {
+    pub id: ObjectId,
+    pub part_name: String,
+}
+
+/// Resolve `master_part_name`'s own `p:theme` relationship edge to a typed
+/// [`Theme`] — the real resolution step behind [`typed_theme_by_master`].
+/// Reuses [`find_rel_edge`] (already shared by [`typed_layout_ref_for_slide`]
+/// and [`validate_slide_layout_master_refs`]) rather than re-walking the rel
+/// graph a fourth way; `None` when the master has no `p:theme`-typed edge at
+/// all, or the edge exists but its target does not resolve
+/// (dangling/self-loop/external) — every real ECMA-authored slide master
+/// carries exactly one required `p:theme` edge, so a `None` here signals a
+/// malformed or synthetic file, not a normal absence.
+fn typed_theme_for_master(package: &Package, master_part_name: &str) -> Option<Theme> {
+    let edge = find_rel_edge(package, master_part_name, THEME_REL_SUFFIX)?;
+    let target = edge.navigable_target()?;
+    Some(Theme {
+        id: ObjectId::derive_part(target),
+        part_name: target.to_string(),
+    })
+}
+
+/// SPEC-01 `Presentation.theme_by_master`: every resolved [`SlideMaster`]
+/// paired with its own resolved [`Theme`] (or `None` when that master's own
+/// `p:theme` edge doesn't resolve — see [`typed_theme_for_master`]'s own
+/// doc comment), in the same master document order [`typed_master_order`]
+/// already returns.
+///
+/// **A `Vec`, not an `indexmap`-backed map**: SPEC-01's own "Core model
+/// types" pseudocode sketches this field as `Map<MasterId, ThemeId> //
+/// deterministic map (indexmap)`, but `indexmap` is not a dependency this
+/// workspace has intake-approved yet (see `docs/decisions/dep-intake-*.md`
+/// — no entry names it), and DM-REQ-14's own normative text only requires
+/// "`Vec` or an ordered map keyed by `ObjectId` byte order" for any
+/// output-affecting container — a `Vec` in the masters' own document order
+/// satisfies that without a new third-party dependency. A caller that wants
+/// "theme for master X" does an `O(n)` scan (masters number in the low
+/// single digits in every real deck this project has scanned; see
+/// [`master_order`]'s own doc comment), the same complexity trade-off
+/// [`slide_order`]'s callers already accept for "part for slide N" lookups.
+///
+/// Each master's own theme edge is resolved **independently, per master**
+/// (`typed_theme_for_master(package, &master.part_name)`), not copied from
+/// one master onto the rest — a real, plausible bug class for a `.map()`
+/// over a shared `package` (the exact same class [`typed_slide_order`]'s
+/// own doc comment already names for `layout_ref`); this run's own
+/// sabotage-then-revert test in this module's `#[cfg(test)]` proves exactly
+/// that: hard-coding every master's theme to the *first* master's own
+/// resolved theme makes the multi-master/multi-theme test below fail for
+/// the documented reason.
+///
+/// Returns `None` under the same conditions [`typed_master_order`] does:
+/// the officeDocument part/rels can't be resolved, or `p:sldMasterIdLst` is
+/// structurally absent.
+#[must_use]
+pub fn typed_theme_by_master(
+    package: &Package,
+    limits: &XmlLimits,
+) -> Option<Vec<(SlideMaster, Option<Theme>)>> {
+    Some(
+        typed_master_order(package, limits)?
+            .into_iter()
+            .map(|master| {
+                let theme = typed_theme_for_master(package, &master.part_name);
+                (master, theme)
             })
             .collect(),
     )
@@ -978,6 +1094,198 @@ mod tests {
             assert_eq!(&master.part_name, part_name);
             assert_eq!(master.id, ObjectId::derive_part(part_name));
         }
+    }
+
+    // --------------------------------------------------------- theme_by_master
+
+    /// Real found files: every `corpus/00_smoke` fixture's own single
+    /// `slideMaster1.xml` carries a real, resolving `p:theme` edge to
+    /// `theme1.xml` (confirmed by inspecting each fixture's own
+    /// `ppt/slideMasters/_rels/slideMaster1.xml.rels` before writing this
+    /// test — all four author exactly that edge). Two independent real
+    /// fixtures, the same "don't trust a single fixture's own numbering"
+    /// discipline this file's other real-fixture test pairs already
+    /// follow.
+    #[test]
+    fn typed_theme_by_master_resolves_real_theme_on_three_slides_and_minimal_fixtures() {
+        for fixture in ["three-slides.pptx", "minimal.pptx"] {
+            let bytes = fs::read(corpus_path(fixture)).expect("read fixture");
+            let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+                .expect("package opens");
+            let limits = XmlLimits::default();
+
+            let pairs = typed_theme_by_master(&package, &limits).expect("sldMasterIdLst resolves");
+            assert_eq!(pairs.len(), 1, "{fixture} has exactly one slide master");
+            let (master, theme) = &pairs[0];
+            assert!(
+                master.part_name.ends_with("slideMaster1.xml"),
+                "{fixture}: master.part_name = {}",
+                master.part_name
+            );
+            let theme = theme
+                .as_ref()
+                .unwrap_or_else(|| panic!("{fixture}: master's own theme edge must resolve"));
+            assert!(
+                theme.part_name.ends_with("theme1.xml"),
+                "{fixture}: theme.part_name = {}",
+                theme.part_name
+            );
+            assert!(
+                package.part(&theme.part_name).is_some(),
+                "{fixture}: resolved theme part {} must actually exist in the package",
+                theme.part_name
+            );
+            assert_eq!(
+                theme.id,
+                ObjectId::derive_part(&theme.part_name),
+                "{fixture}: Theme.id must be exactly ObjectId::derive_part(part_name)"
+            );
+        }
+    }
+
+    const BARE_THEME_XML: &[u8] =
+        br#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t"/>"#;
+
+    /// slideMaster1's own clean, fully-resolving `theme` edge.
+    const MASTER1_RELS_THEME1: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+
+    /// slideMaster2's own clean, fully-resolving `theme` edge, pointing at
+    /// a **different** theme part than [`MASTER1_RELS_THEME1`].
+    const MASTER2_RELS_THEME2: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme2.xml"/>
+</Relationships>"#;
+
+    /// slideMaster3: rels part present, but with no `theme`-typed
+    /// relationship at all.
+    const MASTER3_RELS_NO_THEME: &[u8] =
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+
+    /// slideMaster4's own `theme` edge, dangling (never a package member).
+    const MASTER4_RELS_DANGLING_THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/themeMissing.xml"/>
+</Relationships>"#;
+
+    const PRESENTATION_XML_4_MASTERS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldMasterIdLst>
+    <p:sldMasterId id="2147483648" r:id="rId2"/>
+    <p:sldMasterId id="2147483649" r:id="rId3"/>
+    <p:sldMasterId id="2147483650" r:id="rId4"/>
+    <p:sldMasterId id="2147483651" r:id="rId5"/>
+  </p:sldMasterIdLst>
+  <p:sldSz cx="12192000" cy="6858000"/>
+</p:presentation>"#;
+
+    const PRESENTATION_RELS_4_MASTERS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster2.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster3.xml"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster4.xml"/>
+</Relationships>"#;
+
+    /// Four masters in one synthetic package, each exercising a distinct
+    /// `theme_by_master` anomaly shape (mirroring
+    /// `validate_slide_layout_master_refs_reports_all_four_anomaly_shapes`'s
+    /// own "one package, every case, independently attributable" style):
+    /// master1 -> theme1 (clean); master2 -> theme2 (clean, *different*
+    /// target than master1's own); master3 has no theme edge at all;
+    /// master4's own theme edge is dangling.
+    #[test]
+    fn typed_theme_by_master_resolves_order_structure_and_anomaly_shapes() {
+        let zip = build_zip(&[
+            ("[Content_Types].xml", CT_XML),
+            ("_rels/.rels", PKG_RELS),
+            ("ppt/presentation.xml", PRESENTATION_XML_4_MASTERS),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                PRESENTATION_RELS_4_MASTERS,
+            ),
+            ("ppt/slideMasters/slideMaster1.xml", BARE_MASTER_XML),
+            (
+                "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+                MASTER1_RELS_THEME1,
+            ),
+            ("ppt/slideMasters/slideMaster2.xml", BARE_MASTER_XML),
+            (
+                "ppt/slideMasters/_rels/slideMaster2.xml.rels",
+                MASTER2_RELS_THEME2,
+            ),
+            ("ppt/slideMasters/slideMaster3.xml", BARE_MASTER_XML),
+            (
+                "ppt/slideMasters/_rels/slideMaster3.xml.rels",
+                MASTER3_RELS_NO_THEME,
+            ),
+            ("ppt/slideMasters/slideMaster4.xml", BARE_MASTER_XML),
+            (
+                "ppt/slideMasters/_rels/slideMaster4.xml.rels",
+                MASTER4_RELS_DANGLING_THEME,
+            ),
+            ("ppt/theme/theme1.xml", BARE_THEME_XML),
+            ("ppt/theme/theme2.xml", BARE_THEME_XML),
+        ]);
+        let package = Package::open(&zip, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let limits = XmlLimits::default();
+
+        let pairs = typed_theme_by_master(&package, &limits).expect("sldMasterIdLst resolves");
+        assert_eq!(pairs.len(), 4, "all four masters must appear, none dropped");
+
+        // ---- order/structure: entries come back in document order, not
+        // some incidental (e.g. hash) order.
+        assert!(pairs[0].0.part_name.ends_with("slideMaster1.xml"));
+        assert!(pairs[1].0.part_name.ends_with("slideMaster2.xml"));
+        assert!(pairs[2].0.part_name.ends_with("slideMaster3.xml"));
+        assert!(pairs[3].0.part_name.ends_with("slideMaster4.xml"));
+
+        // ---- master1/master2: each resolves its OWN distinct theme, not
+        // both aliased onto the same (e.g. the first master's) target.
+        let theme1 = pairs[0]
+            .1
+            .as_ref()
+            .expect("master1's own clean theme edge must resolve");
+        let theme2 = pairs[1]
+            .1
+            .as_ref()
+            .expect("master2's own clean theme edge must resolve");
+        assert!(
+            theme1.part_name.ends_with("theme1.xml"),
+            "{}",
+            theme1.part_name
+        );
+        assert!(
+            theme2.part_name.ends_with("theme2.xml"),
+            "{}",
+            theme2.part_name
+        );
+        assert_ne!(
+            theme1.part_name, theme2.part_name,
+            "each master must resolve its OWN authored theme, not both collapsing \
+             onto the same (e.g. the first master's) target"
+        );
+        assert_ne!(
+            theme1.id, theme2.id,
+            "distinct theme parts must get distinct ObjectIds"
+        );
+
+        // ---- master3: no theme-typed relationship at all -> None, not
+        // fabricated.
+        assert_eq!(
+            pairs[2].1, None,
+            "master3 has no theme relationship at all -- theme must be None"
+        );
+        // ---- master4: theme edge exists but is dangling -> None, not
+        // fabricated.
+        assert_eq!(
+            pairs[3].1, None,
+            "master4's own theme edge is dangling -- theme must be None"
+        );
     }
 
     #[test]
