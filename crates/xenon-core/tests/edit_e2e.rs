@@ -83,8 +83,9 @@ use xenon_core::theme::{ClrMap, ColorScheme};
 use xenon_layout::color::ResolvedColor;
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_model::edit::{
-    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
-    set_shape_transform_and_reserialize, RunStyleEdit, ShapeTransformEdit,
+    add_shape_and_reserialize, set_run_color_and_reserialize, set_run_style_and_reserialize,
+    set_run_text_and_reserialize, set_shape_transform_and_reserialize, NewShapeKind, NewShapeSpec,
+    RunStyleEdit, ShapeTransformEdit,
 };
 use xenon_model::lift::lift_part;
 use xenon_model::loss::{detect_losses, EditOpKind, EditTarget};
@@ -1606,5 +1607,371 @@ fn real_file_shape_rotation_edit_is_a_clean_explained_result_under_the_loss_dete
         !summary.explained.is_empty(),
         "detect_losses must have found and explained a real structural delta, not \
          trivially passed on an empty one"
+    );
+}
+
+// ---------------------------------------------- add-shape real-file e2e tests
+//
+// `xenon_model::edit::add_shape_and_reserialize` -- this crate's first-ever
+// CREATE primitive (every write primitive proven above this section only
+// ever MUTATES a run/shape that already exists on a real fixture; this one
+// instead inserts a brand-new one). Same real-file, two-independent-read-
+// path discipline every test above this section already uses.
+
+/// `corpus/00_smoke/ascii-text.pptx` (D19, always present) already
+/// authors exactly one real shape, `p:cNvPr id="2"` ("TextBox 1", at
+/// `a:off x="914400" y="914400"` / `a:ext cx="6096000" cy="1143000"`,
+/// hand-verified directly against the fixture's raw `ppt/slides/
+/// slide1.xml` before writing this test) -- so the correct minted id here
+/// is deterministically `3`. The new shape is placed at `y=3_500_000`,
+/// well clear of the existing shape's own `y` range
+/// (`914_400..2_057_400`), so the two never overlap in device space --
+/// the pixel evidence below depends on that non-overlap to be
+/// unambiguous.
+#[test]
+fn real_file_add_shape_inserts_and_renders_a_new_rectangle_on_ascii_text_pptx() {
+    let original = corpus_pptx("ascii-text.pptx");
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    const NEW_OFF: (i64, i64) = (1_000_000, 3_500_000);
+    const NEW_EXT: (i64, i64) = (3_000_000, 1_500_000);
+    const NEW_TEXT: &str = "Brand New Shape";
+
+    let original_render = render_slide_png_with_theme(&original, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("original render must succeed: {e}"));
+    let (orig_w, orig_h, original_pixels) = decode_png(&original_render);
+    let background = (original_pixels[0], original_pixels[1], original_pixels[2]);
+
+    let (edited, new_id) = add_shape_and_reserialize(
+        &original,
+        &slide1,
+        NewShapeSpec {
+            kind: NewShapeKind::Rectangle,
+            off: NEW_OFF,
+            ext: NEW_EXT,
+            text: Some(NEW_TEXT.to_string()),
+            name: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("add_shape_and_reserialize must succeed: {e}"));
+
+    assert_eq!(
+        new_id,
+        ObjectId::derive_shape(&slide1, 3),
+        "this fixture's own existing max cNvPr id is 2, so the minted id must be 3"
+    );
+
+    // -------------------------------------------------------- proof (a)
+    // The model-level read path, via a completely fresh open/lift of the
+    // edited bytes -- the engine's own real read path, unaware this file
+    // was ever edited.
+    let edited_package = open_package(&edited);
+    assert!(
+        edited_package.diagnostics().is_empty(),
+        "unexpected diagnostics opening the edited package: {:?}",
+        edited_package.diagnostics()
+    );
+    let part = edited_package.part(&slide1).expect("slide1 part present");
+    let tree = xenon_xml::rawtree::RawTree::parse(part.bytes(), &XmlLimits::default())
+        .expect("edited slide1 parses");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, &slide1, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("still shape-bearing");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    let new_shape = lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(|n| match n {
+            xenon_model::tree::ShapeNode::Shape(s) if s.id == new_id => Some(s),
+            _ => None,
+        })
+        .expect("the newly-created shape must be findable at the top level after the edit");
+    assert_eq!(new_shape.cnvpr_id, 3);
+    assert_eq!(new_shape.name, "Rectangle 3");
+    let xfrm = new_shape
+        .sp_pr
+        .as_ref()
+        .expect("has p:spPr")
+        .xfrm
+        .as_ref()
+        .expect("has a:xfrm");
+    assert_eq!((xfrm.off_emu().x, xfrm.off_emu().y), NEW_OFF);
+    assert_eq!((xfrm.ext_emu().cx, xfrm.ext_emu().cy), NEW_EXT);
+    assert_eq!(
+        new_shape.body.as_ref().unwrap().paragraphs[0].runs[0].text,
+        NEW_TEXT
+    );
+
+    // The pre-existing shape must resolve completely unaffected, through
+    // the SAME model-level text resolver every earlier test in this file
+    // uses -- proof this create primitive does not perturb what was
+    // already on the slide.
+    let text_runs =
+        resolve_slide_text_runs(&lifted.tree, &ClrMap::default(), &ColorScheme::default());
+    let pre_existing = text_runs
+        .iter()
+        .find(|r| r.shape_id == ObjectId::derive_shape(&slide1, 2))
+        .expect("pre-existing shape's own run still resolves");
+    assert_eq!(
+        pre_existing.text, "The quick brown fox jumps over the lazy dog 0123456789.",
+        "the pre-existing shape's own text must be completely unchanged"
+    );
+
+    // Full-scene proof: exactly one shape added, the pre-existing one's
+    // own resolved device box completely unchanged.
+    let original_scene = resolve_slide_scene_with_theme(&original, &slide1)
+        .unwrap_or_else(|e| panic!("original scene resolve must succeed: {e}"));
+    let edited_scene = resolve_slide_scene_with_theme(&edited, &slide1)
+        .unwrap_or_else(|e| panic!("edited scene resolve must succeed: {e}"));
+    assert_eq!(
+        edited_scene.scene.shapes.len(),
+        original_scene.scene.shapes.len() + 1,
+        "exactly one shape must have been added"
+    );
+    let pre_existing_id = ObjectId::derive_shape(&slide1, 2);
+    let before_box = original_scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == pre_existing_id)
+        .expect("pre-existing shape resolves in the original scene")
+        .device_aabb();
+    let after_box = edited_scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == pre_existing_id)
+        .expect("pre-existing shape still resolves in the edited scene")
+        .device_aabb();
+    assert_eq!(
+        before_box, after_box,
+        "the pre-existing shape's own resolved device box must be completely unaffected"
+    );
+
+    // -------------------------------------------------------- proof (b)
+    let edited_render = render_slide_png_with_theme(&edited, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("edited render must succeed: {e}"));
+    let (edited_w, edited_h, edited_pixels) = decode_png(&edited_render);
+    assert_eq!(
+        (edited_w, edited_h),
+        (orig_w, orig_h),
+        "adding a shape must not change the rendered slide's own pixel dimensions"
+    );
+
+    let new_shape_box = shape_px_aabb(&edited, &slide1, new_id);
+    let ink_before = count_non_background_pixels_in_box(
+        &original_pixels,
+        orig_w,
+        orig_h,
+        background,
+        new_shape_box,
+    );
+    let ink_after = count_non_background_pixels_in_box(
+        &edited_pixels,
+        edited_w,
+        edited_h,
+        background,
+        new_shape_box,
+    );
+    assert_eq!(
+        ink_before, 0,
+        "sanity: nothing occupied the new shape's own box before the edit"
+    );
+    assert!(
+        ink_after > 0,
+        "expected real painted ink (the new shape's own default hairline outline plus its \
+         text) within its own resolved box after the edit; got 0"
+    );
+
+    assert_ne!(
+        original_pixels, edited_pixels,
+        "the rendered pixels must actually change after adding a shape"
+    );
+}
+
+/// `corpus/00_smoke/minimal.pptx` (D19, always present) has a
+/// completely EMPTY `p:spTree` -- zero shapes at all (hand-verified
+/// directly against the fixture's raw `ppt/slides/slide1.xml` before
+/// writing this test: only `p:nvGrpSpPr`/`p:grpSpPr`, no `p:sp` anywhere)
+/// -- the real, tracked example [`mint_next_cnvpr_id`]'s own doc comment
+/// in `xenon-model/src/edit.rs` cites for its own "mint 2, not 1" rule.
+/// This is the real-fixture counterpart of `xenon-model`'s own synthetic
+/// `add_shape_on_an_empty_shape_tree_mints_id_2_not_1` test, extended all
+/// the way through a real render: the ORIGINAL render must be
+/// (essentially) pure background everywhere, since there is nothing on
+/// the slide to paint; the EDITED render must show real ink exactly where
+/// the newly-inserted shape now sits.
+#[test]
+fn real_file_add_shape_on_a_shapeless_slide_paints_where_there_was_nothing() {
+    let original = corpus_pptx("minimal.pptx");
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    // Fixture precondition, checked live: genuinely zero shapes.
+    {
+        let tree = xenon_xml::rawtree::RawTree::parse(
+            package.part(&slide1).expect("slide1 part present").bytes(),
+            &XmlLimits::default(),
+        )
+        .expect("slide1 parses");
+        let mut diags = Vec::new();
+        let lifted = lift_part(&tree, &slide1, &mut diags)
+            .expect("lift_part must not hit E_INTERNAL")
+            .expect("shape-bearing (even with zero shapes -- p:cSld/p:spTree is still present)");
+        assert!(
+            lifted.tree.shapes.is_empty(),
+            "fixture precondition: minimal.pptx's own slide1 must have zero shapes"
+        );
+    }
+
+    const NEW_OFF: (i64, i64) = (2_000_000, 2_000_000);
+    const NEW_EXT: (i64, i64) = (4_000_000, 2_000_000);
+
+    let original_render = render_slide_png_with_theme(&original, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("original render must succeed: {e}"));
+    let (orig_w, orig_h, original_pixels) = decode_png(&original_render);
+    let background = (original_pixels[0], original_pixels[1], original_pixels[2]);
+    assert_eq!(
+        count_non_background_pixels(&original_pixels, background),
+        0,
+        "fixture precondition: an empty slide must render as pure background everywhere"
+    );
+
+    let (edited, new_id) = add_shape_and_reserialize(
+        &original,
+        &slide1,
+        NewShapeSpec {
+            kind: NewShapeKind::Ellipse,
+            off: NEW_OFF,
+            ext: NEW_EXT,
+            text: Some("Hello Empty Slide".to_string()),
+            name: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("add_shape_and_reserialize must succeed: {e}"));
+
+    assert_eq!(
+        new_id,
+        ObjectId::derive_shape(&slide1, 2),
+        "an empty shape tree must mint id 2, never 1 (id 1 is the tree root's own cNvPr)"
+    );
+
+    let edited_render = render_slide_png_with_theme(&edited, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("edited render must succeed: {e}"));
+    let (edited_w, edited_h, edited_pixels) = decode_png(&edited_render);
+    assert_eq!((edited_w, edited_h), (orig_w, orig_h));
+
+    let ink_after = count_non_background_pixels(&edited_pixels, background);
+    assert!(
+        ink_after > 0,
+        "expected real painted ink somewhere in the render after adding a shape to a \
+         previously completely empty slide; got 0"
+    );
+
+    let new_shape_box = shape_px_aabb(&edited, &slide1, new_id);
+    let ink_in_new_box = count_non_background_pixels_in_box(
+        &edited_pixels,
+        edited_w,
+        edited_h,
+        background,
+        new_shape_box,
+    );
+    assert!(
+        ink_in_new_box > 0,
+        "the new ink must specifically fall within the new shape's own resolved device box"
+    );
+
+    assert_ne!(original_pixels, edited_pixels);
+}
+
+/// **Round-trip usability proof, extended all the way through a real
+/// render**: the shape [`add_shape_and_reserialize`] creates on a REAL
+/// fixture must be a genuinely first-class, addressable member of the
+/// model -- concretely proved by layering an EXISTING, independent write
+/// primitive ([`set_run_text_and_reserialize`]) on top of it, against the
+/// id [`add_shape_and_reserialize`] itself returned, on the RESULT bytes
+/// of the create call, and then confirming the SECOND edit's own effect
+/// is visible in a real render too (not just resolvable at the model
+/// level -- the same "two independent real read paths" discipline every
+/// other test in this file applies to a plain mutation, applied here to
+/// a CREATE followed by a MUTATE).
+#[test]
+fn real_file_add_shape_then_set_run_text_and_reserialize_renders_the_replacement() {
+    let original = corpus_pptx("ascii-text.pptx");
+    let package = open_package(&original);
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let (created, new_id) = add_shape_and_reserialize(
+        &original,
+        &slide1,
+        NewShapeSpec {
+            kind: NewShapeKind::TextBox,
+            off: (1_000_000, 3_500_000),
+            ext: (4_000_000, 1_500_000),
+            text: Some("Short".to_string()),
+            name: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("add_shape_and_reserialize must succeed: {e}"));
+
+    let created_render = render_slide_png_with_theme(&created, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("created render must succeed: {e}"));
+    let (cw, ch, created_pixels) = decode_png(&created_render);
+    let background = (created_pixels[0], created_pixels[1], created_pixels[2]);
+    let shape_box = shape_px_aabb(&created, &slide1, new_id);
+    let ink_short =
+        count_non_background_pixels_in_box(&created_pixels, cw, ch, background, shape_box);
+
+    const REPLACED_TEXT: &str =
+        "A substantially longer replacement string that wraps across multiple lines";
+    let retyped = set_run_text_and_reserialize(&created, &slide1, new_id, 0, 0, REPLACED_TEXT)
+        .unwrap_or_else(|e| panic!("set_run_text_and_reserialize must succeed: {e}"));
+
+    // -------------------------------------------------------- proof (a)
+    let retyped_package = open_package(&retyped);
+    let part = retyped_package.part(&slide1).expect("slide1 part present");
+    let tree = xenon_xml::rawtree::RawTree::parse(part.bytes(), &XmlLimits::default())
+        .expect("retyped slide1 parses");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, &slide1, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("still shape-bearing");
+    let text_runs =
+        resolve_slide_text_runs(&lifted.tree, &ClrMap::default(), &ColorScheme::default());
+    let target_run = text_runs
+        .iter()
+        .find(|r| r.shape_id == new_id && r.paragraph_index == 0 && r.run_index == 0)
+        .expect("target run resolves after the follow-up edit");
+    assert_eq!(target_run.text, REPLACED_TEXT);
+
+    // -------------------------------------------------------- proof (b)
+    let retyped_render = render_slide_png_with_theme(&retyped, &slide1, SCALE_FX_ONE)
+        .unwrap_or_else(|e| panic!("retyped render must succeed: {e}"));
+    let (rw, rh, retyped_pixels) = decode_png(&retyped_render);
+    assert_eq!((rw, rh), (cw, ch));
+    let ink_replaced =
+        count_non_background_pixels_in_box(&retyped_pixels, rw, rh, background, shape_box);
+
+    assert_ne!(
+        ink_short, ink_replaced,
+        "a materially different (longer, multi-line) replacement string must paint a \
+         different amount of ink within the same shape's own box; short={ink_short} \
+         replaced={ink_replaced}"
+    );
+    assert_ne!(
+        created_pixels, retyped_pixels,
+        "the rendered pixels must actually change after the follow-up text edit"
     );
 }

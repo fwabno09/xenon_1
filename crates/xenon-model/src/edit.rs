@@ -87,6 +87,28 @@
 //! entirely — is checked before `pptx_bytes` is even opened, the earliest
 //! "reject before writing anything" point any entry point in this module
 //! reaches.
+//!
+//! [`add_shape_and_reserialize`] is this module's fourth entry point (as
+//! of this slice) — and its first CREATE primitive: every entry point
+//! above this one only ever MUTATES a run/shape that already exists (this
+//! module's own opening sentence); this one instead hand-synthesizes a
+//! brand-new `p:sp` (a text box, rectangle, or ellipse — see
+//! [`NewShapeKind`]) from scratch and appends it as the named part's own
+//! `p:spTree`'s new last top-level child, returning the freshly-minted
+//! shape's own [`ObjectId`] alongside the new package bytes — the one
+//! entry point in this module that must, since (unlike every
+//! mutate-something-existing sibling, whose caller already supplies the
+//! `shape_id` it targets) this function's own caller has nothing to
+//! supply yet: the thing being addressed does not exist until this call
+//! returns. This is deliberately the first of a three-stage plan (bare
+//! shape insertion here; a title-placeholder convenience next; a
+//! whole-new-slide primitive after that) — see
+//! [`add_shape_and_reserialize`]'s own doc comment for the full "Scope,
+//! precisely" boundary statement (three shape kinds, top-level insertion
+//! only, required position/size, at most one plain-text run, no fill/
+//! line) — every one of those boundaries stated plainly there, not
+//! silently dropped, the same posture every earlier paragraph of this
+//! module doc already takes for its own entry point.
 
 use xenon_opc::container::{
     read_inventory, read_member_bytes, read_member_raw_bytes, ContainerError, OpcLimits,
@@ -96,7 +118,8 @@ use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawTree, XmlError};
 
 use crate::emit::{
-    emit_edited_part, ColorEdit, EditKind, TextEdit, XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
+    emit_edited_part, emit_part_with_appended_shape, synthesize_new_shape_xml, ColorEdit, EditKind,
+    TextEdit, XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
 };
 use crate::lift::{lift_part, LiftError};
 use crate::object_id::ObjectId;
@@ -247,6 +270,36 @@ pub enum EditError {
         paragraph_index: u32,
         run_index: u32,
     },
+    /// [`NewShapeSpec::ext`] passed to [`add_shape_and_reserialize`] had
+    /// `cx < 0 || cy < 0` — the create-path counterpart of
+    /// [`EditError::InvalidExtent`] (identical ECMA `a:ext`/
+    /// `ST_PositiveCoordinate` reasoning, [`crate::tree::Xfrm::set_ext`]'s
+    /// own doc comment; see that variant's own doc comment rather than
+    /// repeating the citation here). Carries `cx`/`cy` only, **no**
+    /// `shape_id` — unlike every mutate-path error in this catalog, there
+    /// is no shape identity to report yet: this is checked before the
+    /// container is even opened or any id minted (the same earliest-
+    /// possible "reject before writing anything" point
+    /// [`EditError::InvalidRunText`]'s own doc comment already
+    /// establishes), so no shape has been named, found, or created at the
+    /// point this variant can fire.
+    InvalidShapeExtent { cx: i64, cy: i64 },
+    /// [`NewShapeSpec::text`] passed to [`add_shape_and_reserialize`] was
+    /// `Some` and failed [`contains_illegal_xml_char`] — the create-path
+    /// counterpart of [`EditError::InvalidRunText`] (identical XML 1.0
+    /// `Char`-production reasoning; see that variant's own doc comment for
+    /// the full citation). No `shape_id`/`paragraph_index`/`run_index`
+    /// fields, for the same "checked before anything exists to name" reason
+    /// [`EditError::InvalidShapeExtent`]'s own doc comment gives.
+    InvalidShapeText,
+    /// [`NewShapeSpec::name`] passed to [`add_shape_and_reserialize`] was
+    /// `Some` and failed [`contains_illegal_xml_char`] — same reasoning as
+    /// [`EditError::InvalidShapeText`], applied to the shape's own cosmetic
+    /// `p:cNvPr@name` instead of its initial text run (this function's own
+    /// other fresh, open, caller-supplied string field that gets spliced
+    /// into the output XML — see [`crate::emit::synthesize_new_shape_xml`]'s
+    /// own doc comment for where each of the two actually lands).
+    InvalidShapeName,
     /// [`crate::emit::emit_edited_part`] returned `None` against the same
     /// identity [`locate_run_props_mut`]/`set_shape_transform_and_reserialize`'s
     /// own shape lookup just successfully mutated — a detected internal
@@ -346,6 +399,21 @@ impl core::fmt::Display for EditError {
                  illegal XML C0 control character (only tab/LF/CR are legal among \
                  U+0000..U+001F)",
                 shape_id.to_hex()
+            ),
+            EditError::InvalidShapeExtent { cx, cy } => write!(
+                f,
+                "add_shape: extent cx={cx} cy={cy} invalid -- a:ext's cx/cy are ECMA \
+                 ST_PositiveCoordinate, both must be >= 0"
+            ),
+            EditError::InvalidShapeText => write!(
+                f,
+                "add_shape: spec.text contains an illegal XML C0 control character (only \
+                 tab/LF/CR are legal among U+0000..U+001F)"
+            ),
+            EditError::InvalidShapeName => write!(
+                f,
+                "add_shape: spec.name contains an illegal XML C0 control character (only \
+                 tab/LF/CR are legal among U+0000..U+001F)"
             ),
             EditError::Internal { detail } => write!(f, "E_INTERNAL: {detail}"),
             EditError::Write(e) => write!(f, "{e}"),
@@ -1075,4 +1143,316 @@ pub fn set_shape_transform_and_reserialize(
         part_name,
         &new_part_bytes,
     )
+}
+
+// ----------------------------------------------------------- add-shape path
+
+/// Which of this crate's three v1 insertable shape kinds
+/// [`add_shape_and_reserialize`] should synthesize.
+///
+/// **No fourth `Line` variant, deliberately** — see
+/// [`add_shape_and_reserialize`]'s own "Scope, precisely" section for the
+/// full reasoning: a line is ECMA `p:cxnSp` (`CT_Connector`), a
+/// structurally different element from `p:sp` (`CT_Shape`) entirely (no
+/// `p:txBody`, a different non-visual-properties wrapper), not a
+/// `prstGeom` variant of the same element the way `Rectangle`/`Ellipse`
+/// are of each other — folding it into this enum would misrepresent it as
+/// "just another preset geometry", which it structurally is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewShapeKind {
+    /// `p:cNvSpPr@txBox="1"` + `a:prstGeom@prst="rect"` — ECMA's own
+    /// convention for a dedicated text box (a rectangle whose non-visual
+    /// properties explicitly flag it as text-first), the same shape every
+    /// PowerPoint-authored text box already uses.
+    TextBox,
+    /// `a:prstGeom@prst="rect"`, no `txBox` flag — a plain rectangle
+    /// autoshape. May still carry text (`NewShapeSpec::text` applies to
+    /// all three kinds identically), exactly like any real autoshape can,
+    /// but is not flagged as a dedicated text box.
+    Rectangle,
+    /// `a:prstGeom@prst="ellipse"`, no `txBox` flag.
+    Ellipse,
+}
+
+/// One new shape's full creation request for [`add_shape_and_reserialize`]
+/// — the "what to create" counterpart of [`RunStyleEdit`]/
+/// [`ShapeTransformEdit`]'s own "what to change" shape, one step further
+/// removed: those two structs describe a DELTA against a run/shape that
+/// already exists, so an all-`None` value is a meaningful ("touch
+/// nothing") starting point worth its own [`EditError::NoStyleChangeRequested`]/
+/// [`EditError::NoTransformChangeRequested`] guard. This struct has no
+/// prior state to describe a delta against at all — every field here is
+/// the new shape's own STARTING value, not an `Option`-shaped "touch this
+/// or leave it alone" signal — so there is nothing to "leave alone", no
+/// all-empty state, and (deliberately) no `is_empty`/`NoChangeRequested`-
+/// style guard to match: calling [`add_shape_and_reserialize`] at all is
+/// itself the requested change, never a possible no-op. `off`/`ext` are
+/// plain required tuples rather than `Option<(i64, i64)>` for the same
+/// reason — a freshly-created shape needs SOME position/size to be
+/// meaningful; there is no pre-existing `a:xfrm` a partial value could
+/// inherit the rest from.
+#[derive(Debug, Clone)]
+pub struct NewShapeSpec {
+    /// Which of the three v1 shape kinds to synthesize.
+    pub kind: NewShapeKind,
+    /// `a:off@x,y` in EMU — required (see this struct's own doc comment).
+    /// Signed, never rejected: [`crate::tree::Xfrm::set_off`]'s own doc
+    /// comment already establishes why a shape may legitimately be
+    /// authored partially off-slide.
+    pub off: (i64, i64),
+    /// `a:ext@cx,cy` in EMU — required. Rejected with
+    /// [`EditError::InvalidShapeExtent`] when either component is
+    /// negative (ECMA `a:ext`'s own `ST_PositiveCoordinate`,
+    /// non-negative by the format's own schema —
+    /// [`crate::tree::Xfrm::set_ext`]'s own doc comment cites this in
+    /// full).
+    pub ext: (i64, i64),
+    /// Optional initial text: at most one paragraph, at most one plain
+    /// run, no bold/italic/color/size choice in v1 (this struct's own
+    /// "Scope" note; [`add_shape_and_reserialize`]'s own doc comment
+    /// gives the fuller reasoning). `None` omits `p:txBody` entirely
+    /// (ECMA marks it optional on `CT_Shape`); `Some("")` is a legal,
+    /// deliberately-empty run, not a special case (mirrors
+    /// [`crate::tree::Run::text`]'s own "`""` is a legal empty run"
+    /// posture). Rejected with [`EditError::InvalidShapeText`] when it
+    /// contains an XML-1.0-illegal C0 control character
+    /// ([`contains_illegal_xml_char`], the identical guard
+    /// [`EditError::InvalidRunText`] already establishes).
+    pub text: Option<String>,
+    /// Optional cosmetic `p:cNvPr@name`. `None` defaults to
+    /// [`default_shape_name`]'s own PowerPoint-style auto-name
+    /// (`"TextBox {id}"`/`"Rectangle {id}"`/`"Oval {id}"`); `Some(s)` uses
+    /// `s` verbatim, even when `s` is `""` (`p:cNvPr@name=""` is legal —
+    /// [`crate::tree::Shape::name`]'s own doc comment: `""` allowed, not
+    /// identity). Rejected with [`EditError::InvalidShapeName`] under the
+    /// same illegal-control-character guard as `text`.
+    pub name: Option<String>,
+}
+
+/// Recursively finds the maximum `p:cNvPr@id` across every [`ShapeNode`]
+/// in `shapes` — INCLUDING inside nested [`ShapeNode::Group`] children at
+/// any depth (ECMA `p:cNvPr@id` is unique across the WHOLE slide, not
+/// merely among top-level shapes — a group's own [`crate::tree::GroupShape::cnvpr_id`]
+/// and every one of its [`crate::tree::GroupShape::children`]'s own ids
+/// all share the one id-numbering space with every top-level sibling) —
+/// and mints one strictly greater than every id found, the "pick
+/// strictly-greater-than-every-existing-id, not just count + 1" contract
+/// [`add_shape_and_reserialize`]'s own doc comment promises (a real deck
+/// may have non-contiguous/gappy ids after shape deletions; `count + 1`
+/// would risk colliding with a surviving higher id).
+///
+/// When `shapes` is empty (a rare but real case — e.g. a title-only
+/// layout with no `p:sp` yet, `corpus/00_smoke/minimal.pptx` and
+/// `corpus/00_smoke/three-slides.pptx` both being genuine, currently-
+/// tracked examples), this mints `2`, never `1` — checked directly
+/// against this repo's own `corpus/00_smoke/*.pptx` fixtures before
+/// writing this function (every one of `ascii-text.pptx`/`minimal.pptx`/
+/// `one-title.pptx`/`three-slides.pptx` authors `<p:cNvPr id="1" .../>` on
+/// the tree ROOT's own `p:nvGrpSpPr`, with every real shape numbered `2`
+/// upward), not assumed. That root id is **not** itself visible to this
+/// function — `p:nvGrpSpPr`/`p:grpSpPr` stay in [`ShapeTree::unknown`]
+/// wholesale, outside this crate's own P0 typed subset
+/// ([`ShapeTree`]'s own doc comment) — so this `2` fallback is a fixed,
+/// convention-based floor this function cannot actually derive from the
+/// typed model alone, stated honestly rather than silently assumed to be
+/// safe.
+fn mint_next_cnvpr_id(shapes: &[ShapeNode]) -> u32 {
+    fn max_cnvpr_id(shapes: &[ShapeNode], acc: &mut Option<u32>) {
+        for node in shapes {
+            let this_id = match node {
+                ShapeNode::Shape(s) | ShapeNode::Connector(s) => s.cnvpr_id,
+                ShapeNode::Picture(p) => p.cnvpr_id,
+                ShapeNode::GraphicFrame(gf) => gf.cnvpr_id,
+                ShapeNode::Group(g) => {
+                    max_cnvpr_id(&g.children, acc);
+                    g.cnvpr_id
+                }
+            };
+            *acc = Some(acc.map_or(this_id, |m| m.max(this_id)));
+        }
+    }
+    let mut max_id: Option<u32> = None;
+    max_cnvpr_id(shapes, &mut max_id);
+    // saturating_add: REL-REQ-5 total-not-panicking posture (debug builds
+    // panic on overflow) against an already-absurd u32::MAX-shapes input
+    // no real deck could ever reach.
+    max_id.map_or(2, |m| m.saturating_add(1))
+}
+
+/// `p:cNvPr@name`'s PowerPoint-style auto-name for a freshly-minted shape
+/// with no caller-supplied [`NewShapeSpec::name`] — `"TextBox {id}"`/
+/// `"Rectangle {id}"`/`"Oval {id}"`, mirroring PowerPoint's own real
+/// auto-naming convention for these three shape kinds (`"Oval"`, not
+/// `"Ellipse"`, is PowerPoint's own actual name for `prstGeom
+/// prst="ellipse"` — a deliberate, verified naming choice, not a typo).
+fn default_shape_name(kind: NewShapeKind, cnvpr_id: u32) -> String {
+    match kind {
+        NewShapeKind::TextBox => format!("TextBox {cnvpr_id}"),
+        NewShapeKind::Rectangle => format!("Rectangle {cnvpr_id}"),
+        NewShapeKind::Ellipse => format!("Oval {cnvpr_id}"),
+    }
+}
+
+/// **First-slice CREATE primitive** — the shape-insertion counterpart of
+/// every other entry point in this module, all of which only ever MUTATE
+/// something that already exists (this module's own opening sentence).
+/// See this module's own doc comment for how this fits the larger
+/// three-stage plan (bare shape insertion here; a title-placeholder
+/// convenience and a whole-new-slide primitive are later, separate
+/// slices, not attempted by this one).
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same [`read_inventory`]/[`read_member_bytes`]/
+/// [`RawTree::parse`]/[`lift_part`] pipeline shape every other entry point
+/// in this module already uses), mints a fresh `p:cNvPr@id` strictly
+/// greater than every `cNvPr@id` already present anywhere in the part's
+/// shape tree ([`mint_next_cnvpr_id`] — at any `p:grpSp` nesting depth,
+/// not just top-level), hand-synthesizes a brand-new `<p:sp>` element from
+/// `spec` and that minted id
+/// ([`crate::emit::synthesize_new_shape_xml`] — genuinely new bytes with
+/// no prior source span to slice, unlike every other write path in this
+/// crate), and appends it as the part's shape tree's own new LAST
+/// top-level child ([`crate::emit::emit_part_with_appended_shape`] — an
+/// unconditional append needing no "find the target" step at all, so
+/// unlike [`emit_edited_part`] this path is INFALLIBLE once the part
+/// itself is confirmed shape-bearing; see that function's own doc
+/// comment). The whole package is reassembled exactly the same way every
+/// other entry point in this module does
+/// ([`reassemble_with_edited_part`]).
+///
+/// Returns the newly-created shape's own [`ObjectId`]
+/// (`ObjectId::derive_shape(part_name, minted_id)`) ALONGSIDE the new
+/// package bytes — the one entry point in this module that must, since
+/// (unlike every mutate-something-existing sibling, whose caller already
+/// supplies the `shape_id` it targets) the caller has no way to name the
+/// thing it just asked this function to create; the returned id is what a
+/// follow-up [`set_run_text_and_reserialize`]/
+/// [`set_shape_transform_and_reserialize`]/[`set_run_style_and_reserialize`]
+/// call would target next — this is the concrete proof (exercised by this
+/// module's own test suite) that the new shape is a genuinely
+/// first-class, addressable member of the model, not merely bytes that
+/// happen to parse.
+///
+/// `spec.ext`/`spec.text`/`spec.name` are each validated — see
+/// [`EditError::InvalidShapeExtent`]/[`EditError::InvalidShapeText`]/
+/// [`EditError::InvalidShapeName`]'s own doc comments — entirely before
+/// `pptx_bytes` is even opened, the same earliest-possible "reject before
+/// writing anything" point [`set_run_text_and_reserialize`]'s own doc
+/// comment already establishes as this module's standing discipline.
+/// `spec.off` is never rejected, the same "may legitimately be authored
+/// partially off-slide" reason [`crate::tree::Xfrm::set_off`]'s own doc
+/// comment already gives.
+///
+/// # Scope, precisely (v1 boundaries — stated plainly, not silently
+/// dropped, matching every other module in this crate's own "narrower
+/// than the full addressable surface" posture)
+///
+/// - **Three shape kinds only** ([`NewShapeKind`]): `TextBox`/`Rectangle`/
+///   `Ellipse`. A **line** is deliberately NOT a fourth kind — see
+///   [`NewShapeKind`]'s own doc comment: ECMA models a line as `p:cxnSp`
+///   (`CT_Connector`), a structurally different element from `p:sp`
+///   (`CT_Shape`) entirely, not a `prstGeom` variant of the same element.
+///   Connector-shape insertion is a real, separate feature for a later
+///   slice.
+/// - **Top-level insertion only.** The new shape always becomes a new
+///   DIRECT child of the named part's own `p:spTree` — never inserted
+///   into an existing `p:grpSp` group's own `children`. A caller wanting
+///   a shape inside a group has no primitive for that yet in this crate.
+/// - **Position and size are both required, both in EMU**
+///   ([`NewShapeSpec::off`]/[`NewShapeSpec::ext`]) — see that struct's own
+///   doc comment for why there is no partial/`Option` form here the way
+///   [`ShapeTransformEdit`] has for an EDIT.
+/// - **At most one paragraph, one run, of plain text**
+///   ([`NewShapeSpec::text`]) — no bold/italic/underline/color/size
+///   choice for that initial text in v1; a caller wanting styled initial
+///   text calls [`set_run_style_and_reserialize`] against the returned
+///   `ObjectId` afterward (`paragraph_index: 0, run_index: 0`), layering
+///   that primitive on top exactly as composably as this whole module's
+///   own doc comment already promises for every other combination.
+/// - **No fill or line color/width.** The synthesized `p:spPr` carries
+///   only `a:xfrm`/`a:prstGeom` — no `a:solidFill`/`a:ln`/`p:style` at
+///   all. How any given downstream consumer paints an un-filled, unstyled
+///   shape is that consumer's own concern, entirely outside this crate's
+///   own layering (SPEC-02: `xenon-model` sits below `xenon-layout`/
+///   `xenon-raster` and knows nothing about how either paints).
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name` itself (unchanged meaning from every
+/// other entry point in this module); [`EditError::InvalidShapeExtent`]/
+/// [`EditError::InvalidShapeText`]/[`EditError::InvalidShapeName`] for the
+/// three pre-flight checks above. There is no `ShapeNotFound`-shaped
+/// error here at all — this function never looks for a PRE-EXISTING
+/// shape, so that whole class of failure cannot occur.
+pub fn add_shape_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    spec: NewShapeSpec,
+) -> Result<(Vec<u8>, ObjectId), EditError> {
+    if spec.ext.0 < 0 || spec.ext.1 < 0 {
+        return Err(EditError::InvalidShapeExtent {
+            cx: spec.ext.0,
+            cy: spec.ext.1,
+        });
+    }
+    if spec.text.as_deref().is_some_and(contains_illegal_xml_char) {
+        return Err(EditError::InvalidShapeText);
+    }
+    if spec.name.as_deref().is_some_and(contains_illegal_xml_char) {
+        return Err(EditError::InvalidShapeName);
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let minted_id = mint_next_cnvpr_id(&lifted.tree.shapes);
+    let name = spec
+        .name
+        .clone()
+        .unwrap_or_else(|| default_shape_name(spec.kind, minted_id));
+    let is_text_box = matches!(spec.kind, NewShapeKind::TextBox);
+    let prst = match spec.kind {
+        NewShapeKind::TextBox | NewShapeKind::Rectangle => "rect",
+        NewShapeKind::Ellipse => "ellipse",
+    };
+
+    let new_shape_bytes = synthesize_new_shape_xml(
+        minted_id,
+        &name,
+        is_text_box,
+        prst,
+        spec.off,
+        spec.ext,
+        spec.text.as_deref(),
+    );
+
+    let new_part_bytes = emit_part_with_appended_shape(&tree, &lifted, new_shape_bytes);
+
+    let final_bytes = reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )?;
+
+    Ok((final_bytes, ObjectId::derive_shape(part_name, minted_id)))
 }

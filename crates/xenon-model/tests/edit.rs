@@ -10,8 +10,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use xenon_model::edit::{
-    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
-    set_shape_transform_and_reserialize, EditError, RunStyleEdit, ShapeTransformEdit,
+    add_shape_and_reserialize, set_run_color_and_reserialize, set_run_style_and_reserialize,
+    set_run_text_and_reserialize, set_shape_transform_and_reserialize, EditError, NewShapeKind,
+    NewShapeSpec, RunStyleEdit, ShapeTransformEdit,
 };
 use xenon_model::index::ModelIndex;
 use xenon_model::lift::lift_part;
@@ -19,7 +20,7 @@ use xenon_model::loss::detect_losses;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{
-    ChildRef, ColorSpec, ColorValue, RunProps, ShapeNode, UnderlineKind, UnknownBag, Xfrm,
+    ChildRef, ColorSpec, ColorValue, RunProps, Shape, ShapeNode, UnderlineKind, UnknownBag, Xfrm,
 };
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
@@ -2662,6 +2663,737 @@ fn round_trip_group_nested_edit_preserves_the_parts_own_xml_declaration_byte_for
         edited_part_bytes.starts_with(original_declaration),
         "the edited part must start with the exact original XML \
          declaration, byte for byte -- got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+// ---------------------------------------------- add-shape round trip tests
+//
+// `xenon_model::edit::add_shape_and_reserialize` -- this crate's first-ever
+// CREATE primitive (every write primitive tested above this section only
+// ever MUTATES a shape/run that already exists). Every test above this
+// section is completely unaffected by this addition.
+
+/// Re-open `pptx_bytes` through the engine's own real read path
+/// (`Package::open` + `lift_part`) and return the TOP-LEVEL [`Shape`] at
+/// `shape_id`, owned -- this section's own counterpart of
+/// [`resolve_shape_xfrm_via_engine`]/[`resolve_run_props_via_engine`],
+/// returning the whole [`Shape`] rather than one narrow projection, since
+/// add-shape tests routinely need to check several independent fields
+/// (`cnvpr_id`, `name`, `sp_pr`, `body`) against the same one real
+/// re-lift. Top-level `find_map` only -- correct here since every shape
+/// [`add_shape_and_reserialize`] creates is a new TOP-LEVEL `p:spTree`
+/// child by its own stated v1 scope, never nested.
+fn resolve_shape_via_engine(pptx_bytes: &[u8], part_name: &str, shape_id: ObjectId) -> Shape {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected package-open diagnostics: {:?}",
+        package.diagnostics()
+    );
+    let part = package.part(part_name).expect("part present");
+    let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, part_name, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("part must still be shape-bearing after add_shape_and_reserialize");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(|n| match n {
+            ShapeNode::Shape(s) if s.id == shape_id => Some(s.clone()),
+            _ => None,
+        })
+        .expect(
+            "target shape present at the TOP LEVEL after add_shape_and_reserialize -- this is \
+             the concrete proof the new shape is a genuinely first-class, addressable member of \
+             the model, not merely bytes that happen to parse",
+        )
+}
+
+/// Scans a shape's own `p:spPr` bag for its `a:prstGeom` entry and pulls
+/// out `@prst` verbatim -- `a:prstGeom` is not in this crate's own P0
+/// typed subset ([`crate::shape_kind`] equivalent lives in `xenon-core`,
+/// not reachable from this test crate), so this is a small, local,
+/// test-only re-derivation of the same "scan the already-captured bag"
+/// approach, not a reuse of production code.
+fn sp_pr_prst(shape: &Shape) -> String {
+    let bag = &shape
+        .sp_pr
+        .as_ref()
+        .expect("shape must have p:spPr")
+        .unknown;
+    let entry = bag
+        .entries()
+        .iter()
+        .find(|e| String::from_utf8_lossy(&e.bytes).starts_with("<a:prstGeom"))
+        .expect("shape's p:spPr bag must contain a:prstGeom");
+    let text = String::from_utf8_lossy(&entry.bytes).into_owned();
+    let start = text.find("prst=\"").expect("a:prstGeom has a prst attr") + "prst=\"".len();
+    let end = start + text[start..].find('"').expect("prst attr value is closed");
+    text[start..end].to_string()
+}
+
+fn minimal_new_shape_spec() -> NewShapeSpec {
+    NewShapeSpec {
+        kind: NewShapeKind::Rectangle,
+        off: (0, 0),
+        ext: (1, 1),
+        text: None,
+        name: None,
+    }
+}
+
+/// **Core create-path proof.** `tiny_pkg_with_slide()`'s own fixture
+/// (defined near the top of this file) already authors two real shapes,
+/// `cNvPr id="2"` ("TextBox 1") and `id="3"` ("TextBox 2") -- so the
+/// correct minted id here is deterministically `4`, checked exactly
+/// below, not merely "some new id".
+///
+/// This is the one test in this section proved red-then-green by hand
+/// during development (CLAUDE.md's own standing discipline): with
+/// `emit_sp_tree_with_appended_shape`'s own `items.push(RawTypedChild {
+/// ordinal: None, bytes: new_shape_bytes })` line temporarily commented
+/// out, this exact test failed with the exact expected symptom -- the
+/// `resolve_shape_via_engine` call below panicking with its own "target
+/// shape present at the TOP LEVEL" `.expect(..)` message, because
+/// `add_shape_and_reserialize` still returned `Ok` (the append call
+/// itself is infallible) with a NEW id that simply never appears anywhere
+/// in the re-emitted bytes -- not a compile error, not some unrelated
+/// failure, precisely the "claims to have added a shape but didn't"
+/// symptom this test exists to catch. Restoring that one line made this
+/// test (and every other test in this section) pass.
+#[test]
+fn add_shape_inserts_a_new_top_level_shape_that_is_findable_and_correct_afterward() {
+    let original = tiny_pkg_with_slide();
+
+    let spec = NewShapeSpec {
+        kind: NewShapeKind::TextBox,
+        off: (100, 200),
+        ext: (300, 400),
+        text: Some("Hello New Shape".to_string()),
+        name: None,
+    };
+
+    let (edited, new_id) =
+        add_shape_and_reserialize(&original, SLIDE_PART, spec).expect("add_shape must succeed");
+
+    assert_eq!(
+        new_id,
+        ObjectId::derive_shape(SLIDE_PART, 4),
+        "the fixture's own existing max cNvPr id is 3 (shapes 2 and 3), so the minted id \
+         must be strictly greater: 4"
+    );
+
+    let shape = resolve_shape_via_engine(&edited, SLIDE_PART, new_id);
+    assert_eq!(shape.cnvpr_id, 4);
+    assert_eq!(
+        shape.name, "TextBox 4",
+        "spec.name was None, so the PowerPoint-style auto-name must apply"
+    );
+    let xfrm = shape
+        .sp_pr
+        .as_ref()
+        .expect("shape has p:spPr")
+        .xfrm
+        .as_ref()
+        .expect("shape has a:xfrm");
+    assert_eq!((xfrm.off_emu().x, xfrm.off_emu().y), (100, 200));
+    assert_eq!((xfrm.ext_emu().cx, xfrm.ext_emu().cy), (300, 400));
+    assert_eq!(sp_pr_prst(&shape), "rect", "TextBox's own prstGeom is rect");
+    let body = shape
+        .body
+        .as_ref()
+        .expect("spec.text was Some, so p:txBody must be present");
+    assert_eq!(body.paragraphs.len(), 1);
+    assert_eq!(body.paragraphs[0].runs.len(), 1);
+    assert_eq!(body.paragraphs[0].runs[0].text, "Hello New Shape");
+
+    // The two PRE-EXISTING shapes must resolve completely unaffected --
+    // the same sibling-isolation discipline every earlier section's own
+    // "leaves siblings untouched" test already establishes.
+    let sibling2 =
+        resolve_shape_via_engine(&edited, SLIDE_PART, ObjectId::derive_shape(SLIDE_PART, 2));
+    assert_eq!(sibling2.name, "TextBox 1");
+    assert_eq!(sibling2.body.unwrap().paragraphs[0].runs[0].text, "Hello");
+    let sibling3 =
+        resolve_shape_via_engine(&edited, SLIDE_PART, ObjectId::derive_shape(SLIDE_PART, 3));
+    assert_eq!(sibling3.name, "TextBox 2");
+    assert_eq!(sibling3.body.unwrap().paragraphs[0].runs[0].text, "World");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn add_shape_mints_strictly_increasing_ids_across_two_sequential_calls() {
+    let original = tiny_pkg_with_slide();
+    let spec_with_text = |text: &str| NewShapeSpec {
+        text: Some(text.to_string()),
+        ..minimal_new_shape_spec()
+    };
+
+    let (once_edited, first_id) =
+        add_shape_and_reserialize(&original, SLIDE_PART, spec_with_text("First"))
+            .expect("first add must succeed");
+    let (twice_edited, second_id) =
+        add_shape_and_reserialize(&once_edited, SLIDE_PART, spec_with_text("Second"))
+            .expect("second add (against the FIRST call's own output bytes) must succeed");
+
+    assert_ne!(
+        first_id, second_id,
+        "two sequential inserts must mint two DIFFERENT ids"
+    );
+    assert_eq!(first_id, ObjectId::derive_shape(SLIDE_PART, 4));
+    assert_eq!(
+        second_id,
+        ObjectId::derive_shape(SLIDE_PART, 5),
+        "the second call must see the FIRST call's own newly-inserted id 4 and mint \
+         strictly past it, not repeat the same fixture-derived id 4 again"
+    );
+
+    // Both new shapes, plus both original shapes, must be simultaneously
+    // present and correct in the final, twice-edited bytes.
+    assert_eq!(
+        resolve_shape_via_engine(&twice_edited, SLIDE_PART, first_id)
+            .body
+            .unwrap()
+            .paragraphs[0]
+            .runs[0]
+            .text,
+        "First"
+    );
+    assert_eq!(
+        resolve_shape_via_engine(&twice_edited, SLIDE_PART, second_id)
+            .body
+            .unwrap()
+            .paragraphs[0]
+            .runs[0]
+            .text,
+        "Second"
+    );
+    assert_eq!(
+        resolve_shape_via_engine(
+            &twice_edited,
+            SLIDE_PART,
+            ObjectId::derive_shape(SLIDE_PART, 2)
+        )
+        .name,
+        "TextBox 1"
+    );
+}
+
+/// `tiny_pkg_with_group_slide()`'s own `SLIDE_GROUP_XML` fixture (defined
+/// in the group-nested section above) already authors real,
+/// non-contiguous `cNvPr` ids up to `21`, several of them NESTED inside
+/// `p:grpSp` groups (ids `11`/`12`/`13`/`14` sit inside one group, `21`
+/// inside another) -- while only THREE nodes sit at the tree's own TOP
+/// level (`id=2`, plus the two groups themselves). A naive "count the
+/// top-level shapes and add one" mint would produce `4` here -- far below
+/// the real maximum and a real collision risk in a less contrived deck;
+/// this proves the mint is instead derived from the TRUE maximum id
+/// anywhere in the tree, at any nesting depth.
+#[test]
+fn add_shape_mint_picks_strictly_greater_than_every_existing_id_on_a_gappy_nested_fixture() {
+    let original = tiny_pkg_with_group_slide();
+
+    let (edited, new_id) =
+        add_shape_and_reserialize(&original, SLIDE_PART, minimal_new_shape_spec())
+            .expect("add must succeed");
+
+    assert_eq!(
+        new_id,
+        ObjectId::derive_shape(SLIDE_PART, 22),
+        "must mint strictly greater than the true maximum id (21, nested inside a group), \
+         not the top-level-shape-count-based 4"
+    );
+    let shape = resolve_shape_via_engine(&edited, SLIDE_PART, new_id);
+    assert_eq!(shape.cnvpr_id, 22);
+}
+
+/// A slide whose `p:spTree` has ZERO shapes at all (`p:nvGrpSpPr`/
+/// `p:grpSpPr` only) -- a rare but real case (a title-only layout with no
+/// `p:sp` yet); this repo's own `corpus/00_smoke/minimal.pptx` and
+/// `corpus/00_smoke/three-slides.pptx` are genuine, currently-tracked
+/// examples with exactly this shape (checked directly before writing
+/// [`mint_next_cnvpr_id`]'s own doc comment in `edit.rs`). This
+/// synthetic fixture mirrors that exact real structure.
+const SLIDE_EMPTY_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_empty_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_EMPTY_XML),
+    ])
+}
+
+#[test]
+fn add_shape_on_an_empty_shape_tree_mints_id_2_not_1() {
+    let original = tiny_pkg_with_empty_slide();
+
+    let (edited, new_id) =
+        add_shape_and_reserialize(&original, SLIDE_PART, minimal_new_shape_spec())
+            .expect("add must succeed against an empty (but valid) shape tree");
+
+    assert_eq!(
+        new_id,
+        ObjectId::derive_shape(SLIDE_PART, 2),
+        "id 1 is conventionally the tree root's own p:nvGrpSpPr/p:cNvPr -- the mint must \
+         skip it and start real shapes at 2, matching every corpus/00_smoke fixture's own \
+         real authored convention"
+    );
+    let shape = resolve_shape_via_engine(&edited, SLIDE_PART, new_id);
+    assert_eq!(shape.cnvpr_id, 2);
+}
+
+/// **Round-trip usability proof (1/2)**: the shape this function creates
+/// must be a genuinely first-class, addressable member of the model --
+/// concretely proved by successfully layering an EXISTING, independent
+/// write primitive ([`set_run_text_and_reserialize`]) on top of it,
+/// against the id [`add_shape_and_reserialize`] itself returned, on the
+/// RESULT bytes of the create call (not the original bytes -- the new
+/// shape does not exist there).
+#[test]
+fn add_shape_then_set_run_text_and_reserialize_succeeds_against_the_returned_id() {
+    let original = tiny_pkg_with_slide();
+
+    let (created, new_id) = add_shape_and_reserialize(
+        &original,
+        SLIDE_PART,
+        NewShapeSpec {
+            kind: NewShapeKind::TextBox,
+            off: (0, 0),
+            ext: (500_000, 500_000),
+            text: Some("Initial".to_string()),
+            name: None,
+        },
+    )
+    .expect("add must succeed");
+
+    let retyped = set_run_text_and_reserialize(&created, SLIDE_PART, new_id, 0, 0, "Retyped")
+        .expect(
+            "set_run_text_and_reserialize must succeed against the freshly-created shape's own \
+             returned ObjectId -- this is the concrete proof it is a real, addressable member \
+             of the model, not just bytes that happen to parse",
+        );
+
+    let shape = resolve_shape_via_engine(&retyped, SLIDE_PART, new_id);
+    assert_eq!(shape.body.unwrap().paragraphs[0].runs[0].text, "Retyped");
+}
+
+/// **Round-trip usability proof (2/2)**: same discipline as
+/// [`add_shape_then_set_run_text_and_reserialize_succeeds_against_the_returned_id`],
+/// this time layering [`set_shape_transform_and_reserialize`] (a
+/// SHAPE-level primitive, not a run-level one) on top of the freshly
+/// created shape.
+#[test]
+fn add_shape_then_set_shape_transform_and_reserialize_succeeds_against_the_returned_id() {
+    let original = tiny_pkg_with_slide();
+
+    let (created, new_id) =
+        add_shape_and_reserialize(&original, SLIDE_PART, minimal_new_shape_spec())
+            .expect("add must succeed");
+
+    let moved = set_shape_transform_and_reserialize(
+        &created,
+        SLIDE_PART,
+        new_id,
+        ShapeTransformEdit {
+            off: Some((7_000_000, 8_000_000)),
+            ext: Some((1_000_000, 2_000_000)),
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .expect(
+        "set_shape_transform_and_reserialize must succeed against the freshly-created shape's \
+         own returned ObjectId",
+    );
+
+    let xfrm = resolve_shape_via_engine(&moved, SLIDE_PART, new_id)
+        .sp_pr
+        .unwrap()
+        .xfrm
+        .unwrap();
+    assert_eq!((xfrm.off_emu().x, xfrm.off_emu().y), (7_000_000, 8_000_000));
+    assert_eq!(
+        (xfrm.ext_emu().cx, xfrm.ext_emu().cy),
+        (1_000_000, 2_000_000)
+    );
+}
+
+#[test]
+fn add_shape_rejects_negative_extent_before_even_opening_the_container() {
+    // Deliberately NOT a valid .pptx (not even a ZIP) -- if this ever
+    // reached the container-open step, it would fail with a Container/Xml
+    // error instead of InvalidShapeExtent, proving the extent check truly
+    // runs before pptx_bytes is opened at all, the same earliest-possible
+    // "reject before writing anything" point this module's own doc
+    // comment already establishes as its standing discipline.
+    let garbage_bytes: &[u8] = b"not a zip file at all";
+
+    let result = add_shape_and_reserialize(
+        garbage_bytes,
+        SLIDE_PART,
+        NewShapeSpec {
+            ext: (-1, 100),
+            ..minimal_new_shape_spec()
+        },
+    );
+
+    assert_eq!(
+        result,
+        Err(EditError::InvalidShapeExtent { cx: -1, cy: 100 })
+    );
+}
+
+#[test]
+fn add_shape_rejects_negative_extent_on_a_real_package_and_mutates_nothing() {
+    let original = tiny_pkg_with_slide();
+
+    for bad_ext in [(-1, 100), (100, -1), (-5, -5)] {
+        let result = add_shape_and_reserialize(
+            &original,
+            SLIDE_PART,
+            NewShapeSpec {
+                ext: bad_ext,
+                ..minimal_new_shape_spec()
+            },
+        );
+        assert_eq!(
+            result,
+            Err(EditError::InvalidShapeExtent {
+                cx: bad_ext.0,
+                cy: bad_ext.1
+            })
+        );
+    }
+}
+
+#[test]
+fn add_shape_rejects_a_c0_control_character_in_text() {
+    let original = tiny_pkg_with_slide();
+
+    let result = add_shape_and_reserialize(
+        &original,
+        SLIDE_PART,
+        NewShapeSpec {
+            text: Some("bad \u{1} text".to_string()),
+            ..minimal_new_shape_spec()
+        },
+    );
+
+    assert_eq!(result, Err(EditError::InvalidShapeText));
+}
+
+#[test]
+fn add_shape_rejects_a_c0_control_character_in_name() {
+    let original = tiny_pkg_with_slide();
+
+    let result = add_shape_and_reserialize(
+        &original,
+        SLIDE_PART,
+        NewShapeSpec {
+            name: Some("bad \u{B} name".to_string()),
+            ..minimal_new_shape_spec()
+        },
+    );
+
+    assert_eq!(result, Err(EditError::InvalidShapeName));
+}
+
+#[test]
+fn add_shape_accepts_tab_lf_and_cr_in_text_unlike_other_c0_controls() {
+    let original = tiny_pkg_with_slide();
+
+    let (edited, new_id) = add_shape_and_reserialize(
+        &original,
+        SLIDE_PART,
+        NewShapeSpec {
+            text: Some("line one\nline two\ttabbed".to_string()),
+            ..minimal_new_shape_spec()
+        },
+    )
+    .expect("tab/LF are legal XML 1.0 Char content, must not be rejected");
+
+    let shape = resolve_shape_via_engine(&edited, SLIDE_PART, new_id);
+    assert_eq!(
+        shape.body.unwrap().paragraphs[0].runs[0].text,
+        "line one\nline two\ttabbed"
+    );
+}
+
+#[test]
+fn add_shape_omits_txbody_entirely_when_text_is_none() {
+    let original = tiny_pkg_with_slide();
+
+    let (edited, new_id) =
+        add_shape_and_reserialize(&original, SLIDE_PART, minimal_new_shape_spec())
+            .expect("add must succeed");
+
+    let shape = resolve_shape_via_engine(&edited, SLIDE_PART, new_id);
+    assert!(
+        shape.body.is_none(),
+        "spec.text: None must omit p:txBody entirely, not synthesize an empty one"
+    );
+}
+
+#[test]
+fn add_shape_empty_string_text_is_a_legal_run_not_an_error_and_not_txbody_absent() {
+    let original = tiny_pkg_with_slide();
+
+    let (edited, new_id) = add_shape_and_reserialize(
+        &original,
+        SLIDE_PART,
+        NewShapeSpec {
+            text: Some(String::new()),
+            ..minimal_new_shape_spec()
+        },
+    )
+    .expect("Some(\"\") must be accepted, not treated as an error");
+
+    let shape = resolve_shape_via_engine(&edited, SLIDE_PART, new_id);
+    let body = shape
+        .body
+        .expect("Some(\"\") is still Some -- p:txBody must be present, unlike the None case");
+    assert_eq!(body.paragraphs[0].runs[0].text, "");
+}
+
+#[test]
+fn add_shape_accepts_a_negative_off_since_a_shape_may_be_authored_partially_off_slide() {
+    let original = tiny_pkg_with_slide();
+
+    let (edited, new_id) = add_shape_and_reserialize(
+        &original,
+        SLIDE_PART,
+        NewShapeSpec {
+            off: (-500_000, -250_000),
+            ..minimal_new_shape_spec()
+        },
+    )
+    .expect("a negative a:off is legal ECMA ST_Coordinate, must not be rejected");
+
+    let xfrm = resolve_shape_via_engine(&edited, SLIDE_PART, new_id)
+        .sp_pr
+        .unwrap()
+        .xfrm
+        .unwrap();
+    assert_eq!((xfrm.off_emu().x, xfrm.off_emu().y), (-500_000, -250_000));
+}
+
+#[test]
+fn add_shape_default_names_follow_the_powerpoint_convention_per_kind() {
+    let original = tiny_pkg_with_slide();
+
+    for (kind, expected_prefix) in [
+        (NewShapeKind::TextBox, "TextBox "),
+        (NewShapeKind::Rectangle, "Rectangle "),
+        (NewShapeKind::Ellipse, "Oval "),
+    ] {
+        let (edited, new_id) = add_shape_and_reserialize(
+            &original,
+            SLIDE_PART,
+            NewShapeSpec {
+                kind,
+                ..minimal_new_shape_spec()
+            },
+        )
+        .expect("add must succeed");
+        let shape = resolve_shape_via_engine(&edited, SLIDE_PART, new_id);
+        assert_eq!(
+            shape.name,
+            format!("{expected_prefix}4"),
+            "kind {kind:?} must default-name with PowerPoint's own convention"
+        );
+    }
+}
+
+#[test]
+fn add_shape_ellipse_kind_produces_ellipse_prstgeom_and_no_txbox_flag() {
+    let original = tiny_pkg_with_slide();
+
+    let (edited, new_id) = add_shape_and_reserialize(
+        &original,
+        SLIDE_PART,
+        NewShapeSpec {
+            kind: NewShapeKind::Ellipse,
+            ..minimal_new_shape_spec()
+        },
+    )
+    .expect("add must succeed");
+
+    let shape = resolve_shape_via_engine(&edited, SLIDE_PART, new_id);
+    assert_eq!(sp_pr_prst(&shape), "ellipse");
+
+    // Rectangle is prstGeom "rect" too, but must NOT carry the TextBox
+    // kind's own cNvSpPr@txBox="1" flag -- checked at the byte level since
+    // that attribute isn't part of this crate's own typed Shape subset.
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let part_str = String::from_utf8_lossy(package.part(SLIDE_PART).unwrap().bytes()).into_owned();
+    assert!(
+        part_str.contains(r#"<p:cNvPr id="4" name="Oval 4"/><p:cNvSpPr/>"#),
+        "an Ellipse must have a plain p:cNvSpPr with no txBox flag at all -- got: {part_str}"
+    );
+}
+
+#[test]
+fn add_shape_produces_byte_exact_expected_xml_for_a_minimal_rectangle() {
+    let original = tiny_pkg_with_slide();
+
+    let (edited, _new_id) = add_shape_and_reserialize(
+        &original,
+        SLIDE_PART,
+        NewShapeSpec {
+            kind: NewShapeKind::Rectangle,
+            off: (10, 20),
+            ext: (30, 40),
+            text: None,
+            name: Some("MyRect".to_string()),
+        },
+    )
+    .expect("add must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let part_str = String::from_utf8_lossy(package.part(SLIDE_PART).unwrap().bytes()).into_owned();
+
+    let expected = r#"<p:sp><p:nvSpPr><p:cNvPr id="4" name="MyRect"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp>"#;
+    assert!(
+        part_str.contains(expected),
+        "expected the exact synthesized bytes {expected:?} to appear verbatim in the edited \
+         part; got: {part_str}"
+    );
+    // And it must be the part's own new LAST child, immediately before
+    // </p:spTree> -- the "appended as the new last top-level child"
+    // contract, checked at the byte level.
+    assert!(
+        part_str.contains(&format!("{expected}</p:spTree>")),
+        "the new shape must be the LAST child of p:spTree"
+    );
+}
+
+#[test]
+fn add_shape_escapes_and_round_trips_a_name_containing_xml_special_characters() {
+    let original = tiny_pkg_with_slide();
+    const TRICKY_NAME: &str = "Tom & Jerry <3 \"quoted\"";
+
+    let (edited, new_id) = add_shape_and_reserialize(
+        &original,
+        SLIDE_PART,
+        NewShapeSpec {
+            name: Some(TRICKY_NAME.to_string()),
+            ..minimal_new_shape_spec()
+        },
+    )
+    .expect("add must succeed even with XML-special characters in the name");
+
+    let shape = resolve_shape_via_engine(&edited, SLIDE_PART, new_id);
+    assert_eq!(
+        shape.name, TRICKY_NAME,
+        "the name must decode back to the exact original literal characters -- proves the \
+         attribute-value escaping is both applied and correctly reversible"
+    );
+}
+
+#[test]
+fn add_shape_escapes_and_round_trips_text_containing_xml_special_characters() {
+    let original = tiny_pkg_with_slide();
+    const TRICKY_TEXT: &str = "1 < 2 & 3 > 0, she said \"hi\"";
+
+    let (edited, new_id) = add_shape_and_reserialize(
+        &original,
+        SLIDE_PART,
+        NewShapeSpec {
+            text: Some(TRICKY_TEXT.to_string()),
+            ..minimal_new_shape_spec()
+        },
+    )
+    .expect("add must succeed even with XML-special characters in the text");
+
+    let shape = resolve_shape_via_engine(&edited, SLIDE_PART, new_id);
+    assert_eq!(
+        shape.body.unwrap().paragraphs[0].runs[0].text,
+        TRICKY_TEXT,
+        "the text must decode back to the exact original literal characters"
+    );
+}
+
+#[test]
+fn add_shape_leaves_every_pre_existing_shape_and_every_other_part_untouched() {
+    // tiny_pkg_with_style_slide's own fixture (defined in the
+    // combined-style section above) authors TEN real shapes (cNvPr ids
+    // 2..=11) -- a thorough isolation check, not just one or two siblings.
+    let original = tiny_pkg_with_style_slide();
+
+    let before: Vec<RunProps> = (2u32..=11)
+        .map(|id| {
+            resolve_run_props_via_engine(
+                &original,
+                SLIDE_PART,
+                ObjectId::derive_shape(SLIDE_PART, id),
+                0,
+                0,
+            )
+        })
+        .collect();
+
+    let (edited, new_id) =
+        add_shape_and_reserialize(&original, SLIDE_PART, minimal_new_shape_spec())
+            .expect("add must succeed");
+    assert_eq!(
+        new_id,
+        ObjectId::derive_shape(SLIDE_PART, 12),
+        "fixture's own max existing id is 11"
+    );
+
+    for (idx, id) in (2u32..=11).enumerate() {
+        let after = resolve_run_props_via_engine(
+            &edited,
+            SLIDE_PART,
+            ObjectId::derive_shape(SLIDE_PART, id),
+            0,
+            0,
+        );
+        assert_eq!(
+            before[idx], after,
+            "shape cNvPr id {id}: must resolve identically before and after an unrelated \
+             add_shape_and_reserialize call"
+        );
+    }
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn add_shape_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_slide();
+
+    let (edited, _new_id) =
+        add_shape_and_reserialize(&original, SLIDE_PART, minimal_new_shape_spec())
+            .expect("add must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE1_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE1_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte -- \
+         got: {:?}",
         String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
     );
 }
