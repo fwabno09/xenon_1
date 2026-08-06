@@ -12,25 +12,47 @@
 //! (`ResolvedShape::device_corners`, from `xenon-layout::scene` —
 //! RN-REQ-16), painted as either that quad's outline or (new:
 //! [`build_scene_with_kinds`]) one of a small, honestly-scoped set of
-//! [`PathKind`]s inscribed in that same quad. Two tiers, by confidence:
+//! [`PathKind`]s inscribed in that same quad. By confidence tier:
 //! (1) `rect`/`ellipse` are exact by construction (a `rect`/`ellipse`
 //! `prstGeom` *is* its bounding box / inscribed ellipse, no adjustable
 //! guide involved at all); (2) `diamond`/`rtTriangle`/`triangle` (plus
-//! the `flowChart*` presets that reuse one of these five geometries
-//! verbatim — see [`PathKind`]'s own doc comment) are straight-edge
-//! polygons picked specifically because ECMA-376's own preset-geometry
+//! the `flowChart*` presets that reuse one of those geometries verbatim
+//! — see [`PathKind`]'s own doc comment) are straight-edge polygons
+//! picked specifically because ECMA-376's own preset-geometry
 //! definitions give them *no* adjustable `avLst` guide (`diamond`/
 //! `rtTriangle`) or an unambiguous, universally-recognized default
-//! appearance (`triangle`'s apex-centered default) — i.e. this slice
-//! never had to guess at an adjustable numeric default it couldn't
-//! verify against a primary source in this offline environment. App K
-//! B.9's full 187-preset guide-formula evaluator (the ticket this slice
-//! is a deliberately small, honest opening corner of) is still not
-//! implemented; every preset outside this five-name set (`custGeom`
-//! included) still renders as [`PathKind::Rect`] — its bounding box, an
-//! honest under-approximation, never a fabricated outline. `build_scene`
-//! (no kinds) still renders everything as a rectangle, unchanged, for
-//! callers with no shape-kind data to supply.
+//! appearance (`triangle`'s apex-centered default); (3) — new this round
+//! — `flowChartInputOutput`/`flowChartManualOperation`/
+//! `flowChartPreparation`/`flowChartManualInput` are a *different* class
+//! of safe pick from tier (2): each has *no* `avLst` at all (like
+//! `diamond`/`rtTriangle`) **and** each one's own `<a:path w="…" h="…">`
+//! declares an explicit path-local coordinate space distinct from the
+//! shape's own EMU `w`/`h` (App K B.9's own "custGeom guides evaluate in
+//! the path's coordinate space" rule, which turns out to apply to these
+//! *preset* geometries too) — so every one of their vertex fractions is
+//! a plain per-axis `coord / declared_dim` ratio with no `ss = min(w, h)`
+//! cross-dimension term anywhere, exactly like `diamond`'s edge
+//! midpoints, and unlike (say) the real adjustable `parallelogram`/
+//! `trapezoid`/`hexagon` presets (whose own default-`adj` insets *do*
+//! scale by `ss`, so a single fixed local-frame fraction is only exact
+//! at one specific aspect ratio for those three — correctly implementing
+//! them needs the shape's own real device aspect ratio, not just this
+//! module's fixed per-kind point list, so this round leaves them
+//! unmapped rather than rendering a silently-aspect-wrong outline).
+//! Verified this round against a real ECMA-376 `presetShapeDefinitions.xml`
+//! copy (Apache POI's vendored copy, fetched over the network for this
+//! verification only — *not* itself committed to this repo; the
+//! project's own vendor-with-recorded-hash ticket, App K B.9, remains
+//! separate, not-yet-done Phase-0 work) rather than from memory, the
+//! same "never guess a primary-source fact" bar the tier-(2) doc comment
+//! above states for round 1's own picks. App K B.9's full 187-preset
+//! guide-formula evaluator (the ticket this slice is a deliberately
+//! small, honest opening corner of) is still not implemented; every
+//! preset outside this now-nine-name set (`custGeom` included) still
+//! renders as [`PathKind::Rect`] — its bounding box, an honest under-
+//! approximation, never a fabricated outline. `build_scene` (no kinds)
+//! still renders everything as a rectangle, unchanged, for callers with
+//! no shape-kind data to supply.
 
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
@@ -93,6 +115,29 @@ pub enum PathKind {
     /// resolved anywhere in this engine yet) still renders as this
     /// default apex position, not a fabricated non-default one.
     Triangle,
+    /// `prstGeom prst="flowChartInputOutput"` (the "Input/Output"
+    /// flowchart parallelogram) — no `avLst`; verified vertices (`<a:path
+    /// w="5" h="5">`, this module's own doc comment): `(0,5)`→bottom-left,
+    /// `(1,0)`→top-left (20% in from the left), `(5,0)`→top-right,
+    /// `(4,5)`→bottom-right (20% in from the right).
+    FlowChartInputOutput,
+    /// `prstGeom prst="flowChartManualOperation"` (an inverted, narrower-
+    /// at-the-bottom trapezoid) — no `avLst`; verified vertices (`<a:path
+    /// w="5" h="5">`): `(0,0)`→top-left, `(5,0)`→top-right, `(4,5)`→
+    /// bottom-right (20% in from the right), `(1,5)`→bottom-left (20% in
+    /// from the left).
+    FlowChartManualOperation,
+    /// `prstGeom prst="flowChartPreparation"` (an elongated hexagon,
+    /// pointed left and right) — no `avLst`; verified vertices (`<a:path
+    /// w="10" h="10">`): `(0,5)`→left-middle, `(2,0)`→upper-left (20% in),
+    /// `(8,0)`→upper-right (20% in from the right), `(10,5)`→right-
+    /// middle, `(8,10)`→lower-right, `(2,10)`→lower-left.
+    FlowChartPreparation,
+    /// `prstGeom prst="flowChartManualInput"` (a card with its top edge
+    /// sloped up from the left) — no `avLst`; verified vertices (`<a:path
+    /// w="5" h="5">`): `(0,1)`→left edge, 20% down from the top, `(5,0)`→
+    /// top-right corner, `(5,5)`→bottom-right, `(0,5)`→bottom-left.
+    FlowChartManualInput,
 }
 
 impl PathKind {
@@ -115,6 +160,32 @@ impl PathKind {
             PathKind::RightTriangle => Some(&[(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]),
             // Apex top-center, then bottom-right, then bottom-left.
             PathKind::Triangle => Some(&[(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]),
+            // Bottom-left, top-left (20% in), top-right, bottom-right
+            // (20% in) — this variant's own doc comment has the verified
+            // path-space source coordinates this is derived from.
+            PathKind::FlowChartInputOutput => {
+                Some(&[(-1.0, 1.0), (-0.6, -1.0), (1.0, -1.0), (0.6, 1.0)])
+            }
+            // Top-left, top-right, bottom-right (20% in), bottom-left
+            // (20% in).
+            PathKind::FlowChartManualOperation => {
+                Some(&[(-1.0, -1.0), (1.0, -1.0), (0.6, 1.0), (-0.6, 1.0)])
+            }
+            // Left-middle, upper-left (20% in), upper-right (20% in),
+            // right-middle, lower-right (20% in), lower-left (20% in).
+            PathKind::FlowChartPreparation => Some(&[
+                (-1.0, 0.0),
+                (-0.6, -1.0),
+                (0.6, -1.0),
+                (1.0, 0.0),
+                (0.6, 1.0),
+                (-0.6, 1.0),
+            ]),
+            // Left edge 20% down from the top, top-right, bottom-right,
+            // bottom-left.
+            PathKind::FlowChartManualInput => {
+                Some(&[(-1.0, -0.6), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)])
+            }
         }
     }
 }
@@ -484,6 +555,41 @@ mod tests {
         assert_eq!(
             PathKind::Triangle.polygon_points(),
             Some([(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].as_slice())
+        );
+    }
+
+    /// Round-2 addition, same STRUCTURE-not-just-presence bar as the test
+    /// above: every one of the four new flowchart polygons' vertices,
+    /// exact and in the documented order (each one hand-derived from a
+    /// real, verified `presetShapeDefinitions.xml` copy — see each
+    /// variant's own doc comment).
+    #[test]
+    fn polygon_points_returns_the_exact_new_flow_chart_vertices() {
+        assert_eq!(
+            PathKind::FlowChartInputOutput.polygon_points(),
+            Some([(-1.0, 1.0), (-0.6, -1.0), (1.0, -1.0), (0.6, 1.0)].as_slice())
+        );
+        assert_eq!(
+            PathKind::FlowChartManualOperation.polygon_points(),
+            Some([(-1.0, -1.0), (1.0, -1.0), (0.6, 1.0), (-0.6, 1.0)].as_slice())
+        );
+        assert_eq!(
+            PathKind::FlowChartPreparation.polygon_points(),
+            Some(
+                [
+                    (-1.0, 0.0),
+                    (-0.6, -1.0),
+                    (0.6, -1.0),
+                    (1.0, 0.0),
+                    (0.6, 1.0),
+                    (-0.6, 1.0),
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            PathKind::FlowChartManualInput.polygon_points(),
+            Some([(-1.0, -0.6), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].as_slice())
         );
     }
 

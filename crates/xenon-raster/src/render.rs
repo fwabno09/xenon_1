@@ -690,14 +690,20 @@ fn paint_scene(
                 }
                 backend.stroke_quad_ellipse(&quad, stroke, width_px, style);
             }
-            PathKind::Diamond | PathKind::RightTriangle | PathKind::Triangle => {
+            PathKind::Diamond
+            | PathKind::RightTriangle
+            | PathKind::Triangle
+            | PathKind::FlowChartInputOutput
+            | PathKind::FlowChartManualOperation
+            | PathKind::FlowChartPreparation
+            | PathKind::FlowChartManualInput => {
                 // The straight-edge polygon inscribed in `quad`'s true
-                // parallelogram (RN-REQ-16 extended to these three
-                // presets the same way it already covers `Ellipse`) —
-                // `polygon_points` is `None` only for `Rect`/`Ellipse`,
-                // both handled by their own arms above, so this is
-                // always `Some` here; an empty slice degrades to
-                // painting nothing rather than panicking.
+                // parallelogram (RN-REQ-16 extended to these presets the
+                // same way it already covers `Ellipse`) — `polygon_points`
+                // is `None` only for `Rect`/`Ellipse`, both handled by
+                // their own arms above, so this is always `Some` here; an
+                // empty slice degrades to painting nothing rather than
+                // panicking.
                 let points = kind.polygon_points().unwrap_or(&[]);
                 if image_painted {
                     // Already painted above; an image always wins over
