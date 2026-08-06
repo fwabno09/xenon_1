@@ -1668,6 +1668,12 @@ fn build_sppr(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> SpPr {
 /// `dup`/`seen`/`internal`/`breach` bookkeeping is meaningless here too:
 /// nothing this function returns is an [`ObjectId`], and this scan never
 /// runs across a whole part, only one `p:spPr`'s own direct children).
+/// `shape_count`/`shapes_breach_diagnosed` (SPEC-14 `max_shapes`
+/// bookkeeping, [`Ctx`]'s own doc comment) are equally inert here, seeded
+/// at their real, zeroed `lift_part`-entry values: [`shape_liftable`], the
+/// only function that ever reads or advances them, is never reached from
+/// this scan (it walks `p:spTree`'s own shape candidates; this function
+/// walks one already-identified `p:spPr`'s own direct children instead).
 pub(crate) fn scan_sp_pr_fill_and_ln(
     tree: &RawTree,
     sp_pr_node: usize,
@@ -1681,6 +1687,8 @@ pub(crate) fn scan_sp_pr_fill_and_ln(
         seen: BTreeSet::new(),
         internal: None,
         breach: false,
+        shape_count: 0,
+        shapes_breach_diagnosed: false,
         diags: &mut diags,
     };
     let filler_at = |node: usize| ChildRef { ordinal: 0, node };
