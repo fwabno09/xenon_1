@@ -10,9 +10,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use xenon_model::edit::{
-    add_shape_and_reserialize, set_run_color_and_reserialize, set_run_style_and_reserialize,
-    set_run_text_and_reserialize, set_shape_transform_and_reserialize, EditError, NewShapeKind,
-    NewShapeSpec, RunStyleEdit, ShapeTransformEdit,
+    add_shape_and_reserialize, delete_paragraph_and_reserialize, delete_shape_and_reserialize,
+    duplicate_shape_and_reserialize, group_shapes_and_reserialize,
+    insert_paragraph_and_reserialize, reorder_shape_z_order_and_reserialize,
+    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
+    set_shape_fill_and_reserialize, set_shape_line_and_reserialize,
+    set_shape_transform_and_reserialize, set_slide_background_and_reserialize,
+    ungroup_shapes_and_reserialize, EditError, NewShapeKind, NewShapeSpec, RunStyleEdit,
+    ShapeFillEdit, ShapeLineEdit, ShapeTransformEdit, SlideBackgroundEdit, ZOrderMove,
 };
 use xenon_model::index::ModelIndex;
 use xenon_model::lift::lift_part;
@@ -20,7 +25,8 @@ use xenon_model::loss::detect_losses;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{
-    ChildRef, ColorSpec, ColorValue, RunProps, Shape, ShapeNode, UnderlineKind, UnknownBag, Xfrm,
+    ChildRef, ColorSpec, ColorValue, FillChoiceKind, GroupShape, LiftedPart, RunProps, Shape,
+    ShapeNode, SpPr, UnderlineKind, UnknownBag, Xfrm,
 };
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
@@ -3390,6 +3396,3245 @@ fn add_shape_preserves_the_parts_own_xml_declaration_byte_for_byte() {
         .split(|&b| b == b'\n')
         .next()
         .expect("SLIDE1_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte -- \
+         got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+// ----------------------------------------------------- paragraph-lifecycle path
+
+/// Slide for [`insert_paragraph_and_reserialize`]/[`delete_paragraph_and_reserialize`].
+/// Shape `cNvPr id="2"` ("ThreePara") has THREE paragraphs ("First",
+/// "Second", "Third") -- enough to exercise insert/delete at the start,
+/// middle, and end, and to delete down to one paragraph before
+/// [`EditError::CannotDeleteLastParagraph`] must reject the final delete.
+/// Shape `id="3"` ("OnePara") has exactly ONE paragraph ("Solo") -- the
+/// direct "cannot delete your only paragraph" case, no need to delete
+/// twice first. Shape `id="4"` ("Sibling") has ONE paragraph ("Untouched")
+/// -- a pure sibling-isolation witness, never itself targeted by any edit
+/// in this section's own tests. A root-level `p:clrMapOvr` after
+/// `p:cSld` exercises the root `UnknownBag` on the re-emitted part too,
+/// the same fixture-design posture [`SLIDE1_XML`] already establishes.
+const SLIDE_PARA_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="ThreePara"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>First</a:t></a:r></a:p><a:p><a:r><a:t>Second</a:t></a:r></a:p><a:p><a:r><a:t>Third</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="OnePara"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Solo</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="Sibling"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Untouched</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"#;
+
+fn tiny_pkg_with_para_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_PARA_XML),
+    ])
+}
+
+/// Re-open `pptx_bytes` through the engine's own real read path
+/// (`Package::open` + `lift_part`, same oracle every other
+/// `resolve_*_via_engine` helper in this file already uses) and return the
+/// target TOP-LEVEL shape's own freshly-lifted paragraph list, each
+/// paragraph reduced to its own first run's text (empty string for a
+/// paragraph with no runs at all) -- enough to assert both the exact TEXT
+/// and the exact COUNT/ORDER of paragraphs after an insert/delete, the one
+/// fact every test in this section cares about.
+fn resolve_paragraph_texts_via_engine(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+) -> Vec<String> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected package-open diagnostics: {:?}",
+        package.diagnostics()
+    );
+    let part = package.part(part_name).expect("part present");
+    let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, part_name, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("part must still be shape-bearing after the edit");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    let shape = lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(|n| match n {
+            ShapeNode::Shape(s) if s.id == shape_id => Some(s),
+            _ => None,
+        })
+        .expect("target shape still present after the edit");
+    shape
+        .body
+        .as_ref()
+        .expect("shape still has a text body")
+        .paragraphs
+        .iter()
+        .map(|p| p.runs.first().map_or(String::new(), |r| r.text.clone()))
+        .collect()
+}
+
+/// The group-nested counterpart of [`resolve_paragraph_texts_via_engine`],
+/// via [`resolve_shape_node_at_any_depth`] (the same `ModelIndex`-backed
+/// any-depth lookup the group-nested run-style/run-text/shape-transform
+/// tests above already use).
+fn resolve_nested_paragraph_texts_via_engine(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+) -> Vec<String> {
+    let node = resolve_shape_node_at_any_depth(pptx_bytes, part_name, shape_id);
+    let ShapeNode::Shape(shape) = &node else {
+        panic!("shape {shape_id:?}: expected ShapeNode::Shape, got a different variant");
+    };
+    shape
+        .body
+        .as_ref()
+        .expect("shape still has a text body")
+        .paragraphs
+        .iter()
+        .map(|p| p.runs.first().map_or(String::new(), |r| r.text.clone()))
+        .collect()
+}
+
+#[test]
+fn insert_paragraph_at_the_start_shifts_existing_paragraphs_down() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 0, "Zero".to_string())
+            .expect("insert must succeed");
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, shape_id),
+        vec!["Zero", "First", "Second", "Third"]
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn insert_paragraph_in_the_middle_splices_between_existing_siblings() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 2, "Between".to_string())
+            .expect("insert must succeed");
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, shape_id),
+        vec!["First", "Second", "Between", "Third"]
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn insert_paragraph_at_index_equal_to_len_appends_as_the_last_paragraph() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = insert_paragraph_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        3,
+        "Appended".to_string(),
+    )
+    .expect("at_index == body.paragraphs.len() must be accepted -- the documented append case");
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, shape_id),
+        vec!["First", "Second", "Third", "Appended"]
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn insert_paragraph_on_a_single_paragraph_shape_at_both_valid_positions() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let before_solo =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 0, "Before".to_string())
+            .expect("at_index 0 on a one-paragraph shape must succeed");
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&before_solo, SLIDE_PART, shape_id),
+        vec!["Before", "Solo"]
+    );
+
+    let after_solo =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 1, "After".to_string())
+            .expect("at_index == len() (1) on a one-paragraph shape must succeed");
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&after_solo, SLIDE_PART, shape_id),
+        vec!["Solo", "After"]
+    );
+}
+
+#[test]
+fn insert_paragraph_rejects_at_index_past_the_end() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 4, "TooFar".to_string());
+    assert_eq!(
+        result,
+        Err(EditError::ParagraphInsertIndexOutOfRange {
+            shape_id,
+            at_index: 4,
+        }),
+        "body.paragraphs.len() is 3, so 0..=3 is valid and 4 must be rejected"
+    );
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&original, SLIDE_PART, shape_id),
+        vec!["First", "Second", "Third"],
+        "a rejected insert must leave the shape completely unaffected"
+    );
+}
+
+#[test]
+fn insert_paragraph_produces_the_exact_synthesized_bytes_spliced_between_siblings() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = insert_paragraph_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        1,
+        "Inserted".to_string(),
+    )
+    .expect("insert must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let part_str = String::from_utf8_lossy(package.part(SLIDE_PART).unwrap().bytes()).into_owned();
+
+    let expected_in_context = "<a:p><a:r><a:t>First</a:t></a:r></a:p><a:p><a:r><a:t>Inserted</a:t>\
+                                </a:r></a:p><a:p><a:r><a:t>Second</a:t></a:r></a:p>";
+    assert!(
+        part_str.contains(expected_in_context),
+        "expected the exact synthesized bytes -- no a:pPr, no a:rPr -- spliced verbatim between \
+         First and Second; got: {part_str}"
+    );
+}
+
+#[test]
+fn insert_paragraph_escapes_and_round_trips_text_containing_xml_special_characters() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+    const TRICKY_TEXT: &str = "1 < 2 & 3 > 0, she said \"hi\"";
+
+    let edited = insert_paragraph_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        3,
+        TRICKY_TEXT.to_string(),
+    )
+    .expect("insert must succeed even with XML-special characters in the text");
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, shape_id),
+        vec!["First", "Second", "Third", TRICKY_TEXT],
+        "the text must decode back to the exact original literal characters"
+    );
+}
+
+#[test]
+fn insert_paragraph_rejects_a_c0_control_character_in_text() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    for bad in ["contains \u{1} here", "contains \u{B} (vertical tab) here"] {
+        let result =
+            insert_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 1, bad.to_string());
+        assert_eq!(
+            result,
+            Err(EditError::InvalidParagraphText {
+                shape_id,
+                at_index: 1,
+            }),
+            "a C0 control character (other than tab/LF/CR) must be a named error, not a panic \
+             or a silently written malformed document -- input was {bad:?}"
+        );
+    }
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&original, SLIDE_PART, shape_id),
+        vec!["First", "Second", "Third"],
+        "a rejected insert must leave the shape completely unaffected"
+    );
+}
+
+#[test]
+fn insert_paragraph_accepts_tab_lf_and_cr_unlike_other_c0_controls() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+    const TEXT_WITH_LEGAL_CONTROLS: &str = "tab\there\nnewline\rcr";
+
+    let edited = insert_paragraph_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        3,
+        TEXT_WITH_LEGAL_CONTROLS.to_string(),
+    )
+    .expect("tab/LF/CR must be accepted, not rejected as illegal control characters");
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, shape_id),
+        vec!["First", "Second", "Third", TEXT_WITH_LEGAL_CONTROLS]
+    );
+}
+
+#[test]
+fn insert_paragraph_empty_string_text_is_a_legal_paragraph_not_an_error() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 3, String::new())
+            .expect("an empty string is a legal, deliberately-empty run, not an error");
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, shape_id),
+        vec!["First", "Second", "Third", ""]
+    );
+}
+
+#[test]
+fn insert_paragraph_on_a_shape_with_no_txbody_at_all_is_shapehasnotextbody() {
+    // tiny_pkg_with_xfrm_slide's own fixture (defined in the shape-transform
+    // section above) authors several p:sp elements with p:spPr but NO
+    // p:txBody at all -- exactly the case this test needs.
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 0, "Text".to_string());
+    assert_eq!(result, Err(EditError::ShapeHasNoTextBody { shape_id }));
+}
+
+#[test]
+fn insert_paragraph_unknown_shape_id_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_para_slide();
+    let bogus_id = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let result =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, bogus_id, 0, "Text".to_string());
+    assert_eq!(result, Err(EditError::ShapeNotFound { shape_id: bogus_id }));
+}
+
+#[test]
+fn insert_paragraph_leaves_sibling_shapes_untouched() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 1, "New".to_string())
+            .expect("insert must succeed");
+
+    let sibling_one_para = ObjectId::derive_shape(SLIDE_PART, 3);
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, sibling_one_para),
+        vec!["Solo"]
+    );
+    let sibling_plain = ObjectId::derive_shape(SLIDE_PART, 4);
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, sibling_plain),
+        vec!["Untouched"]
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn insert_paragraph_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 0, "Zero".to_string())
+            .expect("insert must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_PARA_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_PARA_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte -- \
+         got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+/// Deliberately uses [`set_run_text_and_reserialize`], not
+/// [`set_run_style_and_reserialize`], as the composability witness: a
+/// freshly-synthesized paragraph's own run has NO `a:rPr` at all
+/// ([`synthesize_new_paragraph_xml`]'s own doc comment -- exactly
+/// `<a:p><a:r><a:t>…</a:t></a:r></a:p>`), and `set_run_style_and_reserialize`
+/// requires one to already be present
+/// ([`EditError::RunHasNoProperties`]); `set_run_text_and_reserialize` is
+/// the primitive explicitly documented to work on a bare run with no
+/// `a:rPr` at all, the same reason
+/// `add_shape_then_set_run_text_and_reserialize_succeeds_against_the_returned_id`
+/// above already composes `add_shape_and_reserialize` with THIS same
+/// primitive rather than the style one, for an identical bare new run one
+/// level up.
+#[test]
+fn insert_paragraph_then_set_run_text_and_reserialize_succeeds_against_the_new_paragraph() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let inserted =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 3, "Initial".to_string())
+            .expect("insert must succeed");
+
+    let retyped = set_run_text_and_reserialize(&inserted, SLIDE_PART, shape_id, 3, 0, "Retyped")
+        .expect(
+            "set_run_text_and_reserialize must succeed against the freshly-inserted paragraph's \
+             own index -- this is the concrete proof it is a real, addressable member of the \
+             model, not just bytes that happen to parse",
+        );
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&retyped, SLIDE_PART, shape_id),
+        vec!["First", "Second", "Third", "Retyped"]
+    );
+}
+
+#[test]
+fn insert_paragraph_reaches_a_shape_nested_inside_a_group() {
+    let original = tiny_pkg_with_group_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 11); // NestedTarget, one p:grpSp deep
+
+    let edited = insert_paragraph_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        1,
+        "NestedNew".to_string(),
+    )
+    .expect("insert must succeed against a shape nested inside a group");
+
+    assert_eq!(
+        resolve_nested_paragraph_texts_via_engine(&edited, SLIDE_PART, shape_id),
+        vec!["NestedTarget", "NestedNew"]
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn delete_paragraph_removes_the_middle_one_and_shifts_the_rest_up() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = delete_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 1)
+        .expect("delete must succeed");
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, shape_id),
+        vec!["First", "Third"]
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn delete_paragraph_removes_the_first_one() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = delete_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 0)
+        .expect("delete must succeed");
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, shape_id),
+        vec!["Second", "Third"]
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn delete_paragraph_removes_the_last_one() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = delete_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 2)
+        .expect("delete must succeed");
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, shape_id),
+        vec!["First", "Second"]
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn delete_paragraph_produces_the_exact_expected_bytes_making_neighbors_adjacent() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = delete_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 1)
+        .expect("delete must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let part_str = String::from_utf8_lossy(package.part(SLIDE_PART).unwrap().bytes()).into_owned();
+
+    assert!(
+        !part_str.contains("Second"),
+        "the deleted paragraph's own text must not appear anywhere in the re-emitted part"
+    );
+    assert!(
+        part_str.contains(
+            "<a:p><a:r><a:t>First</a:t></a:r></a:p><a:p><a:r><a:t>Third</a:t></a:r></a:p>"
+        ),
+        "First and Third must now be immediately adjacent, byte for byte; got: {part_str}"
+    );
+}
+
+#[test]
+fn delete_paragraph_rejects_out_of_range_index() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = delete_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 3);
+    assert_eq!(
+        result,
+        Err(EditError::ParagraphIndexOutOfRange {
+            shape_id,
+            paragraph_index: 3,
+        })
+    );
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&original, SLIDE_PART, shape_id),
+        vec!["First", "Second", "Third"],
+        "a rejected delete must leave the shape completely unaffected"
+    );
+}
+
+#[test]
+fn delete_paragraph_rejects_deleting_the_only_remaining_paragraph() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let result = delete_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 0);
+    assert_eq!(
+        result,
+        Err(EditError::CannotDeleteLastParagraph { shape_id })
+    );
+
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&original, SLIDE_PART, shape_id),
+        vec!["Solo"],
+        "a rejected delete must leave the shape completely unaffected"
+    );
+}
+
+#[test]
+fn delete_paragraph_down_to_one_then_rejects_the_final_delete() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let after_one = delete_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 1)
+        .expect("first delete (of 3) must succeed");
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&after_one, SLIDE_PART, shape_id),
+        vec!["First", "Third"]
+    );
+
+    let after_two = delete_paragraph_and_reserialize(&after_one, SLIDE_PART, shape_id, 0)
+        .expect("second delete (of 2) must succeed");
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&after_two, SLIDE_PART, shape_id),
+        vec!["Third"]
+    );
+
+    let result = delete_paragraph_and_reserialize(&after_two, SLIDE_PART, shape_id, 0);
+    assert_eq!(
+        result,
+        Err(EditError::CannotDeleteLastParagraph { shape_id }),
+        "the third delete would empty p:txBody down to zero a:p children -- ECMA-376 \
+         CT_TextBody requires minOccurs=1, so this must be rejected"
+    );
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&after_two, SLIDE_PART, shape_id),
+        vec!["Third"],
+        "the rejected final delete must leave the shape completely unaffected"
+    );
+}
+
+#[test]
+fn delete_paragraph_unknown_shape_id_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_para_slide();
+    let bogus_id = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let result = delete_paragraph_and_reserialize(&original, SLIDE_PART, bogus_id, 0);
+    assert_eq!(result, Err(EditError::ShapeNotFound { shape_id: bogus_id }));
+}
+
+#[test]
+fn delete_paragraph_on_a_shape_with_no_txbody_at_all_is_shapehasnotextbody() {
+    let original = tiny_pkg_with_xfrm_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = delete_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 0);
+    assert_eq!(result, Err(EditError::ShapeHasNoTextBody { shape_id }));
+}
+
+#[test]
+fn delete_paragraph_leaves_sibling_shapes_untouched() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = delete_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 1)
+        .expect("delete must succeed");
+
+    let sibling_one_para = ObjectId::derive_shape(SLIDE_PART, 3);
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, sibling_one_para),
+        vec!["Solo"]
+    );
+    let sibling_plain = ObjectId::derive_shape(SLIDE_PART, 4);
+    assert_eq!(
+        resolve_paragraph_texts_via_engine(&edited, SLIDE_PART, sibling_plain),
+        vec!["Untouched"]
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn delete_paragraph_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_para_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = delete_paragraph_and_reserialize(&original, SLIDE_PART, shape_id, 0)
+        .expect("delete must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_PARA_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_PARA_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte -- \
+         got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+#[test]
+fn delete_paragraph_reaches_a_shape_nested_inside_a_group() {
+    let original = tiny_pkg_with_group_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 11); // NestedTarget, one p:grpSp deep
+
+    // Set up a 2-paragraph nested shape first (insert_paragraph_and_reserialize's
+    // own group reach, already proved separately above), then delete the
+    // FIRST of the two -- proving delete's group reach independently
+    // without needing a second, dedicated multi-paragraph group fixture.
+    let with_second = insert_paragraph_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        1,
+        "NestedSecond".to_string(),
+    )
+    .expect("insert must succeed to set up a 2-paragraph nested shape");
+
+    let deleted = delete_paragraph_and_reserialize(&with_second, SLIDE_PART, shape_id, 0)
+        .expect("delete must succeed against a shape nested inside a group");
+
+    assert_eq!(
+        resolve_nested_paragraph_texts_via_engine(&deleted, SLIDE_PART, shape_id),
+        vec!["NestedSecond"]
+    );
+}
+
+// ---------------------------------------------------------- z-order edit path
+
+/// A slide proving `reorder_shape_z_order_and_reserialize`'s own reach and
+/// scope:
+///
+/// - Top level: `id="2"` `First`, `id="3"` `Second`, `id="10"` `OuterGroup`
+///   (a `p:grpSp`, itself a sibling of `First`/`Second`) -- three
+///   top-level children, mixed kind (two `Shape`, one `Group`), enough to
+///   exercise all four [`ZOrderMove`] variants plus both boundary no-ops
+///   at the top level.
+/// - `OuterGroup` (`id="10"`) contains `id="11"` `Inner1`, `id="12"`
+///   `Inner2`, and `id="20"` `DeepGroup` (another `p:grpSp`, nested ONE
+///   level deep) -- again mixed kind, three children.
+/// - `DeepGroup` (`id="20"`) contains `id="21"` `Deep1` and `id="22"`
+///   `Deep2` -- two children, nested TWO levels deep, proving the
+///   recursive descent genuinely reaches more than one level.
+///
+/// A brand-new fixture rather than reusing `SLIDE_GROUP_XML` above: this
+/// section needs at least 2 children at EVERY level (top, one level deep,
+/// two levels deep) to demonstrate a genuine positional swap at each
+/// depth, which `SLIDE_GROUP_XML`'s own single-child `InnerGroup` cannot
+/// offer -- and `SLIDE_GROUP_XML` is already relied on by many tests
+/// above, not a fixture to risk editing for an unrelated section.
+const SLIDE_ZORDER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="First"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>First</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Second"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Second</a:t></a:r></a:p></p:txBody></p:sp><p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="OuterGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="11" name="Inner1"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Inner1</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="12" name="Inner2"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Inner2</a:t></a:r></a:p></p:txBody></p:sp><p:grpSp><p:nvGrpSpPr><p:cNvPr id="20" name="DeepGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="21" name="Deep1"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Deep1</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="22" name="Deep2"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Deep2</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:grpSp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_zorder_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_ZORDER_XML),
+    ])
+}
+
+/// Re-open `pptx_bytes` through the engine's own real read path
+/// (`Package::open` + `lift_part`, the same oracle every `resolve_*`
+/// helper above already uses) and return the TOP-LEVEL `p:spTree`
+/// children's own ids, in their current array/document order -- the
+/// z-order itself (this crate's own render pipeline, confirmed rather
+/// than assumed -- see [`ZOrderMove`]'s own doc comment).
+fn resolve_top_level_shape_order(pptx_bytes: &[u8], part_name: &str) -> Vec<ObjectId> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected package-open diagnostics: {:?}",
+        package.diagnostics()
+    );
+    let part = package.part(part_name).expect("part present");
+    let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, part_name, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("part must still be shape-bearing after the edit");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    lifted.tree.shapes.iter().map(ShapeNode::id).collect()
+}
+
+/// Same oracle as [`resolve_top_level_shape_order`], one level down: the
+/// named GROUP's own `children`, in their current array/document order.
+/// Panics if `group_id` is not present, at any depth, or does not
+/// resolve to a [`ShapeNode::Group`].
+fn resolve_group_children_order(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    group_id: ObjectId,
+) -> Vec<ObjectId> {
+    let node = resolve_shape_node_at_any_depth(pptx_bytes, part_name, group_id);
+    let ShapeNode::Group(group) = &node else {
+        panic!("shape {group_id:?}: expected ShapeNode::Group, got a different variant");
+    };
+    group.children.iter().map(ShapeNode::id).collect()
+}
+
+fn zid(cnvpr_id: u32) -> ObjectId {
+    ObjectId::derive_shape(SLIDE_PART, cnvpr_id)
+}
+
+#[test]
+fn reorder_forward_swaps_with_next_top_level_sibling() {
+    let original = tiny_pkg_with_zorder_slide();
+    assert_eq!(
+        resolve_top_level_shape_order(&original, SLIDE_PART),
+        vec![zid(2), zid(3), zid(10)]
+    );
+
+    let edited =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, zid(2), ZOrderMove::Forward)
+            .expect("reorder must succeed");
+
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(3), zid(2), zid(10)],
+        "Forward must swap the target with its next LATER sibling only"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn reorder_backward_swaps_with_previous_top_level_sibling() {
+    let original = tiny_pkg_with_zorder_slide();
+
+    let edited =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, zid(10), ZOrderMove::Backward)
+            .expect("reorder must succeed");
+
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), zid(10), zid(3)],
+        "Backward must swap the target with its next EARLIER sibling only"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn reorder_to_front_moves_to_the_very_end_shifting_everyone_else_left() {
+    let original = tiny_pkg_with_zorder_slide();
+
+    let edited =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, zid(2), ZOrderMove::ToFront)
+            .expect("reorder must succeed");
+
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(3), zid(10), zid(2)],
+        "ToFront must move the target to the very end, preserving every other \
+         sibling's own relative order"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn reorder_to_back_moves_to_the_very_start_shifting_everyone_else_right() {
+    let original = tiny_pkg_with_zorder_slide();
+
+    let edited =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, zid(10), ZOrderMove::ToBack)
+            .expect("reorder must succeed");
+
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(10), zid(2), zid(3)],
+        "ToBack must move the target to the very start, preserving every other \
+         sibling's own relative order"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+/// Every part's target part bytes, decompressed -- used by the two
+/// documented-no-op tests below to assert not merely "order unchanged"
+/// but the STRONGER claim "content byte-for-byte identical to the
+/// original", since a true no-op reorder re-derives every byte from each
+/// child's own untouched original span in its own untouched original
+/// position.
+fn part_bytes(pptx_bytes: &[u8], part_name: &str) -> Vec<u8> {
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &XmlLimits::default()).expect("bytes must open");
+    package
+        .part(part_name)
+        .expect("part present")
+        .bytes()
+        .to_vec()
+}
+
+#[test]
+fn reorder_forward_at_last_position_is_a_documented_noop_not_an_error() {
+    let original = tiny_pkg_with_zorder_slide();
+
+    let edited =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, zid(10), ZOrderMove::Forward)
+            .expect("Forward at the last position must succeed, not error");
+
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), zid(3), zid(10)],
+        "order must be completely unchanged"
+    );
+    assert_eq!(
+        part_bytes(&original, SLIDE_PART),
+        part_bytes(&edited, SLIDE_PART),
+        "a true no-op reorder must re-derive byte-for-byte identical part content"
+    );
+}
+
+#[test]
+fn reorder_backward_at_first_position_is_a_documented_noop_not_an_error() {
+    let original = tiny_pkg_with_zorder_slide();
+
+    let edited =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, zid(2), ZOrderMove::Backward)
+            .expect("Backward at the first position must succeed, not error");
+
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), zid(3), zid(10)],
+        "order must be completely unchanged"
+    );
+    assert_eq!(
+        part_bytes(&original, SLIDE_PART),
+        part_bytes(&edited, SLIDE_PART),
+        "a true no-op reorder must re-derive byte-for-byte identical part content"
+    );
+}
+
+#[test]
+fn reorder_one_level_deep_inside_a_group_only_reorders_within_that_group() {
+    let original = tiny_pkg_with_zorder_slide();
+    assert_eq!(
+        resolve_group_children_order(&original, SLIDE_PART, zid(10)),
+        vec![zid(11), zid(12), zid(20)]
+    );
+
+    let edited =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, zid(11), ZOrderMove::Forward)
+            .expect("reorder must succeed");
+
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(10)),
+        vec![zid(12), zid(11), zid(20)],
+        "the target must move within OuterGroup's own children"
+    );
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), zid(3), zid(10)],
+        "OuterGroup's own position among ITS siblings must be completely \
+         unaffected by a reorder happening inside it -- the 'never crosses a \
+         group boundary' v1 scope boundary"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn reorder_two_levels_deep_proves_genuine_recursion_scoped_to_that_one_level() {
+    let original = tiny_pkg_with_zorder_slide();
+    assert_eq!(
+        resolve_group_children_order(&original, SLIDE_PART, zid(20)),
+        vec![zid(21), zid(22)]
+    );
+
+    let edited =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, zid(21), ZOrderMove::Forward)
+            .expect("reorder must succeed");
+
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(20)),
+        vec![zid(22), zid(21)],
+        "the target must move within DeepGroup's own children, two levels deep"
+    );
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(10)),
+        vec![zid(11), zid(12), zid(20)],
+        "OuterGroup's own children order (one level up from the target) must \
+         be completely unaffected"
+    );
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), zid(3), zid(10)],
+        "the top level must be completely unaffected"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn reorder_to_back_one_level_deep_moves_a_whole_group_among_its_own_siblings() {
+    let original = tiny_pkg_with_zorder_slide();
+
+    // id="20" (DeepGroup) is itself a ShapeNode::Group, not a Shape --
+    // proves this primitive is generic over EVERY ShapeNode kind, not
+    // just Shape/Connector like every mutate-path entry point above it
+    // in this module (reorder_shape_z_order_and_reserialize's own doc
+    // comment).
+    let edited =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, zid(20), ZOrderMove::ToBack)
+            .expect("reorder must succeed");
+
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(10)),
+        vec![zid(20), zid(11), zid(12)],
+        "ToBack must move the whole group to the very start of its own siblings"
+    );
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), zid(3), zid(10)],
+        "the top level must be completely unaffected"
+    );
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(20)),
+        vec![zid(21), zid(22)],
+        "the moved group's own children/content must be completely untouched"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn reorder_forward_leaves_every_untouched_shapes_own_bytes_byte_for_byte_identical() {
+    let original = tiny_pkg_with_zorder_slide();
+
+    let edited =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, zid(11), ZOrderMove::Forward)
+            .expect("reorder must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let edited_part_str = String::from_utf8_lossy(edited_part_bytes);
+
+    // Direct byte-content proof, not just re-lift equivalence: each
+    // untouched sibling's own exact original span (copied verbatim from
+    // SLIDE_ZORDER_XML above) must still appear in the edited part --
+    // top-level siblings, the same-group sibling not being moved, and an
+    // entirely separate nested subtree two levels deep.
+    assert!(
+        edited_part_str.contains(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="First"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>First</a:t></a:r></a:p></p:txBody></p:sp>"#
+        ),
+        "top-level sibling id=2 must survive byte-for-byte"
+    );
+    assert!(
+        edited_part_str.contains(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="12" name="Inner2"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Inner2</a:t></a:r></a:p></p:txBody></p:sp>"#
+        ),
+        "same-group sibling id=12 must survive byte-for-byte"
+    );
+    assert!(
+        edited_part_str.contains(
+            r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="20" name="DeepGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="21" name="Deep1"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Deep1</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="22" name="Deep2"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Deep2</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp>"#
+        ),
+        "the entire nested DeepGroup subtree must survive byte-for-byte, unmoved and unmodified"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn reorder_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_zorder_slide();
+
+    let edited =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, zid(2), ZOrderMove::Forward)
+            .expect("reorder must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_ZORDER_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_ZORDER_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte -- \
+         got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+#[test]
+fn reorder_unknown_shape_id_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_zorder_slide();
+    let bogus_id = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let err =
+        reorder_shape_z_order_and_reserialize(&original, SLIDE_PART, bogus_id, ZOrderMove::Forward)
+            .expect_err("an id present nowhere in the shape tree must be a clean error");
+
+    assert_eq!(err, EditError::ShapeNotFound { shape_id: bogus_id });
+}
+
+#[test]
+fn add_shape_then_reorder_z_order_and_reserialize_succeeds_against_the_returned_id() {
+    let original = tiny_pkg_with_zorder_slide();
+
+    let (with_new_shape, new_id) =
+        add_shape_and_reserialize(&original, SLIDE_PART, minimal_new_shape_spec())
+            .expect("add must succeed");
+    // add_shape_and_reserialize's own contract: always appended as the
+    // new LAST top-level child.
+    assert_eq!(
+        resolve_top_level_shape_order(&with_new_shape, SLIDE_PART),
+        vec![zid(2), zid(3), zid(10), new_id]
+    );
+
+    let edited = reorder_shape_z_order_and_reserialize(
+        &with_new_shape,
+        SLIDE_PART,
+        new_id,
+        ZOrderMove::ToBack,
+    )
+    .expect("reorder against a freshly created shape's own returned id must succeed");
+
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![new_id, zid(2), zid(3), zid(10)],
+        "the freshly created shape must now be first, every pre-existing \
+         shape shifted one step later with its own relative order preserved"
+    );
+}
+
+// -------------------------------------------- slide-background round trip tests
+//
+// `xenon_model::edit::set_slide_background_and_reserialize` -- this
+// module's first entry point to touch `p:cSld`'s OWN direct children
+// (`p:bg`, a SIBLING of `p:spTree`) rather than reaching into `p:spTree`
+// itself. Every test above this section is completely unaffected by this
+// addition.
+
+/// Slide with an ALREADY-AUTHORED `p:bg/p:bgPr/a:solidFill` (the
+/// "replace an existing color" path) plus a `<p:custDataLst/>` AFTER
+/// `</p:spTree>` inside `p:cSld` -- exercises this cluster's own
+/// ordinal-shift correctness: once `p:bg` joins `p:spTree` as a second
+/// typed child at this level, `p:spTree`'s own captured ordinal moves
+/// from 0 to 1, so any `p:cSld`-level bag entry anchored after it must
+/// shift its own flush point from `AfterTyped(0)` to `AfterTyped(1)` --
+/// this fixture is the concrete proof that shift is handled correctly,
+/// not merely "the two typed children end up in the right order".
+const SLIDE_WITH_BGPR_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="AABBCC"/></a:solidFill></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="TextBox 1"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Hello</a:t></a:r></a:p></p:txBody></p:sp></p:spTree><p:custDataLst/></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_bgpr_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_WITH_BGPR_XML),
+    ])
+}
+
+/// Slide with an ALREADY-AUTHORED `p:bg/p:bgRef` (a style-matrix
+/// reference, never a direct color) AND an explicit `@showMasterBg="0"`
+/// on `p:bg` itself -- exercises both this cluster's "a pre-existing
+/// `p:bgRef` is silently replaced by a fresh `p:bgPr`" contract and its
+/// "`p:bg`'s own attributes round-trip untouched" contract in one
+/// fixture.
+const SLIDE_WITH_BGREF_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg showMasterBg="0"><p:bgRef idx="1001"><a:schemeClr val="accent1"/></p:bgRef></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="TextBox 1"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Hello</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_bgref_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_WITH_BGREF_XML),
+    ])
+}
+
+/// Re-open `pptx_bytes` through the engine's own real read path and
+/// return the named part's bytes as a UTF-8 string -- this section's own
+/// substring/byte-exact assertion helper, the same "verify through the
+/// engine's own real read path" discipline every other section's own
+/// resolver helper follows, just returning raw text instead of one
+/// projected typed field (background edits are checked structurally by
+/// [`lift_edited`] below AND at the byte level here, since the exact
+/// splice position relative to `p:spTree`/other `p:cSld` children is
+/// itself part of the contract under test).
+fn edited_part_xml(pptx_bytes: &[u8], part_name: &str) -> String {
+    let opc_limits = OpcLimits::default();
+    let package = Package::open(pptx_bytes, &opc_limits, &XmlLimits::default())
+        .expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected diagnostics: {:?}",
+        package.diagnostics()
+    );
+    String::from_utf8_lossy(package.part(part_name).expect("part present").bytes()).into_owned()
+}
+
+/// Re-open `pptx_bytes` through the engine's own real read path
+/// (`Package::open` + `RawTree::parse` + `lift_part`) and return the
+/// owned [`LiftedPart`] -- `LiftedPart` carries no borrow of the
+/// `RawTree`/`Package` it was produced from (every field is either owned
+/// or a plain node-index [`ChildRef`]), so it is safe to return alone.
+fn lift_edited(pptx_bytes: &[u8], part_name: &str) -> LiftedPart {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected diagnostics: {:?}",
+        package.diagnostics()
+    );
+    let part = package.part(part_name).expect("part present");
+    let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, part_name, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("part must still be shape-bearing");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    lifted
+}
+
+/// **Core insert-path proof.** `tiny_pkg_with_slide()`'s own fixture has
+/// no `p:bg` at all -- so this exercises [`crate::emit::emit_part_with_bg`]'s
+/// own fresh-insert bypass, the trickiest of this cluster's two splice
+/// shapes (mirrors [`emit_sp_pr`]'s own fresh-`a:xfrm` case one level
+/// down).
+#[test]
+fn background_insert_fresh_solid_when_absent_is_byte_exact_and_first_child_of_csld() {
+    let original = tiny_pkg_with_slide();
+
+    let edited = set_slide_background_and_reserialize(
+        &original,
+        SLIDE_PART,
+        SlideBackgroundEdit::Solid {
+            rgb_hex: "2595dd".to_string(),
+        },
+    )
+    .expect("must succeed against a slide with no existing p:bg");
+
+    let xml = edited_part_xml(&edited, SLIDE_PART);
+    let expected_bg =
+        r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="2595DD"/></a:solidFill></p:bgPr></p:bg>"#;
+    assert!(
+        xml.contains(&format!("<p:cSld>{expected_bg}<p:spTree>")),
+        "p:bg must be freshly inserted as p:cSld's own FIRST child, immediately before \
+         p:spTree, with the hex normalized to uppercase; got: {xml}"
+    );
+
+    let lifted = lift_edited(&edited, SLIDE_PART);
+    assert!(
+        lifted.bg.is_some(),
+        "p:bg must now resolve as a typed child of the re-lifted part"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn background_insert_fresh_none_when_absent_writes_bare_nofill() {
+    let original = tiny_pkg_with_slide();
+
+    let edited =
+        set_slide_background_and_reserialize(&original, SLIDE_PART, SlideBackgroundEdit::None)
+            .expect("must succeed");
+
+    let xml = edited_part_xml(&edited, SLIDE_PART);
+    assert!(
+        xml.contains("<p:cSld><p:bg><p:bgPr><a:noFill/></p:bgPr></p:bg><p:spTree>"),
+        "got: {xml}"
+    );
+}
+
+#[test]
+fn background_replaces_existing_bgpr_solid_fill_and_preserves_trailing_csld_content() {
+    let original = tiny_pkg_with_bgpr_slide();
+
+    let edited = set_slide_background_and_reserialize(
+        &original,
+        SLIDE_PART,
+        SlideBackgroundEdit::Solid {
+            rgb_hex: "112233".to_string(),
+        },
+    )
+    .expect("must succeed against a slide with an existing p:bgPr");
+
+    let xml = edited_part_xml(&edited, SLIDE_PART);
+    assert!(
+        !xml.contains("AABBCC"),
+        "the OLD color must be completely gone, not merely superseded; got: {xml}"
+    );
+    assert!(
+        xml.contains(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="112233"/></a:solidFill></p:bgPr></p:bg><p:spTree>"#
+        ),
+        "got: {xml}"
+    );
+    assert!(
+        xml.contains("</p:spTree><p:custDataLst/></p:cSld>"),
+        "the fixture's own trailing p:custDataLst (anchored AFTER p:spTree) must survive, in \
+         its correct position, proving the ordinal shift (p:spTree's own captured ordinal 0 -> \
+         1 once p:bg joined the typed set) was accounted for; got: {xml}"
+    );
+
+    // The pre-existing shape must resolve completely unaffected.
+    let shape =
+        resolve_shape_via_engine(&edited, SLIDE_PART, ObjectId::derive_shape(SLIDE_PART, 2));
+    assert_eq!(shape.body.unwrap().paragraphs[0].runs[0].text, "Hello");
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn background_replaces_existing_bgref_removing_it_entirely_and_preserves_show_master_bg() {
+    let original = tiny_pkg_with_bgref_slide();
+
+    let edited = set_slide_background_and_reserialize(
+        &original,
+        SLIDE_PART,
+        SlideBackgroundEdit::Solid {
+            rgb_hex: "00FF00".to_string(),
+        },
+    )
+    .expect("must succeed against a slide with an existing p:bgRef");
+
+    let xml = edited_part_xml(&edited, SLIDE_PART);
+    assert!(
+        !xml.contains("bgRef") && !xml.contains("accent1") && !xml.contains("1001"),
+        "the old p:bgRef (its own idx, scheme color, and the element itself) must be \
+         completely gone, not merely superseded; got: {xml}"
+    );
+    assert!(
+        xml.contains(
+            r#"<p:bg showMasterBg="0"><p:bgPr><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:bgPr></p:bg>"#
+        ),
+        "p:bg's own showMasterBg=\"0\" attribute must round-trip untouched even though its \
+         entire CONTENT was replaced; got: {xml}"
+    );
+}
+
+#[test]
+fn background_none_after_bgref_also_removes_it() {
+    let original = tiny_pkg_with_bgref_slide();
+
+    let edited =
+        set_slide_background_and_reserialize(&original, SLIDE_PART, SlideBackgroundEdit::None)
+            .expect("must succeed");
+
+    let xml = edited_part_xml(&edited, SLIDE_PART);
+    assert!(!xml.contains("bgRef"), "got: {xml}");
+    assert!(
+        xml.contains(r#"<p:bg showMasterBg="0"><p:bgPr><a:noFill/></p:bgPr></p:bg>"#),
+        "got: {xml}"
+    );
+}
+
+#[test]
+fn background_accepts_lowercase_hex_and_normalizes_to_uppercase_on_output() {
+    let original = tiny_pkg_with_slide();
+
+    let edited = set_slide_background_and_reserialize(
+        &original,
+        SLIDE_PART,
+        SlideBackgroundEdit::Solid {
+            rgb_hex: "ab12ef".to_string(),
+        },
+    )
+    .expect("lowercase hex must be accepted");
+
+    let xml = edited_part_xml(&edited, SLIDE_PART);
+    assert!(xml.contains(r#"val="AB12EF""#), "got: {xml}");
+    assert!(!xml.contains("ab12ef"), "got: {xml}");
+}
+
+#[test]
+fn set_slide_background_and_reserialize_rejects_invalid_hex_before_writing_anything() {
+    // Deliberately NOT a valid .pptx (not even a ZIP) -- if this ever
+    // reached the container-open step, it would fail with a Container/Xml
+    // error instead of InvalidBackgroundHex, proving the hex check truly
+    // runs before pptx_bytes is opened at all -- the same earliest-
+    // possible "reject before writing anything" point this module's own
+    // doc comment already establishes as its standing discipline.
+    let garbage_bytes: &[u8] = b"not a zip file at all";
+
+    for bad_hex in [
+        "#FF0000", "ZZZZZZ", "FFF", "FF00000", "", "12 34 56", "1234567",
+    ] {
+        let result = set_slide_background_and_reserialize(
+            garbage_bytes,
+            SLIDE_PART,
+            SlideBackgroundEdit::Solid {
+                rgb_hex: bad_hex.to_string(),
+            },
+        );
+        assert_eq!(
+            result,
+            Err(EditError::InvalidBackgroundHex {
+                rgb_hex: bad_hex.to_string()
+            }),
+            "bad_hex = {bad_hex:?}"
+        );
+    }
+}
+
+#[test]
+fn set_slide_background_and_reserialize_unknown_part_name_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_slide();
+
+    let result = set_slide_background_and_reserialize(
+        &original,
+        "/ppt/slides/slide99.xml",
+        SlideBackgroundEdit::None,
+    );
+
+    assert_eq!(
+        result,
+        Err(EditError::PartNotFound {
+            name: "/ppt/slides/slide99.xml".to_string()
+        })
+    );
+}
+
+#[test]
+fn background_two_sequential_edits_compose_solid_then_none_leaving_exactly_one_p_bg() {
+    let original = tiny_pkg_with_slide();
+
+    let once = set_slide_background_and_reserialize(
+        &original,
+        SLIDE_PART,
+        SlideBackgroundEdit::Solid {
+            rgb_hex: "654321".to_string(),
+        },
+    )
+    .expect("first edit must succeed");
+    let xml_once = edited_part_xml(&once, SLIDE_PART);
+    assert!(xml_once.contains("654321"));
+
+    let twice = set_slide_background_and_reserialize(&once, SLIDE_PART, SlideBackgroundEdit::None)
+        .expect("second edit, against the FIRST call's own output bytes, must succeed");
+
+    let xml_twice = edited_part_xml(&twice, SLIDE_PART);
+    assert!(
+        !xml_twice.contains("654321"),
+        "the first call's own color must be completely gone; got: {xml_twice}"
+    );
+    assert!(xml_twice.contains("<a:noFill/>"));
+    assert_eq!(
+        xml_twice.matches("<p:bg>").count(),
+        1,
+        "exactly one p:bg must ever be present -- never two stacked from the two sequential \
+         calls; got: {xml_twice}"
+    );
+}
+
+#[test]
+fn background_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_slide();
+
+    let edited = set_slide_background_and_reserialize(
+        &original,
+        SLIDE_PART,
+        SlideBackgroundEdit::Solid {
+            rgb_hex: "336699".to_string(),
+        },
+    )
+    .expect("must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE1_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE1_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte -- \
+         got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+// ------------------------------------------------------- group/ungroup tests
+
+/// Three top-level shapes with real, non-degenerate `a:xfrm` values (unlike
+/// `tiny_pkg_with_slide`'s own two shapes, both bare `<p:spPr/>` with no
+/// xfrm at all) -- [`group_shapes_and_reserialize`]'s own tests need real
+/// positions to prove the "effective on-screen position resolves
+/// unchanged" claim numerically, not merely "the call returned `Ok`".
+/// `id="5"` is never a group target in any test below -- it proves an
+/// untouched sibling really is untouched.
+const GROUP_SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="ShapeA"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="100000" y="200000"/><a:ext cx="300000" cy="400000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>ShapeAText</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="ShapeB"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="500000" y="600000"/><a:ext cx="200000" cy="100000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>ShapeBText</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="ShapeC"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="50000" y="50000"/><a:ext cx="100000" cy="100000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>ShapeCText</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="UntouchedSibling"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="999000" y="999000"/><a:ext cx="1000" cy="1000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>UntouchedSiblingText</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_group_targets_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", GROUP_SLIDE_XML),
+    ])
+}
+
+/// A real, unrotated, uniformly-scaled `p:grpSp` (`id="10"`) with two real
+/// children (`id="11"`/`id="12"`), each with its own real child-space
+/// `a:xfrm` -- [`ungroup_shapes_and_reserialize`]'s own happy-path fixture.
+/// `id="2"` is a plain top-level sibling, never inside the group, proving
+/// the dissolve leaves it alone.
+///
+/// Worked numbers (transcribed into the tests below, not re-derived
+/// there): group `a:off=(100000,200000)` `a:ext=(400000,300000)`
+/// `a:chOff=(0,0)` `a:chExt=(800000,600000)` -> scale exactly `1/2` on
+/// BOTH axes (`400000/800000 == 300000/600000`), uniform and positive.
+/// ChildA's own child-space `off=(0,0)` `ext=(200000,150000)` -> effective
+/// `off=(100000,200000)` `ext=(100000,75000)`. ChildB's own child-space
+/// `off=(400000,300000)` `ext=(400000,300000)` -> effective
+/// `off=(300000,350000)` `ext=(200000,150000)`. Every one of these divides
+/// exactly -- no rounding ambiguity in this fixture's own chosen numbers.
+const UNGROUP_SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="TopSibling"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>TopSibling</a:t></a:r></a:p></p:txBody></p:sp><p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="TestGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="100000" y="200000"/><a:ext cx="400000" cy="300000"/><a:chOff x="0" y="0"/><a:chExt cx="800000" cy="600000"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="11" name="ChildA"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="200000" cy="150000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>ChildA</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="12" name="ChildB"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="400000" y="300000"/><a:ext cx="400000" cy="300000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>ChildB</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_ungroup_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", UNGROUP_SLIDE_XML),
+    ])
+}
+
+/// Same shape as [`UNGROUP_SLIDE_XML`]'s own group, but `a:xfrm` carries a
+/// non-identity `rot` (15 degrees, `900000` sixtieths-of-a-degree) --
+/// [`ungroup_shapes_and_reserialize`]'s own v1 scope boundary test.
+const UNGROUP_ROTATED_SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="RotatedGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm rot="900000"><a:off x="0" y="0"/><a:ext cx="100000" cy="100000"/><a:chOff x="0" y="0"/><a:chExt cx="100000" cy="100000"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="11" name="Child"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="10000" cy="10000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Child</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_ungroup_rotated_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", UNGROUP_ROTATED_SLIDE_XML),
+    ])
+}
+
+/// Same shape as [`UNGROUP_SLIDE_XML`]'s own group, but `a:chExt`'s two
+/// components are NOT in the same ratio to `a:ext`'s (`cx` scales by
+/// `1/2`, `cy` by `2`) -- [`ungroup_shapes_and_reserialize`]'s own v1
+/// scope boundary test for a non-uniform child-coordinate remap.
+const UNGROUP_NONUNIFORM_SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="NonUniformGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="400000" cy="300000"/><a:chOff x="0" y="0"/><a:chExt cx="800000" cy="150000"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="11" name="Child"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="10000" cy="10000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Child</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_ungroup_nonuniform_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", UNGROUP_NONUNIFORM_SLIDE_XML),
+    ])
+}
+
+/// Same shape as [`UNGROUP_SLIDE_XML`]'s own group, but its one child has a
+/// bare `<p:spPr/>` -- no `a:xfrm` at all --
+/// [`ungroup_shapes_and_reserialize`]'s own adversarial-input guard test.
+const UNGROUP_CHILD_NO_XFRM_SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="TestGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100000" cy="100000"/><a:chOff x="0" y="0"/><a:chExt cx="100000" cy="100000"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="11" name="NoXfrmChild"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>NoXfrmChild</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_ungroup_child_no_xfrm_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", UNGROUP_CHILD_NO_XFRM_SLIDE_XML),
+    ])
+}
+
+/// Resolves `group_id` to an owned [`GroupShape`], at any depth --
+/// [`resolve_shape_node_at_any_depth`]'s own already-established ModelIndex
+/// oracle, narrowed to the one variant this whole test section needs.
+/// Panics if `group_id` is absent or resolves to a different [`ShapeNode`]
+/// variant.
+fn resolve_group(pptx_bytes: &[u8], part_name: &str, group_id: ObjectId) -> GroupShape {
+    let node = resolve_shape_node_at_any_depth(pptx_bytes, part_name, group_id);
+    let ShapeNode::Group(group) = node else {
+        panic!("shape {group_id:?}: expected ShapeNode::Group, got a different variant");
+    };
+    group
+}
+
+/// The renderer's own child-coordinate remap
+/// (`xenon_layout::affine::child_remap_transform`'s own `off + (p -
+/// chOff) * (ext / chExt)`), reproduced independently here in the TEST (not a
+/// call into production code) so this suite's own "position preserved"
+/// assertions are a genuine, external check against the SAME formula the
+/// engine composes group+child transforms with, not merely "trust the
+/// writer's own in-memory state before it was ever serialized". Every
+/// value this section's own fixtures use divides exactly (no fractional
+/// EMU component), so plain integer arithmetic (no fixed-point/rounding
+/// intermediate) is sufficient here -- unlike `xenon_model::edit`'s own
+/// internal `round_emu_local`/`axis_scale_fx_local`, which exists so
+/// [`ungroup_shapes_and_reserialize`] matches the RENDERER's own
+/// fixed-point rounding bit-for-bit even when a ratio is NOT exact, this
+/// test-only helper only ever needs to be correct on the exact ratios this
+/// section's own fixtures are deliberately built to use.
+fn resolve_effective_off(group: &GroupShape, child_off: (i64, i64)) -> (i64, i64) {
+    let xfrm = group
+        .grp_sp_pr
+        .as_ref()
+        .expect("group has p:grpSpPr")
+        .xfrm
+        .as_ref()
+        .expect("group has a:xfrm");
+    let off = xfrm.off_emu();
+    let ext = xfrm.ext_emu();
+    let ch_off = xfrm.ch_off.as_ref().map_or((0, 0), |p| (p.x, p.y));
+    let ch_ext = xfrm.ch_ext.as_ref().map_or((0, 0), |s| (s.cx, s.cy));
+    let ex = off.x + (child_off.0 - ch_off.0) * ext.cx / ch_ext.0;
+    let ey = off.y + (child_off.1 - ch_off.1) * ext.cy / ch_ext.1;
+    (ex, ey)
+}
+
+#[test]
+fn group_two_top_level_shapes_succeeds_and_preserves_effective_position() {
+    let original = tiny_pkg_with_group_targets_slide();
+    let shape_a = zid(2);
+    let shape_b = zid(3);
+
+    let (edited, group_id) =
+        group_shapes_and_reserialize(&original, SLIDE_PART, &[shape_a, shape_b])
+            .expect("grouping two real top-level shapes must succeed");
+
+    let group = resolve_group(&edited, SLIDE_PART, group_id);
+    assert_eq!(
+        group.children.len(),
+        2,
+        "both targets must be inside the new group, nothing else"
+    );
+
+    let node_a = resolve_shape_node_at_any_depth(&edited, SLIDE_PART, shape_a);
+    let node_b = resolve_shape_node_at_any_depth(&edited, SLIDE_PART, shape_b);
+    let ShapeNode::Shape(a) = &node_a else {
+        panic!("shape A must still be a ShapeNode::Shape")
+    };
+    let ShapeNode::Shape(b) = &node_b else {
+        panic!("shape B must still be a ShapeNode::Shape")
+    };
+    let a_xfrm = a
+        .sp_pr
+        .as_ref()
+        .expect("a has p:spPr")
+        .xfrm
+        .as_ref()
+        .expect("a has a:xfrm");
+    let b_xfrm = b
+        .sp_pr
+        .as_ref()
+        .expect("b has p:spPr")
+        .xfrm
+        .as_ref()
+        .expect("b has a:xfrm");
+
+    // group_shapes_and_reserialize's own central claim: it never touches a
+    // single child xfrm value -- both must be byte-for-byte the same as
+    // the original fixture's own numbers.
+    assert_eq!((a_xfrm.off_emu().x, a_xfrm.off_emu().y), (100_000, 200_000));
+    assert_eq!(
+        (a_xfrm.ext_emu().cx, a_xfrm.ext_emu().cy),
+        (300_000, 400_000)
+    );
+    assert_eq!((b_xfrm.off_emu().x, b_xfrm.off_emu().y), (500_000, 600_000));
+    assert_eq!(
+        (b_xfrm.ext_emu().cx, b_xfrm.ext_emu().cy),
+        (200_000, 100_000)
+    );
+
+    // The REQUIRED proof: each child's own EFFECTIVE on-screen position,
+    // resolved by composing the group's own freshly-synthesized a:xfrm
+    // with that byte-for-byte-unchanged child xfrm, is numerically
+    // identical to its own pre-group absolute position.
+    assert_eq!(
+        resolve_effective_off(&group, (a_xfrm.off_emu().x, a_xfrm.off_emu().y)),
+        (100_000, 200_000),
+        "shape A's own effective position must be unchanged by grouping"
+    );
+    assert_eq!(
+        resolve_effective_off(&group, (b_xfrm.off_emu().x, b_xfrm.off_emu().y)),
+        (500_000, 600_000),
+        "shape B's own effective position must be unchanged by grouping"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn group_mints_next_id_and_names_it_powerpoint_style() {
+    let original = tiny_pkg_with_group_targets_slide();
+
+    let (edited, group_id) = group_shapes_and_reserialize(&original, SLIDE_PART, &[zid(2), zid(3)])
+        .expect("group must succeed");
+
+    assert_eq!(
+        group_id,
+        zid(6),
+        "fixture's own max existing id is 5 (shapes 2..=5), so the minted group id must be 6"
+    );
+    let group = resolve_group(&edited, SLIDE_PART, group_id);
+    assert_eq!(group.name, "Group 6");
+    assert_eq!(group.cnvpr_id, 6);
+}
+
+#[test]
+fn group_rejects_fewer_than_two_targets() {
+    let original = tiny_pkg_with_group_targets_slide();
+
+    let err = group_shapes_and_reserialize(&original, SLIDE_PART, &[zid(2)])
+        .expect_err("a single target must be rejected");
+    assert_eq!(err, EditError::TooFewGroupTargets { count: 1 });
+
+    let err0 = group_shapes_and_reserialize(&original, SLIDE_PART, &[])
+        .expect_err("zero targets must be rejected");
+    assert_eq!(err0, EditError::TooFewGroupTargets { count: 0 });
+}
+
+#[test]
+fn group_rejects_duplicate_target() {
+    let original = tiny_pkg_with_group_targets_slide();
+
+    let err = group_shapes_and_reserialize(&original, SLIDE_PART, &[zid(2), zid(2)])
+        .expect_err("a duplicated id must be rejected");
+    assert_eq!(err, EditError::DuplicateGroupTarget { shape_id: zid(2) });
+}
+
+#[test]
+fn group_rejects_unknown_target() {
+    let original = tiny_pkg_with_group_targets_slide();
+    let bogus = zid(999);
+
+    let err = group_shapes_and_reserialize(&original, SLIDE_PART, &[zid(2), bogus])
+        .expect_err("an id with no matching shape must be rejected");
+    assert_eq!(err, EditError::GroupTargetNotFound { shape_id: bogus });
+}
+
+#[test]
+fn group_rejects_an_already_nested_target() {
+    let original = tiny_pkg_with_group_slide();
+    let top_level = zid(2);
+    let nested = zid(11);
+
+    let err = group_shapes_and_reserialize(&original, SLIDE_PART, &[top_level, nested])
+        .expect_err("a target already nested inside a p:grpSp must be rejected");
+    assert_eq!(err, EditError::GroupTargetNotTopLevel { shape_id: nested });
+}
+
+#[test]
+fn group_three_shapes_succeeds_and_leaves_the_fourth_sibling_untouched() {
+    let original = tiny_pkg_with_group_targets_slide();
+    let untouched = zid(5);
+
+    let (edited, group_id) =
+        group_shapes_and_reserialize(&original, SLIDE_PART, &[zid(2), zid(3), zid(4)])
+            .expect("grouping three shapes must succeed");
+
+    let group = resolve_group(&edited, SLIDE_PART, group_id);
+    assert_eq!(
+        group.children.len(),
+        3,
+        "all three targets, no more, no fewer"
+    );
+
+    let sibling = resolve_shape_via_engine(&edited, SLIDE_PART, untouched);
+    let sibling_xfrm = sibling
+        .sp_pr
+        .as_ref()
+        .expect("sibling has p:spPr")
+        .xfrm
+        .as_ref()
+        .expect("sibling has a:xfrm");
+    assert_eq!(
+        (sibling_xfrm.off_emu().x, sibling_xfrm.off_emu().y),
+        (999_000, 999_000),
+        "the shape never named as a group target must stay top-level, untouched"
+    );
+}
+
+#[test]
+fn group_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_group_targets_slide();
+
+    let (edited, _group_id) =
+        group_shapes_and_reserialize(&original, SLIDE_PART, &[zid(2), zid(3)])
+            .expect("group must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let original_declaration = GROUP_SLIDE_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("GROUP_SLIDE_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte"
+    );
+}
+
+#[test]
+fn ungroup_dissolves_the_group_and_preserves_each_childs_effective_position() {
+    let original = tiny_pkg_with_ungroup_slide();
+    let group_id = zid(10);
+    let child_a = zid(11);
+    let child_b = zid(12);
+
+    let edited = ungroup_shapes_and_reserialize(&original, SLIDE_PART, group_id)
+        .expect("ungrouping a real, unrotated, uniformly-scaled group must succeed");
+
+    // UNGROUP_SLIDE_XML's own worked example (transcribed in that
+    // constant's own doc comment, not re-derived here).
+    let a = resolve_shape_via_engine(&edited, SLIDE_PART, child_a);
+    let a_xfrm = a
+        .sp_pr
+        .as_ref()
+        .expect("a has p:spPr")
+        .xfrm
+        .as_ref()
+        .expect("a has a:xfrm");
+    assert_eq!((a_xfrm.off_emu().x, a_xfrm.off_emu().y), (100_000, 200_000));
+    assert_eq!(
+        (a_xfrm.ext_emu().cx, a_xfrm.ext_emu().cy),
+        (100_000, 75_000)
+    );
+
+    let b = resolve_shape_via_engine(&edited, SLIDE_PART, child_b);
+    let b_xfrm = b
+        .sp_pr
+        .as_ref()
+        .expect("b has p:spPr")
+        .xfrm
+        .as_ref()
+        .expect("b has a:xfrm");
+    assert_eq!((b_xfrm.off_emu().x, b_xfrm.off_emu().y), (300_000, 350_000));
+    assert_eq!(
+        (b_xfrm.ext_emu().cx, b_xfrm.ext_emu().cy),
+        (200_000, 150_000)
+    );
+
+    // Both children promoted to TOP LEVEL, at the group's own former
+    // position (right after TopSibling), in original relative order; the
+    // group id itself no longer resolves anywhere.
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), child_a, child_b]
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn ungroup_rejects_an_unknown_group_id() {
+    let original = tiny_pkg_with_ungroup_slide();
+    let bogus = zid(999);
+
+    let err = ungroup_shapes_and_reserialize(&original, SLIDE_PART, bogus)
+        .expect_err("an unknown group id must be rejected");
+    assert_eq!(err, EditError::UngroupTargetNotFound { group_id: bogus });
+}
+
+#[test]
+fn ungroup_rejects_a_plain_shape_id_as_not_a_group() {
+    let original = tiny_pkg_with_ungroup_slide();
+    let plain_shape = zid(2);
+
+    let err = ungroup_shapes_and_reserialize(&original, SLIDE_PART, plain_shape)
+        .expect_err("a plain top-level shape id is not a group");
+    assert_eq!(
+        err,
+        EditError::UngroupTargetNotFound {
+            group_id: plain_shape
+        }
+    );
+}
+
+#[test]
+fn ungroup_rejects_a_nested_group() {
+    let original = tiny_pkg_with_group_slide();
+    let nested_group = zid(13); // InnerGroup, nested inside OuterGroup (id=10)
+
+    let err = ungroup_shapes_and_reserialize(&original, SLIDE_PART, nested_group)
+        .expect_err("a group nested inside another group must be rejected");
+    assert_eq!(
+        err,
+        EditError::UngroupTargetNotTopLevel {
+            group_id: nested_group
+        }
+    );
+}
+
+#[test]
+fn ungroup_rejects_a_group_with_no_xfrm_at_all() {
+    let original = tiny_pkg_with_group_slide();
+    let group_no_xfrm = zid(10); // OuterGroup, self-closing <p:grpSpPr/>
+
+    let err = ungroup_shapes_and_reserialize(&original, SLIDE_PART, group_no_xfrm)
+        .expect_err("a group with no a:xfrm to invert must be rejected");
+    assert_eq!(
+        err,
+        EditError::UngroupGroupHasNoXfrm {
+            group_id: group_no_xfrm
+        }
+    );
+}
+
+#[test]
+fn ungroup_rejects_a_group_whose_own_rotation_is_not_identity() {
+    let original = tiny_pkg_with_ungroup_rotated_slide();
+    let group_id = zid(10);
+
+    let err = ungroup_shapes_and_reserialize(&original, SLIDE_PART, group_id)
+        .expect_err("a rotated group's own xfrm must be rejected in v1");
+    assert_eq!(
+        err,
+        EditError::UngroupUnsupportedGroupTransform { group_id }
+    );
+}
+
+#[test]
+fn ungroup_rejects_a_group_with_nonuniform_child_scale() {
+    let original = tiny_pkg_with_ungroup_nonuniform_slide();
+    let group_id = zid(10);
+
+    let err = ungroup_shapes_and_reserialize(&original, SLIDE_PART, group_id)
+        .expect_err("a group whose ext/chExt ratio differs per axis must be rejected in v1");
+    assert_eq!(err, EditError::UngroupUnsupportedChildScale { group_id });
+}
+
+#[test]
+fn ungroup_rejects_a_child_with_no_xfrm_at_all() {
+    let original = tiny_pkg_with_ungroup_child_no_xfrm_slide();
+    let group_id = zid(10);
+    let child_id = zid(11);
+
+    let err = ungroup_shapes_and_reserialize(&original, SLIDE_PART, group_id)
+        .expect_err("a child with no a:xfrm to rewrite must be rejected");
+    assert_eq!(err, EditError::UngroupChildHasNoXfrm { group_id, child_id });
+}
+
+#[test]
+fn ungroup_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_ungroup_slide();
+
+    let edited = ungroup_shapes_and_reserialize(&original, SLIDE_PART, zid(10))
+        .expect("ungroup must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let original_declaration = UNGROUP_SLIDE_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("UNGROUP_SLIDE_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte"
+    );
+}
+
+/// **The strongest proof this pair of primitives can offer**: group two
+/// real shapes, then immediately ungroup the group this crate's own
+/// [`group_shapes_and_reserialize`] just created, and assert each shape's
+/// own final `a:off`/`a:ext` is EXACTLY its ORIGINAL pre-group value --
+/// not merely "some plausible position", the literal fixture numbers.
+/// [`group_shapes_and_reserialize`]'s own identity-remap construction
+/// (`a:chOff == a:off`, `a:chExt == a:ext` exactly) guarantees this round
+/// trip is always exact (this module's own doc comment) -- this test is
+/// the concrete, executable proof of that claim, not merely the claim
+/// itself.
+#[test]
+fn group_then_ungroup_round_trip_restores_original_effective_positions_exactly() {
+    let original = tiny_pkg_with_group_targets_slide();
+    let shape_a = zid(2);
+    let shape_b = zid(3);
+
+    let (grouped, group_id) =
+        group_shapes_and_reserialize(&original, SLIDE_PART, &[shape_a, shape_b])
+            .expect("group must succeed");
+
+    let ungrouped = ungroup_shapes_and_reserialize(&grouped, SLIDE_PART, group_id).expect(
+        "ungrouping the just-created group must succeed -- it is unrotated with an exactly \
+         1:1 child-coordinate remap by construction",
+    );
+
+    let a = resolve_shape_via_engine(&ungrouped, SLIDE_PART, shape_a);
+    let a_xfrm = a
+        .sp_pr
+        .as_ref()
+        .expect("a has p:spPr")
+        .xfrm
+        .as_ref()
+        .expect("a has a:xfrm");
+    assert_eq!(
+        (
+            a_xfrm.off_emu().x,
+            a_xfrm.off_emu().y,
+            a_xfrm.ext_emu().cx,
+            a_xfrm.ext_emu().cy
+        ),
+        (100_000, 200_000, 300_000, 400_000),
+        "shape A's own off/ext must exactly match its ORIGINAL pre-group values after a full \
+         group-then-ungroup round trip"
+    );
+
+    let b = resolve_shape_via_engine(&ungrouped, SLIDE_PART, shape_b);
+    let b_xfrm = b
+        .sp_pr
+        .as_ref()
+        .expect("b has p:spPr")
+        .xfrm
+        .as_ref()
+        .expect("b has a:xfrm");
+    assert_eq!(
+        (
+            b_xfrm.off_emu().x,
+            b_xfrm.off_emu().y,
+            b_xfrm.ext_emu().cx,
+            b_xfrm.ext_emu().cy
+        ),
+        (500_000, 600_000, 200_000, 100_000),
+        "shape B's own off/ext must exactly match its ORIGINAL pre-group values after a full \
+         group-then-ungroup round trip"
+    );
+
+    assert_eq!(
+        resolve_top_level_shape_order(&ungrouped, SLIDE_PART),
+        vec![shape_a, shape_b, zid(4), zid(5)],
+        "both shapes restored to top level at the group's own former position, in original \
+         relative order, every other sibling still where it was"
+    );
+}
+
+// ---------------------------------------------- delete/duplicate-shape tests
+//
+// Both primitives reuse `tiny_pkg_with_group_slide()`'s own `SLIDE_GROUP_XML`
+// fixture (defined in the group-nested section above) -- it already
+// authors everything this section needs: a top-level shape with an
+// authored color (`id=2`, "TopSibling"), a top-level group with two direct
+// children plus a nested group two levels deep (`id=10`'s own subtree),
+// and a second, entirely separate top-level group (`id=20`). One small
+// fixture is added below (`SLIDE_MIXED_KINDS_XML`) specifically to prove
+// delete's (and duplicate's, for `p:cxnSp`) reach past `p:sp`/`p:cxnSp`
+// into `p:pic` -- no existing fixture in this file authors one.
+
+/// Re-open `pptx_bytes` through the engine's own real read path and
+/// confirm `shape_id` no longer resolves ANYWHERE in the part's shape
+/// tree, at any `p:grpSp` depth -- the absence counterpart of
+/// [`resolve_shape_node_at_any_depth`]'s own presence check, via the same
+/// [`ModelIndex`] oracle.
+fn assert_shape_absent(pptx_bytes: &[u8], part_name: &str, shape_id: ObjectId) {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected package-open diagnostics: {:?}",
+        package.diagnostics()
+    );
+    let part = package.part(part_name).expect("part present");
+    let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, part_name, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("part must still be shape-bearing after the edit");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    let index = ModelIndex::build(&lifted);
+    assert!(
+        index.get(shape_id).is_none(),
+        "shape {shape_id:?} must no longer resolve anywhere after deletion"
+    );
+}
+
+#[test]
+fn delete_shape_removes_a_top_level_shape_leaving_every_sibling_untouched() {
+    let original = tiny_pkg_with_group_slide();
+    let target = zid(2);
+
+    let edited =
+        delete_shape_and_reserialize(&original, SLIDE_PART, target).expect("delete must succeed");
+
+    assert_shape_absent(&edited, SLIDE_PART, target);
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(10), zid(20)],
+        "the deleted shape's own array slot must be gone; the two groups keep their own \
+         relative order"
+    );
+    let nested_target_node = resolve_shape_node_at_any_depth(&edited, SLIDE_PART, zid(11));
+    let ShapeNode::Shape(nested_target) = &nested_target_node else {
+        panic!("expected ShapeNode::Shape for id 11 (NestedTarget)");
+    };
+    assert_eq!(nested_target.name, "NestedTarget");
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(10)),
+        vec![zid(11), zid(12), zid(13)]
+    );
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(20)),
+        vec![zid(21)]
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn delete_shape_removes_a_shape_one_level_deep_leaving_its_group_sibling_and_the_group_itself() {
+    let original = tiny_pkg_with_group_slide();
+    let target = zid(12); // NestedSibling, one level inside OuterGroup (id 10).
+
+    let edited =
+        delete_shape_and_reserialize(&original, SLIDE_PART, target).expect("delete must succeed");
+
+    assert_shape_absent(&edited, SLIDE_PART, target);
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(10)),
+        vec![zid(11), zid(13)],
+        "NestedSibling's own array slot must be gone; NestedTarget and InnerGroup keep \
+         their own relative order"
+    );
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), zid(10), zid(20)]
+    );
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(20)),
+        vec![zid(21)]
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+/// **Red-then-green anchor for this whole section** (CLAUDE.md's own
+/// standing discipline): with [`emit_group_with_deleted_shape`]'s own
+/// `continue` (the line that omits the target instead of pushing it)
+/// temporarily commented out by hand during development, this exact test
+/// failed with the predicted symptom -- `inner_group.children.is_empty()`
+/// false (DeepTarget still present) -- not a compile error, not some
+/// unrelated failure. Restoring that one line made this test (and every
+/// other test in this section) pass.
+#[test]
+fn delete_shape_nested_two_levels_deep_proves_genuine_recursion_and_leaves_the_emptied_group_in_place(
+) {
+    let original = tiny_pkg_with_group_slide();
+    let target = zid(14); // DeepTarget, two levels deep inside InnerGroup (id 13).
+
+    let edited =
+        delete_shape_and_reserialize(&original, SLIDE_PART, target).expect("delete must succeed");
+
+    assert_shape_absent(&edited, SLIDE_PART, target);
+
+    // v1 scope boundary: InnerGroup (id 13) was DeepTarget's own ONLY
+    // child -- it must still resolve, as a Group, now with an EMPTY
+    // children list, never itself removed.
+    let inner_group_node = resolve_shape_node_at_any_depth(&edited, SLIDE_PART, zid(13));
+    let ShapeNode::Group(inner_group) = &inner_group_node else {
+        panic!("expected ShapeNode::Group for id 13 (InnerGroup) even after its only child was deleted");
+    };
+    assert!(
+        inner_group.children.is_empty(),
+        "InnerGroup must be left in place with zero children, not removed itself"
+    );
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(10)),
+        vec![zid(11), zid(12), zid(13)],
+        "OuterGroup's own three children (including InnerGroup's own array slot) are \
+         untouched by a delete two levels further down"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn delete_shape_removes_a_whole_group_and_every_descendant_in_one_call() {
+    let original = tiny_pkg_with_group_slide();
+    let target = zid(13); // InnerGroup itself, containing DeepTarget (id 14).
+
+    let edited =
+        delete_shape_and_reserialize(&original, SLIDE_PART, target).expect("delete must succeed");
+
+    assert_shape_absent(&edited, SLIDE_PART, target);
+    assert_shape_absent(&edited, SLIDE_PART, zid(14));
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(10)),
+        vec![zid(11), zid(12)],
+        "InnerGroup's own array slot must be gone from OuterGroup's own children"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn delete_shape_unknown_id_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_group_slide();
+    let bogus_id = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let err = delete_shape_and_reserialize(&original, SLIDE_PART, bogus_id)
+        .expect_err("an id present nowhere in the shape tree must be a clean error");
+
+    assert_eq!(err, EditError::ShapeNotFound { shape_id: bogus_id });
+}
+
+#[test]
+fn delete_shape_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_group_slide();
+
+    let edited =
+        delete_shape_and_reserialize(&original, SLIDE_PART, zid(21)).expect("delete must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_GROUP_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_GROUP_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte -- \
+         got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+/// A minimal top-level `p:pic` and `p:cxnSp`, alongside a plain `p:sp` --
+/// [`delete_shape_and_reserialize`]'s own claim that every [`ShapeNode`]
+/// variant is a valid delete target needs at least one concrete
+/// non-`Shape`/`Connector` example to prove, which no other fixture in
+/// this file authors (every one of them is built entirely from `p:sp`/
+/// `p:grpSp`). The `p:pic`/`p:cxnSp` elements here are each the minimal
+/// schema-valid form ECMA requires (`p:nvPicPr`/`p:nvCxnSpPr`, each
+/// carrying `p:cNvPr`/`p:cNvPicPr`-or-`p:cNvCxnSpPr`/`p:nvPr`, then
+/// `p:blipFill`/`p:spPr` respectively) -- the same minimal `p:pic` shape
+/// `crates/xenon-model/tests/lift_p0.rs`'s own fixtures already use,
+/// extended here with an equally minimal `p:cxnSp`.
+const SLIDE_MIXED_KINDS_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="PlainShape"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>PlainShape</a:t></a:r></a:p></p:txBody></p:sp><p:pic><p:nvPicPr><p:cNvPr id="3" name="Picture1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId1"/></p:blipFill><p:spPr/></p:pic><p:cxnSp><p:nvCxnSpPr><p:cNvPr id="4" name="Connector1"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr/></p:cxnSp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_mixed_kinds_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_MIXED_KINDS_XML),
+    ])
+}
+
+#[test]
+fn delete_shape_removes_a_p_pic_and_a_p_cxn_sp_each_leaving_the_other_kinds_untouched() {
+    let original = tiny_pkg_with_mixed_kinds_slide();
+    let plain = zid(2);
+    let pic = zid(3);
+    let cxn = zid(4);
+
+    let after_pic_deleted = delete_shape_and_reserialize(&original, SLIDE_PART, pic)
+        .expect("delete of a p:pic must succeed");
+    assert_shape_absent(&after_pic_deleted, SLIDE_PART, pic);
+    assert_eq!(
+        resolve_top_level_shape_order(&after_pic_deleted, SLIDE_PART),
+        vec![plain, cxn],
+        "p:sp and p:cxnSp must both still resolve, in their own original relative order"
+    );
+
+    let after_cxn_also_deleted = delete_shape_and_reserialize(&after_pic_deleted, SLIDE_PART, cxn)
+        .expect("delete of a p:cxnSp must succeed");
+    assert_shape_absent(&after_cxn_also_deleted, SLIDE_PART, cxn);
+    assert_eq!(
+        resolve_top_level_shape_order(&after_cxn_also_deleted, SLIDE_PART),
+        vec![plain],
+        "the plain p:sp must be the only shape left"
+    );
+}
+
+#[test]
+fn duplicate_shape_inserts_a_fresh_clone_as_the_very_next_top_level_sibling() {
+    let original = tiny_pkg_with_group_slide();
+    let target = zid(2); // TopSibling -- top-level, a valid v1 target.
+
+    let (edited, new_id) = duplicate_shape_and_reserialize(&original, SLIDE_PART, target)
+        .expect("duplicate must succeed");
+
+    assert_eq!(
+        new_id,
+        zid(22),
+        "the fixture's own existing max cNvPr id is 21 (nested inside SiblingGroup), so the \
+         minted id must be strictly greater: 22"
+    );
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), new_id, zid(10), zid(20)],
+        "the clone must land immediately after the original; every other top-level \
+         sibling shifts later, its own relative order preserved"
+    );
+
+    // Content fidelity: "byte-for-byte structural copy except the id" --
+    // the clone must carry the SAME authored color and text as the
+    // original.
+    let clone = resolve_shape_via_engine(&edited, SLIDE_PART, new_id);
+    let original_shape = resolve_shape_via_engine(&edited, SLIDE_PART, target);
+    assert_eq!(clone.cnvpr_id, 22);
+    assert_eq!(
+        clone.name, original_shape.name,
+        "p:cNvPr@name is deliberately preserved verbatim, not renamed -- this module's own \
+         doc comment states the reasoning"
+    );
+    assert_eq!(original_shape.name, "TopSibling");
+    let clone_body = clone.body.as_ref().expect("clone still has a text body");
+    let original_body = original_shape
+        .body
+        .as_ref()
+        .expect("original still has a text body");
+    assert_eq!(
+        clone_body.paragraphs[0].runs[0].text,
+        original_body.paragraphs[0].runs[0].text
+    );
+    let clone_color = clone_body.paragraphs[0].runs[0]
+        .r_pr
+        .as_ref()
+        .expect("clone's run still has rPr")
+        .color
+        .as_ref()
+        .expect("clone's run still has a color")
+        .value
+        .clone();
+    assert_eq!(clone_color, ColorValue::Srgb("AABBCC".to_string()));
+
+    // Everything nested in either group must resolve completely
+    // unaffected -- duplicate never looks inside a p:grpSp at all.
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(10)),
+        vec![zid(11), zid(12), zid(13)]
+    );
+    assert_eq!(
+        resolve_group_children_order(&edited, SLIDE_PART, zid(20)),
+        vec![zid(21)]
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+/// **Red-then-green anchor for this whole section** (CLAUDE.md's own
+/// standing discipline): with [`emit_sp_tree_with_duplicated_shape`]'s
+/// own `items.insert(after + 1, ..)` temporarily changed to
+/// `items.insert(0, ..)` during development, this exact test failed with
+/// the predicted symptom -- the clone landing FIRST instead of
+/// immediately after the original -- not a compile error, not some
+/// unrelated failure. Restoring the correct `after + 1` index made this
+/// test (and every other test in this section) pass.
+#[test]
+fn duplicate_shape_mints_strictly_increasing_ids_across_two_sequential_calls() {
+    let original = tiny_pkg_with_group_slide();
+
+    let (once_edited, first_id) = duplicate_shape_and_reserialize(&original, SLIDE_PART, zid(2))
+        .expect("first duplicate must succeed");
+    let (twice_edited, second_id) =
+        duplicate_shape_and_reserialize(&once_edited, SLIDE_PART, zid(2))
+            .expect("second duplicate (against the FIRST call's own output bytes) must succeed");
+
+    assert_ne!(
+        first_id, second_id,
+        "two sequential duplicates must mint two DIFFERENT ids"
+    );
+    assert_eq!(first_id, zid(22));
+    assert_eq!(
+        second_id,
+        zid(23),
+        "the second call must see the FIRST call's own newly-inserted id 22 and mint \
+         strictly past it"
+    );
+    assert_eq!(
+        resolve_top_level_shape_order(&twice_edited, SLIDE_PART),
+        vec![zid(2), second_id, first_id, zid(10), zid(20)],
+        "both clones target the SAME original (zid(2)) as their own \"insert after\" anchor, \
+         so the SECOND clone lands immediately after the original, ahead of the FIRST clone \
+         -- not appended after it"
+    );
+}
+
+#[test]
+fn duplicate_shape_rejects_a_shape_nested_inside_a_group_as_a_v1_scope_boundary() {
+    let original = tiny_pkg_with_group_slide();
+
+    let err = duplicate_shape_and_reserialize(&original, SLIDE_PART, zid(11))
+        .expect_err("a shape nested inside a p:grpSp is out of v1 scope for duplicate");
+
+    assert_eq!(err, EditError::ShapeNotFound { shape_id: zid(11) });
+}
+
+#[test]
+fn duplicate_shape_rejects_a_group_itself_as_a_v1_scope_boundary() {
+    let original = tiny_pkg_with_group_slide();
+
+    let err = duplicate_shape_and_reserialize(&original, SLIDE_PART, zid(10))
+        .expect_err("a p:grpSp, even top-level, is never a valid duplicate target in v1");
+
+    assert_eq!(err, EditError::ShapeNotFound { shape_id: zid(10) });
+}
+
+#[test]
+fn duplicate_shape_unknown_id_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_group_slide();
+    let bogus_id = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let err = duplicate_shape_and_reserialize(&original, SLIDE_PART, bogus_id)
+        .expect_err("an id present nowhere in the shape tree must be a clean error");
+
+    assert_eq!(err, EditError::ShapeNotFound { shape_id: bogus_id });
+}
+
+#[test]
+fn duplicate_shape_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_group_slide();
+
+    let (edited, _new_id) = duplicate_shape_and_reserialize(&original, SLIDE_PART, zid(2))
+        .expect("duplicate must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_GROUP_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_GROUP_XML's own first line is its declaration");
+    assert!(
+        edited_part_bytes.starts_with(original_declaration),
+        "the edited part must start with the exact original XML declaration, byte for byte -- \
+         got: {:?}",
+        String::from_utf8_lossy(&edited_part_bytes[..edited_part_bytes.len().min(80)])
+    );
+}
+
+#[test]
+fn duplicate_shape_works_on_a_top_level_p_cxn_sp_too_not_just_p_sp() {
+    let original = tiny_pkg_with_mixed_kinds_slide();
+    let cxn = zid(4);
+
+    let (edited, new_id) = duplicate_shape_and_reserialize(&original, SLIDE_PART, cxn)
+        .expect("duplicate of a top-level p:cxnSp must succeed");
+
+    assert_eq!(
+        new_id,
+        zid(5),
+        "the fixture's own existing max cNvPr id is 4"
+    );
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), zid(3), cxn, new_id],
+        "the cloned connector must land immediately after the original connector"
+    );
+}
+
+// ------------------------------------------ shape-fill/shape-line round trip
+
+/// A slide with several shapes, each set up to exercise one distinct
+/// shape-fill/shape-line scenario: `id="2"` `a:xfrm`+`a:prstGeom` only, no
+/// fill, no `a:ln` (the "fresh-insert fill, nothing else present" case);
+/// `id="3"` adds an already-authored `a:solidFill` (`0000FF`) (the
+/// "replace an existing solid fill" case); `id="4"` an already-authored
+/// `a:noFill` (the "replace noFill with solidFill" case); `id="5"` an
+/// already-authored `a:gradFill` (the "existing fill this primitive does
+/// not recognize" reject case); `id="6"` `a:xfrm`+`a:prstGeom`+an already-
+/// authored `a:ln w="12700"` with NO fill on `p:spPr` and NO fill inside
+/// the `a:ln` (the "fresh-insert fill must land BEFORE an already-existing
+/// a:ln" placement-order proof); `id="7"` `a:xfrm`+`a:prstGeom`+an
+/// already-authored `a:solidFill` (`00FF00`), no `a:ln` (the "fresh-insert
+/// a:ln must land AFTER an already-existing fill" placement-order proof);
+/// `id="8"` an already-authored `a:ln w="9525"` wrapping `a:solidFill`
+/// (`FF0000`) (independent width/color touch-tracking); `id="9"` an
+/// already-authored `a:ln` with NO `@w` wrapping `a:noFill` (the
+/// "replace noFill with solidFill inside an existing a:ln" case, and the
+/// "add @w to an existing a:ln that never had one, fill child untouched"
+/// case); `id="10"` an already-authored `a:ln w="1000"` wrapping
+/// `a:gradFill` (the "existing a:ln fill this primitive does not
+/// recognize" reject case -- but only when a color edit is actually
+/// requested); `id="11"` a `p:sp` with no `p:spPr` at all (the
+/// `EditError::ShapeHasNoSpPr` path, same adversarial-but-real fixture
+/// shape [`SLIDE_XFRM_XML`]'s own `id="7"` already establishes one
+/// cluster over); `id="12"` an untouched sibling with its own real
+/// fill/line, used only to prove isolation; `id="13"` a totally empty
+/// self-closing `<p:spPr/>` (no `a:xfrm`, no `a:prstGeom`, nothing) --
+/// the "fresh-insert fill/line with absolutely nothing else present"
+/// baseline case.
+const SLIDE_FILL_LINE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="NoFillNoLn"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="ExistingSolidFill"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="ExistingNoFill"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="ExistingGradFill"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FFFFFF"/></a:gs><a:gs pos="100000"><a:srgbClr val="000000"/></a:gs></a:gsLst></a:gradFill></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="FillBeforeExistingLn"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="12700"/></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="LnAfterExistingFill"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="8" name="ExistingLnWidthAndFill"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="9525"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="9" name="ExistingLnNoFillNoWidth"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln><a:noFill/></a:ln></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="10" name="ExistingLnGradFill"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="1000"><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FFFFFF"/></a:gs><a:gs pos="100000"><a:srgbClr val="000000"/></a:gs></a:gsLst></a:gradFill></a:ln></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="11" name="NoSpPrAtAll"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="12" name="Sibling"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="ABCDEF"/></a:solidFill><a:ln w="555"><a:solidFill><a:srgbClr val="123456"/></a:solidFill></a:ln></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="13" name="BareSpPr"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_fill_line_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_FILL_LINE_XML),
+    ])
+}
+
+/// Re-open `pptx_bytes` through the engine's own real read path (same
+/// oracle [`resolve_shape_xfrm_via_engine`] already uses) and return the
+/// target shape's own complete, freshly-lifted [`SpPr`] -- so a test can
+/// check resolved `fill`/`ln` against one real re-lift, not a
+/// special-cased check of this writer's own output.
+fn resolve_shape_sp_pr_via_engine(pptx_bytes: &[u8], part_name: &str, shape_id: ObjectId) -> SpPr {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("edited bytes must open");
+    assert!(
+        package.diagnostics().is_empty(),
+        "unexpected package-open diagnostics: {:?}",
+        package.diagnostics()
+    );
+    let part = package.part(part_name).expect("part present");
+    let tree = RawTree::parse(part.bytes(), &xml_limits).expect("part parses as XML");
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, part_name, &mut diags)
+        .expect("lift_part must not hit E_INTERNAL")
+        .expect("part must still be shape-bearing after the edit");
+    assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
+    let shape = lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(|n| match n {
+            ShapeNode::Shape(s) if s.id == shape_id => Some(s),
+            _ => None,
+        })
+        .expect("target shape still present after the edit");
+    shape.sp_pr.clone().expect("shape still has p:spPr")
+}
+
+#[test]
+fn round_trip_shape_fill_inserts_a_fresh_solid_fill_when_absent() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeFillEdit::Solid {
+            rgb_hex: "112233".to_string(),
+        },
+    )
+    .expect("edit must succeed");
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    let fill = sp_pr.fill.expect("fill must now be present");
+    assert_eq!(fill.kind, FillChoiceKind::Solid);
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_fill_fresh_insert_lands_before_an_already_existing_a_ln() {
+    // id="6": a:xfrm + a:prstGeom + an already-existing a:ln, no fill at
+    // all -- proves emit_sp_pr_fill's own fresh-insert path places the
+    // new a:solidFill BEFORE the pre-existing a:ln, not after it (the
+    // exact placement risk that function's own doc comment documents).
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 6);
+
+    let edited = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeFillEdit::Solid {
+            rgb_hex: "AABBCC".to_string(),
+        },
+    )
+    .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let bytes = package
+        .part(SLIDE_PART)
+        .expect("part present")
+        .bytes()
+        .to_vec();
+    let text = String::from_utf8(bytes).expect("valid utf8");
+    let fill_pos = text
+        .find("AABBCC")
+        .expect("the new fill's own hex value must appear in the output");
+    let ln_pos = text
+        .find(r#"<a:ln w="12700""#)
+        .expect("the pre-existing a:ln must still be present, byte-for-byte");
+    assert!(
+        fill_pos < ln_pos,
+        "the freshly-inserted a:solidFill must be spliced BEFORE the pre-existing a:ln, not \
+         after -- fill at {fill_pos}, ln at {ln_pos} in: {text}"
+    );
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    assert!(sp_pr.fill.is_some());
+    assert!(
+        sp_pr.ln.is_some(),
+        "the pre-existing a:ln must survive the fill edit"
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_fill_replaces_an_already_authored_solid_fill() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let edited = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeFillEdit::Solid {
+            rgb_hex: "ff00ff".to_string(),
+        },
+    )
+    .expect("edit must succeed -- lowercase hex is accepted and normalized");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let bytes = package
+        .part(SLIDE_PART)
+        .expect("part present")
+        .bytes()
+        .to_vec();
+    let text = String::from_utf8(bytes).expect("valid utf8");
+    assert!(
+        text.contains("FF00FF"),
+        "input hex must be normalized to uppercase in the output: {text}"
+    );
+    assert!(
+        !text.contains("0000FF"),
+        "the old color must not survive: {text}"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_fill_replaces_an_already_authored_no_fill_with_solid() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 4);
+
+    let edited = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeFillEdit::Solid {
+            rgb_hex: "00FF00".to_string(),
+        },
+    )
+    .expect("edit must succeed");
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(
+        sp_pr.fill.expect("fill present").kind,
+        FillChoiceKind::Solid
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_fill_writes_an_explicit_no_fill() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 3);
+
+    let edited =
+        set_shape_fill_and_reserialize(&original, SLIDE_PART, shape_id, ShapeFillEdit::None)
+            .expect("edit must succeed");
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(
+        sp_pr.fill.expect("fill present").kind,
+        FillChoiceKind::NoFill
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn set_shape_fill_and_reserialize_rejects_an_unrecognized_existing_fill() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 5);
+
+    let result = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeFillEdit::Solid {
+            rgb_hex: "000000".to_string(),
+        },
+    );
+    assert_eq!(
+        result,
+        Err(EditError::UnsupportedExistingFill {
+            shape_id,
+            kind: FillChoiceKind::Gradient,
+        }),
+        "an existing a:gradFill must be rejected, never silently overwritten"
+    );
+}
+
+#[test]
+fn set_shape_fill_and_reserialize_rejects_an_invalid_hex_before_writing_anything() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeFillEdit::Solid {
+            rgb_hex: "not-a-color".to_string(),
+        },
+    );
+    assert_eq!(
+        result,
+        Err(EditError::InvalidFillColor {
+            shape_id,
+            rgb_hex: "not-a-color".to_string(),
+        })
+    );
+}
+
+#[test]
+fn set_shape_fill_and_reserialize_rejects_a_shape_with_no_sppr_at_all() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 11);
+
+    let result = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeFillEdit::Solid {
+            rgb_hex: "ABABAB".to_string(),
+        },
+    );
+    assert_eq!(result, Err(EditError::ShapeHasNoSpPr { shape_id }));
+}
+
+#[test]
+fn set_shape_fill_and_reserialize_unknown_shape_id_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let bogus = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let result = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        bogus,
+        ShapeFillEdit::Solid {
+            rgb_hex: "ABABAB".to_string(),
+        },
+    );
+    assert_eq!(result, Err(EditError::ShapeNotFound { shape_id: bogus }));
+}
+
+#[test]
+fn round_trip_shape_fill_leaves_sibling_shape_on_the_same_part_untouched() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+    let sibling_id = ObjectId::derive_shape(SLIDE_PART, 12);
+
+    let edited = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeFillEdit::Solid {
+            rgb_hex: "998877".to_string(),
+        },
+    )
+    .expect("edit must succeed");
+
+    // Field-level comparison, not whole-struct `PartialEq`: inserting the
+    // target shape's own fresh a:solidFill shifts every LATER shape's own
+    // `RawTree` arena node indices by however many nodes the insert added
+    // -- `ChildRef.node` is explicitly "meaningless after the raw tree is
+    // dropped" (its own doc comment), so comparing it across two
+    // INDEPENDENT re-lifts (original bytes vs. edited bytes) is comparing
+    // ephemeral provenance, not observable content. What actually matters
+    // -- the sibling's own resolved fill/line/transform VALUES -- must
+    // still match exactly.
+    let sibling_before = resolve_shape_sp_pr_via_engine(&original, SLIDE_PART, sibling_id);
+    let sibling_after = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, sibling_id);
+    assert_eq!(
+        sibling_before.fill.map(|f| f.kind),
+        sibling_after.fill.map(|f| f.kind)
+    );
+    assert_eq!(
+        sibling_before.ln.as_ref().and_then(|l| l.w_emu),
+        sibling_after.ln.as_ref().and_then(|l| l.w_emu)
+    );
+    assert_eq!(
+        sibling_before.ln.and_then(|l| l.fill).map(|f| f.kind),
+        sibling_after.ln.and_then(|l| l.fill).map(|f| f.kind)
+    );
+    assert_eq!(
+        sibling_before.xfrm.map(|x| x.off_emu()),
+        sibling_after.xfrm.map(|x| x.off_emu())
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+// --------------------------------------------------------- shape-line tests
+
+#[test]
+fn round_trip_shape_line_inserts_a_fresh_a_ln_with_width_and_color() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: Some("FF8800".to_string()),
+            width_emu: Some(38100),
+        },
+    )
+    .expect("edit must succeed");
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    let ln = sp_pr.ln.expect("a:ln must now be present");
+    assert_eq!(ln.w_emu, Some(38100));
+    assert_eq!(
+        ln.fill.expect("ln fill present").kind,
+        FillChoiceKind::Solid
+    );
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_line_fresh_insert_width_only_omits_at_w_default_no_color_child() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: None,
+            width_emu: Some(50800),
+        },
+    )
+    .expect("edit must succeed");
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    let ln = sp_pr.ln.expect("a:ln must now be present");
+    assert_eq!(ln.w_emu, Some(50800));
+    assert!(
+        ln.fill.is_none(),
+        "no color was requested, so a:ln must carry no fill child at all"
+    );
+}
+
+#[test]
+fn round_trip_shape_line_fresh_insert_lands_after_an_already_existing_fill() {
+    // id="7": a:xfrm + a:prstGeom + an already-existing a:solidFill, no
+    // a:ln at all -- proves emit_sp_pr_ln's own fresh-insert path places
+    // the new a:ln AFTER the pre-existing fill, not before it.
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 7);
+
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: Some("445566".to_string()),
+            width_emu: Some(19050),
+        },
+    )
+    .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let bytes = package
+        .part(SLIDE_PART)
+        .expect("part present")
+        .bytes()
+        .to_vec();
+    let text = String::from_utf8(bytes).expect("valid utf8");
+    let fill_pos = text
+        .find("00FF00")
+        .expect("the pre-existing fill's own hex value must still be present, byte-for-byte");
+    let ln_pos = text
+        .find(r#"<a:ln w="19050""#)
+        .expect("the freshly-inserted a:ln must appear");
+    assert!(
+        fill_pos < ln_pos,
+        "the pre-existing a:solidFill must stay BEFORE the freshly-inserted a:ln, not after -- \
+         fill at {fill_pos}, ln at {ln_pos} in: {text}"
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_line_width_only_edit_leaves_existing_color_byte_identical() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 8);
+
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: None,
+            width_emu: Some(25400),
+        },
+    )
+    .expect("edit must succeed");
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    let ln = sp_pr.ln.expect("a:ln present");
+    assert_eq!(ln.w_emu, Some(25400));
+    assert_eq!(ln.fill.expect("fill present").kind, FillChoiceKind::Solid);
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let bytes = package
+        .part(SLIDE_PART)
+        .expect("part present")
+        .bytes()
+        .to_vec();
+    let text = String::from_utf8(bytes).expect("valid utf8");
+    assert!(
+        text.contains(r#"<a:srgbClr val="FF0000"/>"#),
+        "the untouched color's own original bytes must survive verbatim: {text}"
+    );
+}
+
+#[test]
+fn round_trip_shape_line_color_only_edit_leaves_existing_width_byte_identical() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 8);
+
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: Some("00AAFF".to_string()),
+            width_emu: None,
+        },
+    )
+    .expect("edit must succeed");
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    let ln = sp_pr.ln.expect("a:ln present");
+    assert_eq!(
+        ln.w_emu,
+        Some(9525),
+        "the untouched width must survive exactly"
+    );
+    assert_eq!(ln.fill.expect("fill present").kind, FillChoiceKind::Solid);
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let bytes = package
+        .part(SLIDE_PART)
+        .expect("part present")
+        .bytes()
+        .to_vec();
+    let text = String::from_utf8(bytes).expect("valid utf8");
+    assert!(
+        text.contains("00AAFF"),
+        "the new color must be present: {text}"
+    );
+    assert!(
+        !text.contains("FF0000"),
+        "the old color must not survive: {text}"
+    );
+}
+
+#[test]
+fn round_trip_shape_line_replaces_no_fill_with_solid_and_adds_width_on_an_a_ln_with_no_w() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 9);
+
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: Some("112233".to_string()),
+            width_emu: Some(6350),
+        },
+    )
+    .expect("edit must succeed");
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    let ln = sp_pr.ln.expect("a:ln present");
+    assert_eq!(ln.w_emu, Some(6350));
+    assert_eq!(ln.fill.expect("fill present").kind, FillChoiceKind::Solid);
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn set_shape_line_and_reserialize_rejects_an_unrecognized_existing_line_fill_when_setting_color() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 10);
+
+    let result = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: Some("000000".to_string()),
+            width_emu: None,
+        },
+    );
+    assert_eq!(
+        result,
+        Err(EditError::UnsupportedExistingLineFill {
+            shape_id,
+            kind: FillChoiceKind::Gradient,
+        })
+    );
+}
+
+#[test]
+fn round_trip_shape_line_width_only_edit_succeeds_even_when_the_existing_line_fill_is_unrecognized()
+{
+    // Same id="10" fixture as the rejection test above -- a width-only
+    // edit never inspects a:ln's own existing fill child at all, so it
+    // must succeed even though a color edit against this same shape
+    // would be rejected.
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 10);
+
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: None,
+            width_emu: Some(2000),
+        },
+    )
+    .expect("a width-only edit must succeed even with an unrecognized existing line fill");
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(sp_pr.ln.expect("a:ln present").w_emu, Some(2000));
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let bytes = package
+        .part(SLIDE_PART)
+        .expect("part present")
+        .bytes()
+        .to_vec();
+    let text = String::from_utf8(bytes).expect("valid utf8");
+    assert!(
+        text.contains("gradFill"),
+        "the unrecognized existing a:gradFill must survive untouched: {text}"
+    );
+}
+
+#[test]
+fn set_shape_line_and_reserialize_rejects_a_negative_width_after_finding_the_shape() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: None,
+            width_emu: Some(-1),
+        },
+    );
+    assert_eq!(
+        result,
+        Err(EditError::InvalidLineWidth {
+            shape_id,
+            width_emu: -1,
+        })
+    );
+}
+
+#[test]
+fn set_shape_line_and_reserialize_rejects_an_invalid_hex_before_writing_anything() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: Some("zzzzzz".to_string()),
+            width_emu: None,
+        },
+    );
+    assert_eq!(
+        result,
+        Err(EditError::InvalidLineColor {
+            shape_id,
+            rgb_hex: "zzzzzz".to_string(),
+        })
+    );
+}
+
+#[test]
+fn set_shape_line_and_reserialize_with_no_fields_set_is_a_named_error_not_a_silent_noop() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let result =
+        set_shape_line_and_reserialize(&original, SLIDE_PART, shape_id, ShapeLineEdit::default());
+    assert_eq!(result, Err(EditError::NoLineChangeRequested { shape_id }));
+}
+
+#[test]
+fn set_shape_line_and_reserialize_rejects_a_shape_with_no_sppr_at_all() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 11);
+
+    let result = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: None,
+            width_emu: Some(1000),
+        },
+    );
+    assert_eq!(result, Err(EditError::ShapeHasNoSpPr { shape_id }));
+}
+
+#[test]
+fn set_shape_line_and_reserialize_unknown_shape_id_is_a_clean_error_not_a_panic() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let bogus = ObjectId::derive_shape(SLIDE_PART, 999);
+
+    let result = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        bogus,
+        ShapeLineEdit {
+            rgb_hex: None,
+            width_emu: Some(1000),
+        },
+    );
+    assert_eq!(result, Err(EditError::ShapeNotFound { shape_id: bogus }));
+}
+
+#[test]
+fn round_trip_shape_line_on_a_totally_bare_sppr_inserts_xfrm_less_fresh_a_ln() {
+    // id="13": a self-closing <p:spPr/> with nothing at all -- proves the
+    // fresh-insert path degrades correctly with no a:xfrm/a:prstGeom/
+    // fill to place relative to.
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 13);
+
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: Some("777777".to_string()),
+            width_emu: Some(1234),
+        },
+    )
+    .expect("edit must succeed even with a bare p:spPr");
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    let ln = sp_pr.ln.expect("a:ln must now be present");
+    assert_eq!(ln.w_emu, Some(1234));
+    assert_eq!(ln.fill.expect("fill present").kind, FillChoiceKind::Solid);
+    assert!(
+        sp_pr.xfrm.is_none(),
+        "no a:xfrm was ever present or requested"
+    );
+}
+
+#[test]
+fn round_trip_shape_fill_on_a_totally_bare_sppr_inserts_fresh_solid_fill() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 13);
+
+    let edited = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeFillEdit::Solid {
+            rgb_hex: "334455".to_string(),
+        },
+    )
+    .expect("edit must succeed even with a bare p:spPr");
+
+    let sp_pr = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, shape_id);
+    assert_eq!(
+        sp_pr.fill.expect("fill present").kind,
+        FillChoiceKind::Solid
+    );
+    assert!(sp_pr.xfrm.is_none());
+    assert!(sp_pr.ln.is_none());
+}
+
+#[test]
+fn round_trip_shape_line_leaves_sibling_shape_on_the_same_part_untouched() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+    let sibling_id = ObjectId::derive_shape(SLIDE_PART, 12);
+
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: Some("010203".to_string()),
+            width_emu: Some(4321),
+        },
+    )
+    .expect("edit must succeed");
+
+    // Field-level comparison, not whole-struct `PartialEq` -- see the
+    // shape-fill sibling test's own comment for why (`ChildRef.node`'s own
+    // "meaningless after the raw tree is dropped" doc comment: inserting
+    // the target shape's fresh a:ln shifts every LATER shape's arena node
+    // indices, so comparing them across two independent re-lifts is
+    // comparing ephemeral provenance, not observable content).
+    let sibling_before = resolve_shape_sp_pr_via_engine(&original, SLIDE_PART, sibling_id);
+    let sibling_after = resolve_shape_sp_pr_via_engine(&edited, SLIDE_PART, sibling_id);
+    assert_eq!(
+        sibling_before.fill.map(|f| f.kind),
+        sibling_after.fill.map(|f| f.kind)
+    );
+    assert_eq!(
+        sibling_before.ln.as_ref().and_then(|l| l.w_emu),
+        sibling_after.ln.as_ref().and_then(|l| l.w_emu)
+    );
+    assert_eq!(
+        sibling_before.ln.and_then(|l| l.fill).map(|f| f.kind),
+        sibling_after.ln.and_then(|l| l.fill).map(|f| f.kind)
+    );
+    assert_eq!(
+        sibling_before.xfrm.map(|x| x.off_emu()),
+        sibling_after.xfrm.map(|x| x.off_emu())
+    );
+
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+#[test]
+fn round_trip_shape_line_preserves_the_parts_own_xml_declaration_byte_for_byte() {
+    let original = tiny_pkg_with_fill_line_slide();
+    let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
+
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: Some("102030".to_string()),
+            width_emu: Some(500),
+        },
+    )
+    .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let package =
+        Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes must open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+
+    let original_declaration = SLIDE_FILL_LINE_XML
+        .split(|&b| b == b'\n')
+        .next()
+        .expect("SLIDE_FILL_LINE_XML's own first line is its declaration");
     assert!(
         edited_part_bytes.starts_with(original_declaration),
         "the edited part must start with the exact original XML declaration, byte for byte -- \

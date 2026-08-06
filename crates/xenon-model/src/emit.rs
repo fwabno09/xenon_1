@@ -149,15 +149,254 @@
 //! `Vec<u8>` returns, no `Option`) once the part itself is confirmed
 //! shape-bearing by `lift_part` -- see [`emit_part_with_appended_shape`]'s
 //! own doc comment.
+//!
+//! **This module's first REORDER path** (as of this slice), a third
+//! shape this module now offers alongside "splice one already-existing
+//! element in place" (every function before the append path above) and
+//! "append one brand-new element at the very end" (the append path
+//! immediately above this paragraph):
+//! [`emit_part_with_reordered_shape`]/[`emit_sp_tree_reordered`]/
+//! [`emit_group_reordered`] re-emit an existing parent's children in a
+//! DIFFERENT ORDER -- no element's own content changes at all, only which
+//! array position its already-existing, byte-verbatim span gets
+//! concatenated at. This relies on one fact about
+//! [`xenon_xml::emit::emit_children`] that every earlier function in this
+//! module never needed to depend on, so it is worth stating explicitly
+//! here rather than only in that function's own doc comment: **output
+//! order is the `typed` SLICE's own array/iteration order, never
+//! [`xenon_xml::emit::TypedChild::ordinal`]** -- `ordinal` only decides
+//! where each [`UnknownBag`] entry anchored relative to that child
+//! flushes (so an unknown sibling anchored `AfterTyped(k)` follows
+//! whichever surviving child originally carried ordinal `k` to that
+//! child's NEW array position, not its old one -- a reorder carries that
+//! unknown sibling along with its anchor point, never leaves it behind).
+//! Every OTHER function in this module that builds an
+//! `items: Vec<RawTypedChild>` sorts it by `ordinal.unwrap_or(u32::MAX)`
+//! before handing it to [`merged_content`], specifically to RESTORE true
+//! document order after building `items` in some other, more convenient
+//! construction order (see e.g. [`emit_run_props`]'s own
+//! `ColorEdit::Replaced` arm) -- [`emit_sp_tree_reordered`]/
+//! [`emit_group_reordered`] are the one place in this module that must
+//! NOT do that: sorting by ordinal after deliberately reordering the
+//! array would silently undo the very reorder this path exists to
+//! produce. Confirmed by reading `emit_children`'s own doc comment
+//! directly before writing a single line of this path, not assumed.
+//!
+//! Because a reorder changes no element's own content, every child at the
+//! reordered level -- including the target itself -- gets the identical
+//! [`raw_typed`] verbatim-wrap treatment; there is no "recurse into the
+//! one child on the edit path, wrap every other child verbatim" split the
+//! way every earlier splice function in this module needs.
+//! [`emit_sp_tree_reordered`]/[`emit_group_reordered`] still recurse
+//! THROUGH every ancestor level between the root and the target's own
+//! immediate parent (mirroring [`emit_sp_tree`]/[`emit_group`]'s own
+//! [`shape_or_subtree_contains`]-driven descent) -- only the LEAF level
+//! (the one list `shape_id` is a DIRECT member of) differs: reorder every
+//! child there instead of recursing into exactly one.
+//!
+//! `lifted.tree.shapes` (or the target's own immediate parent group's
+//! `children`) is assumed **already reordered in place** by
+//! [`crate::edit::reorder_shape_in_place`] before this module is ever
+//! called -- the identical "mutate the model first, then re-derive bytes
+//! from the already-mutated model" split
+//! [`crate::edit::set_shape_transform_and_reserialize`]/[`emit_xfrm`]
+//! already establish for a scalar field; this path is simpler than that
+//! one only because there is no scalar VALUE to read back out of the
+//! model at the leaf -- the model's own current array order already IS
+//! the entire "what changed" signal, so [`emit_sp_tree_reordered`]/
+//! [`emit_group_reordered`] take no `direction`/`ZOrderMove` parameter at
+//! all.
+//!
+//! **This module's first DELETE path for a whole shape/node** (as of the
+//! shape-lifecycle slice that also added duplicate, immediately below):
+//! [`emit_part_with_deleted_shape`]/[`emit_sp_tree_with_deleted_shape`]/
+//! [`emit_group_with_deleted_shape`] re-emit an existing parent's children
+//! with ONE of them left out entirely -- the target's own
+//! [`RawTypedChild`] is simply never pushed into the `items` slice handed
+//! to [`merged_content`]/[`emit_children`], so that function's own
+//! already-documented anchor-degradation projection (its own doc comment:
+//! "an entry anchored to a deleted sibling joins the flush point of the
+//! nearest surviving predecessor") does the rest of the work -- no new
+//! degradation logic is needed in this module for this path, only the
+//! omission itself. Unlike every splice path above it (which recurses
+//! into exactly the one child on the edit path and wraps every other
+//! child verbatim), and unlike the reorder path immediately above (which
+//! wraps EVERY child, including the target, verbatim, just in a different
+//! array order), this path wraps every child verbatim EXCEPT the target,
+//! which it wraps not at all. See
+//! [`crate::edit::delete_shape_and_reserialize`]'s own doc comment for the
+//! full v1 scope statement, most notably: every [`ShapeNode`] variant is a
+//! valid target (`p:sp`/`p:cxnSp`/`p:pic`/`p:grpSp`/`p:graphicFrame`
+//! alike, broader than every splice path above it), and an ancestor group
+//! left empty by the deletion is left in place, never itself removed.
+//! [`shape_or_subtree_contains`] is `pub(crate)` as of this slice
+//! specifically so [`crate::edit::delete_shape_and_reserialize`]'s own
+//! locate step can reuse the identical containment predicate this path's
+//! own descent already uses, rather than a second, independently-
+//! maintained copy of the same check.
+//!
+//! **This module's first DUPLICATE (clone-as-sibling) path**, paired with
+//! delete immediately above:
+//! [`emit_part_with_duplicated_shape`]/[`emit_sp_tree_with_duplicated_shape`]
+//! insert an already-cloned [`RawTypedChild`] ([`clone_shape_with_new_id`]'s
+//! own output, built separately, BEFORE this path ever runs -- the same
+//! "caller hands this path already-finished bytes to splice in" division
+//! of labor [`emit_part_with_appended_shape`] already established for its
+//! own `new_shape_bytes` parameter) immediately after the original's own
+//! array entry -- `ordinal: None` (a fresh child, same "new children never
+//! attract anchors" posture the append path already established), array
+//! POSITION (not the ordinal value) being what actually places it as the
+//! original's own next sibling in the output, since [`emit_children`]
+//! emits typed children in exactly the array order it is handed. Scoped
+//! to TOP-LEVEL `p:sp`/`p:cxnSp` only, deliberately narrower than delete's
+//! own all-five-kinds/any-depth reach -- see
+//! [`crate::edit::duplicate_shape_and_reserialize`]'s own doc comment for
+//! the full v1 scope statement and the reasoning behind that asymmetry.
+//! [`clone_shape_with_new_id`] itself is a direct SOURCE-SPAN splice, not
+//! a walk through this module's own typed-child/anchor machinery at all --
+//! see that function's own doc comment for why (`p:cNvPr` is not a typed
+//! child at any level this crate's model captures with a [`ChildRef`]).
+//!
+//! **This module's first PARAGRAPH-lifecycle path** (as of this slice),
+//! one level DOWN from every shape-level path above it: [`ParagraphOp`]/
+//! [`emit_part_with_paragraph_op`]/[`paragraph_op_sp_tree`]/
+//! [`paragraph_op_group`]/[`paragraph_op_shape`]/
+//! [`emit_txbody_with_paragraph_op`] splice or omit one `a:p` within a
+//! target shape's own `p:txBody`, for
+//! [`crate::edit::insert_paragraph_and_reserialize`]/
+//! [`crate::edit::delete_paragraph_and_reserialize`]. Insert reuses the
+//! append path's own "genuinely new bytes, no source span to slice" shape
+//! ([`synthesize_new_paragraph_xml`], mirroring
+//! [`synthesize_new_shape_xml`]) but at an ARBITRARY array position, not
+//! only the end -- placed correctly by nothing more than array PUSH ORDER
+//! (this module's own reorder-path paragraph above already established
+//! the load-bearing fact this relies on too: `emit_children` emits typed
+//! children in exactly the `typed` slice's own array order, `ordinal`
+//! only ever deciding where a bag entry flushes). Delete reuses the
+//! whole-shape delete path's own "simply never push the target's own
+//! `RawTypedChild`" mechanism, one level down (`a:p` within `p:txBody`
+//! instead of a `ShapeNode` within `p:spTree`/`p:grpSp`'s own children) --
+//! `emit_children`'s own anchor-degradation projection again does the
+//! rest, no new logic needed here for that part.
+//!
+//! **Why a separate, narrower [`ParagraphOp`] enum instead of two more
+//! [`EditKind`] variants reusing [`emit_shape`]/[`emit_group`]/
+//! [`emit_sp_tree`] directly** (a real alternative, considered and
+//! rejected): [`EditKind`] derives `Copy`, and `emit_sp_tree`'s/
+//! `emit_group`'s own group-aware `for` loops each MOVE their
+//! `edit_kind: EditKind` parameter into exactly one iteration's own
+//! `match` arm, guarded only by a runtime `!found` flag -- something the
+//! borrow checker only accepts when the moved type is `Copy` (moving a
+//! non-`Copy` value conditionally inside a loop body is rejected as a
+//! possible double-move on a later iteration, even though `!found` makes
+//! that unreachable at runtime). [`ParagraphOp::Insert`]'s own fresh
+//! paragraph bytes are a genuinely new `Vec<u8>` with no source span (the
+//! same shape [`add_shape_and_reserialize`]'s own new element already has,
+//! one level up) -- embedding an OWNED `Vec<u8>` directly in [`EditKind`]
+//! would strip `Copy` from the whole enum and break those two existing,
+//! actively-shared functions' own already-working code. [`ParagraphOp`]
+//! instead carries that payload as a borrowed `&'a [u8]` (references are
+//! always `Copy`, whatever they point to), staying `Copy` itself, so its
+//! OWN small, parallel group-aware descent below can reuse the identical
+//! "move a `Copy` signal into one loop iteration" shape --
+//! [`shape_or_subtree_contains`] itself (a pure, side-effect-free
+//! predicate) is reused directly, unmodified; only the three descent
+//! functions are new, narrowly-scoped siblings of
+//! [`emit_shape`]/[`emit_group`]/[`emit_sp_tree`], not edits to them.
 
-use xenon_xml::emit::{emit_children, RawTypedChild, UnknownBag};
+//!
+//! **This module's own run-list-structural path** (as of this slice) --
+//! [`RunOp::Insert`]/[`RunOp::Delete`] change how MANY runs one paragraph
+//! has, never any run's own content -- the run-level sibling-insertion/
+//! removal counterpart of `set_run_text_and_reserialize`'s own single-run
+//! REPLACE (see [`crate::edit::insert_run_and_reserialize`]/
+//! [`crate::edit::delete_run_and_reserialize`]'s own doc comments for the
+//! full scope statement). Deliberately **not** routed through
+//! [`EditKind`]/[`emit_edited_part`]/[`emit_shape`] the way `RunStyle`/
+//! `RunText` are: [`EditKind`]'s existing group-descent loops
+//! ([`emit_sp_tree`]/[`emit_group`]) re-copy `edit_kind` once per sibling
+//! scanned, relying on its `Copy` derive; a fresh run's own owned
+//! `Vec<u8>` payload ([`RunOp::Insert`]'s own `run_bytes`) would strip
+//! that. Rather than dropping `Copy` from an actively-shared type,
+//! [`RunOp`] is its own small enum, threaded by REFERENCE through its own
+//! wholly parallel shape/txBody/paragraph descent --
+//! [`emit_sp_tree_run_op`]/[`emit_group_run_op`] mirror
+//! [`emit_sp_tree`]/[`emit_group`]'s own exact group-aware reach (the same
+//! [`shape_or_subtree_contains`] test, reused unchanged) down to
+//! [`emit_shape_run_op`]/[`emit_txbody_run_op`]/[`emit_paragraph_run_op`],
+//! which mirror [`emit_shape_run_edit`]/[`emit_txbody`]/[`emit_paragraph`]'s
+//! own three-level shape. [`emit_part_with_run_op`] is the top-level
+//! entry, the same 3-level `p:spTree`/`p:cSld`/root wrap-up
+//! [`emit_edited_part`]/[`emit_part_with_appended_shape`] already
+//! establish, restated as its own parallel function rather than shared --
+//! kept this way so a change to either path can never silently ripple
+//! into the other while both are this young.
+//!
+//! **Deletion needs no special-casing**: excluding the target run from
+//! the rebuilt `items` slice handed to [`merged_content`] is the whole
+//! mechanism -- [`xenon_xml::emit::emit_children`]'s own documented
+//! anchor-degradation rule ("an entry anchored to a deleted sibling joins
+//! the flush point of the nearest surviving predecessor") already does
+//! the rest, unaided, at any position (first run, a middle run, or the
+//! last).
+//!
+//! **Insertion needs one narrow, real fix**: appending a fresh run AFTER
+//! every existing run (`at_run_index == para.runs.len()`) cannot go
+//! through the generic merge unmodified.
+//! [`xenon_xml::capture::capture_children`] never produces
+//! [`Anchor::AtEnd`] (that module's own doc comment) -- so `a:endParaRPr`,
+//! when present ([`crate::tree::Paragraph`]'s own doc comment: real,
+//! common, "not in the P0 subset and stays in this bag" -- confirmed
+//! against `corpus/00_smoke`'s own real fixtures before writing this, not
+//! assumed: `ascii-text.pptx`/`one-title.pptx` both author one), is
+//! always anchored [`Anchor::AfterTyped`] the paragraph's own PRE-INSERT
+//! last typed sibling. A plain `ordinal: None` append (the mechanism
+//! [`emit_sp_tree_with_appended_shape`] already uses one level up) would
+//! flush that anchor immediately after the OLD last run -- strictly
+//! BEFORE the freshly appended one -- producing a run/`a:endParaRPr`/run
+//! byte order, ECMA-376 `CT_TextParagraph`-invalid (`endParaRPr?` must
+//! trail every run, never precede one). [`emit_paragraph_with_appended_run`]
+//! is this slice's own targeted bypass for exactly this one splice
+//! position -- see its own doc comment for the mechanism -- mirroring
+//! [`emit_sp_pr`]'s own established bypass for the structurally symmetric
+//! problem one level up (a freshly-inserted `a:xfrm` needing to land
+//! BEFORE `p:spPr`'s own `AtStart` bag content). Insertion at any OTHER
+//! position never hits this: a run that SURVIVES in the rebuilt list
+//! keeps resolving its own trailing bag content correctly regardless of
+//! what freshly-inserted, `ordinal: None` sibling now sits before it in
+//! the array -- `emit_children` locates a bag entry's flush point by the
+//! SURVIVING ordinal's own current ARRAY POSITION, never by anything
+//! about what else was inserted around it.
+//!
+//! **This module's first `p:cSld`-level path** (as of this slice), a
+//! third TREE LEVEL this module now splices at, alongside `p:spTree`
+//! (every function above this one) and nothing above `p:cSld` itself:
+//! [`synthesize_bg_pr_xml`]/[`emit_part_with_bg`] target `p:cSld/p:bg`
+//! (ECMA `CT_Background`), a SIBLING of `p:spTree`, reached without ever
+//! recursing into the shape tree at all -- [`emit_part_with_bg`] takes no
+//! `shape_id`, unlike every function above it. Its own two cases
+//! (`lifted.bg` already `Some` vs. `None`) mirror [`emit_sp_pr`]'s own
+//! pre-existing-vs-fresh-`a:xfrm` split one level down: an existing
+//! `p:bg`'s CONTENT is replaced wholesale via [`wrap_element`] (its own
+//! start/end tag, and so `@showMasterBg`, reused verbatim); a fresh
+//! `p:bg` is prepended directly ahead of `p:spTree`, the same
+//! bypass-the-generic-merge technique [`emit_sp_pr`]'s own fresh-`a:xfrm`
+//! case already established, needed here for the identical reason:
+//! `p:cSld`'s pre-existing bag content was captured against a world where
+//! `p:spTree` alone was typed, so a freshly-inserted (`ordinal: None`)
+//! sibling can never be placed ahead of it through
+//! [`xenon_xml::emit::emit_children`]'s own anchor merge alone. See
+//! [`emit_part_with_bg`]'s own doc comment for the full case-by-case
+//! reasoning.
+
+use xenon_xml::emit::{emit_children, Anchor, RawTypedChild, UnknownBag};
 use xenon_xml::rawtree::{RawKind, RawTree, Span};
 use xenon_xml::text::escape_text;
 
 use crate::object_id::ObjectId;
 use crate::tree::{
-    ChildRef, ColorValue, GroupShape, LiftedPart, Paragraph, Run, RunProps, Shape, ShapeNode,
-    ShapeTree, SpPr, TextBody, UnderlineKind, Xfrm,
+    ChildRef, ColorValue, GroupShape, LiftedPart, LnProps, Paragraph, Run, RunProps, Shape,
+    ShapeNode, ShapeTree, SpPr, TextBody, UnderlineKind, Xfrm,
 };
 
 /// What (if anything) one edit did to a run's `RunProps::color` --
@@ -357,14 +596,111 @@ pub struct XfrmEdit {
     pub xfrm_ordinal: Option<u32>,
 }
 
-/// Which of this module's three edit kinds a single [`emit_edited_part`]
-/// call is performing — run-style (`RunStyleEdit`'s own splice, unchanged
-/// from before this slice), run-text (this slice's new `a:t` splice), or
-/// shape-transform (the earlier slice's `a:xfrm` splice). Exactly one
-/// variant is active per call, mirroring `edit.rs`'s own three separate
+/// New value for `p:spPr`'s own direct fill-choice slot — the resolved,
+/// already-validated payload [`crate::edit::set_shape_fill_and_reserialize`]
+/// threads through [`EditKind::ShapeFill`] down to
+/// [`render_fill_bytes`]/[`emit_sp_pr_fill`]. `Copy` (a fixed `[u8; 6]`,
+/// never a `String`) so [`EditKind`] itself can keep its own established
+/// `Copy` derive — [`emit_sp_tree`]/[`emit_group`]'s own loop-based
+/// recursive descent already depends on `edit_kind: EditKind` being `Copy`
+/// (each is called with `edit_kind` passed by value, potentially more than
+/// once per loop, across sibling shapes) — see
+/// [`crate::edit::rgb_hex_bytes`]'s own doc comment for the upstream
+/// validation guaranteeing every `Solid` payload is exactly six uppercase
+/// ASCII hex digits by construction, so this conversion is lossless.
+#[derive(Debug, Clone, Copy)]
+pub enum FillWrite {
+    /// Write an explicit `<a:noFill/>`.
+    NoFill,
+    /// Write `<a:solidFill><a:srgbClr val="..."/></a:solidFill>` with this
+    /// uppercase hex RGB value.
+    Solid([u8; 6]),
+}
+
+/// What [`crate::edit::set_shape_fill_and_reserialize`] did to `p:spPr`'s
+/// own fill-choice slot's ORDINAL bookkeeping — narrower than
+/// [`ColorEdit`]/[`XfrmChildEdit`]'s own three-variant shape: that
+/// function ALWAYS writes a fill (`Solid` or an explicit `None` — see
+/// [`crate::edit::ShapeFillEdit`]'s own doc comment), so there is no
+/// "untouched" case to model here, the same "always touches, only WHICH
+/// splice shape applies is in question" reasoning [`TextEdit`]'s own doc
+/// comment already gives for `a:t`.
+#[derive(Debug, Clone, Copy)]
+pub enum FillEdit {
+    /// The fill choice slot was `None` before this edit.
+    Inserted,
+    /// The fill choice slot already held a recognized choice
+    /// (`a:noFill`/`a:solidFill`) at this captured ordinal.
+    Replaced {
+        /// The prior fill choice's own captured ordinal.
+        ordinal: u32,
+    },
+}
+
+/// New value for `a:ln`'s own two independently-settable fields
+/// ([`crate::edit::ShapeLineEdit`]'s own doc comment): `w_emu` maps to
+/// `a:ln`'s own `@w` ATTRIBUTE (ECMA `ST_LineWidth`, an alias of
+/// `ST_Coordinate32` — EMU, narrower than `a:off`/`a:ext`'s own 64-bit
+/// `ST_Coordinate`/`ST_PositiveCoordinate`, though
+/// [`crate::edit::EditError::InvalidLineWidth`], matching
+/// [`crate::edit::EditError::InvalidExtent`]'s own established precedent,
+/// only ever rejects a NEGATIVE value — see that variant's own doc comment
+/// for why no narrower upper bound is enforced either); `rgb_hex` maps to
+/// a nested `a:solidFill/a:srgbClr@val` CHILD, one schema level deeper —
+/// see [`LnFillEdit`]'s own doc comment for that child's own independent
+/// edit signal. `None` in either field means "this call left that field
+/// untouched", not "clear it" — [`crate::edit::ShapeLineEdit`]'s own two
+/// fields are independently optional for exactly this reason.
+#[derive(Debug, Clone, Copy)]
+pub struct LnWrite {
+    /// New `@w`, when this edit touches it.
+    pub w_emu: Option<i64>,
+    /// New solid RGB color, when this edit touches it.
+    pub rgb_hex: Option<[u8; 6]>,
+}
+
+/// What [`crate::edit::set_shape_line_and_reserialize`] did to `a:ln`'s
+/// own nested fill-choice CHILD — [`XfrmChildEdit`]'s own three-variant
+/// "untouched / freshly inserted / replacing a known prior ordinal" shape,
+/// mirrored one schema level deeper (`a:ln`'s own child, not `p:spPr`'s
+/// direct one — see [`FillEdit`]'s own doc comment for why THAT slot's own
+/// edit signal needs only two variants, unlike this one: unlike shape
+/// fill, [`crate::edit::ShapeLineEdit::rgb_hex`] is independently
+/// optional, so a line-width-only edit genuinely never touches this child
+/// at all). Kept as its own separately-named type rather than reusing
+/// [`XfrmChildEdit`] directly — the same "one small duplicated definition,
+/// not a shared generic name, so each type stays legible against its own
+/// concern" reasoning [`XfrmChildEdit`]'s own doc comment already gives
+/// for not reusing [`ColorEdit`].
+#[derive(Debug, Clone, Copy)]
+pub enum LnFillEdit {
+    /// This edit did not touch `a:ln`'s own fill child at all.
+    Untouched,
+    /// This edit set a fresh color; the fill child was `None` before (or
+    /// `a:ln` itself is being freshly synthesized — see
+    /// [`emit_fresh_ln`]'s own doc comment for how this variant is
+    /// realized differently in that case: no child at all, rather than
+    /// verbatim reuse).
+    Inserted,
+    /// This edit replaced an already-recognized fill choice
+    /// (`a:noFill`/`a:solidFill`) at this captured ordinal.
+    Replaced {
+        /// The prior fill choice's own captured ordinal.
+        ordinal: u32,
+    },
+}
+
+/// Which of this module's five edit kinds a single [`emit_edited_part`]
+/// call is performing — run-style (`RunStyleEdit`'s own splice), run-text
+/// (`a:t`), shape-transform (`a:xfrm`), shape-fill (`p:spPr`'s own direct
+/// fill choice — this slice's own addition), or shape-line (`a:ln`, this
+/// slice's other addition). Exactly one
+/// variant is active per call, mirroring `edit.rs`'s own separate
 /// top-level orchestrators ([`crate::edit::set_run_style_and_reserialize`]
 /// / [`crate::edit::set_run_text_and_reserialize`] /
-/// [`crate::edit::set_shape_transform_and_reserialize`]), each of which
+/// [`crate::edit::set_shape_transform_and_reserialize`] /
+/// [`crate::edit::set_shape_fill_and_reserialize`] /
+/// [`crate::edit::set_shape_line_and_reserialize`]), each of which
 /// only ever knows how to build the one variant it needs — never a single
 /// struct carrying every edit kind's fields side by side as unused
 /// `Option`s, which would let a caller accidentally populate (or a future
@@ -373,7 +709,7 @@ pub struct XfrmEdit {
 /// sharing the exact same subtree descent (this module's own doc comment)
 /// — collapsing them into one `Run { paragraph_index, run_index, run_edit:
 /// RunEdit }` variant was considered and rejected: `EditKind`'s job is to
-/// mirror `edit.rs`'s own three orchestrator functions one-to-one, and
+/// mirror `edit.rs`'s own orchestrator functions one-to-one, and
 /// [`RunEdit`] already exists one level down as the leaf-level distinction
 /// [`emit_run`] itself needs — folding it up here too would just rename
 /// the same distinction twice.
@@ -410,6 +746,37 @@ pub enum EditKind {
     ShapeTransform {
         /// The `a:xfrm`-level edit signal.
         xfrm_edit: XfrmEdit,
+    },
+    /// Edit one shape's own `p:spPr`'s direct fill-choice slot —
+    /// `write` is the new value; `fill_edit` says whether the slot was
+    /// freshly inserted or replaced an already-recognized prior choice
+    /// (see [`FillWrite`]/[`FillEdit`]'s own doc comments).
+    ShapeFill {
+        /// The new fill value.
+        write: FillWrite,
+        /// The fill-slot-level edit signal.
+        fill_edit: FillEdit,
+    },
+    /// Edit one shape's own `p:spPr/a:ln` — `write` carries whichever of
+    /// `@w`/the nested color this edit sets; `w_touched` says whether
+    /// `@w` itself was touched by this call; `fill_edit` says whether/how
+    /// `a:ln`'s own nested fill child was touched; `ln_ordinal` says
+    /// whether `a:ln` itself was pre-existing or is being freshly
+    /// inserted (see [`LnWrite`]/[`LnFillEdit`]'s own doc comments, and
+    /// [`XfrmEdit::xfrm_ordinal`]'s own doc comment for the identical
+    /// "`Some` = pre-existing at this ordinal, `None` = freshly inserted"
+    /// shape one schema level up).
+    ShapeLine {
+        /// The new `a:ln` value.
+        write: LnWrite,
+        /// Whether this edit touched `a:ln`'s own `@w` attribute.
+        w_touched: bool,
+        /// The nested-fill-child-level edit signal.
+        fill_edit: LnFillEdit,
+        /// `Some(prior a:ln's own captured ordinal)` when `a:ln` already
+        /// existed on this shape's `p:spPr`; `None` when it is being
+        /// freshly inserted.
+        ln_ordinal: Option<u32>,
     },
 }
 
@@ -1348,6 +1715,378 @@ fn emit_sp_pr(tree: &RawTree, sp_pr: &SpPr, xfrm_edit: XfrmEdit) -> Option<Vec<u
     Some(wrap_element(tree, sp_pr.at.node, &content))
 }
 
+// -------------------------------------------------------- shape-fill splice
+
+/// `<a:noFill/>` or `<a:solidFill><a:srgbClr val="..."/></a:solidFill>` —
+/// this primitive's own only two writable `EG_FillProperties` choices
+/// (ECMA-376 §20.1.2.2.35 `CT_ShapeProperties`'s fill-choice group; see
+/// [`crate::edit::set_shape_fill_and_reserialize`]'s own doc comment for
+/// why the other four choices — `a:gradFill`/`a:blipFill`/`a:pattFill`/
+/// `a:grpFill` — are never WRITTEN by this function, only ever rejected as
+/// an existing value found on the READ side, in that same orchestrator).
+fn render_fill_bytes(write: FillWrite) -> Vec<u8> {
+    match write {
+        FillWrite::NoFill => b"<a:noFill/>".to_vec(),
+        FillWrite::Solid(hex) => render_solid_fill_bytes(hex),
+    }
+}
+
+/// `<a:solidFill><a:srgbClr val="..."/></a:solidFill>` — shared by
+/// [`render_fill_bytes`] (`p:spPr`'s own direct fill choice) and
+/// [`emit_ln`] (`a:ln`'s own nested one, one schema level deeper): both
+/// [`crate::edit::set_shape_fill_and_reserialize`]/
+/// [`crate::edit::set_shape_line_and_reserialize`] only ever WRITE a solid
+/// RGB color, never any other `EG_ColorChoice` base
+/// ([`crate::tree::ColorValue`]'s own six-way choice). `hex` is written
+/// byte-for-byte, never through a `str` conversion — see
+/// [`crate::edit::rgb_hex_bytes`]'s own doc comment for why it is always
+/// exactly six uppercase ASCII hex digits by the time it reaches here.
+fn render_solid_fill_bytes(hex: [u8; 6]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    out.extend_from_slice(br#"<a:solidFill><a:srgbClr val=""#);
+    out.extend_from_slice(&hex);
+    out.extend_from_slice(br#""/></a:solidFill>"#);
+    out
+}
+
+/// `p:spPr`'s own direct fill-choice child ([`EditKind::ShapeFill`]) —
+/// the fill-level counterpart of [`emit_sp_pr`]'s own `a:xfrm` splice, one
+/// `CT_ShapeProperties` slot over (ECMA-376 §20.1.2.2.35's fixed sequence:
+/// `xfrm?, (custGeom|prstGeom)?, EG_FillProperties?, ln?,
+/// EG_EffectProperties?, …` — verified against the schema directly, not
+/// assumed; see [`crate::edit::set_shape_fill_and_reserialize`]'s own doc
+/// comment). `a:xfrm`/`a:ln`, when present, are always reproduced verbatim
+/// on this path — a fill edit never touches either.
+///
+/// [`FillEdit::Replaced`]: the fill choice already occupied a real,
+/// schema-valid position among `p:spPr`'s typed children — the generic
+/// [`merged_content`]/[`emit_children`] merge alone reproduces every
+/// sibling (`a:xfrm` before it, `a:ln` after it, any bag content anchored
+/// to either) correctly, exactly the same reasoning [`emit_sp_pr`]'s own
+/// doc comment gives for `a:xfrm`'s own already-existing case.
+///
+/// [`FillEdit::Inserted`]: **bypasses the generic merge**, the same
+/// necessity [`emit_sp_pr`]'s own doc comment documents for a freshly
+/// inserted `a:xfrm` (a brand-new, `ordinal: None` typed child cannot be
+/// placed *before* `Anchor::AtStart` bag content through the generic merge
+/// alone) — but unlike `a:xfrm` (always schema-FIRST, so "prepend, then
+/// replay everything else verbatim" is exact), the fill choice sits in the
+/// *middle* of `p:spPr`'s own sequence, with real content that can
+/// legitimately precede it (`a:xfrm`, and whatever of `p:spPr`'s own
+/// unmodeled content — `a:prstGeom`/`a:custGeom` in every realistic case —
+/// is anchored to `a:xfrm` or to `Anchor::AtStart`) and real content that
+/// can legitimately follow it (`a:ln`, and whatever unmodeled content is
+/// anchored *to it*). This function therefore explicitly partitions
+/// `sp_pr.unknown`'s own entries into two groups by their recorded anchor
+/// alone (never by inspecting bag byte content — this module's own
+/// established "bag content is opaque, position-only" posture, unchanged):
+/// `Anchor::AtStart`, or `Anchor::AfterTyped(k)` where `k` equals
+/// `a:xfrm`'s own captured ordinal (when `a:xfrm` exists), join the
+/// "precedes the fill slot" group; everything else joins the "follows it"
+/// group, re-merged against `a:ln` (if present) through one more, nested
+/// [`merged_content`] call so `a:ln`'s own `Anchor::AfterTyped(ln's
+/// ordinal)` content still resolves correctly.
+///
+/// **Known limitation, stated honestly (not silently claimed correct,
+/// matching this module's own established posture for run-color's
+/// `a:effectLst` gap):** when `p:spPr` carries unmodeled content that
+/// schema-follows the fill slot (`a:effectLst`/`a:effectDag`/`a:scene3d`/
+/// `a:sp3d`/`a:extLst`) but has **no typed sibling of its own between it
+/// and whatever precedes the fill slot** (i.e. `a:ln` is *also* absent),
+/// that content shares the exact same anchor as genuinely-preceding
+/// content (`a:prstGeom`) and this function cannot tell the two apart from
+/// the anchor alone — it lands in the "precedes" group, i.e. *before* the
+/// freshly-inserted fill, which is schema-backwards. Out of scope to close
+/// in this slice (closing it fully would mean typing `a:prstGeom`/
+/// `a:custGeom` and every `EG_EffectProperties` alternative too, well
+/// beyond this cluster's own fill/line scope); every test this function
+/// ships avoids exercising that specific combination.
+fn emit_sp_pr_fill(
+    tree: &RawTree,
+    sp_pr: &SpPr,
+    write: FillWrite,
+    fill_edit: FillEdit,
+) -> Option<Vec<u8>> {
+    let new_fill_bytes = render_fill_bytes(write);
+    let content = match fill_edit {
+        FillEdit::Replaced { ordinal } => {
+            let mut items: Vec<RawTypedChild> = Vec::with_capacity(3);
+            if let Some(xfrm) = &sp_pr.xfrm {
+                items.push(raw_typed(tree, xfrm.at));
+            }
+            items.push(RawTypedChild {
+                ordinal: Some(ordinal),
+                bytes: new_fill_bytes,
+            });
+            if let Some(ln) = &sp_pr.ln {
+                items.push(raw_typed(tree, ln.at));
+            }
+            items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
+            merged_content(&items, &sp_pr.unknown)
+        }
+        FillEdit::Inserted => {
+            let boundary = sp_pr.xfrm.as_ref().map(|x| x.at.ordinal);
+            let mut before = Vec::new();
+            let mut after_bag = UnknownBag::new();
+            for entry in sp_pr.unknown.entries() {
+                let precedes = match entry.anchor {
+                    Anchor::AtStart => true,
+                    Anchor::AfterTyped(k) => boundary == Some(k),
+                    Anchor::AtEnd => false,
+                };
+                if precedes {
+                    before.extend_from_slice(&entry.bytes);
+                } else {
+                    after_bag.push(entry.anchor, entry.bytes.clone());
+                }
+            }
+            let mut out = Vec::with_capacity(new_fill_bytes.len() + before.len() + 64);
+            if let Some(xfrm) = &sp_pr.xfrm {
+                out.extend_from_slice(&raw_bytes(tree, xfrm.at.node));
+            }
+            out.extend_from_slice(&before);
+            out.extend_from_slice(&new_fill_bytes);
+            match &sp_pr.ln {
+                Some(ln) => {
+                    let items = [RawTypedChild {
+                        ordinal: Some(ln.at.ordinal),
+                        bytes: raw_bytes(tree, ln.at.node),
+                    }];
+                    out.extend_from_slice(&merged_content(&items, &after_bag));
+                }
+                None => out.extend_from_slice(&merged_content(&[], &after_bag)),
+            }
+            out
+        }
+    };
+    Some(wrap_element(tree, sp_pr.at.node, &content))
+}
+
+// -------------------------------------------------------- shape-line splice
+
+/// Rebuild `a:ln`'s own START-TAG bytes around a mutated `@w` — the `a:ln`
+/// counterpart of [`build_xfrm_start_tag`] (`rot`/`flipH`/`flipV`),
+/// narrowed to `a:ln`'s own one write-relevant attribute
+/// ([`crate::edit::ShapeLineEdit::width_emu`]); `@cap`/`@cmpd`/`@algn`
+/// (this primitive's remaining, out-of-v1-scope `CT_LineProperties`
+/// attributes) pass through unchanged, in their original position, from
+/// the source element's own original attrs — same "double-quoted, not
+/// necessarily the source's own quoting" honest limitation
+/// [`build_run_props_start_tag`]'s own doc comment already states. Always
+/// produces a tag ending in a bare `>` (never self-closing `/>`) — same
+/// contract as [`build_run_props_start_tag`]/[`build_xfrm_start_tag`],
+/// for the same reason (this function is only ever reached by [`emit_ln`]
+/// when `content` is not provably empty — see that function's own call
+/// site).
+fn build_ln_start_tag(tree: &RawTree, elem_node: usize, w_emu: i64) -> Vec<u8> {
+    let RawKind::Element { attrs, name, .. } = &tree.node(elem_node).kind else {
+        // Not an element -- unreachable on any node index this module is
+        // ever handed (same defensive posture as `wrap_element`'s own
+        // branch), but total rather than panicking (REL-REQ-5).
+        return Vec::new();
+    };
+    let mut seen_w = false;
+    let mut out = Vec::with_capacity(48);
+    out.push(b'<');
+    out.extend_from_slice(name);
+    for attr in attrs {
+        if attr.name.as_slice() == b"w" {
+            seen_w = true;
+            push_attr(&mut out, b"w", w_emu.to_string().as_bytes());
+        } else {
+            push_attr(&mut out, &attr.name, &attr.value_raw);
+        }
+    }
+    if !seen_w {
+        push_attr(&mut out, b"w", w_emu.to_string().as_bytes());
+    }
+    out.push(b'>');
+    out
+}
+
+/// An already-existing `a:ln` ([`EditKind::ShapeLine`] with
+/// `ln_ordinal: Some(_)`) — mirrors [`emit_run_props`]'s own shape one
+/// level down: content (the nested fill child, [`LnFillEdit`]'s own three
+/// cases) and the start tag (around `@w`, only rebuilt when `w_touched`)
+/// are each independently rebuilt-or-reused-verbatim.
+///
+/// [`LnFillEdit::Untouched`]: reuses `a:ln`'s own original CONTENT bytes
+/// verbatim via [`original_run_props_content`] — despite its name, that
+/// function's own logic is generic over any already-existing element (its
+/// own doc comment already states this; [`emit_xfrm`] reuses it the same
+/// way) — a width-only edit never needs to touch `a:ln`'s own fill child
+/// or any of its other unmodeled children (dash/join/headEnd/tailEnd/
+/// extLst) at all.
+///
+/// [`LnFillEdit::Inserted`]/[`LnFillEdit::Replaced`]: `write.rgb_hex` is
+/// required — `None` here means this was called against a mismatched
+/// `(fill_edit, write)` pair, a caller-invariant violation, degraded
+/// rather than panicked (REL-REQ-5), the same posture [`emit_run_props`]'s
+/// own `ColorEdit` branch already takes for `props.color`. The freshly
+/// rendered `a:solidFill` is merged against `a:ln`'s own bag exactly the
+/// same [`merged_content`] shape [`emit_sp_pr_fill`]'s own `Replaced`
+/// branch uses one level up — safe here unconditionally (both
+/// `Inserted`/`Replaced`), unlike `p:spPr`'s own fill slot, because
+/// `a:ln`'s own fill choice has no "content that can legitimately precede
+/// it" the way `p:spPr`'s fill slot has geometry: `EG_LineFillProperties`
+/// is always `a:ln`'s own FIRST content, so a fresh insert is exactly the
+/// same "prepend, then replay everything else verbatim" shape
+/// [`emit_sp_pr`]'s own doc comment establishes for `a:xfrm` — no
+/// `emit_sp_pr_fill`-style before/after split is needed at this level.
+fn emit_ln(
+    tree: &RawTree,
+    ln: &LnProps,
+    write: LnWrite,
+    w_touched: bool,
+    fill_edit: LnFillEdit,
+) -> Option<Vec<u8>> {
+    let content = match fill_edit {
+        LnFillEdit::Untouched => original_run_props_content(tree, ln.at.node),
+        LnFillEdit::Inserted | LnFillEdit::Replaced { .. } => {
+            let new_fill_bytes = render_solid_fill_bytes(write.rgb_hex?);
+            let ordinal = match fill_edit {
+                LnFillEdit::Replaced { ordinal } => Some(ordinal),
+                _ => None,
+            };
+            let items = [RawTypedChild {
+                ordinal,
+                bytes: new_fill_bytes,
+            }];
+            merged_content(&items, &ln.unknown)
+        }
+    };
+    if w_touched {
+        let start_tag = build_ln_start_tag(tree, ln.at.node, write.w_emu?);
+        Some(wrap_run_props(tree, ln.at.node, &start_tag, &content))
+    } else {
+        Some(wrap_element(tree, ln.at.node, &content))
+    }
+}
+
+/// A brand-new `a:ln`, synthesized from scratch ([`EditKind::ShapeLine`]
+/// with `ln_ordinal: None`) — [`emit_sp_pr_ln`]'s own fresh-insert
+/// counterpart of [`emit_ln`]'s "already existed" rebuild, reached only
+/// after that function's own caller has already replayed every one of
+/// `p:spPr`'s OTHER content verbatim (see [`emit_sp_pr_ln`]'s own doc
+/// comment for why appending at the very end is exact — no
+/// [`emit_sp_pr_fill`]-style split needed here).
+///
+/// `w`, when [`w_touched`](LnFillEdit), is written explicitly (`@w="..."`);
+/// a caller inserting a fresh `a:ln` with `width_emu: None` (only setting
+/// `rgb_hex`) omits `@w` entirely — ECMA's own default line width applies,
+/// not a fabricated one — the same "omit at the format's own default,
+/// don't fabricate a value the caller never asked for" posture
+/// [`emit_xfrm`]'s own fresh-insert branch already takes for an untouched
+/// `rot`/`flipH`/`flipV`.
+///
+/// [`LnFillEdit::Untouched`] here means something genuinely different from
+/// [`emit_ln`]'s own same-named case: there is no ORIGINAL content to
+/// reuse (`a:ln` never existed), so a caller who only set `width_emu`
+/// against an absent `a:ln` gets a bare `<a:ln w="..."/>` with no fill
+/// child at all — not an error, and not a fabricated color the caller
+/// never asked for.
+fn emit_fresh_ln(write: LnWrite, w_touched: bool, fill_edit: LnFillEdit) -> Option<Vec<u8>> {
+    let content: Vec<u8> = match fill_edit {
+        LnFillEdit::Untouched => Vec::new(),
+        LnFillEdit::Inserted => render_solid_fill_bytes(write.rgb_hex?),
+        // Replaced only makes sense against an EXISTING a:ln's own fill
+        // child -- unreachable against a freshly-synthesized one (no prior
+        // ordinal could ever have been captured), a caller-invariant
+        // violation, degraded rather than panicked (REL-REQ-5).
+        LnFillEdit::Replaced { .. } => return None,
+    };
+    let mut out = Vec::with_capacity(content.len() + 32);
+    out.extend_from_slice(b"<a:ln");
+    if w_touched {
+        push_attr(&mut out, b"w", write.w_emu?.to_string().as_bytes());
+    }
+    if content.is_empty() {
+        out.extend_from_slice(b"/>");
+    } else {
+        out.push(b'>');
+        out.extend_from_slice(&content);
+        out.extend_from_slice(b"</a:ln>");
+    }
+    Some(out)
+}
+
+/// `p:spPr`'s own `a:ln` child ([`EditKind::ShapeLine`]) — the line-level
+/// counterpart of [`emit_sp_pr`]'s own `a:xfrm` splice and
+/// [`emit_sp_pr_fill`]'s own fill splice, the THIRD and last
+/// `CT_ShapeProperties` slot this crate's write primitives reach (ECMA's
+/// own sequence: `xfrm?, geometry?, fill?, ln?, effects?, …` — `a:ln` is
+/// this crate's own last typed `p:spPr` slot, though not ECMA's own last
+/// possible child; see this function's own `None` branch for what that
+/// means for a fresh insert).
+///
+/// `Some(ordinal)`: `a:ln` already existed — [`emit_ln`] rebuilds it in
+/// place, and the generic [`merged_content`]/[`emit_children`] merge alone
+/// reproduces every sibling correctly, exactly [`emit_sp_pr`]'s own
+/// reasoning for `a:xfrm`'s already-existing case.
+///
+/// `None`: `a:ln` is being freshly inserted. Unlike [`emit_sp_pr_fill`]'s
+/// own fresh-insert case, **no explicit before/after bag split is
+/// needed**: `a:xfrm`/`p:spPr`'s own fill slot (this crate's other two
+/// typed `p:spPr` children) and `p:spPr`'s own remaining bag content are
+/// simply replayed through the ordinary generic merge first, in full, and
+/// the freshly-synthesized `a:ln` bytes ([`emit_fresh_ln`]) are appended
+/// immediately after.
+///
+/// **Known limitation, stated honestly (the same class of gap
+/// [`emit_sp_pr_fill`]'s own doc comment already flags, one schema slot
+/// over):** ECMA's own sequence does not end at `a:ln` —
+/// `EG_EffectProperties`/`a:scene3d`/`a:sp3d`/`a:extLst` schema-follow it.
+/// Any such unmodeled content already present on `p:spPr` is, by
+/// construction, part of "`p:spPr`'s own remaining bag content" replayed
+/// BEFORE the freshly-appended `a:ln` by this straightforward approach —
+/// schema-backwards, since it should render AFTER `a:ln`. Out of scope to
+/// close in this slice for the identical reason
+/// [`emit_sp_pr_fill`]'s own doc comment already gives; every test this
+/// function ships avoids exercising that specific combination.
+fn emit_sp_pr_ln(
+    tree: &RawTree,
+    sp_pr: &SpPr,
+    write: LnWrite,
+    w_touched: bool,
+    fill_edit: LnFillEdit,
+    ln_ordinal: Option<u32>,
+) -> Option<Vec<u8>> {
+    let content = match ln_ordinal {
+        Some(ordinal) => {
+            let ln = sp_pr.ln.as_ref()?;
+            let ln_bytes = emit_ln(tree, ln, write, w_touched, fill_edit)?;
+            let mut items: Vec<RawTypedChild> = Vec::with_capacity(3);
+            if let Some(xfrm) = &sp_pr.xfrm {
+                items.push(raw_typed(tree, xfrm.at));
+            }
+            if let Some(fill) = &sp_pr.fill {
+                items.push(raw_typed(tree, fill.at));
+            }
+            items.push(RawTypedChild {
+                ordinal: Some(ordinal),
+                bytes: ln_bytes,
+            });
+            items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
+            merged_content(&items, &sp_pr.unknown)
+        }
+        None => {
+            let ln_bytes = emit_fresh_ln(write, w_touched, fill_edit)?;
+            let mut items: Vec<RawTypedChild> = Vec::with_capacity(2);
+            if let Some(xfrm) = &sp_pr.xfrm {
+                items.push(raw_typed(tree, xfrm.at));
+            }
+            if let Some(fill) = &sp_pr.fill {
+                items.push(raw_typed(tree, fill.at));
+            }
+            items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
+            let mut out = merged_content(&items, &sp_pr.unknown);
+            out.extend_from_slice(&ln_bytes);
+            out
+        }
+    };
+    Some(wrap_element(tree, sp_pr.at.node, &content))
+}
+
 /// `p:spPr` verbatim (if present) plus `p:txBody` recursed via
 /// [`emit_txbody`] — the one subtree shape BOTH [`EditKind::RunStyle`] and
 /// [`EditKind::RunText`] take (this module's own doc comment: `RunText`
@@ -1437,6 +2176,43 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
                 &merged_content(&items, &shape.unknown),
             ))
         }
+        EditKind::ShapeFill { write, fill_edit } => {
+            let sp_pr = shape.sp_pr.as_ref()?;
+            let sp_pr_bytes = emit_sp_pr_fill(tree, sp_pr, write, fill_edit)?;
+            let mut items = vec![RawTypedChild {
+                ordinal: Some(sp_pr.at.ordinal),
+                bytes: sp_pr_bytes,
+            }];
+            if let Some(body) = &shape.body {
+                items.push(raw_typed(tree, body.at));
+            }
+            Some(wrap_element(
+                tree,
+                shape.at.node,
+                &merged_content(&items, &shape.unknown),
+            ))
+        }
+        EditKind::ShapeLine {
+            write,
+            w_touched,
+            fill_edit,
+            ln_ordinal,
+        } => {
+            let sp_pr = shape.sp_pr.as_ref()?;
+            let sp_pr_bytes = emit_sp_pr_ln(tree, sp_pr, write, w_touched, fill_edit, ln_ordinal)?;
+            let mut items = vec![RawTypedChild {
+                ordinal: Some(sp_pr.at.ordinal),
+                bytes: sp_pr_bytes,
+            }];
+            if let Some(body) = &shape.body {
+                items.push(raw_typed(tree, body.at));
+            }
+            Some(wrap_element(
+                tree,
+                shape.at.node,
+                &merged_content(&items, &shape.unknown),
+            ))
+        }
     }
 }
 
@@ -1453,7 +2229,16 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
 /// inspects or mutates anything about whether a match is actually
 /// splice-able (that is [`emit_shape`]/[`emit_group`]'s own concern, via
 /// their own `Option` return), and performs no splicing itself.
-fn shape_or_subtree_contains(node: &ShapeNode, shape_id: ObjectId) -> bool {
+///
+/// `pub(crate)` as of the shape-lifecycle delete/duplicate slice:
+/// [`crate::edit::delete_shape_and_reserialize`]'s own locate step reuses
+/// this exact predicate (rather than a second, independently-maintained
+/// copy) so "does `shape_id` resolve at all, under that primitive's own
+/// (all-five-kinds) target rules" is answered by literally the same
+/// containment check [`emit_part_with_deleted_shape`] itself uses to
+/// decide where to recurse — the two can never disagree about what
+/// "found" means.
+pub(crate) fn shape_or_subtree_contains(node: &ShapeNode, shape_id: ObjectId) -> bool {
     if node.id() == shape_id {
         return true;
     }
@@ -1897,4 +2682,1992 @@ pub fn emit_part_with_appended_shape(
     out.extend_from_slice(&root_element_bytes);
     out.extend_from_slice(epilog);
     out
+}
+
+// ----------------------------------------------------- paragraph-lifecycle path
+
+/// One paragraph-lifecycle operation on a target shape's own `p:txBody` --
+/// [`crate::edit::insert_paragraph_and_reserialize`]'s fresh splice or
+/// [`crate::edit::delete_paragraph_and_reserialize`]'s removal. See this
+/// module's own top-of-file "PARAGRAPH-lifecycle path" doc-comment
+/// paragraph for why this is a small, separate, `Copy` enum rather than
+/// two more [`EditKind`] variants reusing [`emit_shape`]/[`emit_group`]/
+/// [`emit_sp_tree`] directly.
+#[derive(Debug, Clone, Copy)]
+pub enum ParagraphOp<'a> {
+    /// [`crate::edit::insert_paragraph_and_reserialize`]'s own edit:
+    /// splice `new_paragraph_bytes` (already fully synthesized --
+    /// [`synthesize_new_paragraph_xml`]) into the target `p:txBody` at
+    /// `at_index` (`0..=body.paragraphs.len()`, splice semantics -- see
+    /// that function's own doc comment).
+    Insert {
+        /// Splice position among the target `p:txBody`'s existing
+        /// paragraphs; `body.paragraphs.len()` itself is the "append"
+        /// case.
+        at_index: u32,
+        /// The already-synthesized `<a:p>...</a:p>` bytes.
+        new_paragraph_bytes: &'a [u8],
+    },
+    /// [`crate::edit::delete_paragraph_and_reserialize`]'s own edit:
+    /// remove the `a:p` at `paragraph_index`.
+    Delete {
+        /// The paragraph to remove, among the target `p:txBody`'s
+        /// existing paragraphs.
+        paragraph_index: u32,
+    },
+}
+
+/// `p:txBody` (the paragraph-lifecycle leaf, mirroring [`emit_txbody`]'s
+/// own shape one level up): `a:bodyPr` (verbatim, if present) plus every
+/// paragraph, either spliced ([`ParagraphOp::Insert`], a fresh paragraph
+/// with no source span inserted at the given array position among the
+/// existing, all-verbatim paragraphs -- placed correctly by array PUSH
+/// ORDER alone, the exact same load-bearing `emit_children` fact
+/// [`emit_sp_tree_with_appended_shape`]'s own doc comment already
+/// establishes one level up, from `p:spTree` to `p:txBody`) or filtered
+/// ([`ParagraphOp::Delete`], the target paragraph's own [`RawTypedChild`]
+/// simply omitted from `items` -- [`xenon_xml::emit::emit_children`]'s own
+/// documented anchor-projection rule then re-anchors any bag entry that
+/// had been anchored to the deleted paragraph's own ordinal to its
+/// nearest surviving predecessor, the B.47 "deletions handled as a
+/// projection" case that machinery already supports natively, nothing
+/// extra needed here).
+///
+/// Returns `None` when the requested position/index is out of range for
+/// `body.paragraphs` -- `at_index > body.paragraphs.len()` (splice,
+/// `0..=len()`) or `paragraph_index >= body.paragraphs.len()` (delete,
+/// `0..len()`) -- a defensive re-check mirroring every other emit-side
+/// `Option` return in this module (REL-REQ-5): the REAL, reported
+/// validation is [`crate::edit::insert_paragraph_and_reserialize`]/
+/// [`crate::edit::delete_paragraph_and_reserialize`]'s own pre-flight
+/// check against this same `body.paragraphs.len()`, before this function
+/// is ever reached; a `None` here should never actually fire in practice.
+fn emit_txbody_with_paragraph_op(
+    tree: &RawTree,
+    body: &TextBody,
+    op: ParagraphOp<'_>,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(body.paragraphs.len() + 2);
+    if let Some(bp) = &body.body_pr {
+        items.push(raw_typed(tree, bp.at));
+    }
+    match op {
+        ParagraphOp::Insert {
+            at_index,
+            new_paragraph_bytes,
+        } => {
+            let at_index = at_index as usize;
+            if at_index > body.paragraphs.len() {
+                return None;
+            }
+            for para in &body.paragraphs[..at_index] {
+                items.push(raw_typed(tree, para.at));
+            }
+            items.push(RawTypedChild {
+                ordinal: None,
+                bytes: new_paragraph_bytes.to_vec(),
+            });
+            for para in &body.paragraphs[at_index..] {
+                items.push(raw_typed(tree, para.at));
+            }
+        }
+        ParagraphOp::Delete { paragraph_index } => {
+            let paragraph_index = paragraph_index as usize;
+            if paragraph_index >= body.paragraphs.len() {
+                return None;
+            }
+            for (idx, para) in body.paragraphs.iter().enumerate() {
+                if idx != paragraph_index {
+                    items.push(raw_typed(tree, para.at));
+                }
+            }
+        }
+    }
+    Some(wrap_element(
+        tree,
+        body.at.node,
+        &merged_content(&items, &body.unknown),
+    ))
+}
+
+/// `p:sp`/`p:cxnSp` (mirrors [`emit_shape`]'s own shape, for the
+/// paragraph-lifecycle path -- a separate function rather than one more
+/// [`emit_shape`] match arm, see [`ParagraphOp`]'s own doc comment for
+/// why): `p:spPr` verbatim, `p:txBody` recursed via
+/// [`emit_txbody_with_paragraph_op`]. `None` when `node` is not a
+/// `Shape`/`Connector` (a `p:pic`/`p:grpSp`/`p:graphicFrame` has no
+/// `p:txBody`, the same scope every run/paragraph-level entry point in
+/// this module already states) or has no `p:txBody` at all -- the
+/// [`crate::edit::EditError::ShapeHasNoTextBody`] case, already rejected
+/// by [`crate::edit::insert_paragraph_and_reserialize`]/
+/// [`crate::edit::delete_paragraph_and_reserialize`]'s own pre-flight
+/// check before this function is ever reached.
+fn paragraph_op_shape(tree: &RawTree, node: &ShapeNode, op: ParagraphOp<'_>) -> Option<Vec<u8>> {
+    let shape = match node {
+        ShapeNode::Shape(s) | ShapeNode::Connector(s) => s,
+        ShapeNode::Picture(_) | ShapeNode::Group(_) | ShapeNode::GraphicFrame(_) => return None,
+    };
+    let body = shape.body.as_ref()?;
+    let body_bytes = emit_txbody_with_paragraph_op(tree, body, op)?;
+    let mut items = Vec::with_capacity(2);
+    if let Some(sp_pr) = &shape.sp_pr {
+        items.push(raw_typed(tree, sp_pr.at));
+    }
+    items.push(RawTypedChild {
+        ordinal: Some(body.at.ordinal),
+        bytes: body_bytes,
+    });
+    Some(wrap_element(
+        tree,
+        shape.at.node,
+        &merged_content(&items, &shape.unknown),
+    ))
+}
+
+/// `p:grpSp` (mirrors [`emit_group`]'s own group-aware descent, for the
+/// paragraph-lifecycle path -- reuses [`shape_or_subtree_contains`]
+/// unchanged; see [`ParagraphOp`]'s own doc comment for why this
+/// duplicates [`emit_group`]'s own small loop body instead of calling it).
+fn paragraph_op_group(
+    tree: &RawTree,
+    group: &GroupShape,
+    shape_id: ObjectId,
+    op: ParagraphOp<'_>,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(group.children.len() + 1);
+    if let Some(grp_sp_pr) = &group.grp_sp_pr {
+        items.push(raw_typed(tree, grp_sp_pr.at));
+    }
+    let mut found = false;
+    for child in &group.children {
+        if !found && shape_or_subtree_contains(child, shape_id) {
+            found = true;
+            let bytes = match child {
+                ShapeNode::Group(nested) => paragraph_op_group(tree, nested, shape_id, op)?,
+                _ => paragraph_op_shape(tree, child, op)?,
+            };
+            items.push(RawTypedChild {
+                ordinal: Some(child.at().ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, child.at()));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        group.at.node,
+        &merged_content(&items, &group.unknown),
+    ))
+}
+
+/// `p:spTree` (mirrors [`emit_sp_tree`]'s own top-level group-aware
+/// descent, for the paragraph-lifecycle path).
+fn paragraph_op_sp_tree(
+    tree: &RawTree,
+    shape_tree: &ShapeTree,
+    shape_id: ObjectId,
+    op: ParagraphOp<'_>,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(shape_tree.shapes.len());
+    let mut found = false;
+    for node in &shape_tree.shapes {
+        let at = node.at();
+        if !found && shape_or_subtree_contains(node, shape_id) {
+            found = true;
+            let bytes = match node {
+                ShapeNode::Group(group) => paragraph_op_group(tree, group, shape_id, op)?,
+                _ => paragraph_op_shape(tree, node, op)?,
+            };
+            items.push(RawTypedChild {
+                ordinal: Some(at.ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, at));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        shape_tree.at.node,
+        &merged_content(&items, &shape_tree.unknown),
+    ))
+}
+
+/// The paragraph-lifecycle path's own top-level entry point -- the
+/// sibling of [`emit_edited_part`]/[`emit_part_with_appended_shape`] this
+/// module's own top-of-file doc comment promises, for
+/// [`crate::edit::insert_paragraph_and_reserialize`]/
+/// [`crate::edit::delete_paragraph_and_reserialize`]. Same 3-level
+/// wrap-up (`p:spTree` -> `p:cSld` -> the root `p:sld` element) as
+/// [`emit_edited_part`], calling [`paragraph_op_sp_tree`] at the bottom
+/// instead of [`emit_sp_tree`]. Prolog/epilog preserved identically to
+/// every sibling entry point in this module -- see [`emit_edited_part`]'s
+/// own doc comment for the full SPEC-03 IO-REQ-7 citation, applied here
+/// unchanged, not re-derived.
+///
+/// Returns `None` when `shape_id` does not resolve inside `lifted.tree`
+/// (not found anywhere, at any `p:grpSp` nesting depth; not a
+/// `Shape`/`Connector` node; has no `p:txBody`; or the requested
+/// index/position is out of range for that `p:txBody`'s own paragraphs)
+/// -- the same total, no-panic contract [`emit_edited_part`]'s own doc
+/// comment already states; callers that already validated this same
+/// identity during their own pre-flight check should treat a `None` here
+/// as an internal-invariant failure.
+pub fn emit_part_with_paragraph_op(
+    tree: &RawTree,
+    lifted: &LiftedPart,
+    shape_id: ObjectId,
+    op: ParagraphOp<'_>,
+) -> Option<Vec<u8>> {
+    let sp_tree_bytes = paragraph_op_sp_tree(tree, &lifted.tree, shape_id, op)?;
+    let csld_items = vec![RawTypedChild {
+        ordinal: Some(lifted.tree.at.ordinal),
+        bytes: sp_tree_bytes,
+    }];
+    let csld_bytes = wrap_element(
+        tree,
+        lifted.csld.node,
+        &merged_content(&csld_items, &lifted.csld_unknown),
+    );
+
+    let root_items = vec![RawTypedChild {
+        ordinal: Some(lifted.csld.ordinal),
+        bytes: csld_bytes,
+    }];
+    let root_element_bytes = wrap_element(
+        tree,
+        lifted.root_node,
+        &merged_content(&root_items, &lifted.root_unknown),
+    );
+
+    // Same prolog/epilog XML-declaration preservation as
+    // emit_edited_part's own tail -- see that function's own doc comment
+    // for the full SPEC-03 IO-REQ-7 citation; applied identically here,
+    // not re-derived.
+    let root_span = tree.node(lifted.root_node).span;
+    let prolog = tree.bytes(Span {
+        start: 0,
+        end: root_span.start,
+    });
+    let epilog = tree.bytes(Span {
+        start: root_span.end,
+        end: tree.src().len(),
+    });
+
+    let mut out = Vec::with_capacity(prolog.len() + root_element_bytes.len() + epilog.len());
+    out.extend_from_slice(prolog);
+    out.extend_from_slice(&root_element_bytes);
+    out.extend_from_slice(epilog);
+    Some(out)
+}
+
+/// Hand-synthesizes one brand-new `<a:p>...</a:p>` element's complete
+/// byte sequence from scratch for
+/// [`crate::edit::insert_paragraph_and_reserialize`] -- the
+/// paragraph-level counterpart of [`synthesize_new_shape_xml`] (this
+/// module's own top-of-file doc comment: genuinely new bytes, no source
+/// span to slice).
+///
+/// Always exactly `<a:p><a:r><a:t>{escaped}</a:t></a:r></a:p>` -- no
+/// `a:pPr`, no `a:rPr` -- matching [`synthesize_new_shape_xml`]'s own
+/// minimal `p:txBody` synthesis precedent exactly
+/// ([`crate::edit::add_shape_and_reserialize`]'s own "Scope, precisely"
+/// section: "no bold/italic/underline/color/size choice... a caller
+/// wanting styled text calls set_run_style_and_reserialize... afterward"),
+/// the same posture [`crate::edit::insert_paragraph_and_reserialize`]'s
+/// own doc comment states for this new primitive.
+///
+/// `text` is escaped via [`escape_text`] -- the identical text-content
+/// escape rules [`emit_run`]'s own [`RunEdit::Text`] arm and
+/// [`synthesize_new_shape_xml`]'s own `<a:t>` synthesis both already use
+/// for the identical concern. Not checked here for XML-illegal control
+/// characters -- [`crate::edit::insert_paragraph_and_reserialize`]'s own
+/// pre-flight validation already rejects those before this function is
+/// ever reached, the same "reject before writing anything" division of
+/// labor [`synthesize_new_shape_xml`]'s own doc comment already
+/// establishes.
+pub(crate) fn synthesize_new_paragraph_xml(text: &str) -> Vec<u8> {
+    let escaped = escape_text(text);
+    let mut out = Vec::with_capacity("<a:p><a:r><a:t></a:t></a:r></a:p>".len() + escaped.len());
+    out.extend_from_slice(b"<a:p><a:r><a:t>");
+    out.extend_from_slice(escaped.as_bytes());
+    out.extend_from_slice(b"</a:t></a:r></a:p>");
+    out
+}
+
+// -------------------------------------------------------------- reorder path
+
+/// Every child in `children`, wrapped 100% verbatim ([`raw_typed`]), in
+/// the model's own CURRENT array/iteration order -- this whole reorder
+/// path's one real emit-level insight, stated in full in this module's
+/// own top-of-file doc comment (the "first REORDER path" paragraph):
+/// output order is array order, never `ordinal`, so simply mapping
+/// `children` in its own (already reordered, by the time this module is
+/// ever called -- [`crate::edit::reorder_shape_in_place`]) order
+/// reproduces that reorder exactly. Deliberately the ONE place in this
+/// module that builds a `Vec<RawTypedChild>` and does **not** sort it by
+/// ordinal afterward -- see this module's own doc comment for why
+/// sorting here would be a bug, not a harmless no-op.
+fn raw_typed_list(tree: &RawTree, children: &[ShapeNode]) -> Vec<RawTypedChild> {
+    children
+        .iter()
+        .map(|node| raw_typed(tree, node.at()))
+        .collect()
+}
+
+/// `p:spTree`, reorder path (mirrors [`emit_sp_tree`]'s own descent shape
+/// -- see this module's own top-of-file doc comment for how the leaf
+/// differs). `shape_id` directly among the top-level shapes means THIS
+/// level is the one [`crate::edit::reorder_shape_in_place`] already
+/// reordered: every top-level child, [`raw_typed_list`]'s verbatim
+/// treatment, in the model's current order -- full stop, no recursion.
+/// Otherwise, exactly one top-level [`ShapeNode::Group`] contains
+/// `shape_id` somewhere inside it ([`shape_or_subtree_contains`]); this
+/// level's own order is untouched by a reorder happening deeper inside
+/// that one child's own subtree, so every OTHER top-level child is
+/// wrapped verbatim in its own unchanged position, and the one
+/// containing group recurses via [`emit_group_reordered`].
+///
+/// `None` when `shape_id` is not found anywhere -- a caller-invariant
+/// violation in practice
+/// ([`crate::edit::reorder_shape_z_order_and_reserialize`] already
+/// confirmed this same identity resolves during its own mutation step,
+/// immediately before ever calling this function), but this stays total
+/// rather than panicking (REL-REQ-5), the same posture
+/// [`emit_edited_part`]'s own doc comment already documents for its
+/// analogous internal-consistency case.
+fn emit_sp_tree_reordered(
+    tree: &RawTree,
+    shape_tree: &ShapeTree,
+    shape_id: ObjectId,
+) -> Option<Vec<u8>> {
+    if shape_tree.shapes.iter().any(|n| n.id() == shape_id) {
+        let items = raw_typed_list(tree, &shape_tree.shapes);
+        return Some(wrap_element(
+            tree,
+            shape_tree.at.node,
+            &merged_content(&items, &shape_tree.unknown),
+        ));
+    }
+
+    let mut items = Vec::with_capacity(shape_tree.shapes.len());
+    let mut found = false;
+    for node in &shape_tree.shapes {
+        if !found && shape_or_subtree_contains(node, shape_id) {
+            found = true;
+            let ShapeNode::Group(group) = node else {
+                // shape_or_subtree_contains only ever recurses through a
+                // Group to find a non-direct match (its own doc comment);
+                // a non-Group node satisfying it must therefore have
+                // matched by direct id, which the `any` check above
+                // already would have caught. Unreachable, but total
+                // rather than panicking (REL-REQ-5).
+                return None;
+            };
+            let bytes = emit_group_reordered(tree, group, shape_id)?;
+            items.push(RawTypedChild {
+                ordinal: Some(node.at().ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, node.at()));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        shape_tree.at.node,
+        &merged_content(&items, &shape_tree.unknown),
+    ))
+}
+
+/// `p:grpSp`, reorder path -- the exact same two-way shape
+/// [`emit_sp_tree_reordered`] takes one level up, applied to one group's
+/// own `children` instead of the part's top-level `shapes` (mirrors
+/// [`emit_group`]'s own descent one level down, same leaf difference).
+/// `p:grpSpPr`, when present, is always wrapped verbatim FIRST regardless
+/// of which branch below fires -- a group's own transform is never
+/// itself a reorder TARGET on this path (only something shapes are
+/// reordered THROUGH, [`crate::edit::ZOrderMove`]'s own scope), and
+/// ECMA's own `CT_GroupShape` fixes it as the first child of any
+/// `p:grpSp` (`p:nvGrpSpPr, p:grpSpPr, EG_ObjectChoices*`) -- pushing it
+/// first into `items`, unconditionally, before any child, reproduces
+/// that schema order directly from ARRAY position (this module's own doc
+/// comment: output order is array order), the same "control placement by
+/// push order, don't rely on sorting-by-ordinal to fix it up afterward"
+/// discipline this whole reorder path follows throughout.
+fn emit_group_reordered(tree: &RawTree, group: &GroupShape, shape_id: ObjectId) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(group.children.len() + 1);
+    if let Some(grp_sp_pr) = &group.grp_sp_pr {
+        items.push(raw_typed(tree, grp_sp_pr.at));
+    }
+
+    if group.children.iter().any(|n| n.id() == shape_id) {
+        items.extend(raw_typed_list(tree, &group.children));
+        return Some(wrap_element(
+            tree,
+            group.at.node,
+            &merged_content(&items, &group.unknown),
+        ));
+    }
+
+    let mut found = false;
+    for child in &group.children {
+        if !found && shape_or_subtree_contains(child, shape_id) {
+            found = true;
+            let ShapeNode::Group(nested) = child else {
+                // Same unreachable-but-total reasoning as
+                // emit_sp_tree_reordered's own doc comment.
+                return None;
+            };
+            let bytes = emit_group_reordered(tree, nested, shape_id)?;
+            items.push(RawTypedChild {
+                ordinal: Some(child.at().ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, child.at()));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        group.at.node,
+        &merged_content(&items, &group.unknown),
+    ))
+}
+
+/// The reorder path's own top-level entry point -- the third sibling of
+/// [`emit_edited_part`]/[`emit_part_with_appended_shape`] this module's
+/// own top-of-file doc comment promises: the SAME 3-level wrap-up
+/// (`p:spTree` -> `p:cSld` -> the root `p:sld` element), calling
+/// [`emit_sp_tree_reordered`] at the bottom instead of [`emit_sp_tree`]/
+/// [`emit_sp_tree_with_appended_shape`]. Prolog/epilog (the XML
+/// declaration and anything else outside the root element) preserved
+/// identically to both siblings -- see [`emit_edited_part`]'s own doc
+/// comment for the full SPEC-03 IO-REQ-7 citation, applied here
+/// unchanged, not re-derived.
+///
+/// `lifted` must be the [`LiftedPart`] `lift_part` produced from `tree`
+/// itself, its own `tree.shapes` (or some nested group's own `children`)
+/// already reordered in place by [`crate::edit::reorder_shape_in_place`]
+/// -- same caller contract [`emit_edited_part`]/
+/// [`emit_part_with_appended_shape`] already state for their own
+/// `lifted` parameter, extended here to also require the reorder
+/// mutation specifically (mismatched or unreordered input produces bytes
+/// that don't reflect the intended change, not a crash -- there is
+/// nothing in `tree`/`lifted`'s own shape for this function to detect
+/// that invariant violation by).
+///
+/// `None` when `shape_id` does not resolve anywhere in `lifted.tree` --
+/// see [`emit_sp_tree_reordered`]'s own doc comment for why this is a
+/// caller-invariant safety net in practice, not an expected path.
+pub fn emit_part_with_reordered_shape(
+    tree: &RawTree,
+    lifted: &LiftedPart,
+    shape_id: ObjectId,
+) -> Option<Vec<u8>> {
+    let sp_tree_bytes = emit_sp_tree_reordered(tree, &lifted.tree, shape_id)?;
+    let csld_items = vec![RawTypedChild {
+        ordinal: Some(lifted.tree.at.ordinal),
+        bytes: sp_tree_bytes,
+    }];
+    let csld_bytes = wrap_element(
+        tree,
+        lifted.csld.node,
+        &merged_content(&csld_items, &lifted.csld_unknown),
+    );
+
+    let root_items = vec![RawTypedChild {
+        ordinal: Some(lifted.csld.ordinal),
+        bytes: csld_bytes,
+    }];
+    let root_element_bytes = wrap_element(
+        tree,
+        lifted.root_node,
+        &merged_content(&root_items, &lifted.root_unknown),
+    );
+
+    // Same prolog/epilog XML-declaration preservation as
+    // emit_edited_part's own tail -- see that function's own doc comment
+    // for the full SPEC-03 IO-REQ-7 citation; applied identically here,
+    // not re-derived.
+    let root_span = tree.node(lifted.root_node).span;
+    let prolog = tree.bytes(Span {
+        start: 0,
+        end: root_span.start,
+    });
+    let epilog = tree.bytes(Span {
+        start: root_span.end,
+        end: tree.src().len(),
+    });
+
+    let mut out = Vec::with_capacity(prolog.len() + root_element_bytes.len() + epilog.len());
+    out.extend_from_slice(prolog);
+    out.extend_from_slice(&root_element_bytes);
+    out.extend_from_slice(epilog);
+    Some(out)
+}
+
+// -------------------------------------------------------- delete-shape path
+
+/// `p:grpSp` (delete path, mirrors [`emit_group`]'s own structure one
+/// level down): every child of `group` except the ONE being deleted,
+/// wrapped verbatim -- OR, for a nested `p:grpSp` that CONTAINS the target
+/// somewhere deeper (never itself the target), recursed via this function
+/// again, genuinely recursively, the same "`k` nested calls for `k`
+/// nesting levels" shape [`emit_group`]'s own doc comment already
+/// establishes for the mutate-in-place paths.
+///
+/// The target itself, when it is a DIRECT child of `group`, is simply
+/// OMITTED from the typed items this function hands to
+/// [`merged_content`]/[`emit_children`] -- that function's own anchor-
+/// degradation projection (its own doc comment: "an entry anchored to a
+/// deleted sibling joins the flush point of the nearest surviving
+/// predecessor") already does the rest of the work needed to keep every
+/// unknown-bag entry that had anchored against the deleted child's own
+/// ordinal correctly placed; this function does not, and need not,
+/// duplicate any of that degradation logic itself -- it only has to leave
+/// the deleted child's ordinal out of the typed slice it builds.
+///
+/// **v1 scope boundary, stated plainly** (see
+/// [`crate::edit::delete_shape_and_reserialize`]'s own doc comment): when
+/// the target is the ONLY child of `group`, the result is a group with an
+/// EMPTY `children` list. This function never looks upward to consider
+/// deleting the now-empty group itself -- the (now childless) `p:grpSp`
+/// is left in place, unconditionally, every time.
+///
+/// `None` when `shape_id` is not actually found anywhere inside `group`'s
+/// own subtree after all -- a caller-invariant violation (every real call
+/// site only ever reaches this function after
+/// [`shape_or_subtree_contains`] already confirmed `shape_id` is
+/// somewhere inside `group` one level up, the same precondition
+/// [`emit_group`]'s own doc comment already states for its own identical
+/// `None` case), or when the recursed-into nested group itself returns
+/// `None`. Total, not panicking, either way (REL-REQ-5).
+fn emit_group_with_deleted_shape(
+    tree: &RawTree,
+    group: &GroupShape,
+    shape_id: ObjectId,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(group.children.len());
+    if let Some(grp_sp_pr) = &group.grp_sp_pr {
+        items.push(raw_typed(tree, grp_sp_pr.at));
+    }
+    let mut found = false;
+    for child in &group.children {
+        if !found && shape_or_subtree_contains(child, shape_id) {
+            found = true;
+            if child.id() == shape_id {
+                continue; // The target itself -- omit, do not push.
+            }
+            let ShapeNode::Group(nested) = child else {
+                // shape_or_subtree_contains true AND child.id() !=
+                // shape_id only ever happens for a Group whose own
+                // subtree contains the target deeper -- every other
+                // ShapeNode variant has no subtree to contain anything in
+                // (emit_group's own sibling logic above already relies on
+                // this identical fact).
+                return None;
+            };
+            let bytes = emit_group_with_deleted_shape(tree, nested, shape_id)?;
+            items.push(RawTypedChild {
+                ordinal: Some(child.at().ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, child.at()));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        group.at.node,
+        &merged_content(&items, &group.unknown),
+    ))
+}
+
+/// `p:spTree` (delete path, mirrors [`emit_sp_tree`]'s own structure):
+/// every top-level shape except the ONE being deleted, wrapped verbatim
+/// -- OR, for a top-level `p:grpSp` that CONTAINS the target somewhere
+/// inside it, recursed via [`emit_group_with_deleted_shape`]. See that
+/// function's own doc comment for the omission mechanism (an emit-time
+/// projection over [`emit_children`]'s already-existing anchor-
+/// degradation logic, not a new mechanism) and the "leave a now-empty
+/// ancestor group in place" v1 scope boundary, both of which apply here
+/// unchanged, one level up.
+///
+/// `None` when `shape_id` does not resolve anywhere in `shape_tree` at
+/// all -- [`crate::edit::delete_shape_and_reserialize`]'s own locate step
+/// checks this same condition (via the same [`shape_or_subtree_contains`]
+/// predicate) before ever reaching this function, so a `None` here is a
+/// detected internal inconsistency between that check and this walk,
+/// never expected to fire in practice -- REL-REQ-5 total-not-panicking
+/// posture, the same division of labor [`emit_edited_part`]'s own doc
+/// comment already establishes for its own callers.
+fn emit_sp_tree_with_deleted_shape(
+    tree: &RawTree,
+    shape_tree: &ShapeTree,
+    shape_id: ObjectId,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(shape_tree.shapes.len());
+    let mut found = false;
+    for node in &shape_tree.shapes {
+        if !found && shape_or_subtree_contains(node, shape_id) {
+            found = true;
+            if node.id() == shape_id {
+                continue;
+            }
+            let ShapeNode::Group(group) = node else {
+                return None;
+            };
+            let bytes = emit_group_with_deleted_shape(tree, group, shape_id)?;
+            items.push(RawTypedChild {
+                ordinal: Some(node.at().ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, node.at()));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        shape_tree.at.node,
+        &merged_content(&items, &shape_tree.unknown),
+    ))
+}
+
+/// The delete path's own top-level entry point -- the sibling of
+/// [`emit_edited_part`]/[`emit_part_with_appended_shape`]/
+/// [`emit_part_with_reordered_shape`] this module's own top-of-file doc
+/// comment and [`crate::edit::delete_shape_and_reserialize`]'s own doc
+/// comment both promise: the SAME 3-level wrap-up (`p:spTree` ->
+/// `p:cSld` -> the root `p:sld` element) [`emit_edited_part`] already
+/// performs, calling [`emit_sp_tree_with_deleted_shape`] at the bottom
+/// instead of [`emit_sp_tree`].
+///
+/// `lifted` must be the [`LiftedPart`] `lift_part` produced from `tree`
+/// itself, same caller invariant [`emit_edited_part`]'s own doc comment
+/// already states. `None` exactly when [`emit_sp_tree_with_deleted_shape`]
+/// itself returns `None` -- see that function's own doc comment for when
+/// (never expected in practice against a caller that already located
+/// `shape_id` first).
+pub fn emit_part_with_deleted_shape(
+    tree: &RawTree,
+    lifted: &LiftedPart,
+    shape_id: ObjectId,
+) -> Option<Vec<u8>> {
+    let sp_tree_bytes = emit_sp_tree_with_deleted_shape(tree, &lifted.tree, shape_id)?;
+    let csld_items = vec![RawTypedChild {
+        ordinal: Some(lifted.tree.at.ordinal),
+        bytes: sp_tree_bytes,
+    }];
+    let csld_bytes = wrap_element(
+        tree,
+        lifted.csld.node,
+        &merged_content(&csld_items, &lifted.csld_unknown),
+    );
+
+    let root_items = vec![RawTypedChild {
+        ordinal: Some(lifted.csld.ordinal),
+        bytes: csld_bytes,
+    }];
+    let root_element_bytes = wrap_element(
+        tree,
+        lifted.root_node,
+        &merged_content(&root_items, &lifted.root_unknown),
+    );
+
+    // Same prolog/epilog XML-declaration preservation as
+    // emit_edited_part's own tail -- see that function's own doc comment
+    // for the full SPEC-03 IO-REQ-7 citation; applied identically here,
+    // not re-derived.
+    let root_span = tree.node(lifted.root_node).span;
+    let prolog = tree.bytes(Span {
+        start: 0,
+        end: root_span.start,
+    });
+    let epilog = tree.bytes(Span {
+        start: root_span.end,
+        end: tree.src().len(),
+    });
+
+    let mut out = Vec::with_capacity(prolog.len() + root_element_bytes.len() + epilog.len());
+    out.extend_from_slice(prolog);
+    out.extend_from_slice(&root_element_bytes);
+    out.extend_from_slice(epilog);
+    Some(out)
+}
+
+// ----------------------------------------------------- duplicate-shape path
+
+/// The first ELEMENT child of `node`'s own document-order `children` list
+/// -- skips whitespace-only text, comments, PIs, etc. that may sit before
+/// the first real element child (this repo's own `corpus/00_smoke`
+/// fixtures are pretty-printed with exactly this kind of insignificant
+/// inter-element whitespace, confirmed by inspection before writing this
+/// function, not assumed -- a blind `children[0]` would be wrong against
+/// them).
+///
+/// Relies on ECMA-376's own FIXED content model rather than a namespace-
+/// aware name match: `CT_Shape`/`CT_Connector`'s own `p:nvSpPr`/
+/// `p:nvCxnSpPr`, and `CT_ShapeNonVisual`/`CT_ConnectorNonVisual`'s own
+/// `p:cNvPr`, are each unconditionally the very FIRST child in their
+/// respective parent's fixed sequence (no preceding choice group, no
+/// optionality) -- so "first element child" already IS "the `p:nvSpPr`/
+/// `p:nvCxnSpPr`, then `p:cNvPr`" for any schema-conformant `p:sp`/
+/// `p:cxnSp`, without duplicating or exposing `xenon_model::lift`'s own
+/// private `NsIndex`/`find_child` namespace-resolution machinery (module-
+/// private to that file; reusing it here would mean either building a
+/// second, standalone `NsIndex` just for this one lookup, or widening
+/// that file's own visibility purely to serve this module).
+///
+/// **Honest limitation**, matching this crate's own established posture
+/// for comparable defensive edge cases: an adversarially malformed
+/// `p:sp`/`p:cxnSp` that violates this fixed ordering (e.g. an
+/// out-of-schema element placed before `p:nvSpPr`) could make this
+/// function locate the wrong node entirely. This is never expected
+/// against a shape the model already successfully typed as
+/// [`ShapeNode::Shape`]/[`ShapeNode::Connector`] in the first place --
+/// `xenon_model::lift`'s own `mine_cnvpr` already proved a real,
+/// name-matched `p:cNvPr` exists somewhere inside this exact element, by
+/// namespace-aware search, or the shape would never have lifted as typed
+/// at all -- but that guarantee does not, by itself, prove this
+/// function's own weaker POSITIONAL re-finding of it lands on the same
+/// node for a document violating ECMA's own fixed order. See
+/// [`clone_shape_with_new_id`]'s own doc comment for how this function's
+/// `None` case surfaces.
+fn first_element_child(tree: &RawTree, node: usize) -> Option<usize> {
+    let RawKind::Element { children, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    children
+        .iter()
+        .copied()
+        .find(|&c| matches!(tree.node(c).kind, RawKind::Element { .. }))
+}
+
+/// Rebuild `p:cNvPr`'s own START-TAG bytes around a substituted `id`
+/// attribute -- [`crate::edit::duplicate_shape_and_reserialize`]'s own
+/// attribute-rewrite, the same mechanism [`build_run_props_start_tag`]/
+/// [`build_xfrm_start_tag`] already establish (walk the ORIGINAL
+/// element's own attrs in document order, substitute the one being
+/// changed, pass every other attribute through unchanged in its original
+/// position; a touched attribute not found among the original attrs at
+/// all would be appended at the end -- moot here in practice, since every
+/// conformant `p:cNvPr` always authors `@id`, but kept for the same
+/// totality reason those two functions keep their own equivalent
+/// fallback). `name` is read straight back out of the ORIGINAL element's
+/// own tag-name bytes (`RawKind::Element::name`), never hardcoded --
+/// correct even under a non-default namespace-prefix binding for the
+/// presentationml namespace, not just the conventional `p:`. See
+/// [`build_run_props_start_tag`]'s own doc comment for the shared
+/// double-quoting/no-per-attribute-span caveats, which apply here
+/// unchanged.
+///
+/// `@name` is deliberately NOT among the substituted attributes -- see
+/// [`crate::edit::duplicate_shape_and_reserialize`]'s own doc comment for
+/// why the clone keeps its original `p:cNvPr@name` verbatim, untouched by
+/// this function, unlike `@id`.
+///
+/// Always produces a tag ending in a bare `>` (never self-closing `/>`)
+/// -- same contract as [`build_run_props_start_tag`]/
+/// [`build_xfrm_start_tag`], for the same reason ([`wrap_run_props`]'s
+/// own caller has its own separate, correct answer for the closing
+/// convention).
+fn build_cnvpr_start_tag(tree: &RawTree, elem_node: usize, new_id: u32) -> Vec<u8> {
+    let RawKind::Element { attrs, name, .. } = &tree.node(elem_node).kind else {
+        // Not an element -- unreachable on any node index this module is
+        // ever handed (same defensive posture as wrap_element's own
+        // branch), but total rather than panicking (REL-REQ-5).
+        return Vec::new();
+    };
+    let mut seen_id = false;
+    let mut out = Vec::with_capacity(64);
+    out.push(b'<');
+    out.extend_from_slice(name);
+    for attr in attrs {
+        if attr.name == b"id" {
+            seen_id = true;
+            push_attr(&mut out, b"id", new_id.to_string().as_bytes());
+        } else {
+            push_attr(&mut out, &attr.name, &attr.value_raw);
+        }
+    }
+    if !seen_id {
+        push_attr(&mut out, b"id", new_id.to_string().as_bytes());
+    }
+    out.push(b'>');
+    out
+}
+
+/// Clones one `p:sp`/`p:cxnSp`'s own complete byte span verbatim,
+/// substituting only its `p:cNvPr@id` attribute for `new_cnvpr_id` --
+/// [`crate::edit::duplicate_shape_and_reserialize`]'s own byte-for-byte-
+/// except-the-id copy (see that function's own doc comment for the full
+/// "why @id alone, not @name too" reasoning). `shape` may be either
+/// [`ShapeNode`] variant that wraps a [`Shape`] (`Shape` itself or
+/// `Connector`) -- both share the identical "`p:cNvPr` is the first
+/// element child of the first element child" structural shape ECMA gives
+/// `CT_ShapeNonVisual`/`CT_ConnectorNonVisual` alike, see
+/// [`first_element_child`]'s own doc comment -- so this function needs no
+/// branch on which of the two `shape` actually came from.
+///
+/// Splices directly at the SOURCE SPAN level (`p:cNvPr`'s own original
+/// span, substituted for its freshly-rebuilt bytes, everything else in
+/// `shape`'s own span reproduced byte-for-byte from `tree.bytes`) rather
+/// than through [`emit_children`]'s typed-child anchor merge every other
+/// splice in this module uses: `p:cNvPr` is not itself a typed child at
+/// any level this crate's own model captures with a [`ChildRef`]/ordinal
+/// (it sits inside `p:nvSpPr`/`p:nvCxnSpPr`, wholesale bag-preserved
+/// content -- [`Shape::cnvpr_id`]/[`Shape::name`] are MINED COPIES of its
+/// two attributes, not a captured position -- see [`Shape`]'s own doc
+/// comment). A direct span splice needs no typed/anchor bookkeeping at
+/// all for the untouched remainder of `shape`'s own subtree, and is
+/// exactly as precise: [`xenon_xml::rawtree::RawTree`]'s own span-tiling
+/// invariant (that module's own doc comment: "start tag + children + end
+/// tag reproduce the element byte-for-byte") guarantees `p:cNvPr`'s own
+/// span sits entirely within `shape`'s own span, so slicing `shape`'s
+/// span around it and splicing in the rebuilt bytes reproduces every
+/// other byte of `shape` (all of `p:spPr`, `p:txBody`, `p:style`, every
+/// other `p:nvSpPr` child, …) exactly as authored, whatever it contains,
+/// typed or not.
+///
+/// `None` only when [`first_element_child`] fails to reach a real
+/// `p:cNvPr` start tag at all -- see that function's own doc comment for
+/// the honest, adversarial-input-only limitation this carries; never
+/// expected against a shape the model already typed successfully.
+pub(crate) fn clone_shape_with_new_id(
+    tree: &RawTree,
+    shape: &Shape,
+    new_cnvpr_id: u32,
+) -> Option<Vec<u8>> {
+    let nv_node = first_element_child(tree, shape.at.node)?;
+    let cnvpr_node = first_element_child(tree, nv_node)?;
+
+    let start_tag = build_cnvpr_start_tag(tree, cnvpr_node, new_cnvpr_id);
+    let content = original_run_props_content(tree, cnvpr_node);
+    let new_cnvpr_bytes = wrap_run_props(tree, cnvpr_node, &start_tag, &content);
+
+    let shape_span = tree.node(shape.at.node).span;
+    let cnvpr_span = tree.node(cnvpr_node).span;
+    let before = tree.bytes(Span {
+        start: shape_span.start,
+        end: cnvpr_span.start,
+    });
+    let after = tree.bytes(Span {
+        start: cnvpr_span.end,
+        end: shape_span.end,
+    });
+
+    let mut out = Vec::with_capacity(before.len() + new_cnvpr_bytes.len() + after.len());
+    out.extend_from_slice(before);
+    out.extend_from_slice(&new_cnvpr_bytes);
+    out.extend_from_slice(after);
+    Some(out)
+}
+
+/// `p:spTree` (duplicate-insert path): every existing top-level shape,
+/// wrapped verbatim in original document order, plus `new_shape_bytes`
+/// (the already-cloned sibling, [`clone_shape_with_new_id`]'s own output)
+/// inserted immediately after the ORIGINAL `p:sp`/`p:cxnSp` identified by
+/// `shape_id` -- `ordinal: None` on the inserted [`RawTypedChild`] ("new
+/// children never attract anchors", the same shape
+/// [`emit_sp_tree_with_appended_shape`]'s own single `items.push` already
+/// uses); the difference here is ARRAY POSITION, not the ordinal value
+/// itself -- [`emit_children`] emits typed children in exactly the array
+/// order it is handed (its own doc comment: "typed children in model
+/// order"), so inserting the clone right after the original's own array
+/// entry, rather than always at the very end, is what actually makes it
+/// land as the original's own next sibling in the output bytes.
+///
+/// **v1 scope boundary** (see
+/// [`crate::edit::duplicate_shape_and_reserialize`]'s own doc comment):
+/// TOP-LEVEL `p:sp`/`p:cxnSp` only -- this function never looks inside
+/// any `p:grpSp` at all, so a `shape_id` that only resolves nested inside
+/// a group (or to a `p:grpSp`/`p:pic`/`p:graphicFrame` itself, top-level
+/// or not) is `None` here, exactly like "not found".
+///
+/// `None` when `shape_id` does not resolve to a top-level `Shape`/
+/// `Connector` node.
+fn emit_sp_tree_with_duplicated_shape(
+    tree: &RawTree,
+    shape_tree: &ShapeTree,
+    shape_id: ObjectId,
+    new_shape_bytes: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let after = shape_tree.shapes.iter().position(
+        |node| matches!(node, ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id),
+    )?;
+    let mut items: Vec<RawTypedChild> = shape_tree
+        .shapes
+        .iter()
+        .map(|node| raw_typed(tree, node.at()))
+        .collect();
+    items.insert(
+        after + 1,
+        RawTypedChild {
+            ordinal: None,
+            bytes: new_shape_bytes,
+        },
+    );
+    Some(wrap_element(
+        tree,
+        shape_tree.at.node,
+        &merged_content(&items, &shape_tree.unknown),
+    ))
+}
+
+/// The duplicate path's own top-level entry point -- the sibling of
+/// [`emit_edited_part`]/[`emit_part_with_appended_shape`]/
+/// [`emit_part_with_deleted_shape`] this module's own top-of-file doc
+/// comment and [`crate::edit::duplicate_shape_and_reserialize`]'s own doc
+/// comment both promise: the SAME 3-level wrap-up (`p:spTree` ->
+/// `p:cSld` -> the root `p:sld` element) every other top-level entry
+/// point in this module already performs, calling
+/// [`emit_sp_tree_with_duplicated_shape`] at the bottom.
+///
+/// `lifted` must be the [`LiftedPart`] `lift_part` produced from `tree`
+/// itself, same caller invariant every other top-level entry point in
+/// this module already states. `None` exactly when
+/// [`emit_sp_tree_with_duplicated_shape`] itself returns `None`.
+pub fn emit_part_with_duplicated_shape(
+    tree: &RawTree,
+    lifted: &LiftedPart,
+    shape_id: ObjectId,
+    new_shape_bytes: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let sp_tree_bytes =
+        emit_sp_tree_with_duplicated_shape(tree, &lifted.tree, shape_id, new_shape_bytes)?;
+    let csld_items = vec![RawTypedChild {
+        ordinal: Some(lifted.tree.at.ordinal),
+        bytes: sp_tree_bytes,
+    }];
+    let csld_bytes = wrap_element(
+        tree,
+        lifted.csld.node,
+        &merged_content(&csld_items, &lifted.csld_unknown),
+    );
+
+    let root_items = vec![RawTypedChild {
+        ordinal: Some(lifted.csld.ordinal),
+        bytes: csld_bytes,
+    }];
+    let root_element_bytes = wrap_element(
+        tree,
+        lifted.root_node,
+        &merged_content(&root_items, &lifted.root_unknown),
+    );
+
+    // Same prolog/epilog XML-declaration preservation as
+    // emit_edited_part's own tail -- see that function's own doc comment
+    // for the full SPEC-03 IO-REQ-7 citation; applied identically here,
+    // not re-derived.
+    let root_span = tree.node(lifted.root_node).span;
+    let prolog = tree.bytes(Span {
+        start: 0,
+        end: root_span.start,
+    });
+    let epilog = tree.bytes(Span {
+        start: root_span.end,
+        end: tree.src().len(),
+    });
+
+    let mut out = Vec::with_capacity(prolog.len() + root_element_bytes.len() + epilog.len());
+    out.extend_from_slice(prolog);
+    out.extend_from_slice(&root_element_bytes);
+    out.extend_from_slice(epilog);
+    Some(out)
+}
+
+// ---------------------------------------------------------- background path
+
+/// Synthesize `p:bgPr`'s own complete bytes (ECMA-376 `CT_BackgroundProperties`)
+/// for [`crate::edit::set_slide_background_and_reserialize`] -- the
+/// slide-background counterpart of [`synthesize_new_shape_xml`]'s own
+/// "hand-synthesize fresh bytes, no source span to slice" posture (this
+/// module's own top-of-file doc comment: every OTHER emit function here
+/// re-slices an EXISTING `tree.node()` span; a slide background's own
+/// fill choice, like a freshly-created shape, has no typed sub-model this
+/// crate lifts to mutate through, so its replacement bytes are built
+/// fresh instead).
+///
+/// The v1 write surface ([`crate::edit::SlideBackgroundEdit`]) only ever
+/// produces one of TWO minimal, complete `EG_FillProperties` choices:
+/// `rgb_hex: Some(hex)` writes `<a:solidFill><a:srgbClr val="{hex}"/></a:solidFill>`
+/// -- the identical `a:solidFill`/`a:srgbClr` byte shape [`emit_run_props`]
+/// already writes for a run's own color, one tree level up (`hex` is
+/// assumed already validated/normalized to six uppercase hex digits by
+/// the caller, [`crate::edit::parse_rgb_hex`]'s own contract, so this
+/// function does no validation of its own); `rgb_hex: None` writes a bare
+/// `<a:noFill/>` (ECMA `CT_NoFillProperties`, itself empty). Never
+/// `a:gradFill`/`a:blipFill`/`a:pattFill`, and never `p:bgPr`'s own
+/// optional `a:effectLst`/`a:effectDag` children or `@shadeToTitle`
+/// attribute (all omitted entirely -- ECMA marks every one of them
+/// `minOccurs="0"`/optional, so omitting them is valid, not lossy,
+/// against a freshly-written background) -- the same "no fill or line
+/// color/width" v1 simplicity precedent
+/// [`crate::edit::add_shape_and_reserialize`]'s own "Scope, precisely"
+/// section already sets for a freshly-created shape's own `p:spPr`.
+pub(crate) fn synthesize_bg_pr_xml(rgb_hex: Option<&str>) -> Vec<u8> {
+    match rgb_hex {
+        Some(hex) => {
+            format!(r#"<p:bgPr><a:solidFill><a:srgbClr val="{hex}"/></a:solidFill></p:bgPr>"#)
+                .into_bytes()
+        }
+        None => b"<p:bgPr><a:noFill/></p:bgPr>".to_vec(),
+    }
+}
+
+/// The slide-background write path's own top-level entry point --
+/// [`crate::edit::set_slide_background_and_reserialize`]'s own doc
+/// comment promises a `p:cSld`-level sibling of [`emit_edited_part`]/
+/// [`emit_part_with_appended_shape`]/[`emit_part_with_reordered_shape`]:
+/// unlike every other entry point in this module (which all reach INTO
+/// `p:spTree`, this crate's every other write primitive's own shared
+/// target), this is the first to touch `p:cSld`'s OWN direct children
+/// instead -- `p:bg` (ECMA `CT_Background`), a SIBLING of `p:spTree`, not
+/// a descendant of it (see [`crate::tree::LiftedPart::bg`]'s own doc
+/// comment).
+///
+/// **Infallible**, the same "no `Option`-failure case" reasoning
+/// [`emit_part_with_appended_shape`]'s own doc comment already gives, for
+/// a related but distinct reason: `p:bg`'s presence and identity are
+/// already fully known from `lifted.bg` (captured once, at LIFT time, by
+/// [`crate::lift::lift_part`] itself, per that field's own doc comment)
+/// -- unlike a shape/run edit, which must re-resolve `shape_id` through a
+/// fresh recursive walk at EMIT time and can therefore (in an
+/// unreachable-in-practice, caller-invariant-violation case) fail to
+/// re-find what mutation time already found, this path never re-searches
+/// `tree` for anything at all: `lifted.bg`'s own `Some`/`None` state IS
+/// the complete answer to "does `p:bg` already exist", carried forward
+/// unchanged from lift time to this call, with nothing in between that
+/// could invalidate it.
+///
+/// Two cases, mirroring [`emit_sp_pr`]'s own pre-existing-vs-fresh-`a:xfrm`
+/// split one level down:
+///
+/// **`lifted.bg` is `Some` (a `p:bg` already exists)**: [`wrap_element`]
+/// reuses `p:bg`'s own original start/end tag bytes verbatim -- so
+/// `@showMasterBg`, if authored, round-trips untouched, the same "no
+/// ancestor's own attributes are ever touched by this module" principle
+/// [`wrap_element`]'s own doc comment already states, applied here to the
+/// element whose CONTENT (not attributes) this call replaces -- with its
+/// ENTIRE content (whichever of `p:bgPr`/`p:bgRef` was there before, plus
+/// anything else, though ECMA's own `CT_Background` choice group allows
+/// nothing else) replaced wholesale by `new_bg_pr_bytes`. Deliberately a
+/// wholesale content replacement, not a merge: ECMA's own
+/// `EG_BackgroundProperties`/`CT_Background` choice group means "the
+/// slide has a solid/no-fill background now" is never expressible as a
+/// partial edit of whatever fill (or `p:bgRef`) was there before -- see
+/// [`crate::edit::SlideBackgroundEdit::None`]'s own doc comment for the
+/// `p:bgRef`-removal case this covers.
+///
+/// **`lifted.bg` is `None` (no `p:bg` at all yet)**: mirrors
+/// [`emit_sp_pr`]'s own fresh-`a:xfrm`-insert bypass exactly, one level up
+/// the tree -- the generic [`merged_content`]/[`xenon_xml::emit::emit_children`]
+/// anchor merge cannot place a freshly-inserted (`ordinal: None`) typed
+/// child BEFORE `p:spTree`'s own `AtStart`-anchored bag content (every
+/// real `p:cSld` bag entry that predates this call was captured against a
+/// world where `p:spTree` was the ONLY typed child at ordinal 0 -- see
+/// [`crate::lift::lift_part`]'s own doc comment on this), so this
+/// function bypasses that merge for exactly this one case: a fresh
+/// `<p:bg><p:bgPr>...</p:bgPr></p:bg>` (ECMA requires `p:bg`, when
+/// present, to be `p:cSld`'s own FIRST child, before `p:spTree` --
+/// `CT_CommonSlideData`'s fixed sequence `bg?, spTree, custDataLst?,
+/// controls?, extLst?`) is prepended directly, ahead of `p:spTree` and
+/// `p:cSld`'s own original untyped content replayed verbatim in its own
+/// original order via [`merged_content`] called with `p:spTree` as the
+/// merge's only typed item -- there is nothing else to merge it against,
+/// since (with no `p:bg` present) `p:spTree` was, and remains, `p:cSld`'s
+/// only OTHER typed child, at the same ordinal 0 it always had.
+pub fn emit_part_with_bg(tree: &RawTree, lifted: &LiftedPart, new_bg_pr_bytes: Vec<u8>) -> Vec<u8> {
+    let sp_tree_item = RawTypedChild {
+        ordinal: Some(lifted.tree.at.ordinal),
+        bytes: raw_bytes(tree, lifted.tree.at.node),
+    };
+
+    let csld_bytes = match lifted.bg {
+        Some(bg_ref) => {
+            let bg_bytes = wrap_element(tree, bg_ref.node, &new_bg_pr_bytes);
+            let mut items = vec![
+                RawTypedChild {
+                    ordinal: Some(bg_ref.ordinal),
+                    bytes: bg_bytes,
+                },
+                sp_tree_item,
+            ];
+            items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
+            wrap_element(
+                tree,
+                lifted.csld.node,
+                &merged_content(&items, &lifted.csld_unknown),
+            )
+        }
+        None => {
+            let mut content =
+                Vec::with_capacity(new_bg_pr_bytes.len() + "<p:bg></p:bg>".len() + 64);
+            content.extend_from_slice(b"<p:bg>");
+            content.extend_from_slice(&new_bg_pr_bytes);
+            content.extend_from_slice(b"</p:bg>");
+            let sp_tree_only = [sp_tree_item];
+            content.extend_from_slice(&merged_content(&sp_tree_only, &lifted.csld_unknown));
+            wrap_element(tree, lifted.csld.node, &content)
+        }
+    };
+
+    let root_items = vec![RawTypedChild {
+        ordinal: Some(lifted.csld.ordinal),
+        bytes: csld_bytes,
+    }];
+    let root_element_bytes = wrap_element(
+        tree,
+        lifted.root_node,
+        &merged_content(&root_items, &lifted.root_unknown),
+    );
+
+    // Same prolog/epilog XML-declaration preservation as
+    // emit_edited_part's own tail -- see that function's own doc comment
+    // for the full SPEC-03 IO-REQ-7 citation; applied identically here,
+    // not re-derived.
+    let root_span = tree.node(lifted.root_node).span;
+    let prolog = tree.bytes(Span {
+        start: 0,
+        end: root_span.start,
+    });
+    let epilog = tree.bytes(Span {
+        start: root_span.end,
+        end: tree.src().len(),
+    });
+
+    let mut out = Vec::with_capacity(prolog.len() + root_element_bytes.len() + epilog.len());
+    out.extend_from_slice(prolog);
+    out.extend_from_slice(&root_element_bytes);
+    out.extend_from_slice(epilog);
+    out
+}
+
+// ----------------------------------------------------------- run-list path
+
+/// One paragraph-level, run-LIST-structural edit -- insert a fresh run at
+/// a splice position, or exclude an existing run from the rebuilt list
+/// entirely. See this module's own top-of-file doc comment ("This
+/// module's own run-list-structural path") for why this is deliberately
+/// its own small enum, threaded by reference through its own wholly
+/// parallel descent, rather than two more [`EditKind`] variants. Neither
+/// variant here ever recurses into an EXISTING run's own content the way
+/// [`RunEdit::Style`]/[`RunEdit::Text`] always do via [`emit_run`] --
+/// [`RunOp::Insert`] has no existing run to recurse into at all (its own
+/// `run_bytes` are already-complete, already-escaped source with no
+/// [`crate::tree::Run`] model object behind them --
+/// [`synthesize_new_run_xml`]'s own doc comment); [`RunOp::Delete`]'s
+/// whole point is that its target run's own bytes are never read, only
+/// its ABSENCE from the rebuilt list.
+#[derive(Debug, Clone)]
+pub enum RunOp {
+    /// Splice `run_bytes` in at `at_run_index` among the paragraph's own
+    /// runs, `0..=runs.len()` splice semantics (already validated by
+    /// [`crate::edit::insert_run_and_reserialize`] before this variant is
+    /// ever constructed).
+    Insert {
+        /// The target paragraph's index within the shape's `p:txBody`.
+        paragraph_index: u32,
+        /// Splice position among the paragraph's own runs.
+        at_run_index: u32,
+        /// The new run's own complete, already-escaped source bytes
+        /// (`<a:r><a:t>...</a:t></a:r>`, [`synthesize_new_run_xml`]).
+        run_bytes: Vec<u8>,
+    },
+    /// Exclude the run at `run_index` from the rebuilt list entirely,
+    /// `0..runs.len()` (already validated by
+    /// [`crate::edit::delete_run_and_reserialize`] before this variant is
+    /// ever constructed).
+    Delete {
+        /// The target paragraph's index within the shape's `p:txBody`.
+        paragraph_index: u32,
+        /// The run's index within that paragraph.
+        run_index: u32,
+    },
+}
+
+impl RunOp {
+    /// The target paragraph's index within the shape's `p:txBody` --
+    /// common to both variants, read once by [`emit_txbody_run_op`] to
+    /// locate the one paragraph this op recurses into.
+    fn paragraph_index(&self) -> u32 {
+        match self {
+            RunOp::Insert {
+                paragraph_index, ..
+            }
+            | RunOp::Delete {
+                paragraph_index, ..
+            } => *paragraph_index,
+        }
+    }
+}
+
+/// Append `run_bytes` after every existing run in `para` -- the one
+/// splice position [`emit_paragraph_run_op`]'s own generic branch cannot
+/// use [`merged_content`]'s ordinary anchor merge for directly, and so
+/// bypasses it -- see this module's own top-of-file doc comment
+/// ("Insertion needs one narrow, real fix") for the full "why the generic
+/// merge cannot place it" reasoning, mirroring [`emit_sp_pr`]'s own
+/// established bypass for the structurally symmetric problem one level up
+/// (a freshly-inserted `a:xfrm` needing to land BEFORE `p:spPr`'s own
+/// `AtStart` bag content, that function's own doc comment).
+///
+/// Every bag entry anchored to the paragraph's own PRIOR trailing edge --
+/// [`Anchor::AfterTyped`] whichever of the last run's or `a:pPr`'s own
+/// captured ordinal is highest, or [`Anchor::AtStart`]/[`Anchor::AtEnd`]
+/// when the paragraph had no typed children at all before this insert --
+/// is pulled OUT of the bag handed to [`merged_content`] and instead
+/// appended, byte-for-byte, in its own original recorded relative order,
+/// AFTER `run_bytes`. Every OTHER bag entry (anchored to some EARLIER
+/// typed sibling; realistically none, since ECMA's own `CT_TextParagraph`
+/// sequence (`pPr?, (br|fld|r)*, endParaRPr?`) admits nothing else
+/// between two runs or between `a:pPr` and the first run, but handled
+/// generally rather than assumed) still merges through [`merged_content`]
+/// exactly as before, untouched.
+fn emit_paragraph_with_appended_run(
+    tree: &RawTree,
+    para: &Paragraph,
+    run_bytes: &[u8],
+) -> Option<Vec<u8>> {
+    let tail_ordinal = para
+        .runs
+        .last()
+        .map(|r| r.at.ordinal)
+        .or_else(|| para.props.as_ref().map(|p| p.at.ordinal));
+
+    let mut retained = UnknownBag::new();
+    let mut trailing: Vec<u8> = Vec::new();
+    for entry in para.unknown.entries() {
+        let is_trailing = match (entry.anchor, tail_ordinal) {
+            (Anchor::AfterTyped(k), Some(t)) => k == t,
+            (Anchor::AtStart, None) => true,
+            (Anchor::AtEnd, _) => true,
+            _ => false,
+        };
+        if is_trailing {
+            trailing.extend_from_slice(&entry.bytes);
+        } else {
+            retained.push(entry.anchor, entry.bytes.clone());
+        }
+    }
+
+    let mut items = Vec::with_capacity(para.runs.len() + 2);
+    if let Some(props) = &para.props {
+        items.push(raw_typed(tree, props.at));
+    }
+    for run in &para.runs {
+        items.push(raw_typed(tree, run.at));
+    }
+    items.push(RawTypedChild {
+        ordinal: None,
+        bytes: run_bytes.to_vec(),
+    });
+
+    let mut content = merged_content(&items, &retained);
+    content.extend_from_slice(&trailing);
+
+    Some(wrap_element(tree, para.at.node, &content))
+}
+
+/// `a:p`, run-list-structural leaf: [`RunOp::Insert`] splices a fresh run
+/// in at a position (bypassing the generic merge via
+/// [`emit_paragraph_with_appended_run`] for the one splice position that
+/// needs it, `at_run_index == para.runs.len()`); [`RunOp::Delete`]
+/// excludes an existing run entirely, relying on
+/// [`xenon_xml::emit::emit_children`]'s own anchor-degradation rule
+/// unaided (this module's own top-of-file doc comment: "Deletion needs no
+/// special-casing"). `None` when `op`'s own position/index does not
+/// resolve against `para.runs` (an out-of-range splice position for
+/// `Insert`, or an out-of-range index for `Delete`) -- a caller-invariant
+/// safety net in practice ([`crate::edit::insert_run_and_reserialize`]/
+/// [`crate::edit::delete_run_and_reserialize`] both validate this same
+/// bound before ever constructing `op`), not an expected path, the same
+/// REL-REQ-5 "total, not panicking" posture every other leaf in this
+/// module already takes.
+fn emit_paragraph_run_op(tree: &RawTree, para: &Paragraph, op: &RunOp) -> Option<Vec<u8>> {
+    match op {
+        RunOp::Delete { run_index, .. } => {
+            let run_index = *run_index as usize;
+            if run_index >= para.runs.len() {
+                return None;
+            }
+            let mut items = Vec::with_capacity(para.runs.len());
+            if let Some(props) = &para.props {
+                items.push(raw_typed(tree, props.at));
+            }
+            for (idx, run) in para.runs.iter().enumerate() {
+                if idx != run_index {
+                    items.push(raw_typed(tree, run.at));
+                }
+            }
+            Some(wrap_element(
+                tree,
+                para.at.node,
+                &merged_content(&items, &para.unknown),
+            ))
+        }
+        RunOp::Insert {
+            at_run_index,
+            run_bytes,
+            ..
+        } => {
+            let at_run_index = *at_run_index as usize;
+            if at_run_index > para.runs.len() {
+                return None;
+            }
+            if at_run_index == para.runs.len() {
+                return emit_paragraph_with_appended_run(tree, para, run_bytes);
+            }
+            let mut items = Vec::with_capacity(para.runs.len() + 2);
+            if let Some(props) = &para.props {
+                items.push(raw_typed(tree, props.at));
+            }
+            for (idx, run) in para.runs.iter().enumerate() {
+                if idx == at_run_index {
+                    items.push(RawTypedChild {
+                        ordinal: None,
+                        bytes: run_bytes.clone(),
+                    });
+                }
+                items.push(raw_typed(tree, run.at));
+            }
+            Some(wrap_element(
+                tree,
+                para.at.node,
+                &merged_content(&items, &para.unknown),
+            ))
+        }
+    }
+}
+
+/// `p:txBody`, run-list-structural leaf's own parent: locates the one
+/// paragraph `op.paragraph_index()` names and recurses into it via
+/// [`emit_paragraph_run_op`]; every other paragraph, and `a:bodyPr` when
+/// present, wrapped verbatim -- mirrors [`emit_txbody`]'s own exact
+/// structure one level up.
+fn emit_txbody_run_op(tree: &RawTree, body: &TextBody, op: &RunOp) -> Option<Vec<u8>> {
+    let paragraph_index = op.paragraph_index();
+    let mut items = Vec::with_capacity(body.paragraphs.len() + 1);
+    if let Some(bp) = &body.body_pr {
+        items.push(raw_typed(tree, bp.at));
+    }
+    let mut found = false;
+    for (idx, para) in body.paragraphs.iter().enumerate() {
+        if !found && idx as u32 == paragraph_index {
+            found = true;
+            let bytes = emit_paragraph_run_op(tree, para, op)?;
+            items.push(RawTypedChild {
+                ordinal: Some(para.at.ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, para.at));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        body.at.node,
+        &merged_content(&items, &body.unknown),
+    ))
+}
+
+/// `p:sp` / `p:cxnSp` (mirrors [`emit_shape`]'s own extraction one level
+/// up): `p:spPr` verbatim, `p:txBody` recursed via [`emit_txbody_run_op`].
+/// `None` for every other [`ShapeNode`] variant -- a `p:pic`/`p:grpSp`/
+/// `p:graphicFrame` has no `p:txBody`, so no paragraph/run identity can
+/// resolve inside one, the same scope [`emit_shape`] already establishes
+/// for a run-level edit.
+fn emit_shape_run_op(tree: &RawTree, node: &ShapeNode, op: &RunOp) -> Option<Vec<u8>> {
+    let shape = match node {
+        ShapeNode::Shape(s) | ShapeNode::Connector(s) => s,
+        ShapeNode::Picture(_) | ShapeNode::Group(_) | ShapeNode::GraphicFrame(_) => return None,
+    };
+    let mut items = Vec::with_capacity(2);
+    if let Some(sp_pr) = &shape.sp_pr {
+        items.push(raw_typed(tree, sp_pr.at));
+    }
+    let body = shape.body.as_ref()?;
+    let body_bytes = emit_txbody_run_op(tree, body, op)?;
+    items.push(RawTypedChild {
+        ordinal: Some(body.at.ordinal),
+        bytes: body_bytes,
+    });
+    Some(wrap_element(
+        tree,
+        shape.at.node,
+        &merged_content(&items, &shape.unknown),
+    ))
+}
+
+/// `p:grpSp`, run-list-structural path -- mirrors [`emit_group`]'s own
+/// exact structure (including reusing [`shape_or_subtree_contains`]
+/// unchanged), genuinely recursive through nested groups exactly as
+/// [`emit_group`]'s own doc comment already establishes for its own edit
+/// kinds.
+fn emit_group_run_op(
+    tree: &RawTree,
+    group: &GroupShape,
+    shape_id: ObjectId,
+    op: &RunOp,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(group.children.len() + 1);
+    if let Some(grp_sp_pr) = &group.grp_sp_pr {
+        items.push(raw_typed(tree, grp_sp_pr.at));
+    }
+    let mut found = false;
+    for child in &group.children {
+        if !found && shape_or_subtree_contains(child, shape_id) {
+            found = true;
+            let bytes = match child {
+                ShapeNode::Group(nested) => emit_group_run_op(tree, nested, shape_id, op)?,
+                _ => emit_shape_run_op(tree, child, op)?,
+            };
+            items.push(RawTypedChild {
+                ordinal: Some(child.at().ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, child.at()));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        group.at.node,
+        &merged_content(&items, &group.unknown),
+    ))
+}
+
+/// `p:spTree`, run-list-structural path -- mirrors [`emit_sp_tree`]'s own
+/// exact structure (including reusing [`shape_or_subtree_contains`]
+/// unchanged) one level up from [`emit_group_run_op`], the same
+/// group-aware reach [`emit_sp_tree`]'s own doc comment already
+/// establishes for its own edit kinds.
+fn emit_sp_tree_run_op(
+    tree: &RawTree,
+    shape_tree: &ShapeTree,
+    shape_id: ObjectId,
+    op: &RunOp,
+) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(shape_tree.shapes.len());
+    let mut found = false;
+    for node in &shape_tree.shapes {
+        let at = node.at();
+        if !found && shape_or_subtree_contains(node, shape_id) {
+            found = true;
+            let bytes = match node {
+                ShapeNode::Group(group) => emit_group_run_op(tree, group, shape_id, op)?,
+                _ => emit_shape_run_op(tree, node, op)?,
+            };
+            items.push(RawTypedChild {
+                ordinal: Some(at.ordinal),
+                bytes,
+            });
+        } else {
+            items.push(raw_typed(tree, at));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        shape_tree.at.node,
+        &merged_content(&items, &shape_tree.unknown),
+    ))
+}
+
+/// The run-list-structural path's own top-level entry point -- the same
+/// 3-level `p:spTree` -> `p:cSld` -> root `p:sld` wrap-up
+/// [`emit_edited_part`]/[`emit_part_with_appended_shape`] already
+/// establish, calling [`emit_sp_tree_run_op`] at the bottom. `lifted`
+/// must be the [`LiftedPart`] `lift_part` produced from `tree` itself,
+/// same caller contract every sibling top-level entry point in this
+/// module already states. `None` when `shape_id` does not resolve
+/// anywhere in `lifted.tree`, or `op`'s own paragraph/run identity does
+/// not resolve inside the shape once found -- see
+/// [`emit_paragraph_run_op`]'s own doc comment for why this is a
+/// caller-invariant safety net in practice.
+pub fn emit_part_with_run_op(
+    tree: &RawTree,
+    lifted: &LiftedPart,
+    shape_id: ObjectId,
+    op: &RunOp,
+) -> Option<Vec<u8>> {
+    let sp_tree_bytes = emit_sp_tree_run_op(tree, &lifted.tree, shape_id, op)?;
+    let csld_items = vec![RawTypedChild {
+        ordinal: Some(lifted.tree.at.ordinal),
+        bytes: sp_tree_bytes,
+    }];
+    let csld_bytes = wrap_element(
+        tree,
+        lifted.csld.node,
+        &merged_content(&csld_items, &lifted.csld_unknown),
+    );
+
+    let root_items = vec![RawTypedChild {
+        ordinal: Some(lifted.csld.ordinal),
+        bytes: csld_bytes,
+    }];
+    let root_element_bytes = wrap_element(
+        tree,
+        lifted.root_node,
+        &merged_content(&root_items, &lifted.root_unknown),
+    );
+
+    // Same prolog/epilog XML-declaration preservation as
+    // emit_edited_part's own tail -- see that function's own doc comment
+    // for the full SPEC-03 IO-REQ-7 citation; applied identically here,
+    // not re-derived.
+    let root_span = tree.node(lifted.root_node).span;
+    let prolog = tree.bytes(Span {
+        start: 0,
+        end: root_span.start,
+    });
+    let epilog = tree.bytes(Span {
+        start: root_span.end,
+        end: tree.src().len(),
+    });
+
+    let mut out = Vec::with_capacity(prolog.len() + root_element_bytes.len() + epilog.len());
+    out.extend_from_slice(prolog);
+    out.extend_from_slice(&root_element_bytes);
+    out.extend_from_slice(epilog);
+    Some(out)
+}
+
+/// Hand-synthesizes one brand-new `<a:r><a:t>...</a:t></a:r>`'s complete
+/// byte sequence -- [`crate::edit::insert_run_and_reserialize`]'s own
+/// fresh content, with no source span to slice (same "genuinely new
+/// bytes" posture [`synthesize_new_shape_xml`]'s own doc comment already
+/// establishes one level up, for a whole shape rather than one run). No
+/// `a:rPr` at all (ECMA `CT_RegularTextRun` makes it `minOccurs="0"` --
+/// the task's own stated shape for this primitive, matching how
+/// [`crate::edit::set_run_text_and_reserialize`]'s own [`RunEdit::Text`]/
+/// [`TextEdit::Inserted`] arm already synthesizes a bare `<a:t>...</a:t>`
+/// with no properties assumed either). `text` is escaped via
+/// [`escape_text`] -- the identical TEXT-CONTENT escape rules
+/// [`emit_run`]'s own [`RunEdit::Text`] arm already uses for the same
+/// concern; always the expanded `<a:t>...</a:t>` form, even for empty
+/// text, matching [`TextEdit::Inserted`]'s own established convention
+/// rather than a self-closing `<a:t/>` shortcut.
+///
+/// Not checked here for XML-illegal control characters --
+/// [`crate::edit::insert_run_and_reserialize`]'s own pre-flight
+/// validation ([`crate::edit::contains_illegal_xml_char`]) already
+/// rejects those before this function is ever reached, the same "reject
+/// before writing anything" division of labor
+/// [`synthesize_new_shape_xml`]'s own doc comment already establishes for
+/// its own `text`/`name` fields.
+pub(crate) fn synthesize_new_run_xml(text: &str) -> Vec<u8> {
+    let escaped = escape_text(text);
+    let mut out = Vec::with_capacity(escaped.len() + "<a:r><a:t></a:t></a:r>".len());
+    out.extend_from_slice(b"<a:r><a:t>");
+    out.extend_from_slice(escaped.as_bytes());
+    out.extend_from_slice(b"</a:t></a:r>");
+    out
+}
+
+// ----------------------------------------------------------- group/ungroup
+
+/// Shared tail: wrap an already-built `p:spTree` content region up through
+/// `p:cSld` to the part's own root element, preserving the part's own XML
+/// declaration/prolog/epilog byte-for-byte (SPEC-03 IO-REQ-7's "declaration
+/// as read" requirement) -- the exact wrap-up [`emit_edited_part`]/
+/// [`emit_part_with_appended_shape`] each already perform inline; factored
+/// out here, additively, once a further two call sites
+/// ([`emit_part_with_new_group`]/[`emit_part_with_ungrouped_group`]) needed
+/// the identical tail. The pre-existing functions are deliberately left
+/// calling their own inline copies rather than rewritten to call this one
+/// too -- this task's own discipline is a small, additive, minimal-diff
+/// insertion, not a refactor of already-shipped, already-tested code paths
+/// nobody asked to touch.
+fn wrap_part_root(tree: &RawTree, lifted: &LiftedPart, sp_tree_bytes: Vec<u8>) -> Vec<u8> {
+    let csld_items = vec![RawTypedChild {
+        ordinal: Some(lifted.tree.at.ordinal),
+        bytes: sp_tree_bytes,
+    }];
+    let csld_bytes = wrap_element(
+        tree,
+        lifted.csld.node,
+        &merged_content(&csld_items, &lifted.csld_unknown),
+    );
+
+    let root_items = vec![RawTypedChild {
+        ordinal: Some(lifted.csld.ordinal),
+        bytes: csld_bytes,
+    }];
+    let root_element_bytes = wrap_element(
+        tree,
+        lifted.root_node,
+        &merged_content(&root_items, &lifted.root_unknown),
+    );
+
+    // Same prolog/epilog XML-declaration preservation as emit_edited_part's
+    // own tail -- see that function's own doc comment for the full
+    // SPEC-03 IO-REQ-7 citation; applied identically here, not re-derived.
+    let root_span = tree.node(lifted.root_node).span;
+    let prolog = tree.bytes(Span {
+        start: 0,
+        end: root_span.start,
+    });
+    let epilog = tree.bytes(Span {
+        start: root_span.end,
+        end: tree.src().len(),
+    });
+
+    let mut out = Vec::with_capacity(prolog.len() + root_element_bytes.len() + epilog.len());
+    out.extend_from_slice(prolog);
+    out.extend_from_slice(&root_element_bytes);
+    out.extend_from_slice(epilog);
+    out
+}
+
+/// Hand-synthesizes one brand-new `<p:grpSp>...</p:grpSp>` element's
+/// complete byte sequence from scratch for
+/// [`crate::edit::group_shapes_and_reserialize`] -- the group-level
+/// counterpart of [`synthesize_new_shape_xml`] (this module's own doc
+/// comment: "genuinely new bytes with no prior source span to slice").
+///
+/// ECMA-376 `CT_GroupShape`'s own child order (`p:nvGrpSpPr`, `p:grpSpPr`,
+/// then `(EG_ShapeGroupElements)*`) is followed exactly: within
+/// `p:nvGrpSpPr`, `p:cNvPr`/`p:cNvGrpSpPr`/`p:nvPr`, in that order
+/// (`CT_GroupShapeNonVisual`, mirroring `CT_ShapeNonVisual`'s own
+/// `p:cNvPr`/`p:cNvSpPr`/`p:nvPr` sequence [`synthesize_new_shape_xml`]
+/// already follows one level down); within `p:grpSpPr`, a single `a:xfrm`
+/// carrying, in ECMA `CT_GroupTransform2D`'s own fixed sequence, `a:off`,
+/// `a:ext`, `a:chOff`, `a:chExt` -- `chOff`/`chExt` given the SAME numeric
+/// values as `off`/`ext` (this module's own doc comment: the identity-
+/// remap convention that keeps every moved child's own untouched `a:off`/
+/// `a:ext` resolving to the same absolute position it had before
+/// grouping, for ANY positive `ext`, without touching a single child xfrm
+/// value). `children_bytes` -- each target's own original element span,
+/// already gathered by the caller in original document order
+/// ([`emit_sp_tree_with_group`]'s own doc comment) -- are spliced in
+/// verbatim after `p:grpSpPr`, in the order given.
+fn synthesize_new_group_xml(
+    cnvpr_id: u32,
+    name: &str,
+    off: (i64, i64),
+    ext: (i64, i64),
+    children_bytes: &[Vec<u8>],
+) -> Vec<u8> {
+    let children_len: usize = children_bytes.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(256 + name.len() + children_len);
+    out.extend_from_slice(b"<p:grpSp><p:nvGrpSpPr><p:cNvPr");
+    push_attr(&mut out, b"id", cnvpr_id.to_string().as_bytes());
+    push_attr(&mut out, b"name", escape_attr_value(name).as_bytes());
+    out.extend_from_slice(b"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off");
+    push_attr(&mut out, b"x", off.0.to_string().as_bytes());
+    push_attr(&mut out, b"y", off.1.to_string().as_bytes());
+    out.extend_from_slice(b"/><a:ext");
+    push_attr(&mut out, b"cx", ext.0.to_string().as_bytes());
+    push_attr(&mut out, b"cy", ext.1.to_string().as_bytes());
+    out.extend_from_slice(b"/><a:chOff");
+    push_attr(&mut out, b"x", off.0.to_string().as_bytes());
+    push_attr(&mut out, b"y", off.1.to_string().as_bytes());
+    out.extend_from_slice(b"/><a:chExt");
+    push_attr(&mut out, b"cx", ext.0.to_string().as_bytes());
+    push_attr(&mut out, b"cy", ext.1.to_string().as_bytes());
+    out.extend_from_slice(b"/></a:xfrm></p:grpSpPr>");
+    for child in children_bytes {
+        out.extend_from_slice(child);
+    }
+    out.extend_from_slice(b"</p:grpSp>");
+    out
+}
+
+/// `p:spTree` (group-creation path): every existing top-level shape NOT
+/// among `target_ids` wrapped verbatim in original document order; every
+/// shape IN `target_ids` either becomes the anchor point for a freshly-
+/// synthesized `p:grpSp` (the FIRST one encountered, in document order --
+/// [`crate::edit::group_shapes_and_reserialize`]'s own "at the position of
+/// the earliest target" contract) or is omitted entirely (every
+/// subsequent one) -- [`emit_children`]'s own documented deletion
+/// projection (its own doc comment: "an entry anchored to a deleted
+/// sibling joins the flush point of the nearest surviving predecessor")
+/// handles any bag content anchored to an omitted target gracefully, for
+/// free, the same mechanism [`crate::edit::group_shapes_and_reserialize`]'s
+/// own doc comment leans on rather than re-deriving.
+///
+/// `None` when the number of `target_ids` actually found among
+/// `shape_tree.shapes` does not match `target_ids.len()` -- a
+/// caller-invariant violation (every id here was already confirmed to
+/// resolve to a distinct top-level node during
+/// [`crate::edit::group_shapes_and_reserialize`]'s own validation pass),
+/// never expected to fire; reported rather than panicked (REL-REQ-5).
+#[allow(clippy::too_many_arguments)]
+fn emit_sp_tree_with_group(
+    tree: &RawTree,
+    shape_tree: &ShapeTree,
+    target_ids: &[ObjectId],
+    cnvpr_id: u32,
+    name: &str,
+    off: (i64, i64),
+    ext: (i64, i64),
+) -> Option<Vec<u8>> {
+    let mut children_bytes: Vec<Vec<u8>> = Vec::with_capacity(target_ids.len());
+    for node in &shape_tree.shapes {
+        if target_ids.contains(&node.id()) {
+            children_bytes.push(raw_bytes(tree, node.at().node));
+        }
+    }
+    if children_bytes.len() != target_ids.len() {
+        return None;
+    }
+    let new_group_bytes = synthesize_new_group_xml(cnvpr_id, name, off, ext, &children_bytes);
+
+    let mut items: Vec<RawTypedChild> = Vec::with_capacity(shape_tree.shapes.len());
+    let mut pending_group = Some(new_group_bytes);
+    for node in &shape_tree.shapes {
+        let at = node.at();
+        if target_ids.contains(&node.id()) {
+            if let Some(bytes) = pending_group.take() {
+                items.push(RawTypedChild {
+                    ordinal: Some(at.ordinal),
+                    bytes,
+                });
+            }
+        } else {
+            items.push(raw_typed(tree, at));
+        }
+    }
+    Some(wrap_element(
+        tree,
+        shape_tree.at.node,
+        &merged_content(&items, &shape_tree.unknown),
+    ))
+}
+
+/// The group-creation path's own top-level entry point -- mirrors
+/// [`emit_edited_part`]/[`emit_part_with_appended_shape`]'s own identical
+/// `p:spTree -> p:cSld -> root p:sld` wrap-up ([`wrap_part_root`]).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_part_with_new_group(
+    tree: &RawTree,
+    lifted: &LiftedPart,
+    target_ids: &[ObjectId],
+    cnvpr_id: u32,
+    name: &str,
+    off: (i64, i64),
+    ext: (i64, i64),
+) -> Option<Vec<u8>> {
+    let sp_tree_bytes =
+        emit_sp_tree_with_group(tree, &lifted.tree, target_ids, cnvpr_id, name, off, ext)?;
+    Some(wrap_part_root(tree, lifted, sp_tree_bytes))
+}
+
+/// Rebuilds one GROUP CHILD's own complete element bytes around a
+/// rewritten `a:off`/`a:ext` -- [`crate::edit::ungroup_shapes_and_reserialize`]'s
+/// own per-child position rewrite, covering every [`ShapeNode`] variant
+/// that can legally sit inside a `p:grpSp` per ECMA's own
+/// `EG_ShapeGroupElements` choice group (the same "any kind" reach
+/// [`emit_sp_tree_with_group`]'s own doc comment already establishes for
+/// the group-CREATION direction, mirrored here for dissolution). Every
+/// variant reuses [`emit_sp_pr`]/[`emit_xfrm`] verbatim -- the SAME
+/// already-tested splice [`crate::edit::set_shape_transform_and_reserialize`]'s
+/// own `EditKind::ShapeTransform` path already exercises through
+/// [`emit_shape`] -- never a second, independently-written xfrm-rewrite
+/// mechanism:
+///
+/// - [`ShapeNode::Shape`]/[`ShapeNode::Connector`]: `p:spPr` recursed via
+///   [`emit_sp_pr`], `p:txBody` (if present) wrapped verbatim -- literally
+///   [`emit_shape`]'s own `EditKind::ShapeTransform` arm, inlined here
+///   since that function's own signature is keyed to a single `shape_id`
+///   this call site has no use for.
+/// - [`ShapeNode::Picture`]: `p:spPr` recursed via [`emit_sp_pr`] --
+///   simpler than `Shape`, [`crate::tree::Picture`] has no second typed
+///   child to preserve alongside it (`image_rel`/`image_link` are mined
+///   copies from its own bag, not independently-serialized children -- see
+///   that struct's own doc comment).
+/// - [`ShapeNode::GraphicFrame`]: its own `p:xfrm` recursed DIRECTLY via
+///   [`emit_xfrm`] -- no `p:spPr` wrapper to go through at all
+///   ([`crate::tree::GraphicFrame`]'s own doc comment: "unlike every other
+///   P0 shape kind, that `p:xfrm` is a direct child, not nested in a
+///   `p:spPr`").
+/// - [`ShapeNode::Group`] (a nested group, promoted as a passthrough
+///   child): `p:grpSpPr` recursed via [`emit_sp_pr`] (the SAME `SpPr`-
+///   wrapping-`Xfrm` shape [`crate::tree::Shape`]/[`crate::tree::Picture`]
+///   both have), every one of ITS OWN children wrapped verbatim,
+///   unchanged -- dissolving the OUTER group never touches an INNER
+///   group's own children/`chOff`/`chExt`/`rot`/`flipH`/`flipV` at all, it
+///   only relocates the inner group's own position (exactly mirroring how
+///   [`emit_group`]'s own doc comment already treats a group's own
+///   `p:grpSpPr` as "reached through, never itself the edit target" one
+///   layer up).
+///
+/// `None` when the matched variant has no `a:xfrm` to rewrite at all (the
+/// SAME cases [`crate::edit::node_xfrm`]'s own doc comment enumerates) --
+/// [`crate::edit::ungroup_shapes_and_reserialize`]'s own read-only
+/// validation pass already rejects every one of these with
+/// [`crate::edit::EditError::UngroupChildHasNoXfrm`] before this function
+/// is ever reached in practice; this function stays total (REL-REQ-5)
+/// rather than assuming that invariant with an `unwrap`/panic.
+fn emit_group_child_with_rewritten_xfrm(
+    tree: &RawTree,
+    node: &ShapeNode,
+    xfrm_edit: XfrmEdit,
+) -> Option<Vec<u8>> {
+    match node {
+        ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+            let sp_pr = s.sp_pr.as_ref()?;
+            let sp_pr_bytes = emit_sp_pr(tree, sp_pr, xfrm_edit)?;
+            let mut items = vec![RawTypedChild {
+                ordinal: Some(sp_pr.at.ordinal),
+                bytes: sp_pr_bytes,
+            }];
+            if let Some(body) = &s.body {
+                items.push(raw_typed(tree, body.at));
+            }
+            Some(wrap_element(
+                tree,
+                s.at.node,
+                &merged_content(&items, &s.unknown),
+            ))
+        }
+        ShapeNode::Picture(p) => {
+            let sp_pr = p.sp_pr.as_ref()?;
+            let sp_pr_bytes = emit_sp_pr(tree, sp_pr, xfrm_edit)?;
+            let items = [RawTypedChild {
+                ordinal: Some(sp_pr.at.ordinal),
+                bytes: sp_pr_bytes,
+            }];
+            Some(wrap_element(
+                tree,
+                p.at.node,
+                &merged_content(&items, &p.unknown),
+            ))
+        }
+        ShapeNode::GraphicFrame(gf) => {
+            let xfrm = gf.xfrm.as_ref()?;
+            let xfrm_bytes = emit_xfrm(tree, xfrm, xfrm_edit)?;
+            let items = [RawTypedChild {
+                ordinal: Some(xfrm.at.ordinal),
+                bytes: xfrm_bytes,
+            }];
+            Some(wrap_element(
+                tree,
+                gf.at.node,
+                &merged_content(&items, &gf.unknown),
+            ))
+        }
+        ShapeNode::Group(g) => {
+            let sp_pr = g.grp_sp_pr.as_ref()?;
+            let sp_pr_bytes = emit_sp_pr(tree, sp_pr, xfrm_edit)?;
+            let mut items = vec![RawTypedChild {
+                ordinal: Some(sp_pr.at.ordinal),
+                bytes: sp_pr_bytes,
+            }];
+            for child in &g.children {
+                items.push(raw_typed(tree, child.at()));
+            }
+            Some(wrap_element(
+                tree,
+                g.at.node,
+                &merged_content(&items, &g.unknown),
+            ))
+        }
+    }
+}
+
+/// `p:spTree` (ungroup path): every existing top-level shape NOT the
+/// target group wrapped verbatim, in original document order; the target
+/// group's own top-level slot is dropped entirely (no [`RawTypedChild`]
+/// carries its former ordinal -- [`emit_children`]'s own documented
+/// deletion projection degrades any bag content anchored to it to the
+/// nearest surviving predecessor, the exact mechanism
+/// [`crate::edit::ungroup_shapes_and_reserialize`]'s own doc comment leans
+/// on) and replaced, at that same position, by every one of its own
+/// children -- each rewritten via [`emit_group_child_with_rewritten_xfrm`],
+/// each given `ordinal: None` (freshly-promoted content never attracts an
+/// anchor -- [`xenon_xml::emit::TypedChild::ordinal`]'s own doc comment,
+/// the identical convention [`emit_sp_tree_with_appended_shape`]'s own new
+/// shape already uses) -- so this whole run of promoted children lands
+/// exactly where the group itself used to sit, in their own original
+/// relative order, and nowhere else.
+///
+/// `child_edits` must be the same length as, and in the same order as, the
+/// target group's own `children` -- [`crate::edit::ungroup_shapes_and_reserialize`]'s
+/// own contract, built from the SAME already-mutated
+/// [`crate::tree::GroupShape::children`] this function re-walks. `None`
+/// when `group_id` does not resolve to a top-level [`ShapeNode::Group`],
+/// or when the length mismatches -- both caller-invariant violations,
+/// never expected to fire in practice (REL-REQ-5: reported, not panicked).
+fn emit_sp_tree_with_ungrouped_group(
+    tree: &RawTree,
+    shape_tree: &ShapeTree,
+    group_id: ObjectId,
+    child_edits: &[XfrmEdit],
+) -> Option<Vec<u8>> {
+    let mut items: Vec<RawTypedChild> =
+        Vec::with_capacity(shape_tree.shapes.len() + child_edits.len());
+    let mut found = false;
+    for node in &shape_tree.shapes {
+        let at = node.at();
+        if !found && node.id() == group_id {
+            let ShapeNode::Group(group) = node else {
+                return None;
+            };
+            if group.children.len() != child_edits.len() {
+                return None;
+            }
+            found = true;
+            for (child, xfrm_edit) in group.children.iter().zip(child_edits.iter()) {
+                let bytes = emit_group_child_with_rewritten_xfrm(tree, child, *xfrm_edit)?;
+                items.push(RawTypedChild {
+                    ordinal: None,
+                    bytes,
+                });
+            }
+        } else {
+            items.push(raw_typed(tree, at));
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some(wrap_element(
+        tree,
+        shape_tree.at.node,
+        &merged_content(&items, &shape_tree.unknown),
+    ))
+}
+
+/// The ungroup path's own top-level entry point -- mirrors
+/// [`emit_part_with_new_group`]'s own identical wrap-up
+/// ([`wrap_part_root`]).
+pub fn emit_part_with_ungrouped_group(
+    tree: &RawTree,
+    lifted: &LiftedPart,
+    group_id: ObjectId,
+    child_edits: &[XfrmEdit],
+) -> Option<Vec<u8>> {
+    let sp_tree_bytes =
+        emit_sp_tree_with_ungrouped_group(tree, &lifted.tree, group_id, child_edits)?;
+    Some(wrap_part_root(tree, lifted, sp_tree_bytes))
 }

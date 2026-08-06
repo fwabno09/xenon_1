@@ -109,6 +109,278 @@
 //! line) — every one of those boundaries stated plainly there, not
 //! silently dropped, the same posture every earlier paragraph of this
 //! module doc already takes for its own entry point.
+//!
+//! [`reorder_shape_z_order_and_reserialize`] is this module's fifth entry
+//! point (as of this slice) — and the first that changes no field, text,
+//! or child content anywhere at all: every entry point above this one
+//! (run-style, run-text, shape-transform; even
+//! [`add_shape_and_reserialize`]'s own brand-new element) mutates or
+//! inserts CONTENT; this one only ever changes ORDER — one shape's
+//! position among its own immediate siblings ([`ZOrderMove::Forward`]/
+//! [`ZOrderMove::Backward`]/[`ZOrderMove::ToFront`]/[`ZOrderMove::ToBack`],
+//! the four relative moves every real authoring tool's own "send
+//! backward / bring forward / send to back / bring to front" menu already
+//! offers), never anything about the shape itself or any other shape's
+//! own bytes. Z-order has no dedicated ECMA-376 attribute at all: it is
+//! document order within whichever `p:spTree`/`p:grpSp` element directly
+//! parents the shape, later paints over earlier — confirmed against this
+//! engine's own render pipeline before writing this primitive, not
+//! assumed (see [`ZOrderMove`]'s own doc comment for the exact call
+//! sites read to confirm it). Deliberately generic over every
+//! [`crate::tree::ShapeNode`] variant (`Shape`/`Connector`/`Picture`/
+//! `Group`/`GraphicFrame` alike) — **broader** than every mutate-path
+//! entry point above it in this module, each scoped to `p:sp`/`p:cxnSp`
+//! only ([`find_shape_mut`]'s own doc comment): that narrower scope is
+//! specific to what those functions reach INTO (`p:txBody`/`p:spPr`,
+//! `p:sp`/`p:cxnSp`-shaped concerns); a z-order move never looks inside
+//! the shape at all, only at its position among siblings, a property
+//! every paintable child shares alike, so restricting this one to two of
+//! the five kinds would be an arbitrary narrowing, not a reasoned scope
+//! boundary. Scoped to whichever single list (top-level `p:spTree`, or
+//! one `p:grpSp`'s own `children`) the target's own immediate parent
+//! already is — reordering ACROSS a group boundary (moving a shape INTO
+//! or OUT OF a group) is out of scope for v1; see
+//! [`reorder_shape_z_order_and_reserialize`]'s own "Scope, precisely"
+//! section. Forward/Backward at an already-first/last position (and
+//! ToFront/ToBack when already there) are documented NO-OPS, not errors.
+//!
+//! [`insert_paragraph_and_reserialize`]/[`delete_paragraph_and_reserialize`]
+//! are this module's sixth and seventh entry points (as of this slice) —
+//! the "paragraph lifecycle" pair: together they let a caller add or
+//! remove a whole `a:p` from an EXISTING shape's `p:txBody`, one level up
+//! from [`set_run_text_and_reserialize`]'s own RUN-level text edit and one
+//! level down from [`add_shape_and_reserialize`]'s own whole-SHAPE
+//! creation. [`insert_paragraph_and_reserialize`] shares
+//! [`add_shape_and_reserialize`]'s own CREATE character (this module's own
+//! opening sentence: every mutate-path entry point above it only ever
+//! changes something that already exists) — the freshly-spliced
+//! `<a:p><a:r><a:t>…</a:t></a:r></a:p>` has no source span in `pptx_bytes`
+//! at all, hand-synthesized the identical way [`add_shape_and_reserialize`]'s
+//! own new `<p:sp>` is ([`crate::emit::synthesize_new_paragraph_xml`],
+//! reusing [`xenon_xml::text::escape_text`] the same way
+//! [`crate::emit::synthesize_new_shape_xml`]'s own `<a:t>` synthesis
+//! already does) — but unlike that function, the TARGET is an EXISTING
+//! shape identified by `shape_id`, the same identity every mutate-path
+//! entry point above it already resolves, so this one genuinely straddles
+//! both families: CREATE at the paragraph level, against a MUTATE-style
+//! existing-shape identity. [`delete_paragraph_and_reserialize`] is this
+//! module's first DELETE primitive — no earlier entry point ever removes
+//! anything; it simply omits the target `a:p`'s own
+//! [`crate::emit::RawTypedChild`] from the re-emitted `p:txBody`'s typed
+//! children, letting [`xenon_xml::emit::emit_children`]'s own documented
+//! anchor-projection rule (App K B.47: "deletions handled as a
+//! projection") re-anchor any unknown sibling that had been anchored to
+//! the deleted paragraph's own ordinal, with nothing extra needed on this
+//! module's own part.
+//!
+//! Scope, precisely: one part, one shape, identified by `shape_id` alone
+//! (no `run_index` — a paragraph-lifecycle edit never descends into an
+//! individual run), the same "any nesting depth inside zero or more
+//! `p:grpSp` ancestors" reach every mutate-path entry point above it
+//! already established (unlike [`add_shape_and_reserialize`], deliberately
+//! top-level-insertion-only by its own "Scope, precisely" section — a
+//! paragraph insert/delete targets a shape that ALREADY exists, wherever
+//! it sits, not a brand-new top-level sibling). Both are routed through a
+//! small [`crate::emit::ParagraphOp`] enum and its own group-aware descent
+//! ([`crate::emit::emit_part_with_paragraph_op`]) that is deliberately
+//! **separate** from [`crate::emit::EditKind`]/[`emit_edited_part`]'s own —
+//! see [`crate::emit::ParagraphOp`]'s own doc comment for the concrete
+//! reason (an owned `Vec<u8>` payload would strip [`crate::emit::EditKind`]'s
+//! required `Copy`-ness and break its own existing, actively-shared
+//! group-descent functions).
+//! [`insert_paragraph_and_reserialize`]'s own new paragraph is always
+//! exactly one plain-text run, no `a:pPr`/`a:rPr` at all — the identical
+//! "no bold/italic/underline/color/size choice in v1" boundary
+//! [`add_shape_and_reserialize`]'s own "Scope, precisely" section already
+//! states for its initial shape text, restated here for the paragraph
+//! case: a caller wanting a styled first run calls
+//! [`set_run_style_and_reserialize`] against `(shape_id, at_index, 0)`
+//! afterward, the same "layer an existing primitive on top" composability
+//! every entry point in this module already promises.
+//! [`delete_paragraph_and_reserialize`] refuses to delete a shape's own
+//! LAST remaining paragraph ([`EditError::CannotDeleteLastParagraph`]) —
+//! ECMA-376's `CT_TextBody` (`a:bodyPr` required, then `a:p` with
+//! `minOccurs="1"`, confirmed against the schema directly — not itself
+//! cited anywhere in this repo's own `specs/*.tex` files, confirmed by
+//! grep before writing this check, the same "flag a general ECMA
+//! constraint honestly rather than invent a local citation that doesn't
+//! exist" posture [`crate::tree::Xfrm::set_ext`]'s own doc comment already
+//! takes for `ST_PositiveCoordinate`) requires AT LEAST one `a:p` child on
+//! every `p:txBody` — emptying one down to zero paragraphs would be
+//! schema-invalid output this module refuses to produce (REL-REQ-5), the
+//! same posture every other pre-write guard in this module already takes.
+//! **Honest limitation, stated plainly**: neither function renumbers a
+//! caller's own OTHER already-held paragraph indices — inserting at index
+//! `k` shifts every existing paragraph at or after `k` one position later;
+//! deleting index `k` shifts every existing paragraph after `k` one
+//! position earlier; a caller juggling several stored indices into the
+//! same `p:txBody` across calls is responsible for accounting for that
+//! shift itself, the same "the model never renumbers anything on a
+//! caller's behalf" posture [`ObjectId`]'s own module doc comment already
+//! takes for a duplicated `cNvPr@id`'s `:dup` suffix.
+//!
+//! [`group_shapes_and_reserialize`]/[`ungroup_shapes_and_reserialize`] are
+//! this module's own group-lifecycle pair (as of this slice) — the
+//! shape-tree-structural counterpart of the paragraph-lifecycle pair just
+//! above, one level up: together they let a caller fold 2 or more
+//! EXISTING top-level shapes into one freshly-synthesized `p:grpSp`, or
+//! dissolve an existing top-level `p:grpSp` back into its own children.
+//! [`group_shapes_and_reserialize`] shares [`add_shape_and_reserialize`]'s
+//! own CREATE character (a brand-new `p:grpSp` with no source span at
+//! all, hand-synthesized the identical way — [`crate::emit::synthesize_new_shape_xml`]'s
+//! own "genuinely new bytes" posture, one level up) but, unlike that
+//! function, never invents any CONTENT: every target shape's own byte span
+//! moves into the new wrapper completely unmodified — the only genuinely
+//! new bytes are the wrapper's own `p:nvGrpSpPr`/`p:grpSpPr` shell. Getting
+//! that shell's own `a:xfrm` right — so every moved child's own untouched
+//! `a:off`/`a:ext` still resolves to the same absolute position it had
+//! before grouping — is solved by giving the new group's own `a:chOff`/
+//! `a:chExt` the SAME numeric values as its own `a:off`/`a:ext` (the
+//! authoring-tool convention for an unrotated fresh group), which collapses
+//! the renderer's own child-coordinate remap
+//! (`xenon_layout::affine::child_remap_transform`'s own `off + (p -
+//! chOff) * (ext / chExt)`) to the identity transform for any positive
+//! extent — no child xfrm value needs touching at all.
+//! [`ungroup_shapes_and_reserialize`]
+//! is the mathematical inverse: it MUST invert that same remap formula for
+//! real, since an arbitrary real-world group (not necessarily one this
+//! crate's own [`group_shapes_and_reserialize`] created) may have
+//! `a:chOff`/`a:chExt` genuinely different from its own `a:off`/`a:ext`.
+//! Both are scoped to TOP-LEVEL shapes/groups only in v1 (a target already
+//! nested inside another `p:grpSp` is rejected either direction,
+//! [`EditError::GroupTargetNotTopLevel`]/[`EditError::UngroupTargetNotTopLevel`])
+//! — see each function's own doc comment for the fuller arithmetic
+//! reasoning and stated scope boundary, most notably
+//! [`ungroup_shapes_and_reserialize`]'s own "v1 only inverts an identity
+//! group rotation with a uniform child-remap scale" limitation, stated
+//! plainly there rather than silently claimed general.
+//!
+//! [`delete_shape_and_reserialize`] is this module's shape-lifecycle
+//! DELETE primitive (paired with [`duplicate_shape_and_reserialize`]
+//! immediately below it) — removes the `p:sp`/`p:cxnSp`/`p:pic`/
+//! `p:grpSp`/`p:graphicFrame` node identified by `shape_id` from its
+//! parent's own children (`p:spTree` directly, or nested inside a
+//! `p:grpSp` at any depth) and reserializes. Deliberately generic over
+//! every [`crate::tree::ShapeNode`] variant — **broader** than every
+//! MUTATE-in-place entry point above it in this module (`p:sp`/`p:cxnSp`
+//! only), the same "a property every kind shares alike, so restricting
+//! this to two of the five would be an arbitrary narrowing" reasoning
+//! [`reorder_shape_z_order_and_reserialize`]'s own doc comment already
+//! gives for its own equally-generic reach — deletion, like reordering,
+//! needs no typed field to reach INTO the target at all. Reuses
+//! [`crate::emit::shape_or_subtree_contains`] for its own locate step —
+//! the exact same containment predicate [`crate::emit::emit_part_with_deleted_shape`]
+//! itself uses to decide where to recurse, so the two can never disagree
+//! about what "found" means. Unlike every mutate-in-place entry point,
+//! this function never mutates [`crate::tree::LiftedPart`] in memory at
+//! all (there is no field to change, only a node to leave out of the
+//! re-emit), so its own `lifted` binding stays immutable — see that
+//! function's own doc comment for the full v1 scope statement, most
+//! notably: an ancestor `p:grpSp` left EMPTY by the deletion is left in
+//! place, never itself recursively removed.
+//!
+//! [`duplicate_shape_and_reserialize`] is this module's shape-lifecycle
+//! CREATE-FROM-EXISTING primitive, paired with
+//! [`delete_shape_and_reserialize`] since both needed the same "locate a
+//! node at any `p:grpSp` depth" concern [`add_shape_and_reserialize`]'s
+//! own append path never needed (it only ever appends at the slide's own
+//! top level). Unlike delete, duplicate is deliberately NARROWER:
+//! TOP-LEVEL `p:sp`/`p:cxnSp` only — see that function's own "Scope,
+//! precisely" section for why cloning a `p:grpSp` (which would mean
+//! recursively re-minting a fresh id for every one of its own
+//! descendants too) is a deliberately separate, later concern, not an
+//! oversight. Clones the target's own complete byte span verbatim except
+//! its own freshly-minted `p:cNvPr@id`
+//! ([`crate::emit::clone_shape_with_new_id`] — a direct source-span
+//! splice, not a walk through [`crate::emit`]'s own typed-child/anchor
+//! machinery, since `p:cNvPr` is not itself a typed child at any level
+//! this crate's model captures), inserts it as the target's own new next
+//! sibling, and returns the newly-minted shape's own [`ObjectId`]
+//! alongside the new package bytes — the same "caller has nothing to
+//! address until this call returns" shape [`add_shape_and_reserialize`]'s
+//! own doc comment already establishes for its own CREATE primitive.
+
+//!
+//! [`insert_run_and_reserialize`]/[`delete_run_and_reserialize`] are two
+//! more entry points this module offers (as of this slice) -- the
+//! sibling-insertion/removal counterpart of
+//! [`set_run_text_and_reserialize`], which only ever REPLACES an
+//! EXISTING run's own text and can neither grow nor shrink a paragraph's
+//! own run count. [`insert_run_and_reserialize`] shares
+//! [`add_shape_and_reserialize`]'s own CREATE character (a brand-new
+//! `<a:r><a:t>...</a:t></a:r>` with no source span at all, hand-
+//! synthesized the identical way -- [`crate::emit::synthesize_new_run_xml`],
+//! reusing [`xenon_xml::text::escape_text`] the same way
+//! [`crate::emit::synthesize_new_shape_xml`]'s own `<a:t>` synthesis
+//! already does) spliced at a caller-chosen position among an EXISTING
+//! paragraph's own runs, `0..=runs.len()` splice semantics (append past
+//! the last run is legal and, unlike every interior position, needs its
+//! own emit-side care -- see [`crate::emit::emit_paragraph_with_appended_run`]'s
+//! own doc comment). The new run never carries `a:rPr` -- a caller
+//! wanting a styled run calls [`set_run_style_and_reserialize`] against
+//! `(shape_id, paragraph_index, at_run_index)` afterward, the same
+//! "layer an existing primitive on top" composability
+//! [`add_shape_and_reserialize`]'s own doc comment already promises for
+//! its own freshly-created shape. [`delete_run_and_reserialize`] is this
+//! module's second DELETE primitive (after
+//! [`crate::edit::reorder_shape_z_order_and_reserialize`]'s own sibling
+//! cluster, if landed first this session, or otherwise this module's
+//! first) -- no earlier run-level entry point ever removes anything; it
+//! simply omits the target `a:r`/`a:br`/`a:fld`'s own
+//! [`crate::emit::RawTypedChild`] from the re-emitted paragraph, letting
+//! [`xenon_xml::emit::emit_children`]'s own documented anchor-projection
+//! rule (App K B.47: "deletions handled as a projection") re-anchor any
+//! unknown sibling that had been anchored to the deleted run's own
+//! ordinal, with nothing extra needed on this module's own part. Deleting
+//! a paragraph's own LAST remaining run is legal, not rejected -- ECMA-376
+//! `CT_TextParagraph`'s own `(EG_TextRun)*` group is `minOccurs="0"`,
+//! confirmed against the schema directly before writing this (not assumed
+//! symmetric with any paragraph-level deletion primitive elsewhere in
+//! this module, whose own `a:p+` cardinality on `CT_TextBody` is a
+//! genuinely different, stricter constraint).
+//!
+//! Both are routed through a small [`crate::emit::RunOp`] enum and its
+//! own group-aware descent ([`crate::emit::emit_part_with_run_op`]) that
+//! is deliberately **separate** from [`crate::emit::EditKind`]/
+//! [`emit_edited_part`]'s own -- see [`crate::emit::RunOp`]'s own doc
+//! comment for the concrete reason (an owned `Vec<u8>` payload would
+//! strip [`crate::emit::EditKind`]'s required `Copy`-ness and break its
+//! own existing, actively-shared group-descent functions). Scope,
+//! precisely: one part, one paragraph, identified by the same
+//! `(shape_id, paragraph_index)` prefix every run-level entry point in
+//! this module already uses, at any `p:grpSp` nesting depth (unchanged
+//! reach from every mutate-path entry point above these two). Neither
+//! function renumbers a caller's own OTHER already-held run indices --
+//! inserting at index `k` shifts every existing run at or after `k` one
+//! position later; deleting index `k` shifts every existing run after
+//! `k` one position earlier -- a caller juggling several stored indices
+//! into the same paragraph across calls is responsible for accounting
+//! for that shift itself, the same posture this module already takes
+//! wherever an earlier slice's own doc comment states it (e.g.
+//! [`ObjectId`]'s own module doc comment, for a duplicated `cNvPr@id`'s
+//! `:dup` suffix).
+//!
+//! [`set_slide_background_and_reserialize`] is architecturally different
+//! from every entry point above it: it is the first to touch `p:cSld`'s
+//! OWN direct children rather than reaching into `p:spTree` at all.
+//! `p:cSld/p:bg` (ECMA-376 `CT_Background`) is a SIBLING of `p:spTree`
+//! (`CT_CommonSlideData`'s own fixed sequence: `bg?, spTree, custDataLst?,
+//! controls?, extLst?`), not a descendant of it — so this function takes
+//! no `shape_id`/`paragraph_index`/`run_index` at all, addressing the
+//! part as a whole instead. Scope, precisely: [`SlideBackgroundEdit`]
+//! offers exactly two v1 write shapes, `Solid { rgb_hex }` (`p:bgPr/
+//! a:solidFill/a:srgbClr`) and `None` (`p:bgPr/a:noFill`) — never
+//! `a:gradFill`/`a:blipFill`/`a:pattFill`, and never a `p:bgRef`
+//! (style-matrix reference) WRITE path, though an existing `p:bgRef` is a
+//! legal thing this function reads past and replaces (see
+//! [`SlideBackgroundEdit::None`]'s own doc comment for exactly what
+//! "replace" means for that case). Every call replaces `p:bg`'s entire
+//! content wholesale, never a partial edit of whatever fill/`p:bgRef` was
+//! there before — ECMA's own `CT_Background` choice group (`p:bgPr` XOR
+//! `p:bgRef`) makes anything else incoherent. See
+//! [`crate::tree::LiftedPart::bg`]/[`crate::emit::emit_part_with_bg`]'s
+//! own doc comments for how `p:bg` was promoted into this crate's typed
+//! subset and spliced/synthesized at the `p:cSld` level.
 
 use xenon_opc::container::{
     read_inventory, read_member_bytes, read_member_raw_bytes, ContainerError, OpcLimits,
@@ -118,12 +390,19 @@ use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawTree, XmlError};
 
 use crate::emit::{
-    emit_edited_part, emit_part_with_appended_shape, synthesize_new_shape_xml, ColorEdit, EditKind,
-    TextEdit, XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
+    clone_shape_with_new_id, emit_edited_part, emit_part_with_appended_shape, emit_part_with_bg,
+    emit_part_with_deleted_shape, emit_part_with_duplicated_shape, emit_part_with_new_group,
+    emit_part_with_paragraph_op, emit_part_with_reordered_shape, emit_part_with_run_op,
+    emit_part_with_ungrouped_group, shape_or_subtree_contains, synthesize_bg_pr_xml,
+    synthesize_new_paragraph_xml, synthesize_new_run_xml, synthesize_new_shape_xml, ColorEdit,
+    EditKind, FillEdit, FillWrite, LnFillEdit, LnWrite, ParagraphOp, RunOp, TextEdit,
+    XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
 };
 use crate::lift::{lift_part, LiftError};
 use crate::object_id::ObjectId;
-use crate::tree::{Run, RunProps, Shape, ShapeNode, ShapeTree};
+use crate::tree::{
+    FillChoiceKind, Paragraph, PointEmu, Run, RunProps, Shape, ShapeNode, ShapeTree, SizeEmu, Xfrm,
+};
 use xenon_opc::container::PartInventory;
 
 /// Failures from [`set_run_style_and_reserialize`]/
@@ -146,11 +425,25 @@ pub enum EditError {
     /// shape-bearing part), or [`lift_part`] otherwise returned `None`
     /// (e.g. a DM-REQ-19 bag-ceiling breach).
     PartNotShapeBearing { name: String },
-    /// No `p:sp`/`p:cxnSp` anywhere in this part's `p:spTree` — top-level
+    /// No node reachable under the CALLING PRIMITIVE's own target-kind and
+    /// depth rules has this derived id — this variant is shared across
+    /// every locate step in this module, so its exact reach (which
+    /// `ShapeNode` kinds count, and how deep into `p:grpSp` nesting the
+    /// search goes) depends on which entry point raised it; see that
+    /// function's own doc comment for its own stated rule rather than
+    /// re-deriving every one of them here (every entry point in this
+    /// module states its own target-kind/depth scope explicitly under its
+    /// own "Scope, precisely" heading). The ORIGINAL, narrowest reading
+    /// still applies unchanged to every MUTATE-in-place entry point
+    /// ([`set_run_style_and_reserialize`]/[`set_run_color_and_reserialize`]/
+    /// [`set_run_text_and_reserialize`]/[`set_shape_transform_and_reserialize`]):
+    /// no `p:sp`/`p:cxnSp` anywhere in this part's `p:spTree` — top-level
     /// or nested inside any depth of `p:grpSp` — has this derived id
     /// (includes: it exists but is a `p:pic`/`p:grpSp`/`p:graphicFrame`,
-    /// none of which are ever a valid edit target, at any depth — see the
-    /// module doc comment).
+    /// none of which are ever a valid MUTATE target, at any depth — see
+    /// the module doc comment). [`delete_shape_and_reserialize`]/
+    /// [`duplicate_shape_and_reserialize`] each state their own, different
+    /// target-kind/depth rule under their own doc comments.
     ShapeNotFound { shape_id: ObjectId },
     /// The shape was found but has no `p:txBody` at all.
     ShapeHasNoTextBody { shape_id: ObjectId },
@@ -300,6 +593,224 @@ pub enum EditError {
     /// into the output XML — see [`crate::emit::synthesize_new_shape_xml`]'s
     /// own doc comment for where each of the two actually lands).
     InvalidShapeName,
+    /// `text` passed to [`insert_paragraph_and_reserialize`] failed
+    /// [`contains_illegal_xml_char`] — the paragraph-insert-path
+    /// counterpart of [`EditError::InvalidRunText`]/[`EditError::InvalidShapeText`]
+    /// (identical guard, identical XML 1.0 `Char`-production citation; see
+    /// [`EditError::InvalidRunText`]'s own doc comment rather than
+    /// repeating it a third time). Carries `at_index` alongside `shape_id`
+    /// — both echoed straight from the caller's own parameters, the same
+    /// "checked before this identity is even resolved" posture
+    /// [`EditError::InvalidRunText`]'s own doc comment already documents —
+    /// rather than a `paragraph_index`/`run_index` pair: there is no
+    /// paragraph/run identity to report yet, since this whole call is what
+    /// would CREATE one.
+    InvalidParagraphText { shape_id: ObjectId, at_index: u32 },
+    /// `at_index` passed to [`insert_paragraph_and_reserialize`] is outside
+    /// `0..=body.paragraphs.len()` — the splice-insert counterpart of
+    /// [`EditError::ParagraphIndexOutOfRange`], a deliberately SEPARATE
+    /// variant rather than a reuse of that one: `ParagraphIndexOutOfRange`'s
+    /// own established meaning (every existing call site) is "not a valid
+    /// index into the shape's EXISTING paragraphs", `0..len()` — the exact
+    /// range every `get`/`get_mut`-style read/edit call in this module
+    /// already uses. An INSERT's own `at_index` legitimately allows the
+    /// one-PAST-the-end position `len()` itself (append — this variant's
+    /// own doc comment states the splice semantics precisely), a genuinely
+    /// wider valid range that reusing the same variant would blur.
+    ParagraphInsertIndexOutOfRange { shape_id: ObjectId, at_index: u32 },
+    /// [`delete_paragraph_and_reserialize`]'s target shape's `p:txBody` has
+    /// exactly one paragraph left, and `paragraph_index` (already confirmed
+    /// in range — [`EditError::ParagraphIndexOutOfRange`]'s own check runs
+    /// first) names it. ECMA-376's own `CT_TextBody` complex type
+    /// (`a:bodyPr` required, then `a:p` with `minOccurs="1"` — confirmed
+    /// against the schema directly; not itself cited anywhere in this
+    /// repo's own `specs/*.tex` files, confirmed by grep before writing
+    /// this check, the same "flag a general ECMA constraint honestly
+    /// rather than invent a local citation that doesn't exist" posture
+    /// [`crate::tree::Xfrm::set_ext`]'s own doc comment already takes for
+    /// `ST_PositiveCoordinate`) requires AT LEAST one `a:p` child on every
+    /// `p:txBody` — removing the last one would produce a `p:txBody` with
+    /// zero, schema-invalid output no conformant consumer (including this
+    /// engine's own future re-read of the file) could rely on. REL-REQ-5:
+    /// reject a nonsensical value cleanly rather than write malformed XML,
+    /// the same posture every other pre-write guard in this module already
+    /// takes.
+    CannotDeleteLastParagraph { shape_id: ObjectId },
+    /// [`group_shapes_and_reserialize`]'s own `shape_ids` had fewer than 2
+    /// entries — ECMA's own `p:grpSp` is meaningless around fewer than two
+    /// children (a "group" of zero or one shape is not a real grouping
+    /// operation), and this module's own "calling an edit function is
+    /// itself evidence of an intended change" posture
+    /// ([`EditError::NoStyleChangeRequested`]'s own doc comment) applies
+    /// here too: a caller passing fewer than 2 ids gets a named, actionable
+    /// error rather than either a silent no-op or a degenerate one-shape
+    /// group.
+    TooFewGroupTargets { count: usize },
+    /// [`group_shapes_and_reserialize`]'s own `shape_ids` contained the
+    /// same [`ObjectId`] more than once — an ambiguous request (would this
+    /// shape appear once or twice inside the new group's own children?)
+    /// rejected outright rather than silently deduplicated, the same
+    /// "reject a nonsensical value cleanly" REL-REQ-5 posture every other
+    /// validation in this module already takes.
+    DuplicateGroupTarget { shape_id: ObjectId },
+    /// One of [`group_shapes_and_reserialize`]'s own `shape_ids` does not
+    /// resolve to any [`crate::tree::ShapeNode`] among the named part's own
+    /// TOP-LEVEL `p:spTree` children at all — either it does not exist
+    /// anywhere in this part's shape tree, or (same "includes: wrong kind"
+    /// posture [`EditError::ShapeNotFound`]'s own doc comment already
+    /// takes) it does, but only somewhere OTHER than top level — see
+    /// [`EditError::GroupTargetNotTopLevel`] for that second, more
+    /// specific and more common real-world case, checked and reported
+    /// separately since it is actionable in a way "not found at all" is
+    /// not (the caller can simply ungroup the containing group first).
+    GroupTargetNotFound { shape_id: ObjectId },
+    /// One of [`group_shapes_and_reserialize`]'s own `shape_ids` resolves
+    /// to a real [`crate::tree::ShapeNode`] somewhere in the named part's
+    /// shape tree, but not as a direct child of `p:spTree` — it is nested
+    /// inside some (possibly deeply nested) `p:grpSp` already. v1 scope,
+    /// stated plainly (module doc comment): grouping an already-nested
+    /// shape into a SECOND, different group is out of scope for this
+    /// slice — [`ungroup_shapes_and_reserialize`] the shape's own current
+    /// containing group first if this is truly what is wanted.
+    GroupTargetNotTopLevel { shape_id: ObjectId },
+    /// [`ungroup_shapes_and_reserialize`]'s own `group_id` does not resolve
+    /// to a [`crate::tree::ShapeNode::Group`] among the named part's own
+    /// TOP-LEVEL `p:spTree` children — either no node with this id exists
+    /// there at all, or one does but it is some other `ShapeNode` kind (a
+    /// `p:sp`/`p:pic`/`p:cxnSp`/`p:graphicFrame` is never a group, same
+    /// "includes: wrong kind" posture [`EditError::ShapeNotFound`]'s own
+    /// doc comment already takes). See
+    /// [`EditError::UngroupTargetNotTopLevel`] for the separate, more
+    /// specific case where `group_id` resolves to a REAL `p:grpSp`, just
+    /// not at top level.
+    UngroupTargetNotFound { group_id: ObjectId },
+    /// [`ungroup_shapes_and_reserialize`]'s own `group_id` resolves to a
+    /// real `p:grpSp` somewhere in the named part's shape tree, but not as
+    /// a direct child of `p:spTree` — it is nested inside some other
+    /// `p:grpSp` already. v1 scope, stated plainly (module doc comment,
+    /// this crate's own task description's own "reject nested, name it"):
+    /// a nested group cannot be dissolved directly by this slice —
+    /// [`ungroup_shapes_and_reserialize`] the OUTER group first, then this
+    /// one, if a full flatten is truly what is wanted.
+    UngroupTargetNotTopLevel { group_id: ObjectId },
+    /// [`ungroup_shapes_and_reserialize`]'s own target group was found (its
+    /// own [`EditError::UngroupTargetNotFound`]/
+    /// [`EditError::UngroupTargetNotTopLevel`] checks both passed) but its
+    /// own [`crate::tree::GroupShape::grp_sp_pr`] is `None`, or is `Some`
+    /// with [`crate::tree::SpPr::xfrm`] itself `None` — no `a:xfrm` at all
+    /// to invert. Every real, schema-valid `p:grpSp` authors `p:grpSpPr`
+    /// (`CT_GroupShapeNonVisual`'s own required sibling), and in practice
+    /// always gives it a real `a:xfrm` too (a group with no defined
+    /// position/size or child-coordinate space is not a meaningful group
+    /// to have authored), so this is a defensive, REL-REQ-5-motivated guard
+    /// against adversarial/malformed input, the same posture
+    /// [`EditError::ShapeHasNoSpPr`]'s own doc comment already states for
+    /// its own analogous case one level down.
+    UngroupGroupHasNoXfrm { group_id: ObjectId },
+    /// [`ungroup_shapes_and_reserialize`]'s own target group's own
+    /// `a:xfrm` carries a `rot`/`flipH`/`flipV` not at ECMA's own default
+    /// (identity — `rot` normalizing to exactly `0`, `flipH`/`flipV` both
+    /// `false`) — out of v1 scope, stated plainly (this module's own doc
+    /// comment: composing a rotated/flipped group wrapper with its own
+    /// children's transforms while also inverting the child-coordinate
+    /// remap is real, correct behavior a later slice can add, not
+    /// attempted here). Every group [`group_shapes_and_reserialize`]
+    /// itself creates always has identity `rot`/`flipH`/`flipV` (never
+    /// synthesizes a rotated fresh group), so this never fires against
+    /// this crate's own output — only against a real, externally-authored
+    /// group that was additionally rotated/flipped as a whole after
+    /// grouping.
+    UngroupUnsupportedGroupTransform { group_id: ObjectId },
+    /// [`ungroup_shapes_and_reserialize`]'s own target group's own
+    /// child-coordinate remap (`a:ext.cx / a:chExt.cx` vs. `a:ext.cy /
+    /// a:chExt.cy`, computed in the exact fixed-point terms
+    /// `xenon_layout::affine::child_remap_transform` itself would use — see
+    /// this module's own doc comment) is not a UNIFORM, strictly positive
+    /// scale across both axes — either axis' own `a:chExt` component is
+    /// `<= 0` (LR-A6's own degenerate rule: the renderer itself clamps that
+    /// axis' scale to zero, collapsing every child to a single point along
+    /// it — never a position-preserving inversion), or the two axes'
+    /// resolved scale factors are unequal. Out of v1 scope, stated plainly
+    /// (this module's own doc comment): a non-uniform axis scale composed
+    /// with either the group's own or a child's own rotation is a real
+    /// case ECMA's `a:xfrm` model cannot represent exactly without
+    /// introducing shear — rejected outright rather than silently
+    /// approximated. Every group [`group_shapes_and_reserialize`] itself
+    /// creates always has `a:chOff == a:off` and `a:chExt == a:ext`
+    /// exactly (scale exactly 1 on both axes, trivially uniform), so this
+    /// never fires against this crate's own output either.
+    UngroupUnsupportedChildScale { group_id: ObjectId },
+    /// One child of [`ungroup_shapes_and_reserialize`]'s own target group
+    /// has no `a:xfrm` to rewrite at all — for a `p:sp`/`p:cxnSp`/`p:pic`
+    /// child, its own [`crate::tree::Shape::sp_pr`]/
+    /// [`crate::tree::Picture::sp_pr`] is `None`, or is `Some` with
+    /// [`crate::tree::SpPr::xfrm`] itself `None`; for a `p:graphicFrame`
+    /// child, its own [`crate::tree::GraphicFrame::xfrm`] is `None`
+    /// directly (no `p:spPr` wrapper at all — [`crate::tree::GraphicFrame`]'s
+    /// own doc comment); for a nested `p:grpSp` child, the same
+    /// [`EditError::UngroupGroupHasNoXfrm`] condition one level up, applied
+    /// to this child instead of the outer target. A position genuinely
+    /// declared in child-coordinate space cannot be remapped to top-level
+    /// space without a value to remap FROM — a defensive,
+    /// REL-REQ-5-motivated guard against adversarial/malformed input, the
+    /// same posture [`EditError::ShapeHasNoSpPr`]'s own doc comment already
+    /// states.
+    UngroupChildHasNoXfrm {
+        group_id: ObjectId,
+        child_id: ObjectId,
+    },
+    /// [`SlideBackgroundEdit::Solid`]'s own `rgb_hex` failed
+    /// [`parse_rgb_hex`]'s six-hex-digit lexical space (ECMA
+    /// `ST_HexColorRGB`) -- the background-edit counterpart of
+    /// [`EditError::InvalidRunText`]/[`EditError::InvalidExtent`]'s own
+    /// "reject a nonsensical value cleanly, never fabricate a substitute"
+    /// posture (REL-REQ-5). Checked, and reported here as a named error,
+    /// *before* `pptx_bytes` is even opened -- the earliest possible
+    /// "reject before writing anything" point, the same one
+    /// [`EditError::InvalidRunText`]/[`EditError::InvalidShapeExtent`]'s
+    /// own doc comments already establish as this module's standing
+    /// discipline.
+    InvalidBackgroundHex { rgb_hex: String },
+    /// [`ShapeFillEdit::Solid`]'s own `rgb_hex` failed [`parse_rgb_hex`]'s
+    /// six-hex-digit lexical space (ECMA `ST_HexColorRGB`) -- the
+    /// shape-fill counterpart of [`EditError::InvalidBackgroundHex`],
+    /// checked *before* `pptx_bytes` is even opened, same posture.
+    InvalidFillColor { shape_id: ObjectId, rgb_hex: String },
+    /// [`set_shape_fill_and_reserialize`]'s target shape's `p:spPr`
+    /// already carries a fill choice this primitive does not recognize/
+    /// replace in v1 (`a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill`
+    /// -- see [`ShapeFillEdit`]'s own doc comment) -- rejected rather than
+    /// silently overwritten/corrupted (REL-REQ-5), the same posture
+    /// [`EditError::UngroupChildHasNoXfrm`]'s own doc comment already
+    /// states for its own adversarial-input guard.
+    UnsupportedExistingFill {
+        shape_id: ObjectId,
+        kind: FillChoiceKind,
+    },
+    /// [`ShapeLineEdit`] passed to [`set_shape_line_and_reserialize`] had
+    /// both fields `None` -- no actual change requested. Same REL-REQ-5
+    /// "report a real, named condition, not a silent no-op `Ok`" posture
+    /// [`EditError::NoStyleChangeRequested`]/
+    /// [`EditError::NoTransformChangeRequested`] already establish.
+    NoLineChangeRequested { shape_id: ObjectId },
+    /// [`ShapeLineEdit::rgb_hex`] failed [`parse_rgb_hex`] -- the
+    /// line-level counterpart of [`EditError::InvalidFillColor`].
+    InvalidLineColor { shape_id: ObjectId, rgb_hex: String },
+    /// [`ShapeLineEdit::width_emu`] was `Some(w)` with `w < 0` --
+    /// `a:ln@w` is ECMA `ST_LineWidth` (an alias of the 32-bit
+    /// `ST_Coordinate32`), matching [`EditError::InvalidExtent`]'s own
+    /// established "reject negative only, no narrower upper bound"
+    /// precedent -- see that variant's own doc comment for the full
+    /// reasoning, which applies here unchanged.
+    InvalidLineWidth { shape_id: ObjectId, width_emu: i64 },
+    /// [`set_shape_line_and_reserialize`]'s target shape already has an
+    /// `a:ln` whose own nested fill choice is not `a:noFill`/
+    /// `a:solidFill` -- the line-level counterpart of
+    /// [`EditError::UnsupportedExistingFill`], one schema level deeper.
+    UnsupportedExistingLineFill {
+        shape_id: ObjectId,
+        kind: FillChoiceKind,
+    },
     /// [`crate::emit::emit_edited_part`] returned `None` against the same
     /// identity [`locate_run_props_mut`]/`set_shape_transform_and_reserialize`'s
     /// own shape lookup just successfully mutated — a detected internal
@@ -415,6 +926,117 @@ impl core::fmt::Display for EditError {
                 "add_shape: spec.name contains an illegal XML C0 control character (only \
                  tab/LF/CR are legal among U+0000..U+001F)"
             ),
+            EditError::InvalidParagraphText { shape_id, at_index } => write!(
+                f,
+                "shape {}: insert_paragraph at_index {at_index}: text contains an illegal XML \
+                 C0 control character (only tab/LF/CR are legal among U+0000..U+001F)",
+                shape_id.to_hex()
+            ),
+            EditError::ParagraphInsertIndexOutOfRange { shape_id, at_index } => write!(
+                f,
+                "shape {}: at_index {at_index} out of range for paragraph insertion (valid \
+                 range is 0..=len())",
+                shape_id.to_hex()
+            ),
+            EditError::CannotDeleteLastParagraph { shape_id } => write!(
+                f,
+                "shape {}: cannot delete its only remaining paragraph -- ECMA-376 CT_TextBody \
+                 requires a:p minOccurs=1",
+                shape_id.to_hex()
+            ),
+            EditError::TooFewGroupTargets { count } => write!(
+                f,
+                "group: {count} shape id(s) given -- at least 2 are required to form a group"
+            ),
+            EditError::DuplicateGroupTarget { shape_id } => write!(
+                f,
+                "group: shape id {} was given more than once",
+                shape_id.to_hex()
+            ),
+            EditError::GroupTargetNotFound { shape_id } => {
+                write!(f, "group: no top-level shape with id {}", shape_id.to_hex())
+            }
+            EditError::GroupTargetNotTopLevel { shape_id } => write!(
+                f,
+                "group: shape {} exists but is already nested inside another group",
+                shape_id.to_hex()
+            ),
+            EditError::UngroupTargetNotFound { group_id } => write!(
+                f,
+                "ungroup: no top-level group with id {}",
+                group_id.to_hex()
+            ),
+            EditError::UngroupTargetNotTopLevel { group_id } => write!(
+                f,
+                "ungroup: group {} exists but is nested inside another group",
+                group_id.to_hex()
+            ),
+            EditError::UngroupGroupHasNoXfrm { group_id } => write!(
+                f,
+                "ungroup: group {} has no p:grpSpPr/a:xfrm to invert",
+                group_id.to_hex()
+            ),
+            EditError::UngroupUnsupportedGroupTransform { group_id } => write!(
+                f,
+                "ungroup: group {}'s own rot/flipH/flipV is not the ECMA default -- unsupported \
+                 in v1",
+                group_id.to_hex()
+            ),
+            EditError::UngroupUnsupportedChildScale { group_id } => write!(
+                f,
+                "ungroup: group {}'s own child-coordinate remap is not a uniform positive scale \
+                 -- unsupported in v1",
+                group_id.to_hex()
+            ),
+            EditError::UngroupChildHasNoXfrm { group_id, child_id } => write!(
+                f,
+                "ungroup: group {}'s child {} has no a:xfrm to rewrite",
+                group_id.to_hex(),
+                child_id.to_hex()
+            ),
+            EditError::InvalidBackgroundHex { rgb_hex } => write!(
+                f,
+                "set_slide_background: rgb_hex {rgb_hex:?} invalid -- must be exactly six ASCII \
+                 hex digits (ECMA ST_HexColorRGB), no '#' prefix"
+            ),
+            EditError::InvalidFillColor { shape_id, rgb_hex } => write!(
+                f,
+                "shape {}: rgb_hex {rgb_hex:?} invalid -- must be exactly six ASCII hex digits \
+                 (ECMA ST_HexColorRGB), no '#' prefix",
+                shape_id.to_hex()
+            ),
+            EditError::UnsupportedExistingFill { shape_id, kind } => write!(
+                f,
+                "shape {}: p:spPr already has a fill choice ({kind:?}) this primitive does not \
+                 recognize/replace in v1 -- only a:noFill/a:solidFill are supported",
+                shape_id.to_hex()
+            ),
+            EditError::NoLineChangeRequested { shape_id } => write!(
+                f,
+                "shape {}: ShapeLineEdit had no fields set -- nothing to do",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidLineColor { shape_id, rgb_hex } => write!(
+                f,
+                "shape {}: rgb_hex {rgb_hex:?} invalid -- must be exactly six ASCII hex digits \
+                 (ECMA ST_HexColorRGB), no '#' prefix",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidLineWidth {
+                shape_id,
+                width_emu,
+            } => write!(
+                f,
+                "shape {}: line width {width_emu} invalid -- a:ln@w is ECMA ST_LineWidth, must \
+                 be >= 0",
+                shape_id.to_hex()
+            ),
+            EditError::UnsupportedExistingLineFill { shape_id, kind } => write!(
+                f,
+                "shape {}: a:ln already has a nested fill choice ({kind:?}) this primitive does \
+                 not recognize/replace in v1 -- only a:noFill/a:solidFill are supported",
+                shape_id.to_hex()
+            ),
             EditError::Internal { detail } => write!(f, "E_INTERNAL: {detail}"),
             EditError::Write(e) => write!(f, "{e}"),
         }
@@ -468,6 +1090,38 @@ fn find_shape_mut(shapes: &mut [ShapeNode], shape_id: ObjectId) -> Option<&mut S
             }
             ShapeNode::Group(group) => {
                 if let Some(found) = find_shape_mut(&mut group.children, shape_id) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Recursive shape lookup, the read-only counterpart of [`find_shape_mut`]
+/// — identical traversal (see that function's own doc comment), needed by
+/// [`insert_paragraph_and_reserialize`]/[`delete_paragraph_and_reserialize`],
+/// neither of which mutates any EXISTING model field the way every earlier
+/// entry point in this module does: the paragraph
+/// [`insert_paragraph_and_reserialize`] splices in is genuinely fresh
+/// bytes with no corresponding model struct at all (the module doc
+/// comment's own "straddles both families" paragraph — the same shape
+/// [`crate::emit::synthesize_new_shape_xml`] already established for a
+/// freshly-created SHAPE, one level up), and
+/// [`delete_paragraph_and_reserialize`] simply omits an existing
+/// paragraph's own [`crate::emit::RawTypedChild`] at emit time rather than
+/// mutating any field of it — so both only ever need to READ `shape.body`'s
+/// structure (its paragraph count, to range-check `at_index`/
+/// `paragraph_index`), never a `&mut Shape`.
+fn find_shape(shapes: &[ShapeNode], shape_id: ObjectId) -> Option<&Shape> {
+    for node in shapes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id => {
+                return Some(s);
+            }
+            ShapeNode::Group(group) => {
+                if let Some(found) = find_shape(&group.children, shape_id) {
                     return Some(found);
                 }
             }
@@ -1455,4 +2109,2122 @@ pub fn add_shape_and_reserialize(
     )?;
 
     Ok((final_bytes, ObjectId::derive_shape(part_name, minted_id)))
+}
+
+// ----------------------------------------------------- paragraph-lifecycle path
+
+/// **Paragraph-lifecycle CREATE primitive** — see this module's own doc
+/// comment for the full "straddles both families" scope/limits statement.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same pipeline every other entry point in this
+/// module uses), locates the target shape via [`find_shape`] (read-only —
+/// this function never mutates an existing model field, module doc
+/// comment), confirms it has a `p:txBody`
+/// ([`EditError::ShapeHasNoTextBody`] otherwise), validates `at_index`
+/// against `0..=body.paragraphs.len()`
+/// ([`EditError::ParagraphInsertIndexOutOfRange`] otherwise), hand-
+/// synthesizes a brand-new `<a:p>` from `text`
+/// ([`crate::emit::synthesize_new_paragraph_xml`] — genuinely new bytes
+/// with no prior source span to slice, the same shape
+/// [`add_shape_and_reserialize`]'s own new `<p:sp>` already has), and
+/// splices it into the target `p:txBody` at `at_index`
+/// ([`crate::emit::emit_part_with_paragraph_op`], `0..=len()` splice
+/// semantics — `at_index == body.paragraphs.len()` appends as the new
+/// last paragraph). The whole package is reassembled exactly the same way
+/// every other entry point in this module does
+/// ([`reassemble_with_edited_part`]).
+///
+/// `text` is checked against [`contains_illegal_xml_char`]
+/// ([`EditError::InvalidParagraphText`]) *before* `pptx_bytes` is even
+/// opened — the same earliest-possible "reject before writing anything"
+/// point [`set_run_text_and_reserialize`]'s own doc comment already
+/// establishes as this module's standing discipline. Every other
+/// identity-resolution failure (`part_name`/`shape_id`/`at_index`) is
+/// still checked and reported before the returned bytes are produced: the
+/// function only ever returns a freshly re-serialized whole package on
+/// `Ok`, never a partial write on the bytes a caller actually receives.
+/// Setting `text` to the empty string is accepted, not rejected — a
+/// paragraph legitimately holding a run with `""` text is modeled as
+/// valid ([`crate::tree::Run::text`]'s own doc comment), so this is a
+/// real, supported call, not a special case.
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name` itself (unchanged meaning from every
+/// other entry point in this module); [`EditError::InvalidParagraphText`]
+/// for an illegal `text`; [`EditError::ShapeNotFound`] when `shape_id`
+/// does not resolve anywhere in the part's shape tree, at any `p:grpSp`
+/// nesting depth; [`EditError::ShapeHasNoTextBody`] when the found shape
+/// has no `p:txBody` at all (out of scope for v1 — module doc comment);
+/// [`EditError::ParagraphInsertIndexOutOfRange`] when `at_index` is
+/// outside `0..=body.paragraphs.len()`.
+pub fn insert_paragraph_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    at_index: u32,
+    text: String,
+) -> Result<Vec<u8>, EditError> {
+    if contains_illegal_xml_char(&text) {
+        return Err(EditError::InvalidParagraphText { shape_id, at_index });
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let shape =
+        find_shape(&lifted.tree.shapes, shape_id).ok_or(EditError::ShapeNotFound { shape_id })?;
+    let body = shape
+        .body
+        .as_ref()
+        .ok_or(EditError::ShapeHasNoTextBody { shape_id })?;
+    if at_index as usize > body.paragraphs.len() {
+        return Err(EditError::ParagraphInsertIndexOutOfRange { shape_id, at_index });
+    }
+
+    let new_paragraph_bytes = synthesize_new_paragraph_xml(&text);
+
+    let new_part_bytes = emit_part_with_paragraph_op(
+        &tree,
+        &lifted,
+        shape_id,
+        ParagraphOp::Insert {
+            at_index,
+            new_paragraph_bytes: &new_paragraph_bytes,
+        },
+    )
+    .ok_or_else(|| EditError::Internal {
+        detail: format!(
+            "{part_name}: shape identity resolved during validation but not during re-emit"
+        ),
+    })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+/// **Paragraph-lifecycle DELETE primitive** — see this module's own doc
+/// comment for the full scope/limits statement.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part, locates the target shape via [`find_shape`] (read-only
+/// — this function never mutates an existing model field either;
+/// deletion happens entirely at emit time by omission, module doc
+/// comment), confirms it has a `p:txBody`
+/// ([`EditError::ShapeHasNoTextBody`] otherwise), validates
+/// `paragraph_index` against `0..body.paragraphs.len()`
+/// ([`EditError::ParagraphIndexOutOfRange`] otherwise), refuses to remove
+/// a shape's own LAST remaining paragraph
+/// ([`EditError::CannotDeleteLastParagraph`] — see that variant's own doc
+/// comment for the ECMA-376 `CT_TextBody` `a:p minOccurs="1"` reasoning),
+/// and re-emits the whole part via
+/// [`crate::emit::emit_part_with_paragraph_op`] with the target
+/// paragraph's own [`crate::emit::RawTypedChild`] simply never pushed
+/// (module doc comment: `emit_children`'s own documented anchor-
+/// projection rule handles the rest). The whole package is reassembled
+/// exactly the same way every other entry point in this module does
+/// ([`reassemble_with_edited_part`]).
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name` itself; [`EditError::ShapeNotFound`]
+/// when `shape_id` does not resolve anywhere in the part's shape tree, at
+/// any `p:grpSp` nesting depth; [`EditError::ShapeHasNoTextBody`] when the
+/// found shape has no `p:txBody` at all;
+/// [`EditError::ParagraphIndexOutOfRange`] when `paragraph_index` is
+/// outside `0..body.paragraphs.len()`;
+/// [`EditError::CannotDeleteLastParagraph`] when `body.paragraphs.len() ==
+/// 1` (checked only once `paragraph_index` is already confirmed to name
+/// that one remaining paragraph).
+pub fn delete_paragraph_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+) -> Result<Vec<u8>, EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let shape =
+        find_shape(&lifted.tree.shapes, shape_id).ok_or(EditError::ShapeNotFound { shape_id })?;
+    let body = shape
+        .body
+        .as_ref()
+        .ok_or(EditError::ShapeHasNoTextBody { shape_id })?;
+    if paragraph_index as usize >= body.paragraphs.len() {
+        return Err(EditError::ParagraphIndexOutOfRange {
+            shape_id,
+            paragraph_index,
+        });
+    }
+    if body.paragraphs.len() == 1 {
+        return Err(EditError::CannotDeleteLastParagraph { shape_id });
+    }
+
+    let new_part_bytes = emit_part_with_paragraph_op(
+        &tree,
+        &lifted,
+        shape_id,
+        ParagraphOp::Delete { paragraph_index },
+    )
+    .ok_or_else(|| EditError::Internal {
+        detail: format!(
+            "{part_name}: shape identity resolved during validation but not during re-emit"
+        ),
+    })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+// ---------------------------------------------------------- z-order edit path
+
+/// Which of one shape's four relative z-order moves
+/// [`reorder_shape_z_order_and_reserialize`] performs. ECMA-376 gives
+/// z-order no dedicated attribute at all: it is document order within
+/// whichever `p:spTree`/`p:grpSp` element directly parents the shape —
+/// confirmed against this engine's own render pipeline before writing
+/// this type, not assumed: `xenon_layout::scene::resolve_scene`'s own
+/// `walk` flattens `ShapeTree::shapes`/`GroupShape::children` in plain
+/// array order with no re-sorting step, `xenon_layout::scene::ResolvedScene::shapes`'s
+/// own doc comment states the consequence plainly ("every resolved
+/// shape, in z-order (document order after flattening)"), and
+/// `xenon_raster::render`'s own paint loop
+/// (`render_scene_png_core`'s `for node in paint_order(&scene)`) paints
+/// that exact sequence in order — so a LATER sibling paints OVER an
+/// EARLIER one, the "later paints on top" rule this whole primitive
+/// relies on. All four variants are relative moves against the shape's
+/// own CURRENT position among its own immediate siblings only — there is
+/// no "move to absolute index N" or "move directly above/below shape X"
+/// primitive here, matching every real authoring tool's own "send
+/// backward / bring forward / send to back / bring to front" menu
+/// exactly (never a numeric z-index the user types in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZOrderMove {
+    /// Swap with the next LATER sibling (paints one step closer to the
+    /// top). A documented no-op, not an error, when the shape is already
+    /// its parent's LAST child.
+    Forward,
+    /// Swap with the next EARLIER sibling (paints one step closer to the
+    /// bottom). A documented no-op, not an error, when the shape is
+    /// already its parent's FIRST child.
+    Backward,
+    /// Move to the very END of its own parent's children — paints on top
+    /// of every sibling in that same list. A no-op when already there.
+    ToFront,
+    /// Move to the very START of its own parent's children — paints
+    /// underneath every sibling in that same list. A no-op when already
+    /// there.
+    ToBack,
+}
+
+/// Recursively locates `shape_id` among `shapes` (searching nested
+/// [`ShapeNode::Group`] children at any depth — the same "ids unique
+/// within a lifted part" guarantee [`find_shape_mut`]'s own doc comment
+/// already cites, so there is never more than one node this could match)
+/// and moves it within its own immediate parent's sibling list per
+/// `direction` — **never** into a different list: a shape found nested
+/// `k` levels deep only ever reorders among that ONE `p:grpSp`'s own
+/// `children`, the "scoped to whichever list the target's own immediate
+/// parent is" v1 boundary
+/// [`reorder_shape_z_order_and_reserialize`]'s own doc comment states.
+///
+/// Deliberately generic over every [`ShapeNode`] variant (`Shape`/
+/// `Connector`/`Picture`/`Group`/`GraphicFrame` alike, via
+/// [`ShapeNode::id`]'s own already-generic match) — see
+/// [`reorder_shape_z_order_and_reserialize`]'s own doc comment for why
+/// that is a deliberately broader scope than every mutate-path entry
+/// point above it in this module, not an oversight.
+///
+/// Returns `true` once `shape_id` is found and processed anywhere in
+/// `shapes` (even when `direction` turned out to be a boundary no-op —
+/// "found" and "actually moved" are different questions, see
+/// [`apply_z_order_move`]'s own doc comment); `false` when no
+/// [`ShapeNode`] anywhere in `shapes`, at any depth, carries this id.
+fn reorder_shape_in_place(
+    shapes: &mut [ShapeNode],
+    shape_id: ObjectId,
+    direction: ZOrderMove,
+) -> bool {
+    if let Some(idx) = shapes.iter().position(|n| n.id() == shape_id) {
+        apply_z_order_move(shapes, idx, direction);
+        return true;
+    }
+    for node in shapes.iter_mut() {
+        if let ShapeNode::Group(group) = node {
+            if reorder_shape_in_place(&mut group.children, shape_id, direction) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Moves the child at `idx` within `shapes` per `direction`, in place.
+/// `idx` must be a valid index into `shapes` — every call site just
+/// found it via `position`.
+///
+/// [`ZOrderMove::Forward`]/[`ZOrderMove::Backward`] swap `idx` with its
+/// immediate array neighbor, guarded so a boundary position (already
+/// last/first) is silently skipped rather than swapping out of bounds
+/// (`[T]::swap` panics on an out-of-range index; there is no clamping
+/// variant) — the concrete mechanism behind
+/// [`reorder_shape_z_order_and_reserialize`]'s own documented "a no-op,
+/// not an error" contract for those two variants.
+///
+/// [`ZOrderMove::ToFront`]/[`ZOrderMove::ToBack`] rotate the sub-slice
+/// from `idx` to the relevant end by one: `shapes[idx..].rotate_left(1)`
+/// moves the element at `idx` to the very end of `shapes` while shifting
+/// every later sibling one step earlier, preserving their own relative
+/// order — exactly "bring to front" (last = paints on top,
+/// [`ZOrderMove`]'s own doc comment); `shapes[..=idx].rotate_right(1)` is
+/// its mirror for "send to back". Both are already safe, allocation-free
+/// no-ops when `idx` is already at the relevant end (`[T]::rotate_left`/
+/// `rotate_right` never panic for a shift amount within the slice's own
+/// length, which a 1-element sub-slice always satisfies), so neither arm
+/// needs its own explicit boundary guard the way `Forward`/`Backward` do.
+fn apply_z_order_move(shapes: &mut [ShapeNode], idx: usize, direction: ZOrderMove) {
+    match direction {
+        ZOrderMove::Forward => {
+            if idx + 1 < shapes.len() {
+                shapes.swap(idx, idx + 1);
+            }
+        }
+        ZOrderMove::Backward => {
+            if idx > 0 {
+                shapes.swap(idx, idx - 1);
+            }
+        }
+        ZOrderMove::ToFront => shapes[idx..].rotate_left(1),
+        ZOrderMove::ToBack => shapes[..=idx].rotate_right(1),
+    }
+}
+
+/// **First-slice z-order primitive** — this module's fifth entry point
+/// (as of this slice); see the module doc comment's own paragraph for
+/// this function for the fuller "changes order, never content" framing.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same pipeline every other entry point in this
+/// module uses), then calls [`reorder_shape_in_place`] against the
+/// lifted part's own top-level `shapes` list — recursing into nested
+/// [`ShapeNode::Group`] children exactly as far as needed to find
+/// `shape_id`, at any depth, and reordering it within whichever list
+/// (top-level `p:spTree`, or one specific `p:grpSp`'s own `children`) is
+/// its own immediate parent, per `direction`.
+/// [`EditError::ShapeNotFound`] when no [`ShapeNode`] anywhere in the
+/// part's shape tree carries this id. Re-emits the whole part via
+/// [`emit_part_with_reordered_shape`] (every child's own bytes reused
+/// 100% verbatim — a reorder never touches a single byte belonging to
+/// any shape's own content, only which array position each one's
+/// already-existing span gets concatenated at) and reassembles the whole
+/// package exactly the same way every other entry point in this module
+/// does ([`reassemble_with_edited_part`]).
+///
+/// # Scope, precisely (v1 boundary — stated plainly, matching every other
+/// module in this crate's own "narrower than the full addressable
+/// surface" posture)
+///
+/// - **Never crosses a group boundary.** All four [`ZOrderMove`]
+///   variants are scoped to whichever single list (top-level `p:spTree`,
+///   or one `p:grpSp`'s own `children`) the target shape's own immediate
+///   parent already is — [`ZOrderMove::ToFront`] on a shape nested inside
+///   a group moves it to the end of THAT GROUP's own children, never out
+///   of the group and on top of the whole slide. A caller wanting to
+///   move a shape INTO or OUT OF a group (a structural re-parenting, not
+///   a same-list reorder) has no primitive for that yet in this crate.
+/// - **No absolute-position or relative-to-another-shape move.** Only
+///   the four ECMA-authoring-tool-equivalent relative moves
+///   ([`ZOrderMove`]'s own doc comment) — never "move to index N" or
+///   "move directly above/below shape X".
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name` itself (unchanged meaning from every
+/// other entry point in this module); [`EditError::ShapeNotFound`] when
+/// `shape_id` does not resolve anywhere in the part's shape tree, at any
+/// depth. Forward/Backward at an already-last/first position (and
+/// ToFront/ToBack when already there) are documented NO-OPS, not
+/// errors — this function still returns `Ok` with a freshly
+/// re-serialized (content-identical) part in that case, the same
+/// "identity resolved, nothing rejected" posture every successful call
+/// carries.
+pub fn reorder_shape_z_order_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    direction: ZOrderMove,
+) -> Result<Vec<u8>, EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let mut lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    if !reorder_shape_in_place(&mut lifted.tree.shapes, shape_id, direction) {
+        return Err(EditError::ShapeNotFound { shape_id });
+    }
+
+    let new_part_bytes =
+        emit_part_with_reordered_shape(&tree, &lifted, shape_id).ok_or_else(|| {
+            EditError::Internal {
+                detail: format!(
+                    "{part_name}: shape identity resolved during mutation but not during re-emit"
+                ),
+            }
+        })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+// -------------------------------------------------------- background edit path
+
+/// ECMA `ST_HexColorRGB`'s own lexical space -- exactly six ASCII hex
+/// digits (`[0-9A-Fa-f]{6}`), no `#` prefix (unlike CSS) -- the same
+/// canonical shape [`crate::tree::RunProps::set_solid_fill_rgb`]'s own
+/// `{r:02X}{g:02X}{b:02X}` formatting already commits every `a:srgbClr@val`
+/// this crate ever WRITES to. Case-insensitive on input (`"ff0000"` and
+/// `"FF0000"` both accepted), always normalized to uppercase for output --
+/// matching that same existing convention exactly, so a caller mixing this
+/// primitive with [`set_run_color_and_reserialize`]/
+/// [`set_run_style_and_reserialize`] sees one consistent hex spelling
+/// across every color this crate ever emits, never two different
+/// conventions for what is, underneath, the exact same `a:srgbClr@val`
+/// ECMA construct at two different tree levels. `None` when `s` is not
+/// exactly six hex digits (no `#` prefix, no 3-digit CSS shorthand, no
+/// 8-digit alpha form).
+fn parse_rgb_hex(s: &str) -> Option<String> {
+    if s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(s.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// One slide's background-fill edit request for
+/// [`set_slide_background_and_reserialize`] -- mirrors the shape-fill
+/// cluster's own `Solid { rgb_hex: String }` / `None` shape (checked
+/// against this module for a landed `ShapeFillEdit`-shaped type before
+/// designing this one; none existed yet as of this slice, so this is this
+/// crate's own FIRST fill-edit-shaped type -- a future `ShapeFillEdit`
+/// should converge on the identical `rgb_hex` validation rule this type
+/// already commits to, [`parse_rgb_hex`]'s own doc comment).
+///
+/// Deliberately a plain two-variant enum, not an all-`Option` struct like
+/// [`RunStyleEdit`]/[`ShapeTransformEdit`] -- there is no partial
+/// background edit to combine ("set the color AND clear the fill" is
+/// incoherent for a single ECMA `EG_FillProperties` choice slot), so
+/// unlike those two types there is no all-`None`/`is_empty` state and no
+/// matching [`EditError`] variant for "nothing was requested" -- the same
+/// "calling this function at all is itself the requested change, never a
+/// possible no-op" posture [`NewShapeSpec`]'s own doc comment already
+/// states for a CREATE call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlideBackgroundEdit {
+    /// `p:bgPr/a:solidFill/a:srgbClr@val` -- a flat RGB fill, ECMA
+    /// `CT_SolidColorFillProperties` wrapping `CT_SRgbColor`. `rgb_hex`
+    /// must be exactly six hex digits ([`parse_rgb_hex`]); anything else
+    /// fails the whole call with [`EditError::InvalidBackgroundHex`],
+    /// checked before `pptx_bytes` is even opened.
+    Solid {
+        /// Six-hex-digit RGB, case-insensitive on input (see
+        /// [`parse_rgb_hex`]'s own doc comment for the exact accepted
+        /// lexical space and its output normalization).
+        rgb_hex: String,
+    },
+    /// `p:bgPr/a:noFill` -- ECMA `CT_NoFillProperties`, an explicit,
+    /// empty "no direct fill on this level" state. **Not** the same thing
+    /// as deleting `p:bg` outright: this primitive never removes `p:bg`,
+    /// only ever replaces or inserts its content, so a slide that never
+    /// had a `p:bg` at all and one whose `p:bg/p:bgPr` is explicitly
+    /// `a:noFill` are two different authored states, both legal -- this
+    /// variant only ever produces the second (a caller wanting "no
+    /// explicit override at all, fall back to the layout/master chain"
+    /// has no primitive for REMOVING `p:bg` entirely yet in this crate).
+    ///
+    /// Also the v1 answer for "remove an existing `p:bgRef`": ECMA's own
+    /// `CT_Background` choice group permits exactly one of `p:bgPr`/
+    /// `p:bgRef`, so there is no way to "clear" a style-matrix reference
+    /// other than replacing it with a `p:bgPr` -- `None` is the one v1
+    /// write shape that does not also assert a color, so it is what this
+    /// crate offers for that case; see
+    /// [`set_slide_background_and_reserialize`]'s own doc comment for the
+    /// exact "a pre-existing `p:bgRef` is silently replaced" statement.
+    None,
+}
+
+/// **First-slice proof-of-primitive** -- see this module's own doc
+/// comment for the general "mutate a value, then re-save" posture every
+/// entry point in this module shares. The first entry point in this
+/// module to touch `p:cSld`'s OWN direct children rather than reaching
+/// into `p:spTree` -- every prior entry point in this module (run-level
+/// or shape-level, including [`add_shape_and_reserialize`]'s own
+/// brand-new element) addresses something inside the slide's shape tree;
+/// `p:cSld/p:bg` (ECMA `CT_Background`) is a SIBLING of `p:spTree`, not a
+/// descendant of it (`CT_CommonSlideData`'s own fixed sequence: `bg?,
+/// spTree, custDataLst?, controls?, extLst?`) -- so this function takes
+/// no `shape_id` at all, the first entry point in this module for which
+/// that is true.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same [`read_inventory`]/[`read_member_bytes`]/
+/// [`RawTree::parse`]/[`lift_part`] pipeline every other entry point in
+/// this module already uses), and either REPLACES an already-existing
+/// `p:bg`'s entire content ([`crate::tree::LiftedPart::bg`] is `Some`) or
+/// INSERTS a freshly-synthesized `p:bg` as `p:cSld`'s new first child
+/// ([`crate::tree::LiftedPart::bg`] is `None`) -- see
+/// [`crate::emit::emit_part_with_bg`]'s own doc comment for the exact
+/// splice mechanics of both cases. `fill` is rendered to `p:bgPr`'s own
+/// bytes by [`crate::emit::synthesize_bg_pr_xml`] before either case
+/// runs -- the SAME bytes feed both the replace and the insert path, so
+/// there is exactly one place that decides what a `Solid`/`None` edit
+/// actually writes.
+///
+/// **A pre-existing `p:bgRef` is silently replaced, not merged or
+/// preserved** -- see [`SlideBackgroundEdit::None`]'s own doc comment for
+/// why: ECMA's own `CT_Background` choice group (`p:bgPr` XOR `p:bgRef`)
+/// makes "keep the theme reference AND also set a direct color"
+/// incoherent, so every call through this function, on a slide that had
+/// a `p:bgRef`, unconditionally removes it in favor of a freshly-written
+/// `p:bgPr` -- stated plainly here since it is a real, semantics-changing
+/// side effect of an otherwise ordinary-looking color/no-fill edit, not
+/// merely an implementation detail.
+///
+/// Unlike every shape/run-level entry point in this module, this path is
+/// **infallible past its own up-front validation**: `p:bg`'s presence and
+/// identity are already fully known from `lifted.bg` at lift time (see
+/// [`crate::emit::emit_part_with_bg`]'s own doc comment) -- there is no
+/// recursive-descent target to re-resolve at emit time and possibly fail
+/// to re-find, so this function has no [`EditError::Internal`] case at
+/// all, unlike [`set_run_style_and_reserialize`]/
+/// [`set_shape_transform_and_reserialize`]/
+/// [`reorder_shape_z_order_and_reserialize`].
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name` itself (unchanged meaning from every
+/// other entry point in this module); [`EditError::InvalidBackgroundHex`]
+/// when `fill` is [`SlideBackgroundEdit::Solid`] with an `rgb_hex` that
+/// is not exactly six hex digits, checked *before* `pptx_bytes` is even
+/// opened -- the same earliest-possible "reject before writing anything"
+/// point [`add_shape_and_reserialize`]'s own pre-flight checks already
+/// establish. There is no `ShapeNotFound`-shaped error here at all --
+/// this function addresses no shape, so that whole class of failure
+/// cannot occur (the same reasoning [`add_shape_and_reserialize`]'s own
+/// doc comment already gives for its own, differently-shaped, absence of
+/// that error).
+pub fn set_slide_background_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    fill: SlideBackgroundEdit,
+) -> Result<Vec<u8>, EditError> {
+    let rgb_hex = match &fill {
+        SlideBackgroundEdit::Solid { rgb_hex } => match parse_rgb_hex(rgb_hex) {
+            Some(normalized) => Some(normalized),
+            None => {
+                return Err(EditError::InvalidBackgroundHex {
+                    rgb_hex: rgb_hex.clone(),
+                });
+            }
+        },
+        SlideBackgroundEdit::None => None,
+    };
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let bg_pr_bytes = synthesize_bg_pr_xml(rgb_hex.as_deref());
+    let new_part_bytes = emit_part_with_bg(&tree, &lifted, bg_pr_bytes);
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+// -------------------------------------------------------- group/ungroup path
+
+/// Q16.16 fixed-point "1.0" — numerically identical to
+/// `xenon_layout::affine::FX_ONE` (`65536`), duplicated here rather than
+/// imported: this crate sits BELOW `xenon-layout` in this workspace's own
+/// locked crate layering (SPEC-02: `opc <- model <- layout <- raster`, no
+/// back edges — CLAUDE.md's own iron rule; this crate's own `Cargo.toml`
+/// has no `xenon-layout` dependency at all, and adding one would invert
+/// the layering [`ungroup_shapes_and_reserialize`] otherwise composes
+/// correctly with). [`round_emu_local`]'s own doc comment carries the
+/// matching duplication of App K B.46's rounding rule this constant is
+/// used with.
+const FX_ONE: i64 = 1 << 16;
+
+/// Full circle in 60000ths of a degree (`360 * 60000`) — the same constant
+/// `xenon_layout::affine::normalize_rot_60k` uses to normalize `@rot`
+/// (necessarily duplicated, [`FX_ONE`]'s own doc comment); this module
+/// only ever needs it for one check
+/// ([`ungroup_shapes_and_reserialize`]'s own "is this group's own rotation
+/// the ECMA identity" gate), not the full sin/cos table that function's
+/// own module builds on top of it.
+const FULL_CIRCLE_60K_LOCAL: i64 = 21_600_000;
+
+/// App K B.46's half-away-from-zero rounding rule — byte-for-byte the same
+/// algorithm as `xenon_layout::math::round_emu` (that function's own doc
+/// comment carries the full citation, including the documented
+/// negative-branch deviation from the appendix's own literal pseudocode
+/// this implementation also follows). Necessarily duplicated here rather
+/// than imported — see [`FX_ONE`]'s own doc comment for why — so
+/// [`group_shapes_and_reserialize`]/[`ungroup_shapes_and_reserialize`]'s
+/// own child-coordinate-remap arithmetic agrees, value for value, with
+/// `xenon_layout::affine::child_remap_transform` — the exact formula the
+/// RENDERER composes group+child transforms with — rather than merely
+/// being mathematically equivalent to it. This crate's own test suite
+/// cross-checks this function against `xenon-layout`'s own published
+/// worked values (the best available substitute for sharing the one
+/// implementation directly).
+///
+/// # Panics
+///
+/// Same documented boundary as the original: panics if the rounded result
+/// does not fit in `i64` — not reachable from real EMU-range geometry
+/// (SPEC-14's ceilings), an internal invariant rather than a user-facing
+/// failure mode. Matched exactly, deliberately, not softened into a
+/// saturating/silent fallback: diverging from the original's own documented
+/// behavior here would make this duplicate NOT byte-for-byte the same
+/// algorithm, defeating the one reason it exists.
+fn round_emu_local(num: i128, den: i128) -> i64 {
+    debug_assert!(den > 0);
+    let (q, r) = (num.div_euclid(den), num.rem_euclid(den));
+    let bump: i128 = if num >= 0 {
+        i128::from(r * 2 >= den)
+    } else {
+        i128::from(r * 2 > den)
+    };
+    i64::try_from(q + bump).unwrap_or_else(|_| {
+        panic!("EMU overflow in round_emu_local({num}, {den}): ceilings should prevent this")
+    })
+}
+
+/// The group child-to-parent coordinate remap's own linear (per-axis
+/// scale) component — byte-for-byte the same computation as
+/// `xenon_layout::affine`'s own private `axis_scale_fx` (necessarily
+/// duplicated, [`FX_ONE`]'s own doc comment). `None` when `domain_ext`
+/// (the `a:chExt` component being divided by) is `<= 0` — LR-A6's own
+/// degenerate rule, the renderer's own scale-to-zero-with-diagnostic
+/// clamp — [`ungroup_shapes_and_reserialize`] treats this as a named,
+/// unsupported case ([`EditError::UngroupUnsupportedChildScale`]) rather
+/// than silently inverting through a zero scale.
+fn axis_scale_fx_local(range_ext: i64, domain_ext: i64) -> Option<i64> {
+    if domain_ext <= 0 {
+        None
+    } else {
+        Some(round_emu_local(
+            i128::from(range_ext) * i128::from(FX_ONE),
+            i128::from(domain_ext),
+        ))
+    }
+}
+
+/// Apply one already-resolved Q16.16 axis scale to one EMU value —
+/// byte-for-byte the same computation as `xenon_layout::affine`'s own
+/// private `fx_apply_1d` (necessarily duplicated, [`FX_ONE`]'s own doc
+/// comment).
+fn fx_apply_1d_local(scale_fx: i64, v: i64) -> i64 {
+    round_emu_local(i128::from(scale_fx) * i128::from(v), i128::from(FX_ONE))
+}
+
+/// Whichever of `node`'s own five [`ShapeNode`] variants carries a
+/// queryable `a:xfrm`, read uniformly — [`crate::tree::Shape`]/
+/// [`crate::tree::Picture`]/[`crate::tree::GroupShape`] all wrap theirs in
+/// a `p:spPr`/`p:grpSpPr` ([`crate::tree::SpPr::xfrm`]);
+/// [`crate::tree::GraphicFrame`] carries its own `p:xfrm` as a direct
+/// field instead, no `p:spPr` wrapper at all ([`crate::tree::GraphicFrame`]'s
+/// own doc comment). `None` covers every "nothing to read" case uniformly:
+/// no `p:spPr`/`p:grpSpPr` at all, or one present with no `a:xfrm` inside
+/// it.
+fn node_xfrm(node: &ShapeNode) -> Option<&Xfrm> {
+    match node {
+        ShapeNode::Shape(s) | ShapeNode::Connector(s) => s.sp_pr.as_ref()?.xfrm.as_ref(),
+        ShapeNode::Picture(p) => p.sp_pr.as_ref()?.xfrm.as_ref(),
+        ShapeNode::GraphicFrame(gf) => gf.xfrm.as_ref(),
+        ShapeNode::Group(g) => g.grp_sp_pr.as_ref()?.xfrm.as_ref(),
+    }
+}
+
+/// The mutable counterpart of [`node_xfrm`] — same coverage, same `None`
+/// cases, `&mut` throughout so [`ungroup_shapes_and_reserialize`] can call
+/// [`crate::tree::Xfrm::set_off`]/[`crate::tree::Xfrm::set_ext`] against
+/// whichever variant `node` actually is without a five-armed match at every
+/// call site.
+fn node_xfrm_mut(node: &mut ShapeNode) -> Option<&mut Xfrm> {
+    match node {
+        ShapeNode::Shape(s) | ShapeNode::Connector(s) => s.sp_pr.as_mut()?.xfrm.as_mut(),
+        ShapeNode::Picture(p) => p.sp_pr.as_mut()?.xfrm.as_mut(),
+        ShapeNode::GraphicFrame(gf) => gf.xfrm.as_mut(),
+        ShapeNode::Group(g) => g.grp_sp_pr.as_mut()?.xfrm.as_mut(),
+    }
+}
+
+/// `node`'s own effective `a:off`/`a:ext` — [`node_xfrm`]'s own read, with
+/// ECMA's own "absent defaults to 0" convention applied
+/// ([`crate::tree::Xfrm::off_emu`]/[`crate::tree::Xfrm::ext_emu`]) when
+/// `node` has no `a:xfrm` at all ([`node_xfrm`] returned `None`) —
+/// [`group_shapes_and_reserialize`]'s own bounding-box computation reads
+/// every target through this, the same "absent means the ECMA default, not
+/// an error" posture this crate already takes for a shape-transform EDIT's
+/// own untouched fields.
+fn node_off_ext(node: &ShapeNode) -> (PointEmu, SizeEmu) {
+    match node_xfrm(node) {
+        Some(xfrm) => (xfrm.off_emu(), xfrm.ext_emu()),
+        None => (PointEmu { x: 0, y: 0 }, SizeEmu { cx: 0, cy: 0 }),
+    }
+}
+
+/// PowerPoint's own actual auto-naming convention for a freshly-synthesized
+/// group with no caller-supplied name (there is no [`NewShapeSpec::name`]-
+/// style override for [`group_shapes_and_reserialize`] — its own signature,
+/// unlike [`add_shape_and_reserialize`]'s, has no room for one) — mirrors
+/// [`default_shape_name`]'s own naming pattern for the three
+/// [`NewShapeKind`] variants, one more shape kind.
+fn default_group_name(cnvpr_id: u32) -> String {
+    format!("Group {cnvpr_id}")
+}
+
+/// Whether `shape_id` exists ANYWHERE among `shapes` (top-level or nested
+/// inside any depth of `p:grpSp`) — used only to distinguish "does not
+/// exist in this part's shape tree at all"
+/// ([`EditError::GroupTargetNotFound`]/[`EditError::UngroupTargetNotFound`])
+/// from "exists, but nested" ([`EditError::GroupTargetNotTopLevel`]/
+/// [`EditError::UngroupTargetNotTopLevel`]) once a direct top-level lookup
+/// has already failed. Delegates to [`shape_or_subtree_contains`] (widened
+/// to `pub(crate)` for this reuse) rather than a second, independently
+/// written recursive walk — the exact "the splice logic exists in exactly
+/// one place" posture this crate already follows elsewhere (this module's
+/// own doc comment, [`reassemble_with_edited_part`]'s own doc comment).
+fn found_anywhere(shapes: &[ShapeNode], shape_id: ObjectId) -> bool {
+    shapes
+        .iter()
+        .any(|n| shape_or_subtree_contains(n, shape_id))
+}
+
+/// **Second CREATE primitive** (as of this slice) — see this module's own
+/// doc comment for the full arithmetic reasoning
+/// ([`group_shapes_and_reserialize`]'s own paragraph there) and
+/// [`ungroup_shapes_and_reserialize`]'s own doc comment for its
+/// mathematical inverse.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same pipeline every other entry point in this
+/// module already uses), resolves every one of `shape_ids` to a TOP-LEVEL
+/// [`crate::tree::ShapeNode`] on the named part's own `p:spTree`
+/// ([`EditError::GroupTargetNotFound`]/[`EditError::GroupTargetNotTopLevel`]
+/// otherwise), computes the axis-aligned union bounding box of every
+/// target's own [`node_off_ext`] (each span, independently, corner-order-
+/// normalized so a target authored with a negative `a:ext` component still
+/// contributes its true left/right or top/bottom edge —
+/// [`crate::tree::SizeEmu`]'s own doc comment: "negative extents are
+/// preserved in the model"), clamped to at least `1` EMU on each axis
+/// (LR-A6's own degenerate-scale rule: a zero-or-negative `a:chExt`
+/// component would clamp the renderer's own child-remap scale to zero on
+/// that axis, collapsing every child to a single point — since this
+/// function always sets `a:chExt` numerically equal to its own `a:ext`,
+/// floor-clamping the computed extent to `1` keeps the remap's own scale
+/// exactly `FX_ONE` on both axes regardless of how degenerate the input
+/// bounding box was, at the cost of the group's own reported size being at
+/// least `1` EMU wider/taller than the true bounding box in that specific
+/// degenerate case — a deliberately conservative, "always exactly
+/// position-preserving" choice over a numerically-truer but occasionally-
+/// degenerate one), mints a fresh `p:cNvPr@id` strictly greater than every
+/// `cNvPr@id` already present anywhere in the part's shape tree
+/// ([`mint_next_cnvpr_id`], the same helper [`add_shape_and_reserialize`]
+/// already uses, reused verbatim — its own doc comment's "unique across
+/// the WHOLE slide" reasoning applies identically to a freshly-minted
+/// GROUP id), and hands all of this to
+/// [`crate::emit::emit_part_with_new_group`] to actually splice the bytes:
+/// every target's own byte span moved, completely unmodified, inside a
+/// freshly-synthesized `p:grpSp` at the position of the earliest target
+/// among the part's own top-level siblings, every other top-level sibling
+/// left untouched. The whole package is reassembled exactly the same way
+/// every other entry point in this module does
+/// ([`reassemble_with_edited_part`]).
+///
+/// Returns the newly-created group's own [`ObjectId`]
+/// (`ObjectId::derive_shape(part_name, minted_id)`) ALONGSIDE the new
+/// package bytes — the same "the caller has no way to name the thing it
+/// just asked this function to create" reasoning
+/// [`add_shape_and_reserialize`]'s own doc comment already gives for its
+/// own analogous return shape.
+///
+/// # Scope, precisely (v1 boundaries — stated plainly, not silently
+/// dropped, matching every other module in this crate's own "narrower
+/// than the full addressable surface" posture)
+///
+/// - **`shape_ids` must have at least 2 entries, no duplicates** — checked,
+///   and rejected with a named error
+///   ([`EditError::TooFewGroupTargets`]/[`EditError::DuplicateGroupTarget`]),
+///   entirely before `pptx_bytes` is even opened, the same earliest-
+///   possible "reject before writing anything" point
+///   [`set_run_text_and_reserialize`]'s own doc comment already
+///   establishes as this module's standing discipline.
+/// - **Every target must already be a TOP-LEVEL `p:spTree` child** — not
+///   nested inside any existing `p:grpSp`
+///   ([`EditError::GroupTargetNotTopLevel`]). Grouping an already-nested
+///   shape into a second, different group is a real, separate feature for
+///   a later slice.
+/// - **Any [`ShapeNode`] kind may be a target** (`p:sp`/`p:cxnSp`/`p:pic`/
+///   `p:graphicFrame`/`p:grpSp` all structurally support being a `p:grpSp`
+///   child per ECMA's own `EG_ShapeGroupElements` choice group) — unlike
+///   [`add_shape_and_reserialize`]/[`set_shape_transform_and_reserialize`]'s
+///   own `p:sp`/`p:cxnSp`-only restriction, this function never edits a
+///   target's own content at all, only relocates its already-valid,
+///   unmodified byte span — there is no kind-specific structural risk the
+///   way an in-place content mutation would have, so no kind restriction is
+///   needed.
+/// - **No caller-supplied name.** The new group is always auto-named
+///   PowerPoint-style ([`default_group_name`]) — this function's own fixed
+///   signature has no room for a [`NewShapeSpec::name`]-style override.
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name` itself (unchanged meaning from every
+/// other entry point in this module); [`EditError::TooFewGroupTargets`]/
+/// [`EditError::DuplicateGroupTarget`] for the two pre-flight checks above;
+/// [`EditError::GroupTargetNotFound`]/[`EditError::GroupTargetNotTopLevel`]
+/// per target once the part is open.
+pub fn group_shapes_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_ids: &[ObjectId],
+) -> Result<(Vec<u8>, ObjectId), EditError> {
+    if shape_ids.len() < 2 {
+        return Err(EditError::TooFewGroupTargets {
+            count: shape_ids.len(),
+        });
+    }
+    for i in 0..shape_ids.len() {
+        for j in (i + 1)..shape_ids.len() {
+            if shape_ids[i] == shape_ids[j] {
+                return Err(EditError::DuplicateGroupTarget {
+                    shape_id: shape_ids[i],
+                });
+            }
+        }
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    for &shape_id in shape_ids {
+        let Some(node) = lifted.tree.shapes.iter().find(|n| n.id() == shape_id) else {
+            let nested = found_anywhere(&lifted.tree.shapes, shape_id);
+            return Err(if nested {
+                EditError::GroupTargetNotTopLevel { shape_id }
+            } else {
+                EditError::GroupTargetNotFound { shape_id }
+            });
+        };
+        let (off, ext) = node_off_ext(node);
+        let (x0, x1) = (off.x, off.x.saturating_add(ext.cx));
+        let (lo_x, hi_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+        min_x = min_x.min(lo_x);
+        max_x = max_x.max(hi_x);
+        let (y0, y1) = (off.y, off.y.saturating_add(ext.cy));
+        let (lo_y, hi_y) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+        min_y = min_y.min(lo_y);
+        max_y = max_y.max(hi_y);
+    }
+
+    let off = (min_x, min_y);
+    let ext = (
+        max_x.saturating_sub(min_x).max(1),
+        max_y.saturating_sub(min_y).max(1),
+    );
+
+    let minted_id = mint_next_cnvpr_id(&lifted.tree.shapes);
+    let name = default_group_name(minted_id);
+
+    let new_part_bytes =
+        emit_part_with_new_group(&tree, &lifted, shape_ids, minted_id, &name, off, ext)
+            .ok_or_else(|| EditError::Internal {
+                detail: format!(
+                    "{part_name}: group targets resolved during validation but not during \
+                     re-emit"
+                ),
+            })?;
+
+    let final_bytes = reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )?;
+
+    Ok((final_bytes, ObjectId::derive_shape(part_name, minted_id)))
+}
+
+/// **Mathematical inverse of [`group_shapes_and_reserialize`]** — see this
+/// module's own doc comment for the full arithmetic reasoning and stated
+/// v1 scope.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same pipeline every other entry point in this
+/// module already uses), resolves `group_id` to a TOP-LEVEL
+/// [`crate::tree::ShapeNode::Group`] on the named part's own `p:spTree`
+/// ([`EditError::UngroupTargetNotFound`]/[`EditError::UngroupTargetNotTopLevel`]
+/// otherwise), reads its own `p:grpSpPr/a:xfrm`
+/// ([`EditError::UngroupGroupHasNoXfrm`] if absent), validates its own
+/// `rot`/`flipH`/`flipV` are all at the ECMA identity
+/// ([`EditError::UngroupUnsupportedGroupTransform`] otherwise) and that its
+/// own child-coordinate remap scale is uniform and strictly positive on
+/// both axes ([`EditError::UngroupUnsupportedChildScale`] otherwise —
+/// [`axis_scale_fx_local`]'s own doc comment for the exact fixed-point
+/// computation, byte-for-byte the same one
+/// `xenon_layout::affine::child_remap_transform` itself performs), then
+/// validates EVERY child has its own `a:xfrm` to rewrite
+/// ([`EditError::UngroupChildHasNoXfrm`] otherwise) — all of this read-only
+/// validation completing, and any of it free to fail, entirely BEFORE this
+/// function mutates a single child's `a:off`/`a:ext`.
+///
+/// Once validated, mutates each child's own [`Xfrm`] in place via
+/// [`crate::tree::Xfrm::set_off`]/[`crate::tree::Xfrm::set_ext`] — the SAME
+/// two setters [`set_shape_transform_and_reserialize`] already uses, reused
+/// verbatim — to the position [`fx_apply_1d_local`] (the group's own
+/// resolved scale and translation, applied exactly the way
+/// `xenon_layout::affine::child_remap_transform`'s own `apply_point`/
+/// `apply_linear` would) computes from that child's own PRIOR `a:off`/
+/// `a:ext`. `a:rot`/`flipH`/`flipV`, `p:txBody`, and everything else about
+/// each child is never touched — the v1 "uniform, identity-group-rotation"
+/// scope this module's own doc comment states is exactly what makes this
+/// safe: a uniform scale commutes with a child's own rotation regardless of
+/// its value, so leaving it byte-for-byte unchanged while only rewriting
+/// `a:off`/`a:ext` is provably exact under that scope, not an
+/// approximation. Hands the whole thing to
+/// [`crate::emit::emit_part_with_ungrouped_group`] to actually splice the
+/// bytes: every child's own (possibly rewritten) element promoted to a
+/// fresh top-level `p:spTree` child, in original relative order, at the
+/// position the group itself used to occupy; the group's own `p:grpSp`
+/// wrapper — its own `p:nvGrpSpPr` (id/name/non-visual properties),
+/// `p:grpSpPr`'s own content beyond `a:xfrm`, and any unknown content
+/// recorded as a direct child of `p:grpSp` itself — is discarded entirely,
+/// a real and inherent fidelity boundary of dissolving a group (stated
+/// honestly, not silently claimed lossless): once the group itself ceases
+/// to exist, there is no surviving element for content that was uniquely
+/// attached to the WRAPPER, rather than to one of its children, to
+/// reattach to. The whole package is reassembled exactly the same way every
+/// other entry point in this module does ([`reassemble_with_edited_part`]).
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name` itself; the six group/child validation
+/// failures named above; [`EditError::InvalidExtent`] in the rare case a
+/// child's own PRIOR `a:ext` was itself already negative (an
+/// adversarial/malformed-input case — [`crate::tree::SizeEmu`]'s own doc
+/// comment: negative extents are preserved, not rejected, at lift time)
+/// and the computed new extent is therefore also negative — the same named
+/// error, and the same ECMA `a:ext`/`ST_PositiveCoordinate` reasoning,
+/// [`set_shape_transform_and_reserialize`]'s own doc comment already gives
+/// for its own analogous case.
+pub fn ungroup_shapes_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    group_id: ObjectId,
+) -> Result<Vec<u8>, EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let mut lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let group_idx = match lifted.tree.shapes.iter().position(|n| n.id() == group_id) {
+        Some(i) if matches!(lifted.tree.shapes[i], ShapeNode::Group(_)) => i,
+        Some(_) => return Err(EditError::UngroupTargetNotFound { group_id }),
+        None => {
+            let nested = found_anywhere(&lifted.tree.shapes, group_id);
+            return Err(if nested {
+                EditError::UngroupTargetNotTopLevel { group_id }
+            } else {
+                EditError::UngroupTargetNotFound { group_id }
+            });
+        }
+    };
+
+    let (sx, sy, tx, ty) = {
+        let ShapeNode::Group(group) = &lifted.tree.shapes[group_idx] else {
+            return Err(EditError::Internal {
+                detail: format!("{part_name}: ungroup target lost its Group kind"),
+            });
+        };
+        let xfrm = group
+            .grp_sp_pr
+            .as_ref()
+            .and_then(|sp| sp.xfrm.as_ref())
+            .ok_or(EditError::UngroupGroupHasNoXfrm { group_id })?;
+
+        let rot_is_identity = i64::from(xfrm.rot_60kdeg).rem_euclid(FULL_CIRCLE_60K_LOCAL) == 0;
+        if !rot_is_identity || xfrm.flip_h || xfrm.flip_v {
+            return Err(EditError::UngroupUnsupportedGroupTransform { group_id });
+        }
+
+        let off = xfrm.off_emu();
+        let ext = xfrm.ext_emu();
+        let ch_off = xfrm.ch_off.as_ref().map_or((0i64, 0i64), |p| (p.x, p.y));
+        let ch_ext = xfrm.ch_ext.as_ref().map_or((0i64, 0i64), |s| (s.cx, s.cy));
+
+        let sx = axis_scale_fx_local(ext.cx, ch_ext.0);
+        let sy = axis_scale_fx_local(ext.cy, ch_ext.1);
+        let (sx, sy) = match (sx, sy) {
+            (Some(sx), Some(sy)) if sx == sy && sx > 0 => (sx, sy),
+            _ => return Err(EditError::UngroupUnsupportedChildScale { group_id }),
+        };
+        let tx = off.x.saturating_sub(fx_apply_1d_local(sx, ch_off.0));
+        let ty = off.y.saturating_sub(fx_apply_1d_local(sy, ch_off.1));
+        (sx, sy, tx, ty)
+    };
+
+    // Read-only pass: every child must already have its own a:xfrm --
+    // checked, and any failure reported, entirely before the mutating pass
+    // below touches anything (this module's own "reject before writing
+    // anything" discipline).
+    {
+        let ShapeNode::Group(group) = &lifted.tree.shapes[group_idx] else {
+            return Err(EditError::Internal {
+                detail: format!("{part_name}: ungroup target lost its Group kind"),
+            });
+        };
+        for child in &group.children {
+            if node_xfrm(child).is_none() {
+                return Err(EditError::UngroupChildHasNoXfrm {
+                    group_id,
+                    child_id: child.id(),
+                });
+            }
+        }
+    }
+
+    let child_edits = {
+        let ShapeNode::Group(group) = &mut lifted.tree.shapes[group_idx] else {
+            return Err(EditError::Internal {
+                detail: format!("{part_name}: ungroup target lost its Group kind"),
+            });
+        };
+        let mut child_edits: Vec<XfrmEdit> = Vec::with_capacity(group.children.len());
+        for child in &mut group.children {
+            let child_id = child.id();
+            let Some(xfrm) = node_xfrm_mut(child) else {
+                return Err(EditError::Internal {
+                    detail: format!(
+                        "{part_name}: group child {} lost its xfrm between validation and \
+                         mutation",
+                        child_id.to_hex()
+                    ),
+                });
+            };
+            let xfrm_ordinal = Some(xfrm.at.ordinal);
+            let prior_off_ordinal = xfrm.off.as_ref().map(|p| p.at.ordinal);
+            let prior_ext_ordinal = xfrm.ext.as_ref().map(|s| s.at.ordinal);
+
+            let prior_off = xfrm.off_emu();
+            let prior_ext = xfrm.ext_emu();
+            let new_off_x = fx_apply_1d_local(sx, prior_off.x).saturating_add(tx);
+            let new_off_y = fx_apply_1d_local(sy, prior_off.y).saturating_add(ty);
+            let new_ext_cx = fx_apply_1d_local(sx, prior_ext.cx);
+            let new_ext_cy = fx_apply_1d_local(sy, prior_ext.cy);
+
+            xfrm.set_off(new_off_x, new_off_y);
+            let off_edit = match prior_off_ordinal {
+                Some(ordinal) => XfrmChildEdit::Replaced { ordinal },
+                None => XfrmChildEdit::Inserted,
+            };
+
+            if !xfrm.set_ext(new_ext_cx, new_ext_cy) {
+                return Err(EditError::InvalidExtent {
+                    shape_id: child_id,
+                    cx: new_ext_cx,
+                    cy: new_ext_cy,
+                });
+            }
+            let ext_edit = match prior_ext_ordinal {
+                Some(ordinal) => XfrmChildEdit::Replaced { ordinal },
+                None => XfrmChildEdit::Inserted,
+            };
+
+            child_edits.push(XfrmEdit {
+                off: off_edit,
+                ext: ext_edit,
+                attrs: XfrmAttrsEdit::default(),
+                xfrm_ordinal,
+            });
+        }
+        child_edits
+    };
+
+    let new_part_bytes = emit_part_with_ungrouped_group(&tree, &lifted, group_id, &child_edits)
+        .ok_or_else(|| EditError::Internal {
+            detail: format!(
+                "{part_name}: ungroup target resolved during mutation but not during re-emit"
+            ),
+        })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+// ----------------------------------------------------------- run-list path
+
+/// Walk to the target paragraph itself -- the shared shape/body/paragraph
+/// prefix of [`find_run_mut`]'s own walk, stopping one level higher:
+/// unlike [`find_run_mut`], this validates no `run_index`/`at_run_index`
+/// at all, since [`insert_run_and_reserialize`]'s own splice position may
+/// legally equal `paragraph.runs.len()` (append past the last run,
+/// `0..=len()` splice semantics) -- a value [`find_run_mut`]'s own
+/// [`EditError::RunIndexOutOfRange`] check would incorrectly reject.
+/// [`delete_run_and_reserialize`] does not need this helper at all --
+/// deleting an EXISTING run's own index is exactly what [`find_run_mut`]'s
+/// own stricter walk already validates, so that function reuses it
+/// unchanged instead (see [`delete_run_and_reserialize`]'s own doc
+/// comment).
+fn find_paragraph_mut(
+    tree: &mut ShapeTree,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+) -> Result<&mut Paragraph, EditError> {
+    let shape =
+        find_shape_mut(&mut tree.shapes, shape_id).ok_or(EditError::ShapeNotFound { shape_id })?;
+    let body = shape
+        .body
+        .as_mut()
+        .ok_or(EditError::ShapeHasNoTextBody { shape_id })?;
+    body.paragraphs
+        .get_mut(paragraph_index as usize)
+        .ok_or(EditError::ParagraphIndexOutOfRange {
+            shape_id,
+            paragraph_index,
+        })
+}
+
+/// **Sibling-insertion counterpart of [`set_run_text_and_reserialize`]** --
+/// see this module's own doc comment for the fuller "CREATE character,
+/// spliced against an EXISTING shape identity" framing. Reached through
+/// [`crate::emit::RunOp::Insert`] and its own
+/// [`crate::emit::emit_part_with_run_op`] descent, deliberately separate
+/// from [`emit_edited_part`] -- see [`crate::emit::RunOp`]'s own doc
+/// comment for why.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same pipeline every other entry point in this
+/// module uses), validates `(shape_id, paragraph_index)` resolves via
+/// [`find_paragraph_mut`] (at any `p:grpSp` nesting depth) and that
+/// `at_run_index <= paragraph.runs.len()` ([`EditError::RunIndexOutOfRange`],
+/// reused here for a SPLICE POSITION rather than an existing run's own
+/// index -- `0..=len()` is the valid range, one past [`find_run_mut`]'s
+/// own stricter `0..len()`), hand-synthesizes the new run's own complete
+/// bytes ([`crate::emit::synthesize_new_run_xml`]), and re-emits the
+/// whole part via [`crate::emit::emit_part_with_run_op`]. Reassembles the
+/// whole package exactly the same way every other entry point in this
+/// module does ([`reassemble_with_edited_part`]).
+///
+/// `text` is checked against [`contains_illegal_xml_char`]
+/// ([`EditError::InvalidRunText`] -- see that variant's own doc comment
+/// for the full XML 1.0 `Char`-production citation) *before* `pptx_bytes`
+/// is even opened -- the earliest "reject before writing anything" point
+/// [`set_run_text_and_reserialize`]'s own doc comment already establishes
+/// as this module's standing discipline for the identical concern one
+/// level down (a REPLACED run's text, rather than a freshly INSERTED
+/// one). The new run never carries `a:rPr` at all -- see this module's
+/// own doc comment for the "layer `set_run_style_and_reserialize` on top
+/// afterward" composability this is meant to invite, not a permanent
+/// styling gap.
+///
+/// # Errors
+///
+/// [`EditError::InvalidRunText`] for illegal text content;
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name`; [`EditError::ShapeNotFound`] when
+/// `shape_id` does not resolve anywhere in the part's shape tree, at any
+/// depth; [`EditError::ShapeHasNoTextBody`] when the shape has no
+/// `p:txBody` at all; [`EditError::ParagraphIndexOutOfRange`] when
+/// `paragraph_index` is not a valid index into the shape's paragraphs;
+/// [`EditError::RunIndexOutOfRange`] when `at_run_index` exceeds
+/// `paragraph.runs.len()`.
+pub fn insert_run_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    at_run_index: u32,
+    text: String,
+) -> Result<Vec<u8>, EditError> {
+    if contains_illegal_xml_char(&text) {
+        return Err(EditError::InvalidRunText {
+            shape_id,
+            paragraph_index,
+            run_index: at_run_index,
+        });
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let mut lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let run_count = find_paragraph_mut(&mut lifted.tree, shape_id, paragraph_index)?
+        .runs
+        .len() as u32;
+    if at_run_index > run_count {
+        return Err(EditError::RunIndexOutOfRange {
+            shape_id,
+            paragraph_index,
+            run_index: at_run_index,
+        });
+    }
+
+    let run_bytes = synthesize_new_run_xml(&text);
+    let op = RunOp::Insert {
+        paragraph_index,
+        at_run_index,
+        run_bytes,
+    };
+
+    let new_part_bytes = emit_part_with_run_op(&tree, &lifted, shape_id, &op).ok_or_else(|| {
+        EditError::Internal {
+            detail: format!(
+                "{part_name}: paragraph identity resolved during validation but not during re-emit"
+            ),
+        }
+    })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+/// **Sibling-removal counterpart of [`set_run_text_and_reserialize`]** --
+/// see this module's own doc comment for the fuller "first DELETE
+/// primitive at the run level" framing. Reached through
+/// [`crate::emit::RunOp::Delete`] and [`crate::emit::emit_part_with_run_op`],
+/// the same deliberately-separate-from-[`EditKind`] path
+/// [`insert_run_and_reserialize`] uses.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part, validates `(shape_id, paragraph_index, run_index)`
+/// resolves by reusing [`find_run_mut`]'s own existing walk UNCHANGED
+/// (this function reads nothing from the returned `&mut Run` -- the
+/// target run's own bytes are never needed, only its EXISTENCE, to fail
+/// fast with the correct, already-established error before any bytes are
+/// re-emitted), then re-emits the whole part via
+/// [`crate::emit::emit_part_with_run_op`] -- the target run's own
+/// `RawTypedChild` simply omitted from the rebuilt paragraph, every other
+/// run and every other shape wrapped verbatim. Reassembles the whole
+/// package exactly the same way every other entry point in this module
+/// does ([`reassemble_with_edited_part`]).
+///
+/// Deleting a paragraph's own LAST remaining run is accepted, not
+/// rejected -- see this module's own doc comment for the ECMA-376
+/// `CT_TextParagraph` `(EG_TextRun)*` (`minOccurs="0"`) citation; the
+/// resulting `<a:p>` (possibly bare, possibly still carrying its own
+/// `a:pPr`/an unmodeled `a:endParaRPr`) is schema-valid output, not a
+/// degenerate case this function guards against.
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name`; [`EditError::ShapeNotFound`] when
+/// `shape_id` does not resolve anywhere in the part's shape tree, at any
+/// depth; [`EditError::ShapeHasNoTextBody`] when the shape has no
+/// `p:txBody` at all; [`EditError::ParagraphIndexOutOfRange`]/
+/// [`EditError::RunIndexOutOfRange`] for an out-of-range paragraph/run
+/// index -- all four unchanged in meaning from [`find_run_mut`]'s own
+/// existing catalog.
+pub fn delete_run_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+) -> Result<Vec<u8>, EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let mut lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    find_run_mut(&mut lifted.tree, shape_id, paragraph_index, run_index)?;
+
+    let op = RunOp::Delete {
+        paragraph_index,
+        run_index,
+    };
+
+    let new_part_bytes = emit_part_with_run_op(&tree, &lifted, shape_id, &op).ok_or_else(|| {
+        EditError::Internal {
+            detail: format!(
+                "{part_name}: run identity resolved during validation but not during re-emit"
+            ),
+        }
+    })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+// -------------------------------------------------------- delete-shape path
+
+/// **Shape-lifecycle primitive** — see this module's own doc comment for
+/// how this fits alongside [`duplicate_shape_and_reserialize`] and the
+/// rest of this module's own entry points.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same [`read_inventory`]/[`read_member_bytes`]/
+/// [`RawTree::parse`]/[`lift_part`] pipeline shape every other entry
+/// point in this module already uses), confirms `shape_id` resolves
+/// somewhere in the part's shape tree — `p:spTree` directly, or nested
+/// inside a `p:grpSp` at any depth — via
+/// [`crate::emit::shape_or_subtree_contains`] (the exact same containment
+/// predicate [`crate::emit::emit_part_with_deleted_shape`] itself uses to
+/// decide where to recurse, so the locate step and the splice can never
+/// disagree about what "found" means), then re-emits the whole part with
+/// that one node OMITTED from its parent's children
+/// ([`crate::emit::emit_part_with_deleted_shape`] — every sibling, and
+/// every ancestor not on the path to the target, reproduced byte-for-byte
+/// from the original), and reassembles the whole package
+/// ([`reassemble_with_edited_part`] — identical reassembly discipline to
+/// every other entry point in this module).
+///
+/// Unlike every MUTATE-in-place entry point above this one, this function
+/// never mutates [`crate::tree::LiftedPart`] in memory at all — there is
+/// no field to change, only a node to leave out — so `lifted` stays an
+/// immutable binding here.
+///
+/// # Scope, precisely (v1 boundaries — stated plainly, matching every
+/// other module in this crate's own "narrower than the full addressable
+/// surface" posture)
+///
+/// - **Every [`crate::tree::ShapeNode`] variant is a valid target**:
+///   `p:sp`/`p:cxnSp`/`p:pic`/`p:grpSp`/`p:graphicFrame` alike — unlike
+///   every MUTATE-in-place entry point in this module (`p:sp`/`p:cxnSp`
+///   only), deletion needs no typed field to reach inside the target at
+///   all, so every kind this crate's own model can name at all is
+///   deletable.
+/// - **Any nesting depth inside zero or more `p:grpSp` ancestors** — the
+///   same reach [`find_shape_mut`]'s own doc comment already establishes
+///   for the mutate-in-place paths, extended here to every `ShapeNode`
+///   variant (not just `Shape`/`Connector`).
+/// - **An emptied ancestor group is left in place, never itself
+///   removed.** When the target is the ONLY child of an otherwise-now-
+///   empty `p:grpSp`, the result is that (now childless) group, still
+///   present in the tree — this function never recursively deletes an
+///   ancestor group merely because deleting its one child left it with
+///   none. A caller wanting that cleanup applies a second, separate
+///   `delete_shape_and_reserialize` call against the now-empty group's
+///   own id.
+/// - **No "cascading reference" cleanup.** If some OTHER part's content
+///   referenced this shape (e.g. an animation timing entry naming its
+///   `cNvPr@id`, out of this crate's P0 typed subset entirely), this
+///   function does not find or fix that reference — it only ever touches
+///   `part_name`'s own `p:spTree`, the same single-part scope every other
+///   entry point in this module already has.
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name` itself (unchanged meaning from every
+/// other entry point in this module); [`EditError::ShapeNotFound`] when
+/// `shape_id` does not resolve anywhere in the part's shape tree under
+/// this function's own (broader-than-usual) target-kind rules above —
+/// see that variant's own doc comment. [`EditError::Internal`] only on a
+/// detected mismatch between this function's own locate step and
+/// [`crate::emit::emit_part_with_deleted_shape`]'s own independent
+/// re-walk, never expected to fire in practice.
+pub fn delete_shape_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+) -> Result<Vec<u8>, EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let found = lifted
+        .tree
+        .shapes
+        .iter()
+        .any(|node| shape_or_subtree_contains(node, shape_id));
+    if !found {
+        return Err(EditError::ShapeNotFound { shape_id });
+    }
+
+    let new_part_bytes =
+        emit_part_with_deleted_shape(&tree, &lifted, shape_id).ok_or_else(|| {
+            EditError::Internal {
+                detail: format!(
+                    "{part_name}: shape identity resolved during locate but not during re-emit"
+                ),
+            }
+        })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+// ------------------------------------------------------ duplicate-shape path
+
+/// **Shape-lifecycle primitive**, paired with
+/// [`delete_shape_and_reserialize`] — see this module's own doc comment.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same pipeline shape every other entry point in
+/// this module already uses), locates `shape_id` among the part's own
+/// TOP-LEVEL `p:sp`/`p:cxnSp` nodes ONLY (`lifted.tree.shapes`, no
+/// descent into any `p:grpSp` at all — see "Scope, precisely" below),
+/// mints a fresh `p:cNvPr@id` strictly greater than every `cNvPr@id`
+/// already present anywhere in the part's shape tree
+/// ([`mint_next_cnvpr_id`] — the same minting
+/// [`add_shape_and_reserialize`] already established, reused as-is, at
+/// any `p:grpSp` nesting depth, not just top-level), clones the target's
+/// own complete byte span with only that minted id substituted in
+/// ([`crate::emit::clone_shape_with_new_id`] — see that function's own
+/// doc comment for why this is a direct source-span splice, not a walk
+/// through this crate's own typed-child machinery), inserts the clone as
+/// the target's own new NEXT SIBLING
+/// ([`crate::emit::emit_part_with_duplicated_shape`]), and reassembles
+/// the whole package ([`reassemble_with_edited_part`] — identical
+/// reassembly discipline to every other entry point in this module).
+///
+/// Returns the newly-created shape's own [`ObjectId`]
+/// (`ObjectId::derive_shape(part_name, minted_id)`) ALONGSIDE the new
+/// package bytes — the same "caller has nothing to address until this
+/// call returns" shape [`add_shape_and_reserialize`]'s own doc comment
+/// already establishes for its own CREATE primitive; a follow-up
+/// [`set_run_text_and_reserialize`]/[`set_shape_transform_and_reserialize`]/
+/// [`set_run_style_and_reserialize`] call against the returned id reaches
+/// the clone, never the original, exactly as composably as every other
+/// primitive in this module already layers.
+///
+/// **The clone is byte-for-byte identical to the original except its own
+/// `p:cNvPr@id`.** `p:cNvPr@name` is deliberately left UNTOUCHED (both
+/// shapes share the same authored name after this call) — a considered,
+/// not an overlooked, choice: `p:cNvPr@name` is not identity in this
+/// crate's own model (`""` is a legal, already-supported value —
+/// [`crate::tree::Shape::name`]'s own doc comment), so two shapes sharing
+/// one name is not itself invalid; real PowerPoint's own duplicate/paste
+/// naming convention was considered and deliberately NOT reverse-
+/// engineered here, since this crate does not type arbitrary
+/// `a:prstGeom@prst` kind-for-kind at all (unlike
+/// [`add_shape_and_reserialize`]'s own [`default_shape_name`], which only
+/// ever has to name one of the three shape kinds IT ITSELF chooses to
+/// create) — fabricating a plausible-sounding but unverified default name
+/// for an arbitrary EXISTING preset geometry this crate cannot even
+/// inspect would be a worse guess than simply preserving what is already
+/// there. A caller wanting a distinguishing name has no primitive for
+/// that yet in this crate (the same honest "not yet built" posture
+/// [`add_shape_and_reserialize`]'s own "Scope, precisely" section already
+/// takes for shape-inside-a-group insertion).
+///
+/// # Scope, precisely (v1 boundaries — stated plainly, not silently
+/// dropped, matching every other module in this crate's own "narrower
+/// than the full addressable surface" posture)
+///
+/// - **`p:sp`/`p:cxnSp` only** — the same two kinds every MUTATE-in-place
+///   entry point in this module targets; `p:pic`/`p:grpSp`/
+///   `p:graphicFrame` are never a valid duplicate target, at any depth
+///   (unlike [`delete_shape_and_reserialize`], which accepts all five).
+/// - **TOP-LEVEL only, deliberately.** Explicitly does NOT attempt
+///   duplicating a `p:grpSp`, or a `p:sp`/`p:cxnSp` nested inside one,
+///   even though [`delete_shape_and_reserialize`] (and every
+///   MUTATE-in-place entry point above it) already reaches any `p:grpSp`
+///   nesting depth: a real, deliberate v1 narrowing, not an oversight —
+///   cloning a group would mean recursively re-minting a fresh id for
+///   every one of its own descendants too (each of THEIR ids must also
+///   stay collision-safe), a materially bigger primitive than a
+///   single-node byte-span clone; left for a later slice.
+/// - **No fill/line/text is regenerated or reasoned about at all** — the
+///   clone is a literal byte copy of the original's own `p:spPr`/
+///   `p:txBody`/`p:style`/everything else, so whatever the original
+///   authored (styled or not, text-bearing or not) the clone authors
+///   identically. There is nothing to configure here the way
+///   [`NewShapeSpec`] configures a freshly-synthesized shape's own
+///   initial state — a clone's initial state IS the original's current
+///   state, by construction.
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name` itself (unchanged meaning from every
+/// other entry point in this module); [`EditError::ShapeNotFound`] when
+/// `shape_id` does not resolve to a TOP-LEVEL `p:sp`/`p:cxnSp` under this
+/// function's own (narrower-than-usual) target-kind/depth rules above —
+/// see that variant's own doc comment. [`EditError::Internal`] on a
+/// detected mismatch between this function's own locate step and either
+/// [`crate::emit::clone_shape_with_new_id`]'s or
+/// [`crate::emit::emit_part_with_duplicated_shape`]'s own independent
+/// re-walk, never expected to fire in practice.
+pub fn duplicate_shape_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+) -> Result<(Vec<u8>, ObjectId), EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    // Top-level Shape/Connector only -- v1 scope (this function's own doc
+    // comment). Any other kind, or a match nested inside a p:grpSp, is
+    // not found here at all and falls through to ShapeNotFound below.
+    let shape = lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(|node| match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id => Some(s),
+            _ => None,
+        })
+        .ok_or(EditError::ShapeNotFound { shape_id })?;
+
+    let minted_id = mint_next_cnvpr_id(&lifted.tree.shapes);
+
+    let new_shape_bytes =
+        clone_shape_with_new_id(&tree, shape, minted_id).ok_or_else(|| EditError::Internal {
+            detail: format!(
+                "{part_name}: shape {} resolved but its p:cNvPr could not be re-located to clone",
+                shape_id.to_hex()
+            ),
+        })?;
+
+    let new_part_bytes = emit_part_with_duplicated_shape(&tree, &lifted, shape_id, new_shape_bytes)
+        .ok_or_else(|| EditError::Internal {
+            detail: format!(
+                "{part_name}: shape identity resolved during clone but not during re-emit"
+            ),
+        })?;
+
+    let final_bytes = reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )?;
+
+    Ok((final_bytes, ObjectId::derive_shape(part_name, minted_id)))
+}
+
+// ------------------------------------------------------- shape-fill edit path
+
+/// Convert an already-[`parse_rgb_hex`]-validated (and normalized to
+/// uppercase) string to its fixed, `Copy`-friendly ASCII byte form --
+/// [`crate::emit::FillWrite`]/[`crate::emit::LnWrite`] carry `[u8; 6]`
+/// rather than `String` specifically so [`crate::emit::EditKind`] can keep
+/// its own established `Copy` derive, which [`crate::emit::emit_sp_tree`]/
+/// [`crate::emit::emit_group`]'s own loop-based recursive descent already
+/// depends on (`edit_kind: EditKind` is passed by value, potentially more
+/// than once per loop, across sibling shapes).
+///
+/// # Panics
+///
+/// Never -- but only *correct* when `s.len() == 6` and every byte is an
+/// ASCII hex digit ([`parse_rgb_hex`]'s own postcondition); every call
+/// site in this module calls this only after that check already passed.
+/// Not `unsafe` (this crate forbids it workspace-wide): a malformed `s`
+/// degrades to a partially-zero-filled array rather than panicking
+/// (REL-REQ-5), a defensive fallback for a case this module's own callers
+/// never actually produce.
+fn rgb_hex_bytes(s: &str) -> [u8; 6] {
+    let mut out = [b'0'; 6];
+    for (i, b) in s.bytes().take(6).enumerate() {
+        out[i] = b;
+    }
+    out
+}
+
+/// One shape's fill-choice edit request for
+/// [`set_shape_fill_and_reserialize`] -- the same plain two-variant shape
+/// [`SlideBackgroundEdit`] already establishes one level up (`p:cSld/
+/// p:bg` instead of `p:spPr`): there is no partial fill edit to combine
+/// ("set the color AND clear the fill" is incoherent for a single ECMA
+/// `EG_FillProperties` choice slot), so unlike [`RunStyleEdit`]/
+/// [`ShapeTransformEdit`] there is no all-`None`/`is_empty` state and no
+/// matching [`EditError`] variant for "nothing was requested" -- calling
+/// this function at all is itself the requested change, the same posture
+/// [`SlideBackgroundEdit`]'s own doc comment already states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShapeFillEdit {
+    /// `p:spPr/a:solidFill/a:srgbClr@val` -- a flat RGB fill, ECMA
+    /// `CT_SolidColorFillProperties` wrapping `CT_SRgbColor`. `rgb_hex`
+    /// must be exactly six hex digits ([`parse_rgb_hex`] -- this
+    /// primitive converges on the identical validation rule
+    /// [`SlideBackgroundEdit::Solid`] already committed to, per that
+    /// type's own doc comment); anything else fails the whole call with
+    /// [`EditError::InvalidFillColor`], checked before `pptx_bytes` is
+    /// even opened.
+    Solid {
+        /// Six-hex-digit RGB, case-insensitive on input (see
+        /// [`parse_rgb_hex`]'s own doc comment for the exact accepted
+        /// lexical space and its output normalization).
+        rgb_hex: String,
+    },
+    /// `p:spPr/a:noFill` -- ECMA `CT_NoFillProperties`, an explicit,
+    /// empty "paint nothing here" state. **Not** the same thing as
+    /// leaving `p:spPr` with no fill child at all: this variant always
+    /// WRITES an explicit `<a:noFill/>`, the same "an explicit override,
+    /// not merely absence" distinction [`SlideBackgroundEdit::None`]'s
+    /// own doc comment already draws for `p:bgPr`.
+    None,
+}
+
+/// **First-slice proof-of-primitive** -- see this module's own doc
+/// comment for the general "mutate a value, then re-save" posture every
+/// entry point in this module shares. Targets `p:spPr`'s own DIRECT
+/// fill-choice slot (ECMA-376 §20.1.2.2.35 `CT_ShapeProperties`'s
+/// `EG_FillProperties` group) -- schema-positioned strictly after
+/// `a:xfrm`/`a:prstGeom`/`a:custGeom` and strictly before `a:ln`
+/// (verified directly against the schema's own fixed `xsd:sequence`, not
+/// assumed): `xfrm?, (custGeom|prstGeom)?, EG_FillProperties?, ln?,
+/// EG_EffectProperties?, scene3d?, sp3d?, extLst?`.
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part (the same [`read_inventory`]/[`read_member_bytes`]/
+/// [`RawTree::parse`]/[`lift_part`] pipeline every other entry point in
+/// this module already uses), reads (never mutates) the target shape's
+/// [`crate::tree::SpPr::fill`] to decide whether the fill slot is being
+/// freshly inserted or replacing an already-recognized prior choice
+/// ([`crate::emit::FillEdit`]), and re-emits via
+/// [`crate::emit::emit_edited_part`] with [`crate::emit::EditKind::ShapeFill`]
+/// -- see [`crate::emit::emit_sp_pr_fill`]'s own doc comment for the exact
+/// splice mechanics, including its own honestly-stated "unmodeled content
+/// schema-following the fill slot" limitation.
+///
+/// **Deliberate difference from [`set_run_style_and_reserialize`]'s own
+/// "mutate the model, then let emit read the mutated value back" posture**
+/// ([`crate::tree::RunProps::set_solid_fill_rgb`], read back by
+/// [`crate::emit::emit_run_props`] via `props.color`): this function
+/// never mutates [`crate::tree::SpPr::fill`] at all. `write` (the new
+/// value) is threaded straight from this function's own already-validated
+/// `fill` parameter, through [`crate::emit::EditKind::ShapeFill`], down to
+/// [`crate::emit::emit_sp_pr_fill`] -- there is nothing to "read back"
+/// from the model that this function's own caller does not already know,
+/// since [`crate::tree::FillChoiceKind`] is recorded by identity only
+/// (never a resolved color -- that type's own doc comment) and this write
+/// is always a wholesale replace, never an incremental merge against
+/// multiple independently-settable fields the way
+/// [`crate::tree::RunProps::set_solid_fill_rgb`]/`set_bold`/`set_italic`
+/// combine in one [`RunStyleEdit`] call.
+///
+/// # Errors
+///
+/// [`EditError::InvalidFillColor`] when `fill` is [`ShapeFillEdit::Solid`]
+/// with an `rgb_hex` that is not exactly six hex digits, checked *before*
+/// `pptx_bytes` is even opened -- the same earliest-possible "reject
+/// before writing anything" point [`set_slide_background_and_reserialize`]'s
+/// own doc comment already establishes. [`EditError::PartNotFound`]/
+/// [`EditError::PartNotShapeBearing`]/[`EditError::ShapeNotFound`]/
+/// [`EditError::ShapeHasNoSpPr`] for the usual identity-resolution
+/// failures (unchanged meaning from every other entry point in this
+/// module -- [`EditError::ShapeHasNoSpPr`]'s own doc comment: this
+/// function never synthesizes `p:spPr` itself from nothing).
+/// [`EditError::UnsupportedExistingFill`] when the target shape's
+/// `p:spPr` already carries a fill choice this primitive does not
+/// recognize in v1 (`a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill`) --
+/// rejected rather than silently overwritten (REL-REQ-5).
+pub fn set_shape_fill_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    fill: ShapeFillEdit,
+) -> Result<Vec<u8>, EditError> {
+    let write = match &fill {
+        ShapeFillEdit::Solid { rgb_hex } => match parse_rgb_hex(rgb_hex) {
+            Some(normalized) => FillWrite::Solid(rgb_hex_bytes(&normalized)),
+            None => {
+                return Err(EditError::InvalidFillColor {
+                    shape_id,
+                    rgb_hex: rgb_hex.clone(),
+                });
+            }
+        },
+        ShapeFillEdit::None => FillWrite::NoFill,
+    };
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let fill_edit = {
+        let shape = find_shape(&lifted.tree.shapes, shape_id)
+            .ok_or(EditError::ShapeNotFound { shape_id })?;
+        let sp_pr = shape
+            .sp_pr
+            .as_ref()
+            .ok_or(EditError::ShapeHasNoSpPr { shape_id })?;
+        match &sp_pr.fill {
+            None => FillEdit::Inserted,
+            Some(existing) => match existing.kind {
+                FillChoiceKind::NoFill | FillChoiceKind::Solid => FillEdit::Replaced {
+                    ordinal: existing.at.ordinal,
+                },
+                other => {
+                    return Err(EditError::UnsupportedExistingFill {
+                        shape_id,
+                        kind: other,
+                    });
+                }
+            },
+        }
+    };
+
+    let new_part_bytes = emit_edited_part(
+        &tree,
+        &lifted,
+        shape_id,
+        EditKind::ShapeFill { write, fill_edit },
+    )
+    .ok_or_else(|| EditError::Internal {
+        detail: format!(
+            "{part_name}: shape identity resolved during lookup but not during re-emit"
+        ),
+    })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
+}
+
+// ------------------------------------------------------- shape-line edit path
+
+/// One shape's line (`a:ln`) edit request for
+/// [`set_shape_line_and_reserialize`] -- unlike [`ShapeFillEdit`]/
+/// [`SlideBackgroundEdit`], a plain all-`Option` struct in the same
+/// "any subset, all combinable in one call" shape [`RunStyleEdit`]/
+/// [`ShapeTransformEdit`] already establish: `width_emu` and `rgb_hex`
+/// are two genuinely independent `CT_LineProperties` concerns (an
+/// attribute and a nested child -- [`crate::emit::LnWrite`]'s own doc
+/// comment), so "set the width alone", "set the color alone", or both
+/// together in one call/one re-save are all real, useful shapes this
+/// primitive supports -- not the single indivisible choice
+/// [`ShapeFillEdit`]'s own two variants represent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShapeLineEdit {
+    /// New solid RGB line color (`a:ln/a:solidFill/a:srgbClr@val`),
+    /// case-insensitive six-hex-digit input ([`parse_rgb_hex`] -- the
+    /// identical validation rule [`ShapeFillEdit::Solid`]/
+    /// [`SlideBackgroundEdit::Solid`] already commit to); `None` leaves
+    /// the line's own fill child untouched. `Some` with an invalid hex
+    /// fails the whole call with [`EditError::InvalidLineColor`].
+    pub rgb_hex: Option<String>,
+    /// New `a:ln@w` (line width, EMU; ECMA `ST_LineWidth`); `None` leaves
+    /// `@w` untouched. `Some(w)` with `w < 0` fails the whole call with
+    /// [`EditError::InvalidLineWidth`] -- see that variant's own doc
+    /// comment for why no narrower upper bound is enforced.
+    pub width_emu: Option<i64>,
+}
+
+impl ShapeLineEdit {
+    /// True when both fields are `None` -- no actual change requested.
+    fn is_empty(&self) -> bool {
+        self.rgb_hex.is_none() && self.width_emu.is_none()
+    }
+}
+
+/// **First-slice proof-of-primitive** -- see this module's own doc
+/// comment for the general "mutate a value, then re-save" posture every
+/// entry point in this module shares. Targets `p:spPr/a:ln` (ECMA-376
+/// §20.1.2.2.24 `CT_LineProperties`) -- schema-positioned as
+/// `p:spPr`'s own next sequence slot immediately after the fill choice
+/// (`EG_FillProperties?, ln?, EG_EffectProperties?, …` -- see
+/// [`set_shape_fill_and_reserialize`]'s own doc comment for the fuller
+/// sequence this is a part of).
+///
+/// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
+/// the named part, reads (never mutates) the target shape's
+/// [`crate::tree::SpPr::ln`] to decide (a) whether `a:ln` itself is
+/// pre-existing or being freshly inserted, and (b), when `rgb_hex` is
+/// `Some`, whether `a:ln`'s own nested fill child is being freshly
+/// inserted or is replacing an already-recognized prior choice
+/// ([`crate::emit::LnFillEdit`] -- "up to 2 levels of fresh-vs-replace
+/// nesting", this primitive's own defining shape), and re-emits via
+/// [`crate::emit::emit_edited_part`] with [`crate::emit::EditKind::ShapeLine`]
+/// -- see [`crate::emit::emit_sp_pr_ln`]/[`crate::emit::emit_ln`]'s own
+/// doc comments for the exact splice mechanics.
+///
+/// A pre-existing `a:ln` whose own nested fill choice is
+/// `a:noFill`/`a:solidFill` is freely replaced by a `Some(rgb_hex)` edit
+/// (this crate's other recognized/replaceable pair, the same two
+/// [`set_shape_fill_and_reserialize`] itself recognizes at the level
+/// above -- `a:noFill` is not treated as "unsupported" here: turning an
+/// explicit "no line color" back into a solid one is exactly the kind of
+/// edit this primitive exists to make). A pre-existing `a:ln` whose own
+/// nested fill choice is anything else (`a:gradFill`/`a:pattFill`/
+/// `a:grpFill` -- `a:blipFill` is not a legal `EG_LineFillProperties`
+/// choice at all, ECMA `CT_LineProperties`'s own narrower five-way group)
+/// is rejected with [`EditError::UnsupportedExistingLineFill`] rather
+/// than silently overwritten, the identical REL-REQ-5 posture
+/// [`set_shape_fill_and_reserialize`]'s own
+/// [`EditError::UnsupportedExistingFill`] already establishes one schema
+/// level up -- this check is only ever reached when `rgb_hex` is `Some`
+/// (a width-only edit never inspects, and therefore never rejects on,
+/// `a:ln`'s own existing fill child at all).
+///
+/// # Errors
+///
+/// [`EditError::NoLineChangeRequested`] when `line` has both fields
+/// `None`, checked *before* `pptx_bytes` is even opened -- the same
+/// earliest-possible "reject before writing anything" point
+/// [`set_shape_transform_and_reserialize`]'s own
+/// [`EditError::NoTransformChangeRequested`] check already establishes
+/// (also first). [`EditError::InvalidLineColor`] when `rgb_hex` is `Some`
+/// with an invalid hex value, checked next, still before `pptx_bytes` is
+/// opened. [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`]/
+/// [`EditError::ShapeNotFound`]/[`EditError::ShapeHasNoSpPr`] for the
+/// usual identity-resolution failures (unchanged meaning from every other
+/// entry point in this module). [`EditError::InvalidLineWidth`] when
+/// `width_emu` is `Some(w)` with `w < 0`, checked after the target shape
+/// is found (matching [`EditError::InvalidExtent`]'s own established
+/// positioning). [`EditError::UnsupportedExistingLineFill`] per this
+/// function's own doc comment above.
+pub fn set_shape_line_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    line: ShapeLineEdit,
+) -> Result<Vec<u8>, EditError> {
+    if line.is_empty() {
+        return Err(EditError::NoLineChangeRequested { shape_id });
+    }
+    let rgb_hex_bytes_opt = match &line.rgb_hex {
+        Some(rgb_hex) => match parse_rgb_hex(rgb_hex) {
+            Some(normalized) => Some(rgb_hex_bytes(&normalized)),
+            None => {
+                return Err(EditError::InvalidLineColor {
+                    shape_id,
+                    rgb_hex: rgb_hex.clone(),
+                });
+            }
+        },
+        None => None,
+    };
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let (ln_ordinal, fill_edit) = {
+        let shape = find_shape(&lifted.tree.shapes, shape_id)
+            .ok_or(EditError::ShapeNotFound { shape_id })?;
+        let sp_pr = shape
+            .sp_pr
+            .as_ref()
+            .ok_or(EditError::ShapeHasNoSpPr { shape_id })?;
+        match &sp_pr.ln {
+            None => {
+                let fill_edit = if rgb_hex_bytes_opt.is_some() {
+                    LnFillEdit::Inserted
+                } else {
+                    LnFillEdit::Untouched
+                };
+                (None, fill_edit)
+            }
+            Some(existing_ln) => {
+                let fill_edit = if rgb_hex_bytes_opt.is_none() {
+                    LnFillEdit::Untouched
+                } else {
+                    match &existing_ln.fill {
+                        None => LnFillEdit::Inserted,
+                        Some(existing_fill) => match existing_fill.kind {
+                            FillChoiceKind::NoFill | FillChoiceKind::Solid => {
+                                LnFillEdit::Replaced {
+                                    ordinal: existing_fill.at.ordinal,
+                                }
+                            }
+                            other => {
+                                return Err(EditError::UnsupportedExistingLineFill {
+                                    shape_id,
+                                    kind: other,
+                                });
+                            }
+                        },
+                    }
+                };
+                (Some(existing_ln.at.ordinal), fill_edit)
+            }
+        }
+    };
+
+    if let Some(w) = line.width_emu {
+        if w < 0 {
+            return Err(EditError::InvalidLineWidth {
+                shape_id,
+                width_emu: w,
+            });
+        }
+    }
+
+    let write = LnWrite {
+        w_emu: line.width_emu,
+        rgb_hex: rgb_hex_bytes_opt,
+    };
+    let w_touched = line.width_emu.is_some();
+
+    let new_part_bytes = emit_edited_part(
+        &tree,
+        &lifted,
+        shape_id,
+        EditKind::ShapeLine {
+            write,
+            w_touched,
+            fill_edit,
+            ln_ordinal,
+        },
+    )
+    .ok_or_else(|| EditError::Internal {
+        detail: format!(
+            "{part_name}: shape identity resolved during lookup but not during re-emit"
+        ),
+    })?;
+
+    reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )
 }
