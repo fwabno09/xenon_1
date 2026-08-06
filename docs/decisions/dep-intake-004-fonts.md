@@ -345,3 +345,28 @@ Resolved for x86_64-pc-windows-gnu (this commit's `cargo tree`):
   needed once shaping grows past single-run LTR), slotmap, indexmap,
   thiserror, serde/serde_json.
 - cargo-deny / cargo-vet wiring remains a tool intake (not sanctioned).
+
+## Addendum (2026-08-06, SPEC-04 round 2) — `skrifa` promoted to a real
+## dependency of `xenon-core`
+
+Not a new crate/version admission — `skrifa 0.45.1` was already pinned by
+this intake (above) and already a *real* dependency of `xenon-raster`
+(glyph-outline extraction) plus a *dev-only* dependency of `xenon-core`
+since the `font_conformance.rs` acceptance test (SPEC-04 round 1). This
+addendum records the one thing that changed: `crates/xenon-core/Cargo.toml`
+moves `skrifa` from `[dev-dependencies]` to `[dependencies]`, because
+`xenon_core::fonts::read_fs_type_from_font_bytes` (new this round, LR-REQ-25
+real-font-byte-parsing closure — see `docs/PROGRESS.md`'s SPEC-04-r2 entry)
+is production code, not test-only, and it calls `skrifa::FontRef`/
+`skrifa::raw::TableProvider::os2()` directly to read a candidate embedded
+font's real `OS/2.fsType` bits. `Cargo.lock` is unchanged by this
+promotion (confirmed via `git diff --stat Cargo.lock`) — the dependency
+graph was already fully resolved; only which crate's manifest declares a
+non-dev edge to it changed. `layer_check.rs`'s ARCH-REQ-1 edge-set check is
+unaffected (it only scans workspace-internal `xenon-*` crate names, not
+third-party dependency lines). No new licence/maintenance/unsafe-surface/
+determinism review is needed — sections "Accepted crate: skrifa 0.45.1"
+above already cover all of that for the crate itself; this addendum exists
+only so a future reader of `xenon-core/Cargo.toml`'s new `[dependencies]`
+line has a paper trail for why it moved, rather than wondering whether it
+was added without any intake at all.
