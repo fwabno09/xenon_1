@@ -365,7 +365,13 @@ fn level_name(level: tracing::Level) -> &'static str {
 /// that is NOT construction-safe -- [`JsonVisitor::record_debug`]'s
 /// deliberately-unreachable-from-sanctioned-code fallback -- can never
 /// itself produce invalid JSON even if it is ever (mis-)reached.
-fn write_json_string(out: &mut String, s: &str) {
+///
+/// `pub(crate)` (not private): `crate::bundle`'s own hand-rolled
+/// `manifest.json` writer (SPEC-19 OBS-REQ-7) reuses this exact escaper
+/// rather than re-deriving a second copy of the same "how does this
+/// module emit a JSON string" logic -- one escaper, two closed JSON
+/// shapes (the NDJSON log schema and the bundle manifest schema).
+pub(crate) fn write_json_string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -533,6 +539,25 @@ pub fn install_from_env(engine_version: &'static str) -> Option<tracing::subscri
     let level = parse_xenon_log_level(&raw)?;
     let subscriber = JsonLineSubscriber::new(std::io::stderr(), engine_version, level);
     Some(tracing::subscriber::set_default(subscriber))
+}
+
+/// Runs `f` with `subscriber` installed as the thread-local default for
+/// exactly the duration of the call, restoring whatever was previously
+/// installed (if anything -- e.g. [`install_from_env`]'s own process-wide
+/// guard) afterward. The one sanctioned way for another module in this
+/// crate to get a *scoped* subscriber without itself becoming a second
+/// chokepoint: `crate::bundle`'s debug-bundle builder (SPEC-19 OBS-REQ-7)
+/// needs to capture exactly one operation's own log lines independent of
+/// whatever `XENON_LOG` happens to be set to, and reaching the underlying
+/// dispatch API directly from outside this file would itself be a
+/// violation of `crates/xenon-core/tests/obs_lint.rs`'s "no raw dispatch
+/// calls outside this file" check, which has no carve-out for "well, it's
+/// still inside `xenon-core`".
+pub fn with_scoped_subscriber<W, R>(subscriber: JsonLineSubscriber<W>, f: impl FnOnce() -> R) -> R
+where
+    W: Write + Send + 'static,
+{
+    tracing::subscriber::with_default(subscriber, f)
 }
 
 #[cfg(test)]
