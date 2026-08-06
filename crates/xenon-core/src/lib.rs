@@ -40,3 +40,7 @@ pub mod render;
 pub mod shape_kind;
 pub mod text;
 pub mod theme;
+/// SPEC-06's first production `verify()` entry point: see the module's
+/// own doc comment for exactly what real-file wiring lands here and what
+/// (most of the taxonomy, all three oracles) honestly still does not.
+pub mod verify;
