@@ -551,6 +551,23 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// [`render_scene_png_core`]/[`render_scene_jpeg_core`] share this one
 /// real implementation (not two copies that could silently drift apart)
 /// and differ only in which encoder they call on the result.
+///
+/// **`ole_placeholders` (added this round)**: shapes whose `ObjectId`
+/// appears in this list paint SPEC-17's own OLE/embedded-object "framed
+/// placeholder" ([`crate::placeholder::ole_object_placeholder`]) across
+/// their own resolved bounds and skip every other paint step entirely —
+/// no `fill`/`gradient`/`images` lookup, no stroke, no `glyph_runs` (see
+/// the call site's own comment for why a `GraphicFrame` node must never
+/// fall through to the default stroke [`crate::shape_kind`]'s "unpaintable"
+/// discipline names, at `xenon-core`, for graphic frames generally).
+/// [`render_scene_png_core`]/[`render_scene_jpeg_core`] both pass `&[]`
+/// here (their own callers — every existing public wrapper in this module
+/// — never had an OLE-placeholder concept to plumb through); only the
+/// two dedicated `..._and_ole_placeholders` entry points below pass a real
+/// list, so this is the one and only place the new behavior actually
+/// lives — every one of this module's existing ~12 call sites into
+/// [`render_scene_png_core`]/[`render_scene_jpeg_core`] keeps its exact
+/// pre-existing signature and behavior, unchanged.
 #[allow(clippy::too_many_arguments)]
 fn paint_scene(
     resolved: &ResolvedScene,
@@ -565,6 +582,7 @@ fn paint_scene(
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
     images: &[(ObjectId, Vec<u8>)],
+    ole_placeholders: &[ObjectId],
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -590,6 +608,24 @@ fn paint_scene(
             continue; // degenerate/out-of-range coordinates
         };
         let quad = QuadPath { corners };
+        // SPEC-17 OLE/embedded-object "framed placeholder": checked
+        // before any of `fill`/`gradient`/`images`/`stroke`/`glyph_runs`
+        // and, when it matches, replaces every one of them for this node
+        // — a `p:graphicFrame` (the only node type ever placed in
+        // `ole_placeholders`, `xenon_core::shape_kind::
+        // slide_ole_object_ids`) has no `p:spPr` at all, so unlike a
+        // picture's own `image_painted` (which still falls through to the
+        // shared default stroke below), there is no legitimate fallback
+        // paint step to run afterward for one of these nodes — `continue`
+        // skips the rest of this node's own loop body outright, same
+        // "nothing else about this node's paint is real" posture
+        // `crate::shape_kind::slide_unpaintable_ids`'s own doc comment
+        // already established for why a `GraphicFrame` must never reach
+        // the ordinary per-shape paint logic unfiltered.
+        if ole_placeholders.contains(&src.id) {
+            backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder());
+            continue;
+        }
         let fill = fills.iter().find(|(id, _)| *id == src.id).map(|&(_, f)| f);
         // `EG_FillProperties` is a choice group — a shape's fill is never
         // both a solid color and a gradient — so a `gradients` entry, if
@@ -769,8 +805,19 @@ fn render_scene_png_core(
     images: &[(ObjectId, Vec<u8>)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
-        resolved, fills, kinds, strokes, widths, styles, scale_fx, background, gradients,
-        glyph_runs, font_bytes, images,
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -795,8 +842,120 @@ fn render_scene_jpeg_core(
     images: &[(ObjectId, Vec<u8>)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
-        resolved, fills, kinds, strokes, widths, styles, scale_fx, background, gradients,
-        glyph_runs, font_bytes, images,
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        &[],
+    )?;
+    encode_jpeg(buf.width, buf.height, &buf.pixels)
+}
+
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`]'s
+/// sibling with one further capability layered on top: shapes whose
+/// `ObjectId` appears in `ole_placeholders` paint SPEC-17's own OLE/
+/// embedded-object "framed placeholder" ([`crate::placeholder::
+/// ole_object_placeholder`], [`paint_scene`]'s own doc comment for the
+/// full account of why this replaces every other paint step for that node
+/// rather than layering under/over it the way `images` layers under
+/// `fill`/`gradient`) instead of the silent nothing a `p:graphicFrame`
+/// painted before this function existed. A shape absent from
+/// `ole_placeholders` renders exactly as
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`]
+/// would, so this is behavior-identical whenever `ole_placeholders` is
+/// empty.
+///
+/// **Why a new function rather than extending
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`]
+/// in place** (the convention `xenon_core::render::render_slide_png_with_theme`'s
+/// own doc comment states for *that* crate's "current richest entry
+/// point"): that function's own signature is pinned by roughly a dozen
+/// existing call sites across this module's own unit tests and
+/// `xenon-core`'s `render_e2e.rs` suite; [`paint_scene`]'s own doc comment
+/// has the full account of why the new parameter lives one layer down
+/// instead (`render_scene_png_core`/`render_scene_jpeg_core` both default
+/// it to `&[]`) rather than rippling through every one of those. This
+/// function, and its JPEG sibling below, are the only two callers that
+/// ever pass a real `ole_placeholders` list — `xenon_core::render::
+/// resolve_slide_render_inputs`'s own new `ole_objects` field.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>)],
+    ole_placeholders: &[ObjectId],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+    )?;
+    encode_png(buf.width, buf.height, &buf.pixels)
+}
+
+/// The direct JPEG sibling of
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders`]
+/// — identical parameters and paint pipeline, diverging only at the final
+/// [`encode_jpeg`] call, same relationship
+/// [`render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images`]
+/// already has with its own PNG sibling.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>)],
+    ole_placeholders: &[ObjectId],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }

@@ -19,9 +19,9 @@ use xenon_model::tree::AlignKind;
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{GlyphRunPaint, GradientStop, LinearGradient, Rgba8, StrokeStyle};
 use xenon_raster::render::{
-    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images,
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders,
     render_scene_png,
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images,
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders,
 };
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
@@ -31,7 +31,7 @@ use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 use crate::fonts::{resolve_face, FontFamily, CARLITO_REGULAR};
 use crate::image::resolve_slide_images;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
-use crate::shape_kind::{slide_path_kinds, slide_unpaintable_ids};
+use crate::shape_kind::{slide_ole_object_ids, slide_path_kinds, slide_unpaintable_ids};
 use crate::text::{
     resolve_slide_paragraph_aligns, resolve_slide_run_styles, resolve_slide_text_runs,
     ResolvedParagraphAlign, ResolvedRunStyle, ResolvedTextRun,
@@ -425,6 +425,18 @@ pub struct SlideSceneWithFills {
     /// renderer's own hairline-stroke default (painted for every shape
     /// absent from `strokes`) never fabricates an outline for one.
     pub unpaintable: Vec<ObjectId>,
+    /// The strict *subset* of [`Self::unpaintable`]
+    /// ([`crate::shape_kind::slide_ole_object_ids`]) whose own
+    /// `graphic_ref.uri` names the OLE/embedded-object graphic type
+    /// (SPEC-17's own "OLE/embedded objects" asset-class row: "framed
+    /// placeholder (GraphicFrame bounds)"). [`resolve_slide_render_inputs`]
+    /// keeps exactly these ids in the scene it hands to the raster
+    /// backend — routed to `xenon_raster`'s own dedicated OLE-placeholder
+    /// paint step — rather than dropping them the way every other
+    /// `GraphicFrame` kind (chart, SmartArt, table, unrecognized) still
+    /// is; those keep today's pre-existing "resolved geometry, never
+    /// painted" behavior, unchanged by this field's addition.
+    pub ole_objects: Vec<ObjectId>,
     /// Every shape's own resolved every-**run** text/size/color
     /// ([`crate::text::resolve_slide_text_runs`], SPEC-04 LR-A3's
     /// shaping step, SPEC-16 FONT-REQ-1's bundled Carlito font) — **one
@@ -687,6 +699,7 @@ pub fn resolve_slide_scene_with_theme(
         .collect();
 
     let unpaintable = slide_unpaintable_ids(&lifted.tree);
+    let ole_objects = slide_ole_object_ids(&lifted.tree);
 
     // Reuses the same already-computed total-with-defaults `clr_map`/
     // `scheme` as `background` above -- an empty ClrMap/ColorScheme
@@ -708,6 +721,7 @@ pub fn resolve_slide_scene_with_theme(
         background,
         gradients,
         unpaintable,
+        ole_objects,
         text_runs,
         images,
         run_styles,
@@ -760,7 +774,7 @@ pub fn render_slide_png_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
@@ -773,6 +787,7 @@ pub fn render_slide_png_with_theme(
         &inputs.glyph_runs,
         CARLITO_REGULAR,
         &inputs.images,
+        &inputs.ole_objects,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -806,7 +821,7 @@ pub fn render_slide_jpeg_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
-    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
@@ -819,6 +834,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.glyph_runs,
         CARLITO_REGULAR,
         &inputs.images,
+        &inputs.ole_objects,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -845,6 +861,13 @@ struct SlideRenderInputs {
     gradients: Vec<(ObjectId, LinearGradient)>,
     glyph_runs: Vec<(ObjectId, GlyphRunPaint)>,
     images: Vec<(ObjectId, Vec<u8>)>,
+    /// SPEC-17 OLE/embedded-object "framed placeholder" ids
+    /// ([`SlideSceneWithFills::ole_objects`]) — the one `GraphicFrame`
+    /// sub-kind [`resolve_slide_render_inputs`] deliberately keeps in
+    /// `scene` rather than filtering out alongside every other
+    /// `unpaintable` id, so `xenon_raster` can paint its own dedicated
+    /// placeholder for exactly these shapes.
+    ole_objects: Vec<ObjectId>,
 }
 
 fn resolve_slide_render_inputs(
@@ -861,6 +884,7 @@ fn resolve_slide_render_inputs(
         background,
         gradients,
         unpaintable,
+        ole_objects,
         text_runs,
         images,
         run_styles,
@@ -868,15 +892,26 @@ fn resolve_slide_render_inputs(
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
-    // theme`), but must never reach the raster backend: that backend
-    // paints its hairline-stroke default for every shape it is handed,
-    // regardless of kind, and a GraphicFrame has no `p:spPr` to ever
-    // stroke (see `unpaintable`'s own doc comment) -- filtering here,
-    // right before rasterizing, is the one place that distinction can be
-    // enforced without teaching xenon-raster about model-layer shape
-    // kinds it is not layered to depend on.
+    // theme`), but must never reach the raster backend's own default
+    // fill/stroke logic: that backend paints its hairline-stroke default
+    // for every shape it is handed, regardless of kind, and a
+    // GraphicFrame has no `p:spPr` to ever stroke (see `unpaintable`'s
+    // own doc comment) -- filtering here, right before rasterizing, is
+    // the one place that distinction can be enforced without teaching
+    // xenon-raster about model-layer shape kinds it is not layered to
+    // depend on. **`ole_objects` is the one deliberate exception (SPEC-17
+    // MEDIA-REQ-3, added this round)**: those ids are always a subset of
+    // `unpaintable` (`SlideSceneWithFills::ole_objects`'s own doc
+    // comment), so excluding them from the removal predicate below keeps
+    // their resolved geometry in `scene` -- reaching the raster backend's
+    // own `ole_placeholders` parameter (passed separately below) instead
+    // of its default per-shape fill/stroke/glyph-run logic, which
+    // `xenon_raster::render::paint_scene`'s own doc comment confirms never
+    // runs for an id in that list.
     if !unpaintable.is_empty() {
-        scene.shapes.retain(|s| !unpaintable.contains(&s.id));
+        scene
+            .shapes
+            .retain(|s| !unpaintable.contains(&s.id) || ole_objects.contains(&s.id));
     }
     let fills: Vec<(ObjectId, Rgba8)> = fills
         .into_iter()
@@ -899,6 +934,7 @@ fn resolve_slide_render_inputs(
         gradients,
         glyph_runs,
         images,
+        ole_objects,
     })
 }
 
