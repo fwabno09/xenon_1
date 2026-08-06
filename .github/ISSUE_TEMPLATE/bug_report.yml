@@ -1,0 +1,75 @@
+name: Bug report
+description: >-
+  Engine behavior that doesn't match the spec or its own documented
+  contract (crash, panic, wrong output, wrong error) -- not a fidelity gap
+  against real PowerPoint output specifically (use "Fidelity gap" for
+  that).
+title: "[bug] "
+labels: ["defect"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        DEV-REQ-6 (specs/spec21.tex): a bug report needs a version triple,
+        platform, a debug bundle or a repro-deck statement, and expected
+        vs. actual -- filled fields are how this gets triaged fast.
+
+        **Security-sensitive?** Do NOT file it here. See `SECURITY.md` --
+        DEV-REQ-6 is explicit that security reports are a private channel,
+        never a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Version triple
+      description: >-
+        `xenon --version` output, or the crate version + git commit SHA
+        you built from.
+      placeholder: "xenon 0.3.1 (a1b2c3d)"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS and CPU architecture.
+      placeholder: "Windows 11 x86_64 / ubuntu-22.04 x86_64 / macOS 14 arm64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Debug bundle or repro-deck statement
+      description: >-
+        Attach the engine's debug bundle (or `xenon open FILE --json`
+        output), OR attach/name the minimal .pptx that reproduces this and
+        say which slide/shape triggers it. One of the two is required --
+        neither is optional padding, both help different failure modes.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the exact error text/panic message if there is one.
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity, if you have a guess (triage will confirm)
+      description: >-
+        Per the issue taxonomy: s1 = a fidelity/determinism/safety promise
+        broken.
+      options:
+        - "unknown -- let triage decide"
+        - "s1 (fidelity/determinism/safety promise broken)"
+        - "s2"
+        - "s3"
+    validations:
+      required: false

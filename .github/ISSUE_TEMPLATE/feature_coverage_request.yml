@@ -1,0 +1,53 @@
+name: Feature or coverage request
+description: >-
+  A capability or fidelity dimension that should exist on the SPEC-15
+  coverage grid, or an existing grid row (U/A/M state) you want
+  reprioritized.
+title: "[feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        DEV-REQ-6 (specs/spec21.tex): a feature/coverage request maps to a
+        SPEC-15 coverage grid row -- name the row if it exists, or propose
+        one if it doesn't. Note this repo's issue-label closed set
+        (specs/spec21.tex "Issue taxonomy") has no dedicated `feature`
+        label yet; triage assigns `corpus` (fixture/manifest work) or
+        `rfc` (if this would move a grid row backward, or change a Hard
+        gate) as appropriate -- that gap is tracked, not silently papered
+        over.
+  - type: input
+    id: grid_row
+    attributes:
+      label: SPEC-15 coverage grid row
+      description: >-
+        Existing row id/name (e.g. `a:custDash`), or "new row" plus your
+        proposed name if this doesn't exist on the grid yet.
+    validations:
+      required: true
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case
+      description: What real deck/workflow needs this?
+    validations:
+      required: true
+  - type: textarea
+    id: current_gap
+    attributes:
+      label: Why current coverage is insufficient
+      description: >-
+        What state is the row in today (U/A/M), and what's missing for
+        your use case specifically?
+    validations:
+      required: true
+  - type: input
+    id: corpus_evidence
+    attributes:
+      label: Corpus frequency / pilot demand evidence, if you have it
+      description: >-
+        Per the intake-priority formula (SPEC-21): corpus frequency and
+        distinct pilot demand both move this up the queue. Optional, but
+        it's the fastest way to get looked at.
+    validations:
+      required: false

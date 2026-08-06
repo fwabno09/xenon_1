@@ -1,0 +1,9 @@
+# DEV-REQ-6 (specs/spec21.tex): the four issue templates in this
+# directory are Bug, Fidelity gap, Feature/coverage request, and (per
+# DEV-REQ-6's own text) Security -- but Security is explicitly "private
+# channel per SECURITY.md, never a public issue", so it deliberately does
+# NOT get a form here (a form would create exactly the public issue
+# DEV-REQ-6 says never to create). blank_issues_enabled: false so every
+# report is routed through a template that asks for the fields DEV-REQ-6
+# requires, instead of an empty free-text box.
+blank_issues_enabled: false

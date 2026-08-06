@@ -1,0 +1,57 @@
+name: Fidelity gap
+description: >-
+  A real deck's structure, geometry, or declared coverage doesn't match
+  the correct oracle -- the engine ran without crashing but the result (or
+  what it claims about itself) is wrong.
+title: "[fidelity] "
+labels: ["defect", "corpus"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        DEV-REQ-6 (specs/spec21.tex): a fidelity-gap report needs a
+        fixture or repro deck, plus the oracle expectation class it fails
+        against -- "it looks wrong" isn't actionable, "the geometry oracle
+        says X and the engine produced Y" is.
+  - type: textarea
+    id: fixture
+    attributes:
+      label: Fixture or repro deck
+      description: >-
+        A corpus/Test_Examples manifest id if this is already in the
+        corpus, OR attach the minimal .pptx that shows the gap and name
+        the slide/shape/object.
+    validations:
+      required: true
+  - type: dropdown
+    id: oracle_class
+    attributes:
+      label: Oracle expectation class (D19)
+      description: Which oracle says the engine is wrong?
+      options:
+        - structure (part/relationship/tree shape)
+        - geometry (position, size, path, transform)
+        - declared coverage (the coverage block claims Modeled/Approximated
+          for something it doesn't actually handle, or vice versa)
+        - other / not sure
+    validations:
+      required: true
+  - type: textarea
+    id: what_is_wrong
+    attributes:
+      label: What the oracle says vs. what the engine produced
+      description: >-
+        Be concrete: attach the expected structure/geometry description or
+        the coverage-block excerpt you'd expect, next to what you actually
+        got.
+    validations:
+      required: true
+  - type: input
+    id: grid_row
+    attributes:
+      label: SPEC-15 coverage grid row (if you know it)
+      description: >-
+        e.g. `a:custDash`, `media:emf` -- leave blank if you don't know the
+        grid; triage will map it.
+    validations:
+      required: false
