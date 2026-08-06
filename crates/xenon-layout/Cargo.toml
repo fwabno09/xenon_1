@@ -24,6 +24,15 @@ unicode-bidi = { workspace = true }
 # intake 007 (docs/decisions/dep-intake-007-unicode-linebreak.md): SPEC-04
 # LR-A3 step 4, UAX #14 line-break-opportunity enumeration (LR-REQ-7a).
 unicode-linebreak = { workspace = true }
+# intake 002 (docs/decisions/dep-intake-002-sha2.md): already pinned and
+# approved for `ObjectId` derivation (xenon-model) and reused directly
+# (not just transitively) by three other crates already -- this is a new
+# *consumer* of the existing pin, not a new third-party admission. SPEC-10
+# DET-REQ-3's `scene::geometry_fingerprint` hashes `ResolvedScene`
+# (defined in this crate) into the canonical SHA-256 comparand; the
+# hashing lives beside the type it hashes rather than forcing every
+# caller to serialize `ResolvedScene` by hand.
+sha2 = { workspace = true }
 
 [dev-dependencies]
 # Shared, purpose-built test-font corpus from the same project (fontations)

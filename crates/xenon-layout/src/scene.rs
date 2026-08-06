@@ -39,6 +39,7 @@
 //! not a claim of pixel-exact rotated geometry.
 
 use crate::affine::{child_remap_transform, normalize_rot_60k, shape_local_transform, Affine2Fx};
+use sha2::{Digest, Sha256};
 // Re-exported (not just `use`d): xenon-raster consumes `ResolvedShape` by
 // value and needs to name `ObjectId` (e.g. for `src` field access /
 // diagnostics correlation, RN-REQ-3) without its own direct dependency on
@@ -217,6 +218,80 @@ pub fn resolve_scene_with_chain(
         shapes,
         notes,
     }
+}
+
+/// SPEC-10 DET-REQ-3: a canonical SHA-256 digest over `scene`'s resolved
+/// geometry — the cross-platform determinism comparand ("Hash rules",
+/// DET-REQ-8's fourth artifact class). Two independent resolutions of the
+/// same input (same shape tree, same slide dimensions) must produce the
+/// identical digest, on any platform, forever — that is the entire point
+/// of a fingerprint DET-REQ-2/7 can compare cross-platform without ever
+/// shipping raw pixels.
+///
+/// **Honest scope**: DET-REQ-3's own text names three inputs — "rects,
+/// transforms, per-line glyph ids + advances". Only the first two exist as
+/// an addressable value at this layer: [`ResolvedScene`] *is* "rects +
+/// transforms" (every [`ResolvedShape`]'s `transform`, `local_off`,
+/// `local_ext` — the exact fields [`ResolvedShape::device_aabb`] derives
+/// its rects from). Per-line glyph ids/advances are computed several
+/// layers downstream, inside `xenon-core::render`'s text-shaping pipeline
+/// ([`crate::shape::ShapedGlyphEmu`]), and are not threaded back into
+/// `ResolvedScene` or any other single hashable value yet — there is no
+/// producer to fingerprint, the same gap
+/// `crates/xenon-core/tests/determinism.rs`'s own module doc records for
+/// DET-REQ-8's IR/report artifact classes. This function covers the
+/// geometry half of DET-REQ-3 only; a later slice that folds shaped-glyph
+/// output into (or alongside) `ResolvedScene` should *extend* this hash
+/// (e.g. append a distinct section after the existing one, never
+/// interleave), not replace it, so old fingerprints stay meaningful as a
+/// floor rather than silently changing meaning underfoot.
+///
+/// **Canonical form** (fixed-width little-endian integers throughout, so
+/// the byte stream has exactly one valid encoding per input — ARCH-REQ-18's
+/// "no floats in resolved geometry" rule already means every field hashed
+/// here is an exact integer, so there is no rounding-mode or textual-
+/// formatting ambiguity to canonicalize away, only a byte-order choice):
+/// `slide_w_emu`, `slide_h_emu` (`i64` each), then the shape count (`u64`
+/// — so an empty scene and a hypothetical future zero-byte shape record
+/// cannot collide on "no shape bytes at all"), then, **in
+/// `scene.shapes` order** (order is deliberately part of the fingerprint:
+/// z-order is observable render behavior, RN-REQ-17, so a
+/// reordering-without-content-change bug must change the digest too — the
+/// project's own "check ORDER/STRUCTURE, not just presence" standing test
+/// discipline applied to this hash), each shape's [`ObjectId`] raw 16
+/// bytes, its [`Affine2Fx`]'s six fixed-point components (`a, b, c, d, e,
+/// f`, in that field order), `local_off`, `local_ext`, `rot_60kdeg`,
+/// `flip_h`, `flip_v`.
+///
+/// **Deliberately excludes `scene.notes`**: a [`LayoutNote`] is
+/// diagnostic commentary *about* resolution (a missing transform, a
+/// degenerate child extent), not itself "resolved geometry" in DET-REQ-3's
+/// sense. DET-REQ-8 already lists "canonical report JSON" as its own,
+/// separate hashable artifact class; a future slice that wants notes
+/// covered by the determinism gate too should hash them under that class,
+/// not fold them silently into the geometry comparand here.
+#[must_use]
+pub fn geometry_fingerprint(scene: &ResolvedScene) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(scene.slide_w_emu.to_le_bytes());
+    hasher.update(scene.slide_h_emu.to_le_bytes());
+    hasher.update((scene.shapes.len() as u64).to_le_bytes());
+    for shape in &scene.shapes {
+        hasher.update(shape.id.as_bytes());
+        hasher.update(shape.transform.a.to_le_bytes());
+        hasher.update(shape.transform.b.to_le_bytes());
+        hasher.update(shape.transform.c.to_le_bytes());
+        hasher.update(shape.transform.d.to_le_bytes());
+        hasher.update(shape.transform.e.to_le_bytes());
+        hasher.update(shape.transform.f.to_le_bytes());
+        hasher.update(shape.local_off.0.to_le_bytes());
+        hasher.update(shape.local_off.1.to_le_bytes());
+        hasher.update(shape.local_ext.0.to_le_bytes());
+        hasher.update(shape.local_ext.1.to_le_bytes());
+        hasher.update(shape.rot_60kdeg.to_le_bytes());
+        hasher.update([u8::from(shape.flip_h), u8::from(shape.flip_v)]);
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 fn walk_with_chain(
@@ -861,6 +936,142 @@ mod tests {
             vec![LayoutNote::MissingTransform {
                 object_id: ObjectId::from_key("slide#plain")
             }]
+        );
+    }
+
+    // ---- SPEC-10 DET-REQ-3: `geometry_fingerprint` --------------------
+
+    fn resolved_shape(id_key: &str, off: (i64, i64), ext: (i64, i64)) -> ResolvedShape {
+        ResolvedShape {
+            id: ObjectId::from_key(id_key),
+            transform: Affine2Fx {
+                e: off.0,
+                f: off.1,
+                ..Affine2Fx::IDENTITY
+            },
+            local_off: off,
+            local_ext: ext,
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        }
+    }
+
+    fn scene_of(shapes: Vec<ResolvedShape>) -> ResolvedScene {
+        ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes,
+            notes: Vec::new(),
+        }
+    }
+
+    /// DET-REQ-3's own stated purpose: two *independent* resolutions of
+    /// the identical input tree must fingerprint identically. Builds two
+    /// entirely separate `ShapeTree` values from scratch (not two
+    /// references to the same one) and resolves each independently, so
+    /// this exercises `resolve_scene` itself, not just
+    /// `geometry_fingerprint` in isolation.
+    #[test]
+    fn same_input_resolved_independently_twice_yields_identical_fingerprint() {
+        fn build() -> ShapeTree {
+            tree_of(vec![
+                shape(
+                    "p1#1",
+                    Some(xfrm(
+                        Some((838_200, 365_125)),
+                        Some((10_515_600, 1_325_563)),
+                        None,
+                        None,
+                        0,
+                        false,
+                        false,
+                    )),
+                ),
+                shape(
+                    "p1#2",
+                    Some(xfrm(
+                        Some((1_000_000, 2_000_000)),
+                        Some((400_000, 200_000)),
+                        None,
+                        None,
+                        5_400_000,
+                        true,
+                        false,
+                    )),
+                ),
+            ])
+        }
+        let scene_a = resolve_scene(&build(), 12_192_000, 6_858_000);
+        let scene_b = resolve_scene(&build(), 12_192_000, 6_858_000);
+        assert_eq!(scene_a.shapes.len(), 2, "sanity: both shapes resolved");
+        assert_eq!(
+            geometry_fingerprint(&scene_a),
+            geometry_fingerprint(&scene_b),
+            "two independent resolves of the identical input must fingerprint identically"
+        );
+    }
+
+    /// A scene with genuinely different content must not collide with the
+    /// above — otherwise a constant/degenerate hash would trivially pass
+    /// the identical-input test above too.
+    #[test]
+    fn different_input_yields_a_different_fingerprint() {
+        let a = scene_of(vec![resolved_shape("s1", (100, 100), (300, 400))]);
+        let b = scene_of(vec![resolved_shape("s1", (100, 100), (300, 401))]);
+        assert_ne!(geometry_fingerprint(&a), geometry_fingerprint(&b));
+    }
+
+    /// ORDER/STRUCTURE, not just presence: the identical two shapes in a
+    /// different relative order must fingerprint differently, since
+    /// z-order is observable render behavior (RN-REQ-17) — a reordering
+    /// bug with no content change must trip the determinism gate, not
+    /// slide past it because "the same shapes are all still present".
+    #[test]
+    fn geometry_fingerprint_distinguishes_shape_order() {
+        let sh_a = resolved_shape("s1", (100, 100), (300, 400));
+        let sh_b = resolved_shape("s2", (500, 600), (700, 800));
+        let forward = scene_of(vec![sh_a, sh_b]);
+        let reversed = scene_of(vec![sh_b, sh_a]);
+        assert_ne!(
+            geometry_fingerprint(&forward),
+            geometry_fingerprint(&reversed),
+            "swapping two shapes' order must change the fingerprint"
+        );
+    }
+
+    /// OVERWRITING an already-populated value, not just filling an absent
+    /// one: the *same* shape id, moved from one concrete position to
+    /// another concrete position (never `None` at any point) must
+    /// fingerprint differently. A hash function that only reacted to a
+    /// field going from absent to present (e.g. by keying solely off
+    /// which optional fields were set) would pass a presence-only test
+    /// while missing this real edit class entirely.
+    #[test]
+    fn geometry_fingerprint_distinguishes_an_overwritten_translation() {
+        let before = scene_of(vec![resolved_shape("shared", (100, 100), (300, 400))]);
+        let after = scene_of(vec![resolved_shape("shared", (200, 200), (300, 400))]);
+        assert_ne!(
+            geometry_fingerprint(&before),
+            geometry_fingerprint(&after),
+            "moving a shape's already-populated position must change the fingerprint"
+        );
+    }
+
+    /// `scene.notes` is explicitly out of scope for this hash (see the
+    /// function's own doc comment) — pin that as a real, checked decision
+    /// rather than an unstated assumption: two scenes with identical
+    /// shapes but different notes fingerprint identically.
+    #[test]
+    fn geometry_fingerprint_is_unaffected_by_notes() {
+        let mut with_note = scene_of(vec![resolved_shape("s1", (1, 2), (3, 4))]);
+        with_note.notes.push(LayoutNote::MissingTransform {
+            object_id: ObjectId::from_key("elsewhere"),
+        });
+        let without_note = scene_of(vec![resolved_shape("s1", (1, 2), (3, 4))]);
+        assert_eq!(
+            geometry_fingerprint(&with_note),
+            geometry_fingerprint(&without_note)
         );
     }
 }
