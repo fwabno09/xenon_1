@@ -463,18 +463,18 @@ use xenon_opc::writer::{compress_member, write_zip, RawMember, WriteError};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree, XmlError};
 
+use crate::content_types;
 use crate::emit::{
     clone_shape_with_new_id, emit_edited_part, emit_part_with_appended_shape, emit_part_with_bg,
     emit_part_with_deleted_shape, emit_part_with_duplicated_shape, emit_part_with_new_group,
     emit_part_with_paragraph_op, emit_part_with_reordered_shape,
-    emit_part_with_replaced_top_level_shape, emit_part_with_run_op,
-    emit_part_with_ungrouped_group, emit_shape_with_replaced_txbody, shape_or_subtree_contains,
-    synthesize_bg_pr_xml, synthesize_new_paragraph_xml, synthesize_new_run_xml,
-    synthesize_new_shape_xml, synthesize_new_title_placeholder_xml, synthesize_new_txbody_xml,
-    ColorEdit, EditKind, FillWrite, LnWrite, ParagraphOp, RunOp, ShadowWrite, TextEdit,
-    XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
+    emit_part_with_replaced_top_level_shape, emit_part_with_run_op, emit_part_with_ungrouped_group,
+    emit_shape_with_replaced_txbody, shape_or_subtree_contains, synthesize_bg_pr_xml,
+    synthesize_new_paragraph_xml, synthesize_new_run_xml, synthesize_new_shape_xml,
+    synthesize_new_title_placeholder_xml, synthesize_new_txbody_xml, ColorEdit, EditKind,
+    FillWrite, LnWrite, ParagraphOp, RunOp, ShadowWrite, TextEdit, XfrmAttrsEdit, XfrmChildEdit,
+    XfrmEdit,
 };
-use crate::content_types;
 use crate::lift::{lift_part, LiftError, NS_PML, NS_REL};
 use crate::object_id::ObjectId;
 use crate::rels;
@@ -971,7 +971,9 @@ pub enum EditError {
     /// expected real-world case, the same posture
     /// [`EditError::ShapeHasNoSpPr`]'s own doc comment already states for
     /// its own analogous guard one level down.
-    PresentationHasNoSldIdLst { part_name: String },
+    PresentationHasNoSldIdLst {
+        part_name: String,
+    },
     /// [`add_slide_and_reserialize`]'s own target `/ppt/presentation.xml`
     /// root has no `xmlns`/`xmlns:*` declaration at all for the
     /// presentationml namespace, or (checked separately, same variant) for
@@ -987,7 +989,9 @@ pub enum EditError {
     /// `corpus/00_smoke/*.pptx` fixture before writing this primitive), so
     /// this is a defensive guard against adversarial/malformed input, not
     /// an expected real-world case.
-    PresentationMissingNamespaceDeclaration { part_name: String },
+    PresentationMissingNamespaceDeclaration {
+        part_name: String,
+    },
     /// [`add_slide_and_reserialize`]'s own `/ppt/slides/_rels/slide1.xml.rels`
     /// parses, but none of its own `Relationship` rows has a `Type` whose
     /// last `/`-separated path segment is `slideLayout` -- this primitive
@@ -1012,7 +1016,9 @@ pub enum EditError {
     /// existing part, the same REL-REQ-5 "checked rather than assumed"
     /// posture this crate's read side already takes throughout
     /// `xenon_model::lift` for facts just as apparently obvious.
-    NewPartNameCollision { name: String },
+    NewPartNameCollision {
+        name: String,
+    },
     /// [`set_paragraph_alignment_and_reserialize`]'s target paragraph has a
     /// real `a:pPr` element in the source XML, but [`crate::lift::lift_part`]'s
     /// own attribute trial failed on it (an unrecognized `@algn`, or a
@@ -1491,10 +1497,9 @@ impl core::fmt::Display for EditError {
                 f,
                 "/ppt/slides/_rels/slide1.xml.rels: no Relationship with a slideLayout Type"
             ),
-            EditError::NewPartNameCollision { name } => write!(
-                f,
-                "{name}: a package member with this name already exists"
-            ),
+            EditError::NewPartNameCollision { name } => {
+                write!(f, "{name}: a package member with this name already exists")
+            }
             EditError::ParagraphHasUnparseableProperties {
                 shape_id,
                 paragraph_index,
@@ -5498,7 +5503,9 @@ pub fn add_title_and_reserialize(
         .enumerate()
         .find_map(|(idx, node)| match node {
             ShapeNode::Shape(s)
-                if s.ph.as_ref().is_some_and(|p| p.ph_type.as_deref() == Some("title")) =>
+                if s.ph
+                    .as_ref()
+                    .is_some_and(|p| p.ph_type.as_deref() == Some("title")) =>
             {
                 Some((idx, s))
             }
@@ -5686,7 +5693,9 @@ pub fn add_slide_and_reserialize(pptx_bytes: &[u8]) -> Result<(Vec<u8>, String),
     if inventory.contains_member(&new_slide_member)
         || inventory.contains_member(&new_slide_rels_member)
     {
-        return Err(EditError::NewPartNameCollision { name: new_slide_part });
+        return Err(EditError::NewPartNameCollision {
+            name: new_slide_part,
+        });
     }
 
     // ---- 2. presentation.xml: locate p:sldIdLst, mint the new p:sldId,
@@ -5700,8 +5709,8 @@ pub fn add_slide_and_reserialize(pptx_bytes: &[u8]) -> Result<(Vec<u8>, String),
     let pres_tree = RawTree::parse(&pres_member.bytes, &xml_limits)?;
     let sldidlst_node = find_child_by_local_name(&pres_tree, pres_tree.root_index(), b"sldIdLst")
         .ok_or_else(|| EditError::PresentationHasNoSldIdLst {
-            part_name: "/ppt/presentation.xml".to_string(),
-        })?;
+        part_name: "/ppt/presentation.xml".to_string(),
+    })?;
     let new_sldid = max_sldid(&pres_tree, sldidlst_node).map_or(256, |m| m.saturating_add(1));
     let p_prefix = root_ns_prefix(&pres_tree, NS_PML).ok_or_else(|| {
         EditError::PresentationMissingNamespaceDeclaration {
@@ -5807,7 +5816,10 @@ pub fn add_slide_and_reserialize(pptx_bytes: &[u8]) -> Result<(Vec<u8>, String),
         ],
         [
             (new_slide_member.as_str(), NEW_SLIDE_BOOTSTRAP_XML),
-            (new_slide_rels_member.as_str(), new_slide_rels_xml.as_bytes()),
+            (
+                new_slide_rels_member.as_str(),
+                new_slide_rels_xml.as_bytes(),
+            ),
         ],
     )?;
 

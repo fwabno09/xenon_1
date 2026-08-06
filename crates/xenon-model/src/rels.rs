@@ -14,6 +14,28 @@
 //! external targets recorded verbatim, never dereferenced (SEC-REQ-4).
 //! Postcondition: graph navigable, every anomaly diagnosed or fatal.
 //! Complexity O(E) (the cycle pass is one Tarjan SCC run, O(V+E)).
+//!
+//! [`append_relationship`] is this module's first WRITE path (as of
+//! `xenon_model::edit::add_slide_and_reserialize`): every function above
+//! it only ever reads an already-parsed rels part (either the validated
+//! [`RelGraph`], or [`parse_rels_tree`]'s own raw, unresolved rows —
+//! `add_slide_and_reserialize` reuses the latter directly to scan an
+//! existing rels part's own `Relationship@Id` values and to read a real
+//! `slideLayout` relationship's own `Type`/`Target` verbatim, rather than
+//! duplicating a second rels-row parser just for its own write path).
+//! [`SLIDE_RELATIONSHIP_TYPE`] joins [`OFFICE_DOCUMENT_TYPE`]/
+//! [`OFFICE_DOCUMENT_TYPE_STRICT`] as this module's third fixed
+//! relationship-type-URI constant.
+//!
+//! [`append_relationship_external`]/[`remove_relationship`] are this
+//! module's second write path (as of
+//! `xenon_model::edit::set_run_hyperlink_and_reserialize`, a run's own
+//! `a:rPr/a:hlinkClick`): the first call site that needs
+//! `TargetMode="External"` at all — [`append_relationship`]'s own doc
+//! comment states why that stayed a fixed, Internal-only default rather
+//! than growing a parameter no caller needed yet — and this module's
+//! first DELETE, needed since a caller may replace or remove a hyperlink
+//! outright (unlike `add_slide_and_reserialize`'s own append-only need).
 
 use std::collections::BTreeMap;
 
@@ -32,6 +54,33 @@ pub const OFFICE_DOCUMENT_TYPE: &str =
 /// per-part variant *recording* of IO-REQ-14 is still to land).
 pub const OFFICE_DOCUMENT_TYPE_STRICT: &str =
     "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
+/// Transitional `slide` relationship type (ECMA-376) — the `Type` URI a
+/// `presentation.xml.rels` row uses to reference a slide part
+/// (`xenon_model::edit::add_slide_and_reserialize`'s own new
+/// `Relationship`; confirmed against every real `corpus/00_smoke/*.pptx`
+/// fixture's own `ppt/_rels/presentation.xml.rels` before writing this
+/// constant, not guessed). Transitional only, unlike
+/// [`OFFICE_DOCUMENT_TYPE`]/[`OFFICE_DOCUMENT_TYPE_STRICT`]'s own pair: the
+/// one write call site always targets a fresh `Relationship` row on a
+/// package this same primitive already read as Transitional-shaped
+/// elsewhere (this constant is never used to *match* an existing row, only
+/// to *author* a new one, so there is no Strict-input case to accept here
+/// the way [`OFFICE_DOCUMENT_TYPE_STRICT`]'s own read-side matching needs).
+pub const SLIDE_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+/// Transitional `hyperlink` relationship type (ECMA-376) — the `Type` URI
+/// [`append_relationship_external`]'s own one real call site
+/// (`xenon_model::edit::set_run_hyperlink_and_reserialize`) always writes
+/// for a run's own `a:rPr/a:hlinkClick@r:id` relationship. Unlike
+/// [`SLIDE_RELATIONSHIP_TYPE`]'s own doc comment, **not** confirmed against
+/// a real `corpus/00_smoke/*.pptx` fixture — none of this repo's own
+/// checked-in fixtures happens to author a real hyperlink — stated here
+/// honestly rather than claiming a verification that did not happen; this
+/// is the plain, well-known ECMA-376 URI (the transitional
+/// `relationships/hyperlink` leaf every other Transitional relationship
+/// type in this module already shares as its own path prefix).
+pub const HYPERLINK_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 
 /// `TargetMode` of an edge (SPEC-03 RelEdge.mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,4 +523,220 @@ fn attr_utf8(attrs: &[RawAttr], name: &[u8]) -> Option<String> {
         .iter()
         .find(|a| a.name == name)
         .and_then(|a| String::from_utf8(a.value_raw.clone()).ok())
+}
+
+// ------------------------------------------------------------ write path
+
+/// Append one new `<Relationship Id="…" Type="…" Target="…"/>` (always
+/// `TargetMode` `Internal` — the implicit default when the attribute is
+/// omitted, IO-A1's own [`RelMode::Internal`] rule; no real call site in
+/// this crate ever needs to author an External one, so there is no
+/// parameter for it yet) as the new LAST child of a rels part's own root
+/// `Relationships` element — this module's own doc comment above states
+/// why this exists at all (`xenon_model::edit::add_slide_and_reserialize`'s
+/// own new `presentation.xml.rels` row). Same pure-splice technique as
+/// [`crate::content_types::append_override`] (independently duplicated,
+/// not shared — see that function's own doc comment for why).
+///
+/// `id`/`type_uri`/`target` are written verbatim between double quotes,
+/// UNESCAPED — see [`crate::content_types::append_override`]'s own doc
+/// comment for the identical reasoning: every real call site passes only
+/// a digit-built `rIdN` id, one of this module's own fixed relationship-
+/// type constants, or bytes copied verbatim from an already-valid,
+/// already-escaped `Target`/`Type` attribute this crate itself just parsed
+/// out of a real rels part via [`parse_rels_tree`] (`RawRel::target_raw`/
+/// `RawRel::type_uri` are *raw, unexpanded* values per that function's own
+/// doc comment — i.e. already in escaped form, safe to re-embed verbatim
+/// with no decode/re-encode round trip) — never genuinely arbitrary
+/// caller-supplied free text.
+///
+/// Prefixed with `"\n  "` (newline + 2-space indent) before splicing —
+/// cosmetic only (element WHITESPACE is never significant to an XML
+/// parser, so an unindented insert would already be equally well-formed
+/// and equally correct), matching every real `corpus/00_smoke/*.pptx`
+/// fixture's own one-`Relationship`-per-line, 2-space-indented style, so
+/// a human opening the edited file's rels part in a text editor sees a
+/// normally-formatted row, not one crammed onto the closing tag's own
+/// line.
+pub fn append_relationship(tree: &RawTree, id: &str, type_uri: &str, target: &str) -> Vec<u8> {
+    let elem = format!("\n  <Relationship Id=\"{id}\" Type=\"{type_uri}\" Target=\"{target}\"/>");
+    append_last_child(tree, tree.root_index(), elem.as_bytes())
+}
+
+/// [`append_relationship`]'s own External-`TargetMode` sibling —
+/// `xenon_model::edit::set_run_hyperlink_and_reserialize`'s own hyperlink
+/// relationship is the first write call site in this crate that needs
+/// `TargetMode="External"` at all ([`append_relationship`]'s own doc
+/// comment: "no real call site… needs to author an External one, so there
+/// is no parameter for it yet") — added as a separate function rather than
+/// a parameter on that one so its own existing, single call site and doc
+/// comment stay completely unchanged; both funnel through the identical
+/// [`append_last_child`] splice, same "\n  " cosmetic-indent convention.
+///
+/// **Unlike [`append_relationship`], `target` here is escaped**
+/// ([`escape_attr_value`]): that function's own "written verbatim,
+/// unescaped" contract is safe only because every one of ITS real call
+/// sites passes a digit-built id, a fixed type constant, or bytes already
+/// copied verbatim from an already-escaped source attribute — never
+/// genuinely open text. This function's own `target` is a hyperlink URL a
+/// caller supplied directly (`set_run_hyperlink_and_reserialize`'s own
+/// `url` parameter) — genuinely open, and could contain `&`/`<`/`>`/`"`,
+/// any of which would otherwise corrupt the surrounding XML outright.
+/// `id`/`type_uri` are escaped too, defense in depth (in practice always a
+/// mint-generated `rId{N}` / one of this module's own fixed constants,
+/// neither of which needs it).
+pub fn append_relationship_external(
+    tree: &RawTree,
+    id: &str,
+    type_uri: &str,
+    target: &str,
+) -> Vec<u8> {
+    let elem = format!(
+        "\n  <Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\" TargetMode=\"External\"/>",
+        escape_attr_value(id),
+        escape_attr_value(type_uri),
+        escape_attr_value(target),
+    );
+    append_last_child(tree, tree.root_index(), elem.as_bytes())
+}
+
+/// Escapes `&`/`<`/`>`/`"` for safe placement inside a double-quoted XML
+/// attribute value — needed by [`append_relationship_external`] alone (see
+/// that function's own doc comment for why [`append_relationship`] never
+/// needed this). No existing helper in this crate is reusable here
+/// (`xenon_model::emit`'s own `escape_attr_value` is private to that
+/// module, and SPEC-02's layering gives this module no dependency on it
+/// besides — confirmed by reading before writing this, not assumed), so
+/// this is a small, independently-duplicated copy — the same "one small
+/// duplicated definition, safer than coupling two modules for it" posture
+/// this module's own [`append_last_child`] already takes relative to
+/// `xenon_model::content_types`'s identical copy.
+fn escape_attr_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Splice `insert_bytes` in as a new LAST child of the element at
+/// `elem_node` — the identical technique (and identical doc-comment
+/// reasoning) as `crate::content_types`'s own private copy of this same
+/// function; see that module's own copy for the full explanation.
+fn append_last_child(tree: &RawTree, elem_node: usize, insert_bytes: &[u8]) -> Vec<u8> {
+    let src = tree.src();
+    let RawKind::Element {
+        start_tag,
+        end_tag,
+        empty_form,
+        name,
+        ..
+    } = &tree.node(elem_node).kind
+    else {
+        // Unreachable on any node index this function is ever handed (its
+        // one caller always passes `tree.root_index()`, which is an
+        // element by construction) — total rather than panicking
+        // (REL-REQ-5).
+        return src.to_vec();
+    };
+    if *empty_form {
+        let tag_bytes = tree.bytes(*start_tag);
+        let close_at = start_tag.start + tag_bytes.len().saturating_sub(2);
+        let mut out = Vec::with_capacity(src.len() + insert_bytes.len() + name.len() + 3);
+        out.extend_from_slice(&src[..close_at]);
+        out.push(b'>');
+        out.extend_from_slice(insert_bytes);
+        out.extend_from_slice(b"</");
+        out.extend_from_slice(name);
+        out.push(b'>');
+        out.extend_from_slice(&src[start_tag.start + tag_bytes.len()..]);
+        out
+    } else {
+        let end = end_tag.unwrap_or(*start_tag);
+        // Trim trailing whitespace-only bytes off the "before" slice
+        // (e.g. the "\n  " every real fixture authors right before its
+        // own closing tag) and let them follow `insert_bytes` instead of
+        // precede it -- purely a relocation of already-present bytes
+        // (nothing fabricated, nothing dropped), but it means
+        // `insert_bytes`' own leading `"\n  "` (see `append_relationship`'s
+        // own doc comment) lands directly after the PREVIOUS sibling's
+        // own closing `/>` rather than after an orphaned blank line, so
+        // the appended row reads as a normally-indented line, and the
+        // ORIGINAL pre-closing-tag whitespace still ends up exactly where
+        // it always was: immediately before the closing tag.
+        let trimmed_end = {
+            let mut i = end.start;
+            while i > start_tag.end && src[i - 1].is_ascii_whitespace() {
+                i -= 1;
+            }
+            i
+        };
+        let mut out = Vec::with_capacity(src.len() + insert_bytes.len());
+        out.extend_from_slice(&src[..trimmed_end]);
+        out.extend_from_slice(insert_bytes);
+        out.extend_from_slice(&src[trimmed_end..]);
+        out
+    }
+}
+
+/// Remove the `<Relationship>` row with this `Id` from a rels part's own
+/// root `Relationships` element — the deletion counterpart of
+/// [`append_relationship`]/[`append_relationship_external`], needed by
+/// `xenon_model::edit::set_run_hyperlink_and_reserialize`'s own `url:
+/// None` path (drop the now-unreferenced relationship a removed
+/// `a:hlinkClick` pointed at) and its `url: Some(...)` REPLACE path (drop
+/// the PRIOR relationship before minting and appending a fresh one — that
+/// primitive's own doc comment states the exact reasoning for pruning in
+/// both cases alike). A pure byte-range excision of the matched
+/// `<Relationship …/>` element's own span: every other byte, including
+/// whatever whitespace immediately precedes/follows it, is left exactly
+/// as authored. **Honest limitation**: unlike [`append_last_child`]'s own
+/// whitespace-relocation care on the append side, this function makes no
+/// attempt to also remove the row's own leading `"\n  "` indent —
+/// cosmetic only (insignificant whitespace inside an element's content is
+/// always legal XML, never a validity or semantic concern), not attempted
+/// here since a deletion (unlike an append) has no "new content" of its
+/// own to carry that whitespace forward on.
+///
+/// A no-op (returns `tree.src()`, byte-identical) when no `Relationship`
+/// with this `Id` exists at all — expected, not an error, whenever a
+/// hlinkClick's own `@r:id` never actually resolved to a real relationship
+/// row in the first place (a pre-existing authoring inconsistency this
+/// primitive did not create and has no obligation to fix).
+///
+/// `Id`/element-name matching is plain, namespace-oblivious attribute/
+/// local-name text comparison — the same posture this module's own
+/// [`parse_rels_tree`]/[`local_name`] already take for this exact file
+/// format (real `.rels` parts never prefix `Relationship`/`Id` with a
+/// namespace prefix at all — [`parse_rels_tree`]'s own reader already
+/// relies on this, via [`attr_utf8`]'s own plain, unprefixed name match).
+pub fn remove_relationship(tree: &RawTree, id: &str) -> Vec<u8> {
+    let src = tree.src();
+    let root = tree.root_index();
+    let RawKind::Element { children, .. } = &tree.node(root).kind else {
+        return src.to_vec();
+    };
+    let target = children.iter().copied().find(|&c| {
+        let RawKind::Element { name, attrs, .. } = &tree.node(c).kind else {
+            return false;
+        };
+        local_name(name) == b"Relationship"
+            && attrs
+                .iter()
+                .any(|a| local_name(&a.name) == b"Id" && a.value_raw == id.as_bytes())
+    });
+    let Some(node) = target else {
+        return src.to_vec();
+    };
+    let span = tree.node(node).span;
+    let mut out = Vec::with_capacity(src.len());
+    out.extend_from_slice(&src[..span.start]);
+    out.extend_from_slice(&src[span.end..]);
+    out
 }

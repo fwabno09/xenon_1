@@ -9,6 +9,19 @@
 //! case-insensitive comparison (SPEC-03 §"Part-name normalization");
 //! everything else is `Unknown` — part preserved, role from rels if known,
 //! unknown+unreferenced = opaque baggage (kept).
+//!
+//! [`append_override`] is this module's first WRITE path (as of
+//! `xenon_model::edit::add_slide_and_reserialize`, this crate's first
+//! primitive that creates a brand-new part needing its own fresh
+//! content-type declaration): every function above it only ever reads an
+//! already-parsed [`ContentTypeMap`] built once at package open. See that
+//! function's own module-level doc comment for why an explicit `Override`
+//! is written at all rather than relying on the generic `Default
+//! Extension="xml"` row every real `corpus/00_smoke` fixture also carries
+//! (every *slide* part gets its own `Override` regardless — confirmed
+//! directly against real fixture bytes before writing this, not assumed),
+//! and [`append_override`]'s own doc comment for exactly how little of the
+//! part this touches.
 
 use crate::diag::Diagnostic;
 use xenon_xml::rawtree::{RawKind, RawTree};
@@ -196,5 +209,114 @@ fn extension_of(part_name: &str) -> Option<&str> {
     match file.rsplit_once('.') {
         Some((_, ext)) if !ext.is_empty() => Some(ext),
         _ => None,
+    }
+}
+
+// ------------------------------------------------------------ write path
+
+/// Append one new `<Override PartName="…" ContentType="…"/>` as the new
+/// LAST child of `[Content_Types].xml`'s own root `Types` element — this
+/// module's own doc comment above states why this exists at all
+/// (`xenon_model::edit::add_slide_and_reserialize`'s own fresh slide
+/// part). A pure splice over `tree`'s own ORIGINAL source bytes
+/// ([`RawTree::src`]): every byte up to the root element's own closing
+/// tag (or, for a self-closing `<Types .../>` root — never actually
+/// observed in any real `[Content_Types].xml`, since every real package
+/// carries at least the two `Default` rows, but handled anyway, REL-REQ-5
+/// — converted to expanded form first) is copied verbatim, the new
+/// `Override` bytes are inserted, then the closing tag and everything
+/// after it (including a trailing newline, if the original had one) —
+/// mirrors `xenon_model::emit::wrap_element`'s own self-closing-form
+/// handling, independently reimplemented here (not shared: this module
+/// has no dependency on `xenon_model::emit` today, and one ~20-line
+/// function is not reason enough to introduce one — the same
+/// "independently duplicated rather than newly shared" posture
+/// `xenon_model::emit::underline_kind_str`'s own doc comment already
+/// takes for a comparably small, comparably duplicated concern). Unlike
+/// every shape-tree write path in `xenon_model::emit`, this needs no
+/// `LiftedPart`/typed-child/`UnknownBag` merge at all: `[Content_Types].xml`
+/// has no lifted model in this crate, and a plain "one new child appended
+/// at the end" edit has nothing to merge or re-anchor.
+///
+/// `part_name`/`content_type` are written verbatim between the new
+/// element's own double quotes, UNESCAPED — correct because the one real
+/// call site (`add_slide_and_reserialize`) only ever passes a part name
+/// built from a decimal digit string (`format!("/ppt/slides/slide{n}.xml")`)
+/// and one of this crate's own fixed ECMA content-type constants, neither
+/// of which can ever contain `"`, `<`, or `&`. A future caller passing
+/// genuinely arbitrary text here would need to escape it first — this
+/// function does not do that on a caller's behalf, stated here rather
+/// than silently assumed safe for every possible input.
+///
+/// Prefixed with `"\n  "` (newline + 2-space indent) before splicing —
+/// cosmetic only (element WHITESPACE is never significant to an XML
+/// parser, so an unindented insert would already be equally well-formed
+/// and equally correct), matching every real `corpus/00_smoke/*.pptx`
+/// fixture's own one-row-per-line, 2-space-indented `[Content_Types].xml`
+/// style, so a human opening the edited file sees a normally-formatted
+/// row, not one crammed onto the closing tag's own line.
+pub fn append_override(tree: &RawTree, part_name: &str, content_type: &str) -> Vec<u8> {
+    let elem = format!("\n  <Override PartName=\"{part_name}\" ContentType=\"{content_type}\"/>");
+    append_last_child(tree, tree.root_index(), elem.as_bytes())
+}
+
+/// Splice `insert_bytes` in as a new LAST child of the element at
+/// `elem_node`, operating directly on `tree`'s own original whole-document
+/// byte buffer at a single insertion offset rather than reconstructing the
+/// document level by level — see [`append_override`]'s own doc comment for
+/// why that is sufficient (and correct) for every caller in this module.
+fn append_last_child(tree: &RawTree, elem_node: usize, insert_bytes: &[u8]) -> Vec<u8> {
+    let src = tree.src();
+    let RawKind::Element {
+        start_tag,
+        end_tag,
+        empty_form,
+        name,
+        ..
+    } = &tree.node(elem_node).kind
+    else {
+        // Unreachable on any node index this function is ever handed (its
+        // one caller always passes `tree.root_index()`, which is an
+        // element by construction) — total rather than panicking
+        // (REL-REQ-5).
+        return src.to_vec();
+    };
+    if *empty_form {
+        let tag_bytes = tree.bytes(*start_tag);
+        let close_at = start_tag.start + tag_bytes.len().saturating_sub(2);
+        let mut out = Vec::with_capacity(src.len() + insert_bytes.len() + name.len() + 3);
+        out.extend_from_slice(&src[..close_at]);
+        out.push(b'>');
+        out.extend_from_slice(insert_bytes);
+        out.extend_from_slice(b"</");
+        out.extend_from_slice(name);
+        out.push(b'>');
+        out.extend_from_slice(&src[start_tag.start + tag_bytes.len()..]);
+        out
+    } else {
+        let end = end_tag.unwrap_or(*start_tag);
+        // Trim trailing whitespace-only bytes off the "before" slice
+        // (e.g. the "\n  " every real fixture authors right before its
+        // own closing tag) and let them follow `insert_bytes` instead of
+        // precede it -- purely a relocation of already-present bytes
+        // (nothing fabricated, nothing dropped), but it means
+        // `insert_bytes`' own leading `"\n  "` (see `append_override`'s
+        // own doc comment) lands directly after the PREVIOUS sibling's
+        // own closing `/>` rather than after an orphaned blank line, so
+        // the appended row reads as a normally-indented line, and the
+        // ORIGINAL pre-closing-tag whitespace still ends up exactly where
+        // it always was: immediately before the closing tag.
+        let trimmed_end = {
+            let mut i = end.start;
+            while i > start_tag.end && src[i - 1].is_ascii_whitespace() {
+                i -= 1;
+            }
+            i
+        };
+        let mut out = Vec::with_capacity(src.len() + insert_bytes.len());
+        out.extend_from_slice(&src[..trimmed_end]);
+        out.extend_from_slice(insert_bytes);
+        out.extend_from_slice(&src[trimmed_end..]);
+        out
     }
 }
