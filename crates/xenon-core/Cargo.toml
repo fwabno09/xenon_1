@@ -14,11 +14,12 @@ xenon-xml = { path = "../xenon-xml" }
 xenon-model = { path = "../xenon-model" }
 xenon-layout = { path = "../xenon-layout" }
 xenon-raster = { path = "../xenon-raster" }
-# SPEC-06 first slice (this run): the off-slide detector +
-# Report/Diagnostic envelope types. Not yet wired into any production
-# xenon-core function (no `verify()` entry point exists yet) -- only a
-# new, dedicated integration test (`tests/verify_off_slide_e2e.rs`)
-# exercises the real-file path end to end so far.
+# SPEC-06: the off-slide detector + Report/Diagnostic envelope types.
+# Round 2 wires the first production entry point (`crate::verify::
+# verify_document`) that actually calls into this crate across every
+# slide in presentation order -- round 1's own dedicated integration test
+# (`tests/verify_off_slide_e2e.rs`) still stands, exercising the detector
+# and the envelope assembly by hand before this wiring existed.
 xenon-verify = { path = "../xenon-verify" }
 # SPEC-08's first slice (timing-tree parse / target resolution / time+
 # trigger normalization): xenon-core is the lowest layer allowed to see
