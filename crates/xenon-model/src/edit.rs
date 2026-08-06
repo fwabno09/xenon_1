@@ -508,11 +508,15 @@ pub enum EditError {
     /// [`lift_part`] hit its detected-impossible class.
     Lift(LiftError),
     /// No package member has this part name.
-    PartNotFound { name: String },
+    PartNotFound {
+        name: String,
+    },
     /// The named part exists but has no `p:cSld/p:spTree` spine (not a
     /// shape-bearing part), or [`lift_part`] otherwise returned `None`
     /// (e.g. a DM-REQ-19 bag-ceiling breach).
-    PartNotShapeBearing { name: String },
+    PartNotShapeBearing {
+        name: String,
+    },
     /// No node reachable under the CALLING PRIMITIVE's own target-kind and
     /// depth rules has this derived id — this variant is shared across
     /// every locate step in this module, so its exact reach (which
@@ -532,9 +536,13 @@ pub enum EditError {
     /// the module doc comment). [`delete_shape_and_reserialize`]/
     /// [`duplicate_shape_and_reserialize`] each state their own, different
     /// target-kind/depth rule under their own doc comments.
-    ShapeNotFound { shape_id: ObjectId },
+    ShapeNotFound {
+        shape_id: ObjectId,
+    },
     /// The shape was found but has no `p:txBody` at all.
-    ShapeHasNoTextBody { shape_id: ObjectId },
+    ShapeHasNoTextBody {
+        shape_id: ObjectId,
+    },
     /// `paragraph_index` is not a valid index into the shape's paragraphs.
     ParagraphIndexOutOfRange {
         shape_id: ObjectId,
@@ -591,7 +599,9 @@ pub enum EditError {
     /// required child per ECMA-376 `CT_Shape`/`CT_Connector`), so this is a
     /// defensive, REL-REQ-5-motivated guard against adversarial/malformed
     /// input, not an expected real-world case.
-    ShapeHasNoSpPr { shape_id: ObjectId },
+    ShapeHasNoSpPr {
+        shape_id: ObjectId,
+    },
     /// `edit.ext` was `Some((cx, cy))` but `cx < 0 || cy < 0` —
     /// [`crate::tree::Xfrm::set_ext`] returned `false`
     /// ([`crate::tree::Xfrm::set_ext`]'s own doc comment: `a:ext`'s
@@ -620,7 +630,9 @@ pub enum EditError {
     /// condition, not a silent no-op `Ok`" posture
     /// [`EditError::NoStyleChangeRequested`]'s own doc comment already
     /// gives for the run-style entry point.
-    NoTransformChangeRequested { shape_id: ObjectId },
+    NoTransformChangeRequested {
+        shape_id: ObjectId,
+    },
     /// `new_text` passed to [`set_run_text_and_reserialize`] contains a
     /// character XML 1.0's own `Char` production
     /// (<https://www.w3.org/TR/xml/#charsets>) excludes from text content
@@ -664,7 +676,10 @@ pub enum EditError {
     /// [`EditError::InvalidRunText`]'s own doc comment already
     /// establishes), so no shape has been named, found, or created at the
     /// point this variant can fire.
-    InvalidShapeExtent { cx: i64, cy: i64 },
+    InvalidShapeExtent {
+        cx: i64,
+        cy: i64,
+    },
     /// [`NewShapeSpec::text`] passed to [`add_shape_and_reserialize`] was
     /// `Some` and failed [`contains_illegal_xml_char`] — the create-path
     /// counterpart of [`EditError::InvalidRunText`] (identical XML 1.0
@@ -693,7 +708,10 @@ pub enum EditError {
     /// rather than a `paragraph_index`/`run_index` pair: there is no
     /// paragraph/run identity to report yet, since this whole call is what
     /// would CREATE one.
-    InvalidParagraphText { shape_id: ObjectId, at_index: u32 },
+    InvalidParagraphText {
+        shape_id: ObjectId,
+        at_index: u32,
+    },
     /// `at_index` passed to [`insert_paragraph_and_reserialize`] is outside
     /// `0..=body.paragraphs.len()` — the splice-insert counterpart of
     /// [`EditError::ParagraphIndexOutOfRange`], a deliberately SEPARATE
@@ -705,7 +723,10 @@ pub enum EditError {
     /// one-PAST-the-end position `len()` itself (append — this variant's
     /// own doc comment states the splice semantics precisely), a genuinely
     /// wider valid range that reusing the same variant would blur.
-    ParagraphInsertIndexOutOfRange { shape_id: ObjectId, at_index: u32 },
+    ParagraphInsertIndexOutOfRange {
+        shape_id: ObjectId,
+        at_index: u32,
+    },
     /// [`delete_paragraph_and_reserialize`]'s target shape's `p:txBody` has
     /// exactly one paragraph left, and `paragraph_index` (already confirmed
     /// in range — [`EditError::ParagraphIndexOutOfRange`]'s own check runs
@@ -723,7 +744,9 @@ pub enum EditError {
     /// reject a nonsensical value cleanly rather than write malformed XML,
     /// the same posture every other pre-write guard in this module already
     /// takes.
-    CannotDeleteLastParagraph { shape_id: ObjectId },
+    CannotDeleteLastParagraph {
+        shape_id: ObjectId,
+    },
     /// [`group_shapes_and_reserialize`]'s own `shape_ids` had fewer than 2
     /// entries — ECMA's own `p:grpSp` is meaningless around fewer than two
     /// children (a "group" of zero or one shape is not a real grouping
@@ -733,14 +756,18 @@ pub enum EditError {
     /// here too: a caller passing fewer than 2 ids gets a named, actionable
     /// error rather than either a silent no-op or a degenerate one-shape
     /// group.
-    TooFewGroupTargets { count: usize },
+    TooFewGroupTargets {
+        count: usize,
+    },
     /// [`group_shapes_and_reserialize`]'s own `shape_ids` contained the
     /// same [`ObjectId`] more than once — an ambiguous request (would this
     /// shape appear once or twice inside the new group's own children?)
     /// rejected outright rather than silently deduplicated, the same
     /// "reject a nonsensical value cleanly" REL-REQ-5 posture every other
     /// validation in this module already takes.
-    DuplicateGroupTarget { shape_id: ObjectId },
+    DuplicateGroupTarget {
+        shape_id: ObjectId,
+    },
     /// One of [`group_shapes_and_reserialize`]'s own `shape_ids` does not
     /// resolve to any [`crate::tree::ShapeNode`] among the named part's own
     /// TOP-LEVEL `p:spTree` children at all — either it does not exist
@@ -751,7 +778,9 @@ pub enum EditError {
     /// specific and more common real-world case, checked and reported
     /// separately since it is actionable in a way "not found at all" is
     /// not (the caller can simply ungroup the containing group first).
-    GroupTargetNotFound { shape_id: ObjectId },
+    GroupTargetNotFound {
+        shape_id: ObjectId,
+    },
     /// One of [`group_shapes_and_reserialize`]'s own `shape_ids` resolves
     /// to a real [`crate::tree::ShapeNode`] somewhere in the named part's
     /// shape tree, but not as a direct child of `p:spTree` — it is nested
@@ -760,7 +789,9 @@ pub enum EditError {
     /// shape into a SECOND, different group is out of scope for this
     /// slice — [`ungroup_shapes_and_reserialize`] the shape's own current
     /// containing group first if this is truly what is wanted.
-    GroupTargetNotTopLevel { shape_id: ObjectId },
+    GroupTargetNotTopLevel {
+        shape_id: ObjectId,
+    },
     /// [`ungroup_shapes_and_reserialize`]'s own `group_id` does not resolve
     /// to a [`crate::tree::ShapeNode::Group`] among the named part's own
     /// TOP-LEVEL `p:spTree` children — either no node with this id exists
@@ -771,7 +802,9 @@ pub enum EditError {
     /// [`EditError::UngroupTargetNotTopLevel`] for the separate, more
     /// specific case where `group_id` resolves to a REAL `p:grpSp`, just
     /// not at top level.
-    UngroupTargetNotFound { group_id: ObjectId },
+    UngroupTargetNotFound {
+        group_id: ObjectId,
+    },
     /// [`ungroup_shapes_and_reserialize`]'s own `group_id` resolves to a
     /// real `p:grpSp` somewhere in the named part's shape tree, but not as
     /// a direct child of `p:spTree` — it is nested inside some other
@@ -780,7 +813,9 @@ pub enum EditError {
     /// a nested group cannot be dissolved directly by this slice —
     /// [`ungroup_shapes_and_reserialize`] the OUTER group first, then this
     /// one, if a full flatten is truly what is wanted.
-    UngroupTargetNotTopLevel { group_id: ObjectId },
+    UngroupTargetNotTopLevel {
+        group_id: ObjectId,
+    },
     /// [`ungroup_shapes_and_reserialize`]'s own target group was found (its
     /// own [`EditError::UngroupTargetNotFound`]/
     /// [`EditError::UngroupTargetNotTopLevel`] checks both passed) but its
@@ -794,7 +829,9 @@ pub enum EditError {
     /// against adversarial/malformed input, the same posture
     /// [`EditError::ShapeHasNoSpPr`]'s own doc comment already states for
     /// its own analogous case one level down.
-    UngroupGroupHasNoXfrm { group_id: ObjectId },
+    UngroupGroupHasNoXfrm {
+        group_id: ObjectId,
+    },
     /// [`ungroup_shapes_and_reserialize`]'s own target group's own
     /// `a:xfrm` carries a `rot`/`flipH`/`flipV` not at ECMA's own default
     /// (identity — `rot` normalizing to exactly `0`, `flipH`/`flipV` both
@@ -808,7 +845,9 @@ pub enum EditError {
     /// this crate's own output — only against a real, externally-authored
     /// group that was additionally rotated/flipped as a whole after
     /// grouping.
-    UngroupUnsupportedGroupTransform { group_id: ObjectId },
+    UngroupUnsupportedGroupTransform {
+        group_id: ObjectId,
+    },
     /// [`ungroup_shapes_and_reserialize`]'s own target group's own
     /// child-coordinate remap (`a:ext.cx / a:chExt.cx` vs. `a:ext.cy /
     /// a:chExt.cy`, computed in the exact fixed-point terms
@@ -827,7 +866,9 @@ pub enum EditError {
     /// creates always has `a:chOff == a:off` and `a:chExt == a:ext`
     /// exactly (scale exactly 1 on both axes, trivially uniform), so this
     /// never fires against this crate's own output either.
-    UngroupUnsupportedChildScale { group_id: ObjectId },
+    UngroupUnsupportedChildScale {
+        group_id: ObjectId,
+    },
     /// One child of [`ungroup_shapes_and_reserialize`]'s own target group
     /// has no `a:xfrm` to rewrite at all — for a `p:sp`/`p:cxnSp`/`p:pic`
     /// child, its own [`crate::tree::Shape::sp_pr`]/
@@ -858,12 +899,17 @@ pub enum EditError {
     /// [`EditError::InvalidRunText`]/[`EditError::InvalidShapeExtent`]'s
     /// own doc comments already establish as this module's standing
     /// discipline.
-    InvalidBackgroundHex { rgb_hex: String },
+    InvalidBackgroundHex {
+        rgb_hex: String,
+    },
     /// [`ShapeFillEdit::Solid`]'s own `rgb_hex` failed [`parse_rgb_hex`]'s
     /// six-hex-digit lexical space (ECMA `ST_HexColorRGB`) -- the
     /// shape-fill counterpart of [`EditError::InvalidBackgroundHex`],
     /// checked *before* `pptx_bytes` is even opened, same posture.
-    InvalidFillColor { shape_id: ObjectId, rgb_hex: String },
+    InvalidFillColor {
+        shape_id: ObjectId,
+        rgb_hex: String,
+    },
     /// [`set_shape_fill_and_reserialize`]'s target shape's `p:spPr`
     /// already carries a fill choice this primitive does not recognize/
     /// replace in v1 (`a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill`
@@ -880,17 +926,25 @@ pub enum EditError {
     /// "report a real, named condition, not a silent no-op `Ok`" posture
     /// [`EditError::NoStyleChangeRequested`]/
     /// [`EditError::NoTransformChangeRequested`] already establish.
-    NoLineChangeRequested { shape_id: ObjectId },
+    NoLineChangeRequested {
+        shape_id: ObjectId,
+    },
     /// [`ShapeLineEdit::rgb_hex`] failed [`parse_rgb_hex`] -- the
     /// line-level counterpart of [`EditError::InvalidFillColor`].
-    InvalidLineColor { shape_id: ObjectId, rgb_hex: String },
+    InvalidLineColor {
+        shape_id: ObjectId,
+        rgb_hex: String,
+    },
     /// [`ShapeLineEdit::width_emu`] was `Some(w)` with `w < 0` --
     /// `a:ln@w` is ECMA `ST_LineWidth` (an alias of the 32-bit
     /// `ST_Coordinate32`), matching [`EditError::InvalidExtent`]'s own
     /// established "reject negative only, no narrower upper bound"
     /// precedent -- see that variant's own doc comment for the full
     /// reasoning, which applies here unchanged.
-    InvalidLineWidth { shape_id: ObjectId, width_emu: i64 },
+    InvalidLineWidth {
+        shape_id: ObjectId,
+        width_emu: i64,
+    },
     /// [`set_shape_line_and_reserialize`]'s target shape already has an
     /// `a:ln` whose own nested fill choice is not `a:noFill`/
     /// `a:solidFill` -- the line-level counterpart of
@@ -902,7 +956,10 @@ pub enum EditError {
     /// [`ShapeShadowEdit::rgb_hex`] failed [`parse_rgb_hex`] -- the
     /// shadow-color counterpart of [`EditError::InvalidFillColor`]/
     /// [`EditError::InvalidLineColor`].
-    InvalidShadowColor { shape_id: ObjectId, rgb_hex: String },
+    InvalidShadowColor {
+        shape_id: ObjectId,
+        rgb_hex: String,
+    },
     /// [`ShapeShadowEdit::alpha_pct1000`] was `> 100_000` -- ECMA
     /// `a:alpha@val` is `ST_PositiveFixedPercentage`, `0..=100_000`
     /// thousandths of a percent (100`000` = 100%); `u32` already excludes
@@ -920,12 +977,18 @@ pub enum EditError {
     /// established "reject negative only, no narrower upper bound"
     /// precedent -- see [`EditError::InvalidLineWidth`]'s own doc comment
     /// for the full reasoning, which applies here unchanged.
-    InvalidShadowBlur { shape_id: ObjectId, blur_emu: i64 },
+    InvalidShadowBlur {
+        shape_id: ObjectId,
+        blur_emu: i64,
+    },
     /// [`ShapeShadowEdit::dist_emu`] was negative -- `a:outerShdw@dist` is
     /// also ECMA `ST_PositiveCoordinate`; same reasoning as
     /// [`EditError::InvalidShadowBlur`], the other of `a:outerShdw`'s two
     /// coordinate attributes.
-    InvalidShadowDistance { shape_id: ObjectId, dist_emu: i64 },
+    InvalidShadowDistance {
+        shape_id: ObjectId,
+        dist_emu: i64,
+    },
     /// [`ShapeShadowEdit::direction_60kdeg`] was `>= 21_600_000`
     /// (`360 * 60000`, [`FULL_CIRCLE_60K_LOCAL`]) -- `a:outerShdw@dir` is
     /// ECMA `ST_PositiveFixedAngle`, a genuinely NARROWER type than
@@ -954,7 +1017,9 @@ pub enum EditError {
     /// here to distinguish -- `EG_EffectProperties` is a strict two-way
     /// choice and this primitive already understands the other one, so
     /// "unsupported" only ever means `a:effectDag`.
-    UnsupportedExistingEffect { shape_id: ObjectId },
+    UnsupportedExistingEffect {
+        shape_id: ObjectId,
+    },
     /// [`add_slide_and_reserialize`]'s own target `/ppt/presentation.xml`
     /// has no `p:sldIdLst` element at all among its root's own direct
     /// children -- v1 scope, stated plainly (that function's own doc
@@ -1069,7 +1134,9 @@ pub enum EditError {
     /// undifferentiated-by-part meaning) -- this variant means "no usable
     /// layout could be identified at all", not "a part's bytes were
     /// corrupt".
-    SlideLayoutNotFound { part_name: String },
+    SlideLayoutNotFound {
+        part_name: String,
+    },
     /// [`add_title_and_reserialize`]'s target slide's own layout WAS
     /// resolved (unlike [`EditError::SlideLayoutNotFound`]) and lifted
     /// successfully, but its top-level `p:spTree` has no shape carrying
@@ -1221,7 +1288,9 @@ pub enum EditError {
         paragraph_index: u32,
         run_index: u32,
     },
-    Internal { detail: String },
+    Internal {
+        detail: String,
+    },
     /// The final ZIP assembly failed (format-limit class — see
     /// [`WriteError`]).
     Write(WriteError),

@@ -6833,10 +6833,11 @@ fn set_shape_shadow_and_reserialize_none_against_an_absent_shadow_is_a_byte_iden
     let original = tiny_pkg_with_shadow_slide();
     let shape_id = ObjectId::derive_shape(SLIDE_PART, 2);
 
-    let edited = set_shape_shadow_and_reserialize(&original, SLIDE_PART, shape_id, None)
-        .expect("None against a shape with no existing a:effectLst must succeed as a no-op, \
+    let edited = set_shape_shadow_and_reserialize(&original, SLIDE_PART, shape_id, None).expect(
+        "None against a shape with no existing a:effectLst must succeed as a no-op, \
                  the same documented-no-op posture reorder_shape_z_order_and_reserialize's own \
-                 already-first/last case establishes");
+                 already-first/last case establishes",
+    );
 
     let before_text = part_text_via_engine(&original, SLIDE_PART);
     let after_text = part_text_via_engine(&edited, SLIDE_PART);
