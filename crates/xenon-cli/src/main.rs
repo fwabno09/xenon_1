@@ -105,6 +105,37 @@
 //! an invocation/IO problem, not an engine-level finding -- also recorded
 //! under flag (k).
 //!
+//! **`xenon inspect FILE [--json]` landed this run** (SPEC-11 v1.9
+//! expansion's own `xenon inspect FILE [--query JSON | --kind K ...]
+//! [--paginate]`: "thin `model_view` passthrough"): opens the package via
+//! [`xenon_core::inspect::inspect_view`] (the composition itself lives in
+//! `xenon-core`, same ARCH-REQ-1 reason `open`'s own doc comment already
+//! states) and reports every resolved slide (id, part name, resolved
+//! layout part name), every resolved slide master, and the optional notes
+//! master -- human-readable by default, or as a single JSON object with
+//! `--json`. See `xenon_core::inspect`'s own module doc comment for a
+//! registry-discipline note this run recorded: SPEC-11 names this same
+//! read-only surface twice under two different command names (`read` in
+//! the "Command reference (normative)" table, `inspect` in the later
+//! "v1.9 EXPANSION" section) that never cross-reference each other; this
+//! module follows the v1.9 `inspect` name, per this run's own assignment
+//! and the "Self-contained machine-output contract" section's own
+//! single-document-commands list (which names `inspect`, not `read`).
+//! Narrower than SPEC-11's full citation in the same two documented ways
+//! `open` already has: no published `error-0.1` schema (a failed
+//! `inspect --json` prints a human-readable message to stderr, not a
+//! stdout JSON error record), and no `--query`/`--kind`/`--paginate`
+//! selection surface (always the full slide/master/notes-master list, no
+//! NDJSON streaming).
+//!
+//! `inspect`'s own `--json` shape embeds real, package-authored part names
+//! verbatim (unlike `open`'s own `{slides,parts,variant}` shape, where
+//! every field is a plain integer or one of three fixed ASCII strings
+//! needing no escaping) -- so this module's own [`json_escape_string`] is
+//! the first hand-rolled JSON string escaper in this codebase (still no
+//! `serde_json` dependency: ARCH-REQ-9/18 intake, same posture `open`'s own
+//! JSON already established).
+//!
 //! **SPEC-19 OBS-REQ-3/4 structured logging (new)**: `main` installs a
 //! `xenon_core::obs` JSON-line subscriber for the process (stderr) iff
 //! `XENON_LOG` names a recognized level (CLI-REQ-9's one env var; see
@@ -126,6 +157,7 @@ use std::fs;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use xenon_core::inspect::inspect_view;
 use xenon_core::obs::{self, Level, TraceId};
 use xenon_core::open::open_summary;
 use xenon_core::pdf::render_all_slides_pdf;
@@ -136,6 +168,7 @@ usage:
     xenon render FILE [--slide N] [--scale S] [--format png|jpeg|pdf] -o OUT
     xenon render FILE --all [--fail-fast] [--scale S] [--format png|jpeg|pdf] -o OUTDIR|OUT.pdf
     xenon open FILE [--json]
+    xenon inspect FILE [--json]
     xenon version
 
     FILE           path to a .pptx package
@@ -158,12 +191,12 @@ usage:
                    --format controls the actual bytes written, not this
                    path) or output directory (--all mode without
                    --format pdf, created if missing); required
-    --json         (open only) print the {slides,parts,variant} summary as
-                   one JSON object on stdout instead of a human line
+    --json         (open/inspect only) print the summary/model-view as one
+                   JSON object on stdout instead of human-readable lines
 
-Only `render` (single-slide or --all batch), `open`, and `version` exist so
-far -- see crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11
-subset this covers.";
+Only `render` (single-slide or --all batch), `open`, `inspect`, and
+`version` exist so far -- see crates/xenon-cli/src/main.rs's own doc
+comment for the SPEC-11 subset this covers.";
 
 fn main() -> ExitCode {
     let _obs_guard = obs::install_from_env(env!("CARGO_PKG_VERSION"));
@@ -171,6 +204,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("render") => run_render(&args[1..]),
         Some("open") => run_open(&args[1..]),
+        Some("inspect") => run_inspect(&args[1..]),
         Some("version") => run_version(),
         Some("--help") | Some("-h") => {
             eprintln!("{USAGE}");
@@ -283,6 +317,174 @@ fn run_open(args: &[String]) -> ExitCode {
             "opened {}: {} slide(s), {} part(s), variant {}",
             parsed.file, summary.slides, summary.parts, summary.variant
         );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Minimal, allocation-cheap JSON string escaper (RFC 8259 `string`
+/// production) -- `inspect`'s own JSON shape embeds real,
+/// package-authored part names verbatim, unlike `open`'s own
+/// `{slides,parts,variant}` shape where every field is a plain integer or
+/// one of three fixed ASCII strings needing no escaping at all (see that
+/// call site's own comment). No `serde_json`: a new JSON dependency needs
+/// its own ARCH-REQ-9/18 intake first, same posture this crate's
+/// `Cargo.toml` doc comment already states for `clap`.
+fn json_escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+struct InspectArgs {
+    file: String,
+    json: bool,
+}
+
+/// Hand-rolled flag parsing, identical shape to [`parse_open_args`].
+fn parse_inspect_args(args: &[String]) -> Result<InspectArgs, String> {
+    let mut file: Option<String> = None;
+    let mut json = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            positional if file.is_none() => file = Some(positional.to_string()),
+            extra => return Err(format!("unexpected extra argument {extra:?}")),
+        }
+    }
+
+    let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
+    Ok(InspectArgs { file, json })
+}
+
+/// `xenon inspect FILE [--json]` (SPEC-11 v1.9 expansion's own command
+/// reference row) -- see [`xenon_core::inspect`]'s own module doc comment
+/// and this module's own top-of-file doc comment for the exact scope this
+/// covers and does not. Exit codes: 0 (opens cleanly), 2 (`Package::open`
+/// failed -- an `E_*`-named engine finding), 3 (usage: missing/extra args,
+/// unrecognized flag), 4 (the input file itself could not be read -- the
+/// identical v1.9-exit-code-matrix precedent `run_open`'s own doc comment
+/// already applies).
+fn run_inspect(args: &[String]) -> ExitCode {
+    let parsed = match parse_inspect_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon inspect: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let bytes = match fs::read(&parsed.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xenon inspect: cannot read {:?}: {e}", parsed.file);
+            return ExitCode::from(4);
+        }
+    };
+
+    let view = match inspect_view(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            // CLI-REQ-2: exit-2 failures name an E_* code on stderr, same
+            // as `run_open`'s own identical handling.
+            eprintln!("xenon inspect: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if parsed.json {
+        // One JSON document on stdout, nothing else (CLI-REQ-8); the
+        // shape is a documented, narrower-than-SPEC-11-schema surface --
+        // see this module's own top-of-file doc comment.
+        let mut out = String::from("{\"slides\":[");
+        for (i, slide) in view.slides.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let layout = match &slide.layout_part_name {
+                Some(name) => format!("\"{}\"", json_escape_string(name)),
+                None => "null".to_string(),
+            };
+            out.push_str(&format!(
+                "{{\"index\":{},\"id\":\"{}\",\"part_name\":\"{}\",\"layout_part_name\":{}}}",
+                i + 1,
+                slide.id.to_hex(),
+                json_escape_string(&slide.part_name),
+                layout,
+            ));
+        }
+        out.push_str("],\"masters\":[");
+        for (i, master) in view.masters.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"index\":{},\"id\":\"{}\",\"part_name\":\"{}\"}}",
+                i + 1,
+                master.id.to_hex(),
+                json_escape_string(&master.part_name),
+            ));
+        }
+        out.push_str("],\"notes_master\":");
+        match &view.notes_master {
+            Some(nm) => out.push_str(&format!(
+                "{{\"id\":\"{}\",\"part_name\":\"{}\"}}",
+                nm.id.to_hex(),
+                json_escape_string(&nm.part_name),
+            )),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+        println!("{out}");
+    } else {
+        println!(
+            "inspected {}: {} slide(s), {} master(s), notes-master: {}",
+            parsed.file,
+            view.slides.len(),
+            view.masters.len(),
+            if view.notes_master.is_some() {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+        for (i, slide) in view.slides.iter().enumerate() {
+            println!(
+                "  slide {}: id={} part={} layout={}",
+                i + 1,
+                slide.id.to_hex(),
+                slide.part_name,
+                slide.layout_part_name.as_deref().unwrap_or("(none)"),
+            );
+        }
+        for (i, master) in view.masters.iter().enumerate() {
+            println!(
+                "  master {}: id={} part={}",
+                i + 1,
+                master.id.to_hex(),
+                master.part_name,
+            );
+        }
+        if let Some(nm) = &view.notes_master {
+            println!(
+                "  notes-master: id={} part={}",
+                nm.id.to_hex(),
+                nm.part_name
+            );
+        }
     }
     ExitCode::SUCCESS
 }

@@ -42,6 +42,7 @@ pub mod engine;
 pub mod error;
 pub mod fonts;
 pub mod image;
+pub mod inspect;
 pub(crate) mod model_view;
 pub mod obs;
 pub mod open;
