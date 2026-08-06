@@ -1,0 +1,39 @@
+{
+  "expect_version": "0.1",
+  "fixture": "07_i18n/txt-gly-cyrillic-uppercase-baseline",
+  "capture": null,
+  "capture_note": "No PowerPoint-captured oracle exists for this claim (SPEC-13 CO-REQ-11 capture infrastructure -- licensed pinned PowerPoint runner, capture VM -- does not exist in this environment; docs/PROGRESS.md's own standing 'CI has never run' note). This claim's expectation is instead derived from an independent, in-repo code path: a direct read of the bundled Carlito Regular font's own cmap and hmtx tables (skrifa's Charmap/GlyphMetrics), which does not exercise rustybuzz's shaping engine (the system under test) at all. See the consuming test's own doc comment (crates/xenon-core/tests/font_conformance_cyrillic.rs) for the full honesty statement, including a third, fully independent (Python, zero Rust/skrifa/rustybuzz involved at all) recomputation of every one of this claim's own EMU values performed once during this fixture's design.",
+  "schema_note": "Reuses the 'glyph_advance_sequence' claim kind txt-gly-latin-digits-baseline.expect.json introduced (see that file's own schema_note for the full shape/rationale). No schema change from this fixture -- the one difference from that fixture's own use of the same kind is that this claim's 14 glyphs each carry their own distinct x_advance_emu value (that fixture's ten digits shared one tabular value), so a reader/consumer of this claim kind must not assume every glyph in a 'glyph_advance_sequence' shares one advance.",
+  "claims": [
+    {
+      "kind": "line_count",
+      "object": "TextBox 1/paragraph0",
+      "value": 1
+    },
+    {
+      "kind": "glyph_advance_sequence",
+      "object": "TextBox 1/paragraph0/run0",
+      "font": "carlito-regular",
+      "text": "ДЕЖЗИЙКЛМНОПРС",
+      "sz_centipt": 3200,
+      "upem": 2048,
+      "value": [
+        { "glyph_id": 243,  "x_advance_emu": 261739, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 1679, "x_advance_emu": 198438, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 244,  "x_advance_emu": 325438, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 245,  "x_advance_emu": 192484, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 246,  "x_advance_emu": 260747, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 2485, "x_advance_emu": 260747, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 247,  "x_advance_emu": 220663, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 248,  "x_advance_emu": 248245, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 1798, "x_advance_emu": 347464, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 1719, "x_advance_emu": 253206, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 1824, "x_advance_emu": 269081, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 252,  "x_advance_emu": 252611, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 1855, "x_advance_emu": 209947, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 1656, "x_advance_emu": 216694, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 }
+      ],
+      "derivation_note": "glyph_id/design-unit advance independently derived via skrifa cmap+hmtx for each of the 14 letters 'Д Е Ж З И Й К Л М Н О П Р С' (design-unit advances, in order: 1319, 1000, 1640, 970, 1314, 1314, 1112, 1251, 1751, 1276, 1356, 1273, 1058, 1092 -- deliberately non-uniform, unlike txt-gly-latin-digits-baseline's tabular digits), each converted to EMU via xenon_layout::shape::advance_to_emu(advance, 3200, 2048) (the project's own already-independently-verified conversion formula, docs/PROGRESS.md flag (l)). Every one of the 14 resulting EMU values was independently recomputed a third way -- a standalone Python script, zero Rust/skrifa/rustybuzz code involved at all, applying round_emu's own documented half-away-from-zero formula by hand -- and matched exactly. Glyph ids 1679/2485/1798/1719/1824/1855/1656 (for Е/Й/М/Н/О/Р/С) are not simple small-integer offsets from their neighbors -- Carlito keys several Cyrillic letters to distinct glyph-index ranges elsewhere in the font's own glyph order, a real fact about this specific font's own table layout (mirroring the analogous '6'/'8' observation txt-gly-latin-digits-baseline.expect.json already recorded for Latin digits), not a typo."
+    }
+  ]
+}
