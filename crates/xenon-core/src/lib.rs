@@ -28,6 +28,7 @@
 //! (module M6's "one core"), not in any binding crate.
 #![forbid(unsafe_code)]
 
+pub mod bundle;
 pub mod engine;
 pub mod error;
 pub mod fonts;
