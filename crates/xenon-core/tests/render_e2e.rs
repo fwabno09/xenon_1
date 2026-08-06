@@ -1760,37 +1760,45 @@ fn real_world_direct_ln_solid_fill_wins_over_a_present_style_lnref() {
         .iter()
         .find(|s| s.id == stroke_id)
         .expect("the stroked shape is also geometry-resolved");
-    let (min_x, min_y, max_x, _) = shape.device_aabb();
-    let top_row = xenon_layout::math::emu_to_px(min_y) as u32;
-    let mid_col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
+    let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+    // This fixture's shape is a real `a:prstGeom prst="diamond"` (hand-
+    // verified against the raw XML), not a rectangle -- so its AABB's
+    // top-edge midpoint (this test's original sample point, from before
+    // diamond/right-triangle/triangle preset-geometry classification
+    // existed at all) is the diamond's own APEX VERTEX, not a straight
+    // edge. A straight edge sitting on an integer device-pixel boundary
+    // splits a centered hairline stroke ~50/50, the property the old
+    // comment here relied on; a sharp vertex does not have that
+    // property (its anti-aliasing coverage fraction depends on exact
+    // sub-pixel vertex geometry, not a clean 50/50 split), so sampling
+    // there stopped being a meaningful assertion once the shape started
+    // actually rendering as a diamond instead of its old bounding-box
+    // rectangle. Sample the shape's own center instead: deep inside the
+    // diamond, away from every edge, so it is unambiguously pure fill —
+    // still proves the resolved fill color in `with_fills.fills` really
+    // reaches the rendered pixels, while the stroke-color-precedence
+    // property itself (this test's actual subject) is already fully
+    // proven above by the direct `with_fills.strokes[0]` assertion,
+    // which needs no rendering at all.
+    let center_row = xenon_layout::math::emu_to_px((min_y + max_y) / 2) as u32;
+    let center_col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
 
     let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert!(
-        top_row < h && mid_col < w,
+        center_row < h && center_col < w,
         "sampled point inside the canvas"
     );
-    let idx = ((top_row * w + mid_col) * 4) as usize;
+    let idx = ((center_row * w + center_col) * 4) as usize;
     let got = &pixels[idx..idx + 4];
 
-    // The shape's top edge sits exactly on an integer device-pixel
-    // boundary (this test's own `emu_to_px` call is the identical
-    // rounding the renderer itself applies before building the quad), so
-    // the 1px hairline stroke centered on it is split ~50/50 between the
-    // row above and this one: the actual pixel is close to the fill/
-    // stroke average, not the fill alone and not a black/fill blend
-    // (what the pre-this-slice hardcoded stroke default would have
-    // produced instead: (34,57,98)).
-    let expected: [u8; 3] = [
-        ((u16::from(fill.r) + u16::from(stroke.r)) / 2) as u8,
-        ((u16::from(fill.g) + u16::from(stroke.g)) / 2) as u8,
-        ((u16::from(fill.b) + u16::from(stroke.b)) / 2) as u8,
-    ];
+    let expected = [fill.r, fill.g, fill.b];
     for (ch, (&g, &e)) in got[..3].iter().zip(expected.iter()).enumerate() {
         assert!(
             (i16::from(g) - i16::from(e)).abs() <= 4,
-            "channel {ch}: got {g}, expected ~{e} (fill/resolved-stroke \
-             50/50 AA blend, +-4 tolerance) -- pixels: {got:?}"
+            "channel {ch}: got {g}, expected ~{e} (the diamond's own \
+             center must be pure resolved fill, no stroke/AA blending \
+             this deep inside the shape) -- pixels: {got:?}"
         );
     }
 }
