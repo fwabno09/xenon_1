@@ -217,6 +217,87 @@ pub fn metafile_placeholder() -> ImagePaint {
     }
 }
 
+/// Side length, in pixels, of the placeholder tile [`ole_object_placeholder`]
+/// builds — same role and same fixed size as [`PLACEHOLDER_TILE_PX`], see
+/// that constant's own doc comment for why the exact size does not need to
+/// match anything about the frame's own authored bounds.
+pub const OLE_PLACEHOLDER_TILE_PX: u32 = 32;
+
+/// Grid-line period, in placeholder-tile pixels — every eighth row/column
+/// is a "line" pixel, the rest is background, tracing a plain graph-paper
+/// grid (a common "framed content" visual idiom) rather than a diagonal
+/// hatch.
+const GRID_LINE_PERIOD_PX: u32 = 8;
+
+/// The grid-line color: a steel blue.
+const GRID_LINE_RGBA: [u8; 4] = [70, 110, 165, 255];
+
+/// The grid background color: a pale blue-gray.
+const GRID_BACKGROUND_RGBA: [u8; 4] = [225, 230, 236, 255];
+
+/// SPEC-17's "OLE/embedded objects" asset-class row (the table: "framed
+/// placeholder (GraphicFrame bounds)") plus the same MEDIA-REQ-3 "poster
+/// honesty... deterministic (fixed hatch + label)" posture
+/// [`metafile_placeholder`] already establishes for its own, byte-
+/// recognized asset class — the genuinely different recognition mechanism
+/// here (a `p:graphicFrame`'s already-mined `a:graphicData@uri`,
+/// `xenon_core::shape_kind::slide_ole_object_ids`, never a byte sniff: an
+/// OLE payload's own CFB/open-format bytes are opaque per the "OLE & chart
+/// part inventories" section, so there is nothing to sniff even in
+/// principle) is exactly why this is its own function rather than a
+/// [`MetafileKind`] variant reusing the diagonal hatch: `p:graphicFrame`
+/// has no `p:spPr` at all (`xenon_model::tree::GraphicFrame`'s own doc
+/// comment), so before this function existed, an OLE-classified graphic
+/// frame painted **nothing whatsoever** on a rendered slide — not even the
+/// placeholder wrong, just silence indistinguishable from an empty region
+/// of the slide. This closes that gap the same way [`metafile_placeholder`]
+/// closed the EMF/WMF one: a deterministic, structured, non-flat pattern
+/// painted across the frame's own resolved bounds instead of nothing.
+///
+/// A distinct crosshatch **grid** pattern (not the diagonal hatch) and a
+/// distinct **blue-gray** palette (not the amber/gray metafile pair) —
+/// deliberately, so the two placeholder kinds never read as "the same
+/// unsupported-media mark" to anyone inspecting a rendered frame; SPEC-17's
+/// own asset-class table gives EMF/WMF and OLE objects two different rows
+/// for a reason, and a shared visual would blur that distinction back
+/// together. No normative meaning attaches to the exact hue (same as
+/// [`metafile_placeholder`]'s own note) — only the "recognizably different
+/// from the other placeholder, and from any real authored content" property
+/// is load-bearing. The single, fixed, deterministic image this returns —
+/// [`OLE_PLACEHOLDER_TILE_PX`] square, fully opaque — is a pure function of
+/// no input at all, so every call returns field-for-field identical output
+/// (pinned by [`tests::ole_object_placeholder_is_deterministic_across_calls`],
+/// the same property/test shape [`metafile_placeholder`]'s own doc comment
+/// already establishes, rather than merely assumed).
+#[must_use]
+pub fn ole_object_placeholder() -> ImagePaint {
+    let side = OLE_PLACEHOLDER_TILE_PX;
+    let mut straight = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            // A plain axis-aligned grid: constant along every row/column
+            // that is itself a multiple of the period, unlike
+            // `metafile_placeholder`'s diagonal (x + y) construction —
+            // deliberately a different geometric rule, not just a
+            // different color pair, so the two placeholders cannot be
+            // confused even by someone who only inspects the pattern's
+            // *shape* rather than its exact colors.
+            let on_line = x % GRID_LINE_PERIOD_PX == 0 || y % GRID_LINE_PERIOD_PX == 0;
+            let px = if on_line {
+                GRID_LINE_RGBA
+            } else {
+                GRID_BACKGROUND_RGBA
+            };
+            straight.extend_from_slice(&px);
+        }
+    }
+    ImagePaint {
+        width: side,
+        height: side,
+        premultiplied_rgba: crate::image::premultiply(&straight),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -378,6 +459,94 @@ mod tests {
             for x in 0..side {
                 assert_eq!(px(x, y)[3], 255, "({x},{y}) must be fully opaque");
             }
+        }
+    }
+
+    #[test]
+    fn ole_object_placeholder_is_deterministic_across_calls() {
+        let first = ole_object_placeholder();
+        let second = ole_object_placeholder();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn ole_object_placeholder_has_the_declared_fixed_dimensions() {
+        let image = ole_object_placeholder();
+        assert_eq!(image.width, OLE_PLACEHOLDER_TILE_PX);
+        assert_eq!(image.height, OLE_PLACEHOLDER_TILE_PX);
+        assert_eq!(
+            image.premultiplied_rgba.len(),
+            (OLE_PLACEHOLDER_TILE_PX * OLE_PLACEHOLDER_TILE_PX * 4) as usize
+        );
+    }
+
+    /// Structure, not just presence: the grid must genuinely vary (never
+    /// collapse to one flat color a caller could confuse with an ordinary
+    /// solid fill), must follow the documented axis-aligned grid rule (a
+    /// pixel is "on" iff its `x` or `y` is a multiple of the period — not
+    /// merely "some pixels differ"), and must be geometrically distinct
+    /// from [`metafile_placeholder`]'s own diagonal rule: e.g. (4, 4) is
+    /// off-diagonal-hatch-on (4+4=8, `8 % 8 == 0` -> the diagonal hatch's
+    /// own "on" phase at that period) but grid-off (4 % 8 != 0 and
+    /// 4 % 8 != 0), a concrete point where the two placeholders actually
+    /// diverge, not just "use different constants."
+    #[test]
+    fn ole_object_placeholder_is_a_genuine_grid_not_a_flat_fill_or_the_metafile_hatch() {
+        let image = ole_object_placeholder();
+        let side = OLE_PLACEHOLDER_TILE_PX as usize;
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * side + x) * 4;
+            [
+                image.premultiplied_rgba[i],
+                image.premultiplied_rgba[i + 1],
+                image.premultiplied_rgba[i + 2],
+                image.premultiplied_rgba[i + 3],
+            ]
+        };
+        // Both colors actually appear (not a flat fill).
+        assert_eq!(px(0, 0), GRID_LINE_RGBA, "(0,0): x%8==0 -> on-line");
+        assert_eq!(
+            px(4, 4),
+            GRID_BACKGROUND_RGBA,
+            "(4,4): neither x nor y is a multiple of 8"
+        );
+        // A row (y=0) is a full on-line row regardless of x.
+        assert_eq!(
+            px(3, 0),
+            GRID_LINE_RGBA,
+            "(3,0): y%8==0 -> on-line for the whole row"
+        );
+        // A column (x=8) is a full on-line column regardless of y.
+        assert_eq!(
+            px(8, 5),
+            GRID_LINE_RGBA,
+            "(8,5): x%8==0 -> on-line for the whole column"
+        );
+        // Period repeats exactly: (19, 3) and (3, 3) share the same phase
+        // (neither coordinate is a multiple of 8 at either point: 19 % 8
+        // == 3, 3 % 8 == 3), so both must be background.
+        assert_eq!(px(19, 3), px(3, 3), "the grid period must repeat exactly");
+        assert_eq!(px(19, 3), GRID_BACKGROUND_RGBA);
+        // Every pixel must be fully opaque.
+        for y in 0..side {
+            for x in 0..side {
+                assert_eq!(px(x, y)[3], 255, "({x},{y}) must be fully opaque");
+            }
+        }
+        // The two placeholder kinds must never share a palette: neither
+        // of this placeholder's own two colors may equal either of the
+        // metafile hatch's own two colors, so a caller inspecting raw
+        // pixel values (not just the geometric rule) can still tell the
+        // two apart.
+        for c in [GRID_LINE_RGBA, GRID_BACKGROUND_RGBA] {
+            assert_ne!(
+                c, HATCH_ON_RGBA,
+                "palette must not collide with the metafile hatch"
+            );
+            assert_ne!(
+                c, HATCH_OFF_RGBA,
+                "palette must not collide with the metafile hatch"
+            );
         }
     }
 }

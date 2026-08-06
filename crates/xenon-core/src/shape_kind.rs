@@ -124,6 +124,63 @@ fn collect_unpaintable(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
     }
 }
 
+/// Recognized `a:graphicData@uri` for `p:oleObj`-bearing OLE/embedded-
+/// object graphic frames (ECMA-376's own registered graphic-type URI for
+/// this kind) — the one [`GraphicFrame`] "unpaintable" sub-kind (see
+/// [`slide_unpaintable_ids`]'s own doc comment) SPEC-17's own asset-class
+/// table calls for an explicit "framed placeholder (GraphicFrame bounds)"
+/// instead of silence (its "OLE/embedded objects" row). Recognized purely
+/// from this already-mined [`xenon_model::tree::GraphicRef::uri`] string —
+/// never by inspecting the OLE payload itself, which stays preserved-
+/// opaque per that same table row ("placeholder render = bounds + type
+/// label from the relationship, never from parsing the payload").
+///
+/// [`GraphicFrame`]: xenon_model::tree::GraphicFrame
+pub const OLE_OBJECT_GRAPHIC_DATA_URI: &str =
+    "http://schemas.openxmlformats.org/presentationml/2006/ole";
+
+/// Every [`ShapeNode::GraphicFrame`] id in `tree` (descending into groups)
+/// whose own `graphic_ref.uri` is exactly [`OLE_OBJECT_GRAPHIC_DATA_URI`]
+/// — a strict *subset* of [`slide_unpaintable_ids`]'s own return value
+/// (every id returned here also appears there: every `GraphicFrame` is
+/// unpaintable by the bare stroke/fill mechanism that function's own doc
+/// comment explains, OLE-classified ones included). The render pipeline
+/// (`xenon_core::render::resolve_slide_render_inputs`) uses this narrower
+/// list to keep *these specific* shapes in the scene rather than dropping
+/// them outright the way every other `GraphicFrame` kind still is, routing
+/// them instead to `xenon_raster`'s own dedicated OLE-placeholder paint
+/// step. A `graphic_ref` that is `None` or names some other URI (chart,
+/// SmartArt, table, an unrecognized extension, an absent/unparseable
+/// `a:graphicData@uri`, ...) is never returned here — those keep today's
+/// pre-existing "resolved geometry, never painted" behavior completely
+/// unchanged; this function's whole job is picking out the one sub-kind
+/// this round adds explicit placeholder rendering for, not reclassifying
+/// every `GraphicFrame` kind at once.
+#[must_use]
+pub fn slide_ole_object_ids(tree: &ShapeTree) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    collect_ole_objects(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_ole_objects(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) => {
+                if gf
+                    .graphic_ref
+                    .as_ref()
+                    .is_some_and(|r| r.uri == OLE_OBJECT_GRAPHIC_DATA_URI)
+                {
+                    out.push(gf.id);
+                }
+            }
+            ShapeNode::Group(g) => collect_ole_objects(&g.children, out),
+            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
 /// The local (prefix-stripped) element name of one `<tag …>`-starting
 /// byte span, or `None` if `bytes` does not start with a `<` tag open.
 /// Same helper as `crate::theme`'s (kept separate rather than shared —
@@ -309,13 +366,17 @@ mod tests {
     }
 
     fn graphic_frame_node(id_key: &str) -> ShapeNode {
+        graphic_frame_node_with_uri(id_key, None)
+    }
+
+    fn graphic_frame_node_with_uri(id_key: &str, uri: Option<&str>) -> ShapeNode {
         ShapeNode::GraphicFrame(xenon_model::tree::GraphicFrame {
             id: ObjectId::from_key(id_key),
             cnvpr_id: 1,
             name: String::new(),
             ph: None,
             xfrm: None,
-            graphic_ref: None,
+            graphic_ref: uri.map(|u| xenon_model::tree::GraphicRef { uri: u.to_string() }),
             unknown_attrs: vec![],
             unknown: UnknownBag::default(),
             at: at(),
@@ -355,5 +416,85 @@ mod tests {
         let mut expected = vec![ObjectId::from_key("a#2"), ObjectId::from_key("a#4")];
         expected.sort();
         assert_eq!(ids, expected);
+    }
+
+    /// STRUCTURE, not just presence: five graphic frames -- one OLE, one
+    /// chart, one with no `graphic_ref` at all, one OLE nested inside a
+    /// group, one whose `uri` is a near-miss (same string plus a trailing
+    /// character) -- interleaved with an ordinary shape. Only the two
+    /// genuinely-OLE ids may come back, and the "OLE nested in a group"
+    /// case proves group descent actually reaches this classification (an
+    /// implementation that only checked `tree.shapes` top-level entries
+    /// would still pass a test with no nested case).
+    #[test]
+    fn slide_ole_object_ids_recognizes_only_the_ole_graphic_data_uri_including_nested_in_groups() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("a#1", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                graphic_frame_node_with_uri("a#2", Some(OLE_OBJECT_GRAPHIC_DATA_URI)),
+                graphic_frame_node_with_uri(
+                    "a#3",
+                    Some("http://schemas.openxmlformats.org/drawingml/2006/chart"),
+                ),
+                graphic_frame_node_with_uri("a#4", None),
+                group_node(
+                    "a#5",
+                    vec![graphic_frame_node_with_uri(
+                        "a#6",
+                        Some(OLE_OBJECT_GRAPHIC_DATA_URI),
+                    )],
+                ),
+                graphic_frame_node_with_uri(
+                    "a#7",
+                    Some(&format!("{OLE_OBJECT_GRAPHIC_DATA_URI}x")),
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let mut ids = slide_ole_object_ids(&tree);
+        ids.sort();
+        let mut expected = vec![ObjectId::from_key("a#2"), ObjectId::from_key("a#6")];
+        expected.sort();
+        assert_eq!(
+            ids, expected,
+            "only the two exact-URI OLE graphic frames (one top-level, one \
+             nested in a group) may be classified as OLE -- the chart URI, \
+             the absent graphic_ref, and the near-miss URI must all be \
+             excluded"
+        );
+    }
+
+    /// Every id [`slide_ole_object_ids`] returns must also appear in
+    /// [`slide_unpaintable_ids`]'s own return value -- the subset
+    /// relationship both functions' own doc comments claim, checked as a
+    /// real property rather than only asserted in prose.
+    #[test]
+    fn slide_ole_object_ids_is_always_a_subset_of_slide_unpaintable_ids() {
+        let tree = ShapeTree {
+            shapes: vec![
+                graphic_frame_node_with_uri("a#1", Some(OLE_OBJECT_GRAPHIC_DATA_URI)),
+                graphic_frame_node_with_uri(
+                    "a#2",
+                    Some("http://schemas.openxmlformats.org/drawingml/2006/chart"),
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let ole_ids = slide_ole_object_ids(&tree);
+        let unpaintable_ids = slide_unpaintable_ids(&tree);
+        assert!(
+            !ole_ids.is_empty(),
+            "sanity: this fixture has a real OLE frame"
+        );
+        for id in &ole_ids {
+            assert!(
+                unpaintable_ids.contains(id),
+                "{id:?} is classified OLE but missing from slide_unpaintable_ids"
+            );
+        }
     }
 }
