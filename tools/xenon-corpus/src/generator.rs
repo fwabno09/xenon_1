@@ -24,12 +24,16 @@
 //!   a distinct accent-color theme per fixture, and every third slide
 //!   flips its `<p:clrMapOvr>` from `<a:masterClrMapping/>` to a real
 //!   `<a:overrideClrMapping>` -- a genuine structural permutation, not a
-//!   cosmetic label.
+//!   cosmetic label;
+//! - **autofit permutations**: [`FixtureSpec::autofit`] selects one of
+//!   [`Autofit::None`]/[`Autofit::Shrink`]/[`Autofit::Resize`], threaded
+//!   into every real text body's own `<a:bodyPr>` -- the slide title and
+//!   every generated `TextBox` shape (see [`Autofit`]'s own doc comment
+//!   for exactly which OOXML child each variant emits, and why the
+//!   empty-bodied `AutoShape` shapes are deliberately left unaffected).
 //!
 //! What is **not** here (left for a future slice, flagged rather than
-//! silently skipped): autofit permutations (no `<a:normAutofit>`/
-//! `<a:spAutoFit>` variation yet -- every text body is unconstrained
-//! `wrap="square"`), animation trees (no `<p:timing>` at all), and
+//! silently skipped): animation trees (no `<p:timing>` at all), and
 //! malformed variants (the SPEC-14 fuzz-seed classes -- this generator
 //! only ever emits well-formed OOXML). PowerPoint capture / oracle
 //! runners (CO-REQ-10/11) are explicitly out of scope for this
@@ -90,6 +94,51 @@ pub enum Density {
     Dense,
 }
 
+/// CO-REQ-9's "autofit permutations" axis: which `<a:bodyPr>` autofit
+/// child, if any, every real text body in the fixture carries.
+///
+/// Applied uniformly to the slide title and every generated `TextBox`
+/// shape (both carry real `<a:t>` text runs); deliberately **not** applied
+/// to the empty-bodied `AutoShape` shapes (`<p:txBody><a:bodyPr/><a:p/>`,
+/// no text at all) -- PowerPoint schema-permits an autofit child there
+/// too, but shrink-to-fit/resize-to-fit are meaningless on a body with no
+/// text to measure, so leaving those bodies alone keeps the axis a real,
+/// attributable permutation rather than noise on shapes it can't affect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Autofit {
+    /// No autofit child element at all -- today's pre-existing baseline.
+    /// Every caller that predates this axis (and every existing test that
+    /// does not care about it) uses this value and gets byte-identical
+    /// output to before this axis existed: `<a:bodyPr wrap="square"/>`,
+    /// self-closed, exactly as it always was.
+    None,
+    /// `<a:normAutofit fontScale="62500" lnSpcReduction="20000"/>` --
+    /// PowerPoint's "Shrink text on overflow". The two attribute values
+    /// are fixed constants (a real, valid, non-default `Pct1000` pair --
+    /// 62.5% font scale, 20% line-spacing reduction) rather than randomly
+    /// varied: CO-REQ-9's own acceptance bar is determinism and structural
+    /// correctness, not attribute-value diversity, and a fixed pair keeps
+    /// every consuming test's expected value a literal constant instead of
+    /// a seed-derived one.
+    Shrink,
+    /// `<a:spAutoFit/>` -- PowerPoint's "Resize shape to fit text".
+    Resize,
+}
+
+impl Autofit {
+    /// The `<a:bodyPr>` autofit child XML for this variant, or the empty
+    /// string for [`Autofit::None`] (see `text_box_xml`'s own handling of
+    /// the empty case, which keeps the tag self-closed rather than opening
+    /// an empty `<a:bodyPr wrap="square"></a:bodyPr>` pair).
+    fn child_xml(self) -> &'static str {
+        match self {
+            Autofit::None => "",
+            Autofit::Shrink => r#"<a:normAutofit fontScale="62500" lnSpcReduction="20000"/>"#,
+            Autofit::Resize => "<a:spAutoFit/>",
+        }
+    }
+}
+
 impl Density {
     pub fn shape_count(self) -> u32 {
         match self {
@@ -135,10 +184,12 @@ pub struct ShapeSpec {
 }
 
 impl ShapeSpec {
-    pub fn to_xml(&self) -> String {
+    /// `autofit` applies only to the `TextBox` variant -- see [`Autofit`]'s
+    /// own doc comment for why `AutoShape`'s empty body is left alone.
+    pub fn to_xml(&self, autofit: Autofit) -> String {
         match &self.kind {
             ShapeKind::TextBox { text } => {
-                text_box_xml(self.id, self.x, self.y, self.cx, self.cy, text)
+                text_box_xml(self.id, self.x, self.y, self.cx, self.cy, text, autofit)
             }
             ShapeKind::AutoShape { preset, color_hex } => {
                 auto_shape_xml(self.id, preset, self.x, self.y, self.cx, self.cy, color_hex)
@@ -229,21 +280,23 @@ impl SlidePlan {
 
 /// Renders one `<p:sld>` document: the title (if set) first, then every
 /// shape in insertion order, the shapes wrapped in `group_nesting_depth`
-/// nested `<p:grpSp>` levels (0 = flat, no group at all).
-pub fn render_slide_xml(plan: &SlidePlan, group_nesting_depth: u32) -> String {
+/// nested `<p:grpSp>` levels (0 = flat, no group at all). `autofit` is
+/// threaded into the title's and every `TextBox` shape's own `<a:bodyPr>`
+/// (see [`Autofit`]'s own doc comment).
+pub fn render_slide_xml(plan: &SlidePlan, group_nesting_depth: u32, autofit: Autofit) -> String {
     let mut next_id = 2u32;
     let mut top_level = String::new();
 
     if let Some(title) = &plan.title {
         top_level.push_str(&text_box_xml(
-            next_id, 685_800, 685_800, 8_000_000, 900_000, title,
+            next_id, 685_800, 685_800, 8_000_000, 900_000, title, autofit,
         ));
         next_id += 1;
     }
 
     let mut shapes_xml = String::new();
     for shape in &plan.shapes {
-        shapes_xml.push_str(&shape.to_xml());
+        shapes_xml.push_str(&shape.to_xml(autofit));
     }
     top_level.push_str(&wrap_in_groups(&shapes_xml, group_nesting_depth, next_id));
 
@@ -296,9 +349,16 @@ fn escape_xml(s: &str) -> String {
     out
 }
 
-fn text_box_xml(id: u32, x: i64, y: i64, cx: i64, cy: i64, text: &str) -> String {
+fn text_box_xml(id: u32, x: i64, y: i64, cx: i64, cy: i64, text: &str, autofit: Autofit) -> String {
+    // Autofit::None keeps the tag self-closed -- byte-identical to this
+    // function's own pre-autofit-axis output -- rather than opening an
+    // empty `<a:bodyPr wrap="square"></a:bodyPr>` pair for no reason.
+    let body_pr = match autofit.child_xml() {
+        "" => r#"<a:bodyPr wrap="square"/>"#.to_string(),
+        child => format!(r#"<a:bodyPr wrap="square">{child}</a:bodyPr>"#),
+    };
     format!(
-        r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="TextBox {id}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap="square"/><a:p><a:r><a:rPr lang="en-US" sz="1800"/><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>"#,
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="TextBox {id}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody>{body_pr}<a:p><a:r><a:rPr lang="en-US" sz="1800"/><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>"#,
         escape_xml(text)
     )
 }
@@ -520,6 +580,9 @@ pub struct FixtureSpec {
     /// distinct values are not required to be distinct colors forever,
     /// only to be a pure, deterministic function of this field.
     pub theme_variant: u32,
+    /// CO-REQ-9's "autofit permutations" axis -- see [`Autofit`]'s own doc
+    /// comment for exactly which text bodies this reaches.
+    pub autofit: Autofit,
 }
 
 /// Generates one fixture's full `.pptx` bytes. Deterministic: identical
@@ -577,7 +640,7 @@ pub fn generate_fixture(spec: &FixtureSpec) -> Result<Vec<u8>, String> {
         // A real theme/override permutation: not every slide, not none.
         plan.set_theme_override(s.is_multiple_of(3));
 
-        let slide_xml = render_slide_xml(&plan, spec.group_nesting_depth);
+        let slide_xml = render_slide_xml(&plan, spec.group_nesting_depth, spec.autofit);
         entries.push(ZipEntry::new(
             format!("ppt/slides/slide{s}.xml"),
             slide_xml.into_bytes(),
@@ -609,6 +672,7 @@ mod tests {
             density: Density::Medium,
             group_nesting_depth: 0,
             theme_variant: 1,
+            autofit: Autofit::None,
         }
     }
 
@@ -624,7 +688,7 @@ mod tests {
         let mut plan = SlidePlan::new();
         plan.set_title("first");
         plan.set_title("second");
-        let xml = render_slide_xml(&plan, 0);
+        let xml = render_slide_xml(&plan, 0, Autofit::None);
         assert!(xml.contains("<a:t>second</a:t>"), "{xml}");
         assert!(!xml.contains("first"), "{xml}");
         // Exactly one run, not two -- the accumulation bug this test
@@ -655,7 +719,7 @@ mod tests {
             cx: 1,
             cy: 1,
         });
-        let xml = render_slide_xml(&plan, 0);
+        let xml = render_slide_xml(&plan, 0, Autofit::None);
         let pos_10 = xml.find("id=\"10\"").expect("shape 10 present");
         let pos_20 = xml.find("id=\"20\"").expect("shape 20 present");
         assert!(
@@ -678,7 +742,7 @@ mod tests {
             cy: 1,
         });
         for depth in 0..=4u32 {
-            let xml = render_slide_xml(&plan, depth);
+            let xml = render_slide_xml(&plan, depth, Autofit::None);
             let opens = xml.matches("<p:grpSp>").count();
             let closes = xml.matches("</p:grpSp>").count();
             assert_eq!(opens, depth as usize, "depth {depth} opens:\n{xml}");
@@ -826,5 +890,165 @@ mod tests {
             spec.slide_count = count;
             assert!(generate_fixture(&spec).is_ok(), "count={count}");
         }
+    }
+
+    // ------------------------------------------------------ autofit axis
+
+    #[test]
+    fn autofit_none_keeps_body_pr_self_closed_with_no_child() {
+        let mut plan = SlidePlan::new();
+        plan.set_title("t");
+        let xml = render_slide_xml(&plan, 0, Autofit::None);
+        assert!(
+            xml.contains(r#"<a:bodyPr wrap="square"/>"#),
+            "Autofit::None must keep the pre-existing self-closed tag:\n{xml}"
+        );
+        assert!(!xml.contains("normAutofit"), "{xml}");
+        assert!(!xml.contains("spAutoFit"), "{xml}");
+    }
+
+    #[test]
+    fn autofit_shrink_emits_normautofit_as_the_bodypr_childs_own_content() {
+        let mut plan = SlidePlan::new();
+        plan.set_title("t");
+        let xml = render_slide_xml(&plan, 0, Autofit::Shrink);
+        // Structure/order, not just substring presence: normAutofit must
+        // sit strictly between bodyPr's own open and close tags, and the
+        // whole bodyPr element must precede the paragraph content --
+        // proves it's a real bodyPr child, not text appended elsewhere.
+        let body_open = xml
+            .find(r#"<a:bodyPr wrap="square">"#)
+            .expect("open bodyPr tag");
+        let autofit_pos = xml.find("<a:normAutofit").expect("normAutofit present");
+        let body_close = xml.find("</a:bodyPr>").expect("close bodyPr tag");
+        let para_pos = xml.find("<a:p>").expect("paragraph present");
+        assert!(
+            body_open < autofit_pos && autofit_pos < body_close && body_close < para_pos,
+            "expected bodyPr-open < normAutofit < bodyPr-close < paragraph:\n{xml}"
+        );
+        assert!(
+            xml.contains(r#"<a:normAutofit fontScale="62500" lnSpcReduction="20000"/>"#),
+            "{xml}"
+        );
+        assert!(!xml.contains("spAutoFit"), "{xml}");
+    }
+
+    #[test]
+    fn autofit_resize_emits_spautofit_as_the_bodypr_childs_own_content() {
+        let mut plan = SlidePlan::new();
+        plan.set_title("t");
+        let xml = render_slide_xml(&plan, 0, Autofit::Resize);
+        let body_open = xml
+            .find(r#"<a:bodyPr wrap="square">"#)
+            .expect("open bodyPr tag");
+        let autofit_pos = xml.find("<a:spAutoFit").expect("spAutoFit present");
+        let body_close = xml.find("</a:bodyPr>").expect("close bodyPr tag");
+        let para_pos = xml.find("<a:p>").expect("paragraph present");
+        assert!(
+            body_open < autofit_pos && autofit_pos < body_close && body_close < para_pos,
+            "expected bodyPr-open < spAutoFit < bodyPr-close < paragraph:\n{xml}"
+        );
+        assert!(!xml.contains("normAutofit"), "{xml}");
+    }
+
+    #[test]
+    fn autofit_reaches_title_and_every_textbox_shape_but_no_autoshape() {
+        // Density::Dense's own 9-shape layout alternates TextBox/AutoShape
+        // by index parity (see `build_shape`): 5 TextBox + 4 AutoShape.
+        // Autofit must land on the title + all 5 TextBox bodies (6 total)
+        // and on precisely zero of the 4 AutoShape bodies.
+        let mut spec = base_spec();
+        spec.slide_count = 1;
+        spec.density = Density::Dense;
+        spec.autofit = Autofit::Shrink;
+        let bytes = generate_fixture(&spec).unwrap();
+        let entries = crate::zip_writer::read_zip(&bytes).unwrap();
+        let (_, data) = entries
+            .iter()
+            .find(|(n, _)| n == "ppt/slides/slide1.xml")
+            .unwrap();
+        let xml = String::from_utf8(data.clone()).unwrap();
+
+        assert_eq!(
+            xml.matches("<a:normAutofit").count(),
+            6,
+            "expected 1 title + 5 TextBox shapes to carry normAutofit:\n{xml}"
+        );
+
+        // Per-shape structural check: split into individual `<p:sp>`
+        // blocks and confirm every AutoShape block (identified by its own
+        // `<a:solidFill>`, which only `auto_shape_xml` emits) is entirely
+        // free of normAutofit -- not just a global count coincidence.
+        let mut autoshape_blocks = 0;
+        for block in xml.split("<p:sp>").skip(1) {
+            if block.contains("<a:solidFill>") {
+                autoshape_blocks += 1;
+                assert!(
+                    !block.contains("normAutofit"),
+                    "an AutoShape block must never carry normAutofit:\n{block}"
+                );
+            }
+        }
+        assert_eq!(autoshape_blocks, 4, "expected 4 AutoShape shapes:\n{xml}");
+    }
+
+    #[test]
+    fn switching_autofit_variant_never_leaks_the_previous_variant() {
+        // Overwrite semantics, not accumulation/leakage: three back-to-back
+        // calls with the same plan but different Autofit values must each
+        // reflect only their own call's variant -- a naive implementation
+        // caching or reusing state across calls would let a prior
+        // variant's child element bleed into a later call's output.
+        let mut plan = SlidePlan::new();
+        plan.set_title("t");
+        for (autofit, must_contain, must_not_contain) in [
+            (Autofit::Shrink, "normAutofit", "spAutoFit"),
+            (Autofit::Resize, "spAutoFit", "normAutofit"),
+            (Autofit::None, "", "normAutofit"),
+        ] {
+            let xml = render_slide_xml(&plan, 0, autofit);
+            if !must_contain.is_empty() {
+                assert!(
+                    xml.contains(must_contain),
+                    "{autofit:?} must contain {must_contain:?}:\n{xml}"
+                );
+            }
+            assert!(
+                !xml.contains(must_not_contain),
+                "{autofit:?} must not contain {must_not_contain:?}:\n{xml}"
+            );
+            // Autofit::None's own extra check: neither child ever appears.
+            if autofit == Autofit::None {
+                assert!(!xml.contains("spAutoFit"), "{xml}");
+            }
+        }
+    }
+
+    #[test]
+    fn autofit_axis_is_part_of_the_determinism_and_seed_contracts() {
+        // Same spec (including the same autofit variant) => byte-identical,
+        // matching `same_spec_produces_byte_identical_fixture`'s own bar
+        // for every pre-existing axis.
+        let mut spec = base_spec();
+        spec.autofit = Autofit::Shrink;
+        let a = generate_fixture(&spec).unwrap();
+        let b = generate_fixture(&spec).unwrap();
+        assert_eq!(a, b);
+
+        // Flipping *only* the autofit field (seed held fixed) must change
+        // the output -- proves the field genuinely drives generation
+        // rather than being accepted and silently ignored.
+        let mut spec_none = base_spec();
+        spec_none.autofit = Autofit::None;
+        let mut spec_shrink = base_spec();
+        spec_shrink.autofit = Autofit::Shrink;
+        let mut spec_resize = base_spec();
+        spec_resize.autofit = Autofit::Resize;
+        let none_bytes = generate_fixture(&spec_none).unwrap();
+        let shrink_bytes = generate_fixture(&spec_shrink).unwrap();
+        let resize_bytes = generate_fixture(&spec_resize).unwrap();
+        assert_ne!(none_bytes, shrink_bytes);
+        assert_ne!(none_bytes, resize_bytes);
+        assert_ne!(shrink_bytes, resize_bytes);
     }
 }

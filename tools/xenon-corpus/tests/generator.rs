@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use xenon_corpus::generator::{generate_fixture, Density, FixtureSpec, Script};
+use xenon_corpus::generator::{generate_fixture, Autofit, Density, FixtureSpec, Script};
 use xenon_corpus::sha256::sha256_hex;
 use xenon_corpus::zip_writer::read_zip;
 
@@ -30,6 +30,10 @@ fn generated_fixture_round_trips_through_disk_byte_identical() {
         density: Density::Dense,
         group_nesting_depth: 2,
         theme_variant: 4,
+        // Exercises the autofit axis in the same real-disk round trip this
+        // test already proves for every other axis -- determinism must
+        // hold for this field too, not just the pre-existing ones.
+        autofit: Autofit::Shrink,
     };
 
     let path_a = scratch_path("a");
@@ -67,6 +71,7 @@ fn generated_fixture_is_a_well_formed_opc_package_with_every_declared_part() {
         density: Density::Sparse,
         group_nesting_depth: 0,
         theme_variant: 0,
+        autofit: Autofit::Resize,
     };
     let bytes = generate_fixture(&spec).expect("generate");
     let entries = read_zip(&bytes).expect("read back the generated zip");
