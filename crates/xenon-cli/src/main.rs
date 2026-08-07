@@ -52,10 +52,10 @@
 //!   "Streaming commands" paragraph, is `--json`-gated and so is out of
 //!   scope along with the rest of that surface -- this module's `--all`
 //!   is human-output-only).
-//! - **No `verify`/`inspect`/`edit`/`serialize`/`timeline`/`schema`
-//!   commands** -- only `render`, `open`, and `version` (CLI-REQ-6) exist;
-//!   the engine itself has no verify/model-view/IR/changeset surface for
-//!   those commands to wrap yet (SPEC-07's real public API -- handles,
+//! - **No `edit`/`serialize`/`timeline`/`schema` commands** -- only
+//!   `render`, `open`, `inspect`, `verify`, and `version` (CLI-REQ-6)
+//!   exist; the engine itself has no model-mutation/IR/changeset surface
+//!   for those commands to wrap yet (SPEC-07's real public API -- handles,
 //!   transactions, the frozen error catalog -- is still a future ticket,
 //!   same posture `xenon-core::render`'s own module doc has stated since
 //!   the first rendering slice).
@@ -136,6 +136,46 @@
 //! `serde_json` dependency: ARCH-REQ-9/18 intake, same posture `open`'s own
 //! JSON already established).
 //!
+//! **`xenon verify FILE [--json]` landed this run** (SPEC-11's own command
+//! reference row, `xenon verify <file> ... --> report JSON (--json) or
+//! human summary; exit per --fail-on`): the first CLI surface over
+//! [`xenon_core::verify::verify_document`] (round 2's own SPEC-06 sibling
+//! slice, which landed the real `verify()` entry point but "no CLI `xenon
+//! verify` command exists" -- that module's own top-of-file doc comment,
+//! now stale as of this run). Unlike `open`/`inspect`'s own hand-rolled
+//! JSON (documented, narrower-than-schema shapes -- see each of those
+//! commands' own doc comment paragraphs above), `verify --json` prints
+//! the real [`xenon_verify::report::Report`]'s own `to_json_string()`
+//! verbatim: that type already *is* the published SPEC-06 report schema
+//! (canonical field order, canonical JSON encoding -- see
+//! `crates/xenon-verify/src/report.rs`'s own `to_json_string`/`to_json`),
+//! so this is CLI-REQ-10's "no CLI-private JSON shapes" rule satisfied by
+//! construction rather than by a second hand-rolled encoder. This crate
+//! still cannot see `xenon-verify` directly (ARCH-REQ-1:
+//! `crates/xenon-core/tests/layer_check.rs` allows only `xenon-cli ->
+//! xenon-core`) -- `report.to_json_string()`/`.summary`/`.document`/
+//! `.diagnostics`/`.skipped_detectors` are called by inherent method/field
+//! access on the value `verify_document` hands back, with no `use
+//! xenon_verify::...` anywhere in this file, and no `xenon-verify` entry
+//! in this crate's own `Cargo.toml`.
+//!
+//! **Exit codes** (CLI-REQ-2's "1 = diagnostics-at-or-above-threshold" /
+//! the v1.9 exit-code matrix's identical slot): 0 clean (zero
+//! error-severity diagnostics), 1 at least one error-severity diagnostic
+//! (the default `--fail-on error` threshold), 2 `verify_document` itself
+//! failed (`Package::open`'s fatal class -- an `E_*`-named engine
+//! finding), 3 usage, 4 the input file could not be read. **Narrower than
+//! SPEC-11's full citation, honestly**: no `--fail-on`/`--no-raster`/
+//! `--reference`/`--checks`/`--tolerances`/`--limits-profile`/`--bundle`
+//! flags exist yet -- only the default `error` threshold is wired (there
+//! is exactly one gating rule to implement without a flag to select
+//! among several), matching `open`/`inspect`'s own "documented subset,
+//! not a silent gap" posture. `verify_document` itself is likewise
+//! honestly partial (only the off-slide detector runs; every oracle
+//! reports `not_run`/`unavailable`; see that function's own doc comment)
+//! -- this command surfaces exactly what the engine can compute today,
+//! nothing fabricated on top.
+//!
 //! **SPEC-19 OBS-REQ-3/4 structured logging (new)**: `main` installs a
 //! `xenon_core::obs` JSON-line subscriber for the process (stderr) iff
 //! `XENON_LOG` names a recognized level (CLI-REQ-9's one env var; see
@@ -165,6 +205,7 @@ use xenon_core::obs::{self, Level, TraceId};
 use xenon_core::open::open_summary;
 use xenon_core::pdf::render_all_slides_pdf;
 use xenon_core::render::{render_all_slides, render_slide_by_index, CliRenderError};
+use xenon_core::verify::verify_document;
 
 const USAGE: &str = "\
 usage:
@@ -172,6 +213,7 @@ usage:
     xenon render FILE --all [--fail-fast] [--scale S] [--format png|jpeg|pdf] -o OUTDIR|OUT.pdf
     xenon open FILE [--json]
     xenon inspect FILE [--json]
+    xenon verify FILE [--json]
     xenon debug-bundle FILE [--slide N] [--scale S] [--format F] [--include-input] -o OUT.zip
     xenon repro BUNDLE.zip [--input FILE] [--force]
     xenon version
@@ -196,8 +238,9 @@ usage:
                    --format controls the actual bytes written, not this
                    path) or output directory (--all mode without
                    --format pdf, created if missing); required
-    --json         (open/inspect only) print the summary/model-view as one
-                   JSON object on stdout instead of human-readable lines
+    --json         (open/inspect/verify only) print the summary/model-view/
+                   report as one JSON object on stdout instead of
+                   human-readable lines
     --include-input (debug-bundle only) bundle the input deck itself under
                    input/deck.pptx; ABSENT by default (SPEC-19 OBS-REQ-7 --
                    privacy-safe reproducible bug reports)
@@ -212,7 +255,7 @@ OBS-REQ-7/8's own `report.json`/`stage_trace.json` bundle members do not
 exist yet -- this workspace has no `verify`/render-trace producer for
 either one, see crates/xenon-core/src/bundle.rs's own doc comment).
 
-Only `render` (single-slide or --all batch), `open`, `inspect`,
+Only `render` (single-slide or --all batch), `open`, `inspect`, `verify`,
 `debug-bundle`, `repro`, and `version` exist so far -- see
 crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11 subset this
 covers.";
@@ -224,6 +267,7 @@ fn main() -> ExitCode {
         Some("render") => run_render(&args[1..]),
         Some("open") => run_open(&args[1..]),
         Some("inspect") => run_inspect(&args[1..]),
+        Some("verify") => run_verify(&args[1..]),
         Some("debug-bundle") => run_debug_bundle(&args[1..]),
         Some("repro") => run_repro(&args[1..]),
         Some("version") => run_version(),
@@ -508,6 +552,111 @@ fn run_inspect(args: &[String]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+struct VerifyArgs {
+    file: String,
+    json: bool,
+}
+
+/// Hand-rolled flag parsing, identical shape to [`parse_open_args`]/
+/// [`parse_inspect_args`].
+fn parse_verify_args(args: &[String]) -> Result<VerifyArgs, String> {
+    let mut file: Option<String> = None;
+    let mut json = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            positional if file.is_none() => file = Some(positional.to_string()),
+            extra => return Err(format!("unexpected extra argument {extra:?}")),
+        }
+    }
+
+    let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
+    Ok(VerifyArgs { file, json })
+}
+
+/// `xenon verify FILE [--json]` (SPEC-11's own command reference row) --
+/// see this module's own top-of-file doc comment for exactly what this
+/// covers and does not. Exit codes: 0 (verifies clean -- zero
+/// error-severity diagnostics), 1 (at least one error-severity diagnostic
+/// -- the default `--fail-on error` threshold, no `--fail-on` flag exists
+/// yet to select a different one), 2 (`verify_document` itself failed --
+/// `Package::open`'s fatal class, an `E_*`-named engine finding), 3
+/// (usage: missing/extra args, unrecognized flag), 4 (the input file
+/// itself could not be read -- same v1.9-exit-code-matrix precedent
+/// `run_open`/`run_inspect` already apply for a not-found `FILE`).
+fn run_verify(args: &[String]) -> ExitCode {
+    let parsed = match parse_verify_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon verify: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let bytes = match fs::read(&parsed.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xenon verify: cannot read {:?}: {e}", parsed.file);
+            return ExitCode::from(4);
+        }
+    };
+
+    let report = match verify_document(&bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            // CLI-REQ-2: exit-2 failures name an E_* code on stderr --
+            // `XnError`'s own `Display` already does this (see
+            // `xenon_core::error::XnError`), same posture `run_open`/
+            // `run_inspect` already have for their own engine-level
+            // failures.
+            eprintln!("xenon verify: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if parsed.json {
+        // CLI-REQ-3/CLI-REQ-8/CLI-REQ-10: the engine's own already-
+        // canonical report JSON, verbatim, as stdout's one and only
+        // document -- not a second, CLI-private re-encoding. See this
+        // module's own top-of-file doc comment for why this command's
+        // `--json` output differs in kind from `open`/`inspect`'s own
+        // hand-rolled shapes.
+        println!("{}", report.to_json_string());
+    } else {
+        println!(
+            "verified {}: {} slide(s), {} error(s), {} warning(s), {} info(s), {} skipped detector(s)",
+            parsed.file,
+            report.document.slide_count,
+            report.summary.errors,
+            report.summary.warnings,
+            report.summary.infos,
+            report.skipped_detectors.len(),
+        );
+        for d in &report.diagnostics {
+            println!(
+                "  slide {}: [{}] {}: {}",
+                d.slide,
+                d.severity.as_str(),
+                d.class.as_str(),
+                d.message,
+            );
+        }
+        for s in &report.skipped_detectors {
+            println!("  skipped: {s}");
+        }
+    }
+
+    if report.summary.errors > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 struct RenderArgs {
