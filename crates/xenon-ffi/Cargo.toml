@@ -5,7 +5,13 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# TODO(W2, SPEC-07): crate-type = ["staticlib", "cdylib"] once symbols exist.
+# TODO(W2, SPEC-07): crate-type = ["staticlib", "cdylib"] + cbindgen header
+# generation + the header-golden CI diff (ARCH-REQ-16/17f). This run adds
+# the first real `extern "C"` symbol (src/abi.rs), proven today as an
+# rlib-internal ABI-shaped call (`unsafe extern "C" fn` compiles with the
+# platform C calling convention regardless of crate-type); packaging as an
+# actual dylib for a genuine cross-process/dlopen caller is still this
+# TODO's own separate, larger future step.
 
 [dependencies]
 # ARCH-REQ-1 edge set (crates/xenon-core/tests/layer_check.rs): xenon-ffi
@@ -16,5 +22,25 @@ publish.workspace = true
 # C ABI itself (unsafe slot registry + buffer handoff) has its own ticket.
 xenon-core = { path = "../xenon-core" }
 
-[lints]
-workspace = true
+# ARCH-REQ-13/16 (this run, SPEC-02 round 3): xenon-ffi is the one crate
+# the frozen architecture ever permits to use `unsafe` -- the ABI
+# boundary's raw-pointer/(ptr,len)-buffer marshalling for `extern "C"`
+# entry points (see src/abi.rs's own module doc comment). Every other
+# workspace crate inherits `[workspace.lints]` verbatim via
+# `[lints] workspace = true`, which sets `unsafe_code = "forbid"` --
+# `forbid` cannot be lifted by any later `#[allow]` in that same crate,
+# by design, so no crate should casually opt out of it. This crate
+# instead redeclares the same two lint tables directly (not
+# `workspace = true`, which cannot be partially overridden) with
+# `unsafe_code` downgraded to "deny": still denied by default, but a
+# specific unsafe item may carry a local `#[allow(unsafe_code)]` plus a
+# `// SAFETY:` comment (the App H PR checklist template
+# src/lib.rs already named as this crate's own future plan). The
+# `unwrap_used`/`expect_used` clippy denies are unchanged from the
+# workspace table.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

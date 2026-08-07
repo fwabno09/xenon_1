@@ -1,11 +1,11 @@
 //! xenon-ffi: the 14-symbol C ABI (SPEC-07, Appendix L C.7).
 //! The ONLY crate where `unsafe` is permitted (slot registry + buffer handoff);
 //! every unsafe block carries the safety-comment template (App H PR checklist).
-#![deny(unsafe_code)] // flipped to allow-with-comments when the registry lands (W2)
+#![deny(unsafe_code)] // per-item `#[allow(unsafe_code)]` + a SAFETY comment at each real unsafe use (see src/abi.rs)
 
-//! **Current status (this run)**: no `extern "C"` symbols exist yet — the
-//! slot registry, `XnHandle`, and the fourteen `xn_*` entry points are all
-//! still future work (App L C.3/C.7). What exists so far is a thin,
+//! **Status as of SPEC-02 round 2**: no `extern "C"` symbols existed yet —
+//! the slot registry, `XnHandle`, and the fourteen `xn_*` entry points
+//! were all still future work (App L C.3/C.7). What existed was a thin,
 //! zero-`unsafe` re-export of the real `Engine` facade and the frozen
 //! error catalog, both of which had to be implemented in `xenon-core`
 //! rather than here: `crates/xenon-core/tests/layer_check.rs`'s
@@ -17,12 +17,28 @@
 //! behind `XnHandle`/slot-registry validation and `catch_unwind` — the
 //! Rust-level contract underneath does not change.
 //!
-//! **This run's own slice (ARCH-REQ-12)**: the `catch_unwind` half of that
-//! promise lands now, ahead of the `extern "C"` symbols themselves --- see
-//! [`guard::call_guarded`] and [`open_guarded`]. The symbols still do not
-//! exist; what exists is the seam every future `xn_*` entry point will call
-//! through so panic containment is not a last-minute addition once App L
-//! C.7's registry work starts.
+//! Round 2's own slice (ARCH-REQ-12) landed the `catch_unwind` half of
+//! that promise ahead of the `extern "C"` symbols themselves — see
+//! [`guard::call_guarded`] and [`open_guarded`] — but its own honest scope
+//! note said there was "no real foreign-language call across which an
+//! actual unguarded unwind could be demonstrated": every test called
+//! `call_guarded`/`open_guarded` as a plain safe Rust function, never
+//! through a genuine `extern "C"` frame, because zero such items existed
+//! anywhere in this crate.
+//!
+//! **This run (SPEC-02 round 3)**: [`abi::xn_open_and_slide_count`] is
+//! this crate's first real `#[no_mangle] pub unsafe extern "C" fn` — a
+//! single-call, handle-free open-and-slide-count operation, deliberately
+//! not one of the frozen fourteen `xn_*` symbols (those need API-REQ-24's
+//! full `XnHandle`/slot-registry machinery, still unbuilt). It exists to
+//! close round 2's own gap: proving [`guard::call_guarded`]'s containment
+//! holds at a genuine `extern "C"` ABI frame, not only inside a plain
+//! Rust closure — see [`abi`]'s own module doc comment for the full
+//! reasoning and [`abi`]'s test suite for the proof (a synthetic panic,
+//! triggered through a raw function pointer typed exactly as a foreign
+//! caller would see it, converts to `E_INTERNAL` rather than unwinding
+//! past that frame or aborting the process).
+pub mod abi;
 pub mod guard;
 
 pub use guard::call_guarded;
