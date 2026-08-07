@@ -4,6 +4,38 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Ninety-eighth run**: wave 2 of the editing-operations buildout — 6
+  more clusters: `add_title_and_reserialize` (placeholder-linked, not a
+  plain text box — inherits position from the slide's own layout),
+  `add_slide_and_reserialize` (the biggest primitive yet: the first to
+  touch five package parts in one call — a new `slideN.xml` + its own
+  `.rels`, plus edits to `presentation.xml`/its `.rels`/
+  `[Content_Types].xml` — needed genuinely new relationships/content-
+  types WRITERS, both 100% read-only before this), `set_shape_shadow`
+  (`a:outerShdw`), `set_run_hyperlink` (`a:hlinkClick` + a part-scoped
+  external relationship), `set_paragraph_bullet` (`a:buChar`/
+  `a:buAutoNum`/`a:buNone`, 41-value closed vocabulary independently
+  cross-checked against Microsoft's own Open XML SDK enumeration), and
+  `set_paragraph_alignment` (the write-side counterpart of an already-
+  shipped, already-tested read/render path). `add_slide` got 4
+  independent verification passes (not just its own assigned reviewer —
+  every other cluster's reviewer was separately asked to double-check it
+  given the stakes), across 3 different real fixtures, one using a
+  standalone Python zipfile/ElementTree script sharing zero code with
+  the Rust implementation — chosen specifically to catch a mistake the
+  implementation and its own tests could share. Two real bugs found and
+  fixed: `mint_fresh_relationship_id` used a bare `+ 1` instead of
+  `saturating_add` (every sibling id-minting function already used the
+  safe form) — an actual overflow panic reproduced on an adversarial
+  `.rels` fixture with `Id="rId18446744073709551615"`, a real REL-REQ-5
+  violation, not hypothetical; and a recurring, file-growth-driven
+  `cargo fmt` cascade in `EditError`'s own struct variants (fixed three
+  times across this run by three different reviewers as the file kept
+  growing past each fix — confirmed clean once more by me on the fully
+  settled tree). The same git-attribution pattern ninety-seventh run
+  named recurred here too (most of six clusters swept into one commit,
+  `2872016`, again from concurrent `git add` with no worktree isolation
+  available) — expected at this point, not re-litigated at length.
 - **Ninety-seventh run**: the ninety-sixth run's own 7-cluster wave landed
   in full — `delete_shape`/`duplicate_shape`, `set_shape_fill`/
   `set_shape_line`, `reorder_shape_z_order`, `group_shapes`/
@@ -5026,6 +5058,111 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-06 ninety-eighth run — wave 2: title
+## placeholder, add-slide, shadow, hyperlink, bullets, paragraph alignment)
+- Direct continuation of the "keep working" instruction following
+  ninety-seventh run's own wave 1. Same pattern: N concurrent agents
+  each self-contained implement+land, followed by independent reviewers
+  reading the actual committed diffs. This run's own job was verifying
+  the claims, not re-implementing.
+- **New public write primitives, 6** (`crates/xenon-model/src/edit.rs`,
+  now 17 total `*_and_reserialize` entry points):
+  - `add_title_and_reserialize` — a placeholder shape (`<p:ph
+    type="title"/>`), not a plain text box: resolves the slide's own
+    layout via its `.rels`, finds the layout's title placeholder, and
+    synthesizes a fresh shape with NO explicit `a:xfrm` so it inherits
+    position/size from the layout at render time — verified against a
+    real fixture whose layout has a real title placeholder, confirming
+    the text lands at the layout's own inherited position, not (0,0).
+  - **`add_slide_and_reserialize`** — the biggest, most novel primitive
+    in the engine so far. Every prior primitive touches exactly one
+    existing part; this one creates two new package members (`ppt/
+    slides/slideN.xml` + its own `.rels`) and simultaneously rewrites
+    three existing ones (`presentation.xml`'s `p:sldIdLst`, `ppt/_rels/
+    presentation.xml.rels`, `[Content_Types].xml`) in one call. Needed
+    genuinely new capability: `rels.rs`/`content_types.rs` were 100%
+    read-only before this (`RelGraph`/`ContentTypeMap`, lookups only) —
+    this run adds their first WRITE paths (`append_relationship`,
+    `append_override`). Part-name minted via `max(existing slideN) + 1`
+    (never `count + 1`, correctly surviving gaps once slide-delete
+    exists); `p:sldId` minted the same way, defaulting to ECMA's own 256
+    when genuinely empty; `presentation.xml.rels`'s own `rId` scanned
+    and minted independently (relationship ids are per-part-scoped, not
+    global — the new slide's own fresh `.rels` file correctly starts
+    its own numbering at `rId1` regardless). v1 deliberately narrow and
+    stated as such: always reuses slide 1's own layout, always appends
+    at the end of the slide order, new slide is bootstrap-empty.
+    **Verified four separate times** (every other cluster's reviewer
+    was explicitly asked to also check this one, given the stakes),
+    across three different real corpus fixtures, confirming in every
+    pass: the three rewritten parts are individually correct, every
+    OTHER part is byte-identical down to the raw ZIP CRC32 (not just
+    decompressed-content-identical), and the resulting package reopens
+    cleanly end to end with all slides resolving and rendering. One
+    pass used a standalone Python `zipfile`/`ElementTree` script sharing
+    zero code with the Rust implementation, specifically to catch a
+    mistake the implementation and its own test suite could otherwise
+    share. One coverage gap named, not fixed: the genuinely-empty-
+    `sldIdLst` fallback (mint `256`) has no dedicated test since every
+    real and synthetic fixture already has an existing slide — manually
+    verified correct, flagged for whoever next touches that suite.
+  - `set_shape_shadow_and_reserialize` — `p:spPr`'s `EG_EffectProperties`
+    slot (`a:outerShdw`: color+alpha, blur, distance, direction),
+    correctly sequenced after the fill/line choice groups and before
+    `scene3d`/`sp3d`. Honestly disclosed, verified-real gap: the
+    renderer doesn't paint effects yet, confirmed by a byte-identical
+    before/after PNG in one reviewer's own independent test — the write
+    primitive is correct, there is just nothing downstream to consume it
+    yet.
+  - `set_run_hyperlink_and_reserialize` — `a:rPr/a:hlinkClick@r:id` plus
+    a fresh `TargetMode="External"` relationship in the RUN'S OWN slide
+    `.rels` file (a second, narrower instance of the relationship-
+    writing capability `add_slide` introduced, reused rather than
+    reinvented). Real bug caught here: `mint_fresh_relationship_id` used
+    a bare `+ 1` where every sibling id-minting function already used
+    `saturating_add` — reproduced a genuine overflow panic with an
+    adversarial `rId18446744073709551615` fixture, fixed, red-then-green
+    proven, permanent regression test added.
+  - `set_paragraph_bullet_and_reserialize` — the `a:buNone`/`a:buChar`/
+    `a:buAutoNum` choice group inside `a:pPr`, correctly sequenced before
+    `a:tabLst`. The 41-value `ST_TextAutonumberScheme` closed vocabulary
+    was independently cross-checked value-for-value, in order, against
+    Microsoft's own Open XML SDK `TextAutoNumberSchemeValues` enum — a
+    genuine external corroboration of a nontrivial transcription, not
+    just an internal self-check.
+  - `set_paragraph_alignment_and_reserialize` — the write-side
+    counterpart of the already-shipped, already-tested `a:pPr@algn`
+    read/render path (eightieth run). Plain optional-attribute set/
+    clear, deliberately the simplest cluster in this wave.
+- **The recurring fmt-cascade issue**: `edit.rs` has grown enough (17
+  primitives, 26+ `EditError` variants) that rustfmt's own struct-
+  variant line-length threshold now applies to several PRE-EXISTING
+  variants that previously fit on one line — a genuine, reproducible,
+  file-size-driven instability independently identified by three
+  different reviewers this run, each fixing it once (`db8e62e`) only
+  for continued concurrent growth to reintroduce it minutes later. Fixed
+  a fourth time by me on the fully-settled tree (`8df8eb5`, whitespace-
+  only, confirmed by clean build + full test pass before and after) —
+  likely to recur again as more clusters land; not a bug to chase
+  further, a known characteristic of this file's own current size.
+- **Verification**: every cluster's reviewer independently ran `cargo
+  build/test/clippy/fmt` scoped to `-p xenon-model -p xenon-core` on the
+  tree as they found it; I reconfirmed once more myself afterward on
+  the fully settled tree: `cargo test --workspace` (0 failures, 81
+  green test-result blocks), `cargo clippy --workspace --all-targets --
+  -D warnings` (clean), `cargo fmt -p xenon-model -p xenon-core --check`
+  (clean). Also independently confirmed all six new primitives are
+  genuinely present in the current tree, exactly once each (`grep -c
+  "pub fn <name>"` on every one) — worth stating plainly because one
+  reviewer this run disclosed running `git checkout --` on shared files
+  mid-review after mistaking a concurrent sibling's own uncommitted work
+  for their own accidental output; their own account says the discarded
+  work reappeared and was committed shortly after, and this run's own
+  direct check confirms nothing was actually lost — but the incident
+  itself is recorded here plainly, not smoothed over, since it's exactly
+  the class of mistake this whole session's own git-safety discipline
+  exists to prevent.
 
 ## Done (this iteration, 2026-08-06 ninety-seventh run — the 7-cluster
 ## editing-operations wave lands: delete/duplicate shape, fill/line,
