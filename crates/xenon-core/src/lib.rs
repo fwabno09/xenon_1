@@ -39,6 +39,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bundle;
+pub mod embedded_fonts;
 pub mod engine;
 pub mod error;
 pub mod fonts;
