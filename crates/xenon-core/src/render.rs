@@ -26,6 +26,8 @@ use xenon_raster::render::{
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
 
+use sha2::{Digest, Sha256};
+
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
 use crate::fonts::{resolve_face, FontFamily, CARLITO_REGULAR};
@@ -837,6 +839,76 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.ole_objects,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
+}
+
+/// SPEC-10 DET-REQ-3's "per-line glyph ids + advances" comparand — the
+/// sibling half [`xenon_layout::scene::geometry_fingerprint`]'s own doc
+/// comment names as out of its reach (that function covers `ResolvedScene`'s
+/// rects/transforms only; the per-line glyph data is computed several
+/// layers downstream, in this crate's own text-shaping pipeline, with no
+/// path back into `ResolvedScene` — `xenon-layout` never sees which real
+/// font file/weight paints a run, only this crate does, via
+/// [`crate::fonts`]). This function is that missing sibling, living beside
+/// the pipeline that actually produces the data instead of forcing it
+/// backward into a lower layer that cannot compute it.
+///
+/// Deliberately reuses [`resolve_slide_render_inputs`] — the exact shared
+/// helper [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
+/// both call — rather than re-deriving glyph runs by hand, so this
+/// fingerprint can never drift from what the engine's real render entry
+/// points actually paint: whatever `glyph_runs` this slide would be
+/// painted with is exactly what gets hashed.
+///
+/// Per DET-REQ-3's literal wording ("per-line glyph ids + advances"), the
+/// hashed fields are: the owning shape id, the entry's own `line_index`
+/// (`build_glyph_runs`'s per-shape running counter — reordering lines
+/// changes this), then each glyph's `glyph_id` + `x_advance` + `y_advance`,
+/// **in shaped order** (`GlyphRunPaint::glyphs`'s own doc comment: "every
+/// glyph, in shaped (visual) order"). [`xenon_layout::shape::
+/// ShapedGlyphEmu::x_offset`]/`y_offset` are deliberately **not** folded
+/// in — not part of the stated comparand, a documented narrower scope,
+/// not a silent omission.
+///
+/// Combine with [`xenon_layout::scene::geometry_fingerprint`] (over the
+/// same slide's [`resolve_slide_scene_with_chain`]) for DET-REQ-3's full
+/// stated comparand — the two stay separate functions, not one merged
+/// call, because they live one crate apart for a real architectural
+/// reason (see above), and a caller that only needs shape geometry (no
+/// text) should not have to resolve/shape a slide's fonts to get it.
+pub fn text_geometry_fingerprint(
+    pptx_bytes: &[u8],
+    part_name: &str,
+) -> Result<String, RenderSlideError> {
+    let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
+    Ok(hash_glyph_runs(&inputs.glyph_runs))
+}
+
+/// [`text_geometry_fingerprint`]'s own hashing rule, factored out so its
+/// order/overwrite sensitivity can be unit-tested directly against
+/// hand-built [`GlyphRunPaint`] values (`text_geometry_fingerprint_tests`
+/// below) without needing a real `.pptx` fixture for every case — the
+/// same "hash logic factored out from its real-file caller" split
+/// [`xenon_layout::scene::geometry_fingerprint`] itself is not split from
+/// (that one has no real-file-only caller to separate from), applied here
+/// because this one does. SHA-256 (DET-REQ-8's canonical hash algorithm);
+/// no `HashMap`/`HashSet`/sort anywhere in this function or in
+/// `build_glyph_runs`'s own construction of `glyph_runs` (ARCH-REQ-18) —
+/// the input order is already the deterministic document order, hashed
+/// as-is.
+fn hash_glyph_runs(glyph_runs: &[(ObjectId, GlyphRunPaint)]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((glyph_runs.len() as u64).to_le_bytes());
+    for (id, run) in glyph_runs {
+        hasher.update(id.as_bytes());
+        hasher.update(run.line_index.to_le_bytes());
+        hasher.update((run.glyphs.len() as u64).to_le_bytes());
+        for g in &run.glyphs {
+            hasher.update(g.glyph_id.to_le_bytes());
+            hasher.update(g.x_advance.to_le_bytes());
+            hasher.update(g.y_advance.to_le_bytes());
+        }
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// Every step [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
@@ -4008,4 +4080,150 @@ pub fn render_all_slides(
         }
     }
     Ok(outcomes)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod text_geometry_fingerprint_tests {
+    use super::*;
+
+    fn glyph(id: u32, x_advance: i64, y_advance: i64) -> xenon_layout::shape::ShapedGlyphEmu {
+        xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: id,
+            x_advance,
+            y_advance,
+            // Nonzero on purpose: `hash_glyph_runs`'s own doc comment
+            // states these two fields are deliberately excluded from the
+            // hash (not part of DET-REQ-3's stated comparand) -- kept
+            // realistic/nonzero here rather than defaulted to 0, so that
+            // exclusion is a documented choice this file's tests are
+            // consistent with, not an artifact of every test glyph
+            // happening to zero them out.
+            x_offset: 7,
+            y_offset: 11,
+        }
+    }
+
+    fn entry(
+        shape_id: ObjectId,
+        line_index: u32,
+        glyphs: Vec<xenon_layout::shape::ShapedGlyphEmu>,
+    ) -> (ObjectId, GlyphRunPaint) {
+        (
+            shape_id,
+            GlyphRunPaint {
+                line_index,
+                sz_centipt: 1800,
+                color: Rgba8 {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                bold: false,
+                italic: false,
+                font_bytes: Some(crate::fonts::CARLITO_REGULAR),
+                underline: xenon_raster::backend::TextDecoration::None,
+                strike: xenon_raster::backend::TextDecoration::None,
+                baseline_shift_pct1000: 0,
+                line_start_offset_emu: 0,
+                glyphs,
+            },
+        )
+    }
+
+    /// DET-REQ-3's own promise applied to the text half: two entirely
+    /// independent builds of the identical logical glyph-run list (fresh
+    /// `Vec`s, fresh `ObjectId`s derived from the same key, no shared
+    /// value at all) must hash identically.
+    #[test]
+    fn same_run_hashed_twice_from_independently_built_vecs_is_identical() {
+        fn build() -> Vec<(ObjectId, GlyphRunPaint)> {
+            vec![
+                entry(
+                    ObjectId::from_key("s1"),
+                    0,
+                    vec![glyph(5, 100, 0), glyph(6, 120, 0)],
+                ),
+                entry(ObjectId::from_key("s2"), 1, vec![glyph(7, 90, 0)]),
+            ]
+        }
+        assert_eq!(hash_glyph_runs(&build()), hash_glyph_runs(&build()));
+    }
+
+    /// A different glyph id (same advances) must not fingerprint the same
+    /// — proves the hash actually reads `glyph_id`, not just advances.
+    #[test]
+    fn different_glyph_id_yields_a_different_fingerprint() {
+        let a = vec![entry(ObjectId::from_key("s1"), 0, vec![glyph(5, 100, 0)])];
+        let b = vec![entry(ObjectId::from_key("s1"), 0, vec![glyph(6, 100, 0)])];
+        assert_ne!(hash_glyph_runs(&a), hash_glyph_runs(&b));
+    }
+
+    /// ORDER/STRUCTURE, not just presence: the identical two entries,
+    /// only their relative order swapped, must fingerprint differently --
+    /// a naive implementation that hashed each entry independently and
+    /// combined with a commutative operator (e.g. XOR/sum of per-entry
+    /// hashes) would wrongly pass this as identical.
+    #[test]
+    fn hash_distinguishes_entry_order() {
+        let e1 = entry(ObjectId::from_key("s1"), 0, vec![glyph(5, 100, 0)]);
+        let e2 = entry(ObjectId::from_key("s2"), 0, vec![glyph(6, 200, 0)]);
+        let forward = vec![e1.clone(), e2.clone()];
+        let swapped = vec![e2, e1];
+        assert_ne!(
+            hash_glyph_runs(&forward),
+            hash_glyph_runs(&swapped),
+            "swapping two entries' relative order must change the \
+             fingerprint -- paint order is observable output, not an \
+             incidental detail"
+        );
+    }
+
+    /// OVERWRITE of an already-populated value, not just filling an
+    /// absent one: one glyph deep inside an otherwise-identical multi-
+    /// glyph, multi-entry structure has its `x_advance` changed from an
+    /// already-real value to a different already-real value.
+    #[test]
+    fn hash_distinguishes_an_overwritten_advance() {
+        fn build(middle_advance: i64) -> Vec<(ObjectId, GlyphRunPaint)> {
+            vec![
+                entry(
+                    ObjectId::from_key("s1"),
+                    0,
+                    vec![glyph(1, 50, 0), glyph(2, 60, 0), glyph(3, 70, 0)],
+                ),
+                entry(
+                    ObjectId::from_key("s1"),
+                    1,
+                    vec![glyph(4, middle_advance, 0)],
+                ),
+            ]
+        }
+        assert_ne!(hash_glyph_runs(&build(80)), hash_glyph_runs(&build(81)));
+    }
+
+    /// Same overwrite class, `line_index` instead of an advance --
+    /// `build_glyph_runs`'s own per-shape running counter, real
+    /// production data, not a test-only field.
+    #[test]
+    fn hash_distinguishes_an_overwritten_line_index() {
+        let a = entry(ObjectId::from_key("s1"), 2, vec![glyph(1, 50, 0)]);
+        let b = entry(ObjectId::from_key("s1"), 3, vec![glyph(1, 50, 0)]);
+        assert_ne!(hash_glyph_runs(&[a]), hash_glyph_runs(&[b]));
+    }
+
+    /// An empty glyph-run list (a slide with geometry but no text at all)
+    /// must still hash to a stable, non-panicking value -- the sanity
+    /// floor `text_geometry_fingerprint_is_identical_across_two_
+    /// independent_real_pptx_resolves` (crates/xenon-core/tests/
+    /// determinism.rs) relies on to distinguish a real fixture's text
+    /// from a text-free one.
+    #[test]
+    fn empty_glyph_runs_hashes_stably_and_differs_from_non_empty() {
+        let empty: Vec<(ObjectId, GlyphRunPaint)> = Vec::new();
+        assert_eq!(hash_glyph_runs(&empty), hash_glyph_runs(&empty));
+        let non_empty = vec![entry(ObjectId::from_key("s1"), 0, vec![glyph(1, 50, 0)])];
+        assert_ne!(hash_glyph_runs(&empty), hash_glyph_runs(&non_empty));
+    }
 }

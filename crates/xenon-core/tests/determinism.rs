@@ -18,16 +18,17 @@
 //!
 //! Honest scope: DET-REQ-8 lists four hashable artifact classes (PNG
 //! frame bytes, canonical report JSON, IR bytes, the DET-REQ-3 geometry
-//! fingerprint). Only the first two now have a concrete, callable
-//! producer anywhere in this codebase: `xenon_core::render::
-//! render_all_slides` (frame bytes) and, added in this round,
-//! `xenon_layout::scene::geometry_fingerprint` (DET-REQ-3's geometry
-//! comparand — canonical SHA-256 over a `ResolvedScene`'s rects and
-//! transforms; see that function's own doc comment for the still-missing
-//! per-line-glyph half of DET-REQ-3's text, which has no producer of its
-//! own yet). Canonical report JSON and IR bytes still have no producer at
-//! all, so this harness slice covers frame-hash and geometry-fingerprint
-//! determinism only, not the full quadruple. DET-REQ-10's literal counts
+//! fingerprint). The first two, plus now DET-REQ-3's *full* stated
+//! comparand, have a concrete, callable producer: `xenon_core::render::
+//! render_all_slides` (frame bytes), `xenon_layout::scene::
+//! geometry_fingerprint` (rects/transforms half, landed a prior round),
+//! and `xenon_core::render::text_geometry_fingerprint` (the "per-line
+//! glyph ids + advances" half, added this round — see that function's
+//! own doc comment for exactly why it lives in `xenon-core`, not
+//! `xenon-layout`, and what it deliberately excludes). Canonical report
+//! JSON and IR bytes still have no producer at all, so this harness slice
+//! covers frame-hash and both geometry-fingerprint halves, not the full
+//! quadruple. DET-REQ-10's literal counts
 //! (100 same-process + 10 fresh-process, CI-tier) are scaled down to the
 //! numbers the spec's own "Local determinism loop" section names for
 //! local/every-`cargo test` use (10 same-process + 3 fresh-process) so
@@ -41,7 +42,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
-use xenon_core::render::{render_all_slides, resolve_slide_scene_with_chain, slide_part_names};
+use xenon_core::render::{
+    render_all_slides, resolve_slide_scene_with_chain, slide_part_names, text_geometry_fingerprint,
+};
 use xenon_layout::scene::geometry_fingerprint;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
@@ -331,5 +334,70 @@ fn geometry_fingerprint_is_identical_across_two_independent_real_pptx_resolves()
         first_slide_fingerprints[0], first_slide_fingerprints[1],
         "ascii-text.pptx's one-shape slide1 must not fingerprint the same \
          as three-slides.pptx's zero-shape slide1"
+    );
+}
+
+/// Same independent-resolve protocol as `geometry_fingerprints_for`, for
+/// `xenon_core::render::text_geometry_fingerprint` (DET-REQ-3's "per-line
+/// glyph ids + advances" half): each call reuses the real shared render
+/// pipeline (`resolve_slide_render_inputs`) from a cold `Package::open`,
+/// no shared intermediate value across parts or across the two runs this
+/// file's own test below performs.
+fn text_geometry_fingerprints_for(bytes: &[u8]) -> Vec<String> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package =
+        Package::open(bytes, &opc_limits, &xml_limits).expect("open should succeed on a fixture");
+    let names = slide_part_names(&package);
+    assert!(
+        !names.is_empty(),
+        "fixture should contain at least one slide part"
+    );
+    names
+        .iter()
+        .map(|name| {
+            text_geometry_fingerprint(bytes, name)
+                .unwrap_or_else(|e| panic!("text_geometry_fingerprint {name}: {e}"))
+        })
+        .collect()
+}
+
+/// DET-REQ-3's text half, proven at the real-file level with the identical
+/// protocol `geometry_fingerprint_is_identical_across_two_independent_
+/// real_pptx_resolves` already uses for the rects/transforms half: two
+/// fully independent pipeline runs (fresh `Package::open` -> lift ->
+/// theme/text resolution -> glyph-run building -> hash) on the same
+/// on-disk bytes must fingerprint identically, per slide, on two real
+/// corpus fixtures.
+#[test]
+fn text_geometry_fingerprint_is_identical_across_two_independent_real_pptx_resolves() {
+    let mut first_slide_fingerprints = Vec::new();
+    for fixture in ["ascii-text.pptx", "three-slides.pptx"] {
+        let bytes =
+            fs::read(corpus_pptx_path(fixture)).unwrap_or_else(|e| panic!("read {fixture}: {e}"));
+        let run_a = text_geometry_fingerprints_for(&bytes);
+        let run_b = text_geometry_fingerprints_for(&bytes);
+        assert_eq!(
+            run_a, run_b,
+            "DET-REQ-3: two independent resolves of {fixture} produced \
+             different text-geometry fingerprints (per-slide, in order)"
+        );
+        if fixture == "three-slides.pptx" {
+            assert_eq!(run_a.len(), 3, "three-slides.pptx should have 3 slides");
+        }
+        first_slide_fingerprints.push(run_a[0].clone());
+    }
+    // Sanity floor, same posture as the rects/transforms test above: a
+    // constant-string or otherwise degenerate `text_geometry_fingerprint`
+    // implementation would make every equality check above pass
+    // vacuously. ascii-text.pptx's slide1 has one real `<a:t>` run ("The
+    // quick brown fox jumps over the lazy dog 0123456789."); three-
+    // slides.pptx's slide1 has zero shapes (see `tools/fixture-src/
+    // 00_smoke/three-slides/ppt/slides/slide1.xml`), hence zero text runs,
+    // hence an empty glyph-run list. Their fingerprints must differ.
+    assert_ne!(
+        first_slide_fingerprints[0], first_slide_fingerprints[1],
+        "ascii-text.pptx's real text run must not fingerprint the same as \
+         three-slides.pptx's zero-shape, text-free slide1"
     );
 }
