@@ -1028,6 +1028,79 @@ fn shape_ln_has_any_direct_fill(sp_pr_bag: &UnknownBag) -> bool {
         .any(|tag| find_tag_start(text, tag).is_some())
 }
 
+/// **FIX-PLAN-001 \S2.3 (remaining work item A.1)**: whether a shape has
+/// a real, authored line specification *at all* -- a direct `p:spPr/
+/// a:ln` element (regardless of whether it carries a fill choice this
+/// engine resolves a color from -- even a bare `<a:ln w="19050"/>` with
+/// only a dash preset and no fill child counts), or a `p:style/a:lnRef`
+/// whose `idx` is non-zero (`idx == 0` is always "no line" by the
+/// style-matrix convention, [`find_ln_style_entry`]'s own doc comment).
+/// Deliberately independent of whether [`resolve_shape_line_color_full`]
+/// actually resolves a color from either: that function conflates two
+/// different questions by returning `None` for both "no line exists" and
+/// "a real line exists but this engine can't resolve its color" -- this
+/// predicate answers only the first question, so a caller can tell them
+/// apart and paint a sensible default color for the second case instead
+/// of nothing at all (real PowerPoint always paints an authored-but-
+/// colorless line in an implicit default color, never omits it).
+#[must_use]
+fn shape_has_any_real_line(shape_bag: &UnknownBag, sp_pr_bag: &UnknownBag) -> bool {
+    let has_direct_ln = sp_pr_bag
+        .entries()
+        .iter()
+        .any(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()));
+    if has_direct_ln {
+        return true;
+    }
+    shape_style_line_ref(shape_bag).is_some_and(|r| r.idx != 0)
+}
+
+/// **FIX-PLAN-001 \S2.3/\S2.4**: whether a shape's own `p:spPr/a:ln` is
+/// an *explicit* `<a:noFill/>` -- the one [`shape_has_any_real_line`]
+/// case that must never get [`IMPLICIT_LINE_COLOR`]'s fallback, since an
+/// explicit `a:noFill` is itself a real, direct declaration of "no
+/// line", not "a line exists but this engine can't resolve its color"
+/// (a bare `<a:ln w="..."/>` with no fill child at all, or an
+/// `a:gradFill`/`a:pattFill`, both fall the other way -- a real line
+/// exists, this engine just can't paint its exact appearance, so the
+/// implicit default applies). Distinguishing these three shapes of
+/// `a:ln` content is exactly the gap [`shape_ln_has_any_direct_fill`]'s
+/// own doc comment already flags as too coarse for this purpose (it
+/// treats "no fill child" and "no `a:ln` at all" the same way, which
+/// [`shape_has_any_real_line`] exists to correct) -- and coarser still,
+/// bundling `noFill` in with `solidFill`/`gradFill`/`pattFill`, which
+/// this predicate exists to un-bundle for the one caller that needs to
+/// tell `noFill` apart from the other three.
+#[must_use]
+fn shape_ln_is_explicit_nofill(sp_pr_bag: &UnknownBag) -> bool {
+    let Some(ln_bytes) = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()))
+        .map(|e| e.bytes.as_slice())
+    else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(ln_bytes) else {
+        return false;
+    };
+    find_tag_start(text, "noFill").is_some()
+}
+
+/// **FIX-PLAN-001 \S2.3**: real PowerPoint's implicit line color when a
+/// real `a:ln` (or a non-zero-`idx` style-ref line) exists but resolves
+/// no color of its own through any mechanism this engine understands --
+/// matches [`resolve_shape_line_color_full`]'s own black terminal
+/// default philosophy for the pre-fix behavior this replaces, now scoped
+/// to only the case where a line genuinely exists ([`shape_has_any_real_
+/// line`]), never fabricated for a shape with no line at all.
+const IMPLICIT_LINE_COLOR: ResolvedColor = ResolvedColor {
+    r: 0,
+    g: 0,
+    b: 0,
+    a: 255,
+};
+
 /// Scan a shape's own `p:spPr` [`UnknownBag`] for its `a:ln` child and
 /// extract its own `@w` (EMU) -- the direct-properties half of stroke
 /// *width* resolution, [`shape_line_solid_fill`]'s width-category
@@ -1260,6 +1333,17 @@ pub fn line_style_slot_phclr_ops(theme_tree: &RawTree, idx: u32) -> Option<Vec<C
 /// its `phClr` placeholder as a single ordered chain, the exact
 /// [`resolve_shape_fill_full`] composition this mirrors for the line/
 /// stroke category (see the module docs' composition note).
+///
+/// **FIX-PLAN-001 \S2.4**: an explicit, direct line-fill choice other
+/// than `a:solidFill` (`a:noFill`/`a:gradFill`/`a:pattFill`,
+/// [`shape_ln_has_any_direct_fill`]) must suppress the line entirely --
+/// it must never fall through to `p:style/a:lnRef`, even when that
+/// style-ref would otherwise resolve a real color. Direct properties win
+/// over style references full stop; a direct `a:noFill` is exactly as
+/// much a direct property as a direct `a:solidFill` is. This mirrors the
+/// guard [`collect_strokes_with_chain`] already applies before
+/// placeholder-chain inheritance -- this function did not previously
+/// apply the same guard to its own `p:style/a:lnRef` fallback.
 #[must_use]
 pub fn resolve_shape_line_color_full(
     shape_bag: &UnknownBag,
@@ -1271,6 +1355,16 @@ pub fn resolve_shape_line_color_full(
     if let Some(FillRef { base, transforms }) = shape_line_solid_fill(sp_pr_bag) {
         let rgb = resolve_fill_color_ref(&base, clr_map, scheme)?;
         return Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms));
+    }
+    if shape_ln_has_any_direct_fill(sp_pr_bag) {
+        // A real, direct a:noFill/gradFill/pattFill already fully
+        // determines this shape's own line (even though this engine
+        // cannot itself resolve a color from a gradient/pattern, and
+        // explicitly resolves nothing at all from a:noFill) -- falling
+        // through to a style-ref color here would let an inherited/
+        // referenced color override an explicit direct override, which
+        // is backwards.
+        return None;
     }
     let style_ref = shape_style_line_ref(shape_bag)?;
     let entry_ops = line_style_slot_phclr_ops(theme_tree, style_ref.idx)?;
@@ -1735,43 +1829,61 @@ fn collect_strokes_with_chain(
                         scheme,
                     )
                 });
-                // Same guard `collect_fills_with_chain`/`collect_
-                // gradient_fills_with_chain` already carry (thirty-
-                // eighth run): a shape whose own `a:ln` has *any* direct
-                // fill choice, even one this engine doesn't resolve a
-                // color from (`a:gradFill`/`a:pattFill`/`a:noFill`),
-                // must never inherit a placeholder's line color -- that
-                // direct (if unsupported) property already fully
-                // determines the shape's own line, the same "direct
-                // properties win" precedence the fill category's own
-                // fix already established one category over.
-                let has_own_direct_line_fill = s
+                // FIX-PLAN-001 \S2.3: `shape_has_any_real_line`, not
+                // `shape_ln_has_any_direct_fill` -- the latter returns
+                // `false` for a real `a:ln` with only `@w`/`a:prstDash`
+                // and no fill-choice child, which would incorrectly let
+                // such a shape fall through to placeholder-chain
+                // inheritance below even though it has a real line of
+                // its own. A shape's own real line (colorless or not)
+                // already fully determines its line -- same "direct
+                // properties win" precedence
+                // `collect_fills_with_chain`/`collect_gradient_fills_
+                // with_chain` already established one category over,
+                // now correctly scoped to "a real line exists", not
+                // "a real line exists AND resolves a fill this engine
+                // understands".
+                let has_own_real_line = s
                     .sp_pr
                     .as_ref()
-                    .is_some_and(|sp_pr| shape_ln_has_any_direct_fill(&sp_pr.unknown));
-                let inherited = own.or_else(|| {
-                    if has_own_direct_line_fill {
-                        return None;
-                    }
-                    let ph = s.ph.as_ref()?;
-                    xenon_layout::placeholder::resolve_placeholder_property(
-                        ph,
-                        layout_tree,
-                        master_tree,
-                        |candidate| {
-                            let sp_pr_bag =
-                                candidate.sp_pr.as_ref().map_or(&empty_bag, |p| &p.unknown);
-                            resolve_shape_line_color_full(
-                                &candidate.unknown,
-                                sp_pr_bag,
-                                theme_tree,
-                                clr_map,
-                                scheme,
-                            )
-                        },
-                    )
-                    .map(|(rgb, _level)| rgb)
-                });
+                    .is_some_and(|sp_pr| shape_has_any_real_line(&s.unknown, &sp_pr.unknown));
+                // FIX-PLAN-001 \S2.4: an explicit a:noFill is itself a
+                // real "no line" declaration -- it must not get the
+                // implicit-default fallback below (that fallback is only
+                // for "a real line exists but resolves no color", not
+                // "a real line explicitly says there is none").
+                let own_is_explicit_nofill = s
+                    .sp_pr
+                    .as_ref()
+                    .is_some_and(|sp_pr| shape_ln_is_explicit_nofill(&sp_pr.unknown));
+                let inherited = own
+                    .or_else(|| {
+                        (has_own_real_line && !own_is_explicit_nofill)
+                            .then_some(IMPLICIT_LINE_COLOR)
+                    })
+                    .or_else(|| {
+                        if has_own_real_line {
+                            return None;
+                        }
+                        let ph = s.ph.as_ref()?;
+                        xenon_layout::placeholder::resolve_placeholder_property(
+                            ph,
+                            layout_tree,
+                            master_tree,
+                            |candidate| {
+                                let sp_pr_bag =
+                                    candidate.sp_pr.as_ref().map_or(&empty_bag, |p| &p.unknown);
+                                resolve_shape_line_color_full(
+                                    &candidate.unknown,
+                                    sp_pr_bag,
+                                    theme_tree,
+                                    clr_map,
+                                    scheme,
+                                )
+                            },
+                        )
+                        .map(|(rgb, _level)| rgb)
+                    });
                 if let Some(rgb) = inherited {
                     out.push((s.id, rgb));
                 }
@@ -1791,33 +1903,46 @@ fn collect_strokes_with_chain(
                         scheme,
                     )
                 });
-                let has_own_direct_line_fill = p
+                // See the Shape/Connector arm above for why this is
+                // `shape_has_any_real_line`, not `shape_ln_has_any_
+                // direct_fill`, and for `own_is_explicit_nofill`
+                // (FIX-PLAN-001 \S2.3/\S2.4).
+                let has_own_real_line = p
                     .sp_pr
                     .as_ref()
-                    .is_some_and(|sp_pr| shape_ln_has_any_direct_fill(&sp_pr.unknown));
-                let inherited = own.or_else(|| {
-                    if has_own_direct_line_fill {
-                        return None;
-                    }
-                    let ph = p.ph.as_ref()?;
-                    xenon_layout::placeholder::resolve_placeholder_property(
-                        ph,
-                        layout_tree,
-                        master_tree,
-                        |candidate| {
-                            let sp_pr_bag =
-                                candidate.sp_pr.as_ref().map_or(&empty_bag, |p| &p.unknown);
-                            resolve_shape_line_color_full(
-                                &candidate.unknown,
-                                sp_pr_bag,
-                                theme_tree,
-                                clr_map,
-                                scheme,
-                            )
-                        },
-                    )
-                    .map(|(rgb, _level)| rgb)
-                });
+                    .is_some_and(|sp_pr| shape_has_any_real_line(&p.unknown, &sp_pr.unknown));
+                let own_is_explicit_nofill = p
+                    .sp_pr
+                    .as_ref()
+                    .is_some_and(|sp_pr| shape_ln_is_explicit_nofill(&sp_pr.unknown));
+                let inherited = own
+                    .or_else(|| {
+                        (has_own_real_line && !own_is_explicit_nofill)
+                            .then_some(IMPLICIT_LINE_COLOR)
+                    })
+                    .or_else(|| {
+                        if has_own_real_line {
+                            return None;
+                        }
+                        let ph = p.ph.as_ref()?;
+                        xenon_layout::placeholder::resolve_placeholder_property(
+                            ph,
+                            layout_tree,
+                            master_tree,
+                            |candidate| {
+                                let sp_pr_bag =
+                                    candidate.sp_pr.as_ref().map_or(&empty_bag, |p| &p.unknown);
+                                resolve_shape_line_color_full(
+                                    &candidate.unknown,
+                                    sp_pr_bag,
+                                    theme_tree,
+                                    clr_map,
+                                    scheme,
+                                )
+                            },
+                        )
+                        .map(|(rgb, _level)| rgb)
+                    });
                 if let Some(rgb) = inherited {
                     out.push((p.id, rgb));
                 }
@@ -6656,6 +6781,18 @@ mod tests {
     /// either way), so this is a hand-built fixture, same honest
     /// posture the seventeenth/twenty-first runs' own inheritance tests
     /// used when no real file exercised those gaps either.
+    ///
+    /// **FIX-PLAN-001 \S2.3 update**: this shape's own gradient-stroked
+    /// `a:ln` is a real, direct line -- [`shape_has_any_real_line`]
+    /// correctly says so, so it still must not inherit the layout's own
+    /// `accent1` line color (unchanged, still the point of this test),
+    /// but it no longer resolves to *nothing* either: a real line this
+    /// engine can't resolve a color from now paints
+    /// [`IMPLICIT_LINE_COLOR`] (real PowerPoint never omits an authored
+    /// line just because Xenon can't resolve its exact color). The
+    /// discriminating assertion is therefore "resolves to the implicit
+    /// default, not the inherited accent1 color" rather than "resolves
+    /// to nothing".
     #[test]
     fn resolve_slide_strokes_with_chain_a_direct_unsupported_line_fill_suppresses_inheritance() {
         let (scheme, map) = scheme_and_map();
@@ -6684,10 +6821,12 @@ mod tests {
 
         let strokes =
             resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
-        assert!(
-            strokes.is_empty(),
+        assert_eq!(
+            strokes,
+            vec![(ObjectId::from_key("slide#title"), IMPLICIT_LINE_COLOR)],
             "a direct (gradient-stroked, unsupported) a:ln fill must suppress line-color \
-             inheritance entirely: {strokes:?}"
+             inheritance (never the inherited accent1 color) but must still paint the \
+             implicit default, not nothing: {strokes:?}"
         );
     }
 

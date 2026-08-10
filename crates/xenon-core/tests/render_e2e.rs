@@ -2812,18 +2812,29 @@ fn real_world_gradient_chain_inherits_a_placeholder_gradient_from_the_layout() {
 /// slide1 has a shape whose own `p:spPr/a:ln` fill choice is a real
 /// `a:gradFill` (a gradient-stroked outline, `a:path path="rect"` with
 /// three `accent1`-based stops -- hand-verified against the raw XML).
-/// Before this run, `shape_line_solid_fill`'s whole-`a:ln`-span
-/// `color_ref_in` scan mistook the gradient's own first stop
-/// (`accent1`+`tint 66000`+`satMod 160000`) for `a:ln`'s own direct
+/// Before the fix this test originally pinned, `shape_line_solid_fill`'s
+/// whole-`a:ln`-span `color_ref_in` scan mistook the gradient's own first
+/// stop (`accent1`+`tint 66000`+`satMod 160000`) for `a:ln`'s own direct
 /// solid color, resolving a fabricated flat stroke color for a shape
 /// whose real outline this engine doesn't support painting at all
 /// (gradient-stroked outlines are out of scope, same as gradient/
 /// pattern-filled shape interiors before their own tickets landed).
-/// This test pins the corrected behavior: the shape resolves **no**
-/// stroke color at all (`resolve_shape_line_color_full` correctly
-/// returns `None`), so it falls back to the raster layer's own default
-/// hairline-black outline rather than a phantom gradient-derived flat
-/// color.
+///
+/// **FIX-PLAN-001 \S2.3 update**: this shape's own `a:gradFill`-stroked
+/// `a:ln` is a real, direct line (`shape_has_any_real_line` correctly
+/// says so) -- it must still never resolve the fabricated gradient-stop
+/// color (the original regression this test protects against), but it no
+/// longer resolves to *no stroke at all* either: a real line this engine
+/// can't paint the true appearance of now resolves `IMPLICIT_LINE_COLOR`
+/// (black) instead, on the same "real PowerPoint never omits an authored
+/// line just because Xenon can't resolve its exact color" reasoning
+/// `theme.rs`'s own `resolve_slide_strokes_with_chain_a_direct_
+/// unsupported_line_fill_suppresses_inheritance` already pins for the
+/// hand-built version of this exact shape. Asserting the resolved
+/// color is exactly black inherently also proves it is *not* the
+/// fabricated gradient-stop color (a resolved color cannot be both), so
+/// this one assertion covers both properties without needing to
+/// independently recompute the old bug's exact phantom RGB value.
 #[test]
 fn real_world_gradient_stroked_outline_resolves_no_fabricated_solid_color() {
     let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf114848.pptx") else {
@@ -2851,12 +2862,23 @@ fn real_world_gradient_stroked_outline_resolves_no_fabricated_solid_color() {
                 )
         })
         .expect("the gradient-stroked shape at its known raw-XML off/ext is geometry-resolved");
-    assert!(
-        !scene.strokes.iter().any(|(id, _)| *id == shape.id),
-        "a shape whose own a:ln fill is a:gradFill must resolve no stroke color at all, \
-         not a color mined from the gradient's own first stop: {:?}",
-        scene.strokes.iter().find(|(id, _)| *id == shape.id)
-    );
+    let resolved_stroke = scene.strokes.iter().find(|(id, _)| *id == shape.id);
+    match resolved_stroke {
+        None => panic!(
+            "a real (if unsupported) a:gradFill-stroked a:ln must resolve the implicit \
+             default color, not nothing at all (FIX-PLAN-001 \\S2.3)"
+        ),
+        Some((_, rgb)) => {
+            assert_eq!(
+                (rgb.r, rgb.g, rgb.b, rgb.a),
+                (0, 0, 0, 255),
+                "a real a:gradFill-stroked a:ln (unsupported, but genuinely present) must \
+                 resolve IMPLICIT_LINE_COLOR (black) -- this also proves it is not the \
+                 fabricated color mined from the gradient's own first stop, the original \
+                 regression this test protects against: {rgb:?}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
