@@ -111,8 +111,56 @@ use crate::theme::{
 /// chain) — a narrow-first-slice gap, same "direct properties only,
 /// chain resolution is a later ticket" posture
 /// [`crate::theme::resolve_slide_stroke_styles`] already takes for
-/// `a:ln`'s own cap/join.
+/// `a:ln`'s own cap/join. **Not applied to a title/`ctrTitle` placeholder
+/// run** — see [`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`] for that carve-out
+/// and why.
 pub const DEFAULT_SZ_CENTIPT: i32 = 1800;
+
+/// The terminal size for a run inside a **title or `ctrTitle` placeholder**
+/// (LR-A1's own type-equivalence class, `spec04.tex` \S "Edge cases" row
+/// 3) specifically, when nothing resolves one — a real, user-reported
+/// divergence between `appendix/appG.tex`'s own engine-default table
+/// (flat 1800 centipoints for "Font size", citing ECMA-376) and real
+/// PowerPoint's own observed behavior for this exact case (confirmed
+/// directly: `corpus/00_smoke/one-title.pptx`'s master carries no
+/// `p:txStyles` at all, so LR-A1 steps 1-4 all fall through to step 5's
+/// engine default for a title run with no own `a:rPr@sz` — real
+/// PowerPoint still renders that title at 44pt, its own well-known
+/// built-in default for an unstyled title placeholder, not 18pt). Same
+/// "documented interpretation choice where the literal spec-text reading
+/// would be indefensible" posture `docs/PROGRESS.md`'s own Known-gaps
+/// flags (h)/(j)/(k)/(l)/(m) already establish, and the exact category
+/// `appendix/appG.tex`'s own "Observed PowerPoint note (capture-linked;
+/// D19 register)" table names for other properties (slide-size default,
+/// bullet-size floor) — until a registry-disciplined spec edit either
+/// blesses this carve-out or overrides it, code follows the observed
+/// value for title/`ctrTitle` placeholders specifically; every other
+/// placeholder type and every non-placeholder shape keeps
+/// [`DEFAULT_SZ_CENTIPT`] unchanged. Deliberately narrower than a real
+/// `p:titleStyle`/`p:lstStyle` chain walk (spec01.tex's own worked
+/// example: "provenance for a title run's 44pt when nothing closer
+/// supplies sz reads master.titleStyle.lvl1") — this constant is only
+/// the step-5 terminal fallback for when that chain (steps 1-4) finds
+/// nothing at all, same scope limit [`DEFAULT_SZ_CENTIPT`] already has.
+pub const TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT: i32 = 4400;
+
+/// Whether `shape` is a title-or-`ctrTitle` placeholder (LR-A1's own
+/// type-equivalence class — `spec04.tex` \S "Edge cases" row 3: "title
+/// matches ctrTitle and vice versa") — the gate for
+/// [`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`] vs. [`DEFAULT_SZ_CENTIPT`].
+/// `false` for every other placeholder type, an absent placeholder link,
+/// and ECMA's own `body`-typed default when `@type` is present but empty
+/// (`PhRef::ph_type`'s own doc comment) — a title run always carries an
+/// explicit `type="title"` or `type="ctrTitle"` attribute in practice, so
+/// treating an absent/empty type as non-title is the correct, conservative
+/// reading, not a gap.
+fn is_title_placeholder(shape: &Shape) -> bool {
+    shape
+        .ph
+        .as_ref()
+        .and_then(|p| p.ph_type.as_deref())
+        .is_some_and(|t| t == "title" || t == "ctrTitle")
+}
 
 /// A sane, always-available fallback when a run's own color can't be
 /// resolved at all — opaque black, ECMA's own conventional default text
@@ -605,6 +653,11 @@ fn resolve_shape_text_runs(
         }) => Some(font_scale_pct1000),
         _ => None,
     });
+    let default_sz_centipt = if is_title_placeholder(shape) {
+        TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT
+    } else {
+        DEFAULT_SZ_CENTIPT
+    };
     body.paragraphs
         .iter()
         .enumerate()
@@ -624,11 +677,13 @@ fn resolve_shape_text_runs(
                 scheme,
                 upem,
                 font_scale_pct1000,
+                default_sz_centipt,
             )
         })
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_paragraph_text_runs(
     shape_id: ObjectId,
     paragraph_index: u32,
@@ -637,6 +692,7 @@ fn resolve_paragraph_text_runs(
     scheme: &ColorScheme,
     upem: u16,
     font_scale_pct1000: Option<i32>,
+    default_sz_centipt: i32,
 ) -> Vec<ResolvedTextRun> {
     para.runs
         .iter()
@@ -648,11 +704,15 @@ fn resolve_paragraph_text_runs(
             // Resolved from *this run's own* `r_pr` now -- the actual
             // per-run fix (see `ResolvedTextRun::sz_centipt`/`::color`'s
             // own doc comments for the real-file gap this closes).
+            // `default_sz_centipt` is the caller's own already-decided
+            // terminal fallback -- `TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`
+            // for a title/ctrTitle placeholder shape, `DEFAULT_SZ_CENTIPT`
+            // otherwise (see `is_title_placeholder`'s own doc comment).
             let sz_centipt = run
                 .r_pr
                 .as_ref()
                 .and_then(|p| p.sz_centipt)
-                .unwrap_or(DEFAULT_SZ_CENTIPT);
+                .unwrap_or(default_sz_centipt);
             // Apply the shape's own cached autofit fontScale, if any --
             // same `round_emu`-as-the-one-rounding-site discipline
             // `xenon-layout::color` already uses for every other Pct1000
@@ -704,7 +764,7 @@ fn resolve_paragraph_text_runs(
 mod tests {
     use super::*;
     use xenon_model::tree::{
-        BodyPr, ChildRef, FontFace, ParaProps, Run, RunKind, RunProps, SpPr, TextBody,
+        BodyPr, ChildRef, FontFace, ParaProps, PhRef, Run, RunKind, RunProps, SpPr, TextBody,
     };
     use xenon_xml::emit::UnknownBag;
 
@@ -743,6 +803,36 @@ mod tests {
             cnvpr_id: 1,
             name: String::new(),
             ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }),
+            body,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    /// [`shape_with_body`]'s own sibling with a real placeholder link --
+    /// used only by the tests that specifically need `Shape::ph` set
+    /// (`is_title_placeholder`'s own tests), so `shape_with_body`'s 40+
+    /// existing call sites stay untouched.
+    fn shape_with_body_and_ph_type(
+        id_key: &str,
+        ph_type: &str,
+        body: Option<TextBody>,
+    ) -> ShapeNode {
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: Some(PhRef {
+                ph_type: Some(ph_type.to_string()),
+                idx: None,
+            }),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -893,6 +983,102 @@ mod tests {
             runs[0].glyphs_emu.iter().all(|g| g.x_advance > 0),
             "real shaped glyphs must have a positive EMU advance"
         );
+    }
+
+    /// The real-file-motivated fix this run adds: a title/`ctrTitle`
+    /// placeholder run with no own `a:rPr@sz` (and, per
+    /// `corpus/00_smoke/one-title.pptx`'s real master, no `p:titleStyle`
+    /// to inherit from either) must resolve to
+    /// [`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`] (44pt), not
+    /// [`DEFAULT_SZ_CENTIPT`] (18pt) -- real PowerPoint's own observed
+    /// built-in default for this exact case (see
+    /// [`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`]'s own doc comment for the
+    /// full divergence account). Proven load-bearing by sabotage-then-
+    /// revert: reverting `is_title_placeholder`'s call site back to the
+    /// flat `DEFAULT_SZ_CENTIPT` makes this exact assertion fail with
+    /// 1800, not 4400.
+    #[test]
+    fn title_placeholder_run_with_no_own_sz_defaults_to_44pt_not_18pt() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let body = text_body(vec![para_with_runs(vec![run_with(
+            "My presentation",
+            None,
+        )])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body_and_ph_type("a#1", "title", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].sz_centipt, TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT);
+    }
+
+    /// [`is_title_placeholder`]'s own type-equivalence-class handling
+    /// (LR-A1: title matches `ctrTitle` and vice versa) -- a
+    /// `ctrTitle`-typed placeholder (the "Title Slide" layout's own title
+    /// placeholder type) gets exactly the same 44pt carve-out as a plain
+    /// `title`-typed one, not a third, unhandled case silently falling
+    /// through to 18pt.
+    #[test]
+    fn ctrtitle_placeholder_gets_the_same_44pt_default_as_title() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let body = text_body(vec![para_with_runs(vec![run_with(
+            "My presentation",
+            None,
+        )])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body_and_ph_type("a#1", "ctrTitle", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs[0].sz_centipt, TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT);
+    }
+
+    /// The carve-out's own negative space: a non-title placeholder (here,
+    /// `body`) with no own `a:rPr@sz` must keep the ordinary
+    /// [`DEFAULT_SZ_CENTIPT`] (18pt) -- proof this fix is title-specific,
+    /// not an accidental blanket increase for every placeholder type.
+    #[test]
+    fn body_placeholder_run_with_no_own_sz_keeps_the_ordinary_18pt_default() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let body = text_body(vec![para_with_runs(vec![run_with("Body text", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body_and_ph_type("a#1", "body", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs[0].sz_centipt, DEFAULT_SZ_CENTIPT);
+    }
+
+    /// The carve-out's other negative space: a title placeholder's run
+    /// that *does* carry its own explicit `a:rPr@sz` must keep that
+    /// authored value verbatim, never overridden by the 44pt terminal
+    /// default -- [`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`] only applies
+    /// when the run itself supplies nothing, same "direct properties
+    /// always win" precedence every other terminal default in this module
+    /// already has.
+    #[test]
+    fn title_placeholder_run_with_its_own_explicit_sz_keeps_that_value() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let r_pr = r_pr_with_sz_and_color(Some(3200), None);
+        let body = text_body(vec![para_with_runs(vec![run_with(
+            "Custom-sized title",
+            Some(r_pr),
+        )])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body_and_ph_type("a#1", "title", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs[0].sz_centipt, 3200);
     }
 
     #[test]

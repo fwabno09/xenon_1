@@ -5171,16 +5171,22 @@ fn real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_place
     // "Title 3" is a sibling shape on the same slide authoring no
     // a:normAutofit at all -- it must resolve at its own unscaled
     // default size, proving the scale is applied per-shape, not leaked
-    // across the whole slide.
+    // across the whole slide. "Title 3" is a real `<p:ph type="title"/>`
+    // (hand-verified directly against the raw XML) with no own `a:rPr@sz`,
+    // so its unscaled default is the title-placeholder carve-out
+    // (`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`, 44pt), not the flat
+    // `DEFAULT_SZ_CENTIPT` (18pt) every non-title shape gets -- see that
+    // constant's own doc comment for the real-PowerPoint-observed
+    // divergence this reflects.
     let title_run = text_runs
         .iter()
         .find(|r| r.shape_id == title_id)
         .expect("the title's run resolves");
     assert_eq!(
         title_run.sz_centipt,
-        xenon_core::text::DEFAULT_SZ_CENTIPT,
+        xenon_core::text::TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT,
         "the sibling \"Title 3\" shape authors no autofit at all and must \
-         stay at its own unscaled default size, got {title_run:?}"
+         stay at its own unscaled title-placeholder default size, got {title_run:?}"
     );
 
     // Full production entry point: the already-scaled value must survive
