@@ -36,6 +36,9 @@
 use xenon_model::package::PackageError;
 use xenon_opc::container::ContainerError;
 use xenon_opc::package_loss::DetectPackageLossesError;
+use xenon_raster::raster::RasterError;
+
+use crate::render::RenderSlideError;
 
 /// The frozen v0.1 error catalog (API-REQ-25, spec07.tex §"Error model").
 /// Discriminants match the spec text's own numbering exactly:
@@ -321,6 +324,79 @@ pub fn map_detect_package_losses_error(stage: &str, e: &DetectPackageLossesError
         }
         DetectPackageLossesError::PartUnreadable { part, source } => {
             map_container_error(&format!("{stage}.part_unreadable:{part}"), source)
+        }
+    }
+}
+
+/// The `RenderSlideError` -> `XnError` mapping — the ticket `crate::
+/// render::RenderSlideError`'s own doc comment named as future work
+/// ("Not yet mapped to the frozen SPEC-07 error catalog (that mapping is
+/// a real public-API ticket)"), landed for the first `Engine` method that
+/// actually rasterizes ([`crate::engine::Engine::thumbnail_png`]).
+///
+/// Each arm's classification, with the reasoning that picked it rather
+/// than a neighbouring code:
+///
+/// * `Package` delegates to [`map_package_error`] — it is literally the
+///   same `Package::open` failure class `Engine::open` already maps, seen
+///   a second time because the render entry points re-open the container
+///   from bytes.
+/// * `NotShapeBearing`/`XmlParse` are `E_MALFORMED_REQUIRED`: a slide-
+///   typed part that will not parse, or that carries no `p:cSld/p:spTree`
+///   spine, is exactly API-REQ-28's "required OOXML structure is missing"
+///   class for a *slide*. Not `E_NOT_OPC` — the container itself was read
+///   fine (that failure would have surfaced as `Package` above); not
+///   `E_INTERNAL` — hostile or merely broken document bytes reach both.
+/// * `Raster`'s pixel-cap case is `E_RESOURCE` with SPEC-14's own
+///   error-detail key `pixel_cap` (the "Ceiling quick-reference" table's
+///   "render pixels" row). It is recognized by comparing against
+///   `RasterError::PixelCap`'s own `Display` text — which deliberately
+///   *begins with the catalog code itself* (`"E_RESOURCE: pixel_cap
+///   (...)"`, see `xenon_raster::raster::RasterError`'s `Display` impl),
+///   an in-band signal that layer already publishes on purpose. An exact
+///   equality against that rendered string, not a prefix sniff: if the
+///   raster layer ever changes the text, this mapping stops matching and
+///   `crates/xenon-core/tests/thumbnail_e2e.rs`'s real-deck pixel-cap
+///   test goes red rather than silently reclassifying a ceiling breach as
+///   an internal error. (`RenderSlideError::Raster` carries a `String`,
+///   not the `RasterError` itself; widening that variant is a change to
+///   `render.rs`'s public enum with call sites beyond this run's scope.)
+/// * `PartNotFound`, `Lift`, and every other `Raster` failure are
+///   `E_INTERNAL`. `PartNotFound` is unreachable from an `Engine` method
+///   by construction — every part name this crate renders comes from the
+///   deck's own resolved presentation order moments earlier — so seeing
+///   it means an engine-internal inconsistency, not caller input.
+///   `Lift`'s own `RenderSlideError` doc comment already scopes it to
+///   "internal-invariant class", and the remaining `RasterError` variants
+///   (`InvalidDimensions`, `PixmapAllocation`, `Encode`, `JpegEncode`)
+///   are engine/allocator faults with no caller-facing catalog code of
+///   their own.
+#[must_use]
+pub fn map_render_slide_error(stage: &str, e: &RenderSlideError) -> XnError {
+    match e {
+        RenderSlideError::Package(inner) => map_package_error(stage, inner),
+        RenderSlideError::NotShapeBearing => XnError::new(
+            XnCode::MalformedRequired,
+            stage,
+            "E_MALFORMED_REQUIRED: slide part has no p:cSld/p:spTree spine",
+        ),
+        RenderSlideError::XmlParse(detail) => XnError::new(
+            XnCode::MalformedRequired,
+            stage,
+            format!("E_MALFORMED_REQUIRED: slide XML parse failed: {detail}"),
+        ),
+        RenderSlideError::Raster(detail) if *detail == RasterError::PixelCap.to_string() => {
+            XnError::with_details(
+                XnCode::Resource,
+                stage,
+                format!("E_RESOURCE: {detail}"),
+                &resource_detail("pixel_cap"),
+            )
+        }
+        RenderSlideError::PartNotFound
+        | RenderSlideError::Lift(_)
+        | RenderSlideError::Raster(_) => {
+            XnError::new(XnCode::Internal, stage, format!("E_INTERNAL: {e}"))
         }
     }
 }

@@ -111,7 +111,16 @@ pub(crate) fn not_yet_implemented_error(kind: &str) -> XnError {
 
 /// Skip ASCII JSON whitespace (space, tab, CR, LF — the exact four bytes
 /// the JSON grammar, RFC 8259 §2, names as insignificant whitespace).
-fn skip_ws(chars: &[char], mut i: usize) -> usize {
+///
+/// `pub(crate)` as of the `thumbnail_png` slice: [`crate::thumbnail`]'s
+/// own `opts_json` envelope parser is the second in-crate consumer of
+/// these three primitives (this one, [`parse_string`], [`skip_value`]).
+/// Sharing them is the point — a second hand-rolled copy of JSON string/
+/// number/container skipping would be a second set of bugs, and the
+/// string-with-an-embedded-`}` and nested-container traps these already
+/// survive (see this module's own tests) are exactly the ones a fresh
+/// copy would rediscover the hard way.
+pub(crate) fn skip_ws(chars: &[char], mut i: usize) -> usize {
     while matches!(chars.get(i), Some(' ' | '\t' | '\r' | '\n')) {
         i += 1;
     }
@@ -127,7 +136,9 @@ fn skip_ws(chars: &[char], mut i: usize) -> usize {
 /// documented need for astral-plane characters in a `"kind"` string, and a
 /// half-implemented surrogate-pair joiner would be more attack surface than
 /// the cases it would fix.
-fn parse_string(chars: &[char], i: usize) -> Result<(String, usize), String> {
+///
+/// `pub(crate)` for the reason [`skip_ws`]'s own doc comment records.
+pub(crate) fn parse_string(chars: &[char], i: usize) -> Result<(String, usize), String> {
     if chars.get(i) != Some(&'"') {
         return Err(format!("expected '\"' to start a string at position {i}"));
     }
@@ -255,7 +266,11 @@ fn skip_number(chars: &[char], mut i: usize) -> Result<usize, String> {
 /// tolerate arbitrary caller fields it does not itself understand
 /// (API-REQ-28's forward-compatibility rule) without needing a full value
 /// model — the value's *bytes* are skipped, never built into a Rust value.
-fn skip_value(chars: &[char], i: usize) -> Result<usize, String> {
+///
+/// `pub(crate)` for the reason [`skip_ws`]'s own doc comment records —
+/// [`crate::thumbnail`]'s options envelope needs the identical
+/// skip-what-I-don't-understand behavior for the identical reason.
+pub(crate) fn skip_value(chars: &[char], i: usize) -> Result<usize, String> {
     let i = skip_ws(chars, i);
     match chars.get(i) {
         Some('"') => parse_string(chars, i).map(|(_, next)| next),

@@ -36,6 +36,17 @@
 //! scope and for why the other five named query kinds (`document`,
 //! `slide`, `shape`, `text`, `diagnostics`, `fonts`) parse but are not yet
 //! answered.
+//!
+//! **Third slice (this run)**: [`thumbnail`] gives `Engine::thumbnail_png`
+//! its option grammar (`max_edge`, default 256) and SPEC-05 RN-REQ-8's
+//! render-scale derivation, and [`error::map_render_slide_error`] closes
+//! the "not yet mapped to the frozen catalog" note
+//! [`render::RenderSlideError`] has carried since the raster v0 slice.
+//! `thumbnail_png` is the first `Engine` method that actually rasterizes;
+//! it does so by *choosing a scale* and calling the existing
+//! [`render::render_slide_png_with_theme`] — RN-REQ-8's "render at target
+//! size directly ... never post-downsampled" — so no image-resampling
+//! code enters this crate.
 #![forbid(unsafe_code)]
 
 pub mod bundle;
@@ -58,6 +69,10 @@ pub mod render;
 pub mod shape_kind;
 pub mod text;
 pub mod theme;
+/// SPEC-05 RN-REQ-8's thumbnail scale derivation + the `thumbnail_png`
+/// `opts_json` grammar: see the module's own doc comment for why a
+/// thumbnail here is a render at a chosen scale and never a resample.
+pub(crate) mod thumbnail;
 /// SPEC-06's first production `verify()` entry point: see the module's
 /// own doc comment for exactly what real-file wiring lands here and what
 /// (most of the taxonomy, all three oracles) honestly still does not.

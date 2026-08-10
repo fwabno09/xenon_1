@@ -1,15 +1,21 @@
 //! SPEC-07 §"Interfaces (summary; full contracts App. L)" / "Rust surface
 //! listing": the first real slice of the `Engine` facade.
 //!
-//! [`Engine::open`], [`Engine::slide_count`], and (this run, round 2)
-//! [`Engine::model_view`] exist so far — `model_view` only answers the
-//! `"meta"` query kind for now (API-REQ-4/5's other five named kinds
-//! parse but return a documented "recognized, not yet implemented"
+//! [`Engine::open`], [`Engine::slide_count`], [`Engine::model_view`], and
+//! (this run) [`Engine::thumbnail_png`] exist so far — `model_view` only
+//! answers the `"meta"` query kind for now (API-REQ-4/5's other five named
+//! kinds parse but return a documented "recognized, not yet implemented"
 //! `E_QUERY`; see `crate::model_view`'s own module doc comment). Every
-//! other method the spec's "Rust surface listing" section names (`verify`,
-//! `render_png`, `thumbnail_png`, `compile_timeline`, `apply_transaction`,
-//! `last_changeset`, `reset_mutations`, `serialize`, `cancel_handle`) is
-//! still unimplemented. Handle lifecycle (API-REQ-24: the FFI slot
+//! other method the spec's "Rust surface listing" section names
+//! (`version_json`, `verify`, `render_png`, `compile_timeline`,
+//! `apply_transaction`, `last_changeset`, `reset_mutations`, `serialize`,
+//! `cancel_handle`) is still unimplemented. **`render_png` in particular
+//! is deliberately still absent**: `thumbnail_png` landed first because
+//! its whole contract (SPEC-05 RN-REQ-8) is *derive a scale, then render*,
+//! which the existing `crate::render` scale path already supports end to
+//! end, whereas `render_png`'s own `opts_json` (`{"scale":1.0}`, and
+//! whatever else App. L C.2's options schema names) is a separate option-
+//! grammar ticket. Handle lifecycle (API-REQ-24: the FFI slot
 //! registry, generations, busy/poisoned/closed states) is out of scope
 //! here too — this `Engine` is a bare Rust value with no interior
 //! mutability; the spec's own text scopes the registry to "handle
@@ -37,7 +43,7 @@ use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 
-use crate::error::{map_package_error, XnCode, XnError};
+use crate::error::{map_package_error, map_render_slide_error, XnCode, XnError};
 use crate::render::slide_part_names;
 
 /// API-REQ-28's named byte attachment. `blobs[0]` must be named
@@ -60,9 +66,50 @@ const MAX_TOTAL_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 
 /// An opened document. Read-only so far — see the module doc comment for
 /// the full list of not-yet-implemented spec methods.
-#[derive(Debug)]
 pub struct Engine {
     package: Package,
+    /// `blobs[0]`'s bytes, retained verbatim.
+    ///
+    /// **Why a second copy of the document exists.** Every render entry
+    /// point in [`crate::render`] takes `pptx_bytes: &[u8]` and re-opens
+    /// the container itself (`render_slide_png_with_theme` ->
+    /// `resolve_slide_scene_with_theme` -> `Package::open`); `Package`
+    /// keeps each part's *inflated* bytes, never the original ZIP, so
+    /// there is nothing to hand back to those functions from
+    /// [`Engine::package`] alone. Retaining the input blob is the
+    /// spec-anticipated shape rather than an accident of this slice:
+    /// SPEC-07's own WASM memory rules already name "the retained-blob
+    /// copy that makes replay possible" as "the one deliberate duplicate
+    /// of the document in worker memory, counted in the budget notes",
+    /// and API-REQ-11's trap-containment paragraph requires the worker to
+    /// be able to "rebuild from the retained original blobs".
+    ///
+    /// **The cost this leaves on the table, stated honestly**: because
+    /// the render call re-opens the package, one `thumbnail_png` pays a
+    /// full container open + XML parse that [`Engine::open`] already paid
+    /// once. API-REQ-1's "layout cached per slide, invalidated by
+    /// mutation" is the requirement that fixes it, and no cache/sidecar
+    /// exists anywhere in this crate yet (SPEC-01's per-(slide,
+    /// scale-bucket) scene sidecar, where "thumbnail and full-scale
+    /// coexist", is that ticket). This slice is correct and deterministic,
+    /// not fast.
+    document: Vec<u8>,
+}
+
+/// Hand-written rather than derived so a `{:?}` of an `Engine` can never
+/// print the document's bytes. SPEC-19 OBS-REQ-2's allowlist ("Logs and
+/// metrics never contain deck bytes ... other than: SHA-256 fingerprints,
+/// ObjectIds, part names, sizes, counts, codes, and durations") makes a
+/// derived `Debug` over the new `document: Vec<u8>` field an active
+/// hazard, not merely noisy: `document_bytes` is a *size*, which that
+/// allowlist does permit.
+impl core::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Engine")
+            .field("package", &self.package)
+            .field("document_bytes", &self.document.len())
+            .finish()
+    }
 }
 
 /// API-REQ-28's blob-attachment grammar, checked before any byte of
@@ -169,7 +216,10 @@ impl Engine {
         let xml_limits = XmlLimits::default();
         let package = Package::open(blobs[0].bytes, &opc_limits, &xml_limits)
             .map_err(|e| map_package_error("open", &e))?;
-        Ok(Engine { package })
+        Ok(Engine {
+            package,
+            document: blobs[0].bytes.to_vec(),
+        })
     }
 
     /// API-REQ-4/5's `slide_count`: true presentation order
@@ -182,12 +232,31 @@ impl Engine {
     /// work this run must not touch, so this function re-composes the
     /// same two public calls directly rather than either duplicating
     /// their logic or widening `render.rs`'s own surface.
+    ///
+    /// **Now expressed as the length of [`Engine::ordered_slide_part_names`]**
+    /// (this run) rather than re-composing those two calls a second time
+    /// inline: [`Engine::thumbnail_png`] has to address slides by index in
+    /// that same order, and a deck whose `slide_count` disagreed with the
+    /// list `thumbnail_png` indexes into would produce an `E_RANGE` for an
+    /// index `slide_count` had just reported as valid. One source of
+    /// truth makes that disagreement unrepresentable. Behavior is
+    /// unchanged — `slide_order` already returned an owned `Vec<String>`,
+    /// so this allocates exactly what it always did.
     #[must_use]
     pub fn slide_count(&self) -> u32 {
+        u32::try_from(self.ordered_slide_part_names().len()).unwrap_or(u32::MAX)
+    }
+
+    /// This deck's slide-typed part names in true presentation order —
+    /// the single list every index-taking `Engine` method addresses into.
+    /// See [`Engine::slide_count`]'s doc comment for the two-step
+    /// `slide_order`-then-[`slide_part_names`] fallback and why it is
+    /// re-composed here instead of reusing `render.rs`'s own private
+    /// `ordered_slide_part_names`.
+    fn ordered_slide_part_names(&self) -> Vec<String> {
         let xml_limits = XmlLimits::default();
-        let count = crate::presentation::slide_order(&self.package, &xml_limits)
-            .map_or_else(|| slide_part_names(&self.package).len(), |v| v.len());
-        u32::try_from(count).unwrap_or(u32::MAX)
+        crate::presentation::slide_order(&self.package, &xml_limits)
+            .unwrap_or_else(|| slide_part_names(&self.package))
     }
 
     /// API-REQ-4/5's `model_view`: this run answers exactly one of the six
@@ -242,6 +311,81 @@ impl Engine {
              \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}}}}"
         )
     }
+
+    /// SPEC-07 App. L C.2's `thumbnail_png(slide, opts_json)` — a
+    /// downscaled PNG of one slide, rendered *at target size directly*.
+    ///
+    /// `slide` is 0-based, per API-REQ-4/5's frozen rule ("indexes are
+    /// 0-based everywhere (frozen)") — note this differs from
+    /// [`crate::render::render_slide_by_index`], whose `slide_index_1based`
+    /// serves SPEC-11's `xenon render --slide N` CLI flag, where 1-based
+    /// is what a person types. Slides are addressed in the deck's real
+    /// `p:sldIdLst` presentation order
+    /// ([`Engine::ordered_slide_part_names`]), not lexicographic part-name
+    /// order, so index 0 is the slide PowerPoint shows first even in a
+    /// deck that has been reordered since its parts were created.
+    ///
+    /// `opts_json` carries exactly one option this slice understands,
+    /// `max_edge` (default 256) — see [`crate::thumbnail`] for the
+    /// grammar, RN-REQ-8's no-upscaling rule, and the scale derivation.
+    /// The render itself is one ordinary
+    /// [`crate::render::render_slide_png_with_theme`] call at the derived
+    /// `scale_fx`: **no resampling step exists**, which is precisely
+    /// RN-REQ-8's "never post-downsampled" requirement, and it means a
+    /// thumbnail is byte-for-byte whatever the engine's one render path
+    /// produces at that scale — including, at a `max_edge` above the
+    /// deck's native size, byte-identical output to the full-scale render
+    /// (asserted in `crates/xenon-core/tests/thumbnail_e2e.rs`).
+    ///
+    /// `&mut self` matches the Rust surface listing exactly. Nothing in
+    /// this slice mutates — there is no layout/scene cache to populate
+    /// yet (see [`Engine::document`]'s own doc comment for that gap) — so
+    /// results are trivially independent of call order or interleaving,
+    /// which is API-REQ-26's per-slide byte-equality property held for a
+    /// boring reason rather than an engineered one.
+    ///
+    /// # Errors
+    /// `E_INVALID_ARG` when `opts_json` fails [`crate::thumbnail`]'s
+    /// grammar (including RN-REQ-8's `max_edge <= 0` clause); `E_RANGE`
+    /// (with `details.slide_count`, the shape SPEC-12's HTTP surface maps
+    /// to 422) when `slide` is not a valid 0-based index into this deck;
+    /// otherwise whatever [`crate::error::map_render_slide_error`] maps
+    /// the render failure to — notably `E_RESOURCE`/`pixel_cap` when a
+    /// hostile `p:sldSz` plus a `max_edge` above native size resolves to a
+    /// canvas beyond SPEC-14's render-pixel ceiling.
+    pub fn thumbnail_png(&mut self, slide: u32, opts_json: &str) -> Result<Vec<u8>, XnError> {
+        let max_edge_px = crate::thumbnail::parse_max_edge_px(opts_json)?;
+        let names = self.ordered_slide_part_names();
+        let part_name = usize::try_from(slide)
+            .ok()
+            .and_then(|i| names.get(i))
+            .ok_or_else(|| slide_index_out_of_range("thumbnail_png", slide, names.len()))?;
+        let xml_limits = XmlLimits::default();
+        let (cx, cy) = crate::presentation::slide_size_emu(&self.package, &xml_limits).unwrap_or((
+            crate::presentation::DEFAULT_SLIDE_W_EMU,
+            crate::presentation::DEFAULT_SLIDE_H_EMU,
+        ));
+        let scale_fx = crate::thumbnail::thumbnail_scale_fx(cx, cy, max_edge_px);
+        crate::render::render_slide_png_with_theme(&self.document, part_name, scale_fx)
+            .map_err(|e| map_render_slide_error("thumbnail_png", &e))
+    }
+}
+
+/// SPEC-07's own edge-case list names "slide index out of range
+/// (`E_RANGE`)"; SPEC-12's HTTP surface names the detail payload that has
+/// to travel with it ("`E_RANGE` -> 422 with `details.slide_count`"), so
+/// the count is put in `details` rather than only in the human message —
+/// a binding that renders the 422 body reads the field, never re-parses
+/// prose.
+fn slide_index_out_of_range(stage: &str, requested: u32, slide_count: usize) -> XnError {
+    XnError::with_details(
+        XnCode::Range,
+        stage,
+        format!(
+            "slide index {requested} out of range (deck has {slide_count} slide(s), 0-based)"
+        ),
+        &format!("{{\"slide_count\":{slide_count}}}"),
+    )
 }
 
 #[cfg(test)]
