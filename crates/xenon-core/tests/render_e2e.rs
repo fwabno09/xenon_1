@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use xenon_core::cancel::CancelHandle;
 use xenon_core::render::{
     render_all_slides, render_slide_by_index, render_slide_jpeg_with_theme, render_slide_png,
     render_slide_png_with_chain, render_slide_png_with_theme, resolve_slide_scene,
@@ -3300,8 +3301,8 @@ fn render_all_slides_renders_every_slide_of_a_real_multi_slide_deck() {
     else {
         return;
     };
-    let outcomes =
-        render_all_slides(&bytes, None, None, false).expect("opens and has slide-typed parts");
+    let outcomes = render_all_slides(&bytes, None, None, false, &CancelHandle::new().token())
+        .expect("opens and has slide-typed parts");
     assert_eq!(outcomes.len(), 5, "this fixture's own name: 5 slides");
     for (i, outcome) in outcomes.iter().enumerate() {
         let expected_index = u32::try_from(i + 1).expect("small index");
@@ -3319,8 +3320,8 @@ fn render_all_slides_renders_every_slide_of_a_real_multi_slide_deck() {
 #[test]
 fn render_all_slides_continues_past_a_failing_slide_without_fail_fast() {
     let bytes = three_slides_with_slide2_corrupted();
-    let outcomes =
-        render_all_slides(&bytes, None, None, false).expect("opens, has slide-typed parts");
+    let outcomes = render_all_slides(&bytes, None, None, false, &CancelHandle::new().token())
+        .expect("opens, has slide-typed parts");
     assert_eq!(outcomes.len(), 3, "all three slides attempted");
     assert!(
         outcomes[0].result.is_ok(),
@@ -3342,8 +3343,8 @@ fn render_all_slides_continues_past_a_failing_slide_without_fail_fast() {
 #[test]
 fn render_all_slides_stops_at_the_first_failure_with_fail_fast() {
     let bytes = three_slides_with_slide2_corrupted();
-    let outcomes =
-        render_all_slides(&bytes, None, None, true).expect("opens, has slide-typed parts");
+    let outcomes = render_all_slides(&bytes, None, None, true, &CancelHandle::new().token())
+        .expect("opens, has slide-typed parts");
     assert_eq!(
         outcomes.len(),
         2,
@@ -3651,8 +3652,14 @@ fn render_slide_by_index_rejects_an_invalid_format_string() {
 #[test]
 fn render_all_slides_accepts_jpeg_format_for_every_slide() {
     let bytes = corpus_pptx("three-slides.pptx");
-    let outcomes =
-        render_all_slides(&bytes, None, Some("jpeg"), false).expect("renders all slides as JPEG");
+    let outcomes = render_all_slides(
+        &bytes,
+        None,
+        Some("jpeg"),
+        false,
+        &CancelHandle::new().token(),
+    )
+    .expect("renders all slides as JPEG");
     assert_eq!(outcomes.len(), 3);
     for outcome in &outcomes {
         let slide_bytes = outcome

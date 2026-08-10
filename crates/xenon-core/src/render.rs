@@ -28,6 +28,8 @@ use xenon_xml::guard::XmlLimits;
 
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
+use crate::cancel::CancelToken;
+use crate::error::XnError;
 use crate::fonts::{resolve_face, FontFamily, CARLITO_REGULAR};
 use crate::image::resolve_slide_images;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
@@ -975,8 +977,13 @@ fn resolve_slide_render_inputs(
         .into_iter()
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
-    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
-        build_glyph_runs(text_runs, &run_styles, &paragraph_aligns, &text_insets, &scene);
+    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> = build_glyph_runs(
+        text_runs,
+        &run_styles,
+        &paragraph_aligns,
+        &text_insets,
+        &scene,
+    );
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -1076,7 +1083,12 @@ fn resolve_run_style(
 /// `host_face` returns `None` unless `XENON_HOST_FONTS` is set (see
 /// [`crate::fonts::host_fonts_enabled`] for exactly why that tier is
 /// opt-in and what it trades away).
-fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
+fn run_font_bytes(
+    typeface: Option<&str>,
+    family: FontFamily,
+    bold: bool,
+    italic: bool,
+) -> &'static [u8] {
     typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
         .unwrap_or_else(|| resolve_face(family, bold, italic))
@@ -1226,7 +1238,13 @@ fn build_glyph_runs(
                         .iter()
                         .map(|run| text_run_to_glyph_run(run.clone(), run_styles))
                         .collect();
-                    apply_paragraph_alignment(&mut line_entries, align, shape_width_emu, true, insets);
+                    apply_paragraph_alignment(
+                        &mut line_entries,
+                        align,
+                        shape_width_emu,
+                        true,
+                        insets,
+                    );
                     for (id, mut glyph_run) in line_entries {
                         glyph_run.line_index = line_index;
                         out.push((id, glyph_run));
@@ -1304,24 +1322,25 @@ fn build_glyph_runs(
             .map_or(TextInsets::ZERO, |&(_, i)| i);
         let first = &out[k].1;
         let sz_emu = i64::from(first.sz_centipt) * 127;
-        let ascent_minus_em = first
-            .font_bytes
-            .and_then(win_ascent_ratio_pct1000)
-            .map_or(0, |asc_pct1000| {
-                // The shape's own line-spacing factor scales the ascent
-                // (TextInsets::line_spacing_pct1000 -- 85% for a title
-                // placeholder, PowerPoint's own built-in titleStyle
-                // spacing; 100% otherwise), then the baseline correction
-                // is (scaled ascent - 1em), both in one rounding site.
-                let scaled_asc_pct1000 = round_emu(
-                    i128::from(asc_pct1000) * i128::from(insets.line_spacing_pct1000),
-                    100_000,
-                );
-                round_emu(
-                    i128::from(sz_emu) * i128::from(scaled_asc_pct1000 - 100_000),
-                    100_000,
-                )
-            });
+        let ascent_minus_em =
+            first
+                .font_bytes
+                .and_then(win_ascent_ratio_pct1000)
+                .map_or(0, |asc_pct1000| {
+                    // The shape's own line-spacing factor scales the ascent
+                    // (TextInsets::line_spacing_pct1000 -- 85% for a title
+                    // placeholder, PowerPoint's own built-in titleStyle
+                    // spacing; 100% otherwise), then the baseline correction
+                    // is (scaled ascent - 1em), both in one rounding site.
+                    let scaled_asc_pct1000 = round_emu(
+                        i128::from(asc_pct1000) * i128::from(insets.line_spacing_pct1000),
+                        100_000,
+                    );
+                    round_emu(
+                        i128::from(sz_emu) * i128::from(scaled_asc_pct1000 - 100_000),
+                        100_000,
+                    )
+                });
         let top_offset = insets.t + ascent_minus_em;
         for (_, g) in &mut out[k..end] {
             g.line_top_offset_emu = top_offset;
@@ -1447,8 +1466,7 @@ fn apply_paragraph_alignment(
         .sum();
     match align {
         AlignKind::Center => {
-            let offset =
-                insets.l + round_emu(i128::from(content_width_emu - line_width_emu), 2);
+            let offset = insets.l + round_emu(i128::from(content_width_emu - line_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
@@ -3004,7 +3022,13 @@ mod build_glyph_runs_wrapping_tests {
             shapes: vec![],
             notes: vec![],
         };
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &empty_scene);
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), run1.clone()],
+            &[],
+            &[],
+            &[],
+            &empty_scene,
+        );
         assert_eq!(
             glyph_runs.len(),
             2,
@@ -3208,8 +3232,13 @@ mod build_glyph_runs_wrapping_tests {
         let following_run = run_with_text(shape_id, 1, 0, "Next paragraph", sz_centipt);
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs =
-            build_glyph_runs(vec![wrapping_run, following_run.clone()], &[], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(
+            vec![wrapping_run, following_run.clone()],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
 
         assert_eq!(
             glyph_runs.len(),
@@ -3947,6 +3976,20 @@ pub enum CliRenderError {
     /// [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
     /// itself failed for the selected part.
     Render(RenderSlideError),
+    /// SPEC-07 API-REQ-24: a [`crate::cancel::CancelHandle::cancel`] landed
+    /// after the operation snapshotted its epoch, and one of
+    /// [`render_all_slides`]'s poll points observed the mismatch. The
+    /// payload is the frozen-catalog `E_CANCELLED` (code 5) record itself,
+    /// with `stage` naming the poll point that tripped — this is the one
+    /// `CliRenderError` variant that already carries a real catalog code
+    /// rather than needing one invented for it at a boundary.
+    ///
+    /// Never accompanied by partial output: SPEC-07's own edge-case list
+    /// requires "cancellation raced with completion (result *or*
+    /// `E_CANCELLED`, never both, never partial buffers)", so the slides
+    /// rendered before the trip are dropped with this `Err` rather than
+    /// returned alongside it.
+    Cancelled(XnError),
 }
 
 impl core::fmt::Display for CliRenderError {
@@ -3972,6 +4015,7 @@ impl core::fmt::Display for CliRenderError {
                 "slide index {requested} out of range (deck has {available} slide(s), 1-based)"
             ),
             CliRenderError::Render(e) => write!(f, "{e}"),
+            CliRenderError::Cancelled(e) => write!(f, "{e}"),
         }
     }
 }
@@ -4165,11 +4209,32 @@ pub struct SlideRenderOutcome {
 /// [`render_slide_by_index`]'s own identical addition — `format: None` at
 /// any existing call site is byte-identical to this parameter's own
 /// absence before this run (every slide renders PNG, as it always did).
+///
+/// **`cancel`, a new required parameter (SPEC-07 API-REQ-24, this run)**:
+/// this is the workspace's longest-running single call — a whole deck
+/// rasterized, one full pipeline per slide — so it is the first operation
+/// wired to the cancellation epoch. The token is polled **once before the
+/// package is even opened** (`stage: "render_all.open"`) and then **once
+/// before each slide is rendered** (`stage: "render_all.slide<N>"`),
+/// satisfying API-REQ-24's "at least once per part" density requirement at
+/// the granularity this loop actually has. A trip returns
+/// [`CliRenderError::Cancelled`] carrying the frozen-catalog `E_CANCELLED`
+/// record and **drops** every slide already rendered, per SPEC-07's own
+/// edge case "cancellation raced with completion (result *or* `E_CANCELLED`,
+/// never both, never partial buffers)".
+///
+/// The parameter is `&CancelToken` — an already-snapshotted token — rather
+/// than a `&CancelHandle`, so this function cannot accidentally re-baseline
+/// mid-run: exactly the split the v1.9 FFI dispatch pseudocode uses
+/// (`let epoch0 = slot.epoch.load(); ... f(slot.engine, CancelToken{...})`).
+/// A caller with nothing to cancel passes `&CancelHandle::new().token()`,
+/// which by construction can never trip.
 pub fn render_all_slides(
     pptx_bytes: &[u8],
     scale: Option<&str>,
     format: Option<&str>,
     fail_fast: bool,
+    cancel: &CancelToken,
 ) -> Result<Vec<SlideRenderOutcome>, CliRenderError> {
     let scale_fx = match scale {
         Some(s) => xenon_layout::math::parse_scale_fx(s)
@@ -4177,6 +4242,12 @@ pub fn render_all_slides(
         None => xenon_layout::math::SCALE_FX_ONE,
     };
     let format = parse_render_format(format)?;
+
+    // Poll point 1: `Package::open` inflates and parses the whole
+    // container, so a cancel that landed before it must not pay for it.
+    cancel
+        .check("render_all.open")
+        .map_err(CliRenderError::Cancelled)?;
 
     let xml_limits = XmlLimits::default();
     let package = Package::open(pptx_bytes, &OpcLimits::default(), &xml_limits)
@@ -4190,6 +4261,13 @@ pub fn render_all_slides(
     let mut outcomes = Vec::with_capacity(names.len());
     for (i, part_name) in names.iter().enumerate() {
         let index_1based = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        // Poll point 2..N+1: one per slide, *before* that slide's own full
+        // pipeline runs (API-REQ-24's "at least once per part"). Everything
+        // rendered so far is dropped with the error — never a partial
+        // buffer set.
+        cancel
+            .check(&format!("render_all.slide{index_1based}"))
+            .map_err(CliRenderError::Cancelled)?;
         let result = render_slide_bytes(pptx_bytes, part_name, scale_fx, format);
         let failed = result.is_err();
         outcomes.push(SlideRenderOutcome {

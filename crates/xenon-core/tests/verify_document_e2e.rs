@@ -25,6 +25,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use xenon_core::cancel::CancelHandle;
 use xenon_core::verify::verify_document;
 use xenon_opc::container::{read_inventory, read_member_bytes, read_member_raw_bytes, OpcLimits};
 use xenon_opc::writer::{compress_member, write_zip, RawMember};
@@ -134,7 +135,8 @@ fn verify_document_finds_a_real_off_slide_shape_on_the_correct_slide_of_a_real_m
     // round-trip here would otherwise masquerade as "0 diagnostics found"
     // for the wrong reason (verify_document erroring out is caught first
     // in the assertion right below via `.expect`).
-    let report = verify_document(&derived_bytes).expect("verify the derived, still-valid deck");
+    let report = verify_document(&derived_bytes, &CancelHandle::new().token())
+        .expect("verify the derived, still-valid deck");
     assert_eq!(report.document.slide_count, 3);
     assert!(
         report.skipped_detectors.is_empty(),

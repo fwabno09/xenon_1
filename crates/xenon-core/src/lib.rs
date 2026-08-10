@@ -36,9 +36,24 @@
 //! scope and for why the other five named query kinds (`document`,
 //! `slide`, `shape`, `text`, `diagnostics`, `fonts`) parse but are not yet
 //! answered.
+//!
+//! **Third slice (this run): cancellation.** [`cancel`] is API-REQ-24's
+//! epoch model — the workspace's first cancellation primitive of any kind
+//! — wired into the two deck-wide, per-part loops this crate owns
+//! ([`render::render_all_slides`], [`verify::verify_document`]) and reached
+//! from the public surface through [`engine::Engine::cancel_handle`] plus
+//! [`engine::Engine::verify`] (the Rust surface listing's own `verify`,
+//! landing this run so `cancel_handle` has a real engine-level operation to
+//! cancel rather than a handle nothing polls). See [`cancel`]'s own doc
+//! comment for the poll points that are honestly *not* covered yet.
 #![forbid(unsafe_code)]
 
 pub mod bundle;
+/// SPEC-07 API-REQ-24's cancellation primitive (the epoch model) and the
+/// operation-side token every deck-wide loop in this crate now polls — see
+/// the module's own doc comment for what is wired to it and what honestly
+/// is not.
+pub mod cancel;
 /// SPEC-03 IO-A4's container-level zero-silent-loss detector, wired into
 /// its first real (non-test) call site: see the module's own doc comment
 /// for the full account of what round 2 left standalone and what this

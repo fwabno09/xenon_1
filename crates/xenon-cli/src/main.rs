@@ -177,6 +177,7 @@ use xenon_core::bundle::{
     build_render_debug_bundle, build_verify_debug_bundle, reproduce_debug_bundle,
     RenderBundleOptions, ReproOutcome, ReproResult, VerifyReproOutcome,
 };
+use xenon_core::cancel::CancelHandle;
 use xenon_core::inspect::inspect_view;
 use xenon_core::obs::{self, Level, TraceId};
 use xenon_core::open::open_summary;
@@ -701,6 +702,13 @@ fn cli_render_error_exit_code(e: &CliRenderError) -> u8 {
         | CliRenderError::NoSlideParts
         | CliRenderError::SlideIndexOutOfRange { .. }
         | CliRenderError::Render(_) => 2,
+        // SPEC-07 API-REQ-24. Unreachable from this binary today: `xenon
+        // render` has no signal handler and no second thread, so it always
+        // passes a fresh, never-cancelled token to `render_all_slides` and
+        // no poll point can ever trip. Classified as an engine finding (2)
+        // rather than a usage error so the exit-code matrix stays total
+        // instead of relying on a wildcard arm.
+        CliRenderError::Cancelled(_) => 2,
     }
 }
 
@@ -753,11 +761,18 @@ fn run_render_all(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
         return 4;
     }
 
+    // SPEC-07 API-REQ-24: `render_all_slides` polls a cancel token once per
+    // slide. This binary has no way to signal a cancellation mid-run (no
+    // signal handler, no second thread -- adding one would be its own
+    // ticket and its own dependency question), so it passes a fresh handle's
+    // token, which by construction can never trip.
+    let cancel = CancelHandle::new();
     let outcomes = match render_all_slides(
         bytes,
         parsed.scale.as_deref(),
         parsed.format.as_deref(),
         parsed.fail_fast,
+        &cancel.token(),
     ) {
         Ok(outcomes) => outcomes,
         Err(e) => {

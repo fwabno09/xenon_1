@@ -5,15 +5,25 @@
 //! [`Engine::model_view`] exist so far — `model_view` only answers the
 //! `"meta"` query kind for now (API-REQ-4/5's other five named kinds
 //! parse but return a documented "recognized, not yet implemented"
-//! `E_QUERY`; see `crate::model_view`'s own module doc comment). Every
-//! other method the spec's "Rust surface listing" section names (`verify`,
-//! `render_png`, `thumbnail_png`, `compile_timeline`, `apply_transaction`,
-//! `last_changeset`, `reset_mutations`, `serialize`, `cancel_handle`) is
-//! still unimplemented. Handle lifecycle (API-REQ-24: the FFI slot
-//! registry, generations, busy/poisoned/closed states) is out of scope
-//! here too — this `Engine` is a bare Rust value with no interior
-//! mutability; the spec's own text scopes the registry to "handle
-//! validation" at the FFI boundary, not to this crate.
+//! `E_QUERY`; see `crate::model_view`'s own module doc comment).
+//!
+//! **This run adds [`Engine::cancel_handle`] and [`Engine::verify`]** —
+//! API-REQ-24's epoch token and the first genuinely long-running `Engine`
+//! operation to poll it. They land together on purpose: a `cancel_handle`
+//! with no operation that polls it would be a handle that cannot cancel
+//! anything, and `verify` is the cheapest real per-part deck-wide loop this
+//! crate already owns (`crate::verify::verify_document`). The remaining
+//! Rust-surface-listing methods (`render_png`, `thumbnail_png`,
+//! `compile_timeline`, `apply_transaction`, `last_changeset`,
+//! `reset_mutations`, `serialize`) are still unimplemented.
+//!
+//! The *rest* of API-REQ-24 — the FFI slot registry, generations, and the
+//! `IDLE`/`BUSY`/`CANCEL_REQUESTED`/`POISONED`/`CLOSED` state machine — is
+//! still out of scope here: this `Engine` is a bare Rust value with no
+//! interior mutability, and the spec's own text scopes the registry to
+//! "handle validation" at the FFI boundary, not to this crate. What *does*
+//! belong here is the epoch itself, which API-REQ-24 places "outside the
+//! engine" but hands out through `Engine::cancel_handle()`.
 //!
 //! **Why this lives in `xenon-core` and not `xenon-ffi`**, despite
 //! `xenon-ffi`'s own stub doc comment describing itself as owning "the
@@ -37,6 +47,7 @@ use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 
+use crate::cancel::CancelHandle;
 use crate::error::{map_package_error, XnCode, XnError};
 use crate::render::slide_part_names;
 
@@ -62,7 +73,24 @@ const MAX_TOTAL_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 /// the full list of not-yet-implemented spec methods.
 #[derive(Debug)]
 pub struct Engine {
+    /// The `"document"` attachment's own bytes, retained for the lifetime
+    /// of the handle. SPEC-07's WASM memory rules already make this
+    /// explicit for the browser tier — "the retained-blob copy that makes
+    /// replay possible is the one deliberate duplicate of the document in
+    /// worker memory, counted in the budget notes" — and the same retention
+    /// is what lets the *Rust* tier re-drive whole-deck pipelines
+    /// (`crate::verify::verify_document`, and in a later slice the render
+    /// entry points) that take raw `.pptx` bytes rather than an already
+    /// opened [`Package`]. It is a real memory cost (bounded by
+    /// API-REQ-28's own 512 MB total-attachment ceiling), stated here so it
+    /// is a recorded design consequence rather than a rediscovered leak.
+    document: Vec<u8>,
     package: Package,
+    /// API-REQ-24's cancel epoch for this handle. One per `Engine`, handed
+    /// out by [`Engine::cancel_handle`] and snapshotted into a fresh
+    /// `CancelToken` at the entry of every cancellable operation — never
+    /// reset, never shared with another `Engine`.
+    cancel: CancelHandle,
 }
 
 /// API-REQ-28's blob-attachment grammar, checked before any byte of
@@ -169,7 +197,71 @@ impl Engine {
         let xml_limits = XmlLimits::default();
         let package = Package::open(blobs[0].bytes, &opc_limits, &xml_limits)
             .map_err(|e| map_package_error("open", &e))?;
-        Ok(Engine { package })
+        Ok(Engine {
+            document: blobs[0].bytes.to_vec(),
+            package,
+            cancel: CancelHandle::new(),
+        })
+    }
+
+    /// SPEC-07's Rust surface listing: `pub fn cancel_handle(&self) ->
+    /// CancelHandle; // Send + Sync`, API-REQ-24's epoch token.
+    ///
+    /// The returned handle shares this engine's epoch counter; cloning it
+    /// and moving a clone to another thread is the *only* way to cancel a
+    /// running operation, because `Engine` is `Send` and deliberately not
+    /// `Sync` (one operation at a time per handle) — the handle is the one
+    /// `Sync` piece of the surface, exactly as the surface listing's own
+    /// design note says.
+    ///
+    /// Calling [`crate::cancel::CancelHandle::cancel`] while nothing is
+    /// running is a no-op by construction (the next operation's snapshot
+    /// absorbs it) — see [`crate::cancel`]'s module doc comment.
+    ///
+    /// **Which operations actually poll it today** (honest scope): only
+    /// [`Engine::verify`]. `Engine::open` (already returned by the time a
+    /// caller can hold a handle), `Engine::slide_count` and
+    /// `Engine::model_view` are not long-running and are not polled; every
+    /// other method in the Rust surface listing is still unimplemented.
+    #[must_use]
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.cancel.clone()
+    }
+
+    /// SPEC-07's Rust surface listing `verify(&mut self, opts_json) ->
+    /// Result<String, XnError>`: the SPEC-06 report for this document, as
+    /// JSON. Composed directly from [`crate::verify::verify_document`] —
+    /// this method adds handle plumbing (the retained document bytes and
+    /// this engine's own cancel epoch), never a second copy of the report
+    /// logic, so `Engine::verify` and `xenon debug-bundle --op verify` can
+    /// never drift.
+    ///
+    /// **Cancellable (API-REQ-24)**: a `CancelToken` is snapshotted from
+    /// [`Engine::cancel_handle`]'s epoch at entry and polled once per slide
+    /// inside `verify_document`; a cancel arriving from another thread
+    /// during the run surfaces here as `E_CANCELLED` with no report at all.
+    ///
+    /// `opts_json` is accepted but not parsed, the same documented scope
+    /// limit [`Engine::open`]'s own `opts_json` carries (no JSON-parsing
+    /// crate exists in this workspace yet). API-REQ-2's `raster:false`
+    /// behavior is what a caller gets regardless of what they pass: the
+    /// report's perceptual oracle section is always
+    /// `not_run: "raster:false"` because no perceptual oracle exists yet —
+    /// honest under DX-REQ-19's partial-report rule, and never a fabricated
+    /// `ran` result. See [`crate::verify::verify_document`]'s own module doc
+    /// comment for the full list of detectors and oracles that are still
+    /// missing.
+    ///
+    /// # Errors
+    /// `E_CANCELLED` if this engine's cancel handle is bumped while the
+    /// run is in flight; otherwise whatever
+    /// [`crate::verify::verify_document`] maps from `Package::open`'s fatal
+    /// class (`E_NOT_OPC`, `E_ENCRYPTED`, `E_MALFORMED_REQUIRED`,
+    /// `E_RESOURCE`).
+    pub fn verify(&mut self, _opts_json: &str) -> Result<String, XnError> {
+        let token = self.cancel.token();
+        let report = crate::verify::verify_document(&self.document, &token)?;
+        Ok(report.to_json_string())
     }
 
     /// API-REQ-4/5's `slide_count`: true presentation order

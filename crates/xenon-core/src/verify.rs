@@ -71,6 +71,7 @@ use xenon_verify::off_slide::detect_off_slide;
 use xenon_verify::report::{DeterminismEnvelope, DocumentInfo, OracleSection, Oracles, Report};
 use xenon_xml::guard::XmlLimits;
 
+use crate::cancel::CancelToken;
 use crate::error::{map_package_error, XnError};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
@@ -201,7 +202,26 @@ fn map_broken_reference(
 /// blank out every other slide's real findings). A slide with no
 /// `cSld/spTree` spine at all ([`lift_part`] returning `Ok(None)`) is not
 /// an error: there is nothing geometry-shaped on it to check.
-pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
+///
+/// **`cancel`, a new required parameter (SPEC-07 API-REQ-24, this run)**:
+/// this is a per-part loop over the whole deck — XML parse, model lift and
+/// geometry resolution for every slide — which is precisely the granularity
+/// API-REQ-24 names ("at least once per part parsed"). The token is polled
+/// once before [`Package::open`] (`stage: "verify.open"`) and once before
+/// each slide's own parse/lift/detect work (`stage: "verify.slide<N>"`); a
+/// trip returns the frozen-catalog `E_CANCELLED` directly — no [`Report`]
+/// is assembled, so a cancelled run can never be mistaken for a clean one
+/// (SPEC-07's "result *or* `E_CANCELLED`, never both"; DX-REQ-19's
+/// partial-report rule is about *detectors* that could not run, not about
+/// handing back a half-built document report).
+///
+/// A caller with nothing to cancel passes
+/// `&crate::cancel::CancelHandle::new().token()`, which by construction can
+/// never trip; [`crate::engine::Engine::verify`] instead passes a token
+/// snapshotted from the engine's own [`crate::engine::Engine::cancel_handle`].
+pub fn verify_document(pptx_bytes: &[u8], cancel: &CancelToken) -> Result<Report, XnError> {
+    cancel.check("verify.open")?;
+
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
     let package = Package::open(pptx_bytes, &opc_limits, &xml_limits)
@@ -237,6 +257,9 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
 
     for (idx0, name) in names.iter().enumerate() {
         let slide_number = u32::try_from(idx0 + 1).unwrap_or(u32::MAX);
+        // API-REQ-24's "at least once per part parsed": one poll before
+        // this slide's own XML parse / lift / geometry resolution.
+        cancel.check(&format!("verify.slide{slide_number}"))?;
         let Some(part) = package.part(name) else {
             skipped_detectors.push(format!("off_slide:slide{slide_number}:part_missing"));
             continue;
@@ -291,6 +314,7 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::cancel::CancelHandle;
     use std::fs;
     use std::path::PathBuf;
 
@@ -313,7 +337,8 @@ mod tests {
     #[test]
     fn verify_document_real_ascii_text_fixture_is_clean() {
         let bytes = corpus_pptx("ascii-text.pptx");
-        let report = verify_document(&bytes).expect("verify a real, well-formed fixture");
+        let report = verify_document(&bytes, &CancelHandle::new().token())
+            .expect("verify a real, well-formed fixture");
         assert_eq!(report.document.slide_count, 1);
         assert!(report.diagnostics.is_empty());
         assert_eq!(report.summary.errors, 0);
@@ -327,7 +352,8 @@ mod tests {
     #[test]
     fn verify_document_real_three_slide_fixture_reports_three_slides_and_stays_clean() {
         let bytes = corpus_pptx("three-slides.pptx");
-        let report = verify_document(&bytes).expect("verify a real, well-formed fixture");
+        let report = verify_document(&bytes, &CancelHandle::new().token())
+            .expect("verify a real, well-formed fixture");
         assert_eq!(report.document.slide_count, 3);
         assert!(report.diagnostics.is_empty());
         assert!(report.skipped_detectors.is_empty());
@@ -339,7 +365,8 @@ mod tests {
     #[test]
     fn verify_document_maps_garbage_bytes_to_a_catalog_error() {
         let bytes = b"this is not a zip file at all, just text".to_vec();
-        let err = verify_document(&bytes).expect_err("garbage bytes must not verify");
+        let err = verify_document(&bytes, &CancelHandle::new().token())
+            .expect_err("garbage bytes must not verify");
         assert_eq!(err.name(), "E_NOT_OPC");
     }
 }

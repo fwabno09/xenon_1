@@ -20,6 +20,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use xenon_core::cancel::CancelHandle;
 use xenon_core::verify::verify_document;
 use xenon_opc::container::{read_inventory, read_member_bytes, read_member_raw_bytes, OpcLimits};
 use xenon_opc::writer::{compress_member, write_zip, RawMember};
@@ -145,7 +146,8 @@ fn verify_document_finds_a_real_broken_slide_layout_reference_on_the_correct_sli
 
     let derived_bytes = with_replaced_members(&original, &[(rels_name, mutated_rels.into_bytes())]);
 
-    let report = verify_document(&derived_bytes).expect("verify the derived, still-valid deck");
+    let report = verify_document(&derived_bytes, &CancelHandle::new().token())
+        .expect("verify the derived, still-valid deck");
     // Isolation: breaking one slide's *layout* rel must not perturb
     // slide_order() (which only ever resolves p:sldIdLst -> slide edges,
     // a different relationship entirely) or wake up the off-slide
@@ -228,7 +230,8 @@ fn verify_document_reports_a_broken_reference_and_an_off_slide_finding_on_the_sa
         ],
     );
 
-    let report = verify_document(&derived_bytes).expect("verify the derived, still-valid deck");
+    let report = verify_document(&derived_bytes, &CancelHandle::new().token())
+        .expect("verify the derived, still-valid deck");
     assert_eq!(
         report.diagnostics.len(),
         2,
@@ -288,7 +291,8 @@ fn verify_document_attributes_two_independent_broken_references_to_their_own_dis
         ],
     );
 
-    let report = verify_document(&derived_bytes).expect("verify the derived, still-valid deck");
+    let report = verify_document(&derived_bytes, &CancelHandle::new().token())
+        .expect("verify the derived, still-valid deck");
     // Neither dangling edge is a p:sldIdLst entry, so slide_order() (and
     // therefore slide_count/the off-slide loop) stays fully unaffected --
     // isolation check, same reasoning as the single-edge test above.

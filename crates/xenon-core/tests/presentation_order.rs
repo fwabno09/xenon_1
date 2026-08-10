@@ -16,6 +16,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use xenon_core::cancel::CancelHandle;
 use xenon_core::presentation::{slide_order, slide_size_emu};
 use xenon_core::render::{
     render_all_slides, render_slide_by_index, render_slide_png_with_theme, slide_part_names,
@@ -182,7 +183,8 @@ fn render_entry_points_use_true_presentation_order_not_lexicographic() {
          not lexicographic[1] (slide10.xml)"
     );
 
-    let outcomes = render_all_slides(&bytes, None, None, false).expect("renders all");
+    let outcomes = render_all_slides(&bytes, None, None, false, &CancelHandle::new().token())
+        .expect("renders all");
     assert_eq!(outcomes.len(), 11, "all 11 slide-typed parts attempted");
     let second = outcomes[1]
         .result

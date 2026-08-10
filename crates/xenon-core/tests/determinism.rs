@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
+use xenon_core::cancel::CancelHandle;
 use xenon_core::render::{render_all_slides, resolve_slide_scene_with_chain, slide_part_names};
 use xenon_layout::scene::geometry_fingerprint;
 use xenon_model::package::Package;
@@ -76,7 +77,7 @@ fn corpus_pptx_path(name: &str) -> PathBuf {
 /// — never enabled in the tests that assert the real engine is
 /// deterministic.
 fn render_hash(pptx_bytes: &[u8], inject_fresh_process_variance: bool) -> (usize, String) {
-    let outcomes = render_all_slides(pptx_bytes, None, None, false)
+    let outcomes = render_all_slides(pptx_bytes, None, None, false, &CancelHandle::new().token())
         .expect("render_all_slides should open this fixture and enumerate its slides");
     let mut hasher = Sha256::new();
     for outcome in &outcomes {

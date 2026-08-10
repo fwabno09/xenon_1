@@ -318,8 +318,14 @@ fn render_all_slides_pdf_is_deterministic_on_a_real_multi_slide_deck() {
 #[test]
 fn render_all_slides_with_format_pdf_returns_independent_one_page_pdfs_per_slide() {
     let bytes = corpus_pptx("three-slides.pptx");
-    let outcomes = xenon_core::render::render_all_slides(&bytes, None, Some("pdf"), false)
-        .expect("opens and has slide-typed parts");
+    let outcomes = xenon_core::render::render_all_slides(
+        &bytes,
+        None,
+        Some("pdf"),
+        false,
+        &xenon_core::cancel::CancelHandle::new().token(),
+    )
+    .expect("opens and has slide-typed parts");
     assert_eq!(outcomes.len(), 3);
     for outcome in &outcomes {
         let pdf_bytes = outcome.result.as_ref().expect("each slide renders");

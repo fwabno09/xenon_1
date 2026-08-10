@@ -114,6 +114,7 @@ use xenon_opc::container::{read_inventory, read_member_bytes, ContainerError, Op
 use xenon_opc::writer::{compress_member, write_zip, WriteError};
 use xenon_verify::report::Report;
 
+use crate::cancel::CancelHandle;
 use crate::error::XnError;
 use crate::obs::{write_json_string, JsonLineSubscriber, Level, TraceId};
 use crate::render::{render_slide_by_index, CliRenderError};
@@ -135,6 +136,13 @@ const KIND_PACKAGE_OPEN_FAILED: &str = "package_open_failed";
 const KIND_NO_SLIDE_PARTS: &str = "no_slide_parts";
 const KIND_SLIDE_INDEX_OUT_OF_RANGE: &str = "slide_index_out_of_range";
 const KIND_RENDER_FAILED: &str = "render_failed";
+/// SPEC-07 API-REQ-24: `CliRenderError::Cancelled`. Unreachable from the
+/// bundle's own render op today (`build_render_debug_bundle` drives
+/// `render_slide_by_index`, which has no cancellation poll points -- only
+/// the deck-wide `render_all_slides` does), but the classification exists
+/// so the mapping stays total rather than silently aliasing a cancelled
+/// run onto `render_failed`.
+const KIND_CANCELLED: &str = "cancelled";
 
 /// [`CliRenderError`]'s closed, content-free classification (OBS-REQ-2: an
 /// error record may carry "codes", never the caller's raw scale/format
@@ -149,6 +157,7 @@ fn cli_render_error_kind(e: &CliRenderError) -> &'static str {
         CliRenderError::NoSlideParts => KIND_NO_SLIDE_PARTS,
         CliRenderError::SlideIndexOutOfRange { .. } => KIND_SLIDE_INDEX_OUT_OF_RANGE,
         CliRenderError::Render(_) => KIND_RENDER_FAILED,
+        CliRenderError::Cancelled(_) => KIND_CANCELLED,
     }
 }
 
@@ -165,6 +174,7 @@ fn bundle_error_kind_code(kind: &str) -> u64 {
         KIND_NO_SLIDE_PARTS => 4,
         KIND_SLIDE_INDEX_OUT_OF_RANGE => 5,
         KIND_RENDER_FAILED => 6,
+        KIND_CANCELLED => 7,
         _ => u64::MAX,
     }
 }
@@ -1100,7 +1110,12 @@ pub fn build_verify_debug_bundle(
     // must run inside the scoped-subscriber closure.
     let (outcome, report_json): (VerifyOutcome, Option<String>) =
         crate::obs::with_scoped_subscriber(subscriber, || {
-            let result = verify_document(deck_bytes);
+            // A fresh, never-cancelled token: debug-bundle assembly has no
+            // caller-facing handle to cancel through (SPEC-19's bundle op
+            // is a one-shot diagnostic, not an `Engine` operation), so it
+            // opts out of API-REQ-24 by construction rather than by
+            // `verify_document` offering an uncancellable overload.
+            let result = verify_document(deck_bytes, &CancelHandle::new().token());
             let dur_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let report_json = result.as_ref().ok().map(Report::to_json_string);
             let outcome = VerifyOutcome::from_verify_result(&result, report_json.as_deref());
@@ -1235,7 +1250,9 @@ pub fn reproduce_verify_debug_bundle(
         }
     };
 
-    let result = verify_document(&deck_bytes);
+    // Same never-cancelled token as `build_verify_debug_bundle`'s own
+    // call: a repro re-run has no caller handle to cancel through.
+    let result = verify_document(&deck_bytes, &CancelHandle::new().token());
     let report_json = result.as_ref().ok().map(Report::to_json_string);
     let actual = VerifyOutcome::from_verify_result(&result, report_json.as_deref());
 
@@ -1773,10 +1790,13 @@ mod tests {
 
     #[test]
     fn cli_render_error_kind_gives_every_variant_a_distinct_tag() {
-        // Not just "some string comes out" -- six real CliRenderError
-        // shapes must map to six distinct, non-empty closed tags (an
+        // Not just "some string comes out" -- seven real CliRenderError
+        // shapes must map to seven distinct, non-empty closed tags (an
         // aliasing bug here would make two different failure modes
         // indistinguishable in every bundle that ever records them).
+        let cancel = crate::cancel::CancelHandle::new();
+        let cancel_token = cancel.token();
+        cancel.cancel();
         let errors: Vec<CliRenderError> = vec![
             CliRenderError::InvalidScale("nope".to_string()),
             CliRenderError::InvalidFormat("nope".to_string()),
@@ -1786,6 +1806,14 @@ mod tests {
                 available: 1,
             },
             CliRenderError::Render(crate::render::RenderSlideError::PartNotFound),
+            // The seventh variant, obtained from the real cancellation
+            // primitive rather than hand-built: an already-tripped token's
+            // own `E_CANCELLED` record.
+            CliRenderError::Cancelled(
+                cancel_token
+                    .check("bundle.kind_table")
+                    .expect_err("a cancelled token must produce E_CANCELLED"),
+            ),
         ];
         let mut kinds: Vec<&'static str> = errors.iter().map(cli_render_error_kind).collect();
         // The sixth variant, obtained from the actual engine rather than
@@ -1941,7 +1969,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("bundle assembles for {fixture}: {e}"));
             let bundled_report =
                 String::from_utf8(read_member(&zip, "report.json")).expect("utf8 report.json");
-            let direct_report = verify_document(&deck)
+            let direct_report = verify_document(&deck, &CancelHandle::new().token())
                 .unwrap_or_else(|e| panic!("verify_document succeeds for {fixture}: {e:?}"))
                 .to_json_string();
             assert_eq!(
@@ -2063,7 +2091,7 @@ mod tests {
         // real input deck and a real (separately bundled) report.json,
         // must come back `Diverged`, not `Identical`.
         let deck = read_corpus("ascii-text.pptx");
-        let real_report = verify_document(&deck)
+        let real_report = verify_document(&deck, &CancelHandle::new().token())
             .expect("verify succeeds")
             .to_json_string();
         let input_sha256 = sha256_hex_owned(&deck);
