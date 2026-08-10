@@ -34,23 +34,54 @@
 //! OBS-REQ-8 and the v1.9 EXPANSION's "Failure bundle" section both name
 //! as the acceptance test.
 //!
+//! **Round 3 of this spec's implementation adds the `verify` op and its
+//! `report.json` member.** `crate::verify::verify_document` (`xenon-core`'s
+//! real, already-shipped SPEC-06 `verify()` entry point) now has a bundle
+//! counterpart: [`build_verify_debug_bundle`] runs it and writes the exact
+//! [`xenon_verify::report::Report::to_json_string`] bytes into `report.json`
+//! -- not a fabricated stand-in, the literal output of the same function
+//! `xenon-core`'s own `verify_document` tests already exercise against real
+//! corpus fixtures. Following the layout comment's own conditionality
+//! (`report.json # if produced (may be absent)`), the member is present iff
+//! `verify_document` itself returned `Ok` -- a captured `Err` (garbage
+//! bytes, not-OPC, etc.) has no `Report` to write, so `report.json` is
+//! legitimately absent from that bundle, the same honest-absence posture
+//! `input/` already has. [`reproduce_verify_debug_bundle`] is the matching
+//! OBS-REQ-8 half, and [`reproduce_debug_bundle`] is the op-dispatching
+//! entry point `xenon-cli`'s own `repro` subcommand calls -- it reads the
+//! bundle's own recorded `manifest.json` `"op"` field and routes to
+//! whichever of [`reproduce_render_debug_bundle`]/
+//! [`reproduce_verify_debug_bundle`] actually applies, so one CLI command
+//! keeps working across both bundle shapes.
+//!
+//! **`stage_trace.json` remains out of scope** this round too -- this
+//! workspace still has no OBS-REQ-6 render-trace capture to produce it, so
+//! it stays permanently absent from every bundle this crate can build so
+//! far, not merely unimplemented for this run.
+//!
 //! **What this slice deliberately does NOT land** (scope, stated honestly
 //! rather than silently implied complete -- same posture `crate::obs`'s
 //! own module doc comment already established for round 1):
-//! - `report.json` and `stage_trace.json`, the layout's other two members.
-//!   Both are explicitly conditional in the spec's own layout comment
-//!   (`report.json # if produced (may be absent)`, `stage_trace.json #
-//!   render trace if enabled`) -- this workspace has no `verify` command
-//!   (no `Report`/`LossReport` producer) and no OBS-REQ-6 render-trace
-//!   capture yet, so both members are legitimately, permanently absent
-//!   from every bundle this slice can build, not merely unimplemented for
-//!   this run. The "outcome" this slice's `manifest.json` records (a
-//!   SHA-256 fingerprint of the rendered bytes, or a closed failure-kind
-//!   tag) is this workspace's own honest stand-in for the "identical
-//!   report" OBS-REQ-8's acceptance text names -- there is no `report.json`
-//!   yet for two machines to compare, so the round trip proves byte-level
-//!   identity of the one deterministic artifact that *does* exist
-//!   (rendered output).
+//! - The render op's own `manifest.json` `outcome` still records a SHA-256
+//!   fingerprint of the rendered bytes rather than a `report.json`-shaped
+//!   artifact -- rendering has no `Report` to produce, so this is not a gap
+//!   this round closes, just a reminder the two ops' outcome shapes
+//!   legitimately differ.
+//! - No standalone `xenon verify` CLI subcommand exists (only `xenon
+//!   debug-bundle FILE --op verify` does, via `verify_document` directly) --
+//!   [`verify_repro_sh`]'s own doc comment records this; the `report.json #
+//!   if produced` layout line in spec19.tex's own worked `repro.sh` example
+//!   names a command this workspace cannot literally run yet, so the
+//!   generated `repro.sh` documents that gap rather than silently inventing
+//!   a working command.
+//! - The verify op's own `manifest.json` `outcome` records post-truncation
+//!   severity *counts* plus a `report.json`-bytes SHA-256, never per-
+//!   diagnostic content (OBS-REQ-2) -- the diagnostics themselves live only
+//!   in `report.json`, which is itself already content-free by
+//!   `xenon_verify::report::Report`'s own design (`ObjectId`s, EMU
+//!   geometry, closed class/severity enums, fixed message strings -- no
+//!   deck text, same posture the render outcome's own `output_sha256`
+//!   already established for image bytes).
 //! - `error record` fields beyond a closed `kind` tag (see
 //!   [`cli_render_error_kind`]) -- [`crate::render::CliRenderError`] is not
 //!   yet mapped to SPEC-07's frozen numeric error catalog (a real public-
@@ -81,9 +112,12 @@ use sha2::{Digest, Sha256};
 
 use xenon_opc::container::{read_inventory, read_member_bytes, ContainerError, OpcLimits};
 use xenon_opc::writer::{compress_member, write_zip, WriteError};
+use xenon_verify::report::Report;
 
+use crate::error::XnError;
 use crate::obs::{write_json_string, JsonLineSubscriber, Level, TraceId};
 use crate::render::{render_slide_by_index, CliRenderError};
+use crate::verify::verify_document;
 
 /// The v1.9 EXPANSION's own "Failure bundle" section names `bundle-0.1` as
 /// the manifest schema version.
@@ -91,6 +125,7 @@ pub const BUNDLE_FORMAT_VERSION: &str = "bundle-0.1";
 
 const MANIFEST_MEMBER: &str = "manifest.json";
 const LOG_MEMBER: &str = "log.ndjson";
+const REPORT_MEMBER: &str = "report.json";
 const REPRO_MEMBER: &str = "repro.sh";
 const INPUT_MEMBER: &str = "input/deck.pptx";
 
@@ -711,6 +746,11 @@ pub enum ReproError {
     /// the bundle's own recorded `input_sha256` -- not the deck this
     /// bundle was built from.
     InputMismatch,
+    /// [`reproduce_debug_bundle`]'s own dispatch failure: the bundle's
+    /// recorded `manifest.json` `"op"` field names something other than
+    /// the two ops this crate can build (`"render"`/`"verify"`) --
+    /// deliberately refused rather than guessing which reproducer to run.
+    UnsupportedOp(String),
 }
 
 impl core::fmt::Display for ReproError {
@@ -740,6 +780,10 @@ impl core::fmt::Display for ReproError {
             ReproError::InputMismatch => write!(
                 f,
                 "supplied input deck's SHA-256 does not match the bundle's recorded input_sha256"
+            ),
+            ReproError::UnsupportedOp(op) => write!(
+                f,
+                "bundle's manifest.json names an unsupported op {op:?} (expected \"render\" or \"verify\")"
             ),
         }
     }
@@ -825,6 +869,447 @@ pub fn reproduce_render_debug_bundle(
         }
     };
     Ok((manifest, outcome))
+}
+
+// ==================== verify op (round 3) ====================
+//
+// A parallel, additive set of types/functions for the `verify` bundle
+// shape -- kept separate from the `render` op's own `BundleManifest`/
+// `RenderBundleOptions`/`BundleOutcome` (rather than generalizing those
+// types to cover both ops) so this round's addition cannot regress any of
+// round 2's already-passing render-bundle behavior or tests: every
+// existing `render`-op function above is byte-for-byte unchanged.
+
+/// The verify op's own outcome, content-free per OBS-REQ-2 (same posture
+/// [`BundleOutcome`] already holds for the render op): success records a
+/// SHA-256 fingerprint of the exact `report.json` bytes this bundle also
+/// carries as a real member (the OBS-REQ-8 "byte-identical report"
+/// comparator, made concrete) plus [`xenon_verify::report::Summary`]'s own
+/// post-truncation severity counts -- never a diagnostic's message text or
+/// geometry, which live only in `report.json` itself. Failure records
+/// [`XnError::name`]'s already-frozen SPEC-07 catalog symbol (`verify_document`'s
+/// own `Result::Err` type), reusing the real catalog rather than a second,
+/// bundle-private tag the way [`cli_render_error_kind`] has to (that
+/// function's own doc comment states why: `CliRenderError` has no catalog
+/// mapping yet. `XnError` already does.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyOutcome {
+    Ok {
+        report_sha256: String,
+        errors: u32,
+        warnings: u32,
+        infos: u32,
+    },
+    Err {
+        kind: String,
+    },
+}
+
+impl VerifyOutcome {
+    /// `report_json` is `Some` exactly when `result` is `Ok` (the caller
+    /// always has one in that case, having just built it to write the
+    /// `report.json` member) -- `None` otherwise.
+    fn from_verify_result(result: &Result<Report, XnError>, report_json: Option<&str>) -> Self {
+        match result {
+            Ok(report) => VerifyOutcome::Ok {
+                report_sha256: sha256_hex_owned(report_json.unwrap_or_default().as_bytes()),
+                errors: report.summary.errors,
+                warnings: report.summary.warnings,
+                infos: report.summary.infos,
+            },
+            Err(e) => VerifyOutcome::Err {
+                kind: e.name().to_string(),
+            },
+        }
+    }
+}
+
+/// A parsed verify-op `manifest.json` (see [`build_verify_debug_bundle`]'s
+/// own doc comment for the exact schema written).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyBundleManifest {
+    pub bundle_version: String,
+    pub engine_version: String,
+    pub platform: String,
+    pub trace: String,
+    pub op: String,
+    pub input_sha256: String,
+    pub input_included: bool,
+    pub outcome: VerifyOutcome,
+}
+
+fn write_verify_outcome_json(out: &mut String, outcome: &VerifyOutcome) {
+    out.push('{');
+    match outcome {
+        VerifyOutcome::Ok {
+            report_sha256,
+            errors,
+            warnings,
+            infos,
+        } => {
+            out.push_str("\"status\":\"ok\",\"report_sha256\":");
+            write_json_string(out, report_sha256);
+            out.push_str(",\"errors\":");
+            out.push_str(&errors.to_string());
+            out.push_str(",\"warnings\":");
+            out.push_str(&warnings.to_string());
+            out.push_str(",\"infos\":");
+            out.push_str(&infos.to_string());
+        }
+        VerifyOutcome::Err { kind } => {
+            out.push_str("\"status\":\"error\",\"kind\":");
+            write_json_string(out, kind);
+        }
+    }
+    out.push('}');
+}
+
+/// Writes the verify-op `manifest.json`'s exact key order -- deliberately
+/// the same top-level key sequence as the render op's own
+/// [`render_manifest_json`] (`bundle_version, engine_version, platform,
+/// trace, op, options, input_sha256, input_included, outcome`), with
+/// `options` always the empty object: `verify_document` takes no caller
+/// options today (no `--tolerances`/`--limits-profile` surface exists in
+/// this workspace yet), so there is honestly nothing to record there, not
+/// an omitted field.
+fn render_verify_manifest_json(
+    trace: &str,
+    engine_version: &str,
+    platform: &str,
+    input_sha256: &str,
+    input_included: bool,
+    outcome: &VerifyOutcome,
+) -> String {
+    let mut out = String::with_capacity(256);
+    out.push('{');
+    out.push_str("\"bundle_version\":");
+    write_json_string(&mut out, BUNDLE_FORMAT_VERSION);
+    out.push_str(",\"engine_version\":");
+    write_json_string(&mut out, engine_version);
+    out.push_str(",\"platform\":");
+    write_json_string(&mut out, platform);
+    out.push_str(",\"trace\":");
+    write_json_string(&mut out, trace);
+    out.push_str(",\"op\":");
+    write_json_string(&mut out, "verify");
+    out.push_str(",\"options\":{}");
+    out.push_str(",\"input_sha256\":");
+    write_json_string(&mut out, input_sha256);
+    out.push_str(",\"input_included\":");
+    out.push_str(if input_included { "true" } else { "false" });
+    out.push_str(",\"outcome\":");
+    write_verify_outcome_json(&mut out, outcome);
+    out.push('}');
+    out
+}
+
+fn parse_verify_manifest_json(text: &str) -> Option<VerifyBundleManifest> {
+    let root = parse_json(text)?;
+    let bundle_version = root.get("bundle_version")?.as_str()?.to_string();
+    let engine_version = root.get("engine_version")?.as_str()?.to_string();
+    let platform = root.get("platform")?.as_str()?.to_string();
+    let trace = root.get("trace")?.as_str()?.to_string();
+    let op = root.get("op")?.as_str()?.to_string();
+
+    let input_sha256 = root.get("input_sha256")?.as_str()?.to_string();
+    let input_included = root.get("input_included")?.as_bool()?;
+
+    let outcome_v = root.get("outcome")?;
+    let outcome = match outcome_v.get("status")?.as_str()? {
+        "ok" => VerifyOutcome::Ok {
+            report_sha256: outcome_v.get("report_sha256")?.as_str()?.to_string(),
+            errors: u32::try_from(outcome_v.get("errors")?.as_u64()?).ok()?,
+            warnings: u32::try_from(outcome_v.get("warnings")?.as_u64()?).ok()?,
+            infos: u32::try_from(outcome_v.get("infos")?.as_u64()?).ok()?,
+        },
+        "error" => VerifyOutcome::Err {
+            kind: outcome_v.get("kind")?.as_str()?.to_string(),
+        },
+        _ => return None,
+    };
+
+    Some(VerifyBundleManifest {
+        bundle_version,
+        engine_version,
+        platform,
+        trace,
+        op,
+        input_sha256,
+        input_included,
+        outcome,
+    })
+}
+
+/// `repro.sh` for a verify-op bundle. **Honesty note**: spec19.tex's own
+/// "Failure bundle (normative layout)" section gives a worked example
+/// (`xenon verify --json --tolerances 1 --limits-profile default $INPUT >
+/// report.json`) that this module reuses verbatim -- but no standalone
+/// `xenon verify` CLI subcommand exists in this workspace yet (only `xenon
+/// debug-bundle FILE --op verify` does, calling `verify_document`
+/// directly). Printing the spec's own literal text documents the intended
+/// future shape rather than silently inventing a different, currently-
+/// runnable command this bundle format did not actually capture.
+fn verify_repro_sh(engine_version: &str) -> String {
+    format!(
+        "#!/bin/sh\n\
+         # SPEC-19 OBS-REQ-7/8 repro script (bundle-0.1), verify op. $INPUT is a\n\
+         # template -- substitute the deck path (input/deck.pptx if this\n\
+         # bundle was built with --include-input) before running.\n\
+         #\n\
+         # NOTE: no standalone \"xenon verify\" CLI subcommand exists in this\n\
+         # workspace yet -- this is spec19.tex's own worked repro.sh example\n\
+         # verbatim (the documented target shape), not a command this\n\
+         # workspace can actually run today. Use\n\
+         # \"xenon debug-bundle $INPUT --op verify -o bundle.zip\" and unzip\n\
+         # report.json out of it for the real equivalent this engine ships.\n\
+         #\n\
+         # engine version this bundle was captured on: {engine_version}\n\
+         set -e\n\
+         xenon verify --json --tolerances 1 --limits-profile default $INPUT > report.json\n"
+    )
+}
+
+/// Assemble a verify-op debug bundle (ZIP bytes): runs
+/// [`crate::verify::verify_document`], captures its own structured log
+/// line, and writes `manifest.json`/`log.ndjson`/`report.json` (iff
+/// `verify_document` returned `Ok`)/`repro.sh` (+ `input/deck.pptx` iff
+/// `include_input`) in that fixed order -- the same "Failure bundle
+/// (normative layout)" member sequence spec19.tex itself lists
+/// (`manifest.json, log.ndjson, report.json, stage_trace.json, repro.sh,
+/// input/`), minus `stage_trace.json` (still out of scope, see this
+/// module's own top doc comment). Building a bundle **succeeds** whether
+/// the captured verify itself succeeded or failed -- same DET-REQ-4
+/// posture [`build_render_debug_bundle`] already holds; a failed verify
+/// just means `report.json` is legitimately absent from this particular
+/// bundle.
+pub fn build_verify_debug_bundle(
+    deck_bytes: &[u8],
+    engine_version: &'static str,
+    include_input: bool,
+) -> Result<Vec<u8>, WriteError> {
+    let trace = TraceId::new_random();
+    let input_sha256 = sha256_hex_owned(deck_bytes);
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+
+    let log_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = BundleLogSink(log_buf.clone());
+    let subscriber = JsonLineSubscriber::new(sink, engine_version, Level::TRACE);
+
+    let started = Instant::now();
+    // See `build_render_debug_bundle`'s own doc comment on why `log_event!`
+    // must run inside the scoped-subscriber closure.
+    let (outcome, report_json): (VerifyOutcome, Option<String>) =
+        crate::obs::with_scoped_subscriber(subscriber, || {
+            let result = verify_document(deck_bytes);
+            let dur_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let report_json = result.as_ref().ok().map(Report::to_json_string);
+            let outcome = VerifyOutcome::from_verify_result(&result, report_json.as_deref());
+            let code: u64 = match &result {
+                Ok(_) => 0,
+                // Reuses the real frozen SPEC-07 catalog code directly
+                // (`XnError::code()`), unlike the render op's own
+                // `bundle_error_kind_code`, which has to invent a local
+                // mapping because `CliRenderError` has no catalog mapping
+                // yet -- `XnError` already does.
+                Err(e) => u64::try_from(e.code()).unwrap_or(u64::MAX),
+            };
+            crate::log_event!(
+                Level::INFO,
+                &trace,
+                "verify",
+                "api.dispatch",
+                dur_us = dur_us,
+                code = code,
+            );
+            (outcome, report_json)
+        });
+
+    let manifest_json = render_verify_manifest_json(
+        trace.as_str(),
+        engine_version,
+        &platform,
+        &input_sha256,
+        include_input,
+        &outcome,
+    );
+    let repro_sh = verify_repro_sh(engine_version);
+
+    let mut members = vec![
+        compress_member(
+            MANIFEST_MEMBER.as_bytes().to_vec(),
+            manifest_json.as_bytes(),
+        ),
+        compress_member(
+            LOG_MEMBER.as_bytes().to_vec(),
+            &log_buf.lock().unwrap_or_else(|e| e.into_inner()),
+        ),
+    ];
+    if let Some(report_json) = &report_json {
+        members.push(compress_member(
+            REPORT_MEMBER.as_bytes().to_vec(),
+            report_json.as_bytes(),
+        ));
+    }
+    members.push(compress_member(
+        REPRO_MEMBER.as_bytes().to_vec(),
+        repro_sh.as_bytes(),
+    ));
+    if include_input {
+        members.push(compress_member(
+            INPUT_MEMBER.as_bytes().to_vec(),
+            deck_bytes,
+        ));
+    }
+
+    write_zip(&members)
+}
+
+/// [`reproduce_verify_debug_bundle`]'s own outcome -- the verify-op mirror
+/// of [`ReproOutcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyReproOutcome {
+    Identical,
+    Diverged {
+        recorded: VerifyOutcome,
+        actual: VerifyOutcome,
+    },
+}
+
+/// OBS-REQ-8 for the verify op: given `bundle_zip` bytes and, if the
+/// bundle itself does not include `input/deck.pptx`, the caller's own
+/// re-supplied `deck_bytes` (checked against the bundle's recorded
+/// `input_sha256`, never trusted blindly), re-run `verify_document` and
+/// report whether the outcome (in particular the `report.json`-bytes
+/// SHA-256, this op's own literal "byte-identical report" comparator) is
+/// identical to what the bundle recorded.
+pub fn reproduce_verify_debug_bundle(
+    bundle_zip: &[u8],
+    supplied_deck_bytes: Option<&[u8]>,
+    running_engine_version: &str,
+    force: bool,
+) -> Result<(VerifyBundleManifest, VerifyReproOutcome), ReproError> {
+    let limits = OpcLimits::default();
+    let inventory = read_inventory(bundle_zip, &limits).map_err(ReproError::NotAZip)?;
+
+    let manifest_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.name_raw.as_slice() == MANIFEST_MEMBER.as_bytes())
+        .ok_or(ReproError::MissingMember(MANIFEST_MEMBER))?;
+    let manifest_bytes = read_member_bytes(bundle_zip, manifest_entry, &limits)
+        .map_err(ReproError::NotAZip)?
+        .bytes;
+    let manifest_text =
+        String::from_utf8(manifest_bytes).map_err(|_| ReproError::ManifestUnparsable)?;
+    let manifest =
+        parse_verify_manifest_json(&manifest_text).ok_or(ReproError::ManifestUnparsable)?;
+
+    if manifest.bundle_version != BUNDLE_FORMAT_VERSION {
+        return Err(ReproError::UnsupportedBundleVersion(
+            manifest.bundle_version.clone(),
+        ));
+    }
+    if manifest.engine_version != running_engine_version && !force {
+        return Err(ReproError::EngineVersionMismatch {
+            bundle: manifest.engine_version.clone(),
+            running: running_engine_version.to_string(),
+        });
+    }
+
+    let deck_bytes: Vec<u8> = match inventory
+        .members
+        .iter()
+        .find(|m| m.name_raw.as_slice() == INPUT_MEMBER.as_bytes())
+    {
+        Some(input_entry) => {
+            read_member_bytes(bundle_zip, input_entry, &limits)
+                .map_err(ReproError::NotAZip)?
+                .bytes
+        }
+        None => {
+            let supplied = supplied_deck_bytes.ok_or(ReproError::MissingInput)?;
+            if sha256_hex_owned(supplied) != manifest.input_sha256 {
+                return Err(ReproError::InputMismatch);
+            }
+            supplied.to_vec()
+        }
+    };
+
+    let result = verify_document(&deck_bytes);
+    let report_json = result.as_ref().ok().map(Report::to_json_string);
+    let actual = VerifyOutcome::from_verify_result(&result, report_json.as_deref());
+
+    let outcome = if actual == manifest.outcome {
+        VerifyReproOutcome::Identical
+    } else {
+        VerifyReproOutcome::Diverged {
+            recorded: manifest.outcome.clone(),
+            actual,
+        }
+    };
+    Ok((manifest, outcome))
+}
+
+/// Peek a bundle's own recorded `manifest.json` `"op"` field without
+/// committing to either op-specific parser -- [`reproduce_debug_bundle`]'s
+/// own dispatch key.
+fn peek_bundle_op(bundle_zip: &[u8]) -> Result<String, ReproError> {
+    let limits = OpcLimits::default();
+    let inventory = read_inventory(bundle_zip, &limits).map_err(ReproError::NotAZip)?;
+    let manifest_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.name_raw.as_slice() == MANIFEST_MEMBER.as_bytes())
+        .ok_or(ReproError::MissingMember(MANIFEST_MEMBER))?;
+    let manifest_bytes = read_member_bytes(bundle_zip, manifest_entry, &limits)
+        .map_err(ReproError::NotAZip)?
+        .bytes;
+    let manifest_text =
+        String::from_utf8(manifest_bytes).map_err(|_| ReproError::ManifestUnparsable)?;
+    let root = parse_json(&manifest_text).ok_or(ReproError::ManifestUnparsable)?;
+    root.get("op")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+        .ok_or(ReproError::ManifestUnparsable)
+}
+
+/// A reproduced bundle's result, tagged by which op it actually was --
+/// [`reproduce_debug_bundle`]'s own return type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReproResult {
+    Render(BundleManifest, ReproOutcome),
+    Verify(VerifyBundleManifest, VerifyReproOutcome),
+}
+
+/// The op-dispatching OBS-REQ-8 entry point: reads `bundle_zip`'s own
+/// recorded `manifest.json` `"op"` field and routes to whichever of
+/// [`reproduce_render_debug_bundle`]/[`reproduce_verify_debug_bundle`]
+/// actually applies. This is the one function `xenon-cli`'s `repro`
+/// subcommand calls -- callers never need to know in advance which op
+/// built a given bundle.
+pub fn reproduce_debug_bundle(
+    bundle_zip: &[u8],
+    supplied_deck_bytes: Option<&[u8]>,
+    running_engine_version: &str,
+    force: bool,
+) -> Result<ReproResult, ReproError> {
+    match peek_bundle_op(bundle_zip)?.as_str() {
+        "render" => reproduce_render_debug_bundle(
+            bundle_zip,
+            supplied_deck_bytes,
+            running_engine_version,
+            force,
+        )
+        .map(|(m, o)| ReproResult::Render(m, o)),
+        "verify" => reproduce_verify_debug_bundle(
+            bundle_zip,
+            supplied_deck_bytes,
+            running_engine_version,
+            force,
+        )
+        .map(|(m, o)| ReproResult::Verify(m, o)),
+        other => Err(ReproError::UnsupportedOp(other.to_string())),
+    }
 }
 
 #[cfg(test)]
@@ -1321,5 +1806,397 @@ mod tests {
         for k in &kinds {
             assert!(!k.is_empty());
         }
+    }
+
+    // ==================== verify op (round 3) ====================
+
+    #[test]
+    fn verify_manifest_json_key_order_is_exact_for_an_ok_outcome() {
+        let json = render_verify_manifest_json(
+            "tr_deadbeef",
+            "0.1.0",
+            "windows-x86_64",
+            &"a".repeat(64),
+            true,
+            &VerifyOutcome::Ok {
+                report_sha256: "b".repeat(64),
+                errors: 1,
+                warnings: 2,
+                infos: 3,
+            },
+        );
+        let expected = format!(
+            "{{\"bundle_version\":\"bundle-0.1\",\"engine_version\":\"0.1.0\",\
+             \"platform\":\"windows-x86_64\",\"trace\":\"tr_deadbeef\",\"op\":\"verify\",\
+             \"options\":{{}},\"input_sha256\":\"{}\",\"input_included\":true,\
+             \"outcome\":{{\"status\":\"ok\",\"report_sha256\":\"{}\",\"errors\":1,\
+             \"warnings\":2,\"infos\":3}}}}",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn verify_manifest_json_key_order_is_exact_for_an_error_outcome() {
+        let json = render_verify_manifest_json(
+            "tr_00000000",
+            "0.1.0",
+            "linux-x86_64",
+            &"0".repeat(64),
+            false,
+            &VerifyOutcome::Err {
+                kind: "E_NOT_OPC".to_string(),
+            },
+        );
+        let expected = format!(
+            "{{\"bundle_version\":\"bundle-0.1\",\"engine_version\":\"0.1.0\",\
+             \"platform\":\"linux-x86_64\",\"trace\":\"tr_00000000\",\"op\":\"verify\",\
+             \"options\":{{}},\"input_sha256\":\"{}\",\"input_included\":false,\
+             \"outcome\":{{\"status\":\"error\",\"kind\":\"E_NOT_OPC\"}}}}",
+            "0".repeat(64)
+        );
+        assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn verify_manifest_json_round_trips_through_write_then_parse() {
+        let cases = [
+            (
+                VerifyOutcome::Ok {
+                    report_sha256: "c".repeat(64),
+                    errors: 4,
+                    warnings: 0,
+                    infos: 9,
+                },
+                true,
+            ),
+            (
+                VerifyOutcome::Err {
+                    kind: "E_INTERNAL".to_string(),
+                },
+                false,
+            ),
+        ];
+        for (outcome, input_included) in cases {
+            let json = render_verify_manifest_json(
+                "tr_abc12345",
+                "0.1.0",
+                "macos-aarch64",
+                &"d".repeat(64),
+                input_included,
+                &outcome,
+            );
+            let parsed = parse_verify_manifest_json(&json).expect("re-parses");
+            assert_eq!(parsed.bundle_version, BUNDLE_FORMAT_VERSION);
+            assert_eq!(parsed.engine_version, "0.1.0");
+            assert_eq!(parsed.platform, "macos-aarch64");
+            assert_eq!(parsed.trace, "tr_abc12345");
+            assert_eq!(parsed.op, "verify");
+            assert_eq!(parsed.input_sha256, "d".repeat(64));
+            assert_eq!(parsed.input_included, input_included);
+            assert_eq!(parsed.outcome, outcome);
+        }
+    }
+
+    #[test]
+    fn build_verify_debug_bundle_member_order_without_input() {
+        let deck = read_corpus("ascii-text.pptx");
+        let zip = build_verify_debug_bundle(&deck, "0.1.0", false).expect("bundle assembles");
+        assert_eq!(
+            inventory_names(&zip),
+            vec!["manifest.json", "log.ndjson", "report.json", "repro.sh"],
+            "a successful verify must produce report.json, in this exact order, \
+             with input/ genuinely absent"
+        );
+    }
+
+    #[test]
+    fn build_verify_debug_bundle_member_order_with_input() {
+        let deck = read_corpus("ascii-text.pptx");
+        let zip = build_verify_debug_bundle(&deck, "0.1.0", true).expect("bundle assembles");
+        assert_eq!(
+            inventory_names(&zip),
+            vec![
+                "manifest.json",
+                "log.ndjson",
+                "report.json",
+                "repro.sh",
+                "input/deck.pptx"
+            ]
+        );
+        assert_eq!(read_member(&zip, "input/deck.pptx"), deck);
+    }
+
+    /// The headline proof this round adds: the bundle's own `report.json`
+    /// member is byte-for-byte the real `verify_document` output, not a
+    /// fabricated stand-in -- for two different real corpus fixtures (one
+    /// single-slide, one three-slide), so this isn't just an artifact of
+    /// one particular deck's report happening to be trivially short.
+    #[test]
+    fn build_verify_debug_bundle_report_json_is_byte_identical_to_verify_document_output() {
+        for fixture in ["ascii-text.pptx", "three-slides.pptx"] {
+            let deck = read_corpus(fixture);
+            let zip = build_verify_debug_bundle(&deck, "0.1.0", false)
+                .unwrap_or_else(|e| panic!("bundle assembles for {fixture}: {e}"));
+            let bundled_report =
+                String::from_utf8(read_member(&zip, "report.json")).expect("utf8 report.json");
+            let direct_report = verify_document(&deck)
+                .unwrap_or_else(|e| panic!("verify_document succeeds for {fixture}: {e:?}"))
+                .to_json_string();
+            assert_eq!(
+                bundled_report, direct_report,
+                "bundle's report.json must be byte-identical to a direct \
+                 verify_document(...).to_json_string() call for {fixture}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_verify_debug_bundle_omits_report_json_for_a_failed_verify() {
+        let deck = b"this is not a zip file at all, just text".to_vec();
+        let zip = build_verify_debug_bundle(&deck, "0.1.0", false)
+            .expect("bundle assembles even though the captured verify failed");
+        assert_eq!(
+            inventory_names(&zip),
+            vec!["manifest.json", "log.ndjson", "repro.sh"],
+            "a failed verify has no Report to write -- report.json must be \
+             genuinely absent, not present-but-empty"
+        );
+        let manifest_text = String::from_utf8(read_member(&zip, "manifest.json")).unwrap();
+        let manifest = parse_verify_manifest_json(&manifest_text).expect("parses");
+        assert_eq!(
+            manifest.outcome,
+            VerifyOutcome::Err {
+                kind: "E_NOT_OPC".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn build_verify_debug_bundle_log_ndjson_has_exactly_one_content_free_verify_line() {
+        let deck = read_corpus("ascii-text.pptx");
+        let zip = build_verify_debug_bundle(&deck, "0.1.0", false).expect("bundle assembles");
+        let log = String::from_utf8(read_member(&zip, "log.ndjson")).expect("utf8 log");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 1, "{log:?}");
+        assert!(lines[0].contains("\"op\":\"verify\""));
+        assert!(lines[0].contains("\"stage\":\"api.dispatch\""));
+        assert!(lines[0].contains("\"dur_us\":"));
+        assert!(lines[0].contains("\"code\":0"));
+    }
+
+    #[test]
+    fn round_trip_verify_bundle_with_bundled_input_reproduces_an_identical_report() {
+        let deck = read_corpus("three-slides.pptx");
+        let zip = build_verify_debug_bundle(&deck, "0.1.0", true).expect("bundle assembles");
+        let (manifest, outcome) =
+            reproduce_verify_debug_bundle(&zip, None, "0.1.0", false).expect("reproduces");
+        assert_eq!(outcome, VerifyReproOutcome::Identical);
+        assert!(matches!(manifest.outcome, VerifyOutcome::Ok { .. }));
+    }
+
+    #[test]
+    fn round_trip_verify_bundle_with_resupplied_input_reproduces_an_identical_report() {
+        let deck = read_corpus("ascii-text.pptx");
+        let zip = build_verify_debug_bundle(&deck, "0.1.0", false)
+            .expect("bundle assembles (no input bundled)");
+        assert!(!inventory_names(&zip).contains(&"input/deck.pptx".to_string()));
+        let (_, outcome) = reproduce_verify_debug_bundle(&zip, Some(&deck), "0.1.0", false)
+            .expect("reproduces given the re-supplied deck");
+        assert_eq!(outcome, VerifyReproOutcome::Identical);
+    }
+
+    #[test]
+    fn round_trip_verify_bundle_reproduces_an_identical_error_outcome_for_a_failing_verify() {
+        let deck = b"still not a zip file".to_vec();
+        let zip = build_verify_debug_bundle(&deck, "0.1.0", true).expect("bundle assembles");
+        let (_, outcome) =
+            reproduce_verify_debug_bundle(&zip, None, "0.1.0", false).expect("reproduces");
+        assert_eq!(outcome, VerifyReproOutcome::Identical);
+    }
+
+    #[test]
+    fn reproduce_verify_bundle_without_bundled_input_and_without_supplied_bytes_is_missing_input() {
+        let deck = read_corpus("ascii-text.pptx");
+        let zip = build_verify_debug_bundle(&deck, "0.1.0", false).expect("bundle assembles");
+        let err = reproduce_verify_debug_bundle(&zip, None, "0.1.0", false)
+            .expect_err("no input anywhere must fail");
+        assert!(matches!(err, ReproError::MissingInput), "{err:?}");
+    }
+
+    #[test]
+    fn reproduce_verify_bundle_with_the_wrong_supplied_deck_is_an_input_mismatch() {
+        let deck = read_corpus("ascii-text.pptx");
+        let wrong_deck = read_corpus("minimal.pptx");
+        let zip = build_verify_debug_bundle(&deck, "0.1.0", false).expect("bundle assembles");
+        let err = reproduce_verify_debug_bundle(&zip, Some(&wrong_deck), "0.1.0", false)
+            .expect_err("a different deck's bytes must not silently substitute");
+        assert!(matches!(err, ReproError::InputMismatch), "{err:?}");
+    }
+
+    #[test]
+    fn reproduce_verify_bundle_refuses_an_engine_version_mismatch_unless_forced() {
+        let deck = read_corpus("ascii-text.pptx");
+        let zip = build_verify_debug_bundle(&deck, "0.1.0", true).expect("bundle assembles");
+
+        let err = reproduce_verify_debug_bundle(&zip, None, "9.9.9", false)
+            .expect_err("a differing engine version must refuse without --force");
+        assert!(
+            matches!(
+                &err,
+                ReproError::EngineVersionMismatch { bundle, running }
+                    if bundle == "0.1.0" && running == "9.9.9"
+            ),
+            "{err:?}"
+        );
+
+        let (_, outcome) =
+            reproduce_verify_debug_bundle(&zip, None, "9.9.9", true).expect("forced reproduce");
+        assert_eq!(outcome, VerifyReproOutcome::Identical);
+    }
+
+    #[test]
+    fn reproduce_verify_bundle_detects_a_hand_forged_divergence_in_the_report_hash() {
+        // Proves the comparison itself discriminates: a manifest whose own
+        // recorded `report_sha256` is deliberately wrong, wrapped around a
+        // real input deck and a real (separately bundled) report.json,
+        // must come back `Diverged`, not `Identical`.
+        let deck = read_corpus("ascii-text.pptx");
+        let real_report = verify_document(&deck)
+            .expect("verify succeeds")
+            .to_json_string();
+        let input_sha256 = sha256_hex_owned(&deck);
+
+        let bogus_outcome = VerifyOutcome::Ok {
+            report_sha256: "f".repeat(64), // certainly not the real report's hash
+            errors: 0,
+            warnings: 0,
+            infos: 0,
+        };
+        let manifest = render_verify_manifest_json(
+            "tr_forgedxx",
+            "0.1.0",
+            "windows-x86_64",
+            &input_sha256,
+            false,
+            &bogus_outcome,
+        );
+        let members: Vec<RawMember> = vec![
+            compress_member(MANIFEST_MEMBER.as_bytes().to_vec(), manifest.as_bytes()),
+            compress_member(LOG_MEMBER.as_bytes().to_vec(), b""),
+            compress_member(REPORT_MEMBER.as_bytes().to_vec(), real_report.as_bytes()),
+            compress_member(REPRO_MEMBER.as_bytes().to_vec(), b""),
+        ];
+        let zip = write_zip(&members).expect("zip assembles");
+
+        let (manifest, outcome) = reproduce_verify_debug_bundle(&zip, Some(&deck), "0.1.0", false)
+            .expect("reproduces (the deck itself opens and verifies fine)");
+        assert_eq!(manifest.outcome, bogus_outcome);
+        match outcome {
+            VerifyReproOutcome::Diverged { recorded, actual } => {
+                assert_eq!(recorded, bogus_outcome);
+                assert_ne!(
+                    actual, bogus_outcome,
+                    "the real report hash must not match the forged one"
+                );
+                assert!(matches!(actual, VerifyOutcome::Ok { .. }));
+            }
+            VerifyReproOutcome::Identical => {
+                panic!("a forged report hash must not compare as identical")
+            }
+        }
+    }
+
+    #[test]
+    fn reproduce_verify_bundle_rejects_an_unsupported_bundle_version() {
+        let manifest = render_verify_manifest_json(
+            "tr_futurexx",
+            "0.1.0",
+            "windows-x86_64",
+            &"1".repeat(64),
+            false,
+            &VerifyOutcome::Ok {
+                report_sha256: "2".repeat(64),
+                errors: 0,
+                warnings: 0,
+                infos: 0,
+            },
+        )
+        .replace(
+            "\"bundle_version\":\"bundle-0.1\"",
+            "\"bundle_version\":\"bundle-9.9\"",
+        );
+        let members = vec![
+            compress_member(MANIFEST_MEMBER.as_bytes().to_vec(), manifest.as_bytes()),
+            compress_member(LOG_MEMBER.as_bytes().to_vec(), b""),
+            compress_member(REPRO_MEMBER.as_bytes().to_vec(), b""),
+        ];
+        let zip = write_zip(&members).expect("zip assembles");
+        let err = reproduce_verify_debug_bundle(&zip, Some(b"whatever"), "0.1.0", false)
+            .expect_err("an unrecognized bundle_version must be rejected");
+        assert!(
+            matches!(&err, ReproError::UnsupportedBundleVersion(v) if v == "bundle-9.9"),
+            "{err:?}"
+        );
+    }
+
+    // ---- reproduce_debug_bundle: op-dispatch ----
+
+    #[test]
+    fn reproduce_debug_bundle_dispatches_a_verify_bundle_to_the_verify_path() {
+        let deck = read_corpus("ascii-text.pptx");
+        let zip = build_verify_debug_bundle(&deck, "0.1.0", true).expect("bundle assembles");
+        let result =
+            reproduce_debug_bundle(&zip, None, "0.1.0", false).expect("dispatches and reproduces");
+        match result {
+            ReproResult::Verify(_, VerifyReproOutcome::Identical) => {}
+            other => panic!("expected ReproResult::Verify(.., Identical), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reproduce_debug_bundle_dispatches_a_render_bundle_to_the_render_path() {
+        // Regression guard: introducing generic dispatch must not change
+        // how an existing render-op bundle reproduces.
+        let deck = read_corpus("ascii-text.pptx");
+        let zip = build_render_debug_bundle(&deck, &RenderBundleOptions::default(), "0.1.0", true)
+            .expect("bundle assembles");
+        let result =
+            reproduce_debug_bundle(&zip, None, "0.1.0", false).expect("dispatches and reproduces");
+        match result {
+            ReproResult::Render(_, ReproOutcome::Identical) => {}
+            other => panic!("expected ReproResult::Render(.., Identical), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reproduce_debug_bundle_rejects_an_unrecognized_op() {
+        let manifest = render_verify_manifest_json(
+            "tr_weirdop1",
+            "0.1.0",
+            "windows-x86_64",
+            &"3".repeat(64),
+            false,
+            &VerifyOutcome::Ok {
+                report_sha256: "4".repeat(64),
+                errors: 0,
+                warnings: 0,
+                infos: 0,
+            },
+        )
+        .replace("\"op\":\"verify\"", "\"op\":\"timeline\"");
+        let members = vec![
+            compress_member(MANIFEST_MEMBER.as_bytes().to_vec(), manifest.as_bytes()),
+            compress_member(LOG_MEMBER.as_bytes().to_vec(), b""),
+            compress_member(REPRO_MEMBER.as_bytes().to_vec(), b""),
+        ];
+        let zip = write_zip(&members).expect("zip assembles");
+        let err = reproduce_debug_bundle(&zip, Some(b"whatever"), "0.1.0", false)
+            .expect_err("an unrecognized op must be rejected, not silently mis-dispatched");
+        assert!(
+            matches!(&err, ReproError::UnsupportedOp(op) if op == "timeline"),
+            "{err:?}"
+        );
     }
 }

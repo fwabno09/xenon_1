@@ -149,6 +149,22 @@
 //! (rather than the opaque `std::process::ExitCode`, which stable Rust
 //! provides no accessor to read back) so the wrapping `run_render` can log
 //! the real outcome code before converting to `ExitCode` at the very end.
+//!
+//! **SPEC-19 OBS-REQ-7 `report.json` (new, round 3)**: `xenon debug-bundle
+//! FILE --op verify -o OUT.zip` captures `xenon_core::verify::
+//! verify_document` (a real `.pptx` -> [`xenon_verify::report::Report`]
+//! run) instead of a render, writing the bundle's `report.json` member --
+//! see `xenon_core::bundle`'s own module doc comment for the exact bundle
+//! shape this produces and does not yet produce (`stage_trace.json`
+//! remains absent, same as before). `--op` defaults to `render` (every
+//! existing invocation that never passes it keeps behaving exactly as
+//! before this flag existed); `--slide`/`--scale`/`--format` are rejected
+//! together with `--op verify` rather than silently ignored, since
+//! `verify_document` has no such options to apply them to. `xenon repro`
+//! itself needs no `--op` flag at all -- it reads the bundle's own
+//! recorded `manifest.json` `"op"` field
+//! ([`xenon_core::bundle::reproduce_debug_bundle`]) and reproduces
+//! whichever operation the bundle actually captured.
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -158,7 +174,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use xenon_core::bundle::{
-    build_render_debug_bundle, reproduce_render_debug_bundle, RenderBundleOptions, ReproOutcome,
+    build_render_debug_bundle, build_verify_debug_bundle, reproduce_debug_bundle,
+    RenderBundleOptions, ReproOutcome, ReproResult, VerifyReproOutcome,
 };
 use xenon_core::inspect::inspect_view;
 use xenon_core::obs::{self, Level, TraceId};
@@ -172,7 +189,7 @@ usage:
     xenon render FILE --all [--fail-fast] [--scale S] [--format png|jpeg|pdf] -o OUTDIR|OUT.pdf
     xenon open FILE [--json]
     xenon inspect FILE [--json]
-    xenon debug-bundle FILE [--slide N] [--scale S] [--format F] [--include-input] -o OUT.zip
+    xenon debug-bundle FILE [--op render|verify] [--slide N] [--scale S] [--format F] [--include-input] -o OUT.zip
     xenon repro BUNDLE.zip [--input FILE] [--force]
     xenon version
 
@@ -198,6 +215,13 @@ usage:
                    --format pdf, created if missing); required
     --json         (open/inspect only) print the summary/model-view as one
                    JSON object on stdout instead of human-readable lines
+    --op OP        (debug-bundle only) which operation to capture, 'render'
+                   (default) or 'verify' -- 'verify' runs
+                   xenon_core::verify::verify_document instead of a render
+                   and writes report.json into the bundle (SPEC-19
+                   OBS-REQ-7); --slide/--scale/--format are rejected
+                   together with '--op verify' (verify_document has no
+                   such options)
     --include-input (debug-bundle only) bundle the input deck itself under
                    input/deck.pptx; ABSENT by default (SPEC-19 OBS-REQ-7 --
                    privacy-safe reproducible bug reports)
@@ -207,10 +231,12 @@ usage:
     --force        (repro only) proceed despite an engine-version mismatch
                    between the bundle and this binary (SPEC-19 Edge cases)
 
-`debug-bundle`/`repro` cover only the `render` operation so far (SPEC-19
-OBS-REQ-7/8's own `report.json`/`stage_trace.json` bundle members do not
-exist yet -- this workspace has no `verify`/render-trace producer for
-either one, see crates/xenon-core/src/bundle.rs's own doc comment).
+`debug-bundle --op verify` covers SPEC-19 OBS-REQ-7's `report.json` member
+(a real xenon_core::verify::verify_document run); `stage_trace.json` still
+does not exist in any bundle (this workspace has no OBS-REQ-6 render-trace
+producer yet, see crates/xenon-core/src/bundle.rs's own doc comment).
+`xenon repro` reproduces either op automatically from the bundle's own
+recorded manifest.json 'op' field -- no --op flag needed on repro itself.
 
 Only `render` (single-slide or --all batch), `open`, `inspect`,
 `debug-bundle`, `repro`, and `version` exist so far -- see
@@ -847,6 +873,7 @@ fn run_render_all_pdf(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
 
 struct DebugBundleArgs {
     file: String,
+    op: String,
     slide: Option<u32>,
     scale: Option<String>,
     format: Option<String>,
@@ -855,9 +882,12 @@ struct DebugBundleArgs {
 }
 
 /// Hand-rolled flag parsing, same posture as [`parse_render_args`]'s own
-/// doc comment.
+/// doc comment. `--op` defaults to `"render"` (SPEC-19 round 2's original,
+/// only op) -- every existing call site that never passes `--op` parses
+/// identically to before this flag existed.
 fn parse_debug_bundle_args(args: &[String]) -> Result<DebugBundleArgs, String> {
     let mut file: Option<String> = None;
+    let mut op: Option<String> = None;
     let mut slide: Option<u32> = None;
     let mut scale: Option<String> = None;
     let mut format: Option<String> = None;
@@ -867,6 +897,13 @@ fn parse_debug_bundle_args(args: &[String]) -> Result<DebugBundleArgs, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--op" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--op requires a value".to_string())?;
+                op = Some(v.clone());
+            }
             "--slide" => {
                 i += 1;
                 let v = args
@@ -916,8 +953,19 @@ fn parse_debug_bundle_args(args: &[String]) -> Result<DebugBundleArgs, String> {
 
     let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
     let out = out.ok_or_else(|| "missing required -o/--out OUT.zip".to_string())?;
+    let op = op.unwrap_or_else(|| "render".to_string());
+    if op != "render" && op != "verify" {
+        return Err(format!("--op value {op:?} is not \"render\" or \"verify\""));
+    }
+    if op == "verify" && (slide.is_some() || scale.is_some() || format.is_some()) {
+        return Err(
+            "--slide/--scale/--format are not valid with --op verify (verify_document takes no such options)"
+                .to_string(),
+        );
+    }
     Ok(DebugBundleArgs {
         file,
+        op,
         slide,
         scale,
         format,
@@ -926,12 +974,13 @@ fn parse_debug_bundle_args(args: &[String]) -> Result<DebugBundleArgs, String> {
     })
 }
 
-/// `xenon debug-bundle FILE ... -o OUT.zip` (SPEC-19 OBS-REQ-7). Builds a
-/// bundle for one `render`-shaped invocation and writes it to `-o` --
-/// succeeds (exit 0) whether the *captured* render itself succeeded or
-/// failed, since a bundle documenting a failure is the whole point
-/// (DET-REQ-4). See `xenon_core::bundle`'s own module doc comment for
-/// exactly what this bundle format does and does not contain yet.
+/// `xenon debug-bundle FILE [--op render|verify] ... -o OUT.zip` (SPEC-19
+/// OBS-REQ-7). Builds a bundle for one `render`- or `verify`-shaped
+/// invocation (`--op`, default `render`) and writes it to `-o` -- succeeds
+/// (exit 0) whether the *captured* operation itself succeeded or failed,
+/// since a bundle documenting a failure is the whole point (DET-REQ-4).
+/// See `xenon_core::bundle`'s own module doc comment for exactly what this
+/// bundle format does and does not contain yet.
 fn run_debug_bundle(args: &[String]) -> ExitCode {
     let parsed = match parse_debug_bundle_args(args) {
         Ok(p) => p,
@@ -949,17 +998,22 @@ fn run_debug_bundle(args: &[String]) -> ExitCode {
         }
     };
 
-    let options = RenderBundleOptions {
-        slide: parsed.slide,
-        scale: parsed.scale.clone(),
-        format: parsed.format.clone(),
+    let build_result = if parsed.op == "verify" {
+        build_verify_debug_bundle(&bytes, env!("CARGO_PKG_VERSION"), parsed.include_input)
+    } else {
+        let options = RenderBundleOptions {
+            slide: parsed.slide,
+            scale: parsed.scale.clone(),
+            format: parsed.format.clone(),
+        };
+        build_render_debug_bundle(
+            &bytes,
+            &options,
+            env!("CARGO_PKG_VERSION"),
+            parsed.include_input,
+        )
     };
-    let bundle_bytes = match build_render_debug_bundle(
-        &bytes,
-        &options,
-        env!("CARGO_PKG_VERSION"),
-        parsed.include_input,
-    ) {
+    let bundle_bytes = match build_result {
         Ok(b) => b,
         Err(e) => {
             eprintln!("xenon debug-bundle: failed to assemble bundle: {e}");
@@ -1064,22 +1118,36 @@ fn run_repro(args: &[String]) -> ExitCode {
         None => None,
     };
 
-    match reproduce_render_debug_bundle(
+    match reproduce_debug_bundle(
         &bundle_bytes,
         supplied.as_deref(),
         env!("CARGO_PKG_VERSION"),
         parsed.force,
     ) {
-        Ok((manifest, ReproOutcome::Identical)) => {
+        Ok(ReproResult::Render(manifest, ReproOutcome::Identical)) => {
             println!(
                 "reproduced {}: identical outcome (trace {})",
                 parsed.bundle, manifest.trace
             );
             ExitCode::SUCCESS
         }
-        Ok((manifest, ReproOutcome::Diverged { recorded, actual })) => {
+        Ok(ReproResult::Render(manifest, ReproOutcome::Diverged { recorded, actual })) => {
             eprintln!(
                 "xenon repro: {} diverged from its recorded outcome (trace {})\n  recorded: {recorded:?}\n  actual:   {actual:?}",
+                parsed.bundle, manifest.trace
+            );
+            ExitCode::from(1)
+        }
+        Ok(ReproResult::Verify(manifest, VerifyReproOutcome::Identical)) => {
+            println!(
+                "reproduced {}: identical report (trace {})",
+                parsed.bundle, manifest.trace
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(ReproResult::Verify(manifest, VerifyReproOutcome::Diverged { recorded, actual })) => {
+            eprintln!(
+                "xenon repro: {} diverged from its recorded report (trace {})\n  recorded: {recorded:?}\n  actual:   {actual:?}",
                 parsed.bundle, manifest.trace
             );
             ExitCode::from(1)
