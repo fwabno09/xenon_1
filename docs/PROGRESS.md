@@ -4,6 +4,24 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-second run**: continuation of the same PowerPoint-fidelity
+  thread — `a:pPr/a:spcBef`/`a:spcAft` (paragraph-to-paragraph vertical
+  gaps) implemented (`resolve_slide_paragraph_spacing`/`spacing_to_emu`
+  in `text.rs`, folded into `build_glyph_runs`'s existing
+  `line_top_offset_emu` mechanism via a `para_gaps` two-pointer walk —
+  no new cross-crate field needed). These had been lifted since the P0
+  lift but never read; on `Test_Examples/pptx/poi_pptx2svg.pptx` slide1
+  (a real multi-paragraph fixture) this was the single largest
+  remaining error — paragraphs packed directly against each other,
+  visibly overlapping by the third paragraph. Verified against the same
+  real PowerPoint PNG export this thread has used throughout: the
+  overlap is gone and paragraph gaps now visually match. Commit
+  `2b08b6d`. Three more gaps this same slide exposed (shape fill/border
+  color, background image fill, `a:lnSpc` within-paragraph spacing)
+  dispatched to three parallel background agents at the user's own
+  explicit request — see their own commits, whenever they land, for the
+  full account; not pre-narrated here since they hadn't finished as of
+  this entry.
 - **Hundred-first run**: the PowerPoint-fidelity push continued (same
   user thread as runs 99/100) — four landed commits driving the
   whole-slide pixel difference against a real, COM-automated PowerPoint
