@@ -4,6 +4,37 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundredth run**: another out-of-band fix, same user bug-report thread
+  as the ninety-ninth run's own border fix — the reported font-size/
+  font-family mismatch between Xenon's own render and real PowerPoint.
+  `xenon-core::text::DEFAULT_SZ_CENTIPT` (flat 1800/18pt) was applied to
+  *every* unstyled run including title placeholders; real PowerPoint's
+  own built-in default for an unstyled title/`ctrTitle` placeholder is
+  44pt. Added `TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT` (4400) gated by a
+  new `is_title_placeholder` check, threaded through
+  `resolve_shape_text_runs`/`resolve_paragraph_text_runs`; every other
+  placeholder type and every non-placeholder shape is unaffected.
+  Documented as a spec-text-vs-observed-PowerPoint divergence, same
+  category as the Known-gaps flags below. **New capability discovered
+  and used this run**: real Microsoft PowerPoint (16.0) is installed on
+  this machine and COM-automatable from PowerShell
+  (`New-Object -ComObject PowerPoint.Application`) — used to export a
+  genuine PowerPoint-rendered PNG of the exact saved `My_presentation.
+  pptx` for the first true pixel-level ground-truth comparison this
+  project has had (previously only spec text and general knowledge).
+  Measured title ink height 49px (PowerPoint) vs 51px (Xenon, same
+  1280x720 scale) — confirms the fix quantitatively, not just visually;
+  the remaining ~2px and the visible weight difference is Carlito vs.
+  PowerPoint's own Calibri Light, a separate, disclosed, much larger gap
+  (`crates/xenon-core/src/fonts.rs`'s `FontSet` resolution system exists
+  but is explicitly not wired into any real rendering call site yet).
+  Also fixed one real-world-fixture test
+  (`real_world_poi_pptx2svg_slide1_normautofit_fontscale_...`) that was
+  unknowingly asserting the same flat-18pt bug on its own fixture's real
+  `<p:ph type="title"/>` shape. Commit `a4ca1ce`. Full workspace test
+  suite green throughout (the pre-existing, unrelated reorder_slides
+  failure the ninety-ninth run's own entry already documented is the
+  only exception, still someone else's in-flight work, not touched).
 - **Ninety-ninth run**: out-of-band fix (direct user bug report, not the
   editing-operations loop) — `xenon-raster::render::render_scene_png_core`
   no longer paints a hardcoded `Rgba8::BLACK` hairline stroke on a shape
@@ -5073,6 +5104,112 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-10 hundredth run — title-placeholder
+## font-size fix, out-of-band, same user bug-report thread as ninety-
+## ninth run)
+- **Continuation of the same real bug report** the ninety-ninth run's
+  border fix addressed: after that fix landed, the user reported the
+  title text still rendered visibly smaller and in a different font than
+  real PowerPoint, and the author text box slightly larger. Investigated
+  by reading `crates/xenon-core/src/text.rs`'s own `DEFAULT_SZ_CENTIPT`
+  doc comment (already honestly disclosed: "does not walk the real
+  paragraph/list-style/placeholder chain"), then `specs/spec04.tex`'s
+  LR-A1 algorithm (5-step property resolution chain: direct, style-ref,
+  placeholder chain, ObjectDefaults, engine default) and
+  `appendix/appG.tex`'s own engine-default table (flat 1800 centipoints
+  for "Font size", citing ECMA-376, no placeholder-type carve-out) to
+  determine precisely which part of the chain was missing versus which
+  part was a genuine, separate spec-vs-observed divergence.
+- **Root cause confirmed against the real fixture, not assumed**:
+  `corpus/00_smoke/one-title.pptx`'s own `slideMaster1.xml` has no
+  `p:txStyles` element at all (no `p:titleStyle`, checked directly) — so
+  even a full LR-A1 chain walk would find nothing for this fixture's
+  title run, landing on step 5's engine default regardless. Real
+  PowerPoint still renders that title at 44pt (its own well-known
+  built-in default for an unstyled title placeholder), confirmed two
+  ways: `specs/spec01.tex`'s own worked example ("provenance for a title
+  run's 44pt when nothing closer supplies sz reads
+  master.titleStyle.lvl1", `sz="4400"`), and — new this run — a genuine
+  PowerPoint PNG export of the actual saved file (see below).
+- **Fix**: `crates/xenon-core/src/text.rs` gains
+  `TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT` (4400) and `is_title_placeholder`
+  (LR-A1's own title/`ctrTitle` type-equivalence class,
+  `spec04.tex`'s "Edge cases" row 3), threaded through
+  `resolve_shape_text_runs` (computes the caller's own terminal default
+  once per shape) and `resolve_paragraph_text_runs` (now 8 args,
+  `#[allow(clippy::too_many_arguments)]` added, matching this codebase's
+  own existing precedent on `xenon-raster::render::render_scene_png_core`
+  for the same lint). A run's own explicit `a:rPr@sz` still always wins
+  regardless — this only changes the *terminal fallback* when nothing at
+  all resolves a size, same scope limit `DEFAULT_SZ_CENTIPT` already had.
+  Documented plainly as a spec-text-vs-observed-PowerPoint divergence on
+  the new constant's own doc comment, same category and posture
+  `docs/PROGRESS.md`'s own Known-gaps flags (h)/(j)/(k)/(l)/(m) already
+  establish and `appendix/appG.tex`'s own "Observed PowerPoint note
+  (capture-linked; D19 register)" table names for other properties
+  (slide-size default, bullet-size floor) — code follows the observed
+  value until a registry-disciplined spec edit blesses or overrides it.
+- **New capability found and used: real PowerPoint is COM-automatable on
+  this machine.** `Microsoft Office\root\Office16\POWERPNT.EXE` is
+  installed; `New-Object -ComObject PowerPoint.Application` from
+  PowerShell opens it headlessly-enough to call
+  `Presentations.Open(path, ReadOnly:=true, Untitled:=true,
+  WithWindow:=false)` and `Slide.Export(path, "PNG", width, height)`,
+  then `.Close()`/`.Quit()` cleanly (verified via `Get-Process POWERPNT`
+  finding nothing afterward — no zombie process left running). This is
+  the first genuine PowerPoint-rendered ground truth this project has
+  had access to, as opposed to spec text and general knowledge — used to
+  export the exact saved `My_presentation.pptx` (title "My presentation"
+  via `set_run_text_and_reserialize`, author "Filip Wabno" via
+  `add_shape_and_reserialize`, both from earlier in this session) at
+  1280x720 (matching `one-title.pptx`'s own real `12192000x6858000` EMU
+  slide size at scale 1.0 exactly, for a pixel-identical-scale
+  comparison against Xenon's own `render_slide_png_with_theme` output).
+- **Verified quantitatively against that real export, not just
+  eyeballed**: a small Python/Pillow script measured the vertical extent
+  of sub-threshold (`<200`) luminance pixels in each render's title and
+  author regions. Title ink band: PowerPoint y=[63,111] (49px tall),
+  Xenon y=[66,116] (51px tall) — a 2px/~4% difference, consistent with
+  Carlito's own metrics differing slightly from PowerPoint's real
+  Calibri Light (a distinctly lighter weight, visibly different in both
+  exported PNGs — Xenon has no "Light" weight of anything bundled), not
+  a residual size error. Author ink band: PowerPoint 20px, Xenon 21px —
+  already this close *before* this run's fix, since the author shape is
+  a plain (non-placeholder) text box and was never affected by the
+  title-specific default this run adds.
+- **Also fixed**: `crates/xenon-core/tests/render_e2e.rs`'s
+  `real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_
+  content_placeholder_not_the_title` asserted its own real-world
+  fixture's (`Test_Examples/pptx/poi_pptx2svg.pptx`) "Title 3" shape
+  resolves at the flat `DEFAULT_SZ_CENTIPT` — hand-verified against the
+  raw XML that this shape is genuinely `<p:ph type="title"/>` with no own
+  `a:rPr@sz`, so it was unknowingly asserting the same bug this run
+  fixes; updated to assert `TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT` instead,
+  with a comment explaining why.
+- **Font FAMILY is a separate, much larger, explicitly out-of-scope gap,
+  disclosed rather than papered over**: `crates/xenon-core/src/fonts.rs`'s
+  own module doc comment already states plainly that its `FontSet`
+  resolution system (LR-REQ-24..30 — embedded/bundled/host precedence,
+  fsType gating, ordered fingerprinting, three of LR-REQ-28's six
+  resolution steps) is built but "still not wired into rendering... every
+  shape's text still renders in Carlito regardless of what the source
+  .pptx actually names." Even a complete wire-up would not reach
+  PowerPoint's real Calibri Light for a title specifically — this engine
+  bundles four Croscore families (Carlito/Tinos/Cousine/Caladea) at one
+  weight axis each (Regular/Bold/Italic/BoldItalic), no "Light" weight of
+  any family. Not attempted this run.
+- **Verification**: full `cargo build --workspace` clean; full
+  `cargo test --workspace --no-fail-fast` green (the one pre-existing,
+  independently-confirmed-unrelated `edit_reorder_slides_e2e` failure the
+  ninety-ninth run's own entry already documents is the only exception);
+  `cargo clippy -p xenon-core --all-targets` clean on this run's own
+  files; `cargo fmt --check` clean on this run's own two files
+  specifically. Red-then-green proven for the two new title-default
+  tests via temporary sabotage-then-revert (not `git stash`, matching
+  this run's own file-scoped edit). Committed as `a4ca1ce`, two files
+  (`crates/xenon-core/src/text.rs`, `crates/xenon-core/tests/
+  render_e2e.rs`), staged by explicit filename.
 
 ## Done (this iteration, 2026-08-10 ninety-ninth run — renderer default-
 ## border fix, out-of-band direct user request, not the editing-operations
