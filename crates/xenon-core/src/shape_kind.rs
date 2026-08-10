@@ -206,6 +206,100 @@ fn collect_ole_objects(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
     }
 }
 
+/// Local element name PowerPoint uses to mark a `p:pic` as a video
+/// (ECMA-376's `EG_Media` choice group inside `CT_ApplicationNonVisualDrawingProps`
+/// / `p:nvPicPr/p:nvPr`): `a:videoFile`, carrying the video relationship
+/// id on its own `r:link`. Confirmed against a real captured fixture this
+/// round (`Test_Examples/pptx/poi_EmbeddedVideo.pptx`'s own
+/// `ppt/slides/slide1.xml`: `<p:nvPr><a:videoFile r:link="rId2"/>…`) —
+/// namespaced `a:` (drawingml), *not* `p:` like its `p:nvPr`/`p:ph`
+/// siblings, a detail easy to get wrong by guessing rather than checking a
+/// real file.
+const VIDEO_FILE_LOCAL_NAME: &[u8] = b"videoFile";
+
+/// Every [`ShapeNode::Picture`] id in `tree` (descending into groups)
+/// whose own `p:nvPicPr` bag entry carries a nested [`VIDEO_FILE_LOCAL_NAME`]
+/// marker — SPEC-17's "Video" asset-class row / the v1.9 "Video/audio"
+/// per-format-policy subsection ("the stored `p:videoFile`/`p:audioFile`
+/// relationship... are preserved; v0.1 renders the placeholder glyph +
+/// bounds (never the posterFrame pixels -- that would require decode)").
+/// Before this function existed, a video-bearing `p:pic` was resolved and
+/// painted exactly like any other picture: its `p:blipFill`'s poster-frame
+/// blip (a real, often-decodable PNG/JPEG) went through the ordinary
+/// image-decode dispatch, so a video was **indistinguishable from an
+/// ordinary picture** in the rendered output (`docs/Gaps.tex`'s own SPEC-17
+/// finding) — this is the recognition half that lets the raster layer
+/// route these shapes to a dedicated placeholder instead.
+///
+/// Detected purely by scanning the already-captured `p:nvPicPr` bag
+/// entry's raw bytes for a nested element with this local name (never
+/// re-parsing the part's XML, same posture [`prst_geom_kind`]'s own doc
+/// comment already establishes for this module) — `a:videoFile`'s own
+/// `r:link` target is never resolved or fetched here (MEDIA-REQ-6:
+/// external media links are never fetched; this function only needs the
+/// marker's *presence*, not its value, to decide which placeholder a
+/// picture routes to).
+///
+/// A picture with no `p:nvPicPr` bag entry at all, or one whose bytes
+/// don't contain the marker, is never returned here — keeps today's
+/// pre-existing "resolve+paint the poster image like any other picture"
+/// behavior completely unchanged for every non-video `p:pic`.
+#[must_use]
+pub fn slide_video_object_ids(tree: &ShapeTree) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    collect_video_objects(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_video_objects(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
+    for node in nodes {
+        match node {
+            ShapeNode::Picture(p) => {
+                if picture_is_video(&p.unknown) {
+                    out.push(p.id);
+                }
+            }
+            ShapeNode::Group(g) => collect_video_objects(&g.children, out),
+            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+/// `true` iff one of `unknown`'s bag entries is itself a whole `p:nvPicPr`
+/// subtree (the only place [`build_pic`](xenon_model::lift) ever puts it —
+/// `p:pic`'s only *typed* child is `p:spPr`, so `p:nvPicPr` always lands in
+/// the bag verbatim, full subtree included) and that entry's bytes contain
+/// a nested [`VIDEO_FILE_LOCAL_NAME`] element anywhere within.
+fn picture_is_video(unknown: &UnknownBag) -> bool {
+    unknown
+        .entries()
+        .iter()
+        .filter(|e| element_local_name(&e.bytes) == Some(b"nvPicPr".as_slice()))
+        .any(|e| contains_nested_element(&e.bytes, VIDEO_FILE_LOCAL_NAME))
+}
+
+/// Scan `blob` (an already-materialized, already-bounded single bag
+/// entry's own bytes — never a whole part's XML, and never a second,
+/// unbounded re-parse of the source document) for any nested `<…>` open
+/// tag whose local (prefix-stripped) name equals `local_name`, at any
+/// depth. A plain linear byte scan for `<` starts, re-using
+/// [`element_local_name`]'s own start-of-tag parsing at each candidate
+/// offset; a closing tag (`</…>`) never matches (`element_local_name`
+/// returns `Some(b"")` for one, which cannot equal a non-empty
+/// `local_name`), so this can only ever find real open/self-closing
+/// element tags, never a coincidental substring inside an attribute value
+/// (XML forbids a literal, unescaped `<` inside one).
+fn contains_nested_element(blob: &[u8], local_name: &[u8]) -> bool {
+    let mut i = 0;
+    while i < blob.len() {
+        if blob[i] == b'<' && element_local_name(&blob[i..]) == Some(local_name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The local (prefix-stripped) element name of one `<tag …>`-starting
 /// byte span, or `None` if `bytes` does not start with a `<` tag open.
 /// Same helper as `crate::theme`'s (kept separate rather than shared —
@@ -241,7 +335,7 @@ fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use xenon_model::tree::{ChildRef, Shape, SpPr};
+    use xenon_model::tree::{ChildRef, Picture, Shape, SpPr};
     use xenon_xml::emit::Anchor;
 
     fn at() -> ChildRef {
@@ -570,5 +664,143 @@ mod tests {
                 "{id:?} is classified OLE but missing from slide_unpaintable_ids"
             );
         }
+    }
+
+    /// A `p:pic` node whose `unknown` bag carries exactly one entry: a
+    /// whole `<p:nvPicPr>…</p:nvPicPr>` subtree with `nv_pr_inner` spliced
+    /// into its `<p:nvPr>` -- the same "bag entry is the full captured
+    /// child, nested content included verbatim" shape `build_pic`'s own
+    /// real lift produces (`capture_children`'s own doc comment).
+    fn picture_node(id_key: &str, nv_pr_inner: &[u8]) -> ShapeNode {
+        let mut nv_pic_pr = Vec::new();
+        nv_pic_pr.extend_from_slice(br#"<p:cNvPr id="2" name="p"/><p:cNvPicPr/><p:nvPr>"#);
+        nv_pic_pr.extend_from_slice(nv_pr_inner);
+        nv_pic_pr.extend_from_slice(b"</p:nvPr>");
+        let mut wrapped = Vec::new();
+        wrapped.extend_from_slice(b"<p:nvPicPr>");
+        wrapped.extend_from_slice(&nv_pic_pr);
+        wrapped.extend_from_slice(b"</p:nvPicPr>");
+        let mut bag = UnknownBag::new();
+        bag.push(Anchor::AtStart, wrapped);
+        ShapeNode::Picture(Picture {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 2,
+            name: String::new(),
+            ph: None,
+            image_rel: None,
+            image_link: None,
+            sp_pr: None,
+            unknown_attrs: vec![],
+            unknown: bag,
+            at: at(),
+        })
+    }
+
+    /// STRUCTURE, not just presence: a plain picture, a real video marker,
+    /// an audio marker (must NOT be classified video), a video marker
+    /// nested inside a group (proves group descent actually reaches this
+    /// classification), and a near-miss local name (`videoFileFoo`, must
+    /// NOT match) -- interleaved so an implementation that matched too
+    /// broadly (e.g. any `nvPicPr` at all, or a plain substring search
+    /// unaware of tag boundaries) would fail here.
+    #[test]
+    fn slide_video_object_ids_recognizes_only_the_a_video_file_marker_including_nested_in_groups() {
+        let plain = br#"<a:hlinkClick r:id=""/>"#;
+        let video = br#"<a:videoFile r:link="rId2"/>"#;
+        let audio = br#"<a:audioFile r:link="rId5"/>"#;
+        let near_miss = br#"<a:videoFileFoo r:link="rId6"/>"#;
+        let tree = ShapeTree {
+            shapes: vec![
+                picture_node("a#1", plain),
+                picture_node("a#2", video),
+                picture_node("a#3", audio),
+                group_node("a#4", vec![picture_node("a#5", video)]),
+                picture_node("a#6", near_miss),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let mut ids = slide_video_object_ids(&tree);
+        ids.sort();
+        let mut expected = vec![ObjectId::from_key("a#2"), ObjectId::from_key("a#5")];
+        expected.sort();
+        assert_eq!(
+            ids, expected,
+            "only the two genuine a:videoFile-bearing pictures (one \
+             top-level, one nested in a group) may be classified as video \
+             -- the plain picture, the audio marker, and the near-miss \
+             local name must all be excluded"
+        );
+    }
+
+    #[test]
+    fn slide_video_object_ids_empty_for_a_picture_with_no_nv_pic_pr_bag_entry() {
+        let tree = ShapeTree {
+            shapes: vec![ShapeNode::Picture(Picture {
+                id: ObjectId::from_key("a#1"),
+                cnvpr_id: 1,
+                name: String::new(),
+                ph: None,
+                image_rel: None,
+                image_link: None,
+                sp_pr: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            })],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert_eq!(
+            slide_video_object_ids(&tree),
+            Vec::new(),
+            "an empty bag (no nvPicPr entry at all) must never panic and \
+             must never be classified as video"
+        );
+    }
+
+    /// Scope-boundary check: a `videoFile`-named marker living in some
+    /// *other* bag entry (not the `nvPicPr` one) must not trigger a false
+    /// positive -- proves this function specifically targets the mined
+    /// `nvPicPr` entry, not "any bag entry contains this substring
+    /// anywhere."
+    #[test]
+    fn slide_video_object_ids_ignores_a_marker_outside_the_nv_pic_pr_entry() {
+        let mut bag = UnknownBag::new();
+        bag.push(
+            Anchor::AtStart,
+            br#"<p:nvPicPr><p:cNvPr id="2" name="p"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>"#.to_vec(),
+        );
+        // A second, unrelated bag entry that happens to mention the exact
+        // marker text -- must never be scanned by this function at all.
+        bag.push(
+            Anchor::AtEnd,
+            br#"<p:extLst><a:videoFile r:link="rId9"/></p:extLst>"#.to_vec(),
+        );
+        let tree = ShapeTree {
+            shapes: vec![ShapeNode::Picture(Picture {
+                id: ObjectId::from_key("a#1"),
+                cnvpr_id: 1,
+                name: String::new(),
+                ph: None,
+                image_rel: None,
+                image_link: None,
+                sp_pr: None,
+                unknown_attrs: vec![],
+                unknown: bag,
+                at: at(),
+            })],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert_eq!(
+            slide_video_object_ids(&tree),
+            Vec::new(),
+            "a videoFile marker outside the nvPicPr bag entry must not be \
+             classified as video"
+        );
     }
 }

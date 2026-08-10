@@ -19,9 +19,9 @@ use xenon_model::tree::AlignKind;
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{GlyphRunPaint, GradientStop, LinearGradient, Rgba8, StrokeStyle};
 use xenon_raster::render::{
-    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders,
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders,
     render_scene_png,
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders,
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders,
 };
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
@@ -31,7 +31,9 @@ use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 use crate::fonts::{resolve_face, FontFamily, CARLITO_REGULAR};
 use crate::image::resolve_slide_images;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
-use crate::shape_kind::{slide_ole_object_ids, slide_path_kinds, slide_unpaintable_ids};
+use crate::shape_kind::{
+    slide_ole_object_ids, slide_path_kinds, slide_unpaintable_ids, slide_video_object_ids,
+};
 use crate::text::{
     resolve_slide_paragraph_aligns, resolve_slide_run_styles, resolve_slide_text_runs,
     ResolvedParagraphAlign, ResolvedRunStyle, ResolvedTextRun,
@@ -437,6 +439,22 @@ pub struct SlideSceneWithFills {
     /// is; those keep today's pre-existing "resolved geometry, never
     /// painted" behavior, unchanged by this field's addition.
     pub ole_objects: Vec<ObjectId>,
+    /// Every [`ShapeNode::Picture`](xenon_model::tree::ShapeNode::Picture)
+    /// id on this slide whose own `p:nvPicPr/p:nvPr` carries a nested
+    /// `a:videoFile` marker ([`crate::shape_kind::slide_video_object_ids`])
+    /// — SPEC-17's own "Video" asset-class row / the v1.9 "Video/audio"
+    /// per-format-policy subsection ("v0.1 renders the placeholder glyph +
+    /// bounds (never the posterFrame pixels -- that would require
+    /// decode)"). Unlike [`Self::ole_objects`], these ids need no scene-
+    /// filtering step at all: a video-classified `p:pic` has a real
+    /// `p:spPr` (unlike a `GraphicFrame`), so it was never dropped from
+    /// `scene` by [`Self::unpaintable`] filtering in the first place --
+    /// [`resolve_slide_render_inputs`] passes this list straight through
+    /// to `xenon_raster`'s own dedicated video-placeholder paint step,
+    /// which overrides only that shape's own image-decode dispatch
+    /// (`xenon_raster::render::paint_scene`'s own doc comment), leaving
+    /// its fill/stroke/geometry resolution otherwise unchanged.
+    pub video_objects: Vec<ObjectId>,
     /// Every shape's own resolved every-**run** text/size/color
     /// ([`crate::text::resolve_slide_text_runs`], SPEC-04 LR-A3's
     /// shaping step, SPEC-16 FONT-REQ-1's bundled Carlito font) — **one
@@ -700,6 +718,7 @@ pub fn resolve_slide_scene_with_theme(
 
     let unpaintable = slide_unpaintable_ids(&lifted.tree);
     let ole_objects = slide_ole_object_ids(&lifted.tree);
+    let video_objects = slide_video_object_ids(&lifted.tree);
 
     // Reuses the same already-computed total-with-defaults `clr_map`/
     // `scheme` as `background` above -- an empty ClrMap/ColorScheme
@@ -722,6 +741,7 @@ pub fn resolve_slide_scene_with_theme(
         gradients,
         unpaintable,
         ole_objects,
+        video_objects,
         text_runs,
         images,
         run_styles,
@@ -774,7 +794,7 @@ pub fn render_slide_png_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
@@ -788,6 +808,7 @@ pub fn render_slide_png_with_theme(
         CARLITO_REGULAR,
         &inputs.images,
         &inputs.ole_objects,
+        &inputs.video_objects,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -821,7 +842,7 @@ pub fn render_slide_jpeg_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
-    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
@@ -835,6 +856,7 @@ pub fn render_slide_jpeg_with_theme(
         CARLITO_REGULAR,
         &inputs.images,
         &inputs.ole_objects,
+        &inputs.video_objects,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -868,6 +890,11 @@ struct SlideRenderInputs {
     /// `unpaintable` id, so `xenon_raster` can paint its own dedicated
     /// placeholder for exactly these shapes.
     ole_objects: Vec<ObjectId>,
+    /// SPEC-17 "Video" placeholder ids
+    /// ([`SlideSceneWithFills::video_objects`]) — passed straight through
+    /// unfiltered (a video-classified `p:pic` was never removed from
+    /// `scene` in the first place; see that field's own doc comment).
+    video_objects: Vec<ObjectId>,
 }
 
 fn resolve_slide_render_inputs(
@@ -885,6 +912,7 @@ fn resolve_slide_render_inputs(
         gradients,
         unpaintable,
         ole_objects,
+        video_objects,
         text_runs,
         images,
         run_styles,
@@ -935,6 +963,7 @@ fn resolve_slide_render_inputs(
         glyph_runs,
         images,
         ole_objects,
+        video_objects,
     })
 }
 

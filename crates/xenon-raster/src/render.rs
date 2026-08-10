@@ -568,6 +568,21 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// lives — every one of this module's existing ~12 call sites into
 /// [`render_scene_png_core`]/[`render_scene_jpeg_core`] keeps its exact
 /// pre-existing signature and behavior, unchanged.
+///
+/// **`video_placeholders` (SPEC-17, added this round)**: shapes whose
+/// `ObjectId` appears here paint [`crate::placeholder::video_placeholder`]
+/// and *skip the ordinary image-decode dispatch entirely* for that shape
+/// (see the call site's own comment, right where `image_painted` is
+/// computed, for why this is a decode-time override rather than an
+/// early-`continue` the way `ole_placeholders` is) — unlike a
+/// `p:graphicFrame`, a video-classified `p:pic` has a real `p:spPr`, so
+/// its own fill-slot only needs to be replaced, not the whole per-node
+/// paint step skipped; its stroke (if any) still paints normally
+/// afterward, same as any other picture. Only the two dedicated
+/// `..._and_video_placeholders` entry points below ever pass a real list;
+/// every other existing call site (including the `..._and_ole_placeholders`
+/// pair) passes `&[]`, so this is behavior-identical to before this
+/// addition whenever `video_placeholders` is empty.
 #[allow(clippy::too_many_arguments)]
 fn paint_scene(
     resolved: &ResolvedScene,
@@ -583,6 +598,7 @@ fn paint_scene(
     font_bytes: &[u8],
     images: &[(ObjectId, Vec<u8>)],
     ole_placeholders: &[ObjectId],
+    video_placeholders: &[ObjectId],
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -675,21 +691,40 @@ fn paint_scene(
         // resolved, always wins over a fill/gradient for the same shape"
         // a real property of this code, not merely an accident of what
         // today's only caller happens to ever supply.
-        let image_painted = images
-            .iter()
-            .find(|(id, _)| *id == src.id)
-            .and_then(|(_, raw_bytes)| {
-                crate::image::decode_png(raw_bytes)
-                    .or_else(|| crate::image::decode_jpeg(raw_bytes))
-                    .or_else(|| {
-                        crate::placeholder::sniff_metafile(raw_bytes)
-                            .map(|_kind| crate::placeholder::metafile_placeholder())
-                    })
-            })
-            .is_some_and(|image| {
-                backend.fill_quad_image(&quad, &image);
-                true
-            });
+        // SPEC-17 "Video" asset-class row: a shape a caller has already
+        // classified as video (`xenon_core::shape_kind::
+        // slide_video_object_ids`, mined from `p:nvPicPr/p:nvPr/
+        // a:videoFile`, never a byte sniff) always paints the dedicated
+        // video placeholder instead of decoding its own `images` entry —
+        // checked *before* the PNG/JPEG/metafile chain below, not folded
+        // into it, because a video's own `p:blipFill` poster-frame blip is
+        // routinely a perfectly real, decodable PNG/JPEG (unlike an EMF/
+        // WMF, which fails every decode attempt on its own merits): the
+        // v1.9 per-format-policy text is explicit that those real poster
+        // pixels are never painted in v0.1 ("never the posterFrame pixels
+        // -- that would require decode"), so this shape's own `images`
+        // entry, even when present and perfectly decodable, is
+        // deliberately never looked up at all once classified video.
+        let image_painted = if video_placeholders.contains(&src.id) {
+            backend.fill_quad_image(&quad, &crate::placeholder::video_placeholder());
+            true
+        } else {
+            images
+                .iter()
+                .find(|(id, _)| *id == src.id)
+                .and_then(|(_, raw_bytes)| {
+                    crate::image::decode_png(raw_bytes)
+                        .or_else(|| crate::image::decode_jpeg(raw_bytes))
+                        .or_else(|| {
+                            crate::placeholder::sniff_metafile(raw_bytes)
+                                .map(|_kind| crate::placeholder::metafile_placeholder())
+                        })
+                })
+                .is_some_and(|image| {
+                    backend.fill_quad_image(&quad, &image);
+                    true
+                })
+        };
         match kind {
             PathKind::Rect => {
                 // The true (possibly rotated/flipped) quad, not the AABB
@@ -818,6 +853,7 @@ fn render_scene_png_core(
         font_bytes,
         images,
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -854,6 +890,7 @@ fn render_scene_jpeg_core(
         glyph_runs,
         font_bytes,
         images,
+        &[],
         &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
@@ -916,6 +953,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         font_bytes,
         images,
         ole_placeholders,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -956,6 +994,107 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         font_bytes,
         images,
         ole_placeholders,
+        &[],
+    )?;
+    encode_jpeg(buf.width, buf.height, &buf.pixels)
+}
+
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders`]'s
+/// sibling with SPEC-17's "Video" placeholder layered on top as well:
+/// shapes whose `ObjectId` appears in `video_placeholders` paint
+/// [`crate::placeholder::video_placeholder`] in place of decoding their
+/// own `images` entry (`paint_scene`'s own doc comment has the full
+/// account of why this is a decode-time override, not an early-`continue`
+/// the way `ole_placeholders` is — a video-classified `p:pic` keeps its
+/// own stroke). A shape absent from both `ole_placeholders` and
+/// `video_placeholders` renders exactly as
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders`]
+/// would, so this is behavior-identical to that function whenever
+/// `video_placeholders` is empty, and behavior-identical to the plain
+/// `..._and_images` function whenever both lists are empty.
+///
+/// **Why a new function rather than adding the parameter to the existing
+/// `..._and_ole_placeholders` pair in place**: the same "existing public
+/// signature, existing test call sites" reasoning that pair's own doc
+/// comment already gives for not extending the plain `..._and_images`
+/// function further still — this crate's own unit tests below call the
+/// `..._and_ole_placeholders` pair directly with their pre-existing
+/// arities. This function, and its JPEG sibling below, are the only two
+/// callers that ever pass a real `video_placeholders` list —
+/// `xenon_core::render::resolve_slide_render_inputs`'s own new
+/// `video_objects` field.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>)],
+    ole_placeholders: &[ObjectId],
+    video_placeholders: &[ObjectId],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        video_placeholders,
+    )?;
+    encode_png(buf.width, buf.height, &buf.pixels)
+}
+
+/// The direct JPEG sibling of
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders`]
+/// — identical parameters and paint pipeline, diverging only at the final
+/// [`encode_jpeg`] call.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>)],
+    ole_placeholders: &[ObjectId],
+    video_placeholders: &[ObjectId],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        video_placeholders,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -4866,6 +5005,158 @@ mod tests {
             colors.len() >= 2,
             "the overwriting placeholder must still be the genuine \
              structured hatch, not a flat color: {colors:?}"
+        );
+    }
+
+    /// The core discriminating test for SPEC-17's video placeholder: a
+    /// shape whose `images` entry is a perfectly real, decodable PNG (the
+    /// exact same 2x2 solid-red PNG
+    /// [`image_reaches_the_backend_through_the_richest_entry_point_and_paints_real_pixels`]
+    /// already proves decodes and paints on its own) must still paint the
+    /// dedicated video placeholder, never the real poster pixels, once its
+    /// id is listed in `video_placeholders` -- SPEC-17's own "never the
+    /// posterFrame pixels (that would require decode)" policy, and the
+    /// one point where this asset class's own behavior genuinely differs
+    /// from the EMF/WMF case (those never decode at all; a video's own
+    /// poster frame routinely does, and must still be suppressed).
+    #[test]
+    fn video_placeholder_wins_over_a_real_decodable_poster_frame_png() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("valid header");
+            let red_pixels = [255u8, 0, 0, 255].repeat(4);
+            writer
+                .write_image_data(&red_pixels)
+                .expect("valid image data");
+        }
+        // Sanity: not classified video -- the real red poster paints, as
+        // the sibling whole-pipeline image test already proves generally.
+        let not_video =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[(id, png_bytes.clone())], &[], &[],
+            )
+            .expect("renders with a real PNG, not classified video");
+        // Classified video -- the identical PNG bytes must now paint the
+        // teal/mint stripe placeholder instead.
+        let as_video =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[(id, png_bytes)], &[], &[id],
+            )
+            .expect("renders with the same PNG, now classified video");
+        let decode = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let (w, h) = (reader.info().width, reader.info().height);
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            (w, h, buf)
+        };
+        let (w, h, not_video_buf) = decode(&not_video);
+        let (_, _, as_video_buf) = decode(&as_video);
+        let not_video_colors = distinct_interior_colors(w, h, &not_video_buf, 4);
+        let as_video_colors = distinct_interior_colors(w, h, &as_video_buf, 4);
+        let red = round16([255, 0, 0, 255]);
+        assert_eq!(
+            not_video_colors,
+            std::collections::BTreeSet::from([red]),
+            "sanity: not classified video, the real red poster paints flat: \
+             {not_video_colors:?}"
+        );
+        assert!(
+            !as_video_colors.contains(&red),
+            "classified video, the real poster's red pixels must never \
+             appear -- SPEC-17's 'never the posterFrame pixels' policy: \
+             {as_video_colors:?}"
+        );
+        assert!(
+            as_video_colors.len() >= 2,
+            "the video placeholder must be a genuinely structured stripe \
+             (>= 2 distinct colors), not a flat single-color placeholder: \
+             {as_video_colors:?}"
+        );
+        assert_ne!(as_video_colors, not_video_colors);
+    }
+
+    /// The regression guard, part 1: an *empty* `video_placeholders` list
+    /// must render byte-identically to the pre-existing
+    /// `..._and_ole_placeholders` entry point -- this addition must be
+    /// fully behavior-inert until a caller actually lists an id.
+    #[test]
+    fn video_placeholders_empty_list_is_behavior_identical_to_the_ole_only_entry_point() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let green = Rgba8 {
+            r: 0,
+            g: 255,
+            b: 0,
+            a: 255,
+        };
+        let via_ole_entry_point =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+                &resolved, &[(id, green)], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[],
+                &[], &[], &[], &[],
+            )
+            .expect("renders via the pre-existing ole-only entry point");
+        let via_video_entry_point_with_empty_video_list =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders(
+                &resolved, &[(id, green)], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[],
+                &[], &[], &[], &[], &[],
+            )
+            .expect("renders via the new entry point with an empty video_placeholders list");
+        assert_eq!(
+            via_ole_entry_point, via_video_entry_point_with_empty_video_list,
+            "an empty video_placeholders list must render byte-identically \
+             to the pre-existing ole-only entry point"
+        );
+    }
+
+    /// The regression guard, part 2: listing an id that does not
+    /// correspond to any shape actually present in the scene must never
+    /// change the render -- `video_placeholders` only ever affects a
+    /// shape whose own id is genuinely listed, never leaking into "some
+    /// unrelated shape now renders differently."
+    #[test]
+    fn video_placeholders_list_does_not_affect_a_shape_not_present_in_the_scene() {
+        let unrelated = ObjectId::from_key("not-in-this-scene#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let without_unrelated_id =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[], &[], &[],
+            )
+            .expect("renders with an empty video_placeholders list");
+        let with_unrelated_id_listed =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_video_placeholders(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[], &[], &[unrelated],
+            )
+            .expect("renders with an id absent from this scene listed as video");
+        assert_eq!(
+            without_unrelated_id, with_unrelated_id_listed,
+            "listing an id that doesn't correspond to any shape in this \
+             scene must never change the render"
         );
     }
 }

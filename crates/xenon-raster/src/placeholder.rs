@@ -298,6 +298,85 @@ pub fn ole_object_placeholder() -> ImagePaint {
     }
 }
 
+/// Side length, in pixels, of the placeholder tile [`video_placeholder`]
+/// builds — same role and same fixed size as [`PLACEHOLDER_TILE_PX`]/
+/// [`OLE_PLACEHOLDER_TILE_PX`]; see [`PLACEHOLDER_TILE_PX`]'s own doc
+/// comment for why the exact size does not need to match anything about
+/// the shape's own authored bounds.
+pub const VIDEO_PLACEHOLDER_TILE_PX: u32 = 32;
+
+/// Vertical-stripe period, in placeholder-tile pixels — four columns "on",
+/// four "off" per cycle, varying with `x` alone (never `y`) so this
+/// pattern is geometrically distinct from both [`metafile_placeholder`]'s
+/// diagonal hatch (constant along `x + y`) and [`ole_object_placeholder`]'s
+/// axis-aligned grid (constant when *either* coordinate hits the period).
+const VIDEO_STRIPE_PERIOD_PX: u32 = 8;
+
+/// The "on" stripe color: a deep teal, distinct from both the metafile
+/// hatch's amber/gray pair and the OLE grid's steel-blue/pale-blue-gray
+/// pair (checked directly by
+/// [`tests::video_placeholder_palette_never_collides_with_the_other_two_placeholders`]).
+const VIDEO_STRIPE_ON_RGBA: [u8; 4] = [20, 92, 88, 255];
+
+/// The "off" stripe color: a pale mint.
+const VIDEO_STRIPE_OFF_RGBA: [u8; 4] = [212, 235, 232, 255];
+
+/// SPEC-17's "Video" asset-class row (the table: "poster policy:
+/// placeholder rect (no stream decode, no frame extraction --- D14/D3)")
+/// plus the v1.9 "Video/audio" per-format-policy subsection's own
+/// "v0.1 renders the placeholder glyph + bounds (never the posterFrame
+/// pixels -- that would require decode)" -- the same MEDIA-REQ-3 "poster
+/// honesty... deterministic (fixed hatch + label)" posture
+/// [`metafile_placeholder`]/[`ole_object_placeholder`] already establish
+/// for their own asset classes, for the genuinely different recognition
+/// mechanism [`crate::render::paint_scene`]'s own doc comment describes:
+/// a `p:pic` a caller has already classified as video
+/// ([`xenon_core::shape_kind::slide_video_object_ids`], a marker mined
+/// from `p:nvPicPr/p:nvPr/a:videoFile`, never a byte sniff of the
+/// picture's own blip bytes) skips the ordinary PNG/JPEG/metafile decode
+/// dispatch entirely and always paints this pattern instead -- even when
+/// the picture's own `p:blipFill` poster-frame blip is a perfectly real,
+/// decodable PNG or JPEG (SPEC-17's own policy is that the poster's real
+/// pixels are never painted in v0.1, precisely because painting them
+/// would be a decode this engine has not sanctioned for this asset class).
+///
+/// A distinct **vertical-stripe** geometry (not the metafile's diagonal
+/// hatch, not the OLE grid) and a distinct **teal/mint** palette --
+/// deliberately, so all three placeholder kinds stay visually and
+/// programmatically distinguishable from each other and from any real
+/// authored content, the same reasoning [`ole_object_placeholder`]'s own
+/// doc comment already gives for its own choice of a different pattern
+/// than [`metafile_placeholder`]. The single, fixed, deterministic image
+/// this returns -- [`VIDEO_PLACEHOLDER_TILE_PX`] square, fully opaque --
+/// is a pure function of no input at all, so every call returns
+/// field-for-field identical output (pinned by
+/// [`tests::video_placeholder_is_deterministic_across_calls`]).
+///
+/// **Not yet implemented, honestly**: same as the other two placeholders
+/// in this module, MEDIA-REQ-3 asks for "hatch + label"; this ships the
+/// stripe pattern only, no text label naming the asset class.
+#[must_use]
+pub fn video_placeholder() -> ImagePaint {
+    let side = VIDEO_PLACEHOLDER_TILE_PX;
+    let mut straight = Vec::with_capacity((side * side * 4) as usize);
+    for _y in 0..side {
+        for x in 0..side {
+            let on_stripe = x % VIDEO_STRIPE_PERIOD_PX < VIDEO_STRIPE_PERIOD_PX / 2;
+            let px = if on_stripe {
+                VIDEO_STRIPE_ON_RGBA
+            } else {
+                VIDEO_STRIPE_OFF_RGBA
+            };
+            straight.extend_from_slice(&px);
+        }
+    }
+    ImagePaint {
+        width: side,
+        height: side,
+        premultiplied_rgba: crate::image::premultiply(&straight),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -546,6 +625,90 @@ mod tests {
             assert_ne!(
                 c, HATCH_OFF_RGBA,
                 "palette must not collide with the metafile hatch"
+            );
+        }
+    }
+
+    #[test]
+    fn video_placeholder_is_deterministic_across_calls() {
+        let first = video_placeholder();
+        let second = video_placeholder();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn video_placeholder_has_the_declared_fixed_dimensions() {
+        let image = video_placeholder();
+        assert_eq!(image.width, VIDEO_PLACEHOLDER_TILE_PX);
+        assert_eq!(image.height, VIDEO_PLACEHOLDER_TILE_PX);
+        assert_eq!(
+            image.premultiplied_rgba.len(),
+            (VIDEO_PLACEHOLDER_TILE_PX * VIDEO_PLACEHOLDER_TILE_PX * 4) as usize
+        );
+    }
+
+    /// Structure, not just presence: the stripe must genuinely vary
+    /// (never collapse to one flat color), must follow the documented
+    /// vertical-stripe rule (a pixel's "on"-ness depends on `x` alone,
+    /// never `y`), and must be geometrically distinct from both
+    /// [`metafile_placeholder`]'s diagonal hatch and
+    /// [`ole_object_placeholder`]'s axis-aligned grid: e.g. `(0, 0)` and
+    /// `(0, 7)` share the same `x` (0, on-stripe) but differ in `y` --
+    /// both must still be "on," a concrete point where a diagonal-hatch
+    /// rule (which varies with `x + y`) or a grid rule (which also
+    /// depends on `y % period`) would disagree with this pattern.
+    #[test]
+    fn video_placeholder_is_a_genuine_vertical_stripe_not_a_flat_fill_or_the_other_two_patterns() {
+        let image = video_placeholder();
+        let side = VIDEO_PLACEHOLDER_TILE_PX as usize;
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * side + x) * 4;
+            [
+                image.premultiplied_rgba[i],
+                image.premultiplied_rgba[i + 1],
+                image.premultiplied_rgba[i + 2],
+                image.premultiplied_rgba[i + 3],
+            ]
+        };
+        // Both colors actually appear (not a flat fill).
+        assert_eq!(px(0, 0), VIDEO_STRIPE_ON_RGBA, "(0,0): x%8=0 < 4 -> on");
+        assert_eq!(
+            px(4, 0),
+            VIDEO_STRIPE_OFF_RGBA,
+            "(4,0): x%8=4, not<4 -> off"
+        );
+        // Fixed x, varying y: must stay constant -- the "varies with x
+        // alone" property, the one thing that distinguishes this pattern
+        // from both the diagonal hatch and the grid.
+        assert_eq!(
+            px(0, 0),
+            px(0, 7),
+            "same x, different y must share the same stripe (vertical, not \
+             diagonal or grid-lined)"
+        );
+        assert_eq!(px(4, 0), px(4, 7));
+        // A full period later (x = 8) must repeat the same phase as x = 0.
+        assert_eq!(px(8, 3), px(0, 3), "the stripe period must repeat exactly");
+        // Every pixel must be fully opaque.
+        for y in 0..side {
+            for x in 0..side {
+                assert_eq!(px(x, y)[3], 255, "({x},{y}) must be fully opaque");
+            }
+        }
+    }
+
+    #[test]
+    fn video_placeholder_palette_never_collides_with_the_other_two_placeholders() {
+        for c in [VIDEO_STRIPE_ON_RGBA, VIDEO_STRIPE_OFF_RGBA] {
+            assert_ne!(c, HATCH_ON_RGBA, "must not collide with the metafile hatch");
+            assert_ne!(
+                c, HATCH_OFF_RGBA,
+                "must not collide with the metafile hatch"
+            );
+            assert_ne!(c, GRID_LINE_RGBA, "must not collide with the OLE grid");
+            assert_ne!(
+                c, GRID_BACKGROUND_RGBA,
+                "must not collide with the OLE grid"
             );
         }
     }
