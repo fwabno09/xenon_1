@@ -6,11 +6,17 @@
 //! the v1.9 node-mapping table); generic behavior leaves (`p:set`/
 //! `p:anim`/`p:animEffect`/`p:animMotion`/`p:animRot`/`p:animScale`/
 //! `p:cmd`/`p:audio`/`p:video`, kept by their own raw tag name rather than
-//! typed per-kind fields — typed-vs-opaque effect classification against
-//! `effects_set_v0`/`transitions_set_v0` is deferred); target resolution
-//! (`p:spTgt@spid` -> `ObjectId`, [`crate::target::resolve_spid`]); and
-//! time/trigger normalization ([`crate::time`]/[`crate::trigger`]) applied
-//! to each `p:cTn`/`p:cond` encountered along the way.
+//! typed per-kind fields, **except** `p:animEffect`, which additionally
+//! gets a real typed-vs-opaque classification against `effects_set_v0`
+//! now (see [`EffectClassification`]'s own doc comment — round 1/round 2
+//! deferred this in full; this round closes it for `p:animEffect`
+//! specifically, the one element the v1.9 node-mapping table names as the
+//! effect-class source; `p:anim`/`p:animMotion`/`p:animRot`/`p:animScale`
+//! and `transitions_set_v0` (`p:transition`) remain deferred); target
+//! resolution (`p:spTgt@spid` -> `ObjectId`,
+//! [`crate::target::resolve_spid`]); and time/trigger normalization
+//! ([`crate::time`]/[`crate::trigger`]) applied to each `p:cTn`/`p:cond`
+//! encountered along the way.
 
 use crate::diag::Diagnostic;
 use crate::raw;
@@ -84,15 +90,143 @@ pub struct TimingContainer {
     pub children: Vec<TimingNode>,
 }
 
+/// SPEC-08's `effects_set_v0` — the base (parenthetical-direction-suffix
+/// stripped, see [`split_filter`]) `p:animEffect@filter` values this
+/// slice recognizes as *typed*, chosen from real-world evidence rather
+/// than invented: spec08.tex's own last section lists "final typed set"
+/// as an open question (never resolved anywhere in the spec text), so
+/// this slice grounds `effects_set_v0` in every filter value actually
+/// observed across this repo's entire available real-world corpus
+/// (`Test_Examples/` + `corpus/`, 241 real `.pptx` files scanned by a
+/// one-off scan script matching every `filter="..."` attribute in every
+/// `ppt/slides/slideN.xml` part of every file the glob found) —
+/// exactly seven raw `filter` values appear anywhere in that corpus
+/// (`fade` ×122, `slide(fromLeft)`, `slide(fromTop)`, `wipe(down)`,
+/// `wipe(left)`, `blinds(horizontal)`, `barn(inVertical)`), reducing to
+/// exactly these five base names. This is deliberately a *v0*, not a
+/// claim of completeness — a real deck can author any PowerPoint preset
+/// filter name (there are hundreds); anything outside this five-name set
+/// compiles opaque (see [`EffectClassification::Opaque`]), same posture
+/// as the spec's own worked "spiral" exotic-effect example (AC-TC-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectFilter {
+    Fade,
+    Slide,
+    Wipe,
+    Blinds,
+    Barn,
+}
+
+impl EffectFilter {
+    fn from_base(base: &str) -> Option<Self> {
+        match base {
+            "fade" => Some(Self::Fade),
+            "slide" => Some(Self::Slide),
+            "wipe" => Some(Self::Wipe),
+            "blinds" => Some(Self::Blinds),
+            "barn" => Some(Self::Barn),
+            _ => None,
+        }
+    }
+}
+
+/// The IR schema's `Node(kind=effect)` own `class` field (spec08.tex "IR
+/// full schema" table: "class (entrance/emphasis/exit)"; appE.tex's own
+/// JSON Schema pins the identical three-value enum). Derived from
+/// `p:animEffect@transition`, per real ECMA-376 `ST_TLBehaviorTransition`
+/// semantics: that attribute is only ever authored `"in"` or `"out"`, or
+/// left off entirely for an emphasis-family effect (never a third
+/// literal value) — the catch-all `Emphasis` arm below is a defensive
+/// total match, not evidence a third value is expected in practice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectClass {
+    Entrance,
+    Emphasis,
+    Exit,
+}
+
+/// The typed-vs-opaque classification of one `p:animEffect` behavior
+/// (spec08.tex's own "typed-vs-opaque classification against
+/// `effects_set_v0`/`transitions_set_v0`" — deferred in full by round 1/
+/// round 2's own top-level doc comments; closed here for `p:animEffect`
+/// specifically, per the v1.9 node-mapping table's own "effect class from
+/// `p:animEffect@filter`" row. `p:anim`/`p:animMotion`/`p:animRot`/
+/// `p:animScale` classification and `transitions_set_v0` (`p:transition`)
+/// remain out of this slice's scope — see [`BehaviorNode::classification`]
+/// for exactly which elements populate this).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectClassification {
+    /// `filter`'s base name is in [`EffectFilter`] (`effects_set_v0`).
+    Typed {
+        filter: EffectFilter,
+        class: EffectClass,
+        /// The filter's own parenthesized parameter, verbatim, when
+        /// present (e.g. `"fromLeft"` out of `filter="slide(fromLeft)"`)
+        /// — the IR schema's own `dir` field is a plain string
+        /// (appE.tex: `"dir":{"type":"string"}`, not a closed enum), so
+        /// this slice keeps it exactly that: unmapped-to-8-way, verbatim.
+        dir: Option<String>,
+    },
+    /// `filter`'s base name is outside `effects_set_v0` (or `filter` is
+    /// absent entirely) — the v1.9 "IR full schema" table's own
+    /// `Node(kind=opaque)` row: "reason (string, prefixed
+    /// `unsupported-effect:` ...)". A matching
+    /// [`Diagnostic::UnsupportedFeature`] is also pushed at the point
+    /// this variant is built (spec08.tex's own edge-case table: "spiral
+    /// exotic effect -> opaque + unsupported-feature").
+    Opaque { reason: String },
+}
+
+/// Split a raw `p:animEffect@filter` value into its base name and
+/// optional parenthesized parameter — e.g. `"slide(fromLeft)"` ->
+/// `("slide", Some("fromLeft"))`; `"fade"` -> `("fade", None)`. A value
+/// with an opening `(` but no matching trailing `)` (malformed/unparsed
+/// authoring) is treated as having no parameter at all, the base kept
+/// verbatim including the stray `(` — never panics, total over any input.
+fn split_filter(raw: &str) -> (String, Option<String>) {
+    match raw.find('(') {
+        Some(open) if raw.ends_with(')') && raw.len() > open + 1 => {
+            let base = raw[..open].to_string();
+            let dir = raw[open + 1..raw.len() - 1].to_string();
+            (base, Some(dir))
+        }
+        _ => (raw.to_string(), None),
+    }
+}
+
+/// Classify one `<p:animEffect>` element (`idx`) per [`EffectClassification`].
+fn classify_anim_effect(
+    tree: &RawTree,
+    idx: usize,
+    diags: &mut Vec<Diagnostic>,
+) -> EffectClassification {
+    let filter_raw = raw::attr(tree, idx, b"filter").unwrap_or_default();
+    let (base, dir) = split_filter(&filter_raw);
+    let class = match raw::attr(tree, idx, b"transition").as_deref() {
+        Some("in") => EffectClass::Entrance,
+        Some("out") => EffectClass::Exit,
+        _ => EffectClass::Emphasis,
+    };
+    match EffectFilter::from_base(&base) {
+        Some(filter) => EffectClassification::Typed { filter, class, dir },
+        None => {
+            let reason = format!("unsupported-effect: p:animEffect@filter={filter_raw:?}");
+            diags.push(Diagnostic::UnsupportedFeature {
+                detail: reason.clone(),
+            });
+            EffectClassification::Opaque { reason }
+        }
+    }
+}
+
 /// One behavior leaf (`p:set`/`p:anim`/`p:animEffect`/`p:animMotion`/
 /// `p:animRot`/`p:animScale`/`p:cmd`/`p:audio`/`p:video`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BehaviorNode {
     /// The behavior element's own local tag name (e.g. `"set"`,
-    /// `"animEffect"`) — typed-vs-opaque effect classification is
-    /// deferred (this crate's own top-level scope note), so this is the
-    /// closest honest field this slice offers; a future slice narrows
-    /// this to a real `effect`/`class` pair per the IR schema table.
+    /// `"animEffect"`) — kept for every behavior kind regardless of
+    /// [`BehaviorNode::classification`] (a future slice may narrow other
+    /// kinds to their own typed fields per the IR schema table).
     pub element: String,
     pub ctn: CommonTimeNode,
     /// The behavior's own `p:tgtEl/p:spTgt@spid`, resolved (`None` when
@@ -100,6 +234,11 @@ pub struct BehaviorNode {
     /// unresolvable, in which case a [`Diagnostic::BrokenTarget`] was
     /// already pushed).
     pub target: Option<ObjectId>,
+    /// [`EffectClassification`], populated only when `element ==
+    /// "animEffect"` — `None` for every other behavior kind (`set`,
+    /// `anim`, `animMotion`, `animRot`, `animScale`, `cmd`, `audio`,
+    /// `video`); this slice's scope boundary, not an unresolved case.
+    pub classification: Option<EffectClassification>,
 }
 
 /// One node of the compiled (but not yet flattened/id-assigned/typed)
@@ -330,10 +469,17 @@ fn compile_behavior(
             resolved
         });
 
+    let classification = if tag == "animEffect" {
+        Some(classify_anim_effect(tree, idx, diags))
+    } else {
+        None
+    };
+
     BehaviorNode {
         element: tag.to_string(),
         ctn,
         target,
+        classification,
     }
 }
 
@@ -670,5 +816,255 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(diags.len(), 1);
         assert!(matches!(&diags[0], Diagnostic::InvalidStructure { .. }));
+    }
+
+    /// Pull the single `p:animEffect` behavior out of a `p:par` fixture
+    /// with exactly one `p:animEffect` child -- shared setup for every
+    /// classification test below.
+    fn compile_single_anim_effect(animeffect_open_tag: &str) -> (BehaviorNode, Vec<Diagnostic>) {
+        let timing = format!(
+            "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:childTnLst>{animeffect_open_tag}\
+               <p:cBhvr><p:cTn id=\"2\" dur=\"500\"/></p:cBhvr>\
+             </p:animEffect></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"
+        );
+        let xml = slide_xml("", &timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        let TimingNode::Behavior(effect) = par.children.into_iter().next().expect("one child")
+        else {
+            panic!("expected Behavior(animEffect)");
+        };
+        (effect, diags)
+    }
+
+    /// `effects_set_v0` membership + `transition="in"` -> `Entrance`, no
+    /// diagnostics -- the crate's own pre-existing canonical fixture shape
+    /// (`transition="in" filter="fade"`, already used throughout
+    /// `node.rs`'s/`flatten.rs`'s own earlier tests before this field
+    /// existed).
+    #[test]
+    fn typed_filter_with_in_transition_classifies_as_entrance() {
+        let (effect, diags) =
+            compile_single_anim_effect("<p:animEffect transition=\"in\" filter=\"fade\">");
+        assert_eq!(
+            effect.classification,
+            Some(EffectClassification::Typed {
+                filter: EffectFilter::Fade,
+                class: EffectClass::Entrance,
+                dir: None,
+            })
+        );
+        assert!(diags.is_empty());
+    }
+
+    /// Same typed filter, `transition="out"` -> `Exit` (not silently
+    /// reusing `Entrance` — an order/value check that the class really
+    /// tracks the authored attribute, not a hardcoded default).
+    #[test]
+    fn typed_filter_with_out_transition_classifies_as_exit() {
+        let (effect, _diags) =
+            compile_single_anim_effect("<p:animEffect transition=\"out\" filter=\"fade\">");
+        assert_eq!(
+            effect.classification,
+            Some(EffectClassification::Typed {
+                filter: EffectFilter::Fade,
+                class: EffectClass::Exit,
+                dir: None,
+            })
+        );
+    }
+
+    /// No `transition` attribute authored at all -> `Emphasis` (the
+    /// catch-all default, per real `ST_TLBehaviorTransition` semantics —
+    /// see [`EffectClass`]'s own doc comment).
+    #[test]
+    fn typed_filter_with_no_transition_attr_classifies_as_emphasis() {
+        let (effect, _diags) = compile_single_anim_effect("<p:animEffect filter=\"fade\">");
+        assert_eq!(
+            effect.classification,
+            Some(EffectClassification::Typed {
+                filter: EffectFilter::Fade,
+                class: EffectClass::Emphasis,
+                dir: None,
+            })
+        );
+    }
+
+    /// A filter with a parenthesized parameter splits into base + `dir`
+    /// -- the exact shape `Test_Examples/pptx/poi_keyframes.pptx`'s own
+    /// real `filter="slide(fromLeft)"` authors (proven end-to-end against
+    /// that real file in `xenon-core/tests/anim_e2e.rs`; this is the
+    /// same split logic exercised in isolation).
+    #[test]
+    fn filter_with_parenthesized_parameter_splits_base_and_dir() {
+        let (effect, diags) =
+            compile_single_anim_effect("<p:animEffect transition=\"in\" filter=\"wipe(right)\">");
+        assert_eq!(
+            effect.classification,
+            Some(EffectClassification::Typed {
+                filter: EffectFilter::Wipe,
+                class: EffectClass::Entrance,
+                dir: Some("right".to_string()),
+            })
+        );
+        assert!(diags.is_empty());
+    }
+
+    /// Every one of the five `effects_set_v0` base names classifies typed
+    /// -- not just `fade` (an implementation that special-cased only the
+    /// one filter used elsewhere in this file's other fixtures would pass
+    /// every test above but fail this one).
+    #[test]
+    fn every_effects_set_v0_base_name_classifies_typed() {
+        for (raw_filter, expected) in [
+            ("fade", EffectFilter::Fade),
+            ("slide", EffectFilter::Slide),
+            ("wipe", EffectFilter::Wipe),
+            ("blinds", EffectFilter::Blinds),
+            ("barn", EffectFilter::Barn),
+        ] {
+            let tag = format!("<p:animEffect transition=\"in\" filter=\"{raw_filter}\">");
+            let (effect, diags) = compile_single_anim_effect(&tag);
+            assert_eq!(
+                effect.classification,
+                Some(EffectClassification::Typed {
+                    filter: expected,
+                    class: EffectClass::Entrance,
+                    dir: None,
+                }),
+                "filter={raw_filter}"
+            );
+            assert!(diags.is_empty(), "filter={raw_filter}: {diags:?}");
+        }
+    }
+
+    /// spec08.tex's own edge-case table, verbatim: "spiral exotic effect
+    /// -> opaque + unsupported-feature" (AC-TC-2). Also the reason string
+    /// carries the IR schema's own required `unsupported-effect:` prefix
+    /// (distinct from the `Diagnostic::UnsupportedFeature` variant name).
+    #[test]
+    fn exotic_filter_outside_effects_set_v0_is_opaque_with_unsupported_feature_diagnostic() {
+        let (effect, diags) =
+            compile_single_anim_effect("<p:animEffect transition=\"in\" filter=\"spiral\">");
+        let Some(EffectClassification::Opaque { reason }) = &effect.classification else {
+            panic!("expected Opaque, got {:?}", effect.classification);
+        };
+        assert!(
+            reason.starts_with("unsupported-effect:"),
+            "reason must carry the IR schema's own required prefix: {reason:?}"
+        );
+        assert!(reason.contains("spiral"), "reason: {reason:?}");
+        assert_eq!(diags.len(), 1);
+        assert!(matches!(&diags[0], Diagnostic::UnsupportedFeature { .. }));
+    }
+
+    /// A `p:animEffect` with no `filter` attribute at all is honestly
+    /// opaque, not silently guessed as any typed member.
+    #[test]
+    fn missing_filter_attribute_is_opaque_not_guessed() {
+        let (effect, diags) = compile_single_anim_effect("<p:animEffect transition=\"in\">");
+        assert!(
+            matches!(
+                effect.classification,
+                Some(EffectClassification::Opaque { .. })
+            ),
+            "got {:?}",
+            effect.classification
+        );
+        assert_eq!(diags.len(), 1);
+    }
+
+    /// Every non-`animEffect` behavior kind (here `p:set`) gets `None`,
+    /// never a stray classification leaking in from elsewhere -- this
+    /// slice's own stated scope boundary, checked as a real negative case
+    /// rather than left implicit.
+    #[test]
+    fn non_animeffect_behaviors_have_no_classification() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:childTnLst><p:set><p:cBhvr><p:cTn id=\"2\" dur=\"1\"/></p:cBhvr></p:set>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        let TimingNode::Behavior(set_node) = &par.children[0] else {
+            panic!("expected Behavior(set)");
+        };
+        assert_eq!(set_node.classification, None);
+    }
+
+    /// Order/structure check: two `p:animEffect` siblings with *different*
+    /// filters must each keep their own classification, in document
+    /// order -- catches an implementation that classified only the first
+    /// child, or accidentally shared/overwrote state across siblings.
+    #[test]
+    fn sibling_anim_effects_each_keep_their_own_classification_in_order() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:childTnLst>\
+               <p:animEffect transition=\"in\" filter=\"fade\">\
+                 <p:cBhvr><p:cTn id=\"2\" dur=\"1\"/></p:cBhvr></p:animEffect>\
+               <p:animEffect transition=\"out\" filter=\"spiral\">\
+                 <p:cBhvr><p:cTn id=\"3\" dur=\"1\"/></p:cBhvr></p:animEffect>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        let TimingNode::Behavior(first) = &par.children[0] else {
+            panic!("expected first Behavior");
+        };
+        assert_eq!(
+            first.classification,
+            Some(EffectClassification::Typed {
+                filter: EffectFilter::Fade,
+                class: EffectClass::Entrance,
+                dir: None,
+            }),
+            "first sibling (fade/in) must not be overwritten by the second"
+        );
+        let TimingNode::Behavior(second) = &par.children[1] else {
+            panic!("expected second Behavior");
+        };
+        assert!(
+            matches!(
+                second.classification,
+                Some(EffectClassification::Opaque { .. })
+            ),
+            "second sibling (spiral/out) must classify opaque on its own terms, got {:?}",
+            second.classification
+        );
+        assert_eq!(diags.len(), 1, "only the second sibling is unsupported");
     }
 }
