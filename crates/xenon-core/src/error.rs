@@ -26,9 +26,16 @@
 //! lands ("a first-slice standalone function is not the API boundary
 //! those codes describe"). Extend this module's `map_*` functions, not a
 //! second file, when that day comes.
+//!
+//! **Now mapped, this slice:** `xenon_opc::package_loss::
+//! DetectPackageLossesError` ([`map_detect_package_losses_error`]) — the
+//! first real (non-test) caller of `xenon_opc::changeset::ChangeSet`/
+//! `xenon_opc::package_loss::detect_package_losses` anywhere in this
+//! workspace, `crate::container_loss::verify_no_silent_loss`.
 
 use xenon_model::package::PackageError;
 use xenon_opc::container::ContainerError;
+use xenon_opc::package_loss::DetectPackageLossesError;
 
 /// The frozen v0.1 error catalog (API-REQ-25, spec07.tex §"Error model").
 /// Discriminants match the spec text's own numbering exactly:
@@ -294,6 +301,30 @@ pub fn map_package_error(stage: &str, e: &PackageError) -> XnError {
     }
 }
 
+/// The `DetectPackageLossesError` -> `XnError` mapping (`crate::
+/// container_loss::verify_no_silent_loss`'s own precondition-failure
+/// paths — SPEC-03 IO-A4 step 1's "must succeed, else `InvalidOutput`"
+/// precondition, and that function's own `PartUnreadable` failure mode;
+/// neither one is the "unexplained findings" case IO-A4 step 6's own
+/// `E_SERIALIZE` contract names — `verify_no_silent_loss` itself builds
+/// that mapping directly, since it is not a `ContainerError` at all).
+/// Both variants ultimately wrap a real `ContainerError`, so this
+/// delegates to [`map_container_error`] rather than re-deriving a second
+/// classification; the part name (when known) is folded into `stage` so
+/// it still reaches the caller, since `map_container_error`'s own message
+/// text is built from the `ContainerError` variant alone.
+#[must_use]
+pub fn map_detect_package_losses_error(stage: &str, e: &DetectPackageLossesError) -> XnError {
+    match e {
+        DetectPackageLossesError::InvalidOutput(inner) => {
+            map_container_error(&format!("{stage}.parse_output"), inner)
+        }
+        DetectPackageLossesError::PartUnreadable { part, source } => {
+            map_container_error(&format!("{stage}.part_unreadable:{part}"), source)
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -437,5 +468,43 @@ mod tests {
         let nested = map_package_error("open", &PackageError::Container(ContainerError::Encrypted));
         assert_eq!(nested.code(), 13);
         assert_eq!(nested.name(), "E_ENCRYPTED");
+    }
+
+    /// `DetectPackageLossesError`'s two variants both map through
+    /// [`map_container_error`], and — the "overwrite"-class check — the
+    /// part name from `PartUnreadable` genuinely reaches the `stage`
+    /// field rather than the two variants collapsing to the same stage
+    /// string.
+    #[test]
+    fn map_detect_package_losses_error_covers_both_variants_with_distinct_stage_context() {
+        let invalid_output = map_detect_package_losses_error(
+            "verify_no_silent_loss",
+            &DetectPackageLossesError::InvalidOutput(ContainerError::Encrypted),
+        );
+        assert_eq!(invalid_output.code(), 13);
+        assert_eq!(invalid_output.name(), "E_ENCRYPTED");
+        assert_eq!(invalid_output.stage(), "verify_no_silent_loss.parse_output");
+
+        let part_unreadable = map_detect_package_losses_error(
+            "verify_no_silent_loss",
+            &DetectPackageLossesError::PartUnreadable {
+                part: "/ppt/slides/slide1.xml".to_string(),
+                source: ContainerError::Resource {
+                    limit: "max_part_bytes",
+                },
+            },
+        );
+        assert_eq!(part_unreadable.code(), 4);
+        assert_eq!(part_unreadable.name(), "E_RESOURCE");
+        assert_eq!(
+            part_unreadable.stage(),
+            "verify_no_silent_loss.part_unreadable:/ppt/slides/slide1.xml"
+        );
+        assert_ne!(
+            invalid_output.stage(),
+            part_unreadable.stage(),
+            "two different DetectPackageLossesError variants must not collapse \
+             to the same stage string"
+        );
     }
 }
