@@ -1273,7 +1273,81 @@ fn build_glyph_runs(
         }
         i = j;
     }
+    // Vertical text origin, per shape (a:bodyPr@tIns + the first-baseline
+    // font metric): the raster layer's own historical baseline model puts
+    // line N's baseline at `(N+1) * em-size` below the shape's raw top
+    // edge -- em-size is the *advance* between lines, but the *first*
+    // baseline's distance from the text-box top is a property of the
+    // font's own ascent, not of the em size. Real PowerPoint places it at
+    // `tIns + winAscent(font) * size` (OS/2.usWinAscent -- the Windows
+    // rasterizer's own ascent, verified against a real PowerPoint PNG
+    // export of this repo's own corpus fixture; hhea/typo ascent both
+    // measurably disagree with it). `line_top_offset_emu` carries the
+    // correction: `tIns + (winAscent - 1em) * size`, so a font whose
+    // winAscent happens to be exactly 1em with a zero top inset reproduces
+    // the old model bit-for-bit. Computed once per shape from its own
+    // FIRST entry's font/size (a multi-size first line keeps the first
+    // run's metrics -- narrower than a real per-line max-ascent pass,
+    // enough for every current fixture), then stamped on every entry of
+    // that shape: the raster layer folds it into each fresh baseline and
+    // same-line continuations inherit it via the shared baseline.
+    let mut k = 0usize;
+    while k < out.len() {
+        let shape_id = out[k].0;
+        let mut end = k + 1;
+        while end < out.len() && out[end].0 == shape_id {
+            end += 1;
+        }
+        let insets = text_insets
+            .iter()
+            .find(|(id, _)| *id == shape_id)
+            .map_or(TextInsets::ZERO, |&(_, i)| i);
+        let first = &out[k].1;
+        let sz_emu = i64::from(first.sz_centipt) * 127;
+        let ascent_minus_em = first
+            .font_bytes
+            .and_then(win_ascent_ratio_pct1000)
+            .map_or(0, |asc_pct1000| {
+                // The shape's own line-spacing factor scales the ascent
+                // (TextInsets::line_spacing_pct1000 -- 85% for a title
+                // placeholder, PowerPoint's own built-in titleStyle
+                // spacing; 100% otherwise), then the baseline correction
+                // is (scaled ascent - 1em), both in one rounding site.
+                let scaled_asc_pct1000 = round_emu(
+                    i128::from(asc_pct1000) * i128::from(insets.line_spacing_pct1000),
+                    100_000,
+                );
+                round_emu(
+                    i128::from(sz_emu) * i128::from(scaled_asc_pct1000 - 100_000),
+                    100_000,
+                )
+            });
+        let top_offset = insets.t + ascent_minus_em;
+        for (_, g) in &mut out[k..end] {
+            g.line_top_offset_emu = top_offset;
+        }
+        k = end;
+    }
     out
+}
+
+/// `OS/2.usWinAscent / unitsPerEm` as Pct1000 (100_000 = 1.0em) — the
+/// first-baseline ascent metric [`build_glyph_runs`]'s vertical-origin
+/// pass needs (see its own inline comment for why winAscent specifically).
+/// `None` for bytes that fail to parse or carry no `OS/2`/`head` table —
+/// callers degrade to the historical 1em model, never panic (REL-REQ-5).
+fn win_ascent_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
+    use skrifa::raw::TableProvider;
+    let font = skrifa::FontRef::new(font_bytes).ok()?;
+    let upem = i64::from(font.head().ok()?.units_per_em());
+    if upem <= 0 {
+        return None;
+    }
+    let win_ascent = i64::from(font.os2().ok()?.us_win_ascent());
+    Some(round_emu(
+        i128::from(win_ascent) * 100_000,
+        i128::from(upem),
+    ))
 }
 
 /// One paragraph's own resolved [`AlignKind`] out of
@@ -1656,6 +1730,7 @@ fn wrap_single_run_paragraph(
                     strike,
                     baseline_shift_pct1000,
                     line_start_offset_emu: 0,
+                    line_top_offset_emu: 0,
                     glyphs: glyphs_emu,
                 },
             ));
@@ -1861,6 +1936,7 @@ fn wrap_multi_run_paragraph(
                         strike,
                         baseline_shift_pct1000,
                         line_start_offset_emu: 0,
+                        line_top_offset_emu: 0,
                         glyphs: glyphs_emu,
                     },
                 ));
@@ -2073,6 +2149,7 @@ fn text_run_to_glyph_run(
             strike,
             baseline_shift_pct1000,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: glyphs_emu,
         },
     )
@@ -3638,6 +3715,7 @@ mod justify_line_tests {
                 strike: xenon_raster::backend::TextDecoration::None,
                 baseline_shift_pct1000: 0,
                 line_start_offset_emu: 0,
+                line_top_offset_emu: 0,
                 glyphs,
             },
         )

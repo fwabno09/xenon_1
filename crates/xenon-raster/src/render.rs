@@ -1190,7 +1190,13 @@ fn paint_glyph_run(
     let baseline_y = shared_baseline_y.unwrap_or_else(|| {
         #[allow(clippy::cast_precision_loss)]
         let line_number = run.line_index.saturating_add(1) as f32;
-        line_number * ppem
+        // The shape's own vertical text offset (top inset + vertical-anchor
+        // centering, `GlyphRunPaint::line_top_offset_emu`) is folded into
+        // each *fresh* baseline here; a continuing same-line run inherits it
+        // via `shared_baseline_y` and so never re-adds it.
+        #[allow(clippy::cast_precision_loss)]
+        let top_offset_px = emu_to_px_scaled(run.line_top_offset_emu, scale_fx) as f32;
+        line_number * ppem + top_offset_px
     });
     // This run's own private vertical paint offset (superscript/subscript)
     // -- applied to glyphs/decorations below, never to the `baseline_y`
@@ -2249,6 +2255,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -2376,6 +2383,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             // Six glyphs, not one: a single glyph's own modest advance
             // (~1 em) can coincidentally still overlap the rotated AABB's
             // own margin even under the old axis-aligned bug (`quad_px[0]`
@@ -2492,6 +2500,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with_line = |line_index: u32| {
@@ -2580,6 +2589,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with_offset = |line_start_offset_emu: i64| {
@@ -2673,6 +2683,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -2781,6 +2792,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
@@ -2855,6 +2867,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -2950,6 +2963,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -3064,6 +3078,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph_at(small_sz_centipt)],
         };
         let large_run = GlyphRunPaint {
@@ -3077,6 +3092,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph_at(large_sz_centipt)],
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
@@ -3182,6 +3198,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -3263,6 +3280,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |italic: bool| {
@@ -3408,6 +3426,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph_for(font_bytes.unwrap_or(font_test_data::AHEM))],
         };
         // The shared `font_bytes` parameter is deliberately AHEM in both
@@ -3534,6 +3553,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |bold: bool, italic: bool| {
@@ -3623,6 +3643,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -3695,6 +3716,7 @@ mod tests {
             strike,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -3772,6 +3794,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |underline: TextDecoration| {
@@ -3896,6 +3919,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let no_underline = run_with(TextDecoration::None);
@@ -4008,6 +4032,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let render_with = |baseline_shift_pct1000: i32| {
@@ -4104,6 +4129,7 @@ mod tests {
             strike: TextDecoration::None,
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
             glyphs: vec![glyph],
         };
         let mut superscripted_run = plain_run.clone();

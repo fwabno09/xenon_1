@@ -563,6 +563,22 @@ pub struct TextInsets {
     pub r: i64,
     /// Bottom inset in EMU (`@bIns`, default [`DEFAULT_INSET_B_EMU`]).
     pub b: i64,
+    /// The line-spacing factor (Pct1000, `100_000` = 100%) applied to the
+    /// shape's first-baseline ascent — `85_000` for a title/`ctrTitle`
+    /// placeholder, `100_000` for everything else. PowerPoint's own
+    /// built-in `titleStyle` carries `a:lnSpc/a:spcPct val="85000"` when a
+    /// deck's master authors no `p:txStyles` of its own, and a real
+    /// PowerPoint PNG export confirms it: the title's measured first
+    /// baseline sits at `tIns + 0.85 * winAscent * size` below the box top
+    /// (predicted 100.3px vs measured 100px on this repo's own fixture),
+    /// while a plain text box's sits at the unscaled
+    /// `tIns + winAscent * size` (predicted 489.6 vs measured 488). Same
+    /// observed-built-in-default category as
+    /// [`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`], recorded on this field
+    /// rather than a separate resolver because the one place that resolves
+    /// insets ([`resolve_slide_text_insets`]) is also the one place with
+    /// the `Shape` in hand to know its placeholder kind.
+    pub line_spacing_pct1000: i64,
 }
 
 impl Default for TextInsets {
@@ -572,6 +588,7 @@ impl Default for TextInsets {
             t: DEFAULT_INSET_T_EMU,
             r: DEFAULT_INSET_R_EMU,
             b: DEFAULT_INSET_B_EMU,
+            line_spacing_pct1000: 100_000,
         }
     }
 }
@@ -583,13 +600,20 @@ impl TextInsets {
     /// by [`crate::render::build_glyph_runs`] as the "this shape was not
     /// in the resolved-insets slice at all" contribution, so a caller that
     /// passes no insets gets no shift rather than a fabricated margin.
+    /// `line_spacing_pct1000` stays 100% — zero would collapse text onto
+    /// the box top, not reproduce the historical model.
     pub const ZERO: Self = Self {
         l: 0,
         t: 0,
         r: 0,
         b: 0,
+        line_spacing_pct1000: 100_000,
     };
 }
+
+/// PowerPoint's own built-in title line-spacing (see
+/// [`TextInsets::line_spacing_pct1000`]).
+pub const TITLE_LINE_SPACING_PCT1000: i64 = 85_000;
 
 /// `(shape id, resolved [`TextInsets`])` for every text-bearing shape on
 /// `tree` — same traversal, group descent, and `Picture`/`GraphicFrame`
@@ -615,13 +639,20 @@ fn collect_text_insets(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, TextInsets)
                 let Some(body) = s.body.as_ref() else {
                     continue;
                 };
+                let line_spacing_pct1000 = if is_title_placeholder(s) {
+                    TITLE_LINE_SPACING_PCT1000
+                } else {
+                    100_000
+                };
                 let d = TextInsets::default();
-                let insets = body.body_pr.as_ref().map_or(d, |bp| TextInsets {
+                let mut insets = body.body_pr.as_ref().map_or(d, |bp| TextInsets {
                     l: bp.inset_l.unwrap_or(d.l),
                     t: bp.inset_t.unwrap_or(d.t),
                     r: bp.inset_r.unwrap_or(d.r),
                     b: bp.inset_b.unwrap_or(d.b),
+                    line_spacing_pct1000: 100_000,
                 });
+                insets.line_spacing_pct1000 = line_spacing_pct1000;
                 out.push((s.id, insets));
             }
             ShapeNode::Group(g) => collect_text_insets(&g.children, out),
@@ -2678,6 +2709,87 @@ mod tests {
             "the unsubstituted names must stay distinct: {:?} vs {:?}",
             styles[0].typeface, styles[1].typeface
         );
+    }
+
+    // -- resolve_slide_text_insets (a:bodyPr@lIns/tIns/rIns/bIns) --
+
+    /// A shape with a `p:txBody` but no `a:bodyPr` at all resolves ECMA's
+    /// own default margins — absent means "the standard margin", never
+    /// zero (see `TextInsets`'s own doc comment for the measured ~9.6px
+    /// left-edge error the pre-inset renderer had).
+    #[test]
+    fn text_insets_default_to_the_ecma_margins_when_no_body_pr_at_all() {
+        let body = text_body(vec![para_with_runs(vec![run_with("A", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let insets = resolve_slide_text_insets(&tree);
+        assert_eq!(insets.len(), 1);
+        assert_eq!(insets[0].1, TextInsets::default());
+        assert_eq!(insets[0].1.l, DEFAULT_INSET_L_EMU);
+        assert_eq!(insets[0].1.t, DEFAULT_INSET_T_EMU);
+        assert_eq!(insets[0].1.line_spacing_pct1000, 100_000);
+    }
+
+    /// An authored inset wins over its default, per side independently —
+    /// an authored `@lIns` must not disturb the other three sides' own
+    /// defaults.
+    #[test]
+    fn text_insets_authored_lins_wins_and_other_sides_keep_their_defaults() {
+        let mut body = text_body(vec![para_with_runs(vec![run_with("A", None)])]);
+        body.body_pr = Some(Box::new(BodyPr {
+            inset_l: Some(0),
+            inset_t: None,
+            inset_r: Some(182_880),
+            inset_b: None,
+            anchor: None,
+            anchor_ctr: None,
+            wrap: None,
+            vert: None,
+            num_col: None,
+            spc_col: None,
+            autofit: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }));
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let insets = resolve_slide_text_insets(&tree);
+        assert_eq!(insets[0].1.l, 0, "authored lIns=0 is a real zero margin");
+        assert_eq!(insets[0].1.t, DEFAULT_INSET_T_EMU);
+        assert_eq!(insets[0].1.r, 182_880);
+        assert_eq!(insets[0].1.b, DEFAULT_INSET_B_EMU);
+    }
+
+    /// The title-placeholder line-spacing carve-out
+    /// ([`TITLE_LINE_SPACING_PCT1000`], PowerPoint's own built-in
+    /// titleStyle 85% — see `TextInsets::line_spacing_pct1000`'s doc
+    /// comment for the real-export measurement): a title resolves 85%, a
+    /// plain shape 100%.
+    #[test]
+    fn text_insets_title_placeholder_carries_the_85pct_line_spacing() {
+        let title = text_body(vec![para_with_runs(vec![run_with("T", None)])]);
+        let plain = text_body(vec![para_with_runs(vec![run_with("B", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_with_body_and_ph_type("a#1", "title", Some(title)),
+                shape_with_body("a#2", Some(plain)),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let insets = resolve_slide_text_insets(&tree);
+        assert_eq!(insets[0].1.line_spacing_pct1000, TITLE_LINE_SPACING_PCT1000);
+        assert_eq!(insets[1].1.line_spacing_pct1000, 100_000);
     }
 
     #[test]

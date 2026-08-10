@@ -317,6 +317,18 @@ pub struct GlyphRunPaint {
     /// justification: `xenon_layout::fill::justify_deltas` exists but is
     /// not yet wired to any gap-width computation here).
     pub line_start_offset_emu: i64,
+    /// This **shape's** own resolved vertical text offset, in EMU, added
+    /// to every line's own baseline (`xenon_core::text::TextInsets` top
+    /// inset plus vertical-anchor centering — `xenon_core::render::
+    /// build_glyph_runs`). `0` reproduces this type's pre-inset behavior
+    /// exactly (first line's baseline at `1 * ppem` below the shape's own
+    /// top edge). Unlike [`Self::line_start_offset_emu`], which is
+    /// per-*line* and only read when starting a new line, this is a single
+    /// per-*shape* constant every line of the shape carries identically —
+    /// `paint_glyph_run` folds it into each fresh baseline it computes, and
+    /// a continuing same-line run inherits it through the shared baseline
+    /// it is handed, so it is never double-applied within one line.
+    pub line_top_offset_emu: i64,
     /// Every glyph, in shaped (visual) order, EMU-space advances/offsets
     /// (`xenon_layout::shape::ShapedGlyph::to_emu`).
     pub glyphs: Vec<ShapedGlyphEmu>,
