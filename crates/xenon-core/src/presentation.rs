@@ -507,9 +507,22 @@ pub fn notes_master_part(package: &Package, limits: &XmlLimits) -> Option<String
 // model yet" scope language this continues). Deliberately narrow: each
 // entity below is exactly an [`ObjectId`] plus the part name
 // `slide_order`/`master_order`/`notes_master_part` already resolve —
-// nothing else. No shapes, no notes link, no full DM-A2 validation wired
-// to these types. Those remain the still-open, larger remainder of this
-// same ticket.
+// nothing else. No shapes, no full DM-A2 validation wired to these types.
+// Those remain the still-open, larger remainder of this same ticket.
+//
+// **Round 3 adds [`NotesSlide`] and wires [`Slide::notes_ref`]** (the
+// "no notes link" gap this section's own doc comment used to name —
+// confirmed absent by grepping the whole workspace for `notesSlide` before
+// starting: the only hits outside this run's own diff are
+// `xenon_model::lift`'s own `p:notesMasterIdLst` mining, which is a
+// presentation-level master list, not the per-slide `p:notesSlide`
+// relationship SPEC-01's `Slide.notes: Option<NotesSlideId>` field names).
+// `NotesSlide` follows the identical narrow shape `SlideLayout`/
+// `SlideMaster`/`NotesMaster`/`Theme` already established (`id` +
+// `part_name`, nothing else), resolved via the same [`find_rel_edge`]
+// recipe [`typed_layout_ref_for_slide`]/[`typed_theme_for_master`] already
+// use, applied to a slide's own `p:notesSlide` edge instead — see
+// [`typed_notes_ref_for_slide`] below.
 //
 // **Round 2 adds [`Theme`] and wires [`typed_theme_by_master`]** (the
 // `theme_by_master` gap this section's own doc comment used to name —
@@ -567,10 +580,12 @@ pub fn notes_master_part(package: &Package, limits: &XmlLimits) -> Option<String
 /// `docs/PROGRESS.md`'s own Next list has named since early in this
 /// project — see this module's own doc comment for the full account), and
 /// now also carrying a real, resolved [`layout_ref`](Slide::layout_ref)
-/// (SPEC-01 `Slide.layout_ref`, this run's own addition — see the
+/// (SPEC-01 `Slide.layout_ref`, a prior round's own addition) **and now a
+/// real, resolved [`notes_ref`](Slide::notes_ref)** (SPEC-01 `Slide.notes:
+/// Option<NotesSlideId>`, this round's own addition — see the
 /// section-level doc comment above). Still deliberately narrow beyond
-/// that: id + part name + layout_ref, nothing else — no shapes, no notes
-/// link. Those remain the still-open, larger part of this same ticket.
+/// that: id + part name + layout_ref + notes_ref, nothing else — no
+/// shapes. Those remain the still-open, larger part of this same ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slide {
     pub id: ObjectId,
@@ -590,6 +605,17 @@ pub struct Slide {
     /// [`validate_slide_layout_master_refs`] (DM-A2 step 2), which reports
     /// each anomaly shape with its own [`Diagnostic`] variant.
     pub layout_ref: Option<SlideLayout>,
+    /// The slide's own resolved notes-slide entity (SPEC-01 `Slide.notes:
+    /// Option<NotesSlideId>`), or `None` when the slide authors no
+    /// `p:notesSlide` relationship at all (the overwhelming common case —
+    /// most real slides carry no speaker notes) or the edge exists but its
+    /// target does not resolve (dangling/self-loop/external). Unlike
+    /// `layout_ref`, SPEC-01's own field table gives this field no
+    /// "required; may dangle" language — a slide legitimately has zero
+    /// notes slides, so `None` here is not itself an anomaly the way a
+    /// dangling `layout_ref` is; see [`typed_notes_ref_for_slide`]'s own
+    /// doc comment for the exact resolution recipe.
+    pub notes_ref: Option<NotesSlide>,
 }
 
 /// One entry of a presentation's own slide-master list, now
@@ -655,21 +681,76 @@ fn typed_layout_ref_for_slide(package: &Package, slide_part_name: &str) -> Optio
     })
 }
 
+// ---------------------------------------------------------------- notes_ref
+
+/// Relationship-type URI suffix IO-A1's edges use to find a slide's own
+/// notes-slide part — same "shared literal, duplicated per call site
+/// rather than threading a new shared-utility module through" posture
+/// [`SLIDE_LAYOUT_REL_SUFFIX`]/[`SLIDE_MASTER_REL_SUFFIX`]/
+/// [`THEME_REL_SUFFIX`]'s own doc comments already state. Distinct from
+/// `p:notesMasterIdLst`'s own presentation-level `p:notesMaster`
+/// relationship ([`notes_master_part`]/[`NotesMaster`] above, resolved from
+/// the officeDocument part's own rels): this is the *per-slide*
+/// `p:notesSlide` edge (SPEC-01's `Slide.notes: Option<NotesSlideId>`),
+/// authored on the SLIDE part's own rels instead.
+const NOTES_SLIDE_REL_SUFFIX: &str = "/notesSlide";
+
+/// One slide's own optional notes-slide entry (SPEC-01 `Slide.notes:
+/// Option<NotesSlideId>` — this round's new type; see the section-level doc
+/// comment above for why no such link existed anywhere in this codebase
+/// before this round, confirmed by grepping the whole workspace for
+/// `notesSlide` before starting: zero hits outside `xenon_model::lift`'s own
+/// raw-XML `p:notesMasterIdLst` mining, which is presentation-level, not
+/// per-slide). Deliberately narrow, the identical shape [`SlideLayout`]/
+/// [`SlideMaster`]/[`NotesMaster`]/[`Theme`] already established: id + the
+/// part name a slide's own `p:notesSlide` relationship edge resolves to,
+/// nothing else — no `TextBody`, no cross-link to the presentation's own
+/// [`NotesMaster`] (SPEC-01's own field table names no such field on this
+/// type; a notes slide's own notes-master ancestry, if ever modeled, is a
+/// distinct, larger ticket than this narrow slice).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotesSlide {
+    pub id: ObjectId,
+    pub part_name: String,
+}
+
+/// Resolve `slide_part_name`'s own `p:notesSlide` relationship edge to a
+/// typed [`NotesSlide`] — the real resolution step behind
+/// [`Slide::notes_ref`]. Reuses [`find_rel_edge`] (already shared by
+/// [`typed_layout_ref_for_slide`], [`typed_theme_for_master`], and
+/// [`validate_slide_layout_master_refs`]) rather than re-walking the rel
+/// graph a fifth way; `None` when the slide has no `p:notesSlide`-typed edge
+/// at all (the overwhelming common case — most real slides carry no speaker
+/// notes), or the edge exists but its target does not resolve
+/// (dangling/self-loop/external) — see [`Slide::notes_ref`]'s own doc
+/// comment for why those two distinct reasons are not told apart at this
+/// type's level, the same posture already established for `layout_ref`.
+fn typed_notes_ref_for_slide(package: &Package, slide_part_name: &str) -> Option<NotesSlide> {
+    let edge = find_rel_edge(package, slide_part_name, NOTES_SLIDE_REL_SUFFIX)?;
+    let target = edge.navigable_target()?;
+    Some(NotesSlide {
+        id: ObjectId::derive_part(target),
+        part_name: target.to_string(),
+    })
+}
+
 /// Typed counterpart of [`slide_order`]: the same resolved part-name list,
 /// each entry now carrying its own [`ObjectId`] (via
 /// [`ObjectId::derive_part`] — see that method's own doc comment for why
 /// this is a new, reasoned key-namespace extension rather than SPEC-01
-/// §5.1's own cNvPr-scoped formula) **and now its own resolved
-/// [`layout_ref`](Slide::layout_ref)**, via
-/// [`typed_layout_ref_for_slide`] — a real, independent rel-graph lookup
-/// *per slide*, not a value copied from one slide onto the rest (a real,
-/// plausible bug class for a `.map()` over a shared `package` — this run's
-/// own sabotage-then-revert test in this module's `#[cfg(test)]` proves
-/// exactly that: hard-coding every slide's `layout_ref` to the *first*
-/// slide's own resolved layout makes the multi-layout test below fail for
-/// the documented reason). Otherwise a thin wrapper, not a
-/// reimplementation — [`slide_order`]'s own rel-graph walk and
-/// `None`-vs-`Some(vec![])` semantics are reused as-is, unchanged.
+/// §5.1's own cNvPr-scoped formula), its own resolved
+/// [`layout_ref`](Slide::layout_ref) via [`typed_layout_ref_for_slide`],
+/// **and now its own resolved [`notes_ref`](Slide::notes_ref)** via
+/// [`typed_notes_ref_for_slide`] — each a real, independent rel-graph
+/// lookup *per slide*, not a value copied from one slide onto the rest (a
+/// real, plausible bug class for a `.map()` over a shared `package` —
+/// this module's own sabotage-then-revert tests in `#[cfg(test)]` prove
+/// exactly that for both fields: hard-coding every slide's `layout_ref`/
+/// `notes_ref` to the *first* slide's own resolved value makes the
+/// corresponding multi-slide "distinct per slide" test below fail for the
+/// documented reason). Otherwise a thin wrapper, not a reimplementation —
+/// [`slide_order`]'s own rel-graph walk and `None`-vs-`Some(vec![])`
+/// semantics are reused as-is, unchanged.
 #[must_use]
 pub fn typed_slide_order(package: &Package, limits: &XmlLimits) -> Option<Vec<Slide>> {
     Some(
@@ -678,6 +759,7 @@ pub fn typed_slide_order(package: &Package, limits: &XmlLimits) -> Option<Vec<Sl
             .map(|part_name| Slide {
                 id: ObjectId::derive_part(&part_name),
                 layout_ref: typed_layout_ref_for_slide(package, &part_name),
+                notes_ref: typed_notes_ref_for_slide(package, &part_name),
                 part_name,
             })
             .collect(),
@@ -1076,6 +1158,187 @@ mod tests {
         assert_eq!(
             typed[1].layout_ref, None,
             "slide2 has no slideLayout-typed relationship at all -- layout_ref must be None"
+        );
+    }
+
+    // -------------------------------------------------- Slide.notes_ref
+
+    const BARE_NOTES_SLIDE_XML: &[u8] =
+        br#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#;
+
+    /// slide1: a clean `slideLayout` edge plus a clean `notesSlide` edge to
+    /// `notesSlide1.xml`.
+    const SLIDE1_RELS_WITH_NOTES1: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+</Relationships>"#;
+
+    /// slide2: a clean `slideLayout` edge (same target as slide1's own)
+    /// plus a clean `notesSlide` edge to a **different** target,
+    /// `notesSlide2.xml`.
+    const SLIDE2_RELS_WITH_NOTES2: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide2.xml"/>
+</Relationships>"#;
+
+    /// slide1 (reused for the dangling case): a clean `slideLayout` edge
+    /// plus a `notesSlide` edge whose target is never a package member.
+    const SLIDE1_RELS_DANGLING_NOTES: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlideMissing.xml"/>
+</Relationships>"#;
+
+    /// None of this repo's own `corpus/00_smoke` fixtures author a
+    /// `p:notesSlide` relationship on any slide (confirmed by inspecting
+    /// each fixture's own `ppt/slides/_rels/*.rels` before writing this
+    /// test) -- `notes_ref` must be `None`, not fabricated, on every slide
+    /// of every fixture. The real presence case is proven separately, on a
+    /// real found file, by `crates/xenon-core/tests/presentation_e2e.rs`
+    /// (same file-disjoint-from-Test_Examples-dependent-hermetic-skip-tests
+    /// posture that file's own doc comment already establishes).
+    #[test]
+    fn typed_slide_order_notes_ref_is_none_on_real_fixtures_without_notesslide() {
+        for fixture in ["three-slides.pptx", "minimal.pptx", "one-title.pptx"] {
+            let bytes = fs::read(corpus_path(fixture)).expect("read fixture");
+            let package = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default())
+                .expect("package opens");
+            let limits = XmlLimits::default();
+            let typed = typed_slide_order(&package, &limits).expect("sldIdLst resolves");
+            assert!(
+                !typed.is_empty(),
+                "{fixture}: must resolve at least one slide"
+            );
+            for slide in &typed {
+                assert_eq!(
+                    slide.notes_ref, None,
+                    "{fixture}: {} authors no p:notesSlide relationship -- \
+                     notes_ref must be None",
+                    slide.part_name
+                );
+            }
+        }
+    }
+
+    /// Two slides, each pointing at a **different**, real, resolvable
+    /// `notesSlide` part -- the order/structure + anti-aliasing case none
+    /// of the real-fixture test above (all `None`) can exercise. Mirrors
+    /// `typed_slide_order_resolves_distinct_layout_ref_per_slide_not_aliased_to_the_first`'s
+    /// own structure/aliasing discipline, for `notes_ref` instead of
+    /// `layout_ref`. This is the test a `.map()`-over-`package` bug that
+    /// resolves every slide's `notes_ref` from the *first* slide's own
+    /// edge would fail -- confirmed for real by this run's own
+    /// sabotage-then-revert pass.
+    #[test]
+    fn typed_slide_order_resolves_distinct_notes_ref_per_slide_not_aliased_to_the_first() {
+        let zip = build_zip(&[
+            ("[Content_Types].xml", CT_XML),
+            ("_rels/.rels", PKG_RELS),
+            ("ppt/presentation.xml", PRESENTATION_XML_2_SLIDES),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                PRESENTATION_RELS_2_SLIDES,
+            ),
+            ("ppt/slides/slide1.xml", BARE_SLIDE_XML),
+            ("ppt/slides/_rels/slide1.xml.rels", SLIDE1_RELS_WITH_NOTES1),
+            ("ppt/slides/slide2.xml", BARE_SLIDE_XML),
+            ("ppt/slides/_rels/slide2.xml.rels", SLIDE2_RELS_WITH_NOTES2),
+            ("ppt/slideLayouts/slideLayout1.xml", BARE_LAYOUT_XML),
+            ("ppt/notesSlides/notesSlide1.xml", BARE_NOTES_SLIDE_XML),
+            ("ppt/notesSlides/notesSlide2.xml", BARE_NOTES_SLIDE_XML),
+        ]);
+        let package = Package::open(&zip, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let limits = XmlLimits::default();
+
+        let typed = typed_slide_order(&package, &limits).expect("sldIdLst resolves");
+        assert_eq!(typed.len(), 2);
+
+        let notes0 = typed[0]
+            .notes_ref
+            .as_ref()
+            .expect("slide1's own clean notesSlide edge must resolve");
+        let notes1 = typed[1]
+            .notes_ref
+            .as_ref()
+            .expect("slide2's own clean notesSlide edge must resolve");
+
+        assert!(
+            notes0.part_name.ends_with("notesSlide1.xml"),
+            "typed[0].notes_ref.part_name = {}",
+            notes0.part_name
+        );
+        assert!(
+            notes1.part_name.ends_with("notesSlide2.xml"),
+            "typed[1].notes_ref.part_name = {}",
+            notes1.part_name
+        );
+        assert_ne!(
+            notes0.part_name, notes1.part_name,
+            "each slide must resolve its OWN authored notes slide, not both \
+             collapsing onto the same (e.g. the first slide's) target"
+        );
+        assert_ne!(
+            notes0.id, notes1.id,
+            "distinct notes-slide parts must get distinct ObjectIds"
+        );
+
+        // Both slides also still resolve the SAME shared layout correctly
+        // -- proves notes_ref's own resolution doesn't clobber layout_ref,
+        // wired independently in the same typed_slide_order pass.
+        assert!(typed[0]
+            .layout_ref
+            .as_ref()
+            .expect("slide1's own layout edge must also resolve")
+            .part_name
+            .ends_with("slideLayout1.xml"));
+        assert!(typed[1]
+            .layout_ref
+            .as_ref()
+            .expect("slide2's own layout edge must also resolve")
+            .part_name
+            .ends_with("slideLayout1.xml"));
+    }
+
+    /// A `p:notesSlide` edge whose target is never a package member
+    /// (dangling), and a second slide with no `notesSlide`-typed
+    /// relationship at all -- `notes_ref` must be `None` in both cases,
+    /// not fabricated. Mirrors
+    /// `typed_slide_order_layout_ref_is_none_for_a_dangling_layout_edge`'s
+    /// own two-anomaly-shapes-in-one-package style.
+    #[test]
+    fn typed_slide_order_notes_ref_is_none_for_a_dangling_or_absent_notes_edge() {
+        let zip = build_zip(&[
+            ("[Content_Types].xml", CT_XML),
+            ("_rels/.rels", PKG_RELS),
+            ("ppt/presentation.xml", PRESENTATION_XML_2_SLIDES),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                PRESENTATION_RELS_2_SLIDES,
+            ),
+            ("ppt/slides/slide1.xml", BARE_SLIDE_XML),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                SLIDE1_RELS_DANGLING_NOTES,
+            ),
+            ("ppt/slides/slide2.xml", BARE_SLIDE_XML),
+            ("ppt/slides/_rels/slide2.xml.rels", SLIDE1_RELS_CLEAN),
+        ]);
+        let package = Package::open(&zip, &OpcLimits::default(), &XmlLimits::default())
+            .expect("package opens");
+        let limits = XmlLimits::default();
+
+        let typed = typed_slide_order(&package, &limits).expect("sldIdLst resolves");
+        assert_eq!(typed.len(), 2);
+        assert_eq!(
+            typed[0].notes_ref, None,
+            "slide1's own notesSlide edge is dangling -- notes_ref must be None"
+        );
+        assert_eq!(
+            typed[1].notes_ref, None,
+            "slide2 has no notesSlide-typed relationship at all -- notes_ref must be None"
         );
     }
 

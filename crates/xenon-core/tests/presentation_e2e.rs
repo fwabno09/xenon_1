@@ -85,7 +85,13 @@ fn test_examples_google_slides_pptx_or_skip(name: &str) -> Option<Vec<u8>> {
 /// (`unzip -p ... ppt/presentation.xml` / `ppt/_rels/presentation.xml.rels`)
 /// before writing this test: `rId1` -> `ppt/slideMasters/slideMaster1.xml`,
 /// `rId3` -> `ppt/notesMasters/notesMaster1.xml`, both real parts present
-/// in the package (confirmed via the same raw listing).
+/// in the package (confirmed via the same raw listing). This same deck's
+/// one slide, `ppt/slides/slide1.xml`, also authors a per-slide
+/// `p:notesSlide` relationship (`rId2` -> `ppt/notesSlides/notesSlide1.xml`,
+/// confirmed the same way against `ppt/slides/_rels/slide1.xml.rels`) --
+/// real-file evidence for `Slide.notes_ref`
+/// ([`xenon_core::presentation::NotesSlide`]), distinct from this same
+/// deck's own presentation-level notes-master link exercised above.
 #[test]
 fn real_world_lo_sd_cshapes_resolves_both_master_and_notes_master_parts() {
     let Some(bytes) = test_examples_pptx_or_skip("lo_sd_cshapes.pptx") else {
@@ -134,6 +140,32 @@ fn real_world_lo_sd_cshapes_resolves_both_master_and_notes_master_parts() {
         .expect("notesMasterIdLst resolves on this real found file (typed)");
     assert_eq!(typed_notes.part_name, notes_master);
     assert_eq!(typed_notes.id, ObjectId::derive_part(&notes_master));
+
+    // The one slide's own per-slide `p:notesSlide` link (SPEC-01
+    // `Slide.notes`, distinct from the presentation-level notes-master link
+    // asserted above) must resolve to the real, package-present
+    // `notesSlide1.xml` part.
+    let slides = typed_slide_order(&package, &limits).expect("sldIdLst resolves");
+    assert_eq!(slides.len(), 1, "this fixture has exactly one slide");
+    let notes_ref = slides[0]
+        .notes_ref
+        .as_ref()
+        .expect("this real found file's one slide authors a resolving p:notesSlide edge");
+    assert!(
+        notes_ref.part_name.ends_with("notesSlide1.xml"),
+        "notes_ref.part_name = {}",
+        notes_ref.part_name
+    );
+    assert!(
+        package.part(&notes_ref.part_name).is_some(),
+        "resolved notes-slide part {} must actually exist in the package",
+        notes_ref.part_name
+    );
+    assert_eq!(
+        notes_ref.id,
+        ObjectId::derive_part(&notes_ref.part_name),
+        "NotesSlide.id must be exactly ObjectId::derive_part(part_name)"
+    );
 }
 
 /// `gslides_001_minimal_outline_3sl.pptx`: a real Google-Slides-exported
