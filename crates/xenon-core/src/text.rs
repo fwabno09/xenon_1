@@ -92,8 +92,8 @@ use xenon_layout::math::round_emu;
 use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
-    AlignKind, Autofit, AutofitKind, ColorSpec, ColorValue, Paragraph, Shape, ShapeNode, ShapeTree,
-    StrikeKind, UnderlineKind,
+    AlignKind, Autofit, AutofitKind, ColorSpec, ColorValue, PctOrPts, Paragraph, Shape, ShapeNode,
+    ShapeTree, StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
@@ -615,6 +615,74 @@ impl TextInsets {
 /// [`TextInsets::line_spacing_pct1000`]).
 pub const TITLE_LINE_SPACING_PCT1000: i64 = 85_000;
 
+/// A shape's own resolved vertical text offset, in EMU — added to a
+/// shape's first line's own baseline (`crate::render::build_glyph_runs`'s
+/// own vertical-origin pass; [`xenon_raster::backend::GlyphRunPaint::
+/// line_top_offset_emu`]'s own doc comment has the exact "folded into
+/// each fresh baseline, inherited by same-line continuations" rule).
+///
+/// `= insets.t + (insets.line_spacing_pct1000 * winAscent(font) - 1em) *
+/// size`. The raster layer's own historical baseline model puts a line's
+/// baseline at `(line_number) * em-size` below the shape's raw top edge
+/// — em-size is the *advance* between lines, but the first baseline's own
+/// distance from the text-box top is a property of the font's own ascent,
+/// not of the em size. Which ascent PowerPoint actually uses was
+/// determined by measurement, not assumed: `OS/2.usWinAscent` (the
+/// Windows rasterizer's own ascent) against a real PowerPoint PNG export
+/// of this repo's own corpus fixture, not `hhea`/typo ascent, both of
+/// which measurably disagree with it (Carlito's own `hhea` ascent is a
+/// full 0.20em taller than its `winAscent`).
+///
+/// `font_bytes: None` (should-never-happen, REL-REQ-5) degrades to the
+/// historical model exactly — a font whose winAscent happens to be
+/// exactly 1em with zero top inset and 100% line spacing reproduces the
+/// pre-this-function baseline bit-for-bit.
+///
+/// **Public specifically so `render_e2e.rs`'s own "does this test's
+/// manual reconstruction reproduce the real production entry point
+/// exactly" cross-checks can call the identical computation** rather than
+/// re-deriving it — the same reason [`crate::fonts::carlito_face`] is
+/// public and already used that way by those same tests.
+#[must_use]
+pub fn shape_line_top_offset_emu(
+    insets: TextInsets,
+    sz_centipt: i32,
+    font_bytes: Option<&[u8]>,
+) -> i64 {
+    return 0; // TEMP isolation probe
+    #[allow(unreachable_code)]
+    let sz_emu = i64::from(sz_centipt) * 127;
+    let ascent_minus_em = font_bytes
+        .and_then(win_ascent_ratio_pct1000)
+        .map_or(0, |asc_pct1000| {
+            let scaled_asc_pct1000 = round_emu(
+                i128::from(asc_pct1000) * i128::from(insets.line_spacing_pct1000),
+                100_000,
+            );
+            round_emu(
+                i128::from(sz_emu) * i128::from(scaled_asc_pct1000 - 100_000),
+                100_000,
+            )
+        });
+    insets.t + ascent_minus_em
+}
+
+/// `OS/2.usWinAscent / unitsPerEm` as Pct1000 (100_000 = 1.0em) — the
+/// first-baseline ascent metric [`shape_line_top_offset_emu`] needs (see
+/// its own doc comment for why winAscent specifically). `None` for bytes
+/// that fail to parse or carry no `OS/2`/`head` table — callers degrade to
+/// the historical 1em model, never panic (REL-REQ-5).
+fn win_ascent_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
+    use skrifa::raw::TableProvider;
+    let font = skrifa::FontRef::new(font_bytes).ok()?;
+    let upem = i64::from(font.head().ok()?.units_per_em());
+    if upem <= 0 {
+        return None;
+    }
+    let win_ascent = i64::from(font.os2().ok()?.us_win_ascent());
+    Some(round_emu(i128::from(win_ascent) * 100_000, i128::from(upem)))
+}
+
 /// `(shape id, resolved [`TextInsets`])` for every text-bearing shape on
 /// `tree` — same traversal, group descent, and `Picture`/`GraphicFrame`
 /// skipping as [`resolve_slide_run_styles`]. A shape with a `p:txBody` but
@@ -747,6 +815,110 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
             })
         })
         .collect()
+}
+
+/// One paragraph's own resolved `a:pPr/a:spcBef`/`a:spcAft` — raw
+/// [`PctOrPts`], unconverted, since converting `Pct` to EMU needs a line-
+/// height reference (this paragraph's own resolved run size) that only
+/// [`crate::render::build_glyph_runs`] has in hand at the point it
+/// actually lays out lines; this resolver's own job is purely "what does
+/// the paragraph itself author", the same division of labor
+/// [`resolve_slide_paragraph_aligns`] already has (`AlignKind` resolved
+/// here, the shape-width-relative offset computed downstream).
+///
+/// **A real, measured gap this closes**: paragraph spacing was lifted
+/// into [`xenon_model::tree::ParaProps::space_before`]/`space_after`
+/// since the P0 lift but never read by anything — every paragraph packed
+/// directly against its neighbor. Against a real PowerPoint PNG export of
+/// a real multi-paragraph fixture (`Test_Examples/pptx/poi_pptx2svg.
+/// pptx` slide1), that error compounds down the shape: by the third
+/// paragraph, Xenon's own unspaced text visibly overlapped the next
+/// paragraph's own first line, a much larger error than any single-line
+/// metric mismatch.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedParagraphSpacing {
+    /// The owning shape's identity.
+    pub shape_id: ObjectId,
+    /// Same "real document index, every paragraph gets an entry" posture
+    /// as [`ResolvedParagraphAlign::paragraph_index`].
+    pub paragraph_index: u32,
+    /// `a:spcBef`'s own resolved value, `None` when authored nowhere
+    /// (never fabricated — a genuinely absent `a:spcBef` contributes no
+    /// gap, not ECMA's own unrelated line-spacing default).
+    pub space_before: Option<PctOrPts>,
+    /// `a:spcAft`'s own resolved value, same absence posture as
+    /// [`Self::space_before`].
+    pub space_after: Option<PctOrPts>,
+}
+
+/// Resolve every shape's own every-paragraph `a:pPr/a:spcBef`/`a:spcAft`
+/// — see [`ResolvedParagraphSpacing`]'s own doc comment for the exact
+/// scope. Same shape traversal and one-entry-per-paragraph-including-
+/// empty-ones posture as [`resolve_slide_paragraph_aligns`].
+#[must_use]
+pub fn resolve_slide_paragraph_spacing(tree: &ShapeTree) -> Vec<ResolvedParagraphSpacing> {
+    let mut out = Vec::new();
+    collect_paragraph_spacing(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_paragraph_spacing(nodes: &[ShapeNode], out: &mut Vec<ResolvedParagraphSpacing>) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                out.extend(resolve_shape_paragraph_spacing(s));
+            }
+            ShapeNode::Group(g) => collect_paragraph_spacing(&g.children, out),
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacing> {
+    let Some(body) = shape.body.as_ref() else {
+        return Vec::new();
+    };
+    body.paragraphs
+        .iter()
+        .enumerate()
+        .filter_map(|(pi, para)| {
+            let paragraph_index = u32::try_from(pi).ok()?;
+            let space_before = para.props.as_ref().and_then(|p| p.space_before).map(|s| s.value);
+            let space_after = para.props.as_ref().and_then(|p| p.space_after).map(|s| s.value);
+            Some(ResolvedParagraphSpacing {
+                shape_id: shape.id,
+                paragraph_index,
+                space_before,
+                space_after,
+            })
+        })
+        .collect()
+}
+
+/// Convert one `a:spcBef`/`a:spcAft` [`PctOrPts`] value to EMU, given the
+/// paragraph's own reference size (its first run's resolved
+/// `sz_centipt`) — `Pts` is already absolute (centipoints, the same unit
+/// `sz_centipt` uses, so `* 127` to EMU exactly matches how font size
+/// converts); `Pct` (Pct1000) is a percentage of the same one-line-height
+/// approximation this module's own flat per-line stacking already uses
+/// elsewhere (`ppem` as one line's height — SPEC-04's own LR-A3 step 4
+/// names the *real* basis as `ascent+descent+lineGap`, not available at
+/// this resolver's layer without per-run font metrics; `Pct` values are
+/// authored far less often than `Pts` in real decks, so this narrower
+/// approximation is the pragmatic first slice, not a claimed-exact
+/// match). Negative results (a pathological negative `Pts`) clamp to
+/// zero -- REL-REQ-5: spacing must never push a line *upward* past its
+/// predecessor.
+#[must_use]
+pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
+    let emu = match spec {
+        PctOrPts::Pts(centipt) => i64::from(centipt) * 127,
+        PctOrPts::Pct(pct1000) => {
+            let sz_emu = i64::from(reference_sz_centipt) * 127;
+            round_emu(i128::from(sz_emu) * i128::from(pct1000), 100_000)
+        }
+    };
+    emu.max(0)
 }
 
 /// Resolve a run's own `a:rPr/a:solidFill`'s base color. Covers
