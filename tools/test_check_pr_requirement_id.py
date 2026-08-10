@@ -186,6 +186,109 @@ class TestLookAlikesDoNotFalselySatisfyTheGate(RepoTestCase):
         self.assertIsNone(checker.REQ_ID_RE.search("AB-SEQUENCE-9"))
 
 
+class TestSpecTouchLabelSatisfiesTheGate(RepoTestCase):
+    def test_label_alone_satisfies_gate_with_no_citation_or_attestation(self):
+        self.write("crates/xenon-layout/src/fill.rs", "fn a() {}\n")
+        self.commit_all("layout: change wrapping behavior")
+        ok, reason = checker.check(
+            self.range_from_root(),
+            "Just a description, nothing else.",
+            cwd=self.repo,
+            labels=["spec-touch"],
+        )
+        self.assertTrue(ok)
+        self.assertIn("spec-touch", reason)
+
+    def test_label_not_first_in_list_still_satisfies_gate(self):
+        # Order/structure check (standing test-writing discipline): a
+        # checker that only inspected labels[0] would wrongly reject this
+        # -- the real label is present but not in the first slot.
+        self.write("crates/xenon-model/src/tree.rs", "fn a() {}\n")
+        self.commit_all("model: add a field")
+        ok, reason = checker.check(
+            self.range_from_root(),
+            "no citation here",
+            cwd=self.repo,
+            labels=["defect", "good-first", "spec-touch"],
+        )
+        self.assertTrue(ok)
+
+    def test_label_match_is_case_insensitive(self):
+        self.write("crates/xenon-opc/src/reader.rs", "fn a() {}\n")
+        self.commit_all("opc: change part resolution")
+        ok, _ = checker.check(
+            self.range_from_root(),
+            "no citation here",
+            cwd=self.repo,
+            labels=["Spec-Touch"],
+        )
+        self.assertTrue(ok)
+
+    def test_unrelated_labels_alone_do_not_satisfy_gate(self):
+        self.write("crates/xenon-raster/src/paint.rs", "fn a() {}\n")
+        self.commit_all("raster: change paint order")
+        ok, reason = checker.check(
+            self.range_from_root(),
+            "no citation here",
+            cwd=self.repo,
+            labels=["defect", "good-first", "docs-drift"],
+        )
+        self.assertFalse(ok)
+        self.assertIn("DEV-REQ-2", reason)
+
+    def test_labels_none_behaves_identically_to_omitting_the_argument(self):
+        # Backward-compatibility check: callers written before the label
+        # route existed (or a PR genuinely carrying zero labels) pass
+        # `labels=None` (or nothing); this must not change the pre-
+        # existing citation/attestation-only behavior.
+        self.write("crates/xenon-layout/src/fill.rs", "fn a() {}\n")
+        self.commit_all("layout: change wrapping behavior")
+        ok_default, reason_default = checker.check(
+            self.range_from_root(), "no citation here", cwd=self.repo
+        )
+        ok_explicit_none, reason_explicit_none = checker.check(
+            self.range_from_root(), "no citation here", cwd=self.repo, labels=None
+        )
+        self.assertEqual(ok_default, ok_explicit_none)
+        self.assertEqual(reason_default, reason_explicit_none)
+        self.assertFalse(ok_default)
+
+    def test_empty_labels_list_behaves_like_no_labels(self):
+        self.write("crates/xenon-layout/src/fill.rs", "fn a() {}\n")
+        self.commit_all("layout: change wrapping behavior")
+        ok, _ = checker.check(
+            self.range_from_root(), "no citation here", cwd=self.repo, labels=[]
+        )
+        self.assertFalse(ok)
+
+
+class TestSpecTouchLabelLookAlikesDoNotFalselySatisfy(RepoTestCase):
+    def test_label_that_merely_contains_spec_touch_as_a_substring_does_not_match(self):
+        # A full label-name equality check, not a substring search --
+        # "non-spec-touch" and "spec-touched" are different real labels
+        # a repo could plausibly have, and neither certifies the same
+        # thing DEV-REQ-2's actual `spec-touch` label does.
+        self.write("crates/xenon-core/src/engine.rs", "fn a() {}\n")
+        self.commit_all("core: change dispatch")
+        ok, reason = checker.check(
+            self.range_from_root(),
+            "no citation here",
+            cwd=self.repo,
+            labels=["non-spec-touch", "spec-touched"],
+        )
+        self.assertFalse(ok)
+        self.assertIn("DEV-REQ-2", reason)
+
+    def test_has_spec_touch_label_direct_boundary_check(self):
+        self.assertFalse(checker.has_spec_touch_label(["spec-touched"]))
+        self.assertFalse(checker.has_spec_touch_label(["non-spec-touch"]))
+        self.assertFalse(checker.has_spec_touch_label([]))
+        self.assertFalse(checker.has_spec_touch_label(None))
+        self.assertTrue(checker.has_spec_touch_label(["spec-touch"]))
+        self.assertTrue(checker.has_spec_touch_label(["SPEC-TOUCH"]))
+        self.assertTrue(checker.has_spec_touch_label([" spec-touch "]))
+
+
 class TestCliEntryPoint(RepoTestCase):
     def test_cli_exit_codes_match_the_library(self):
         self.write("crates/xenon-opc/src/reader.rs", "fn a() {}\n")
@@ -216,6 +319,83 @@ class TestCliEntryPoint(RepoTestCase):
             self.assertEqual(bad.returncode, 1)
             self.assertIn("DEV-REQ-2", bad.stderr)
             self.assertIn("crates/xenon-opc/src/reader.rs", bad.stderr)
+
+    def test_cli_accepts_optional_labels_file_and_the_label_route_passes(self):
+        self.write("crates/xenon-verify/src/report.rs", "fn a() {}\n")
+        self.commit_all("verify: change report shape")
+
+        with tempfile.TemporaryDirectory() as bodydir:
+            no_citation_body = Path(bodydir) / "body.txt"
+            no_citation_body.write_text("no citation, no attestation\n", encoding="utf-8")
+
+            # Without a labels file at all: still fails (pre-existing
+            # two-route behavior, proven unchanged by this new argument's
+            # mere availability).
+            without_labels = subprocess.run(
+                [sys.executable, str(SCRIPT), self.range_from_root(), str(no_citation_body)],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(without_labels.returncode, 1)
+
+            # A labels file present but lacking the real label: still fails.
+            unrelated_labels = Path(bodydir) / "unrelated_labels.txt"
+            unrelated_labels.write_text("defect\ngood-first\n", encoding="utf-8")
+            with_unrelated_labels = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    self.range_from_root(),
+                    str(no_citation_body),
+                    str(unrelated_labels),
+                ],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(with_unrelated_labels.returncode, 1)
+
+            # A labels file carrying the real spec-touch label (plus a
+            # blank line, proving blank-line tolerance) passes via the
+            # third route.
+            spec_touch_labels = Path(bodydir) / "spec_touch_labels.txt"
+            spec_touch_labels.write_text("defect\n\nspec-touch\n", encoding="utf-8")
+            with_spec_touch = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    self.range_from_root(),
+                    str(no_citation_body),
+                    str(spec_touch_labels),
+                ],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(with_spec_touch.returncode, 0, with_spec_touch.stderr)
+            self.assertIn("spec-touch", with_spec_touch.stderr)
+
+    def test_cli_missing_labels_file_is_a_usage_error(self):
+        self.write("crates/xenon-verify/src/report.rs", "fn a() {}\n")
+        self.commit_all("verify: change report shape")
+        with tempfile.TemporaryDirectory() as bodydir:
+            body = Path(bodydir) / "body.txt"
+            body.write_text("IO-REQ-23\n", encoding="utf-8")
+            missing_labels = Path(bodydir) / "does_not_exist.txt"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    self.range_from_root(),
+                    str(body),
+                    str(missing_labels),
+                ],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,13 @@
 #                                     PR body cite a real XX-REQ-n/XX-INV-n
 #                                     id or an explicit no-normative-change
 #                                     attestation); see that job's comment.
+#                                     Round-3 slice (same job): a third
+#                                     route, the `spec-touch` label
+#                                     (DEV-REQ-2's own text names it
+#                                     alongside the attestation), now also
+#                                     satisfies the gate — see
+#                                     tools/extract_pr_labels.py and that
+#                                     job's own comment below.
 # Deferred until their subjects exist: feature-matrix (no [features] tables
 # yet, ARCH-REQ-15), cbindgen header golden (no ABI surface yet), grep-lints
 # with red fixtures (lint-fixture ticket), fuzz smoke (W2 fuzz targets).
@@ -55,12 +62,29 @@
 # the gate on an engine diff, same as any other missing citation), but
 # that specific GitHub Actions env-var-unset-vs-empty behavior is asserted
 # from documentation, not from a run. See docs/PROGRESS.md.
+#
+# `pull_request:` `types:` below is explicit (rather than GitHub's own
+# default of [opened, synchronize, reopened]) because `pr-requirement-id`
+# now has a route — the `spec-touch` label — whose truth value can change
+# without a new commit (a reviewer applies the label after reading the
+# diff, per DEV-REQ-2's own "explicit ... attestation by the reviewer"
+# framing for the sibling no-normative-change route). `labeled`/`unlabeled`
+# re-run the check when that happens; `edited` is included for the same
+# reason on the existing body-citation route (a contributor filling in the
+# Requirement IDs section after already pushing commits, a realistic
+# authoring order this file's trigger list previously did not re-check
+# automatically). None of this is verified against a real Actions runner
+# yet — see this file's own STATUS note above; the same "asserted from
+# documentation, not from a run" caveat applies to `labeled`/`unlabeled`/
+# `edited` re-triggering as already applies to the base/head SHA and body
+# seams.
 name: ci
 
 on:
   push:
     branches: [master]
   pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
 env:
   CARGO_TERM_COLOR: always
@@ -142,7 +166,7 @@ jobs:
             "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
 
   pr-requirement-id:
-    name: PR cites a requirement id or attests no-normative-change (DEV-REQ-2)
+    name: PR cites a requirement id, attests no-normative-change, or carries spec-touch (DEV-REQ-2)
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     steps:
@@ -166,16 +190,42 @@ jobs:
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr_body.txt"
+      # DEV-REQ-2's third route (round-3 slice): the `spec-touch` label.
+      # `github.event.pull_request.labels` is a JSON array of label
+      # objects (not free text a PR author controls directly --- applying
+      # a label needs triage/write access on this repo --- but written to
+      # a file via the same `env:` indirection as the body above anyway,
+      # for the identical injection-avoidance reason and for consistency).
+      # tools/extract_pr_labels.py turns that JSON into the plain
+      # newline-separated name list check_pr_requirement_id.py's optional
+      # third CLI argument expects; see that script's own module doc and
+      # tools/test_extract_pr_labels.py for its sabotage-then-revert-proven
+      # test suite. A PR with zero labels produces an empty JSON array,
+      # which extract_pr_labels.py turns into an empty (not missing) file
+      # --- check_pr_requirement_id.py treats that identically to "no
+      # labels-file argument at all" (see that script's own module doc).
+      - name: write PR labels to a file (spec-touch label route, DEV-REQ-2)
+        env:
+          PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels) }}
+        run: |
+          printf '%s' "$PR_LABELS_JSON" > "$RUNNER_TEMP/pr_labels.json"
+          python3 tools/extract_pr_labels.py "$RUNNER_TEMP/pr_labels.json" "$RUNNER_TEMP/pr_labels.txt"
       # DEV-REQ-2: a diff touching engine-behavior source (crates/*/src/**.rs)
-      # must have its PR body cite a real XX-REQ-n/XX-INV-n id or the
-      # literal no-normative-change attestation (see
-      # .github/PULL_REQUEST_TEMPLATE.md's own Requirement IDs section).
-      # See tools/check_pr_requirement_id.py's own module doc for exactly
-      # what counts as "engine-behavior", and
-      # tools/test_check_pr_requirement_id.py for the sabotage-then-revert-
-      # proven test suite backing this gate.
-      - name: diff touches engine-behavior paths => body must cite a requirement id or attest no-normative-change
+      # must have its PR body cite a real XX-REQ-n/XX-INV-n id, the literal
+      # no-normative-change attestation (see
+      # .github/PULL_REQUEST_TEMPLATE.md's own Requirement IDs section), or
+      # carry the repo's `spec-touch` label. See
+      # tools/check_pr_requirement_id.py's own module doc for exactly what
+      # counts as "engine-behavior" and for the honest caveat on the label
+      # route (recognizing the label is wired and tested here; the label
+      # itself must still be created once in this repo's real GitHub
+      # settings by a maintainer --- a live/manual step no script in this
+      # tree can perform), and tools/test_check_pr_requirement_id.py for
+      # the sabotage-then-revert-proven test suite backing all three
+      # routes.
+      - name: diff touches engine-behavior paths => body must cite a requirement id, attest no-normative-change, or the PR must carry spec-touch
         run: |
           python3 tools/check_pr_requirement_id.py \
             "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" \
-            "$RUNNER_TEMP/pr_body.txt"
+            "$RUNNER_TEMP/pr_body.txt" \
+            "$RUNNER_TEMP/pr_labels.txt"
