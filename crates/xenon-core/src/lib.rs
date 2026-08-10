@@ -36,6 +36,17 @@
 //! scope and for why the other five named query kinds (`document`,
 //! `slide`, `shape`, `text`, `diagnostics`, `fonts`) parse but are not yet
 //! answered.
+//!
+//! **Mutation + changeset slice**: [`engine::Engine`] now owns a
+//! `xenon_model::session::EditSession` and exposes three typed mutation
+//! methods (`set_run_text`, `set_shape_transform`, `add_slide`),
+//! `reset_mutations`, and `last_changeset` — the first time SPEC-03's
+//! IO-REQ-22 `ChangeSet` is produced by the code that does the mutating
+//! rather than hand-built inside a test. `last_changeset` returns the
+//! typed `ChangeSet` rather than the spec's `-> String` JSON projection;
+//! [`engine`]'s own module doc comment states exactly why, and names that
+//! projection as the remaining gap. [`error::map_edit_error`] is the new
+//! catalog-mapping arm those methods need.
 #![forbid(unsafe_code)]
 
 pub mod bundle;

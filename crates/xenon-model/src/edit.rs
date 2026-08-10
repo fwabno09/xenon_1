@@ -20,7 +20,16 @@
 //! - `ChangeSet`/loss-detector integration (SPEC-03's dirty-tracking and
 //!   fidelity-loss reporting machinery — this function's own "everything
 //!   else byte-identical" guarantee is proven by test, not by a detector
-//!   that would catch a regression automatically);
+//!   that would catch a regression automatically). **Partly closed since**:
+//!   [`crate::session::EditSession`] wraps three of this module's entry
+//!   points ([`set_run_text_and_reserialize`],
+//!   [`set_shape_transform_and_reserialize`], [`add_slide_and_reserialize`])
+//!   and records a real `xenon_opc::changeset::ChangeSet` for each, which
+//!   `xenon_core::container_loss::verify_no_silent_loss` then checks
+//!   against the real bytes — so for those three the guarantee IS
+//!   detector-backed now. The other thirty-three entry points in this
+//!   module still have no session method and record nothing; that table
+//!   lives in [`crate::session`]'s own module doc comment;
 //! - atomicity/undo (this function either returns a whole new buffer or
 //!   an error; there is no in-place mutation of caller state to roll
 //!   back, but there is also no undo/redo stack, multi-op transactions,

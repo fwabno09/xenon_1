@@ -17,22 +17,31 @@
 //! engine::Engine`] method.
 //!
 //! **Not yet mapped here** (an honest scope note, not an oversight this
-//! run missed): `xenon_model::lift::LiftError`, `xenon_model::edit::
-//! EditError`, `xenon_opc::writer::WriteError`. None of them are
-//! reachable from [`crate::engine::Engine::open`]/[`crate::engine::Engine::
-//! slide_count`] yet (this run's own slice covers only `open`'s fatal
-//! class), and `EditError`'s own doc comment already states it
-//! deliberately sits outside this catalog until a real `apply_transaction`
-//! lands ("a first-slice standalone function is not the API boundary
-//! those codes describe"). Extend this module's `map_*` functions, not a
-//! second file, when that day comes.
+//! run missed): `xenon_model::lift::LiftError`, `xenon_opc::writer::
+//! WriteError` in its own right. Neither is reachable as a top-level
+//! failure from any [`crate::engine::Engine`] method (both only ever
+//! arrive already wrapped inside a `xenon_model::edit::EditError`, which
+//! [`map_edit_error`] does classify). Extend this module's `map_*`
+//! functions, not a second file, when that changes.
 //!
-//! **Now mapped, this slice:** `xenon_opc::package_loss::
+//! **Now mapped, earlier slice:** `xenon_opc::package_loss::
 //! DetectPackageLossesError` ([`map_detect_package_losses_error`]) — the
 //! first real (non-test) caller of `xenon_opc::changeset::ChangeSet`/
 //! `xenon_opc::package_loss::detect_package_losses` anywhere in this
 //! workspace, `crate::container_loss::verify_no_silent_loss`.
+//!
+//! **Now mapped, this slice:** `xenon_model::edit::EditError`
+//! ([`map_edit_error`]) — reachable for the first time because
+//! [`crate::engine::Engine`] grew real mutation methods over a
+//! `xenon_model::session::EditSession`. The scope note above used to say
+//! `EditError` "deliberately sits outside this catalog until a real
+//! `apply_transaction` lands"; that day has partly arrived — the typed
+//! per-op methods those three mutations are reachable through are exactly
+//! what `apply_transaction`'s JSON front door will dispatch to, so the
+//! mapping belongs here now rather than being deferred to the day the JSON
+//! parser is written.
 
+use xenon_model::edit::EditError;
 use xenon_model::package::PackageError;
 use xenon_opc::container::ContainerError;
 use xenon_opc::package_loss::DetectPackageLossesError;
@@ -322,6 +331,69 @@ pub fn map_detect_package_losses_error(stage: &str, e: &DetectPackageLossesError
         DetectPackageLossesError::PartUnreadable { part, source } => {
             map_container_error(&format!("{stage}.part_unreadable:{part}"), source)
         }
+    }
+}
+
+/// The `EditError` -> `XnError` mapping for the mutation methods
+/// [`crate::engine::Engine`] exposes over a `xenon_model::session::
+/// EditSession`.
+///
+/// **Deliberately grouped, with a catch-all.** `EditError` has upwards of
+/// sixty variants today and grows every time `xenon_model::edit` gains
+/// another write primitive. An exhaustive match here would turn every new
+/// primitive in a *different* crate into a compile error in this one, and
+/// would be a standing merge-conflict magnet in a workspace where that
+/// enum is under continuous concurrent extension — so this function
+/// classifies by *catalog class* instead, naming explicitly only the
+/// groups whose code is genuinely something other than
+/// `E_MUTATION_REJECTED`:
+///
+/// - `Container(inner)` delegates to [`map_container_error`] — the input
+///   bytes were refused at the container layer, which is not a mutation
+///   judgement at all.
+/// - `Write(_)` is `E_SERIALIZE` (9): the mutation itself was accepted and
+///   the failure happened while writing the new package out — exactly the
+///   catalog's own serialize class.
+/// - `Internal { .. }` is `E_INTERNAL` (99): `EditError::Internal`'s own
+///   doc comment describes it as a detected-impossible class.
+/// - `PartNotFound`/`ShapeNotFound` are `E_UNKNOWN_OBJECT` (7): the caller
+///   addressed something that does not exist, the catalog's own name for
+///   that condition.
+/// - `ParagraphIndexOutOfRange`/`RunIndexOutOfRange`/
+///   `ParagraphInsertIndexOutOfRange` are `E_RANGE` (6): a real container
+///   was addressed at an index outside it.
+/// - Everything else — every validation guard (`InvalidRunText`,
+///   `InvalidExtent`, `NoTransformChangeRequested`, the whole
+///   `Unsupported*`/`Invalid*` family, `Xml`/`Lift` on a part that will
+///   not parse or lift) — is `E_MUTATION_REJECTED` (8), which is precisely
+///   what the catalog reserves that code for: the engine declined to
+///   perform the requested change.
+///
+/// The `Display` text of the original error is preserved verbatim in the
+/// message, so the grouping never costs the caller the specific reason.
+#[must_use]
+pub fn map_edit_error(stage: &str, e: &EditError) -> XnError {
+    match e {
+        EditError::Container(inner) => map_container_error(stage, inner),
+        EditError::Write(_) => XnError::new(XnCode::Serialize, stage, format!("E_SERIALIZE: {e}")),
+        EditError::Internal { .. } => {
+            XnError::new(XnCode::Internal, stage, format!("E_INTERNAL: {e}"))
+        }
+        EditError::PartNotFound { .. } | EditError::ShapeNotFound { .. } => XnError::new(
+            XnCode::UnknownObject,
+            stage,
+            format!("E_UNKNOWN_OBJECT: {e}"),
+        ),
+        EditError::ParagraphIndexOutOfRange { .. }
+        | EditError::RunIndexOutOfRange { .. }
+        | EditError::ParagraphInsertIndexOutOfRange { .. } => {
+            XnError::new(XnCode::Range, stage, format!("E_RANGE: {e}"))
+        }
+        _ => XnError::new(
+            XnCode::MutationRejected,
+            stage,
+            format!("E_MUTATION_REJECTED: {e}"),
+        ),
     }
 }
 

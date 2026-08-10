@@ -268,8 +268,7 @@ impl EditSession {
         shape_id: ObjectId,
         edit: ShapeTransformEdit,
     ) -> Result<(), EditError> {
-        let edited =
-            set_shape_transform_and_reserialize(&self.current, part_name, shape_id, edit)?;
+        let edited = set_shape_transform_and_reserialize(&self.current, part_name, shape_id, edit)?;
         self.current = edited;
         self.changes
             .record_touch(part_name, Some(shape_xfrm_node_path(shape_id)));
@@ -648,8 +647,12 @@ mod tests {
         assert_eq!(first, "/ppt/slides/slide4.xml");
         assert_eq!(second, "/ppt/slides/slide5.xml");
 
-        assert!(session.changeset().covers_part_added("/ppt/slides/slide4.xml"));
-        assert!(session.changeset().covers_part_added("/ppt/slides/slide5.xml"));
+        assert!(session
+            .changeset()
+            .covers_part_added("/ppt/slides/slide4.xml"));
+        assert!(session
+            .changeset()
+            .covers_part_added("/ppt/slides/slide5.xml"));
         assert_eq!(
             session.changeset().structure().len(),
             8,

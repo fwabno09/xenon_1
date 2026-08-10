@@ -35,8 +35,11 @@
 //! `changeset` is accepted as a caller-supplied fact, not derived here:
 //! this module does not know how any given caller produced its edited
 //! bytes (a `xenon_model::edit::*_and_reserialize` call, a hand-built
-//! `ChangeSet`, or in the future a real `Engine::apply_transaction`
-//! session) — it only ever checks the `ChangeSet`'s own claims against the
+//! `ChangeSet`, a real `xenon_model::session::EditSession` /
+//! `Engine::last_changeset` recording — which
+//! `tests/engine_changeset_e2e.rs` now feeds straight into this function —
+//! or in the future a real `Engine::apply_transaction` session) — it only
+//! ever checks the `ChangeSet`'s own claims against the
 //! real byte-level deltas between the two packages, exactly IO-A4's own
 //! step 4 contract ("find a covering ChangeSet record ... covered =>
 //! explained; else unexplained").

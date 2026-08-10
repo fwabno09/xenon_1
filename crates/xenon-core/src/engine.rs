@@ -5,15 +5,41 @@
 //! [`Engine::model_view`] exist so far — `model_view` only answers the
 //! `"meta"` query kind for now (API-REQ-4/5's other five named kinds
 //! parse but return a documented "recognized, not yet implemented"
-//! `E_QUERY`; see `crate::model_view`'s own module doc comment). Every
-//! other method the spec's "Rust surface listing" section names (`verify`,
+//! `E_QUERY`; see `crate::model_view`'s own module doc comment). Handle
+//! lifecycle (API-REQ-24: the FFI slot registry, generations, busy/
+//! poisoned/closed states) is out of scope here — this `Engine` is a bare
+//! Rust value with no interior mutability; the spec's own text scopes the
+//! registry to "handle validation" at the FFI boundary, not to this crate.
+//!
+//! **Mutation + changeset slice (this run).** The `Engine` now owns a
+//! `xenon_model::session::EditSession` alongside its `Package`, so it can
+//! apply real edits to the open document and answer
+//! [`Engine::last_changeset`] with what those edits actually recorded
+//! (IO-REQ-22). Three typed mutation methods exist —
+//! [`Engine::set_run_text`], [`Engine::set_shape_transform`],
+//! [`Engine::add_slide`] — plus [`Engine::reset_mutations`] (the spec's
+//! own method name and signature) and [`Engine::document_bytes`].
+//!
+//! Still unimplemented from the spec's "Rust surface listing": `verify`,
 //! `render_png`, `thumbnail_png`, `compile_timeline`, `apply_transaction`,
-//! `last_changeset`, `reset_mutations`, `serialize`, `cancel_handle`) is
-//! still unimplemented. Handle lifecycle (API-REQ-24: the FFI slot
-//! registry, generations, busy/poisoned/closed states) is out of scope
-//! here too — this `Engine` is a bare Rust value with no interior
-//! mutability; the spec's own text scopes the registry to "handle
-//! validation" at the FFI boundary, not to this crate.
+//! `serialize`, `cancel_handle`.
+//!
+//! **`last_changeset`'s signature deviates from the spec, deliberately and
+//! visibly.** The Rust surface listing gives `pub fn last_changeset(&self)
+//! -> String`, and App. E pins that string's schema as `{"transactions":
+//! [{txn_id, seq, op, target, old, new}…], "serialized": bool,
+//! "loss_summary": null|LossReport}`. Not one of those three fields can be
+//! filled honestly today: `txn_id`/`seq` are minted by
+//! `apply_transaction`, which does not exist; `serialized` reports whether
+//! `serialize` has run, which does not exist either; `loss_summary` needs
+//! the loss detector wired into a serialize path that likewise does not
+//! exist. Emitting that JSON now would mean emitting three constants —
+//! precisely the "returns a canned value" failure this slice exists to
+//! avoid. So this method returns the real, typed, IO-REQ-22 `ChangeSet`
+//! instead, and the `-> String` projection is named here as the honest
+//! remaining gap rather than faked. The typed accessor is what a future
+//! `apply_transaction` will project *from*, so nothing here has to be
+//! unwound to get there.
 //!
 //! **Why this lives in `xenon-core` and not `xenon-ffi`**, despite
 //! `xenon-ffi`'s own stub doc comment describing itself as owning "the
@@ -33,11 +59,15 @@
 //! (`ContainerError`/`PackageError`'s own doc comments already say the
 //! mapping site is `xenon-core`).
 
+use xenon_model::edit::ShapeTransformEdit;
+use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
+use xenon_model::session::EditSession;
+use xenon_opc::changeset::ChangeSet;
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 
-use crate::error::{map_package_error, XnCode, XnError};
+use crate::error::{map_edit_error, map_package_error, XnCode, XnError};
 use crate::render::slide_part_names;
 
 /// API-REQ-28's named byte attachment. `blobs[0]` must be named
@@ -58,11 +88,23 @@ const MAX_ATTACHMENT_NAME_LEN: usize = 256;
 const MAX_ATTACHMENTS: usize = 64;
 const MAX_TOTAL_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 
-/// An opened document. Read-only so far — see the module doc comment for
-/// the full list of not-yet-implemented spec methods.
+/// An opened document: the lifted model (`package`) and the edit session
+/// that owns the document's bytes plus its IO-REQ-22 `ChangeSet`.
+///
+/// The two are kept in lockstep by [`Engine::commit_edit`]: a successful
+/// mutation re-opens the package from the freshly produced bytes before
+/// either field is replaced, so `package` never describes a document
+/// different from the one `session.bytes()` holds — a stale `package`
+/// would make [`Engine::slide_count`] and [`Engine::model_view`] answer
+/// about the pre-edit document while `last_changeset` described the
+/// post-edit one.
+///
+/// See the module doc comment for the full list of still-unimplemented
+/// spec methods.
 #[derive(Debug)]
 pub struct Engine {
     package: Package,
+    session: EditSession,
 }
 
 /// API-REQ-28's blob-attachment grammar, checked before any byte of
@@ -169,7 +211,10 @@ impl Engine {
         let xml_limits = XmlLimits::default();
         let package = Package::open(blobs[0].bytes, &opc_limits, &xml_limits)
             .map_err(|e| map_package_error("open", &e))?;
-        Ok(Engine { package })
+        Ok(Engine {
+            package,
+            session: EditSession::new(blobs[0].bytes),
+        })
     }
 
     /// API-REQ-4/5's `slide_count`: true presentation order
@@ -241,6 +286,191 @@ impl Engine {
             "{{\"modelview_version\":\"0.1\",\"kind\":\"meta\",\"slide_count\":{slide_count},\
              \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}}}}"
         )
+    }
+
+    // ------------------------------------------------ mutation + changeset
+
+    /// IO-REQ-22: everything the mutations applied to this engine actually
+    /// recorded — `(part, node-path)` touches and structural records — in
+    /// the order the ops ran. Empty on a freshly opened document (the
+    /// spec's own stated default) and empty again after
+    /// [`Engine::reset_mutations`].
+    ///
+    /// **Returns the typed `ChangeSet`, not the spec's `String`** — see the
+    /// module doc comment for the full argument. Short version: App. E's
+    /// changeset JSON has exactly three top-level fields and all three
+    /// (`transactions`, `serialized`, `loss_summary`) depend on engine
+    /// methods that do not exist yet, so building that string today would
+    /// mean emitting constants.
+    ///
+    /// Only the three ops this engine exposes methods for record anything.
+    /// A caller that reaches around the engine and calls one of
+    /// `xenon_model::edit`'s other thirty-three write primitives directly
+    /// gets no record here — `xenon_model::session::EditSession`'s own
+    /// module doc comment carries the exact wired/not-wired table.
+    #[must_use]
+    pub fn last_changeset(&self) -> &ChangeSet {
+        self.session.changeset()
+    }
+
+    /// The document's current bytes: as opened, or as of the last
+    /// successful mutation.
+    ///
+    /// This is **not** SPEC-07's `serialize` (which returns
+    /// `(Vec<u8>, String)` and, per SPEC-03 IO-A4 step 6, must run the
+    /// zero-silent-loss detector and refuse to emit bytes on an
+    /// unexplained delta). It is the plain byte accessor a caller needs to
+    /// hand `(original, current, changeset)` to
+    /// [`crate::container_loss::verify_no_silent_loss`] themselves — which
+    /// is exactly what this crate's own `engine_changeset_e2e.rs` does to
+    /// prove the recorded changeset is not merely *present* but *correct*.
+    /// Naming it `document_bytes` rather than `serialize` keeps the spec's
+    /// method name free for the day its full contract can be honoured.
+    #[must_use]
+    pub fn document_bytes(&self) -> &[u8] {
+        self.session.bytes()
+    }
+
+    /// The bytes this engine was opened on — the "input" side of IO-A4's
+    /// two-package comparison, retained across mutations so a caller can
+    /// run that comparison without having kept its own copy.
+    #[must_use]
+    pub fn original_document_bytes(&self) -> &[u8] {
+        self.session.original_bytes()
+    }
+
+    /// SPEC-07's `reset_mutations` (exact name and signature from the Rust
+    /// surface listing): discard every mutation applied since `open`.
+    ///
+    /// Bytes revert to the as-opened document, the changeset returns to
+    /// empty, and the lifted `package` is restored to the one `open` built
+    /// — all three together. Infallible by construction: the bytes being
+    /// restored are the ones `Engine::open` already opened successfully, so
+    /// re-opening them cannot fail for a reason `open` did not already
+    /// reject. That re-open is nonetheless performed rather than assumed;
+    /// if it were ever to fail, the engine keeps its current package rather
+    /// than silently pairing reset bytes with a stale model, and the
+    /// [`Engine::last_changeset`] reset still stands (the changeset must
+    /// never outlive the deltas it claims to explain).
+    pub fn reset_mutations(&mut self) {
+        self.session.reset();
+        let opc_limits = OpcLimits::default();
+        let xml_limits = XmlLimits::default();
+        if let Ok(package) = Package::open(self.session.bytes(), &opc_limits, &xml_limits) {
+            self.package = package;
+        }
+    }
+
+    /// SPEC-07's frozen `set_run_text` op, as a typed method: replace one
+    /// run's literal characters on `part_name`'s shape `shape_id`, and
+    /// record the touch that explains it.
+    ///
+    /// This is the typed call a future `apply_transaction` will dispatch
+    /// its `{"set_run_text": {...}}` op to once a JSON parser exists in
+    /// this workspace; it is not itself the JSON front door.
+    ///
+    /// # Errors
+    /// Every `xenon_model::edit::EditError` class the underlying primitive
+    /// raises, classified through [`map_edit_error`] —
+    /// `E_UNKNOWN_OBJECT` for an unresolvable part/shape, `E_RANGE` for an
+    /// out-of-range paragraph/run index, `E_MUTATION_REJECTED` for a
+    /// rejected value (e.g. text carrying a control character XML 1.0's
+    /// own `Char` production excludes). Plus `map_package_error`'s classes
+    /// if the produced package somehow fails to re-open (see
+    /// [`Engine::commit_edit`]). On any error the engine is left exactly as
+    /// it was: same bytes, same package, same changeset.
+    pub fn set_run_text(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+        text: &str,
+    ) -> Result<(), XnError> {
+        let mut staged = self.session.clone();
+        staged
+            .set_run_text(part_name, shape_id, paragraph_index, run_index, text)
+            .map_err(|e| map_edit_error("set_run_text", &e))?;
+        self.commit_edit("set_run_text", staged)
+    }
+
+    /// SPEC-07's frozen `set_shape_transform` op, as a typed method: move,
+    /// resize, rotate, and/or flip one shape, and record the touch that
+    /// explains it.
+    ///
+    /// # Errors
+    /// As [`Engine::set_run_text`], plus `E_MUTATION_REJECTED` for an
+    /// all-`None` [`ShapeTransformEdit`] (nothing was asked for, so nothing
+    /// is changed and — importantly — nothing is recorded) and for a
+    /// negative extent.
+    pub fn set_shape_transform(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        edit: ShapeTransformEdit,
+    ) -> Result<(), XnError> {
+        let mut staged = self.session.clone();
+        staged
+            .set_shape_transform(part_name, shape_id, edit)
+            .map_err(|e| map_edit_error("set_shape_transform", &e))?;
+        self.commit_edit("set_shape_transform", staged)
+    }
+
+    /// Append a blank slide, and record the full structural story: the two
+    /// parts added, the relationship minted on
+    /// `/ppt/_rels/presentation.xml.rels`, the `[Content_Types].xml`
+    /// override, and the touches on the three pre-existing parts rewritten
+    /// in the process. Returns the new slide's part name.
+    ///
+    /// Not one of SPEC-07's frozen transaction ops (DM-REQ-17's set is
+    /// `set_run_text`/`set_shape_transform`/`reset_all`) — it is exposed
+    /// here because it is the only primitive in the engine that produces
+    /// `StructureChange` records at all, and a `last_changeset` that could
+    /// only ever return touches would leave half of IO-REQ-22's own data
+    /// shape unreachable from the API.
+    ///
+    /// # Errors
+    /// Every `EditError` class `xenon_model::edit::add_slide_and_
+    /// reserialize` raises, classified through [`map_edit_error`] (most of
+    /// its preconditions — no `p:sldIdLst`, no namespace declaration, no
+    /// slide-1 layout relationship — land on `E_MUTATION_REJECTED`), plus
+    /// [`Engine::commit_edit`]'s re-open classes.
+    pub fn add_slide(&mut self) -> Result<String, XnError> {
+        let mut staged = self.session.clone();
+        let new_part = staged
+            .add_slide()
+            .map_err(|e| map_edit_error("add_slide", &e))?;
+        self.commit_edit("add_slide", staged)?;
+        Ok(new_part)
+    }
+
+    /// Re-open the package from a staged session's bytes and, only if that
+    /// succeeds, adopt both. The staging discipline (mutate a clone, commit
+    /// on success) is what makes every mutation method on this type
+    /// all-or-nothing across all three pieces of engine state.
+    ///
+    /// The clone costs one copy of the document bytes per op. That is
+    /// stated plainly rather than optimized away: SPEC-07's real
+    /// transactional writer is expected to hold a live model and apply ops
+    /// in place, and the honest description of this slice is "correct
+    /// first, and openly not the eventual design" — a half-committed
+    /// engine (new bytes, stale model) is a much worse property to ship
+    /// than an extra memcpy.
+    ///
+    /// # Errors
+    /// `map_package_error`'s classes if the bytes the mutation produced do
+    /// not re-open as a package. That is a genuine engine bug rather than
+    /// caller error, but it is surfaced as the real container/package class
+    /// rather than flattened to `E_INTERNAL`, because the detail those
+    /// classes carry is what would actually diagnose it.
+    fn commit_edit(&mut self, stage: &str, staged: EditSession) -> Result<(), XnError> {
+        let opc_limits = OpcLimits::default();
+        let xml_limits = XmlLimits::default();
+        let package = Package::open(staged.bytes(), &opc_limits, &xml_limits)
+            .map_err(|e| map_package_error(stage, &e))?;
+        self.package = package;
+        self.session = staged;
+        Ok(())
     }
 }
 

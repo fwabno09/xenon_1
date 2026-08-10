@@ -19,11 +19,15 @@
 //! wires it into `Package::open`.
 //!
 //! `changeset` defines `ChangeSet` (IO-REQ-22): the generic, open-ended
-//! touch/structure-record log a future part-adding write primitive would
-//! declare against — distinct from, and not wired into, the closed
-//! `EditOpKind`-specific mechanism `crates/xenon-model/src/loss.rs`
-//! already uses for today's three frozen ops (see that module's own doc
-//! comment for the relationship). `package_loss` consumes a `ChangeSet`
+//! touch/structure-record log write primitives declare against — distinct
+//! from, and not wired into, the closed `EditOpKind`-specific mechanism
+//! `crates/xenon-model/src/loss.rs` already uses for today's three frozen
+//! ops (see that module's own doc comment for the relationship). It has a
+//! real producer as of the `xenon_model::session::EditSession` slice
+//! (three of `xenon_model::edit`'s write primitives record into one; that
+//! module's doc comment carries the exact table), surfaced through
+//! `xenon_core::engine::Engine::last_changeset`. `package_loss` consumes a
+//! `ChangeSet`
 //! to run IO-A4 steps 1-4 at the container/byte layer over two whole OPC
 //! packages — again a distinct, complementary piece from
 //! `xenon_model::loss::detect_losses`'s XML-structural one, not a

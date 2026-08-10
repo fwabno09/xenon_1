@@ -24,12 +24,23 @@
 //! part-adding op (inserting a new slide, a new media part, a new
 //! relationship) will need to declare against, at the container layer
 //! `xenon-opc` owns per SPEC-03 §5 ("Consumes: byte stream (Read+Seek);
-//! ChangeSet from the model choke point"). It is *not* wired into
-//! `xenon-model`'s write primitives or its own `detect_losses` (both live
-//! in the avoided file) — this is a standalone, independently testable
-//! data type plus a companion container-level detector
-//! ([`crate::package_loss`]) that consumes it, proven against real
-//! fixture bytes, ready for that future wiring.
+//! ChangeSet from the model choke point").
+//!
+//! **That future wiring has since partly arrived** (an update to this
+//! paragraph, which used to read "It is *not* wired into `xenon-model`'s
+//! write primitives"): `xenon_model::session::EditSession` is a real model
+//! choke point that constructs one of these and appends to it as it
+//! mutates, and `xenon_core::engine::Engine::last_changeset` hands it out.
+//! Three of `xenon_model::edit`'s thirty-six write primitives are wired
+//! that way so far — including `add_slide_and_reserialize`, the one that
+//! actually produces [`StructureChange`] records — with the exact
+//! wired/not-wired table stated in `EditSession`'s own module doc comment.
+//! Everything below still holds independently of that wiring: this is a
+//! standalone, independently testable data type plus a companion
+//! container-level detector ([`crate::package_loss`]) that consumes it.
+//! It is still not wired into `xenon-model`'s own `detect_losses` (which
+//! lives in the avoided file and runs the closed, per-op `EditOpKind`
+//! mechanism described above).
 //!
 //! A `ChangeSet` is a log, not a current-state snapshot: `record_*` only
 //! ever appends (mirrors the rId high-water-mark philosophy elsewhere in
