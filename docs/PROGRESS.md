@@ -4,6 +4,21 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Ninety-ninth run**: out-of-band fix (direct user bug report, not the
+  editing-operations loop) — `xenon-raster::render::render_scene_png_core`
+  no longer paints a hardcoded `Rgba8::BLACK` hairline stroke on a shape
+  with no resolvable line color at any inheritance level; it paints
+  nothing, matching real PowerPoint/ECMA-376 (absent `a:ln` = no line).
+  `render_slide_png`/`render_slide_png_with_chain` (the older, deliberately
+  non-theme-aware "always show outline boxes" pair) keep their exact prior
+  behavior by explicitly synthesizing the same all-black stroke themselves
+  now, rather than relying on the raster core's old implicit default.
+  Landed alongside wave 3 running concurrently and uncommitted; confirmed
+  zero file overlap. Full workspace test suite green except one
+  pre-existing, independently-confirmed-unrelated wave-3 failure
+  (`edit_reorder_slides_e2e`). Commit `146ce1e`. See "Done" below for the
+  full account, including two tests a plain doc-comment grep missed and
+  only the real test suite caught.
 - **Ninety-eighth run**: wave 2 of the editing-operations buildout — 6
   more clusters: `add_title_and_reserialize` (placeholder-linked, not a
   plain text box — inherits position from the slide's own layout),
@@ -5058,6 +5073,133 @@ warnings` both clean on the final committed tree; `layer_check` 3/3.
   entry appearing in this same shared file mid-edit — routed around
   entirely, zero file overlap in the actual source/test files either side
   touched.
+
+## Done (this iteration, 2026-08-10 ninety-ninth run — renderer default-
+## border fix, out-of-band direct user request, not the editing-operations
+## loop)
+- **Not a loop-cadence iteration**: a direct, interactive user bug report
+  (a screenshot of `My_presentation.pptx` — see the "My presentation"/
+  random-deck demos a few runs back — open in real PowerPoint, visibly
+  missing the black outline Xenon's own render showed around an unstyled
+  text box), followed by the explicit instruction "fix the renderer to
+  not draw default borders." Landed while wave 3 (slide delete/dup/
+  reorder, add image, add table+cell edit, table rows/cols, paragraph
+  spacing/tabs, shape autofit) was still running as an uncommitted
+  background wave — confirmed zero file-path overlap before touching
+  anything (`git status --short` on the four files this run touches was
+  clean both before and after wave 3's own concurrent writes to
+  `xenon-model`/`xenon-opc`/`xenon-verify`), and again immediately before
+  committing.
+- **Root cause**: `crates/xenon-raster/src/render.rs`'s
+  `render_scene_png_core` resolved a shape's stroke color as
+  `strokes.iter().find(...).map_or(Rgba8::BLACK, |&(_, s)| s)` — a shape
+  absent from the resolved `strokes` list (no `a:ln` color at any
+  inheritance level: direct, `p:style/a:lnRef`, or placeholder chain)
+  fell back to a hardcoded black hairline stroke instead of painting
+  nothing. Real PowerPoint, and ECMA-376 itself, treat an absent `a:ln`
+  as "no line," not "a default one" — confirmed directly against the
+  user's own screenshot and the raw saved XML (the reported shape's
+  `p:spPr` has only `a:xfrm`/`a:prstGeom`, no fill, no line element at
+  all). The default predates real fill/line resolution entirely — it's
+  the original SPEC-05 v0 "every rect is stroked outline-only, never
+  filled" slice's own posture (`xenon-raster/src/raster.rs`'s module
+  doc), never revisited once real `a:ln` resolution (`xenon-core::theme`)
+  was built on top.
+- **Fix**: `stroke` is now `Option<Rgba8>` (`.map` not `.map_or`) in
+  `render_scene_png_core`, and all three `backend.stroke_quad{,_ellipse,
+  _polygon}` call sites are gated on `if let Some(stroke) = stroke` —
+  the exact same "absent = no paint, never fabricated" posture `fill`
+  already had one line above. Verified this is the semantically complete
+  fix, not a partial one: `xenon-core::theme::shape_line_solid_fill`
+  already resolves `None` uniformly for "no `a:ln`", "`a:ln` present with
+  explicit `a:noFill`", AND "`a:ln` present but its fill choice is an
+  unsupported `a:gradFill`/`a:pattFill`" — all three collapse to the same
+  "absent from `strokes`" signal this fix now correctly treats as "paint
+  nothing," matching the same conservative-on-unresolved philosophy
+  `fills`/`gradients` already use elsewhere in this codebase.
+- **The two "simple path" entry points were deliberately NOT changed in
+  effect**: `render_slide_png`/`render_slide_png_with_chain`
+  (`crates/xenon-core/src/render.rs`) are an older, explicitly
+  non-theme-aware pair — their own doc comments and `render_e2e.rs`'s own
+  tests (`ascii_text_resolves_its_one_textbox_at_the_authored_position`,
+  `schemeclr_solid_fill_is_ignored_by_the_simple_and_chain_only_paths`,
+  the whole `real_world_graphicframe_resolves_geometry_with_no_
+  fabricated_pixels` family) pin an *unconditional* black outline on
+  every shape as this pair's own deliberate, still-supported contract
+  ("show me the geometry as boxes," never real fill/line authoring).
+  Rather than let the shared raster-layer fix silently blank these two
+  out, both now explicitly synthesize `resolved.shapes.iter().map(|s|
+  (s.id, Rgba8::BLACK))` themselves before calling
+  `render_scene_png_with_fills_kinds_and_strokes` — moving the default
+  from an implicit raster-core fallback to an explicit choice made by
+  the one caller that still wants it. Byte-for-byte identical output for
+  both functions, confirmed by every pre-existing `render_e2e.rs` test
+  for them passing unchanged. The real, user-facing pipeline
+  (`render_slide_png_with_theme`, what the `xenon` CLI and both
+  `My_presentation.pptx` demos actually call) is the one that changed
+  behavior.
+- **Doc comments corrected, not just code**: six stale doc-comment sites
+  across `xenon-core/src/render.rs` (the `SlideSceneWithFills::strokes`/
+  `unpaintable` field docs, `render_slide_png`/`render_slide_png_with_
+  theme`'s own doc comments, `resolve_slide_render_inputs`'s inline
+  comment) and one in `xenon-raster/src/render.rs`
+  (`render_scene_png_with_fills_kinds_and_strokes`'s doc comment) that
+  described the old hardcoded-black default as intentional, permanent
+  behavior — left accurate for whoever reads this code next rather than
+  quietly going stale.
+- **Five tests depended on the old default and were rewritten, not
+  deleted** (each now supplies a real resolved stroke color so the
+  property actually under test is verified independent of color
+  resolution, same technique throughout):
+  `xenon-raster/src/render.rs`'s `resolved_stroke_color_paints_the_
+  outline_instead_of_the_hardcoded_black_default` (renamed
+  `shape_absent_from_strokes_paints_no_outline_but_a_resolved_stroke_
+  color_paints_one` — now asserts the no-color case stays background-
+  colored, not just "achromatic"), `resolved_stroke_width_darkens_more_
+  pixels_than_the_default_hairline`, `the_hairline_default_width_itself_
+  scales_with_k`, and `resolved_stroke_style_reaches_the_backend_and_
+  still_renders` (all three now pin a real `Rgba8::BLACK` stroke entry
+  so width/scale/style have something to modulate); `xenon-core/tests/
+  render_e2e.rs`'s `real_entry_point_paints_a_genuine_dash_gap_not_a_
+  solid_line` fixture's bare `<a:ln w="19050"><a:prstDash val="dash"/>
+  </a:ln>` (no fill child at all) gained an explicit `<a:solidFill>` so
+  the dash-pattern assertion isn't accidentally coupled to color
+  resolution either. The first four were found by grepping doc comments
+  for "default"/"hairline" before touching code; the dash-fixture one and
+  `resolved_stroke_style_...` were NOT caught by that grep (no matching
+  keywords in their own comments) and only surfaced by actually running
+  the full suite — static grepping alone was not sufficient here, logged
+  as a reminder for whoever does the next rendering-default change.
+- **Pre-existing, unrelated failure correctly ruled out, not just
+  assumed**: `edit_reorder_slides_e2e.rs::real_file_reorder_moves_
+  visual_content_to_the_correct_new_position` (wave 3's own new,
+  uncommitted test) fails both with and without this run's changes —
+  confirmed with `git stash push -- <this run's 3 tracked files>`
+  (pathspec-scoped, never touching wave 3's own dirty/untracked files),
+  re-running the test against the unstashed pre-fix tree, seeing the
+  identical failure class (a wrong marker color at a reordered position
+  — a content/position mix-up in `reorder_slides_and_reserialize`
+  itself, unrelated to stroke painting), then `git stash pop` by
+  explicit stash name to restore. A second, unrelated concurrent
+  instance's own stash (`stash@{1}`, a `paragraph alignment` WIP)
+  was sitting in the stash list throughout and was left untouched —
+  popped by name, not by index, specifically to avoid the "In flight"
+  section's own ninety-first-run near-miss precedent (racing another
+  instance's stash). Not fixed here — wave 3's own review phase owns it;
+  `crates/xenon-model/src/edit.rs` was actively dirty/uncommitted
+  throughout this run and out of scope.
+- **Verification**: full `cargo build --workspace` clean;
+  `cargo test --workspace --no-fail-fast` — every crate green except the
+  one pre-existing, independently-confirmed-unrelated reorder failure
+  above; `cargo clippy -p xenon-raster -p xenon-core --all-targets` zero
+  warnings on this run's own files (one pre-existing warning in wave 3's
+  own dirty `edit.rs`, not touched); `cargo fmt --check` clean on this
+  run's own four files specifically (wave 3's own untracked `zz_*`
+  example files have their own pending formatting, not this run's to
+  fix). Committed as `146ce1e`, four files
+  (`crates/xenon-core/src/render.rs`, `crates/xenon-raster/src/
+  render.rs`, `crates/xenon-core/tests/edit_e2e.rs`,
+  `crates/xenon-core/tests/render_e2e.rs`), staged by explicit filename.
 
 ## Done (this iteration, 2026-08-06 ninety-eighth run — wave 2: title
 ## placeholder, add-slide, shadow, hyperlink, bullets, paragraph alignment)
