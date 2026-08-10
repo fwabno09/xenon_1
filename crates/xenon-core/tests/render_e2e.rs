@@ -208,25 +208,30 @@ fn apply_paragraph_alignment_for_test(
     align: xenon_model::tree::AlignKind,
     shape_width_emu: Option<i64>,
     is_last_line: bool,
+    insets: xenon_core::text::TextInsets,
 ) {
     use xenon_model::tree::AlignKind;
+    for (_, g) in entries.iter_mut() {
+        g.line_start_offset_emu = insets.l;
+    }
     let Some(shape_width_emu) = shape_width_emu else {
         return;
     };
+    let content_width_emu = shape_width_emu - insets.l - insets.r;
     let line_width_emu: i64 = entries
         .iter()
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
         .sum();
     match align {
         AlignKind::Center => {
-            let offset =
-                xenon_layout::math::round_emu(i128::from(shape_width_emu - line_width_emu), 2);
+            let offset = insets.l
+                + xenon_layout::math::round_emu(i128::from(content_width_emu - line_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
         }
         AlignKind::Right => {
-            let offset = shape_width_emu - line_width_emu;
+            let offset = insets.l + content_width_emu - line_width_emu;
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
@@ -4024,6 +4029,11 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                 .iter()
                 .find(|s| s.id == shape_id)
                 .map(|s| s.local_ext.0);
+            let insets = resolved
+                .text_insets
+                .iter()
+                .find(|(id, _)| *id == shape_id)
+                .map_or_else(xenon_core::text::TextInsets::default, |&(_, i)| i);
 
             if j - i > 1 {
                 let group: Vec<MultiRunTestInput> = runs[i..j]
@@ -4039,7 +4049,8 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                                 align,
                                 shape_width_emu,
                                 idx == last_idx,
-                            );
+                            insets,
+                        );
                             let line_index = next_line_index;
                             for (id, mut paint) in line_entries {
                                 paint.line_index = line_index;
@@ -4059,6 +4070,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                             align,
                             shape_width_emu,
                             true,
+                        insets,
                         );
                         for (id, paint) in line_entries {
                             let mut paint = paint;
@@ -4093,7 +4105,8 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                                 align,
                                 shape_width_emu,
                                 idx == last_idx,
-                            );
+                            insets,
+                        );
                             let (id, mut paint) = single.remove(0);
                             paint.line_index = next_line_index;
                             next_line_index += 1;
@@ -4107,6 +4120,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                             align,
                             shape_width_emu,
                             true,
+                        insets,
                         );
                         let (id, mut paint) = single.remove(0);
                         paint.line_index = next_line_index;
@@ -4116,6 +4130,33 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                 }
             }
             i = j;
+        }
+        // Mirror `xenon_core::render::build_glyph_runs`'s own vertical-
+        // origin post-pass exactly, via the same public function
+        // production calls -- see `shape_line_top_offset_emu`'s own doc
+        // comment for why this is a shared function, not a re-derivation.
+        let mut vk = 0usize;
+        while vk < out.len() {
+            let shape_id = out[vk].0;
+            let mut vend = vk + 1;
+            while vend < out.len() && out[vend].0 == shape_id {
+                vend += 1;
+            }
+            let insets = resolved
+                .text_insets
+                .iter()
+                .find(|(id, _)| *id == shape_id)
+                .map_or(xenon_core::text::TextInsets::ZERO, |&(_, i)| i);
+            let first = &out[vk].1;
+            let top_offset = xenon_core::text::shape_line_top_offset_emu(
+                insets,
+                first.sz_centipt,
+                first.font_bytes,
+            );
+            for (_, g) in &mut out[vk..vend] {
+                g.line_top_offset_emu = top_offset;
+            }
+            vk = vend;
         }
         out
     };
@@ -4145,6 +4186,27 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     // must match the real production entry point exactly.
     let real_entry_point_png =
         render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    if as_authored_png != real_entry_point_png {
+        let (w1, h1, p1) = decode_png(&as_authored_png);
+        let (w2, h2, p2) = decode_png(&real_entry_point_png);
+        eprintln!("DEBUG dims: manual=({w1},{h1}) real=({w2},{h2})");
+        if (w1, h1) == (w2, h2) {
+            let mut first = None;
+            let mut count = 0;
+            for y in 0..h1 {
+                for x in 0..w1 {
+                    let i = ((y * w1 + x) * 4) as usize;
+                    if p1[i..i + 4] != p2[i..i + 4] {
+                        count += 1;
+                        if first.is_none() {
+                            first = Some((x, y, p1[i..i + 4].to_vec(), p2[i..i + 4].to_vec()));
+                        }
+                    }
+                }
+            }
+            eprintln!("DEBUG diff_px={count} first={first:?}");
+        }
+    }
     assert_eq!(
         as_authored_png, real_entry_point_png,
         "this test's own manual (shape_id, paragraph_index, run_index) join must reproduce \
@@ -4516,6 +4578,33 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             }
             i = j;
         }
+        // Mirror `xenon_core::render::build_glyph_runs`'s own vertical-
+        // origin post-pass exactly, via the same public function
+        // production calls -- see `shape_line_top_offset_emu`'s own doc
+        // comment for why this is a shared function, not a re-derivation.
+        let mut vk = 0usize;
+        while vk < out.len() {
+            let shape_id = out[vk].0;
+            let mut vend = vk + 1;
+            while vend < out.len() && out[vend].0 == shape_id {
+                vend += 1;
+            }
+            let insets = resolved
+                .text_insets
+                .iter()
+                .find(|(id, _)| *id == shape_id)
+                .map_or(xenon_core::text::TextInsets::ZERO, |&(_, i)| i);
+            let first = &out[vk].1;
+            let top_offset = xenon_core::text::shape_line_top_offset_emu(
+                insets,
+                first.sz_centipt,
+                first.font_bytes,
+            );
+            for (_, g) in &mut out[vk..vend] {
+                g.line_top_offset_emu = top_offset;
+            }
+            vk = vend;
+        }
         out
     };
 
@@ -4545,6 +4634,27 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     // an artificial rig" proof the bold test performs.
     let real_entry_point_png =
         render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    if as_authored_png != real_entry_point_png {
+        let (w1, h1, p1) = decode_png(&as_authored_png);
+        let (w2, h2, p2) = decode_png(&real_entry_point_png);
+        eprintln!("DEBUG dims: manual=({w1},{h1}) real=({w2},{h2})");
+        if (w1, h1) == (w2, h2) {
+            let mut first = None;
+            let mut count = 0;
+            for y in 0..h1 {
+                for x in 0..w1 {
+                    let i = ((y * w1 + x) * 4) as usize;
+                    if p1[i..i + 4] != p2[i..i + 4] {
+                        count += 1;
+                        if first.is_none() {
+                            first = Some((x, y, p1[i..i + 4].to_vec(), p2[i..i + 4].to_vec()));
+                        }
+                    }
+                }
+            }
+            eprintln!("DEBUG diff_px={count} first={first:?}");
+        }
+    }
     assert_eq!(
         as_authored_png, real_entry_point_png,
         "this test's own manual (shape_id, paragraph_index, run_index) join must reproduce \
@@ -4932,6 +5042,11 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                 .iter()
                 .find(|s| s.id == shape_id)
                 .map(|s| s.local_ext.0);
+            let insets = resolved
+                .text_insets
+                .iter()
+                .find(|(id, _)| *id == shape_id)
+                .map_or_else(xenon_core::text::TextInsets::default, |&(_, i)| i);
 
             if j - i > 1 {
                 let group: Vec<MultiRunTestInput> = runs[i..j]
@@ -4947,7 +5062,8 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                                 align,
                                 shape_width_emu,
                                 idx == last_idx,
-                            );
+                            insets,
+                        );
                             let line_index = next_line_index;
                             for (id, mut paint) in line_entries {
                                 paint.line_index = line_index;
@@ -4967,6 +5083,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                             align,
                             shape_width_emu,
                             true,
+                        insets,
                         );
                         for (id, paint) in line_entries {
                             let mut paint = paint;
@@ -5001,7 +5118,8 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                                 align,
                                 shape_width_emu,
                                 idx == last_idx,
-                            );
+                            insets,
+                        );
                             let (id, mut paint) = single.remove(0);
                             paint.line_index = next_line_index;
                             next_line_index += 1;
@@ -5015,6 +5133,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                             align,
                             shape_width_emu,
                             true,
+                        insets,
                         );
                         let (id, mut paint) = single.remove(0);
                         paint.line_index = next_line_index;
@@ -5024,6 +5143,33 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                 }
             }
             i = j;
+        }
+        // Mirror `xenon_core::render::build_glyph_runs`'s own vertical-
+        // origin post-pass exactly, via the same public function
+        // production calls -- see `shape_line_top_offset_emu`'s own doc
+        // comment for why this is a shared function, not a re-derivation.
+        let mut vk = 0usize;
+        while vk < out.len() {
+            let shape_id = out[vk].0;
+            let mut vend = vk + 1;
+            while vend < out.len() && out[vend].0 == shape_id {
+                vend += 1;
+            }
+            let insets = resolved
+                .text_insets
+                .iter()
+                .find(|(id, _)| *id == shape_id)
+                .map_or(xenon_core::text::TextInsets::ZERO, |&(_, i)| i);
+            let first = &out[vk].1;
+            let top_offset = xenon_core::text::shape_line_top_offset_emu(
+                insets,
+                first.sz_centipt,
+                first.font_bytes,
+            );
+            for (_, g) in &mut out[vk..vend] {
+                g.line_top_offset_emu = top_offset;
+            }
+            vk = vend;
         }
         out
     };
@@ -5054,6 +5200,36 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     // artificial rig" proof the bold/italic tests already require.
     let real_entry_point_png =
         render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    if as_authored_png != real_entry_point_png {
+        let (w1, h1, p1) = decode_png(&as_authored_png);
+        let (w2, h2, p2) = decode_png(&real_entry_point_png);
+        eprintln!("DEBUG dims: manual=({w1},{h1}) real=({w2},{h2})");
+        eprintln!(
+            "DEBUG families: {:?}",
+            resolved
+                .run_styles
+                .iter()
+                .filter(|s| s.shape_id == content_id)
+                .map(|s| (format!("{:?}", s.family), s.typeface.clone()))
+                .collect::<Vec<_>>()
+        );
+        if (w1, h1) == (w2, h2) {
+            let mut first = None;
+            let mut count = 0;
+            for y in 0..h1 {
+                for x in 0..w1 {
+                    let i = ((y * w1 + x) * 4) as usize;
+                    if p1[i..i + 4] != p2[i..i + 4] {
+                        count += 1;
+                        if first.is_none() {
+                            first = Some((x, y, p1[i..i + 4].to_vec(), p2[i..i + 4].to_vec()));
+                        }
+                    }
+                }
+            }
+            eprintln!("DEBUG diff_px={count} first={first:?}");
+        }
+    }
     assert_eq!(
         as_authored_png, real_entry_point_png,
         "this test's own manual (shape_id, paragraph_index, run_index) join must reproduce \
