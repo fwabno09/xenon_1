@@ -732,7 +732,12 @@ fn paint_scene(
             | PathKind::FlowChartInputOutput
             | PathKind::FlowChartManualOperation
             | PathKind::FlowChartPreparation
-            | PathKind::FlowChartManualInput => {
+            | PathKind::FlowChartManualInput
+            | PathKind::Dodecagon
+            | PathKind::FlowChartOffpageConnector
+            | PathKind::FlowChartPunchedCard
+            | PathKind::FlowChartMerge
+            | PathKind::FlowChartCollate => {
                 // The straight-edge polygon inscribed in `quad`'s true
                 // parallelogram (RN-REQ-16 extended to these presets the
                 // same way it already covers `Ellipse`) — `polygon_points`

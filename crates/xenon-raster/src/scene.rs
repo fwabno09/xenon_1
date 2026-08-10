@@ -48,11 +48,35 @@
 //! above states for round 1's own picks. App K B.9's full 187-preset
 //! guide-formula evaluator (the ticket this slice is a deliberately
 //! small, honest opening corner of) is still not implemented; every
-//! preset outside this now-nine-name set (`custGeom` included) still
+//! preset outside this now-fourteen-name set (`custGeom` included) still
 //! renders as [`PathKind::Rect`] — its bounding box, an honest under-
 //! approximation, never a fabricated outline. `build_scene` (no kinds)
 //! still renders everything as a rectangle, unchanged, for callers with
 //! no shape-kind data to supply.
+//!
+//! **Round 3 addition** — five *more* distinct no-`avLst` polygons
+//! ([`PathKind::Dodecagon`], [`PathKind::FlowChartOffpageConnector`],
+//! [`PathKind::FlowChartPunchedCard`], [`PathKind::FlowChartMerge`],
+//! [`PathKind::FlowChartCollate`]), plus three more `@prst` names that
+//! alias onto geometry rather than getting their own variant (two onto
+//! round-1 kinds — [`PathKind::Diamond`]/[`PathKind::Triangle`] — one
+//! onto this round's own new [`PathKind::FlowChartMerge`] — see
+//! `xenon_core::shape_kind`'s own match arms for the actual alias
+//! wiring; this module only defines the shared geometry the aliases
+//! point at). All five new kinds independently re-verified against the
+//! *same* Apache POI `presetShapeDefinitions.xml`
+//! copy the round-2 note above already cites (this round fetched a fresh
+//! copy from the real upstream location — `poi/src/main/resources/org/
+//! apache/poi/sl/draw/geom/presetShapeDefinitions.xml` on the `trunk`
+//! branch, the actual current path; the file lives under the legacy
+//! `poi` module, not `poi-ooxml`, on today's `trunk` — again network-
+//! fetched for verification only, not committed here). Same two-part
+//! honesty split as round 2's own new kinds: [`PathKind::Dodecagon`]'s
+//! vertices come from `gdLst` guide formulas of the form `*/ w N 21600`
+//! (a plain per-axis `N/21600` fraction, no `ss` cross-dimension term —
+//! confirmed by inspecting every one of its eight guide formulas, not
+//! assumed); the other four declare an explicit small-integer `<a:path
+//! w="…" h="…">` local space exactly like round 2's four kinds did.
 
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
@@ -138,6 +162,57 @@ pub enum PathKind {
     /// w="5" h="5">`): `(0,1)`→left edge, 20% down from the top, `(5,0)`→
     /// top-right corner, `(5,5)`→bottom-right, `(0,5)`→bottom-left.
     FlowChartManualInput,
+    /// `prstGeom prst="dodecagon"` (a regular-looking 12-sided polygon,
+    /// every corner symmetrically cut) — round 3's addition; no `avLst`,
+    /// but unlike every other kind in this enum its vertices come from
+    /// `gdLst` guide formulas (`*/ w 2894 21600` and the symmetric
+    /// `7906`/`13694`(`=21600-7906`)/`18706`(`=21600-2894`) siblings, one
+    /// pair per axis), not a declared small-integer `<a:path w=… h=…>`
+    /// local space — verified this round that every one of its eight
+    /// guide formulas is a plain `axis_guide * N / 21600` with no `ss =
+    /// min(w,h)` cross-dimension term anywhere (the same safety bar
+    /// [`Self::Diamond`]'s own `wd4`/`hd4`/`ir`/`ib` guides already meet),
+    /// so a single fixed local-frame fraction per guide is exact at
+    /// every aspect ratio, same as every other kind here.
+    Dodecagon,
+    /// `prstGeom prst="flowChartOffpageConnector"` (a "home plate"-style
+    /// pentagon, square on top, pointed at the bottom) — no `avLst`;
+    /// verified vertices (`<a:path w="10" h="10">`): `(0,0)`→top-left,
+    /// `(10,0)`→top-right, `(10,8)`→right side 80% down, `(5,10)`→bottom
+    /// point, `(0,8)`→left side 80% down.
+    FlowChartOffpageConnector,
+    /// `prstGeom prst="flowChartPunchedCard"` (a rectangle missing its
+    /// own top-left corner, cut by one diagonal) — no `avLst`; verified
+    /// vertices (`<a:path w="5" h="5">`): `(0,1)`→left edge 20% down from
+    /// the top, `(1,0)`→top edge 20% in from the left, `(5,0)`→top-right,
+    /// `(5,5)`→bottom-right, `(0,5)`→bottom-left.
+    FlowChartPunchedCard,
+    /// `prstGeom prst="flowChartMerge"` (an inverted, apex-down triangle
+    /// spanning the shape's full top edge) — no `avLst`; verified
+    /// vertices (`<a:path w="2" h="2">`): `(0,0)`→top-left, `(2,0)`→
+    /// top-right, `(1,2)`→apex, bottom-center. Byte-identical to
+    /// `flowChartOfflineStorage`'s own main fill sub-path (that preset's
+    /// pathLst has three sub-paths — this fill triangle with
+    /// `stroke="false"`, an unrelated short internal decoration line
+    /// with `fill="none"`, and a repeat of this same triangle with
+    /// `fill="none"` supplying the actual stroke) — so
+    /// `flowChartOfflineStorage`'s own *filled region* is exactly this
+    /// geometry too; `xenon_core::shape_kind` maps both `@prst` names
+    /// onto this one variant rather than duplicating it.
+    FlowChartMerge,
+    /// `prstGeom prst="flowChartCollate"` (an hourglass/bowtie: two
+    /// triangles meeting at one single center point, not a self-crossing
+    /// "bowknot") — no `avLst`; verified vertices (`<a:path w="2" h="2">`,
+    /// six points including the center twice, exactly as the source
+    /// defines it — see [`Self::polygon_points`] for why the repeat is
+    /// harmless): `(0,0)`→top-left, `(2,0)`→top-right, `(1,1)`→center,
+    /// `(2,2)`→bottom-right, `(0,2)`→bottom-left, `(1,1)`→center again
+    /// (closing edge center→top-left). Painted via the same nonzero-
+    /// winding polygon fill every other kind here uses — a bowtie that
+    /// only *touches* itself at one vertex (never crosses an edge) fills
+    /// both lobes correctly under that rule, unlike a genuinely self-
+    /// intersecting path.
+    FlowChartCollate,
 }
 
 impl PathKind {
@@ -186,6 +261,67 @@ impl PathKind {
             PathKind::FlowChartManualInput => {
                 Some(&[(-1.0, -0.6), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)])
             }
+            // Round 3: twelve vertices, each pair `(x1,y1)`/`(x4,y4)` etc.
+            // the `2f-1` local-frame conversion of a `gdLst` guide
+            // fraction `N/21600` (see this variant's own doc comment for
+            // the four underlying guide values and their exact source
+            // numerators) -- l/t/r/b are the bounding box's own edges
+            // (fraction 0 or 1, local -1 or 1). The two magnitudes below
+            // are `2*2894/21600 - 1 = -15812/21600` and
+            // `2*7906/21600 - 1 = -5788/21600` (and their positive
+            // mirrors) stored as `f32` literals rounded to 6 decimal
+            // digits (`-0.732037`/`-0.267963`, exact values
+            // `-0.7320370...`/`-0.2679629...`) -- sub-micro-pixel of the
+            // exact rational at any plausible render size, not a
+            // fabricated approximation.
+            PathKind::Dodecagon => Some(&[
+                (-1.0, -0.267_963),
+                (-0.732_037, -0.732_037),
+                (-0.267_963, -1.0),
+                (0.267_963, -1.0),
+                (0.732_037, -0.732_037),
+                (1.0, -0.267_963),
+                (1.0, 0.267_963),
+                (0.732_037, 0.732_037),
+                (0.267_963, 1.0),
+                (-0.267_963, 1.0),
+                (-0.732_037, 0.732_037),
+                (-1.0, 0.267_963),
+            ]),
+            // Top-left, top-right, right side 80% down, bottom point,
+            // left side 80% down.
+            PathKind::FlowChartOffpageConnector => Some(&[
+                (-1.0, -1.0),
+                (1.0, -1.0),
+                (1.0, 0.6),
+                (0.0, 1.0),
+                (-1.0, 0.6),
+            ]),
+            // Left edge 20% down from the top, top edge 20% in from the
+            // left, top-right, bottom-right, bottom-left.
+            PathKind::FlowChartPunchedCard => Some(&[
+                (-1.0, -0.6),
+                (-0.6, -1.0),
+                (1.0, -1.0),
+                (1.0, 1.0),
+                (-1.0, 1.0),
+            ]),
+            // Top-left, top-right, apex bottom-center (the inverted
+            // mirror of `Self::Triangle`'s own apex-top-center default).
+            PathKind::FlowChartMerge => Some(&[(-1.0, -1.0), (1.0, -1.0), (0.0, 1.0)]),
+            // Top-left, top-right, center (the waist), bottom-right,
+            // bottom-left, center again -- the repeated center point is
+            // the source geometry's own closing vertex for the second
+            // (lower) triangle lobe, not a bug; see this variant's own
+            // doc comment.
+            PathKind::FlowChartCollate => Some(&[
+                (-1.0, -1.0),
+                (1.0, -1.0),
+                (0.0, 0.0),
+                (1.0, 1.0),
+                (-1.0, 1.0),
+                (0.0, 0.0),
+            ]),
         }
     }
 }
@@ -590,6 +726,98 @@ mod tests {
         assert_eq!(
             PathKind::FlowChartManualInput.polygon_points(),
             Some([(-1.0, -0.6), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].as_slice())
+        );
+    }
+
+    /// Round-3 addition, same STRUCTURE-not-just-presence bar as the two
+    /// tests above: every one of this round's five new kinds' vertices,
+    /// exact and in the documented order (each hand-derived from a real,
+    /// freshly-fetched `presetShapeDefinitions.xml` copy — see each
+    /// variant's own doc comment). `Dodecagon`'s own twelve values are
+    /// checked against the exact rational computed independently here
+    /// (`2*N/21600 - 1`), not just re-asserting whatever literal the
+    /// implementation happens to contain — a transcription slip in the
+    /// implementation's own literals would still fail this comparison.
+    #[test]
+    fn polygon_points_returns_the_exact_round3_vertices() {
+        // `Dodecagon`'s own literals are decimal-rounded (see the
+        // implementation's own doc comment); comparing them to a
+        // from-scratch f64 recomputation of the verified source rational
+        // with a tight epsilon (not bit-exact `==`, which a legitimate
+        // different-but-equally-valid rounding of the same rational could
+        // fail) proves the *numeric value* is right without being
+        // brittle to exactly how the implementation rounded it.
+        let expected_a = -0.732_037_037_037_f64; // -15812/21600
+        let expected_b = -0.267_962_962_963_f64; // -5788/21600
+        let got = PathKind::Dodecagon
+            .polygon_points()
+            .expect("Dodecagon has vertices");
+        assert_eq!(got.len(), 12, "dodecagon has twelve vertices");
+        let expected_pattern: [(f64, f64); 12] = [
+            (-1.0, expected_b),
+            (expected_a, expected_a),
+            (expected_b, -1.0),
+            (-expected_b, -1.0),
+            (-expected_a, expected_a),
+            (1.0, expected_b),
+            (1.0, -expected_b),
+            (-expected_a, -expected_a),
+            (-expected_b, 1.0),
+            (expected_b, 1.0),
+            (expected_a, -expected_a),
+            (-1.0, -expected_b),
+        ];
+        for (i, (&(gx, gy), &(ex, ey))) in got.iter().zip(expected_pattern.iter()).enumerate() {
+            assert!(
+                (f64::from(gx) - ex).abs() < 1e-5 && (f64::from(gy) - ey).abs() < 1e-5,
+                "vertex {i}: got ({gx}, {gy}), expected approximately ({ex}, {ey})"
+            );
+        }
+        assert_eq!(
+            PathKind::FlowChartOffpageConnector.polygon_points(),
+            Some(
+                [
+                    (-1.0, -1.0),
+                    (1.0, -1.0),
+                    (1.0, 0.6),
+                    (0.0, 1.0),
+                    (-1.0, 0.6)
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            PathKind::FlowChartPunchedCard.polygon_points(),
+            Some(
+                [
+                    (-1.0, -0.6),
+                    (-0.6, -1.0),
+                    (1.0, -1.0),
+                    (1.0, 1.0),
+                    (-1.0, 1.0),
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            PathKind::FlowChartMerge.polygon_points(),
+            Some([(-1.0, -1.0), (1.0, -1.0), (0.0, 1.0)].as_slice())
+        );
+        assert_eq!(
+            PathKind::FlowChartCollate.polygon_points(),
+            Some(
+                [
+                    (-1.0, -1.0),
+                    (1.0, -1.0),
+                    (0.0, 0.0),
+                    (1.0, 1.0),
+                    (-1.0, 1.0),
+                    (0.0, 0.0),
+                ]
+                .as_slice()
+            ),
+            "the hourglass's own repeated center vertex must survive \
+             verbatim, not get deduplicated"
         );
     }
 
