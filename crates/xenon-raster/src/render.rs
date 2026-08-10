@@ -726,6 +726,26 @@ fn paint_scene(
                 }
                 backend.stroke_quad_ellipse(&quad, stroke, width_px, style);
             }
+            PathKind::RoundRect => {
+                // The rounded rectangle inscribed in quad's true
+                // parallelogram (RN-REQ-16 extended to this preset the
+                // same way it already covers Ellipse) — an unrotated
+                // shape's quad equals its AABB corners, so this renders
+                // identically to a plain rect plus rounded corners in
+                // that (common) case and correctly slanted otherwise.
+                if image_painted {
+                    // Already painted above (as the full rectangular
+                    // quad, not clipped to the rounded outline — same
+                    // documented scope as the Ellipse image case); an
+                    // image always wins over a fill/gradient for the
+                    // same shape.
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_round_rect_gradient(&quad, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_round_rect(&quad, fill);
+                }
+                backend.stroke_quad_round_rect(&quad, stroke, width_px, style);
+            }
             PathKind::Diamond
             | PathKind::RightTriangle
             | PathKind::Triangle

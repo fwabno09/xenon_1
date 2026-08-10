@@ -574,6 +574,28 @@ pub trait RasterBackend {
     /// AABB (not the ellipse's own bounds specifically), same scope note
     /// as [`Self::fill_quad_gradient`].
     fn fill_quad_ellipse_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient);
+    /// Fill the rounded rectangle inscribed in `quad`'s true (typically
+    /// rotated/flipped) parallelogram — `prstGeom prst="roundRect"`
+    /// (`crate::scene::PathKind::RoundRect`), this engine's honestly-scoped
+    /// default-`adj` corner radius (16.667% of the shape's own shorter
+    /// true side — see [`quad_round_rect_path`]'s own doc comment), RN-REQ-16
+    /// extended to this preset the same way it already covers `Ellipse`.
+    fn fill_quad_round_rect(&mut self, quad: &QuadPath, paint: Rgba8);
+    /// Stroke the rounded rectangle inscribed in `quad`'s true
+    /// parallelogram, same hairline-default posture as [`Self::stroke_path`],
+    /// same `style` contract as [`Self::stroke_quad`].
+    fn stroke_quad_round_rect(
+        &mut self,
+        quad: &QuadPath,
+        paint: Rgba8,
+        width_px: f32,
+        style: StrokeStyle,
+    );
+    /// [`Self::fill_quad_round_rect`]'s gradient-paint sibling, same
+    /// relationship as [`Self::fill_quad_ellipse_gradient`] to
+    /// [`Self::fill_quad_ellipse`] (gradient axis still spans `quad`'s own
+    /// AABB, not the rounded rect's own bounds specifically).
+    fn fill_quad_round_rect_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient);
     /// Fill the straight-edge polygon described by `local_points` (the
     /// shared centered `[-1,1]^2` local frame [`Self::fill_quad_ellipse`]'s
     /// own doc comment establishes), affine-mapped onto `quad`'s true
@@ -819,6 +841,83 @@ fn quad_polygon_path(quad: &QuadPath, local_points: &[(f32, f32)]) -> Option<tin
     }
     pb.close();
     pb.finish()
+}
+
+/// `prstGeom prst="roundRect"`'s own ECMA-376 guide-formula default corner
+/// radius: `adj = 16667` (16.667% of `ss = min(w,h)`, the shape's own true
+/// shorter side) — see [`crate::scene::PathKind::RoundRect`]'s own doc
+/// comment for why this slice paints exactly this default rather than a
+/// per-shape-resolved `adj`.
+const ROUND_RECT_DEFAULT_ADJ: f32 = 0.166_67;
+
+/// The cubic-Bezier control-point distance, as a fraction of the radius,
+/// that best approximates a quarter circle/ellipse — the same constant
+/// underlying `tiny_skia::PathBuilder::push_oval`'s own four-arc
+/// construction that [`quad_ellipse_path`] already relies on for exactness
+/// (a full ellipse is itself four quarter-arc Beziers built with this
+/// constant); applying it here to a *partial* (quarter) arc is the
+/// standard, widely-used rounded-rect Bezier approximation, accurate to
+/// well under half a device pixel at any radius this engine ever produces.
+const ROUND_RECT_KAPPA: f32 = 0.552_284_8;
+
+/// A closed rounded-rectangle path inscribed in `quad`'s true parallelogram
+/// — `prstGeom prst="roundRect"`, this engine's honestly-scoped default-
+/// `adj` ([`ROUND_RECT_DEFAULT_ADJ`]) rendering (RN-REQ-16 extended to this
+/// preset the same way it already covers `Ellipse`). Built directly in the
+/// shared centered `[-1,1]^2` local frame [`quad_ellipse_path`]/
+/// [`quad_polygon_path`] both use — four straight edges plus four cubic-
+/// Bezier corner arcs — then mapped through the identical
+/// [`quad_ellipse_transform`] used for every other curved/straight kind
+/// this crate paints; Bezier curves are affine-invariant (the same fact
+/// [`quad_ellipse_path`]'s own doc comment gives), so this is exact for the
+/// *mapped* shape, not merely an approximation carried over from local
+/// space.
+///
+/// The radius is derived from `quad`'s own true device-space edge lengths
+/// (`ss = min(edge_x, edge_y)`), **not** a fixed local-frame fraction:
+/// ECMA-376's own guide formula expresses the radius as a fraction of the
+/// shape's true shorter absolute side, so on a non-square shape the two
+/// axes get two *different* local-frame radius fractions — the corner arc
+/// is a true quarter-*ellipse* in the local frame, which is exactly what a
+/// real non-square PowerPoint `roundRect` draws (a fixed single local-frame
+/// fraction, the simpler but wrong choice, would instead degrade toward a
+/// full semicircular end-cap on a very elongated shape). `rx`/`ry` are
+/// clamped to `[0, 1]` so opposing corner arcs on an extreme aspect ratio
+/// can never overlap into a self-intersecting path. `None` on a
+/// degenerate (near-zero-area) quad, same posture as [`quad_ellipse_path`].
+fn quad_round_rect_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
+    let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
+    let edge_x = ((trx - tlx).powi(2) + (try_ - tly).powi(2)).sqrt();
+    let edge_y = ((blx - tlx).powi(2) + (bly - tly).powi(2)).sqrt();
+    if edge_x <= 0.0 || edge_y <= 0.0 {
+        return None;
+    }
+    let ss = edge_x.min(edge_y);
+    let radius = ROUND_RECT_DEFAULT_ADJ * ss;
+    let rx = (radius / (edge_x / 2.0)).clamp(0.0, 1.0);
+    let ry = (radius / (edge_y / 2.0)).clamp(0.0, 1.0);
+    let kx = rx * ROUND_RECT_KAPPA;
+    let ky = ry * ROUND_RECT_KAPPA;
+
+    let mut pb = PathBuilder::new();
+    // Clockwise from just right of the top-left corner (y-down local frame,
+    // same convention `PathKind::Diamond`'s own vertex list doc comment
+    // uses: -1 is top/left, +1 is bottom/right).
+    pb.move_to(-1.0 + rx, -1.0);
+    pb.line_to(1.0 - rx, -1.0);
+    // top-right corner arc
+    pb.cubic_to(1.0 - rx + kx, -1.0, 1.0, -1.0 + ry - ky, 1.0, -1.0 + ry);
+    pb.line_to(1.0, 1.0 - ry);
+    // bottom-right corner arc
+    pb.cubic_to(1.0, 1.0 - ry + ky, 1.0 - rx + kx, 1.0, 1.0 - rx, 1.0);
+    pb.line_to(-1.0 + rx, 1.0);
+    // bottom-left corner arc
+    pb.cubic_to(-1.0 + rx - kx, 1.0, -1.0, 1.0 - ry + ky, -1.0, 1.0 - ry);
+    pb.line_to(-1.0, -1.0 + ry);
+    // top-left corner arc
+    pb.cubic_to(-1.0, -1.0 + ry - ky, -1.0 + rx - kx, -1.0, -1.0 + rx, -1.0);
+    pb.close();
+    pb.finish()?.transform(quad_ellipse_transform(quad))
 }
 
 /// The affine map from an image's own local pixel-index frame (`(0, 0)`
@@ -1192,6 +1291,62 @@ impl RasterBackend for TinySkiaBackend {
         };
         paint.anti_alias = true;
         if let Some(sk_path) = quad_ellipse_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_round_rect(&mut self, quad: &QuadPath, paint: Rgba8) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        if let Some(sk_path) = quad_round_rect_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &sk_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn stroke_quad_round_rect(
+        &mut self,
+        quad: &QuadPath,
+        paint: Rgba8,
+        width_px: f32,
+        style: StrokeStyle,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        let stroke = sk_stroke(width_px, style);
+        if let Some(sk_path) = quad_round_rect_path(quad) {
+            pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    fn fill_quad_round_rect_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(shader) = linear_gradient_shader(quad, gradient) else {
+            return;
+        };
+        let mut paint = Paint {
+            shader,
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        if let Some(sk_path) = quad_round_rect_path(quad) {
             pixmap.fill_path(
                 &sk_path,
                 &paint,
@@ -2529,6 +2684,281 @@ mod tests {
             "the corner, outside the diamond but inside the quad, must \
              keep showing the first fill's red — the polygon fill must not \
              touch pixels outside its own true outline"
+        );
+    }
+
+    /// The discriminating property for `PathKind::RoundRect`: the bounding
+    /// box's own corner pixel must stay unpainted (outside the rounded
+    /// outline) while the center is filled — proving a genuinely rounded
+    /// shape, not the plain rectangle `fill_quad` already paints under a
+    /// different name.
+    #[test]
+    fn fill_quad_round_rect_paints_center_but_leaves_the_bounding_boxs_own_corner_unpainted() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        let axis_aligned = QuadPath {
+            corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)],
+        };
+        backend.fill_quad_round_rect(&axis_aligned, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        assert_eq!(
+            px(&buf, 0, 0),
+            [255, 255, 255, 255],
+            "the bounding box's own corner sits outside the rounded outline"
+        );
+        assert_eq!(
+            px(&buf, 10, 10),
+            [0, 0, 0, 255],
+            "the shape's own center must be filled"
+        );
+    }
+
+    /// A rounded rect must cut off *less* of the corner than the fully
+    /// inscribed ellipse does (the default 16.667%-of-`ss` radius is far
+    /// short of `ss/2`, so a point most of the way out an edge from the
+    /// center — inside the ellipse's own bounding square but well outside
+    /// the ellipse's actual boundary — must still be *inside* the rounded
+    /// rect) — the concrete pixel-level property that distinguishes "a
+    /// rectangle with small rounded corners" from "degenerated all the way
+    /// to the inscribed ellipse", not just prose.
+    #[test]
+    fn fill_quad_round_rect_covers_more_area_than_the_fully_inscribed_ellipse() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_round_rect(&quad, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        // Near the middle of the top edge, a couple pixels in -- well
+        // outside the inscribed ellipse's own boundary (which passes
+        // through (20, 0), the edge midpoint) but inside a rect whose
+        // corner radius is only 16.667% of the 40px side (~6.7px).
+        assert_eq!(
+            px(&buf, 20, 2),
+            [0, 0, 0, 255],
+            "a small-radius rounded rect must still cover points near an \
+             edge's own midpoint that a fully inscribed ellipse would not"
+        );
+    }
+
+    /// The property this slice's own geometry function exists specifically
+    /// to get right (see `quad_round_rect_path`'s own doc comment): the
+    /// radius is a fraction of `ss = min(w, h)` — the shape's true
+    /// *shorter* side — not a fixed local-frame fraction applied
+    /// independently per axis. Checked as a real invariance property, not
+    /// a hand-picked pixel: a wide 80x20 shape and a square 20x20 shape
+    /// share the identical `ss = 20`, so their true device-space corner
+    /// radius is identical (~3.33px) and their top-left corner's own pixel
+    /// pattern must therefore be pixel-*identical* — a fixed-local-frame-
+    /// fraction bug (using the same `rx`/`ry` regardless of each axis's
+    /// own real half-extent) would instead paint the wide shape's corner
+    /// with a visibly different (either wrong-radius or wrong-eccentricity)
+    /// cutout, since its own local-frame half-extents differ from the
+    /// square's. This also (a stronger check than a single boundary pixel
+    /// could give, and immune to the small Bezier-vs-true-ellipse
+    /// approximation error that made an earlier, single-point version of
+    /// this test flaky right at the arc boundary) directly catches an
+    /// x/y-axis-swapped radius fraction: swapping stretches the wide
+    /// shape's arc into a ~13.3px-by-0.83px ellipse, which cannot match
+    /// the square's own true circular corner in this same top-left patch.
+    #[test]
+    fn fill_quad_round_rect_top_left_corner_pattern_depends_only_on_ss_not_aspect_ratio() {
+        const PATCH: usize = 8; // well within both shapes' own short (20px) side
+
+        fn top_left_patch(quad: QuadPath, canvas_w: u32, canvas_h: u32) -> Vec<[u8; 4]> {
+            let mut backend = TinySkiaBackend::default();
+            backend
+                .begin(canvas_w, canvas_h, Rgba8::WHITE)
+                .expect("alloc ok");
+            backend.fill_quad_round_rect(&quad, Rgba8::BLACK);
+            let buf = backend.end().expect("end ok");
+            let mut patch = Vec::with_capacity(PATCH * PATCH);
+            for y in 0..PATCH as u32 {
+                for x in 0..PATCH as u32 {
+                    patch.push(px(&buf, x, y));
+                }
+            }
+            patch
+        }
+
+        let wide_patch = top_left_patch(
+            QuadPath {
+                corners: [(0.0, 0.0), (80.0, 0.0), (80.0, 20.0), (0.0, 20.0)],
+            },
+            80,
+            20,
+        );
+        let square_patch = top_left_patch(
+            QuadPath {
+                corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)],
+            },
+            20,
+            20,
+        );
+
+        // Sanity: the patch must actually contain a real corner cutout
+        // (some white, some black), or this test would trivially pass
+        // against a broken implementation that paints nothing/everything.
+        assert!(
+            wide_patch.contains(&[255, 255, 255, 255]) && wide_patch.contains(&[0, 0, 0, 255]),
+            "sanity: the top-left patch must contain a real rounded cutout, \
+             not a solid fill"
+        );
+
+        assert_eq!(
+            wide_patch, square_patch,
+            "a wide (80x20) shape and a square (20x20) shape share the same \
+             ss = min(w,h) = 20, so their true device-space corner radius \
+             is identical -- their top-left 8x8 corner patches must be \
+             pixel-identical regardless of the very different aspect ratios"
+        );
+    }
+
+    #[test]
+    fn stroke_quad_round_rect_darkens_the_outline_but_not_the_corner() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        let axis_aligned = QuadPath {
+            corners: [(1.0, 1.0), (19.0, 1.0), (19.0, 19.0), (1.0, 19.0)],
+        };
+        backend.stroke_quad_round_rect(&axis_aligned, Rgba8::BLACK, 1.0, StrokeStyle::default());
+        let buf = backend.end().expect("end ok");
+        assert_eq!(
+            px(&buf, 0, 0),
+            [255, 255, 255, 255],
+            "the corner sits outside even the stroked rounded outline"
+        );
+        let has_non_white = buf
+            .pixels
+            .chunks_exact(4)
+            .any(|p| p != [255, 255, 255, 255]);
+        assert!(has_non_white, "stroking should darken at least one pixel");
+    }
+
+    /// RN-REQ-16 extended to `RoundRect`: a rotated quad's rounded rect
+    /// must genuinely differ from the same shape painted onto its own
+    /// unrotated AABB — same posture as `fill_quad_ellipse_uses_the_quads_
+    /// own_basis_not_its_aabb`/`fill_quad_polygon_uses_the_quads_own_basis_
+    /// not_its_aabb`.
+    #[test]
+    fn fill_quad_round_rect_uses_the_quads_own_basis_not_its_aabb() {
+        let rotated = QuadPath {
+            corners: [(4.0, 10.0), (10.0, 4.0), (16.0, 10.0), (10.0, 16.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_round_rect(&rotated, Rgba8::BLACK);
+        let buf_rotated = backend.end().expect("end ok");
+
+        let aabb = QuadPath {
+            corners: [(4.0, 4.0), (16.0, 4.0), (16.0, 16.0), (4.0, 16.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_round_rect(&aabb, Rgba8::BLACK);
+        let buf_aabb = backend.end().expect("end ok");
+
+        assert_ne!(
+            buf_rotated.pixels, buf_aabb.pixels,
+            "a rotated quad's rounded rect must differ from the same shape \
+             mapped onto its own unrotated bounding box"
+        );
+    }
+
+    #[test]
+    fn fill_quad_round_rect_gradient_paints_only_inside_the_rounded_outline() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+        };
+        let gradient = LinearGradient {
+            stops: vec![
+                GradientStop {
+                    pos: 0,
+                    color: Rgba8::BLACK,
+                },
+                GradientStop {
+                    pos: 100_000,
+                    color: Rgba8 {
+                        r: 128,
+                        g: 128,
+                        b: 128,
+                        a: 255,
+                    },
+                },
+            ],
+            angle_60000ths: 0,
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_round_rect_gradient(&quad, &gradient);
+        let buf = backend.end().expect("end ok");
+
+        assert_ne!(
+            px(&buf, 20, 20),
+            [255, 255, 255, 255],
+            "the shape's own center must be painted"
+        );
+        assert_eq!(
+            px(&buf, 0, 0),
+            [255, 255, 255, 255],
+            "the quad's own corner, outside the rounded outline, stays \
+             unpainted"
+        );
+    }
+
+    /// The "overwriting an already-populated value" discipline this
+    /// project's own standing rules require, applied to `RoundRect` the
+    /// same way `fill_quad_polygon_overwrites_already_painted_pixels_
+    /// inside_but_not_outside` already applies it to the polygon kinds.
+    #[test]
+    fn fill_quad_round_rect_overwrites_already_painted_pixels_inside_but_not_outside() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)],
+        };
+        let red = Rgba8 {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        backend.fill_quad(&quad, red);
+        backend.fill_quad_round_rect(&quad, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        assert_eq!(
+            px(&buf, 10, 10),
+            [0, 0, 0, 255],
+            "inside the rounded rect, the second fill must overwrite the \
+             first (red) fill with black, not leave the old color showing \
+             through"
+        );
+        assert_eq!(
+            px(&buf, 0, 0),
+            [255, 0, 0, 255],
+            "the corner, outside the rounded outline but inside the quad, \
+             must keep showing the first fill's red — the rounded-rect \
+             fill must not touch pixels outside its own true outline"
+        );
+    }
+
+    /// Degenerate input must not panic (same posture as `quad_ellipse_
+    /// path`'s own `None` return for a zero-size quad).
+    #[test]
+    fn fill_quad_round_rect_on_a_zero_size_quad_paints_nothing_and_does_not_panic() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(10, 10, Rgba8::WHITE).expect("alloc ok");
+        let degenerate = QuadPath {
+            corners: [(5.0, 5.0), (5.0, 5.0), (5.0, 5.0), (5.0, 5.0)],
+        };
+        backend.fill_quad_round_rect(&degenerate, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        assert!(
+            buf.pixels
+                .chunks_exact(4)
+                .all(|p| p == [255, 255, 255, 255]),
+            "a zero-size quad must paint nothing, not panic"
         );
     }
 }

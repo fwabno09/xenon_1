@@ -138,21 +138,41 @@ pub enum PathKind {
     /// w="5" h="5">`): `(0,1)`→left edge, 20% down from the top, `(5,0)`→
     /// top-right corner, `(5,5)`→bottom-right, `(0,5)`→bottom-left.
     FlowChartManualInput,
+    /// The rounded rectangle inscribed in the shape's true quadrilateral
+    /// (`prstGeom prst="roundRect"`) — like [`Self::Triangle`], this preset
+    /// carries an adjustable `avLst` guide (the corner radius, `adj`,
+    /// ECMA-376 default `16667` = 16.667% of `ss = min(w,h)`) that this
+    /// engine does not resolve per-shape yet; this slice paints exactly
+    /// that unambiguous, universally-recognized default corner radius
+    /// (PowerPoint's own default "Rounded Rectangle" AutoShape), not a
+    /// fabricated non-default one, same posture `Triangle`'s own doc
+    /// comment already establishes. Unlike every other non-`Rect`/
+    /// `Ellipse` kind, this is **not** polygon-representable (the corners
+    /// are curved) — [`Self::polygon_points`] returns `None` for it, same
+    /// as `Rect`/`Ellipse`; it paints via its own dedicated
+    /// `crate::backend::RasterBackend::fill_quad_round_rect` family
+    /// instead, built the identical Bezier-in-local-frame-then-affine-map
+    /// way `Ellipse` already is (see `crate::backend::quad_round_rect_path`'s
+    /// own doc comment for exactly how the radius fraction is derived from
+    /// `quad`'s own true device dimensions, not a fixed local-frame
+    /// constant, so a non-square shape's corners come out as true
+    /// quarter-*ellipses*, matching what PowerPoint actually draws).
+    RoundRect,
 }
 
 impl PathKind {
     /// This kind's straight-edge polygon vertices, in the shared centered
     /// `[-1,1]^2` local frame this type's own doc comment describes —
-    /// `None` for [`Self::Rect`]/[`Self::Ellipse`], which paint via their
-    /// own dedicated (non-polygon) backend methods instead. Each returned
-    /// slice traces a simple (non-self-intersecting) polygon in one
-    /// consistent winding order — required for `crate::backend`'s
-    /// nonzero-winding fill rule to paint the polygon's true interior
-    /// rather than a self-overlapping "bowtie".
+    /// `None` for [`Self::Rect`]/[`Self::Ellipse`]/[`Self::RoundRect`],
+    /// which paint via their own dedicated (non-polygon) backend methods
+    /// instead. Each returned slice traces a simple (non-self-
+    /// intersecting) polygon in one consistent winding order — required
+    /// for `crate::backend`'s nonzero-winding fill rule to paint the
+    /// polygon's true interior rather than a self-overlapping "bowtie".
     #[must_use]
     pub fn polygon_points(self) -> Option<&'static [(f32, f32)]> {
         match self {
-            PathKind::Rect | PathKind::Ellipse => None,
+            PathKind::Rect | PathKind::Ellipse | PathKind::RoundRect => None,
             // Top, right, bottom, left edge midpoints, in that order.
             PathKind::Diamond => Some(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
             // Top-left, bottom-left, bottom-right — right angle at

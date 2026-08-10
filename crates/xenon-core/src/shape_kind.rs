@@ -62,6 +62,7 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
         "diamond" | "flowChartDecision" => PathKind::Diamond,
         "rtTriangle" => PathKind::RightTriangle,
         "triangle" => PathKind::Triangle,
+        "roundRect" => PathKind::RoundRect,
         // Four more no-`avLst` flowchart presets, each its own distinct
         // fixed polygon (verified this round — see
         // `xenon_raster::scene::PathKind`'s own doc comment for each
@@ -287,6 +288,12 @@ mod tests {
     fn prst_geom_kind_reads_triangle() {
         let bag = bag_with(br#"<a:prstGeom prst="triangle"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&bag), Some(PathKind::Triangle));
+    }
+
+    #[test]
+    fn prst_geom_kind_reads_round_rect() {
+        let bag = bag_with(br#"<a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&bag), Some(PathKind::RoundRect));
     }
 
     /// `flowChartConnector`/`flowChartDecision` reuse `ellipse`/`diamond`'s
