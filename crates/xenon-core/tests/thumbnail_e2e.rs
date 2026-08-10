@@ -149,11 +149,7 @@ fn max_edge_option_sets_the_longest_edge_exactly() {
         let png = engine
             .thumbnail_png(0, &format!(r#"{{"max_edge":{max_edge}}}"#))
             .unwrap_or_else(|e| panic!("thumbnail at max_edge={max_edge}: {e}"));
-        assert_eq!(
-            decoded_size(&png),
-            (want_w, want_h),
-            "max_edge={max_edge}"
-        );
+        assert_eq!(decoded_size(&png), (want_w, want_h), "max_edge={max_edge}");
     }
 }
 
@@ -318,7 +314,9 @@ fn unknown_option_fields_are_ignored_and_do_not_change_the_bytes() {
     let bytes = corpus_bytes("one-title.pptx");
     let mut engine = open_engine(&bytes);
 
-    let plain = engine.thumbnail_png(0, r#"{"max_edge":128}"#).expect("plain");
+    let plain = engine
+        .thumbnail_png(0, r#"{"max_edge":128}"#)
+        .expect("plain");
     let noisy = engine
         .thumbnail_png(
             0,

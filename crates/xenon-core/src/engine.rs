@@ -381,9 +381,7 @@ fn slide_index_out_of_range(stage: &str, requested: u32, slide_count: usize) -> 
     XnError::with_details(
         XnCode::Range,
         stage,
-        format!(
-            "slide index {requested} out of range (deck has {slide_count} slide(s), 0-based)"
-        ),
+        format!("slide index {requested} out of range (deck has {slide_count} slide(s), 0-based)"),
         &format!("{{\"slide_count\":{slide_count}}}"),
     )
 }
