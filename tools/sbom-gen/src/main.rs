@@ -8,6 +8,7 @@
 //!                    [--created ISO8601] [--out PATH]
 //! sbom-gen diff --before-deps PATH --before-assets PATH
 //!               --after-deps PATH --after-assets PATH
+//! sbom-gen diff --before-sbom PATH --after-sbom PATH
 //! ```
 //! `generate` defaults every path to this repo's own layout
 //! (`specs/dependencies-v0.1.toml`, `specs/assets.lock`, `Cargo.toml`) and
@@ -16,6 +17,23 @@
 //! defaults to stdout. `--created` defaults to reading `SOURCE_DATE_EPOCH`
 //! (REL-REQ-2) if set, else the fixed placeholder
 //! `1970-01-01T00:00:00Z` -- never a wall-clock read.
+//!
+//! `diff` has two mutually-exclusive input modes. `--before-deps`/
+//! `--before-assets`/`--after-deps`/`--after-assets` diffs two raw manifest
+//! snapshots (dependency-manifest/assets-lock pairs) -- the mode to use when
+//! both releases' source manifests are still available side by side, e.g.
+//! two commits in this repo's own history. `--before-sbom`/`--after-sbom`
+//! instead diffs two *already-generated* SPDX JSON artifacts directly (via
+//! `xenon_sbom_gen::parse_spdx_json`) -- the mode the spec's own "diffed
+//! against the previous release's SBOM in the release record" wording
+//! describes, for when only the archived SBOM documents themselves (not
+//! their source manifests) are on hand. The two modes are not required to
+//! agree pixel-for-pixel: the manifest-snapshot mode never loads workspace
+//! crates (see [`load_dependency_components`]'s own doc comment), while the
+//! SBOM-JSON mode diffs the full document as generated, workspace crates
+//! included -- diffing two releases' full SBOMs where only the engine's own
+//! version bumped will show every workspace crate as `changed`, which is
+//! accurate to what the two artifacts actually contain, not a bug.
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -26,8 +44,8 @@ use std::process::ExitCode;
 
 use xenon_sbom_gen::{
     build_components, diff_components, epoch_seconds_to_iso8601_utc, parse_assets_lock,
-    parse_crate_name, parse_dependency_manifest, parse_scalar_field, parse_workspace_members,
-    render_diff_text, render_spdx_json, Component, SbomMeta,
+    parse_crate_name, parse_dependency_manifest, parse_scalar_field, parse_spdx_json,
+    parse_workspace_members, render_diff_text, render_spdx_json, Component, SbomMeta,
 };
 
 struct Args {
@@ -185,22 +203,64 @@ fn run_generate(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn run_diff(args: &Args) -> Result<bool, String> {
-    let before_deps = args
-        .get("before-deps")
-        .ok_or_else(|| "--before-deps is required".to_string())?;
-    let before_assets = args
-        .get("before-assets")
-        .ok_or_else(|| "--before-assets is required".to_string())?;
-    let after_deps = args
-        .get("after-deps")
-        .ok_or_else(|| "--after-deps is required".to_string())?;
-    let after_assets = args
-        .get("after-assets")
-        .ok_or_else(|| "--after-assets is required".to_string())?;
+/// Read one side of `--before-sbom`/`--after-sbom` mode: a previously
+/// generated SPDX JSON file, parsed back into components via
+/// [`parse_spdx_json`].
+fn load_sbom_json_components(path: &str) -> Result<Vec<Component>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    parse_spdx_json(&text).map_err(|e| e.to_string())
+}
 
-    let before = load_dependency_components(Path::new(before_deps), Path::new(before_assets))?;
-    let after = load_dependency_components(Path::new(after_deps), Path::new(after_assets))?;
+fn run_diff(args: &Args) -> Result<bool, String> {
+    let before_sbom = args.get("before-sbom");
+    let after_sbom = args.get("after-sbom");
+    let before_deps = args.get("before-deps");
+    let before_assets = args.get("before-assets");
+    let after_deps = args.get("after-deps");
+    let after_assets = args.get("after-assets");
+
+    let any_manifest_flag = before_deps.is_some()
+        || before_assets.is_some()
+        || after_deps.is_some()
+        || after_assets.is_some();
+
+    let (before, after) = match (before_sbom, after_sbom) {
+        (Some(before_sbom), Some(after_sbom)) => {
+            if any_manifest_flag {
+                return Err(
+                    "--before-sbom/--after-sbom cannot be combined with --before-deps/--before-assets/--after-deps/--after-assets -- pick one diff input mode"
+                        .to_string(),
+                );
+            }
+            let before = load_sbom_json_components(before_sbom)?;
+            let after = load_sbom_json_components(after_sbom)?;
+            (before, after)
+        }
+        (None, None) => {
+            let before_deps = before_deps.ok_or_else(|| {
+                "--before-deps is required (or use --before-sbom/--after-sbom)".to_string()
+            })?;
+            let before_assets = before_assets.ok_or_else(|| {
+                "--before-assets is required (or use --before-sbom/--after-sbom)".to_string()
+            })?;
+            let after_deps = after_deps.ok_or_else(|| {
+                "--after-deps is required (or use --before-sbom/--after-sbom)".to_string()
+            })?;
+            let after_assets = after_assets.ok_or_else(|| {
+                "--after-assets is required (or use --before-sbom/--after-sbom)".to_string()
+            })?;
+            let before =
+                load_dependency_components(Path::new(before_deps), Path::new(before_assets))?;
+            let after = load_dependency_components(Path::new(after_deps), Path::new(after_assets))?;
+            (before, after)
+        }
+        _ => {
+            return Err(
+                "--before-sbom and --after-sbom must be given together, not one alone".to_string(),
+            )
+        }
+    };
+
     let diff = diff_components(&before, &after);
     let has_changes =
         !diff.added.is_empty() || !diff.removed.is_empty() || !diff.changed.is_empty();
