@@ -19,8 +19,33 @@
 //! `pdf.rs`) already calls -- this module is composition across slides
 //! plus `Report` assembly, not a new algorithm.
 //!
+//! **Round 3's own addition: `broken-reference` (DX-A5's "rels: dangling
+//! targets" row)**. `xenon_model::package::Package::open` already computes
+//! `Package::diagnostics()` -- every dangling *internal* rel-graph edge in
+//! the whole container, package-wide, one pass, at open time (IO-REQ-3,
+//! `xenon-model/src/rels.rs`'s `build_graph`) -- but round 1/2 never read
+//! that list; it was captured into `verify_document`'s own local
+//! `lift_diags` (per-part lift diagnostics, a different, smaller list) and
+//! then silently dropped. [`map_broken_reference`] is the mapping pass
+//! `xenon_verify::diagnostic`'s own top-of-file doc comment already named
+//! as the deliberately-deferred "second, separate integration slice": it
+//! reads `Package::diagnostics()` once, maps every
+//! `xenon_model::diag::Diagnostic::BrokenReference` entry into this
+//! crate's own `DiagnosticClass::BrokenReference` taxonomy record, and
+//! pools those in with the off-slide detector's own findings before
+//! `Report::set_diagnostics` sorts everything together -- exactly the
+//! "detection site is upstream but the reporting contract lives here"
+//! pattern spec06.tex's own DX-A6 paragraph documents for `duplicate-id`,
+//! applied here to `broken-reference` instead. See
+//! [`map_broken_reference`]'s own doc comment for the severity
+//! self-contradiction this mapping had to pick a reading for.
+//!
 //! **What is still honestly missing** (this run's own scope line, not a
-//! silent gap): every non-off-slide detector (8 of the 9 v0.1 classes);
+//! silent gap): 7 of the 9 v0.1 detector classes (`broken-reference` and
+//! `off-slide` are the two landed so far); only *dangling internal rel
+//! edges* are mapped for `broken-reference` -- DX-A5's other named
+//! sub-checks (timing/`spid` targets, notes-slide links specifically, the
+//! `anim_target_missing`/`external_never_fetched` detail modes) are not;
 //! every oracle (`semantic`/`geometry`/`perceptual` all report
 //! `not_run: not_implemented` -- never a fabricated `ran` result);
 //! `fontset_fp`/the input document's real SHA-256 (both hardcoded
@@ -33,10 +58,15 @@
 //! corpus fixture parses and lifts cleanly), so it is defensive, honestly
 //! unproven-by-a-real-file code, not a claim this run tested it.
 
+use std::collections::BTreeMap;
+
 use xenon_layout::geometry::resolve_shape_rects;
+use xenon_model::diag::Diagnostic as ModelDiagnostic;
 use xenon_model::lift::lift_part;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
+use xenon_verify::diagnostic::{Diagnostic, DiagnosticClass, Hint, HintAction, ObjectId, Severity};
+use xenon_verify::json::JsonValue;
 use xenon_verify::off_slide::detect_off_slide;
 use xenon_verify::report::{DeterminismEnvelope, DocumentInfo, OracleSection, Oracles, Report};
 use xenon_xml::guard::XmlLimits;
@@ -45,10 +75,114 @@ use crate::error::{map_package_error, XnError};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
 
+/// Best-effort `kind` classification for a broken-reference detail record
+/// (Appendix E's own broken-reference detail dictionary: closed enum
+/// `"image"|"media"|"hyperlink"|"timing"|"layout"|"other"`) from the
+/// dangling edge's own relationship-type URI -- the only place this
+/// information is still available (`xenon_model::diag::Diagnostic::
+/// BrokenReference` itself carries only `source`/`id`/`target`, not the
+/// edge's `type_uri`). Suffix match on the URI's own trailing
+/// relationship-type segment, the same "Transitional/Strict URI bases
+/// share this leaf segment" recipe `crate::presentation::find_rel_edge`'s
+/// own doc comment already documents for `/slideLayout`/`/slideMaster`.
+/// `"timing"` has no distinct rel-type URI of its own (animation targets
+/// resolve by `spid` inside the slide XML, not through a rels edge at
+/// all) so it can never come out of *this* classifier -- honestly absent
+/// rather than guessed, matching this slice's own documented scope line
+/// (timing targets are not part of what this pass detects yet).
+fn broken_reference_kind(type_uri: &str) -> &'static str {
+    if type_uri.ends_with("/image") {
+        "image"
+    } else if type_uri.ends_with("/hyperlink") {
+        "hyperlink"
+    } else if type_uri.ends_with("/slideLayout") || type_uri.ends_with("/slideMaster") {
+        "layout"
+    } else if type_uri.ends_with("/video")
+        || type_uri.ends_with("/audio")
+        || type_uri.ends_with("/media")
+    {
+        "media"
+    } else {
+        "other"
+    }
+}
+
+/// Map one upstream, already-computed
+/// [`xenon_model::diag::Diagnostic::BrokenReference`] into this crate's
+/// own SPEC-06 `DiagnosticClass::BrokenReference` taxonomy record. See
+/// this module's own top-of-file doc comment for why the detection site
+/// (package-open-time rel-graph validation) and the reporting contract
+/// (this function) are deliberately different layers.
+///
+/// **Severity, a spec self-contradiction this function had to pick a
+/// reading for**: spec06.tex's own "Diagnostic class registry (normative;
+/// full)" table states `broken-reference` is `error` severity. Appendix E
+/// disagrees with that table two independent ways: its "Complete
+/// per-class diagnostic examples (v1.9)" section labels its own
+/// `broken-reference` worked example `(warning)`, and its "Severity
+/// policy rationale (per class)" section gives the explicit reason --
+/// "broken-reference = warning (renders degrade but render)". This
+/// function follows the v1.9/rationale reading over the older
+/// class-registry table, the same "newer, more detailed,
+/// internally-consistent material wins over an older condensed one"
+/// precedent `xenon_verify::diagnostic`'s own module doc comment already
+/// applies to a different spec06 field-naming contradiction.
+///
+/// `object_id` uses [`ObjectId::derive_part`] (a part-level identity --
+/// this diagnostic is about a relationship edge, not a shape) rather than
+/// a shape id, since `source` is a *part* name (`ppt/presentation.xml`,
+/// a slide, a layout, ...), never a `cNvPr`-bearing shape. `slide` is the
+/// real presentation-order slide number when `source` is itself a real
+/// slide part (looked up in `slide_of_part`, the same map
+/// [`verify_document`] already builds from its own real [`slide_order`]
+/// result), and the documented `0` ("document-level", Appendix E's own
+/// JSON-schema comment) otherwise -- e.g. a broken image rel on a
+/// slideLayout/slideMaster part, or a broken `p:sldId` edge on
+/// `ppt/presentation.xml` itself, are not attributable to any one slide.
+fn map_broken_reference(
+    package: &Package,
+    source: &str,
+    rel_id: &str,
+    target: &str,
+    slide_of_part: &BTreeMap<&str, u32>,
+) -> Diagnostic {
+    let kind = package
+        .rel_graph()
+        .edge(source, rel_id)
+        .map_or("other", |edge| broken_reference_kind(&edge.type_uri));
+    let object_id = ObjectId::derive_part(source);
+    let slide = slide_of_part.get(source).copied().unwrap_or(0);
+    let message = format!(
+        "relationship {rel_id} on {source} targets {target:?}, which does not resolve to a part in this package"
+    );
+    let detail = vec![
+        ("kind".to_string(), JsonValue::str(kind)),
+        ("mode".to_string(), JsonValue::str("dangling_id")),
+        ("rel_id".to_string(), JsonValue::str(rel_id)),
+        ("target".to_string(), JsonValue::str(target)),
+    ];
+    let hint = Hint {
+        action: HintAction::FixReference,
+        params: vec![("rel_id".to_string(), JsonValue::str(rel_id))],
+    };
+    Diagnostic::new(
+        DiagnosticClass::BrokenReference,
+        Severity::Warning,
+        slide,
+        object_id,
+        None,
+        message,
+    )
+    .with_detail(detail)
+    .with_hint(hint)
+}
+
 /// SPEC-06's own "Rust sketch" `verify()`: open `pptx_bytes`, resolve
 /// geometry for every slide-typed part in presentation order, run every
-/// detector this slice has (today: off-slide alone -- DX-A1's sibling),
-/// and assemble one [`Report`]. Diagnostics from every slide pool into a
+/// detector this slice has (today: off-slide, DX-A1's sibling, plus the
+/// package-wide broken-reference mapping pass -- see this module's own
+/// top-of-file doc comment), and assemble one [`Report`]. Diagnostics
+/// from every slide pool into a
 /// single list before [`Report::set_diagnostics`] sorts it, and
 /// `document.slide_count` is the real presentation-order count (the same
 /// order [`crate::engine::Engine::slide_count`] and `xenon render --all`
@@ -77,9 +211,29 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
         slide_size_emu(&package, &xml_limits).unwrap_or((DEFAULT_SLIDE_W_EMU, DEFAULT_SLIDE_H_EMU));
 
     let names = slide_order(&package, &xml_limits).unwrap_or_else(|| slide_part_names(&package));
+    let slide_of_part: BTreeMap<&str, u32> = names
+        .iter()
+        .enumerate()
+        .map(|(idx0, name)| (name.as_str(), u32::try_from(idx0 + 1).unwrap_or(u32::MAX)))
+        .collect();
 
     let mut diagnostics = Vec::new();
     let mut skipped_detectors = Vec::new();
+
+    // DX-A5's "rels: dangling targets" row: every dangling internal rel
+    // edge Package::open already found, package-wide, mapped into this
+    // crate's own taxonomy (see map_broken_reference's own doc comment).
+    for d in package.diagnostics() {
+        if let ModelDiagnostic::BrokenReference { source, id, target } = d {
+            diagnostics.push(map_broken_reference(
+                &package,
+                source,
+                id,
+                target,
+                &slide_of_part,
+            ));
+        }
+    }
 
     for (idx0, name) in names.iter().enumerate() {
         let slide_number = u32::try_from(idx0 + 1).unwrap_or(u32::MAX);
