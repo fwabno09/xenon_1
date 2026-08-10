@@ -97,6 +97,7 @@ use xenon_model::tree::{
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
+use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
@@ -600,17 +601,61 @@ pub fn resolve_slide_text_runs(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<ResolvedTextRun> {
+    resolve_slide_text_runs_inner(tree, None, clr_map, scheme)
+}
+
+/// [`resolve_slide_text_runs`], but with **placeholder text-size
+/// inheritance** (FIX-PLAN-001 §3.3/§3.4): when a run's own `a:rPr@sz`
+/// is absent AND its shape has a `p:ph` link, the matching `p:txStyles`
+/// entry on `master_tree` (`titleStyle`/`bodyStyle`/`otherStyle`, keyed
+/// by placeholder type per ECMA-376's own convention — see
+/// [`tx_style_name_for_ph_type`]) is consulted, at the run's own
+/// paragraph's list level (`a:pPr@lvl`, absent = level 0), for an
+/// `a:defRPr@sz` — before finally falling to [`DEFAULT_SZ_CENTIPT`].
+/// Real corpus proof: `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's
+/// "Title 3" (`<p:ph type="title"/>`, no `sz` of its own) inherits its
+/// real master's `<p:titleStyle><a:lvl1pPr><a:defRPr sz="4400"/>` — 44pt,
+/// not the generic 18pt default (`docs/decisions/
+/// fix-plan-001-render-fidelity-defaults.tex` §3.3's own real-file
+/// finding, closed here).
+///
+/// **Honestly scoped, matching the plan's own sequencing note**: only
+/// the master tier of the slide→layout→master chain is implemented —
+/// a placeholder's own `p:txStyles`-absent fallback to its matching
+/// *layout* placeholder shape's own defaults (the plan's §3.4 sketch's
+/// second tier) is not implemented in this slice; a run with no size at
+/// any level (own, master `txStyles`) falls straight to
+/// [`DEFAULT_SZ_CENTIPT`], skipping the layout tier entirely. This
+/// covers the one real, evidenced bug (a master-level `defRPr@sz`
+/// silently ignored) without inventing an untested second tier.
+#[must_use]
+pub fn resolve_slide_text_runs_with_chain(
+    tree: &ShapeTree,
+    master_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<ResolvedTextRun> {
+    resolve_slide_text_runs_inner(tree, master_tree, clr_map, scheme)
+}
+
+fn resolve_slide_text_runs_inner(
+    tree: &ShapeTree,
+    master_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<ResolvedTextRun> {
     // The bundled font never varies within a call (always Carlito, this
     // module's own narrow-slice posture), so its upem is read once
     // up-front rather than once per run.
     let (upem, _glyph_count) = font_summary(CARLITO_REGULAR).unwrap_or((0, 0));
     let mut out = Vec::new();
-    collect_text_runs(&tree.shapes, clr_map, scheme, upem, &mut out);
+    collect_text_runs(&tree.shapes, master_tree, clr_map, scheme, upem, &mut out);
     out
 }
 
 fn collect_text_runs(
     nodes: &[ShapeNode],
+    master_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     upem: u16,
@@ -619,9 +664,17 @@ fn collect_text_runs(
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
-                out.extend(resolve_shape_text_runs(s, clr_map, scheme, upem));
+                out.extend(resolve_shape_text_runs(
+                    s,
+                    master_tree,
+                    clr_map,
+                    scheme,
+                    upem,
+                ));
             }
-            ShapeNode::Group(g) => collect_text_runs(&g.children, clr_map, scheme, upem, out),
+            ShapeNode::Group(g) => {
+                collect_text_runs(&g.children, master_tree, clr_map, scheme, upem, out);
+            }
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
@@ -629,6 +682,7 @@ fn collect_text_runs(
 
 fn resolve_shape_text_runs(
     shape: &Shape,
+    master_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     upem: u16,
@@ -669,6 +723,16 @@ fn resolve_shape_text_runs(
             let Ok(paragraph_index) = u32::try_from(i) else {
                 return Vec::new();
             };
+            // FIX-PLAN-001 §3.3: computed per-PARAGRAPH, not once per
+            // shape -- `a:pPr@lvl` (the master `a:lvlNpPr` key) can
+            // legitimately differ paragraph-to-paragraph within one
+            // shape (e.g. a body placeholder's own nested outline
+            // levels), even though shape.ph itself is shape-wide.
+            let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
+            let placeholder_sz_centipt =
+                shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                    master_tx_style_sz_centipt(mt, ph.ph_type.as_deref(), level)
+                });
             resolve_paragraph_text_runs(
                 shape.id,
                 paragraph_index,
@@ -678,12 +742,106 @@ fn resolve_shape_text_runs(
                 upem,
                 font_scale_pct1000,
                 default_sz_centipt,
+                placeholder_sz_centipt,
             )
         })
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// **FIX-PLAN-001 §3.3**: which of `p:txStyles`' three lists a
+/// placeholder type resolves through, ECMA-376's own convention (the
+/// same type-class grouping [`crate::theme`]'s `p:style` resolution
+/// text describes for the position/fill/line categories, applied here to
+/// the text-style-list category, which is keyed by TYPE, not by
+/// idx-matched shape instance the way `p:txStyles` has no per-instance
+/// concept at all — every placeholder of a given type-class shares one
+/// master-level default): `title`/`ctrTitle` → `titleStyle`;
+/// `body`/`subTitle`, and an **absent** `@type` (ECMA's own "a `body`-
+/// typed placeholder by default" rule, [`PhRef::ph_type`]'s own doc
+/// comment) → `bodyStyle`; every other named type (`dt`/`ftr`/`sldNum`/
+/// `pic`/`chart`/`tbl`/`clipArt`/`media`/`obj`/…) → `otherStyle`.
+fn tx_style_name_for_ph_type(ph_type: Option<&str>) -> &'static [u8] {
+    match ph_type {
+        Some("title" | "ctrTitle") => b"titleStyle",
+        Some("body" | "subTitle") | None => b"bodyStyle",
+        Some(_) => b"otherStyle",
+    }
+}
+
+/// `a:lvlNpPr`'s own tag name for a 0-based paragraph list level —
+/// ECMA's own `N = level + 1` convention (`a:lvl1pPr`..`a:lvl9pPr`,
+/// levels 0-8 per [`xenon_model::tree::ParaProps::level`]'s own doc
+/// comment). An out-of-range level (preserved-as-authored per that same
+/// doc comment, never range-validated at lift) clamps to `lvl9pPr` --
+/// ECMA's own deepest defined level, a reasonable "at least try the
+/// deepest real list-style entry" fallback rather than resolving nothing
+/// at all for a technically-invalid-but-real authored value.
+fn lvl_ppr_tag(level: u8) -> [u8; 7] {
+    let n = level.saturating_add(1).min(9);
+    let digit = b'0' + n;
+    [b'l', b'v', b'l', digit, b'p', b'P', b'r']
+}
+
+fn local_tag(name: &[u8]) -> &[u8] {
+    match name.iter().position(|&b| b == b':') {
+        Some(pos) => &name[pos + 1..],
+        None => name,
+    }
+}
+
+/// Depth-first search from `node` (inclusive) for the first element
+/// whose local (namespace-prefix-stripped) tag name is `local` --
+/// `xenon_core::theme`'s own private `find_first_by_local_name` helper,
+/// duplicated here rather than shared across a crate-internal module
+/// boundary for a single small function (same tradeoff `theme.rs`'s own
+/// `local_tag` already accepts for its one call site).
+fn find_first_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
+    let n = tree.node(node);
+    let RawKind::Element { name, children, .. } = &n.kind else {
+        return None;
+    };
+    if local_tag(name) == local {
+        return Some(node);
+    }
+    for &child in children {
+        if let Some(found) = find_first_by_local_name(tree, child, local) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// **FIX-PLAN-001 §3.3's actual read**: `master_tree`'s
+/// `p:txStyles/{titleStyle,bodyStyle,otherStyle}` (keyed by `ph_type`,
+/// [`tx_style_name_for_ph_type`]) → its `a:lvlNpPr` entry at `level`
+/// ([`lvl_ppr_tag`]) → that entry's own `a:defRPr@sz`. `None` at any
+/// missing step (no `p:txStyles` at all, no matching style list, no
+/// entry for this exact level, no `defRPr`, no `@sz`, or an unparseable
+/// `@sz`) -- every one of those is "nothing to inherit here", never
+/// treated as zero or fabricated.
+fn master_tx_style_sz_centipt(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<i32> {
+    let root = master_tree.root_index();
+    let tx_styles = find_first_by_local_name(master_tree, root, b"txStyles")?;
+    let style_node =
+        find_first_by_local_name(master_tree, tx_styles, tx_style_name_for_ph_type(ph_type))?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(master_tree, style_node, &lvl_tag)?;
+    let def_rpr = find_first_by_local_name(master_tree, lvl_node, b"defRPr")?;
+    let RawKind::Element { attrs, .. } = &master_tree.node(def_rpr).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == b"sz")
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(|s| s.parse().ok())
+}
+
+#[allow(clippy::too_many_arguments)] // two more than the base 6 (title-aware terminal default + FIX-PLAN-001 §3.3's placeholder_sz_centipt)
 fn resolve_paragraph_text_runs(
     shape_id: ObjectId,
     paragraph_index: u32,
@@ -693,6 +851,7 @@ fn resolve_paragraph_text_runs(
     upem: u16,
     font_scale_pct1000: Option<i32>,
     default_sz_centipt: i32,
+    placeholder_sz_centipt: Option<i32>,
 ) -> Vec<ResolvedTextRun> {
     para.runs
         .iter()
@@ -701,17 +860,22 @@ fn resolve_paragraph_text_runs(
             // Same `u32::try_from`-not-`as` REL-REQ-5 discipline as the
             // paragraph index above.
             let run_index = u32::try_from(ri).ok()?;
-            // Resolved from *this run's own* `r_pr` now -- the actual
-            // per-run fix (see `ResolvedTextRun::sz_centipt`/`::color`'s
-            // own doc comments for the real-file gap this closes).
-            // `default_sz_centipt` is the caller's own already-decided
-            // terminal fallback -- `TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`
-            // for a title/ctrTitle placeholder shape, `DEFAULT_SZ_CENTIPT`
-            // otherwise (see `is_title_placeholder`'s own doc comment).
+            // Full LR-A1 chain, closest-wins: (1) the run's own `r_pr`
+            // (direct properties always win, unchanged); (2) FIX-PLAN-001
+            // §3.3's middle tier, the shape's own placeholder-matched
+            // master `p:txStyles` entry (`placeholder_sz_centipt`,
+            // already `None` for every non-placeholder shape and every
+            // shape whose master has nothing at this level); (3)
+            // `default_sz_centipt`, the caller's own already-decided
+            // terminal engine default -- `TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`
+            // for a title/ctrTitle placeholder shape with no master
+            // `p:txStyles` entry either, `DEFAULT_SZ_CENTIPT` otherwise
+            // (see `is_title_placeholder`'s own doc comment).
             let sz_centipt = run
                 .r_pr
                 .as_ref()
                 .and_then(|p| p.sz_centipt)
+                .or(placeholder_sz_centipt)
                 .unwrap_or(default_sz_centipt);
             // Apply the shape's own cached autofit fontScale, if any --
             // same `round_emu`-as-the-one-rounding-site discipline

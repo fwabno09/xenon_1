@@ -33,7 +33,7 @@ use crate::image::resolve_slide_images;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{slide_ole_object_ids, slide_path_kinds, slide_unpaintable_ids};
 use crate::text::{
-    resolve_slide_paragraph_aligns, resolve_slide_run_styles, resolve_slide_text_runs,
+    resolve_slide_paragraph_aligns, resolve_slide_run_styles, resolve_slide_text_runs_with_chain,
     ResolvedParagraphAlign, ResolvedRunStyle, ResolvedTextRun,
 };
 use crate::theme::{
@@ -734,8 +734,11 @@ pub fn resolve_slide_scene_with_theme(
     // Reuses the same already-computed total-with-defaults `clr_map`/
     // `scheme` as `background` above -- an empty ClrMap/ColorScheme
     // still lets direct (non-schemeClr) run colors resolve, same
-    // best-effort posture.
-    let text_runs = resolve_slide_text_runs(&lifted.tree, &clr_map, &scheme);
+    // best-effort posture. `master_raw` (already computed above for
+    // `background`'s own resolution) doubles as the placeholder
+    // text-size chain's master `p:txStyles` source (FIX-PLAN-001 §3.3) --
+    // no new part lookup needed.
+    let text_runs = resolve_slide_text_runs_with_chain(&lifted.tree, master_raw, &clr_map, &scheme);
     let run_styles = resolve_slide_run_styles(&lifted.tree);
     let paragraph_aligns = resolve_slide_paragraph_aligns(&lifted.tree);
 

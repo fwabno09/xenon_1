@@ -5171,13 +5171,21 @@ fn real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_place
     // "Title 3" is a sibling shape on the same slide authoring no
     // a:normAutofit at all -- it must resolve at its own unscaled
     // default size, proving the scale is applied per-shape, not leaked
-    // across the whole slide. "Title 3" is a real `<p:ph type="title"/>`
-    // (hand-verified directly against the raw XML) with no own `a:rPr@sz`,
-    // so its unscaled default is the title-placeholder carve-out
-    // (`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`, 44pt), not the flat
-    // `DEFAULT_SZ_CENTIPT` (18pt) every non-title shape gets -- see that
-    // constant's own doc comment for the real-PowerPoint-observed
-    // divergence this reflects.
+    // across the whole slide. This specific assertion is against the
+    // NON-chain `xenon_core::text::resolve_slide_text_runs` (called
+    // above): it never does master placeholder-chain inheritance at all
+    // (FIX-PLAN-001 §3.3/§3.4 -- see that function's own doc comment), so
+    // `Title 3` -- a real `<p:ph type="title"/>` (hand-verified directly
+    // against the raw XML) with no `sz` of its own -- falls straight to
+    // the title-placeholder terminal default (`TITLE_PLACEHOLDER_
+    // DEFAULT_SZ_CENTIPT`, 44pt, not the flat `DEFAULT_SZ_CENTIPT` 18pt
+    // every non-title shape gets -- see that constant's own doc comment
+    // for the real-PowerPoint-observed divergence this reflects), never
+    // the master's own real `titleStyle` value (the non-chain path has no
+    // master tree to consult at all). The real production path's own
+    // separately-evidenced inheritance from the master (also 44pt here,
+    // but via a genuinely different mechanism) is checked separately,
+    // below, against `resolved.text_runs`.
     let title_run = text_runs
         .iter()
         .find(|r| r.shape_id == title_id)
@@ -5186,7 +5194,8 @@ fn real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_place
         title_run.sz_centipt,
         xenon_core::text::TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT,
         "the sibling \"Title 3\" shape authors no autofit at all and must \
-         stay at its own unscaled title-placeholder default size, got {title_run:?}"
+         stay at its own unscaled title-placeholder terminal default size \
+         under the non-chain resolver specifically, got {title_run:?}"
     );
 
     // Full production entry point: the already-scaled value must survive
@@ -5204,8 +5213,201 @@ fn real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_place
         "the full resolve_slide_scene_with_theme production path must carry \
          the same already-scaled size through to SlideSceneWithFills::text_runs"
     );
+
+    // FIX-PLAN-001 §3.3/§3.4: the REAL production path (unlike the bare
+    // non-chain call above) now resolves "Title 3"'s inherited size from
+    // its real slide master's own `<p:titleStyle><a:lvl1pPr><a:defRPr
+    // sz="4400"/>` -- 44pt, hand-verified directly against `ppt/
+    // slideMasters/slideMaster1.xml`'s raw XML -- not the generic 1800
+    // terminal default. This is §3.3's own named real-file proof, the
+    // exact 2.44x (4400/1800) size error that section's own investigation
+    // found and this fix closes.
+    let resolved_title_run = resolved
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == title_id)
+        .expect("the title's run resolves through the full production entry point too");
+    assert_eq!(
+        resolved_title_run.sz_centipt, 4400,
+        "the real production path must inherit \"Title 3\"'s real master \
+         titleStyle sz=\"4400\" (44pt), not the generic 1800 terminal default \
+         (FIX-PLAN-001 §3.3): {resolved_title_run:?}"
+    );
+
     let _png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE)
         .expect("the autofit-bearing slide still renders without panicking end to end");
+}
+
+/// FIX-PLAN-001 §3.3/§3.4's own dedicated general-case test, independent
+/// of the autofit-focused real-file fixture above: a hand-built package
+/// (no real corpus file conveniently combines a title, a body
+/// placeholder, and a plain non-placeholder shape with a master that
+/// gives title/body genuinely different inherited sizes) whose master
+/// declares `<p:txStyles><p:titleStyle>` sz=4000 and `<p:bodyStyle>`
+/// sz=2400, and whose slide has three shapes, none with a `sz` of their
+/// own: a title placeholder (must inherit 4000 from `titleStyle`), a
+/// body placeholder (must inherit 2400 from `bodyStyle` -- a genuinely
+/// different value, proving the type-keyed lookup actually distinguishes
+/// the two lists, not just "any txStyles entry"), and a plain rect with
+/// no `p:ph` at all (must stay at the bare 1800 default -- proving
+/// inheritance never leaks to non-placeholder shapes).
+#[test]
+fn real_world_placeholder_text_inherits_distinct_sizes_from_the_masters_titlestyle_and_bodystyle() {
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+</Types>"#;
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldSz cx="9144000" cy="6858000"/>
+</p:presentation>"#;
+    const SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+      <p:spPr/>
+      <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Title text</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr>
+      <p:spPr/>
+      <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Body text</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="4" name="Plain"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr/>
+      <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Plain text</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+    const SLIDE_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+    const LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sldLayout>"#;
+    const LAYOUT_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+    // The one part under real test: a genuine p:txStyles with distinct
+    // titleStyle/bodyStyle sz values, hand-verified below against the
+    // literal bytes rather than assumed.
+    const MASTER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+  <p:txStyles>
+    <p:titleStyle><a:lvl1pPr><a:defRPr sz="4000"/></a:lvl1pPr></p:titleStyle>
+    <p:bodyStyle><a:lvl1pPr><a:defRPr sz="2400"/></a:lvl1pPr></p:bodyStyle>
+    <p:otherStyle><a:lvl1pPr><a:defRPr sz="1200"/></a:lvl1pPr></p:otherStyle>
+  </p:txStyles>
+</p:sldMaster>"#;
+    const MASTER_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+    const THEME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+    // Sanity: the master's own literal bytes really do carry the three
+    // distinct sz values this test's assertions rely on -- not just
+    // relying on the constant above being what it says it is.
+    let master_text = std::str::from_utf8(MASTER_XML).expect("valid utf8");
+    assert!(master_text.contains(r#"<p:titleStyle><a:lvl1pPr><a:defRPr sz="4000"/>"#));
+    assert!(master_text.contains(r#"<p:bodyStyle><a:lvl1pPr><a:defRPr sz="2400"/>"#));
+
+    let bytes = build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_XML),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_RELS),
+        ("ppt/slideLayouts/slideLayout1.xml", LAYOUT_XML),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", LAYOUT_RELS),
+        ("ppt/slideMasters/slideMaster1.xml", MASTER_XML),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", MASTER_RELS),
+        ("ppt/theme/theme1.xml", THEME_XML),
+    ]);
+
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1, "exactly one slide part");
+    let slide1 = &names[0];
+
+    let title_id = ObjectId::derive_shape(slide1, 2);
+    let body_id = ObjectId::derive_shape(slide1, 3);
+    let plain_id = ObjectId::derive_shape(slide1, 4);
+
+    let resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+
+    let title_run = resolved
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == title_id)
+        .expect("the title's run resolves");
+    assert_eq!(
+        title_run.sz_centipt, 4000,
+        "the title placeholder (no sz of its own) must inherit the master's \
+         titleStyle sz=4000, not the generic default: {title_run:?}"
+    );
+
+    let body_run = resolved
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == body_id)
+        .expect("the body's run resolves");
+    assert_eq!(
+        body_run.sz_centipt, 2400,
+        "the body placeholder (no sz of its own) must inherit the master's \
+         bodyStyle sz=2400 -- a genuinely different value than the title's, \
+         proving the type-keyed lookup distinguishes the two lists: {body_run:?}"
+    );
+
+    let plain_run = resolved
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == plain_id)
+        .expect("the plain shape's run resolves");
+    assert_eq!(
+        plain_run.sz_centipt,
+        xenon_core::text::DEFAULT_SZ_CENTIPT,
+        "a plain shape with no p:ph link at all must never inherit placeholder \
+         text-size chain -- must stay at the bare 1800 default: {plain_run:?}"
+    );
+
+    let _png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE)
+        .expect("the slide still renders without panicking end to end");
 }
 
 // ---------------------------------------------------------------------
