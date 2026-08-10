@@ -245,6 +245,228 @@ fn diff_of_identical_snapshots_reports_no_changes() {
     assert_eq!(stdout(&out), "no component changes\n");
 }
 
+// ---------------- diff: two already-generated SPDX JSON artifacts ----------------
+//
+// These exercise the gap this round closes: `sbom-gen diff` reading two
+// previously-*generated* SBOM documents directly (`--before-sbom`/
+// `--after-sbom`), not just two raw manifest snapshots. Each test first
+// shells out to `sbom-gen generate` against the real repo's workspace
+// layout (so real workspace-crate rows are present on both sides, held
+// constant) but with `--deps`/`--assets` pointed at the same synthetic
+// before/after fixtures the manifest-diff tests above use, writes each
+// generated document to a temp file, then diffs those two files.
+
+fn generate_sbom_json(deps_fixture: &str, assets_fixture: &str, out_path: &std::path::Path) {
+    let root = repo_root();
+    let out = run(&[
+        "generate",
+        "--repo-root",
+        root.to_str().expect("utf8 path"),
+        "--deps",
+        fixture(deps_fixture).to_str().expect("utf8"),
+        "--assets",
+        fixture(assets_fixture).to_str().expect("utf8"),
+        "--created",
+        "1970-01-01T00:00:00Z",
+        "--out",
+        out_path.to_str().expect("utf8 path"),
+    ]);
+    assert!(
+        out.status.success(),
+        "sbom-gen generate failed: {}",
+        stderr(&out)
+    );
+}
+
+/// Same expectations as `diff_reports_additions_removals_and_a_version_change`
+/// (the raw-manifest-snapshot test above), but reached through two fully
+/// generated SPDX JSON artifacts instead -- proving the JSON round trip
+/// (generate -> write -> `--before-sbom`/`--after-sbom` -> parse -> diff) is
+/// the exact same comparison as diffing the manifests directly, for the
+/// dependency/asset half of the document.
+#[test]
+fn diff_of_two_generated_sbom_json_artifacts_reports_the_same_changes_as_the_manifest_diff() {
+    let dir = std::env::temp_dir().join(format!(
+        "xenon-sbom-gen-json-diff-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let before_path = dir.join("before.spdx.json");
+    let after_path = dir.join("after.spdx.json");
+    generate_sbom_json(
+        "before/dependencies.toml",
+        "before/assets.lock",
+        &before_path,
+    );
+    generate_sbom_json("after/dependencies.toml", "after/assets.lock", &after_path);
+
+    let out = run(&[
+        "diff",
+        "--before-sbom",
+        before_path.to_str().expect("utf8"),
+        "--after-sbom",
+        after_path.to_str().expect("utf8"),
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("+ tracing"), "{text}");
+    assert!(text.contains("+ bundled-font-tinos-regular"), "{text}");
+    assert!(text.contains("- old-crate"), "{text}");
+    assert!(text.contains("~ png:"), "{text}");
+    // Workspace crates are identical on both sides (same --repo-root,
+    // same --created, both generated in this same test) -- they must
+    // contribute nothing to this diff, same STRUCTURE guarantee the
+    // manifest-diff "says nothing about unchanged" test checks.
+    assert!(!text.contains("xenon-core"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OVERWRITE, through the JSON path: losing one of two simultaneous
+/// `miniz_oxide` versions must still show as `changed`, not `removed` or a
+/// silent no-op, when the comparison is done via two generated documents.
+#[test]
+fn diff_of_two_generated_sbom_json_artifacts_reports_partial_version_loss_as_changed() {
+    let dir = std::env::temp_dir().join(format!(
+        "xenon-sbom-gen-json-diff-partial-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let before_path = dir.join("before.spdx.json");
+    let after_path = dir.join("after.spdx.json");
+    generate_sbom_json(
+        "before/dependencies.toml",
+        "before/assets.lock",
+        &before_path,
+    );
+    generate_sbom_json("after/dependencies.toml", "after/assets.lock", &after_path);
+
+    let out = run(&[
+        "diff",
+        "--before-sbom",
+        before_path.to_str().expect("utf8"),
+        "--after-sbom",
+        after_path.to_str().expect("utf8"),
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("~ miniz_oxide:"),
+        "expected miniz_oxide to be reported as changed, got:\n{text}"
+    );
+    assert!(
+        !text.contains("- miniz_oxide"),
+        "miniz_oxide 0.9.1 still ships after -- must not be reported as fully removed:\n{text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_of_two_identical_generated_sbom_json_artifacts_reports_no_changes() {
+    let dir = std::env::temp_dir().join(format!(
+        "xenon-sbom-gen-json-diff-identical-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let before_path = dir.join("before.spdx.json");
+    generate_sbom_json(
+        "before/dependencies.toml",
+        "before/assets.lock",
+        &before_path,
+    );
+
+    let out = run(&[
+        "diff",
+        "--before-sbom",
+        before_path.to_str().expect("utf8"),
+        "--after-sbom",
+        before_path.to_str().expect("utf8"),
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "no component changes\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mixing the two diff input modes must be a clear, named CLI error, not a
+/// silent pick of one mode over the other.
+#[test]
+fn diff_rejects_mixing_sbom_json_flags_with_manifest_snapshot_flags() {
+    // Both --before-sbom/--after-sbom paths point at a REAL, successfully
+    // generated SBOM document (not a nonexistent placeholder path) -- if the
+    // mixing guard were ever silently dropped, the command would happily
+    // read these real files and ignore --before-deps entirely, succeeding
+    // instead of failing. Using real paths is what makes this test a check
+    // on the guard specifically, not an incidental "file not found" failure
+    // that would pass even with the guard deleted.
+    let dir = std::env::temp_dir().join(format!(
+        "xenon-sbom-gen-mixed-flags-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let sbom_path = dir.join("before.spdx.json");
+    generate_sbom_json("before/dependencies.toml", "before/assets.lock", &sbom_path);
+
+    let out = run(&[
+        "diff",
+        "--before-sbom",
+        sbom_path.to_str().expect("utf8"),
+        "--after-sbom",
+        sbom_path.to_str().expect("utf8"),
+        "--before-deps",
+        fixture("before/dependencies.toml").to_str().expect("utf8"),
+    ]);
+    assert!(
+        !out.status.success(),
+        "mixing --before-sbom with --before-deps must fail, not silently pick a mode and succeed"
+    );
+    let err = stderr(&out);
+    assert!(err.contains("cannot be combined"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Giving only one of `--before-sbom`/`--after-sbom` (without the manifest
+/// flags either) must fail with a clear reason, not panic or silently diff
+/// against an empty component list.
+#[test]
+fn diff_rejects_before_sbom_given_alone_without_after_sbom() {
+    let out = run(&["diff", "--before-sbom", "before.spdx.json"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("--before-sbom and --after-sbom must be given together"),
+        "{err}"
+    );
+}
+
+/// A `--before-sbom` path that isn't valid JSON at all must fail the run
+/// with a named parse reason, not panic.
+#[test]
+fn diff_rejects_a_before_sbom_file_that_is_not_valid_json() {
+    let dir = std::env::temp_dir().join(format!(
+        "xenon-sbom-gen-json-diff-bad-json-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let bad_path = dir.join("not-json.txt");
+    std::fs::write(&bad_path, "this is not json at all").expect("write bad fixture");
+
+    let out = run(&[
+        "diff",
+        "--before-sbom",
+        bad_path.to_str().expect("utf8"),
+        "--after-sbom",
+        bad_path.to_str().expect("utf8"),
+    ]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("malformed"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------- validation failure surfaces as a real CLI error ----------------
 
 #[test]

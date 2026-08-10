@@ -100,6 +100,28 @@ pub enum SbomError {
         id: String,
     },
     WorkspaceMembersNotFound,
+    /// [`parse_spdx_json`]'s top-level document has no `"packages"` array --
+    /// either the wrong file was pointed at, or it isn't an SBOM this crate
+    /// (or a byte-compatible producer) generated.
+    SpdxJsonMissingPackagesArray,
+    /// A `packages[N]` entry is missing one of the required fields this
+    /// crate's own [`render_spdx_json`] always writes.
+    SpdxJsonPackageMissingField {
+        index: usize,
+        field: &'static str,
+    },
+    /// A `packages[N].primaryPackagePurpose` value isn't one of the three
+    /// strings [`ComponentKind::as_str`] ever emits.
+    SpdxJsonUnknownPackagePurpose {
+        index: usize,
+        value: String,
+    },
+    /// The input isn't well-formed JSON (or uses a JSON construct this
+    /// crate's deliberately narrow reader doesn't support -- see the
+    /// "Minimal JSON reading" module section for the supported subset).
+    SpdxJsonMalformed {
+        reason: String,
+    },
 }
 
 impl fmt::Display for SbomError {
@@ -131,6 +153,20 @@ impl fmt::Display for SbomError {
             ),
             SbomError::WorkspaceMembersNotFound => {
                 write!(f, "no `[workspace]` members = [...] list found")
+            }
+            SbomError::SpdxJsonMissingPackagesArray => {
+                write!(f, "SPDX JSON document has no top-level \"packages\" array")
+            }
+            SbomError::SpdxJsonPackageMissingField { index, field } => write!(
+                f,
+                "SPDX JSON packages[{index}] is missing required field {field:?}"
+            ),
+            SbomError::SpdxJsonUnknownPackagePurpose { index, value } => write!(
+                f,
+                "SPDX JSON packages[{index}].primaryPackagePurpose is {value:?}, expected one of \"workspace-crate\"/\"external-crate\"/\"vendored-asset\""
+            ),
+            SbomError::SpdxJsonMalformed { reason } => {
+                write!(f, "SPDX JSON is malformed: {reason}")
             }
         }
     }
@@ -562,6 +598,21 @@ impl ComponentKind {
             ComponentKind::VendoredAsset => "vendored-asset",
         }
     }
+
+    /// The exact inverse of [`ComponentKind::as_str`] -- used by
+    /// [`parse_spdx_json`] to read a `primaryPackagePurpose` value back into
+    /// its typed form. Any other string is `None`, never a silent default
+    /// (a generated SBOM this crate didn't produce, or a hand-edited one,
+    /// might carry a different value; guessing a kind would be exactly the
+    /// "fabricated component" failure class this crate refuses elsewhere).
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "workspace-crate" => Some(ComponentKind::WorkspaceCrate),
+            "external-crate" => Some(ComponentKind::ExternalCrate),
+            "vendored-asset" => Some(ComponentKind::VendoredAsset),
+            _ => None,
+        }
+    }
 }
 
 /// One SBOM package entry, already validated (no "pending" placeholders on
@@ -778,6 +829,277 @@ pub fn render_spdx_json(components: &[Component], meta: &SbomMeta) -> String {
     out.push_str("  ]\n");
     out.push_str("}\n");
     out
+}
+
+// ---------------------------------------------------------------------
+// Minimal JSON reading (closes the "diff two already-generated SBOM
+// artifacts directly" gap -- see parse_spdx_json below)
+// ---------------------------------------------------------------------
+
+/// A parsed JSON value, restricted to the three constructs this crate's own
+/// [`render_spdx_json`] ever emits (objects, arrays, strings). Same hand-
+/// rolled posture as the TOML-subset scanner above and for the identical
+/// reason (see the module doc): this crate only ever needs to read back a
+/// document shape it fully controls -- either one it wrote itself, or
+/// another `sbom-gen` binary's byte-compatible output -- never arbitrary
+/// third-party JSON, so a real (whitespace-tolerant, escape-correct)
+/// recursive-descent parser for exactly this subset is exact, not an
+/// approximation, and pulling in `serde_json` for a release-tooling crate
+/// would need its own dependency-intake note (REL-REQ-5) the same way a
+/// TOML crate would. Numbers/booleans/`null` never appear in a document this
+/// crate emits, so they are deliberately unsupported -- encountering one is
+/// a named [`SbomError::SpdxJsonMalformed`], not a silent misparse.
+#[derive(Debug, Clone, PartialEq)]
+enum JsonValue {
+    Object(Vec<(String, JsonValue)>),
+    Array(Vec<JsonValue>),
+    String(String),
+}
+
+impl JsonValue {
+    fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Look up a field by key in an object value's *own* fields (no
+    /// recursion into nested objects) -- `None` both when `self` isn't an
+    /// object and when the key is simply absent, which is the distinction
+    /// every call site in [`parse_spdx_json`] already turns into its own
+    /// named error, so collapsing the two here loses no information.
+    fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+}
+
+struct JsonCursor {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl JsonCursor {
+    fn new(text: &str) -> Self {
+        JsonCursor {
+            chars: text.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek();
+        if c.is_some() {
+            self.pos += 1;
+        }
+        c
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(c) if c.is_whitespace()) {
+            self.pos += 1;
+        }
+    }
+
+    fn err(&self, reason: impl Into<String>) -> SbomError {
+        SbomError::SpdxJsonMalformed {
+            reason: format!("{} (at char {})", reason.into(), self.pos),
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<JsonValue, SbomError> {
+        self.skip_ws();
+        match self.peek() {
+            Some('{') => self.parse_object(),
+            Some('[') => self.parse_array(),
+            Some('"') => Ok(JsonValue::String(self.parse_string()?)),
+            other => Err(self.err(format!("expected '{{', '[', or a string, found {other:?}"))),
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonValue, SbomError> {
+        self.bump(); // consume '{', guaranteed present by parse_value's dispatch
+        let mut fields = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some('}') {
+            self.bump();
+            return Ok(JsonValue::Object(fields));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bump() != Some(':') {
+                return Err(self.err("expected ':' after object key"));
+            }
+            let value = self.parse_value()?;
+            fields.push((key, value));
+            self.skip_ws();
+            match self.bump() {
+                Some(',') => continue,
+                Some('}') => break,
+                other => {
+                    return Err(self.err(format!("expected ',' or '}}' in object, found {other:?}")))
+                }
+            }
+        }
+        Ok(JsonValue::Object(fields))
+    }
+
+    fn parse_array(&mut self) -> Result<JsonValue, SbomError> {
+        self.bump(); // consume '[', guaranteed present by parse_value's dispatch
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.bump();
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.bump() {
+                Some(',') => continue,
+                Some(']') => break,
+                other => {
+                    return Err(self.err(format!("expected ',' or ']' in array, found {other:?}")))
+                }
+            }
+        }
+        Ok(JsonValue::Array(items))
+    }
+
+    fn parse_string(&mut self) -> Result<String, SbomError> {
+        self.skip_ws();
+        if self.bump() != Some('"') {
+            return Err(self.err("expected string starting with '\"'"));
+        }
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None => return Err(self.err("unterminated string")),
+                Some('"') => break,
+                Some('\\') => match self.bump() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('u') => {
+                        let mut code = 0u32;
+                        for _ in 0..4 {
+                            let digit = self
+                                .bump()
+                                .and_then(|c| c.to_digit(16))
+                                .ok_or_else(|| self.err("invalid \\u escape"))?;
+                            code = code * 16 + digit;
+                        }
+                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                    }
+                    other => return Err(self.err(format!("invalid escape sequence {other:?}"))),
+                },
+                Some(c) => out.push(c),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Parse an SPDX-2.3 JSON document previously produced by
+/// [`render_spdx_json`] (this crate's own, or another `sbom-gen` build's
+/// byte-compatible output) back into its component list, in the same order
+/// the `packages` array carries them. This is the read half that lets
+/// `sbom-gen diff` compare two already-generated SBOM artifacts directly --
+/// e.g. the previous release's archived SBOM against the candidate
+/// release's freshly generated one, exactly the comparison the spec
+/// describes ("diffed against the previous release's SBOM in the release
+/// record") -- instead of requiring the raw `dependencies-v0.1.toml` /
+/// `assets.lock` snapshots both releases were generated from to still be
+/// available side by side.
+///
+/// Unlike [`build_components`] (used by the manifest-snapshot path), this
+/// function does *not* drop workspace-crate components -- a real generated
+/// SBOM document necessarily contains them, and this function's job is
+/// faithful round-trip extraction of whatever the document says, not
+/// re-applying manifest-loading policy to an artifact that has already been
+/// built.
+pub fn parse_spdx_json(text: &str) -> Result<Vec<Component>, SbomError> {
+    let mut cursor = JsonCursor::new(text);
+    let doc = cursor.parse_value()?;
+    let packages = doc
+        .get("packages")
+        .and_then(JsonValue::as_array)
+        .ok_or(SbomError::SpdxJsonMissingPackagesArray)?;
+
+    let mut out = Vec::with_capacity(packages.len());
+    for (index, pkg) in packages.iter().enumerate() {
+        let name = pkg
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or(SbomError::SpdxJsonPackageMissingField {
+                index,
+                field: "name",
+            })?
+            .to_string();
+        let version = pkg
+            .get("versionInfo")
+            .and_then(JsonValue::as_str)
+            .ok_or(SbomError::SpdxJsonPackageMissingField {
+                index,
+                field: "versionInfo",
+            })?
+            .to_string();
+        let license = pkg
+            .get("licenseConcluded")
+            .and_then(JsonValue::as_str)
+            .ok_or(SbomError::SpdxJsonPackageMissingField {
+                index,
+                field: "licenseConcluded",
+            })?
+            .to_string();
+        let purpose_raw = pkg
+            .get("primaryPackagePurpose")
+            .and_then(JsonValue::as_str)
+            .ok_or(SbomError::SpdxJsonPackageMissingField {
+                index,
+                field: "primaryPackagePurpose",
+            })?;
+        let kind = ComponentKind::from_str(purpose_raw).ok_or_else(|| {
+            SbomError::SpdxJsonUnknownPackagePurpose {
+                index,
+                value: purpose_raw.to_string(),
+            }
+        })?;
+        let checksum_sha256 = pkg
+            .get("checksums")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("checksumValue"))
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        out.push(Component {
+            kind,
+            name,
+            version,
+            license,
+            checksum_sha256,
+        });
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------
@@ -1285,6 +1607,151 @@ status = "pending-vendor"
             render_spdx_json(&components, &meta),
             render_spdx_json(&components, &meta)
         );
+    }
+
+    // ---------------- parse_spdx_json ----------------
+
+    /// ROUND-TRIP/STRUCTURE: rendering a component list then parsing it back
+    /// must reproduce the exact same list, in the exact same order --
+    /// including a checksum-bearing component AND a checksum-less one, so
+    /// the `Option<String>` distinction survives the round trip too (a bug
+    /// that always produced `Some("")` instead of `None`, or vice versa,
+    /// would slip past a check that only ever used one checksum shape).
+    #[test]
+    fn parse_spdx_json_round_trips_render_spdx_json_exactly_preserving_order_and_checksums() {
+        let components = vec![
+            Component {
+                kind: ComponentKind::WorkspaceCrate,
+                name: "xenon-core".to_string(),
+                version: "0.1.0".to_string(),
+                license: "Apache-2.0".to_string(),
+                checksum_sha256: None,
+            },
+            Component {
+                kind: ComponentKind::ExternalCrate,
+                name: "quick-xml".to_string(),
+                version: "0.41.0".to_string(),
+                license: "MIT".to_string(),
+                checksum_sha256: Some("abc123".to_string()),
+            },
+            Component {
+                kind: ComponentKind::VendoredAsset,
+                name: "bundled-font-carlito-regular".to_string(),
+                version: "2026-07-29".to_string(),
+                license: "OFL-1.1".to_string(),
+                checksum_sha256: Some("f6418f70".to_string()),
+            },
+        ];
+        let meta = SbomMeta {
+            engine_version: "0.1.0".to_string(),
+            created: "1970-01-01T00:00:00Z".to_string(),
+        };
+        let json = render_spdx_json(&components, &meta);
+        let parsed = parse_spdx_json(&json).unwrap();
+        assert_eq!(
+            parsed, components,
+            "parse_spdx_json(render_spdx_json(x)) must equal x, including order"
+        );
+    }
+
+    #[test]
+    fn parse_spdx_json_rejects_a_document_with_no_packages_array() {
+        let err = parse_spdx_json("{\"spdxVersion\": \"SPDX-2.3\"}").unwrap_err();
+        assert_eq!(err, SbomError::SpdxJsonMissingPackagesArray);
+    }
+
+    #[test]
+    fn parse_spdx_json_rejects_a_package_missing_a_required_field_by_name_not_a_panic() {
+        let text = r#"{"packages": [{"name": "x", "versionInfo": "1.0", "primaryPackagePurpose": "external-crate", "downloadLocation": "NOASSERTION"}]}"#;
+        let err = parse_spdx_json(text).unwrap_err();
+        assert_eq!(
+            err,
+            SbomError::SpdxJsonPackageMissingField {
+                index: 0,
+                field: "licenseConcluded",
+            }
+        );
+    }
+
+    #[test]
+    fn parse_spdx_json_rejects_an_unrecognized_primary_package_purpose() {
+        let text = r#"{"packages": [{"name": "x", "versionInfo": "1.0", "licenseConcluded": "MIT", "primaryPackagePurpose": "mystery-kind"}]}"#;
+        let err = parse_spdx_json(text).unwrap_err();
+        assert_eq!(
+            err,
+            SbomError::SpdxJsonUnknownPackagePurpose {
+                index: 0,
+                value: "mystery-kind".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_spdx_json_rejects_truncated_json_as_a_named_error_not_a_panic() {
+        let err = parse_spdx_json(r#"{"packages": [{"name": "x""#).unwrap_err();
+        assert!(
+            matches!(err, SbomError::SpdxJsonMalformed { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// The renderer's own `json_escape` turns a literal `"` into `\"` -- a
+    /// parser that didn't handle the escape would either stop the string
+    /// early or refuse the document. Proves the reader and writer agree on
+    /// escaping, not just on the happy-path unescaped fields every other
+    /// test here uses.
+    #[test]
+    fn parse_spdx_json_handles_escaped_quotes_in_a_field_value() {
+        let components = vec![Component {
+            kind: ComponentKind::ExternalCrate,
+            name: "weird\"name".to_string(),
+            version: "1.0".to_string(),
+            license: "MIT".to_string(),
+            checksum_sha256: None,
+        }];
+        let meta = SbomMeta {
+            engine_version: "0.1.0".to_string(),
+            created: "1970-01-01T00:00:00Z".to_string(),
+        };
+        let json = render_spdx_json(&components, &meta);
+        let parsed = parse_spdx_json(&json).unwrap();
+        assert_eq!(parsed[0].name, "weird\"name");
+    }
+
+    /// OVERWRITE, end-to-end through the JSON path: diffing two *parsed*
+    /// SBOM documents (not raw manifest snapshots) must still catch a
+    /// version bump on an existing dependency, not just report it as
+    /// unchanged because the two `Component`s came from JSON parsing this
+    /// time rather than TOML/lock parsing.
+    #[test]
+    fn diffing_two_parsed_spdx_documents_still_catches_a_version_change() {
+        let before_components = vec![Component {
+            kind: ComponentKind::ExternalCrate,
+            name: "png".to_string(),
+            version: "0.18.0".to_string(),
+            license: "MIT OR Apache-2.0".to_string(),
+            checksum_sha256: Some("aaaa".to_string()),
+        }];
+        let after_components = vec![Component {
+            kind: ComponentKind::ExternalCrate,
+            name: "png".to_string(),
+            version: "0.18.1".to_string(),
+            license: "MIT OR Apache-2.0".to_string(),
+            checksum_sha256: Some("bbbb".to_string()),
+        }];
+        let meta = SbomMeta {
+            engine_version: "0.1.0".to_string(),
+            created: "1970-01-01T00:00:00Z".to_string(),
+        };
+        let before_json = render_spdx_json(&before_components, &meta);
+        let after_json = render_spdx_json(&after_components, &meta);
+        let before = parse_spdx_json(&before_json).unwrap();
+        let after = parse_spdx_json(&after_json).unwrap();
+        let diff = diff_components(&before, &after);
+        assert_eq!(diff.changed.len(), 1);
+        assert_eq!(diff.changed[0].name, "png");
+        assert_eq!(diff.changed[0].before[0].version, "0.18.0");
+        assert_eq!(diff.changed[0].after[0].version, "0.18.1");
     }
 
     // ---------------- diff_components ----------------
