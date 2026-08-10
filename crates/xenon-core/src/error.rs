@@ -306,7 +306,7 @@ pub fn map_package_error(stage: &str, e: &PackageError) -> XnError {
 /// in `render.rs` because this module is the single cross-boundary
 /// mapping site (see the module doc comment).
 ///
-/// The three interpretation choices worth recording, since none of the
+/// The four interpretation choices worth recording, since none of the
 /// six variants is named verbatim in Appendix D's registry:
 ///
 /// * `Package` cannot actually fire from `Engine::render_png` — the
