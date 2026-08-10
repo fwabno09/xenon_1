@@ -20,7 +20,7 @@ use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{GlyphRunPaint, GradientStop, LinearGradient, Rgba8, StrokeStyle};
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders,
-    render_scene_png,
+    render_scene_png_with_fills_kinds_and_strokes,
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders,
 };
 use xenon_raster::scene::PathKind;
@@ -199,21 +199,38 @@ pub fn resolve_slide_scene(
 }
 
 /// Open `pptx_bytes`, resolve `part_name`'s geometry, and rasterize it to
-/// PNG bytes under App K B.10's pinned encoder settings. Filters out any
-/// `GraphicFrame` shape ([`crate::shape_kind::slide_unpaintable_ids`])
-/// before handing the scene to the raster backend — same fix, same
-/// reason, and the same `retain`-based technique as
-/// [`render_slide_png_with_theme`]'s own `unpaintable` filtering: a
-/// `GraphicFrame` has no `p:spPr` of its own, but the raster backend
-/// paints its hairline-stroke default for every shape it is handed
-/// regardless of kind, so an unfiltered `GraphicFrame` would otherwise
-/// gain a fabricated outline that was never authored.
+/// PNG bytes under App K B.10's pinned encoder settings. This is the
+/// *simple*, non-theme-aware path (LR-INV-1: a pure function of the
+/// slide's own shape tree only, no fill/line authoring ever consulted)
+/// — every resolved shape is explicitly given a black outline stroke
+/// here, unconditionally, regardless of what (if anything) it actually
+/// authors in its own `a:ln`; unlike [`render_slide_png_with_theme`],
+/// this path was never meant to reproduce a slide's real appearance, only
+/// its shape geometry as visible boxes, so this explicit stroke is a
+/// deliberate, still-supported feature of *this* function specifically,
+/// not the raster layer's own implicit default (the raster layer itself
+/// paints no stroke at all for a shape absent from the `strokes` it is
+/// given — see `xenon_raster::render::render_scene_png_core`'s own doc
+/// comment). Filters out any `GraphicFrame` shape
+/// ([`crate::shape_kind::slide_unpaintable_ids`]) before handing the
+/// scene to the raster backend — same fix, same reason, and the same
+/// `retain`-based technique as [`render_slide_png_with_theme`]'s own
+/// `unpaintable` filtering: a `GraphicFrame` has no `p:spPr` of its own,
+/// so an unfiltered one would otherwise gain this function's own
+/// explicit outline stroke, fabricating pixels for a node kind that can
+/// never actually author one.
 pub fn render_slide_png(pptx_bytes: &[u8], part_name: &str) -> Result<Vec<u8>, RenderSlideError> {
     let (mut resolved, unpaintable) = resolve_slide_scene_and_unpaintable(pptx_bytes, part_name)?;
     if !unpaintable.is_empty() {
         resolved.shapes.retain(|s| !unpaintable.contains(&s.id));
     }
-    render_scene_png(&resolved).map_err(|e| RenderSlideError::Raster(e.to_string()))
+    let strokes: Vec<_> = resolved
+        .shapes
+        .iter()
+        .map(|s| (s.id, Rgba8::BLACK))
+        .collect();
+    render_scene_png_with_fills_kinds_and_strokes(&resolved, &[], &[], &strokes)
+        .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
 
 /// The target part name of the first edge from `source` whose relationship
@@ -323,6 +340,9 @@ pub fn resolve_slide_scene_with_chain(
 /// instead of being skipped when they carry no own `a:xfrm`. Filters out
 /// any `GraphicFrame` shape before rasterizing, same technique and same
 /// reason as [`render_slide_png`]'s own filtering (see its doc comment).
+/// Every remaining shape gets the same explicit, unconditional black
+/// outline stroke [`render_slide_png`] gives it, for the same reason —
+/// this is still the simple, non-theme-aware path.
 pub fn render_slide_png_with_chain(
     pptx_bytes: &[u8],
     part_name: &str,
@@ -332,7 +352,13 @@ pub fn render_slide_png_with_chain(
     if !unpaintable.is_empty() {
         resolved.shapes.retain(|s| !unpaintable.contains(&s.id));
     }
-    render_scene_png(&resolved).map_err(|e| RenderSlideError::Raster(e.to_string()))
+    let strokes: Vec<_> = resolved
+        .shapes
+        .iter()
+        .map(|s| (s.id, Rgba8::BLACK))
+        .collect();
+    render_scene_png_with_fills_kinds_and_strokes(&resolved, &[], &[], &strokes)
+        .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
 
 /// Everything [`resolve_slide_scene_with_chain`] produces, plus each
@@ -373,9 +399,10 @@ pub struct SlideSceneWithFills {
     /// `a:fillRef`/`a:lnRef` sibling mechanism, SPEC-04 LR-A1's combined
     /// fill/line/effect property category, now with the same placeholder-
     /// chain inheritance the fill category already has). Shapes without a
-    /// resolvable line color at any chain level are simply absent, and the
-    /// renderer keeps its existing hardcoded-black stroke default for
-    /// them, same as before this field existed.
+    /// resolvable line color at any chain level are simply absent — never
+    /// a fabricated default, the same "absent = no paint" posture
+    /// [`Self::fills`] already has (real PowerPoint never draws a border
+    /// for a shape with no authored line at any level either).
     pub strokes: Vec<(ObjectId, ResolvedColor)>,
     /// `(shape id, resolved line/stroke width in EMU)` for every shape in
     /// the deck ([`crate::theme::resolve_slide_stroke_widths`] — unlike
@@ -421,9 +448,12 @@ pub struct SlideSceneWithFills {
     /// that must never receive a painted fill or stroke, since
     /// `CT_GraphicalObjectFrame` has no `p:spPr` at all (see that
     /// function's own doc comment). [`render_slide_png_with_theme`] filters
-    /// these out of the scene it hands to the raster backend so the
-    /// renderer's own hairline-stroke default (painted for every shape
-    /// absent from `strokes`) never fabricates an outline for one.
+    /// these out of the scene it hands to the raster backend as defense in
+    /// depth: a `GraphicFrame` is already never present in `fills`/
+    /// `strokes`/`gradients` (nothing in this struct ever resolves a
+    /// property from a node with no `p:spPr`), but this explicit filter
+    /// keeps that guarantee independent of the property-resolution code
+    /// elsewhere ever changing.
     pub unpaintable: Vec<ObjectId>,
     /// The strict *subset* of [`Self::unpaintable`]
     /// ([`crate::shape_kind::slide_ole_object_ids`]) whose own
@@ -739,9 +769,11 @@ fn read_clr_map_for(
     read_clr_map(tree)
 }
 
-/// Like [`render_slide_png_with_chain`], but with resolved fill colors
-/// painted under each shape's outline and `ellipse`-`prstGeom` shapes
-/// painted as true ellipses rather than their bounding box
+/// Like [`render_slide_png_with_chain`], but with resolved fill and line
+/// colors actually painted (a shape with neither authors no visible
+/// pixels at all here, unlike the simple/chain paths' own unconditional
+/// black outline) and `ellipse`-`prstGeom` shapes painted as true
+/// ellipses rather than their bounding box
 /// ([`resolve_slide_scene_with_theme`]).
 ///
 /// **Naming convention**: this is the stable "current richest render
@@ -892,10 +924,9 @@ fn resolve_slide_render_inputs(
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
-    // theme`), but must never reach the raster backend's own default
-    // fill/stroke logic: that backend paints its hairline-stroke default
-    // for every shape it is handed, regardless of kind, and a
-    // GraphicFrame has no `p:spPr` to ever stroke (see `unpaintable`'s
+    // theme`), but must never reach the raster backend's own per-shape
+    // fill/stroke paint logic as an ordinary rect: a GraphicFrame has no
+    // `p:spPr` to ever resolve a fill/stroke from (see `unpaintable`'s
     // own doc comment) -- filtering here, right before rasterizing, is
     // the one place that distinction can be enforced without teaching
     // xenon-raster about model-layer shape kinds it is not layered to

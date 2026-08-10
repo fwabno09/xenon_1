@@ -2401,7 +2401,10 @@ fn build_dashed_stroke_package() -> Vec<u8> {
       <p:spPr>
         <a:xfrm><a:off x="95250" y="95250"/><a:ext cx="1638300" cy="723900"/></a:xfrm>
         <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
-        <a:ln w="19050"><a:prstDash val="dash"/></a:ln>
+        <a:ln w="19050">
+          <a:solidFill><a:srgbClr val="000000"/></a:solidFill>
+          <a:prstDash val="dash"/>
+        </a:ln>
       </p:spPr>
     </p:sp>
   </p:spTree></p:cSld>

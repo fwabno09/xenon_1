@@ -1786,8 +1786,9 @@ fn real_file_add_shape_inserts_and_renders_a_new_rectangle_on_ascii_text_pptx() 
     );
     assert!(
         ink_after > 0,
-        "expected real painted ink (the new shape's own default hairline outline plus its \
-         text) within its own resolved box after the edit; got 0"
+        "expected real painted ink (the new shape's own text glyphs -- it authors no \
+         fill/line of its own, so the renderer paints no outline for it) within its own \
+         resolved box after the edit; got 0"
     );
 
     assert_ne!(

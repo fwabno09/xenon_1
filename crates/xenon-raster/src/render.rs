@@ -102,13 +102,13 @@ pub fn render_scene_png_with_fills_and_kinds(
 /// Like [`render_scene_png_with_fills_and_kinds`], but shapes whose
 /// `ObjectId` appears in `strokes` are outlined in that resolved
 /// `Rgba8` (`a:ln/a:solidFill`/`p:style/a:lnRef`, SPEC-04 LR-A1's
-/// combined fill/line/effect property category) instead of the
-/// hardcoded `Rgba8::BLACK` every shape used before this slice — a
-/// shape absent from `strokes` (no resolvable line color of its own)
-/// keeps the existing black-hairline default exactly as before, so
-/// this is behavior-identical to [`render_scene_png_with_fills_and_kinds`]
-/// whenever `strokes` is empty. Stroke *width* is unaffected (still the
-/// hardcoded 1px hairline; only the color category is resolved here).
+/// combined fill/line/effect property category) — a shape absent from
+/// `strokes` (no resolvable line color of its own) paints no stroke at
+/// all, so this is behavior-identical to
+/// [`render_scene_png_with_fills_and_kinds`] whenever `strokes` is
+/// empty. Stroke *width* is unaffected (still the hardcoded 1px
+/// hairline when a stroke *is* painted; only the color category, and
+/// whether to paint at all, is resolved here).
 pub fn render_scene_png_with_fills_kinds_and_strokes(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
@@ -635,10 +635,20 @@ fn paint_scene(
             .iter()
             .find(|(id, _)| *id == src.id)
             .map(|(_, g)| g);
+        // No `map_or(Rgba8::BLACK, ...)` fallback (the pre-fix behavior):
+        // a shape absent from `strokes` (no resolvable line color at any
+        // inheritance level -- direct `a:ln`, `p:style/a:lnRef`, or
+        // placeholder-chain line) now paints no stroke at all, the same
+        // "absent = no paint, never a fabricated default" posture `fill`
+        // just above already has. Real PowerPoint never draws a border
+        // for a shape with no authored line either (ECMA-376: absence of
+        // `a:ln` at every level means no line, not a default one) -- see
+        // `xenon-core::render::SlideSceneWithFills::strokes`'s own doc
+        // comment for the full account of the visual bug this closes.
         let stroke = strokes
             .iter()
             .find(|(id, _)| *id == src.id)
-            .map_or(Rgba8::BLACK, |&(_, s)| s);
+            .map(|&(_, s)| s);
         let width_emu = widths
             .iter()
             .find(|(id, _)| *id == src.id)
@@ -705,7 +715,9 @@ fn paint_scene(
                 } else if let Some(fill) = fill {
                     backend.fill_quad(&quad, fill);
                 }
-                backend.stroke_quad(&quad, stroke, width_px, style);
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad(&quad, stroke, width_px, style);
+                }
             }
             PathKind::Ellipse => {
                 // The ellipse inscribed in quad's true parallelogram
@@ -724,7 +736,9 @@ fn paint_scene(
                 } else if let Some(fill) = fill {
                     backend.fill_quad_ellipse(&quad, fill);
                 }
-                backend.stroke_quad_ellipse(&quad, stroke, width_px, style);
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_ellipse(&quad, stroke, width_px, style);
+                }
             }
             PathKind::Diamond
             | PathKind::RightTriangle
@@ -749,7 +763,9 @@ fn paint_scene(
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, points, fill);
                 }
-                backend.stroke_quad_polygon(&quad, points, stroke, width_px, style);
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, points, stroke, width_px, style);
+                }
             }
         }
         // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
@@ -1863,8 +1879,8 @@ mod tests {
                 &resolved,
                 &[],
                 &[],
-                &[],
-                &[(id, 76_200)], // 8px width, wide enough for a join to matter
+                &[(id, Rgba8::BLACK)], // a resolved color -- absent, this shape paints nothing
+                &[(id, 76_200)],       // 8px width, wide enough for a join to matter
                 &round_join,
                 SCALE_FX_ONE,
                 Rgba8::WHITE,
@@ -2028,12 +2044,13 @@ mod tests {
         );
     }
 
-    /// A shape's own resolved stroke color (`strokes`) must actually
-    /// paint the outline instead of the hardcoded `Rgba8::BLACK` default
-    /// — sampled on the top edge (never on a fill, since this shape has
-    /// none), so the only way the pixel can be non-white is the stroke.
+    /// A shape absent from `strokes` must paint no outline at all (no
+    /// fabricated default), while a shape with a real resolved stroke
+    /// color paints its outline in exactly that color — sampled on the
+    /// top edge (never on a fill, since this shape has none), so the only
+    /// way the pixel can be non-white is a painted stroke.
     #[test]
-    fn resolved_stroke_color_paints_the_outline_instead_of_the_hardcoded_black_default() {
+    fn shape_absent_from_strokes_paints_no_outline_but_a_resolved_stroke_color_paints_one() {
         let id = ObjectId::from_key("a#1");
         let resolved = ResolvedScene {
             slide_w_emu: 190_500, // 20px
@@ -2042,8 +2059,8 @@ mod tests {
             notes: vec![],
         };
 
-        let default_png = render_scene_png_with_fills_and_kinds(&resolved, &[], &[])
-            .expect("renders with the default black stroke");
+        let no_stroke_png = render_scene_png_with_fills_and_kinds(&resolved, &[], &[])
+            .expect("renders with no resolved stroke");
         let red = Rgba8 {
             r: 255,
             g: 0,
@@ -2055,16 +2072,6 @@ mod tests {
             render_scene_png_with_fills_kinds_and_strokes(&resolved, &[], &[], &red_stroke)
                 .expect("renders with a resolved red stroke");
 
-        // Row 0 (the top edge), column 10 -- a hairline stroke centered
-        // exactly on the canvas boundary is only ~50% covered
-        // (antialiased), so this deliberately does NOT pin an exact
-        // [0,0,0,255]/[255,0,0,255] value (fragile to tiny-skia's AA
-        // internals); it instead asserts the qualitative, backend-
-        // agnostic property that actually discriminates "stroke color
-        // parameter is honored" from "still hardcoded black": the
-        // default render is achromatic (R==G==B, black blended with
-        // white can only ever be gray) while the red-stroke render is
-        // not (its red channel is strictly the largest).
         let top_edge_pixel = |png_bytes: &[u8]| -> [u8; 4] {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
             let mut reader = decoder.read_info().expect("valid PNG");
@@ -2076,24 +2083,20 @@ mod tests {
             [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
         };
 
-        let default_px = top_edge_pixel(&default_png);
+        let no_stroke_px = top_edge_pixel(&no_stroke_png);
         let red_px = top_edge_pixel(&red_png);
-        assert_ne!(
-            default_px,
-            [255, 255, 255, 255],
-            "the hairline stroke must actually darken the top edge"
-        );
         assert_eq!(
-            (default_px[0], default_px[1], default_px[2]),
-            (default_px[0], default_px[0], default_px[0]),
-            "black over white is achromatic: R==G==B, {default_px:?}"
+            no_stroke_px,
+            [255, 255, 255, 255],
+            "a shape absent from `strokes` must leave the canvas at the untouched \
+             background color -- no fabricated outline, got {no_stroke_px:?}"
         );
         assert!(
             red_px[0] > red_px[1] && red_px[0] > red_px[2],
             "a resolved red stroke entry must tint the outline red, got {red_px:?}"
         );
         assert_ne!(
-            default_px, red_px,
+            no_stroke_px, red_px,
             "the resolved stroke color must actually change the painted pixel"
         );
     }
@@ -2101,7 +2104,11 @@ mod tests {
     /// A resolved stroke *width* must actually change how many pixels
     /// darken, not just the default flat hairline regardless of `a:ln@w`
     /// -- a backend-agnostic count comparison (more dark pixels for a
-    /// wider stroke), robust to tiny-skia's exact AA coverage values.
+    /// wider stroke), robust to tiny-skia's exact AA coverage values. Both
+    /// renders resolve the same real stroke *color* (a shape absent from
+    /// `strokes` paints nothing at all, color and width alike, so a real
+    /// color is the precondition for width to have anything to measure);
+    /// only `widths` differs between them.
     #[test]
     fn resolved_stroke_width_darkens_more_pixels_than_the_default_hairline() {
         let id = ObjectId::from_key("a#1");
@@ -2119,15 +2126,17 @@ mod tests {
             buf.chunks_exact(4).filter(|p| p[0] < 255).count()
         };
 
-        let default_png = render_scene_png_with_fills_and_kinds(&resolved, &[], &[])
-            .expect("renders with the default hairline width");
+        let stroke = [(id, Rgba8::BLACK)];
+        let default_png =
+            render_scene_png_with_fills_kinds_and_strokes(&resolved, &[], &[], &stroke)
+                .expect("renders with a resolved color but the default hairline width");
         // 8px worth of EMU at scale 1.0 (8 * 9525).
         let wide = [(id, 76_200i64)];
         let wide_png = render_scene_png_with_fills_kinds_strokes_widths_and_scale(
             &resolved,
             &[],
             &[],
-            &[],
+            &stroke,
             &wide,
             SCALE_FX_ONE,
         )
@@ -2145,14 +2154,20 @@ mod tests {
     /// The flat hairline default itself scales with `k` -- the previous
     /// run's documented gap ("the hairline doesn't scale") closed by this
     /// run's change to route the default through `emu_to_px_scaled` too.
+    /// Both renders resolve the same real stroke color (a shape absent
+    /// from `strokes` paints nothing, at any scale, so a real color is
+    /// the precondition here); `widths` stays unresolved in both so the
+    /// *fallback* hairline width is what is under test.
     #[test]
     fn the_hairline_default_width_itself_scales_with_k() {
+        let id = ObjectId::from_key("a#1");
         let resolved = ResolvedScene {
             slide_w_emu: 952_500, // 100px at scale 1.0
             slide_h_emu: 952_500,
             shapes: vec![shape("a#1", (95_250, 95_250), (761_400, 761_400))],
             notes: vec![],
         };
+        let stroke = [(id, Rgba8::BLACK)];
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
             let mut reader = decoder.read_info().expect("valid PNG");
@@ -2164,7 +2179,7 @@ mod tests {
             &resolved,
             &[],
             &[],
-            &[],
+            &stroke,
             &[],
             SCALE_FX_ONE,
         )
@@ -2173,7 +2188,7 @@ mod tests {
             &resolved,
             &[],
             &[],
-            &[],
+            &stroke,
             &[],
             SCALE_FX_ONE * 3,
         )
@@ -2268,17 +2283,15 @@ mod tests {
                 font_test_data::AHEM,
             )
             .expect("renders with a resolved glyph run");
-        // Every shape in this scene graph still paints its own default
-        // hairline black outline regardless of `glyph_runs` (unrelated
-        // to text) -- so this compares dark-pixel *counts*, the same
-        // "more dark pixels" posture
+        // No `strokes`/`fills` are resolved for this shape, so
+        // `without_glyphs_png` is genuinely blank (0 dark pixels) -- this
+        // compares dark-pixel *counts* anyway, the same "more dark
+        // pixels" posture
         // `resolved_stroke_width_darkens_more_pixels_than_the_default_hairline`
-        // already uses, rather than asserting the empty-glyph_runs
-        // render is blank.
+        // already uses, rather than hardcoding the exact zero count here.
         assert!(
             count_dark(&with_glyphs_png) > count_dark(&without_glyphs_png),
-            "a resolved glyph run must paint real dark pixels beyond the shape's own \
-             default hairline outline: without={} with={}",
+            "a resolved glyph run must paint real dark pixels: without={} with={}",
             count_dark(&without_glyphs_png),
             count_dark(&with_glyphs_png)
         );
