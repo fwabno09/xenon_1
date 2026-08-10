@@ -36,6 +36,15 @@
 //! scope and for why the other five named query kinds (`document`,
 //! `slide`, `shape`, `text`, `diagnostics`, `fonts`) parse but are not yet
 //! answered.
+//!
+//! **Third slice**: [`timeline`] gives `Engine::compile_timeline`
+//! (API-REQ-18 / App L C.2) its serializer, and with it gives
+//! `xenon-anim` — real, tested, and until now called from nothing but its
+//! own test suite — its first production call site. It is a projection of
+//! what that compiler already models, not new compilation: read
+//! [`timeline`]'s own doc comment for the field-by-field account of which
+//! Appendix E §3 schema fields are filled (seven) and which are absent
+//! because no layer below computes them.
 #![forbid(unsafe_code)]
 
 pub mod bundle;
@@ -53,6 +62,10 @@ pub mod render;
 pub mod shape_kind;
 pub mod text;
 pub mod theme;
+/// SPEC-07 API-REQ-18's Timeline IR serializer — the only production
+/// consumer `xenon-anim` has. See the module's own doc comment for
+/// exactly which Appendix E §3 fields it fills and which it cannot.
+pub(crate) mod timeline;
 /// SPEC-06's first production `verify()` entry point: see the module's
 /// own doc comment for exactly what real-file wiring lands here and what
 /// (most of the taxonomy, all three oracles) honestly still does not.

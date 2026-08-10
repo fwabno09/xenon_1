@@ -1,13 +1,17 @@
 //! SPEC-07 §"Interfaces (summary; full contracts App. L)" / "Rust surface
 //! listing": the first real slice of the `Engine` facade.
 //!
-//! [`Engine::open`], [`Engine::slide_count`], and (this run, round 2)
-//! [`Engine::model_view`] exist so far — `model_view` only answers the
-//! `"meta"` query kind for now (API-REQ-4/5's other five named kinds
+//! [`Engine::open`], [`Engine::slide_count`], (round 2)
+//! [`Engine::model_view`], and (round 3, this run)
+//! [`Engine::compile_timeline`] exist so far — `model_view` only answers
+//! the `"meta"` query kind for now (API-REQ-4/5's other five named kinds
 //! parse but return a documented "recognized, not yet implemented"
-//! `E_QUERY`; see `crate::model_view`'s own module doc comment). Every
-//! other method the spec's "Rust surface listing" section names (`verify`,
-//! `render_png`, `thumbnail_png`, `compile_timeline`, `apply_transaction`,
+//! `E_QUERY`; see `crate::model_view`'s own module doc comment), and
+//! `compile_timeline` emits only the fraction of the Appendix E §3
+//! Timeline IR schema that `xenon-anim` actually models (see
+//! `crate::timeline`'s own module doc comment, which counts the fields).
+//! Every other method the spec's "Rust surface listing" section names
+//! (`verify`, `render_png`, `thumbnail_png`, `apply_transaction`,
 //! `last_changeset`, `reset_mutations`, `serialize`, `cancel_handle`) is
 //! still unimplemented. Handle lifecycle (API-REQ-24: the FFI slot
 //! registry, generations, busy/poisoned/closed states) is out of scope
@@ -215,6 +219,135 @@ impl Engine {
             }
             other => Err(crate::model_view::unknown_kind_error(other)),
         }
+    }
+
+    /// API-REQ-18 / App L C.2's `compile_timeline`: parse this slide's
+    /// `p:timing` block through `xenon-anim` and return the Timeline IR
+    /// JSON document ([`crate::timeline::timeline_ir_json`]).
+    ///
+    /// **`slide` is 0-based** — App L C.6's boundary-JSON rule ("indexes
+    /// 0-based"), restated in spec07.tex's own API-REQ-4/5 paragraph as
+    /// "indexes are 0-based everywhere (frozen)". Note this is the
+    /// *opposite* base from `crate::render::render_slide_by_index`'s
+    /// `slide_index_1based`, which implements SPEC-11's CLI-facing
+    /// `--slide N` grammar; the two conventions genuinely differ (CLI vs.
+    /// API boundary), so they are named for their base rather than
+    /// silently reconciled. Indexes address slides in true presentation
+    /// order (`p:sldIdLst` resolved through the rel graph), the same
+    /// two-step composition [`Engine::slide_count`] uses and for the same
+    /// reason — falling back to [`slide_part_names`]'s lexicographic
+    /// stopgap only when the presentation part will not resolve.
+    ///
+    /// Compilation itself never fails: spec08.tex's own error-handling
+    /// section says "problems are diagnostics", so an unresolvable
+    /// animation target, an unmapped timing element, or a clamped clock
+    /// value all appear in the returned document's `diagnostics` array
+    /// with the node still present, not as an `Err`.
+    ///
+    /// **Not implemented here, stated rather than implied**: App L C.2
+    /// also says the result is "cached per slide; invalidated by mutation
+    /// of that slide". There is no cache — every call recompiles — and
+    /// there is nothing yet to invalidate against, because `Engine` has no
+    /// mutation surface at all (`apply_transaction` is unimplemented) and
+    /// no interior mutability to hold a cache in. `&mut self` matches the
+    /// Rust surface listing's signature exactly so the cache can land
+    /// later without an API break, the same reason
+    /// [`Engine::model_view`]'s `&mut self` is already wider than its
+    /// current body needs.
+    ///
+    /// # Errors
+    /// `E_RANGE` when `slide` is not a valid 0-based index into the
+    /// deck, or when the deck has no slide-typed parts at all. App D's
+    /// operation × error matrix marks exactly 4/5/6/12/14/99 as reachable
+    /// for `compile_timeline`; of those, only 6 (`E_RANGE`) has a real
+    /// path in this slice — 5 and 12 need the cancellation and handle
+    /// machinery (neither exists in this crate yet), and 4/99 would come
+    /// from limits/panic plumbing this method does not add. A slide part
+    /// whose XML will not re-parse, or that carries no `p:spTree`, is
+    /// deliberately **not** an error here either: it yields an empty
+    /// timeline plus an `invalid-structure` diagnostic, because App D's
+    /// matrix gives `compile_timeline` no `E_MALFORMED_REQUIRED` (3)
+    /// column and slide parts are not in `open`'s fatal set.
+    pub fn compile_timeline(&mut self, slide: u32) -> Result<String, XnError> {
+        let xml_limits = XmlLimits::default();
+        let names = crate::presentation::slide_order(&self.package, &xml_limits)
+            .unwrap_or_else(|| slide_part_names(&self.package));
+        let part_name = names
+            .get(slide as usize)
+            .ok_or_else(|| {
+                XnError::with_details(
+                    XnCode::Range,
+                    "api.validate",
+                    format!("slide {slide} out of range (0-based)"),
+                    &format!("{{\"slide_count\":{}}}", names.len()),
+                )
+            })?
+            .clone();
+
+        let mut diags: Vec<xenon_anim::diag::Diagnostic> = Vec::new();
+        let flat = self.compile_slide_timing(&part_name, &xml_limits, &mut diags);
+        let (root, span_end) = match &flat {
+            Some((node, span_end)) => (Some(node), *span_end),
+            None => (None, None),
+        };
+        Ok(crate::timeline::timeline_ir_json(
+            slide, &part_name, root, span_end, &diags,
+        ))
+    }
+
+    /// `compile_timeline`'s middle step, split out so the error-free
+    /// "there is simply no timeline here" path and the three genuinely
+    /// different reasons for it stay readable: the part is missing from
+    /// the package, its XML will not re-parse, it lifts to no shape tree
+    /// at all, or it lifts fine but authors no `p:timing`. Only the middle
+    /// two are anomalies, and both push an `invalid-structure` diagnostic
+    /// rather than failing the call (see [`Engine::compile_timeline`]'s
+    /// own `# Errors` note for why an `Err` is not available here).
+    fn compile_slide_timing(
+        &self,
+        part_name: &str,
+        xml_limits: &XmlLimits,
+        diags: &mut Vec<xenon_anim::diag::Diagnostic>,
+    ) -> Option<(xenon_anim::flatten::FlatNode, Option<u32>)> {
+        let Some(part) = self.package.part(part_name) else {
+            diags.push(xenon_anim::diag::Diagnostic::InvalidStructure {
+                detail: format!("slide part {part_name} is named by the presentation but absent"),
+            });
+            return None;
+        };
+        let tree = match part.xml(xml_limits) {
+            Ok(t) => t,
+            Err(e) => {
+                diags.push(xenon_anim::diag::Diagnostic::InvalidStructure {
+                    detail: format!("slide part {part_name} failed to parse: {e}"),
+                });
+                return None;
+            }
+        };
+        let mut lift_diags = Vec::new();
+        let lifted = match xenon_model::lift::lift_part(tree, part_name, &mut lift_diags) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                diags.push(xenon_anim::diag::Diagnostic::InvalidStructure {
+                    detail: format!("slide part {part_name} has no p:cSld/p:spTree to target"),
+                });
+                return None;
+            }
+            Err(e) => {
+                diags.push(xenon_anim::diag::Diagnostic::InvalidStructure {
+                    detail: format!("slide part {part_name} failed to lift: {e}"),
+                });
+                return None;
+            }
+        };
+        let root = xenon_anim::node::compile_timing(
+            &lifted.root_unknown,
+            part_name,
+            &lifted.tree,
+            xml_limits,
+            diags,
+        )?;
+        Some(xenon_anim::flatten::flatten(&root))
     }
 
     /// The `"meta"` query kind's response body: `modelview_version` (every
