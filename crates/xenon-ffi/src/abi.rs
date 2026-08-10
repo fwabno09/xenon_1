@@ -618,49 +618,78 @@ mod tests {
         unsafe { xn_free_buf(XnBuf::empty()) };
     }
 
-    /// SPEC-07 §"Security": "C strings NUL-terminated with embedded-NUL
-    /// rejection; attachment names length-delimited (no NUL scanning of
-    /// untrusted memory)". A `name_len` that spans an embedded NUL is
-    /// `E_INVALID_ARG` — and, crucially, the *name* is read by length, so a
-    /// caller cannot smuggle a shorter effective name past the grammar check
-    /// by embedding a terminator.
-    #[test]
-    fn c_abi_open_rejects_an_embedded_nul_in_an_attachment_name() {
+    /// `xn_open` with a valid `document` blob plus one *extra* attachment
+    /// whose length-delimited name is `raw_name`.
+    ///
+    /// The extra-attachment position is the load-bearing part of the setup
+    /// and was arrived at the hard way. A malformed name on `blobs[0]` proves
+    /// nothing about this module's own name checks: `blobs[0]` must be
+    /// literally `"document"`, so *any* other byte string is rejected by
+    /// `xenon_core::engine`'s `validate_blobs` a moment later, with the same
+    /// `E_INVALID_ARG`. Deleting this module's embedded-NUL check and
+    /// re-running such a test leaves it green — a worthless test. On a
+    /// *second* attachment, API-REQ-28's grammar accepts any non-empty,
+    /// unique, <=256-byte UTF-8 name, so the engine would happily open the
+    /// package and the difference is directly observable as a live handle.
+    fn open_with_extra_attachment_named(raw_name: &[u8]) -> (i32, XnHandle) {
         let bytes = fs::read(corpus_path("minimal.pptx")).expect("read fixture");
-        let raw_name: &[u8] = b"docu\0ment";
-        let blob = XnBlob {
-            name: raw_name.as_ptr().cast::<c_char>(),
-            name_len: raw_name.len(),
-            bytes: bytes.as_ptr(),
-            len: bytes.len(),
-        };
+        let doc_name = CString::new("document").unwrap();
+        let extra_payload: &[u8] = b"not really a font, but non-empty";
+        let blobs = [
+            blob_of(&doc_name, &bytes),
+            XnBlob {
+                name: raw_name.as_ptr().cast::<c_char>(),
+                name_len: raw_name.len(),
+                bytes: extra_payload.as_ptr(),
+                len: extra_payload.len(),
+            },
+        ];
         let opts = CString::new("{}").unwrap();
         let mut handle: XnHandle = 0;
-        let rc = unsafe { xn_open(&blob, 1, opts.as_ptr(), &mut handle) };
+        let rc = unsafe { xn_open(blobs.as_ptr(), blobs.len(), opts.as_ptr(), &mut handle) };
+        (rc, handle)
+    }
+
+    /// The control for the two rejection tests below: the identical two-blob
+    /// call with a perfectly ordinary extra-attachment name *succeeds*. Without
+    /// this, "rejected" would be unfalsifiable — a two-attachment open that
+    /// failed for some unrelated reason would make both tests pass for the
+    /// wrong reason.
+    #[test]
+    fn c_abi_open_accepts_a_well_formed_extra_attachment() {
+        let (rc, handle) = open_with_extra_attachment_named(b"extra-font");
+        assert_eq!(
+            rc, XN_OK,
+            "a well-formed second attachment must be accepted"
+        );
+        assert_ne!(handle, 0);
+        assert_eq!(xn_close(handle), XN_OK);
+    }
+
+    /// SPEC-07 §"Security": "C strings NUL-terminated with embedded-NUL
+    /// rejection; attachment names length-delimited (no NUL scanning of
+    /// untrusted memory)". The name is read by `name_len`, never scanned for a
+    /// terminator, so an embedded NUL is a real byte in a real name — and is
+    /// rejected rather than silently truncating the name to the prefix before
+    /// it, which is exactly how a length/terminator mismatch becomes a
+    /// smuggling primitive.
+    #[test]
+    fn c_abi_open_rejects_an_embedded_nul_in_an_attachment_name() {
+        let (rc, handle) = open_with_extra_attachment_named(b"ex\0tra");
         assert_eq!(rc, XnCode::InvalidArg.as_i32());
-        assert_eq!(handle, 0);
+        assert_eq!(handle, 0, "no handle may be issued on a rejected open");
     }
 
     /// Invalid UTF-8 in an attachment name is `E_INVALID_ARG`, not a panic
     /// and not a lossy conversion — the name is a `&str` on the Rust side and
-    /// the grammar (API-REQ-28) says "names UTF-8".
+    /// the grammar (API-REQ-28) says "names UTF-8". A lossy conversion would
+    /// turn these three bytes into three replacement characters and open the
+    /// package under a name the caller never asked for.
     #[test]
     fn c_abi_open_rejects_a_non_utf8_attachment_name() {
-        let bytes = fs::read(corpus_path("minimal.pptx")).expect("read fixture");
-        let raw_name: &[u8] = &[0xFF, 0xFE, 0x80];
-        let blob = XnBlob {
-            name: raw_name.as_ptr().cast::<c_char>(),
-            name_len: raw_name.len(),
-            bytes: bytes.as_ptr(),
-            len: bytes.len(),
-        };
-        let opts = CString::new("{}").unwrap();
-        let mut handle: XnHandle = 0;
-        assert_eq!(
-            unsafe { xn_open(&blob, 1, opts.as_ptr(), &mut handle) },
-            XnCode::InvalidArg.as_i32()
-        );
-        assert_eq!(handle, 0);
+        let (rc, handle) = open_with_extra_attachment_named(&[0xFF, 0xFE, 0x80]);
+        assert_eq!(rc, XnCode::InvalidArg.as_i32());
+        assert_eq!(handle, 0, "no handle may be issued on a rejected open");
     }
 
     /// A real engine-level error (zero-length document blob, SPEC-07's own
