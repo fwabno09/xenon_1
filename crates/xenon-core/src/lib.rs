@@ -36,6 +36,15 @@
 //! scope and for why the other five named query kinds (`document`,
 //! `slide`, `shape`, `text`, `diagnostics`, `fonts`) parse but are not yet
 //! answered.
+//!
+//! **Third slice (later run)**: [`engine::Engine::verify`] — App. L C.2's
+//! frozen `verify(opts_json) -> report_json` — makes [`verify`]'s already-
+//! real, already-tested detector run reachable from the `Engine` facade
+//! for the first time (it had no caller outside its own tests). It is a
+//! wiring change, not a widening: exactly one of SPEC-06's nine diagnostic
+//! classes is implemented, all three oracles still report `not_run`, and
+//! `Engine::verify`'s own doc comment spells out what a clean report from
+//! it does and does not entitle a consumer to conclude.
 #![forbid(unsafe_code)]
 
 pub mod bundle;

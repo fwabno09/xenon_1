@@ -368,6 +368,39 @@ pub(crate) fn extract_top_level_kind(query_json: &str) -> Result<Option<String>,
     Ok(kind)
 }
 
+/// Structurally validate an API-REQ-28 options envelope: `opts_json` must
+/// be exactly one well-formed JSON object, optionally surrounded by
+/// insignificant whitespace, and nothing else. Every field *inside* it is
+/// skipped, never inspected — API-REQ-28's own forward-compatibility rule
+/// ("Unknown JSON option fields are ignored") makes an options object this
+/// engine slice does not understand a non-event, while a caller that
+/// passed something that is not an options object at all (a bare string, a
+/// truncated object, two top-level values) has made a real, reportable
+/// mistake that App. L C.6.4 assigns `E_INVALID_ARG`.
+///
+/// **Why this lives in a module named for `model_view`**: the JSON scanner
+/// it needs (`skip_container`/`skip_value`/`parse_string`) is here, and is
+/// the only one in this workspace. A second, separately-written copy next
+/// to its other caller would be a second home for the same string-escape
+/// and nesting bugs — the exact trap
+/// `skips_a_string_value_containing_braces_and_an_escaped_quote_without_confusion`
+/// below exists to pin. This does not make the scanner a general-purpose
+/// JSON library (see this module's own doc comment): nothing is
+/// materialized, and the function answers exactly one yes/no question
+/// about the input's outermost shape.
+pub(crate) fn validate_options_object(opts_json: &str) -> Result<(), String> {
+    let chars: Vec<char> = opts_json.chars().collect();
+    let start = skip_ws(&chars, 0);
+    if chars.get(start) != Some(&'{') {
+        return Err("opts_json must be a JSON object".to_string());
+    }
+    let end = skip_ws(&chars, skip_container(&chars, start, '{', '}')?);
+    if end != chars.len() {
+        return Err("trailing content after the top-level options object".to_string());
+    }
+    Ok(())
+}
+
 /// [`extract_top_level_kind`], mapped to the [`XnError`] the caller-facing
 /// [`crate::engine::Engine::model_view`] needs: a missing `"kind"` field
 /// gets the same treatment as a parse failure (both are "this request does
@@ -523,6 +556,61 @@ mod tests {
         assert_eq!(err.code(), 11);
         assert!(err.message().contains("not yet implemented"));
         assert_ne!(err.message(), unknown_kind_error("slide").message());
+    }
+
+    /// API-REQ-28's forward-compatibility rule, applied to an *options*
+    /// envelope rather than a query one: an object whose every field this
+    /// engine slice ignores must still validate, at any nesting depth and
+    /// with every JSON value type present. `{}` in particular is the
+    /// envelope [`crate::engine::Engine::verify`]'s own real-fixture tests
+    /// pass.
+    #[test]
+    fn validate_options_object_accepts_empty_and_arbitrary_option_objects() {
+        assert!(validate_options_object("{}").is_ok());
+        assert!(validate_options_object(r#"{"raster":false}"#).is_ok());
+        assert!(validate_options_object(
+            r#"{"raster":true,"reference":{"blob_names":["ref1","ref2"]},"tolerances_version":"0.1","checks":["off-slide"],"future":null}"#
+        )
+        .is_ok());
+        // Whitespace (including newlines/tabs) between every token.
+        assert!(validate_options_object("  {\n\t\"raster\" : false\r\n}  ").is_ok());
+    }
+
+    /// Not-an-object shapes are the caller mistake App. L C.6.4 assigns
+    /// `E_INVALID_ARG` — including the empty string, which is the single
+    /// most likely accidental argument.
+    #[test]
+    fn validate_options_object_rejects_values_that_are_not_a_json_object() {
+        assert!(validate_options_object("").is_err());
+        assert!(validate_options_object("   ").is_err());
+        assert!(validate_options_object("null").is_err());
+        assert!(validate_options_object("42").is_err());
+        assert!(validate_options_object(r#""raster""#).is_err());
+        assert!(validate_options_object(r#"[{"raster":false}]"#).is_err());
+    }
+
+    /// Structurally broken objects, and the two-top-level-values case a
+    /// naive "starts with `{`" check would wave through.
+    #[test]
+    fn validate_options_object_rejects_truncated_and_doubled_envelopes() {
+        assert!(validate_options_object(r#"{"raster":false"#).is_err());
+        assert!(validate_options_object(r#"{"raster":}"#).is_err());
+        assert!(validate_options_object(r#"{raster:false}"#).is_err());
+        assert!(validate_options_object(r#"{"raster":false,}"#).is_err());
+        assert!(validate_options_object(r#"{"raster":false} {"raster":true}"#).is_err());
+        assert!(validate_options_object(r#"{"raster":false} trailing"#).is_err());
+    }
+
+    /// The same string-awareness trap the query-side scanner tests pin: a
+    /// `}` living inside a string *value* must not be mistaken for the
+    /// envelope's own closing brace (which would make the doubled-envelope
+    /// rejection above fire on a perfectly legal single object).
+    #[test]
+    fn validate_options_object_is_string_aware_not_brace_counting() {
+        assert!(
+            validate_options_object(r#"{"note":"a } brace and a \" quote","raster":false}"#)
+                .is_ok()
+        );
     }
 
     #[test]

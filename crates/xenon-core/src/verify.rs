@@ -12,6 +12,18 @@
 //! order, not just a single-slide fixture (round 1's own test only ever
 //! exercised one slide).
 //!
+//! **Later round**: the work is split in two so it can be reached from
+//! both directions. [`verify_package`] is the real body, over an
+//! already-open [`Package`]; [`verify_document`] is the bytes-in wrapper
+//! that opens the package first. That split is what lets
+//! [`crate::engine::Engine::verify`] -- App. L C.2's frozen
+//! `verify(opts_json) -> report_json` -- run the same detectors against
+//! the `Package` the `Engine` already holds, instead of the `Engine`
+//! having to retain a whole second copy of the document's bytes and
+//! re-open it on every call. No detector, no report field, and no
+//! ordering rule changed in that split; the two behaviors are the same
+//! code.
+//!
 //! **What is real here, precisely**: [`Package::open`], [`slide_size_emu`],
 //! [`slide_order`]/[`slide_part_names`], [`lift_part`],
 //! [`resolve_shape_rects`], and [`detect_off_slide`] are the exact same
@@ -45,38 +57,64 @@ use crate::error::{map_package_error, XnError};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
 
-/// SPEC-06's own "Rust sketch" `verify()`: open `pptx_bytes`, resolve
-/// geometry for every slide-typed part in presentation order, run every
-/// detector this slice has (today: off-slide alone -- DX-A1's sibling),
-/// and assemble one [`Report`]. Diagnostics from every slide pool into a
-/// single list before [`Report::set_diagnostics`] sorts it, and
-/// `document.slide_count` is the real presentation-order count (the same
-/// order [`crate::engine::Engine::slide_count`] and `xenon render --all`
-/// already address slides by), not just "however many slides the one
-/// detector happened to touch".
+/// SPEC-06's own "Rust sketch" `verify()`: open `pptx_bytes`, then run
+/// [`verify_package`] over the resulting [`Package`].
 ///
 /// Only [`Package::open`]'s own fatal class maps to `Err` -- the same
 /// catalog boundary [`crate::engine::Engine::open`] already uses (both
-/// call the same [`map_package_error`]). A problem confined to *one*
-/// slide (an unparseable part, or the detected-impossible
-/// [`xenon_model::lift::LiftError::Internal`] class) degrades that slide
-/// to a named `skipped_detectors` entry (`"off_slide:slide<N>:<cause>"`)
-/// instead of failing the whole document -- SPEC-06's own partial-report
-/// posture (DX-INV-5's edge-case row: a detector whose input turned out
-/// unusable is *listed*, never silently absent, and never allowed to
-/// blank out every other slide's real findings). A slide with no
-/// `cSld/spTree` spine at all ([`lift_part`] returning `Ok(None)`) is not
-/// an error: there is nothing geometry-shaped on it to check.
+/// call the same [`map_package_error`]). Everything past that point is
+/// [`verify_package`], which cannot fail: SPEC-06's API-REQ-16 posture
+/// (restated by App. L C.6.4: "content problems are never errors here")
+/// means a defect *found in the document* is a diagnostic, never an
+/// `Err`.
+///
+/// This is the bytes-in entry point, for callers that hold `.pptx` bytes
+/// and nothing else (`crate::verify`'s own tests, and any future CLI
+/// `xenon verify`). A caller that already has an open document -- notably
+/// [`crate::engine::Engine::verify`] -- calls [`verify_package`] directly
+/// instead, so the document is opened exactly once rather than re-read
+/// from a retained second copy of its bytes.
 pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
     let package = Package::open(pptx_bytes, &opc_limits, &xml_limits)
         .map_err(|e| map_package_error("verify", &e))?;
+    Ok(verify_package(&package, &xml_limits))
+}
 
+/// The real body of SPEC-06's `verify()`, over an already-open
+/// [`Package`]: resolve geometry for every slide-typed part in
+/// presentation order, run every detector this slice has (today:
+/// off-slide alone -- DX-A1's sibling), and assemble one [`Report`].
+/// Diagnostics from every slide pool into a single list before
+/// [`Report::set_diagnostics`] sorts it, and `document.slide_count` is
+/// the real presentation-order count (the same order
+/// [`crate::engine::Engine::slide_count`] and `xenon render --all`
+/// already address slides by), not just "however many slides the one
+/// detector happened to touch".
+///
+/// A problem confined to *one* slide (an unparseable part, or the
+/// detected-impossible [`xenon_model::lift::LiftError::Internal`] class)
+/// degrades that slide to a named `skipped_detectors` entry
+/// (`"off_slide:slide<N>:<cause>"`) instead of failing the whole document
+/// -- SPEC-06's own partial-report posture (DX-INV-5's edge-case row: a
+/// detector whose input turned out unusable is *listed*, never silently
+/// absent, and never allowed to blank out every other slide's real
+/// findings). A slide with no `cSld/spTree` spine at all ([`lift_part`]
+/// returning `Ok(None)`) is not an error: there is nothing
+/// geometry-shaped on it to check.
+///
+/// `xml_limits` is threaded in rather than defaulted internally, matching
+/// every other `xenon-core` function that re-parses package parts
+/// ([`slide_order`], [`slide_size_emu`]) -- App. L C.1's own resource-limit
+/// rule is that limits are engine-wide and "fixed at `open`", so the
+/// caller that opened the package is the one that knows them.
+#[must_use]
+pub fn verify_package(package: &Package, xml_limits: &XmlLimits) -> Report {
     let (slide_cx, slide_cy) =
-        slide_size_emu(&package, &xml_limits).unwrap_or((DEFAULT_SLIDE_W_EMU, DEFAULT_SLIDE_H_EMU));
+        slide_size_emu(package, xml_limits).unwrap_or((DEFAULT_SLIDE_W_EMU, DEFAULT_SLIDE_H_EMU));
 
-    let names = slide_order(&package, &xml_limits).unwrap_or_else(|| slide_part_names(&package));
+    let names = slide_order(package, xml_limits).unwrap_or_else(|| slide_part_names(package));
 
     let mut diagnostics = Vec::new();
     let mut skipped_detectors = Vec::new();
@@ -87,7 +125,7 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
             skipped_detectors.push(format!("off_slide:slide{slide_number}:part_missing"));
             continue;
         };
-        let tree = match part.xml(&xml_limits) {
+        let tree = match part.xml(xml_limits) {
             Ok(tree) => tree,
             Err(_) => {
                 skipped_detectors.push(format!("off_slide:slide{slide_number}:xml_parse_failed"));
@@ -130,7 +168,7 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
     );
     report.skipped_detectors = skipped_detectors;
     report.set_diagnostics(diagnostics);
-    Ok(report)
+    report
 }
 
 #[cfg(test)]
