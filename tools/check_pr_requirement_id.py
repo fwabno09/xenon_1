@@ -6,18 +6,37 @@ XX-REQ/XX-INV ids in its description; update the spec text in the same PR;
 update Appendix B registry entries. A CI check greps the diff for
 engine-behavior paths and requires the spec-touch label or an explicit
 no-normative-change attestation by the reviewer." This script IS that
-check, operationalized against the two real inputs CI actually has: the
-PR's own diff (a git rev-range) and the PR's own body text (GitHub hands
-this to a workflow verbatim via the pull_request event payload). The
-"spec-touch label" half of DEV-REQ-2 is a GitHub label this repo has not
-adopted machinery for yet (no labels-API wiring exists anywhere in this
-tree); the text-based half --- citing a real requirement id, which is
-DEV-REQ-2's own stated *reason* a label would exist (so the spec text
-update and registry update happened alongside it) --- or the literal
+check, operationalized against the three real inputs CI actually has: the
+PR's own diff (a git rev-range), the PR's own body text, and the PR's own
+label set (GitHub hands the latter two to a workflow verbatim via the
+pull_request event payload). Three independent routes satisfy the gate,
+any one is sufficient: citing a real requirement id in the body (which is
+DEV-REQ-2's own stated *reason* a label would exist --- so the spec text
+update and registry update happened alongside it), the literal
 no-normative-change attestation from the PR template's own Requirement IDs
-section (see .github/PULL_REQUEST_TEMPLATE.md) is what this gate enforces
-today; the label route is left as a documented gap, not silently assumed
-equivalent.
+section (see .github/PULL_REQUEST_TEMPLATE.md), or the repo's `spec-touch`
+label being present on the PR.
+
+Round-2 note (kept for history): this script originally implemented only
+the two text-based routes and left the label route as a documented gap
+("no labels-API wiring exists anywhere in this tree"). This round adds the
+label route's *consumption* side: `check()`/the CLI now accept an optional
+label list and treat the `spec-touch` label (case-insensitive --- GitHub
+itself enforces label-name uniqueness case-insensitively within a repo, so
+this can never conflate two distinct labels) as a third satisfying
+condition, and .github/workflows/ci.yml's `pr-requirement-id` job now
+sources the PR's real labels from `github.event.pull_request.labels`
+(see tools/extract_pr_labels.py, which turns that JSON array into the
+plain-text label list this script's CLI reads) the same way it already
+sources the PR body. What remains a genuinely live/manual step, not
+something a script in this tree can do: the `spec-touch` label must exist
+as an actual label in the repository's real GitHub settings before any PR
+can carry it --- creating it is a one-time repo-admin action (`gh label
+create` or the GitHub UI), same class of "needs a real GitHub remote,
+outside this sandbox" gap already recorded in docs/PROGRESS.md for CI
+itself never having run on a real runner. This script's own tests below
+prove the *recognition* logic against synthetic label lists; they cannot
+and do not prove the label exists on any real repository.
 
 "Engine-behavior path" = a production source file under some crate's src/
 tree (`crates/<name>/src/**/*.rs`). Deliberately excludes: test files
@@ -34,8 +53,13 @@ than invented: 2-10 uppercase letters, REQ or INV, digits, an optional
 single trailing lowercase disambiguator (e.g. `ARCH-REQ-17d`,
 `AC-REQ-5a`).
 
-Usage: python tools/check_pr_requirement_id.py <rev-range> <body-file>
+Usage: python tools/check_pr_requirement_id.py <rev-range> <body-file> [labels-file]
   e.g. python tools/check_pr_requirement_id.py origin/master..HEAD body.txt
+  e.g. python tools/check_pr_requirement_id.py origin/master..HEAD body.txt labels.txt
+`labels-file` is optional (omitting it is identical to a PR with zero
+labels) and, when given, is a plain-text file with one label name per
+line (blank lines ignored) --- see tools/extract_pr_labels.py for how CI
+produces this file from the real GitHub event payload.
 
 Exit 0 if the gate is satisfied (including "not applicable" --- no
 engine-behavior path touched); exit 1 with a descriptive reason on stderr;
@@ -59,6 +83,12 @@ REQ_ID_RE = re.compile(r"\b[A-Z]{2,10}-(?:REQ|INV)-\d+[a-z]?\b")
 # own PR-template section; DEV-REQ-2's "explicit no-normative-change
 # attestation").
 ATTESTATION_RE = re.compile(r"no-normative-change", re.IGNORECASE)
+
+# DEV-REQ-2's own literal wording: "requires the spec-touch label ... ".
+# Matched case-insensitively against the PR's label *names* (never a
+# substring match against label text) --- see the module docstring for why
+# case-insensitivity can never conflate two distinct labels on a real repo.
+SPEC_TOUCH_LABEL = "spec-touch"
 
 # crates/<name>/src/**.rs only -- see module docstring for why tests/,
 # benches/, examples/, and non-crates paths are excluded on purpose.
@@ -89,12 +119,32 @@ def engine_behavior_paths(rev_range: str, cwd: str | None = None):
     return [p for p in diff_files(rev_range, cwd) if ENGINE_PATH_RE.match(p)]
 
 
-def check(rev_range: str, pr_body: str, cwd: str | None = None):
+def has_spec_touch_label(labels) -> bool:
+    """True if `labels` (any iterable of label-name strings, or None/empty)
+    contains the repo's `spec-touch` label. Scans the whole iterable (not
+    just the first entry --- see TestWholeDiffScannedNotJustFirstFile's own
+    precedent for why "only checked slot zero" is a real bug class this
+    project tests against) and compares case-insensitively (module
+    docstring explains why that is always safe for a real GitHub label
+    name). A label that merely *contains* "spec-touch" as a substring
+    (e.g. a hypothetical "non-spec-touch" or "spec-touched") does NOT
+    count --- this is a full label-name equality check, not a substring
+    search, matching REQ_ID_RE's own token-boundary discipline above."""
+    if not labels:
+        return False
+    return any(label.strip().lower() == SPEC_TOUCH_LABEL for label in labels)
+
+
+def check(rev_range: str, pr_body: str, cwd: str | None = None, labels=None):
     """Return (ok: bool, reason: str) for DEV-REQ-2's gate.
 
     ok=True either because the gate does not apply (no engine-behavior
-    path touched) or because the PR body satisfies it (a real requirement/
-    invariant id citation, or the no-normative-change attestation).
+    path touched) or because the PR satisfies it via any one of three
+    independent routes: a real requirement/invariant id citation in the
+    body, the no-normative-change attestation in the body, or the
+    `spec-touch` label being present in `labels` (an iterable of label-name
+    strings; omit or pass None/empty for "no labels", e.g. callers that
+    predate the label route, or a PR that genuinely carries none).
     """
     touched = engine_behavior_paths(rev_range, cwd)
     if not touched:
@@ -107,23 +157,27 @@ def check(rev_range: str, pr_body: str, cwd: str | None = None):
         return True, "PR body cites a requirement/invariant id"
     if ATTESTATION_RE.search(pr_body):
         return True, "PR body carries the no-normative-change attestation"
+    if has_spec_touch_label(labels):
+        return True, "PR carries the `%s` label" % SPEC_TOUCH_LABEL
     shown = ", ".join(touched[:5])
     more = ", ..." if len(touched) > 5 else ""
     return False, (
         "diff touches %d engine-behavior file(s) (%s%s) but the PR body "
-        "cites no XX-REQ-n/XX-INV-n id and contains no `no-normative-change` "
-        "attestation (DEV-REQ-2)" % (len(touched), shown, more)
+        "cites no XX-REQ-n/XX-INV-n id, contains no `no-normative-change` "
+        "attestation, and does not carry the `%s` label (DEV-REQ-2)"
+        % (len(touched), shown, more, SPEC_TOUCH_LABEL)
     )
 
 
 def main(argv):
-    if len(argv) != 3:
+    if len(argv) not in (3, 4):
         print(
-            "usage: check_pr_requirement_id.py <rev-range> <body-file>",
+            "usage: check_pr_requirement_id.py <rev-range> <body-file> [labels-file]",
             file=sys.stderr,
         )
         return 2
     rev_range, body_path = argv[1], argv[2]
+    labels_path = argv[3] if len(argv) == 4 else None
     try:
         pr_body = Path(body_path).read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -133,8 +187,25 @@ def main(argv):
             file=sys.stderr,
         )
         return 2
+    labels = None
+    if labels_path is not None:
+        try:
+            labels_text = Path(labels_path).read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError as exc:
+            print(
+                "check_pr_requirement_id: cannot read labels file %r: %s"
+                % (labels_path, exc),
+                file=sys.stderr,
+            )
+            return 2
+        # One label name per line; blank lines (including a wholly-empty
+        # file, the "PR has zero labels" case) are dropped rather than
+        # counted as an empty-string "label".
+        labels = [line for line in labels_text.splitlines() if line.strip()]
     try:
-        ok, reason = check(rev_range, pr_body)
+        ok, reason = check(rev_range, pr_body, labels=labels)
     except subprocess.CalledProcessError as exc:
         print(
             "check_pr_requirement_id: git diff failed: %s" % (exc.stderr or exc),
@@ -149,9 +220,11 @@ def main(argv):
     print(
         "Fix: edit the PR description's `## Requirement IDs` section "
         "(.github/PULL_REQUEST_TEMPLATE.md) to cite the XX-REQ-n/XX-INV-n "
-        "id(s) this change implements or amends, or write "
+        "id(s) this change implements or amends, write "
         "`no-normative-change` if this diff genuinely changes no documented "
-        "behavior (e.g. a refactor with identical observable results).",
+        "behavior (e.g. a refactor with identical observable results), or "
+        "ask a reviewer to apply the `%s` label once the spec text and "
+        "Appendix B registry updates are confirmed in this same PR." % SPEC_TOUCH_LABEL,
         file=sys.stderr,
     )
     return 1

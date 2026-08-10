@@ -9,11 +9,17 @@ rule, applied reflexively to itself).
 `tools/check_pr_requirement_id.py` enforces the "Requirement IDs" section
 below in CI (job `pr-requirement-id`, DEV-REQ-2): if this diff touches any
 `crates/*/src/**/*.rs` file (production source, not tests/benches/docs),
-the PR body must contain either a real `XX-REQ-n` / `XX-INV-n` citation
-(see appendix/appB* for the registry -- examples already in use across the
-suite: LR-REQ-31, IO-REQ-23, DEV-REQ-9, ARCH-REQ-6) or the literal token
-`no-normative-change`. Leaving the placeholder text below untouched does
-NOT satisfy the check -- it isn't a real id.
+the PR must satisfy one of three routes -- the PR body contains either a
+real `XX-REQ-n` / `XX-INV-n` citation (see appendix/appB* for the registry
+-- examples already in use across the suite: LR-REQ-31, IO-REQ-23,
+DEV-REQ-9, ARCH-REQ-6) or the literal token `no-normative-change`, OR a
+reviewer has applied the repo's `spec-touch` label after confirming the
+spec text and Appendix B registry updates are present in this same PR
+(DEV-REQ-2's own "spec-touch label ... explicit ... attestation by the
+reviewer" text -- see tools/check_pr_requirement_id.py's module doc for
+exactly how the label route is recognized). Leaving the placeholder text
+below untouched does NOT satisfy the check -- it isn't a real id, and the
+label route requires an actual reviewer action, not a claim in this file.
 -->
 
 ## What
@@ -21,13 +27,17 @@ NOT satisfy the check -- it isn't a real id.
 
 ## Requirement IDs
 Implements/amends: <!-- XX-REQ-n, XX-INV-n, ... -->
-<!-- CI blocks merge if this is empty (or still just this placeholder) and
-     the diff touches a crate's src/ tree (DEV-REQ-2). Citing an id here is
-     also a commitment that the affected specNN.tex req body and the
-     Appendix B registry row are updated in this same PR (DEV-REQ-2,
-     DEV-REQ-5). If this diff genuinely changes no documented behavior
-     (pure refactor, typo fix, comment-only), write `no-normative-change`
-     here instead of an id -- do not leave the line blank. -->
+<!-- CI blocks merge if this is empty (or still just this placeholder),
+     the diff touches a crate's src/ tree, AND the PR does not carry the
+     `spec-touch` label (DEV-REQ-2). Citing an id here is also a
+     commitment that the affected specNN.tex req body and the Appendix B
+     registry row are updated in this same PR (DEV-REQ-2, DEV-REQ-5). If
+     this diff genuinely changes no documented behavior (pure refactor,
+     typo fix, comment-only), write `no-normative-change` here instead of
+     an id -- do not leave the line blank. If a reviewer instead applies
+     the `spec-touch` label to certify the same thing, this section may
+     stay empty -- the label is an alternative to filling this in, not an
+     additional requirement on top of it. -->
 
 ## Tests
 - [ ] New/updated tests named here run red before, green after
