@@ -70,9 +70,25 @@
 //! real `p:embeddedFont` ingestion call site exists yet anywhere in the
 //! engine (nothing yet extracts embedded font parts from a `.pptx` and
 //! hands their bytes to this module at all), so this closes the parsing
-//! primitive, not the end-to-end pipeline; FONT-A1's own 32MB/face size
-//! ceiling is likewise not enforced here yet, with no real ingestion
-//! caller to enforce it in front of.
+//! primitive, not the end-to-end pipeline.
+//!
+//! **Round 3 (SPEC-14 r3) closes the size-ceiling half of that same
+//! sentence's old gap**: FONT-A1's own 32 MiB/face size ceiling
+//! (SPEC-14 "Ceiling quick-reference" table, "font face bytes" row,
+//! error-detail key `max_font_bytes`; also named directly in SPEC-14's
+//! own "Edge cases" section -- "embedded font that is itself a ZIP bomb
+//! ... faces > 32 MiB skipped + diagnostic") is now enforced in
+//! [`FontSet::build`] itself, on every candidate's own `bytes.len()`,
+//! checked first -- before the fsType decision and before the SHA-256
+//! hash -- so an oversized candidate never pays for either (the
+//! panic-freedom argument's own (c): "ceilings precede allocation
+//! proportional to untrusted values"). This closes the
+//! *ceiling-enforcement* primitive at the one seam that exists today;
+//! it does not by itself create the still-missing real
+//! `p:embeddedFont`-ingestion call site the paragraph above already
+//! names as absent -- once that caller lands, oversized real document
+//! bytes are already rejected here, honestly ahead of the caller that
+//! will one day feed them.
 //!
 //! [`FontSet::resolve`] implements three of LR-REQ-28's six resolution
 //! steps (exact family match; fontmap substitution via the existing
@@ -356,6 +372,24 @@ pub const FS_TYPE_NO_SUBSETTING: u16 = 0x0100;
 /// `OS/2.fsType` bit: bitmap-only embedding (no scalable outlines).
 pub const FS_TYPE_BITMAP_ONLY: u16 = 0x0200;
 
+/// SPEC-14 "Ceiling quick-reference" table, "font face bytes" row
+/// (default 32 MiB, error-detail key `max_font_bytes`) -- SEC-REQ-8's
+/// "font stack size ceiling" and the spec's own "Edge cases" section
+/// ("embedded font that is itself a ZIP bomb: faces > 32 MiB skipped +
+/// diagnostic"). [`FontSet::build`] checks every candidate's own
+/// `bytes.len()` against this ceiling *before* the fsType decision and
+/// *before* the SHA-256 hash (panic-freedom argument (c): "ceilings
+/// precede allocation proportional to untrusted values") -- an
+/// oversized candidate is skipped with a [`FontRejectReason::FaceTooLarge`]
+/// diagnostic, never hashed, never activated, regardless of source
+/// (embedded, engine-bundled, or host). 32 MiB (33,554,432 bytes) is
+/// used for the "32 MB" the table's second column states, matching the
+/// binary-prefix reading the edge-case sentence's own "32 MiB" spelling
+/// makes explicit; a face at exactly this many bytes is accepted (the
+/// breach condition is strictly-greater-than, "$>$ 32 MiB" read
+/// literally), only a face one byte larger is skipped.
+pub const MAX_FONT_FACE_BYTES: usize = 32 * 1024 * 1024;
+
 /// The activation decision [`classify_fs_type`] derives from one face's
 /// `OS/2.fsType` bits (LR-REQ-25/LR-REQ-30). This struct only answers the
 /// *activation* question ("may [`FontSet::build`] include this face at
@@ -511,6 +545,11 @@ impl FontCandidate {
 pub enum FontRejectReason {
     /// [`FS_TYPE_RESTRICTED`] was set; the face was never activated.
     EmbeddingRestricted,
+    /// The candidate's own `bytes.len()` exceeded [`MAX_FONT_FACE_BYTES`]
+    /// (SPEC-14 `max_font_bytes` ceiling row) -- the candidate was never
+    /// hashed or fsType-decided; only its length was ever read to reach
+    /// this decision.
+    FaceTooLarge,
 }
 
 /// One rejected [`FontCandidate`], recorded instead of silently dropped.
@@ -682,6 +721,22 @@ impl FontSet {
         let mut faces = Vec::with_capacity(candidates.len());
         let mut diagnostics = Vec::new();
         for candidate in candidates {
+            // SPEC-14 `max_font_bytes` ceiling: checked first, cheaply,
+            // before either the fsType decision or the SHA-256 hash
+            // below -- an oversized candidate never pays for either
+            // (panic-freedom argument (c): ceilings precede work
+            // proportional to untrusted values). See
+            // `MAX_FONT_FACE_BYTES`'s own doc comment for the exact
+            // byte threshold and the spec citations.
+            if candidate.bytes.len() > MAX_FONT_FACE_BYTES {
+                diagnostics.push(FontSetDiagnostic {
+                    family: candidate.family,
+                    bold: candidate.bold,
+                    italic: candidate.italic,
+                    reason: FontRejectReason::FaceTooLarge,
+                });
+                continue;
+            }
             let decision = candidate.fs_type.map_or(
                 FsTypeDecision {
                     may_activate: true,
@@ -1306,6 +1361,25 @@ mod tests {
         }
     }
 
+    /// Like [`fake_candidate`] but with caller-supplied `bytes`, for the
+    /// `max_font_bytes` ceiling tests below, which need to control the
+    /// exact byte length rather than a short distinguishable string.
+    fn fake_candidate_with_bytes(
+        family: &str,
+        source: FontSource,
+        fs_type: Option<u16>,
+        bytes: Vec<u8>,
+    ) -> FontCandidate {
+        FontCandidate {
+            family: family.to_string(),
+            bold: false,
+            italic: false,
+            bytes: Cow::Owned(bytes),
+            source,
+            fs_type,
+        }
+    }
+
     #[test]
     fn font_set_build_orders_embedded_before_bundled_before_host() {
         let embedded = [fake_candidate("MyEmbedded", FontSource::Embedded, None)];
@@ -1370,6 +1444,118 @@ mod tests {
             .expect("bitmap-only face must still be activated");
         assert!(face.bitmap_only);
         assert!(!face.no_subsetting);
+    }
+
+    // -- FontSet::build: max_font_bytes ceiling (SPEC-14 r3) --
+
+    #[test]
+    fn font_set_build_rejects_a_candidate_whose_bytes_exceed_max_font_face_bytes() {
+        let huge = fake_candidate_with_bytes(
+            "HugeFace",
+            FontSource::Embedded,
+            None,
+            vec![0u8; MAX_FONT_FACE_BYTES + 1],
+        );
+        let set = FontSet::build(&[huge], false, &[]);
+        assert_eq!(set.faces.len(), 16, "oversized face excluded from faces");
+        assert!(!set.faces.iter().any(|f| f.family == "HugeFace"));
+        assert_eq!(set.diagnostics.len(), 1);
+        assert_eq!(set.diagnostics[0].family, "HugeFace");
+        assert_eq!(set.diagnostics[0].reason, FontRejectReason::FaceTooLarge);
+    }
+
+    #[test]
+    fn font_set_build_accepts_a_candidate_at_exactly_the_max_font_face_bytes_boundary() {
+        // Strictly-greater-than semantics: exactly at the ceiling must
+        // still activate; only one byte over must not (the companion
+        // "exceeds" test above proves the other half of this boundary,
+        // guarding against an off-by-one in either direction).
+        let at_boundary = fake_candidate_with_bytes(
+            "AtBoundaryFace",
+            FontSource::Embedded,
+            None,
+            vec![0u8; MAX_FONT_FACE_BYTES],
+        );
+        let set = FontSet::build(&[at_boundary], false, &[]);
+        assert!(set.diagnostics.is_empty());
+        assert!(set.faces.iter().any(|f| f.family == "AtBoundaryFace"));
+        assert_eq!(set.faces.len(), 1 + 16);
+    }
+
+    #[test]
+    fn font_set_build_diagnoses_every_oversized_candidate_not_just_the_first() {
+        // Structural/order check: two independently-oversized candidates
+        // from different families must each get their own diagnostic, in
+        // input order -- proves the ceiling is a per-candidate skip, not
+        // a whole-build abort, and not a single-diagnostic-then-silent-
+        // drop-of-the-rest (the shapes-per-slide ceiling's own coarser
+        // "one diagnostic total" behavior is a deliberate, different
+        // design for a different, DoS-shaped risk; this ceiling's own
+        // risk is a large allocation per candidate, so diagnosing each
+        // one is both cheap and more informative).
+        let first = fake_candidate_with_bytes(
+            "FirstHuge",
+            FontSource::Embedded,
+            None,
+            vec![0u8; MAX_FONT_FACE_BYTES + 1],
+        );
+        let second = fake_candidate_with_bytes(
+            "SecondHuge",
+            FontSource::Embedded,
+            None,
+            vec![0u8; MAX_FONT_FACE_BYTES + 100],
+        );
+        let set = FontSet::build(&[first, second], false, &[]);
+        assert_eq!(set.faces.len(), 16);
+        assert_eq!(set.diagnostics.len(), 2);
+        assert_eq!(set.diagnostics[0].family, "FirstHuge");
+        assert_eq!(set.diagnostics[0].reason, FontRejectReason::FaceTooLarge);
+        assert_eq!(set.diagnostics[1].family, "SecondHuge");
+        assert_eq!(set.diagnostics[1].reason, FontRejectReason::FaceTooLarge);
+    }
+
+    #[test]
+    fn font_set_build_still_activates_other_candidates_after_skipping_an_oversized_one() {
+        // The ceiling must not abort the whole build: a normal-size
+        // candidate supplied alongside an oversized one must still
+        // activate normally, in its own right precedence position.
+        let huge = fake_candidate_with_bytes(
+            "HugeFace",
+            FontSource::Embedded,
+            None,
+            vec![0u8; MAX_FONT_FACE_BYTES + 1],
+        );
+        let normal = fake_candidate("NormalFace", FontSource::Embedded, None);
+        let set = FontSet::build(&[huge, normal], false, &[]);
+        assert!(set.faces.iter().any(|f| f.family == "NormalFace"));
+        assert_eq!(set.faces.len(), 1 + 16, "only the huge one excluded");
+        assert_eq!(set.diagnostics.len(), 1);
+        assert_eq!(set.diagnostics[0].family, "HugeFace");
+    }
+
+    #[test]
+    fn embedded_with_parsed_fs_type_end_to_end_rejects_a_genuinely_oversized_hostile_buffer() {
+        // The real end-to-end path a future p:embeddedFont-ingestion
+        // caller would use: adversarial bytes (not valid font data -- a
+        // hostile author does not need to hand a well-formed face to
+        // exhaust memory) flow through the exact same public constructor
+        // and FontSet::build call a real caller would make.
+        // read_fs_type_from_font_bytes is not tricked into doing real
+        // parse work either: 0xAA-filled bytes carry no sfnt magic, so it
+        // returns None fast, and the size ceiling rejects the candidate
+        // regardless before that result is even used.
+        let hostile_bytes = vec![0xAAu8; MAX_FONT_FACE_BYTES + 1];
+        let candidate = FontCandidate::embedded_with_parsed_fs_type(
+            "HostileHugeFace".to_string(),
+            false,
+            false,
+            Cow::Owned(hostile_bytes),
+        );
+        let set = FontSet::build(&[candidate], false, &[]);
+        assert!(!set.faces.iter().any(|f| f.family == "HostileHugeFace"));
+        assert_eq!(set.diagnostics.len(), 1);
+        assert_eq!(set.diagnostics[0].family, "HostileHugeFace");
+        assert_eq!(set.diagnostics[0].reason, FontRejectReason::FaceTooLarge);
     }
 
     // -- FontSet fingerprint (LR-REQ-26) --
