@@ -337,6 +337,228 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
     }
 }
 
+// ===================== Host font tier (LR-REQ-24) =======================
+
+/// Whether the **opt-in host-font tier** is active for this process
+/// (LR-REQ-24: "host fonts only if explicitly enabled").
+///
+/// **Off unless `XENON_HOST_FONTS` is set to `1` or `true`.** Reading the
+/// policy from an environment variable rather than a render-call parameter
+/// follows this crate's own existing precedent for process-scoped engine
+/// policy (`XENON_LOG`, `crate::obs::parse_xenon_log_level`) and keeps
+/// [`crate::render::render_slide_png_with_theme`]'s signature — and its
+/// ~100 existing call sites — untouched.
+///
+/// **Why opt-in, permanently.** Activating host fonts deliberately breaks
+/// two properties this engine otherwise guarantees:
+/// - **LR-INV-2 determinism (Hard)**: the same deck renders byte-identical
+///   PNG bytes everywhere. Host fonts make output depend on which fonts
+///   the *machine* happens to have installed, so two machines can
+///   legitimately disagree. With the default (disabled), only the four
+///   bundled Croscore faces are ever reachable and determinism holds
+///   exactly as before this tier existed.
+/// - **FONT-REQ-1(b) conformance**: the conformance program's canonical
+///   FontSet is `engine-only`; host fonts are excluded from it by
+///   specification. A conformance run must never set this variable.
+///
+/// What it buys, in exchange: a deck that names a real installed typeface
+/// this engine has no bundled substitute for (PowerPoint's own
+/// `Calibri Light` title default being the motivating case — no bundled
+/// family has a Light weight at all) renders in that *actual* face
+/// instead of a metric-compatible-but-visibly-different stand-in.
+///
+/// Read once and cached for the process (`OnceLock`): a mid-run
+/// environment change can never make one slide of a deck resolve
+/// differently from the next.
+#[must_use]
+pub fn host_fonts_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("XENON_HOST_FONTS").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
+}
+
+/// One indexed host face: its own family name (as read from the font's own
+/// `name` table, lowercased for matching), its bold/italic flags (from
+/// `OS/2.fsSelection`, not from filename or subfamily-string guessing),
+/// and its leaked bytes.
+type HostFaceEntry = (String, bool, bool, &'static [u8]);
+
+/// Platform font directories scanned by [`host_font_index`]. Deliberately
+/// a fixed, documented list rather than a configurable search path: this
+/// is a best-effort convenience tier, and an unbounded caller-supplied
+/// path would be a real security surface (SEC-REQ-8's font-parsing
+/// containment applies to whatever bytes land here).
+fn host_font_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if cfg!(windows) {
+        if let Ok(win) = std::env::var("SystemRoot") {
+            dirs.push(std::path::PathBuf::from(win).join("Fonts"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs.push(
+                std::path::PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
+        }
+    } else if cfg!(target_os = "macos") {
+        dirs.push(std::path::PathBuf::from("/System/Library/Fonts"));
+        dirs.push(std::path::PathBuf::from("/Library/Fonts"));
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(std::path::PathBuf::from(home).join("Library/Fonts"));
+        }
+    } else {
+        dirs.push(std::path::PathBuf::from("/usr/share/fonts"));
+        dirs.push(std::path::PathBuf::from("/usr/local/share/fonts"));
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(std::path::PathBuf::from(&home).join(".local/share/fonts"));
+            dirs.push(std::path::PathBuf::from(&home).join(".fonts"));
+        }
+    }
+    dirs
+}
+
+/// Read one face's own family name and bold/italic flags from real font
+/// bytes. Family name prefers the **legacy family (`name` ID 1)** and
+/// falls back to the typographic family (ID 16) — deliberately that way
+/// round, and load-bearing for the motivating case: Microsoft ships
+/// `Calibri Light` with ID 1 = `"Calibri Light"` but ID 16 = `"Calibri"`
+/// (the RIBBI-overflow convention, where the weight moves into the
+/// typographic *subfamily* ID 17). Preferring ID 16 collapses that face
+/// onto plain Calibri's own key, where the regular weight claims it first
+/// and the Light face becomes unreachable — observed directly on this
+/// machine before this preference was corrected. ID 1 is also the name
+/// OOXML's own `a:latin@typeface` matches (`typeface="Calibri Light"`),
+/// so it is the right key for resolving a deck's authored font anyway.
+///
+/// Bold/italic come from `OS/2.fsSelection` (bit 0 italic, bit 5 bold)
+/// rather than from parsing the subfamily string, which is localized and
+/// inconsistent across vendors. `None` for bytes that do not parse as a
+/// font at all, or that carry no usable family name — REL-REQ-5: never
+/// panics on whatever arbitrary files a font directory happens to
+/// contain.
+fn read_host_face_identity(bytes: &[u8]) -> Option<(String, bool, bool)> {
+    use skrifa::raw::TableProvider;
+    let font = skrifa::FontRef::new(bytes).ok()?;
+    let name = font.name().ok()?;
+    let mut legacy_family: Option<String> = None;
+    let mut typographic_family: Option<String> = None;
+    for record in name.name_record() {
+        let id = record.name_id.get().to_u16();
+        if id != 1 && id != 16 {
+            continue;
+        }
+        let Ok(s) = record.string(name.string_data()) else {
+            continue;
+        };
+        let value = s.chars().collect::<String>();
+        if value.is_empty() {
+            continue;
+        }
+        if id == 16 {
+            typographic_family.get_or_insert(value);
+        } else {
+            legacy_family.get_or_insert(value);
+        }
+    }
+    let family = legacy_family.or(typographic_family)?;
+    let fs_selection = font.os2().ok().map_or(0, |os2| os2.fs_selection().bits());
+    let italic = fs_selection & 0x0001 != 0;
+    let bold = fs_selection & 0x0020 != 0;
+    Some((family.to_lowercase(), bold, italic))
+}
+
+/// Build (once per process) the index of installed faces the host tier can
+/// resolve against. Scans [`host_font_dirs`] non-recursively for
+/// `.ttf`/`.otf` files, reads each one's own identity
+/// ([`read_host_face_identity`]), and leaks the bytes so resolution can
+/// hand out `&'static [u8]` exactly like the bundled faces do.
+///
+/// **The leak is bounded and deliberate**: one allocation per distinct
+/// font file that actually parsed, once, for the life of the process —
+/// the same lifetime `include_bytes!` gives the bundled faces, reached
+/// the only way safe Rust can reach it for runtime-loaded data. Nothing
+/// here grows per render.
+///
+/// Only ever called when [`host_fonts_enabled`] is true, so a default
+/// (bundled-only) run never pays the directory scan or the leak.
+/// `.ttc`/`.otc` collections are skipped — a collection needs per-face
+/// indexing this slice does not implement, and silently indexing only its
+/// first face would be worse than not indexing it at all.
+fn host_font_index() -> &'static [HostFaceEntry] {
+    static INDEX: std::sync::OnceLock<Vec<HostFaceEntry>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut out: Vec<HostFaceEntry> = Vec::new();
+        for dir in host_font_dirs() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            // Sorted by path so the index -- and therefore which face wins
+            // a duplicate (family, bold, italic) key -- is identical across
+            // runs on the same machine, rather than depending on the
+            // filesystem's own enumeration order.
+            let mut paths: Vec<std::path::PathBuf> =
+                entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                let is_font = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"));
+                if !is_font {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let Some((family, bold, italic)) = read_host_face_identity(&bytes) else {
+                    continue;
+                };
+                if out
+                    .iter()
+                    .any(|(f, b, i, _)| f == &family && *b == bold && *i == italic)
+                {
+                    continue; // first match wins, deterministically
+                }
+                let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+                out.push((family, bold, italic, leaked));
+            }
+        }
+        out
+    })
+}
+
+/// Resolve `typeface` against the real installed faces, at the requested
+/// bold/italic — LR-REQ-24's own host tier, and LR-REQ-28 step 1's exact
+/// family match performed against host faces rather than bundled ones.
+///
+/// Always `None` when [`host_fonts_enabled`] is false, so every caller can
+/// call this unconditionally and get the bundled-only behavior by default.
+/// Also `None` when no installed face carries that exact family name at
+/// that exact weight/style — callers fall back to
+/// [`resolve_face`]'s bundled substitution, never to a different host face
+/// (a near-miss host font would be a worse, less predictable answer than
+/// the documented metric-compatible substitute).
+#[must_use]
+pub fn host_face(typeface: &str, bold: bool, italic: bool) -> Option<&'static [u8]> {
+    if !host_fonts_enabled() {
+        return None;
+    }
+    let wanted = typeface.trim_ascii().to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    host_font_index()
+        .iter()
+        .find(|(family, b, i, _)| family == &wanted && *b == bold && *i == italic)
+        .map(|&(_, _, _, bytes)| bytes)
+}
+
 // ================= FontSet construction (LR-REQ-24..30) =================
 
 use std::borrow::Cow;

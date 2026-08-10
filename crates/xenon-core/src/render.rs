@@ -37,9 +37,9 @@ use crate::text::{
     ResolvedParagraphAlign, ResolvedRunStyle, ResolvedTextRun,
 };
 use crate::theme::{
-    read_clr_map, read_color_scheme, resolve_slide_background, resolve_slide_fills_with_chain,
-    resolve_slide_gradient_fills_with_chain, resolve_slide_stroke_styles,
-    resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
+    read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
+    resolve_slide_fills_with_chain, resolve_slide_gradient_fills_with_chain,
+    resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -734,12 +734,18 @@ pub fn resolve_slide_scene_with_theme(
     // Reuses the same already-computed total-with-defaults `clr_map`/
     // `scheme` as `background` above -- an empty ClrMap/ColorScheme
     // still lets direct (non-schemeClr) run colors resolve, same
-    // best-effort posture. `master_raw` (already computed above for
+    // best-effort posture. `master_raw` (already computed for
     // `background`'s own resolution) doubles as the placeholder
     // text-size chain's master `p:txStyles` source (FIX-PLAN-001 §3.3) --
     // no new part lookup needed.
     let text_runs = resolve_slide_text_runs_with_chain(&lifted.tree, master_raw, &clr_map, &scheme);
-    let run_styles = resolve_slide_run_styles(&lifted.tree);
+    // LR-A1 step 6's theme font slots (`+mj-lt`/`+mn-lt`) -- reuses the
+    // same already-parsed `theme_raw` every other theme-backed resolver
+    // above uses. An unresolvable theme degrades to `FontScheme::default`
+    // (both slots `None`), which reproduces the pre-theme-awareness
+    // Carlito fallback exactly, same best-effort posture as `scheme`.
+    let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
+    let run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
     let paragraph_aligns = resolve_slide_paragraph_aligns(&lifted.tree);
 
     let images = resolve_slide_images(&lifted.tree, &package, part_name);
@@ -1015,6 +1021,7 @@ fn resolve_run_style(
     xenon_raster::backend::TextDecoration,
     i32,
     FontFamily,
+    Option<&str>,
 ) {
     run_styles
         .iter()
@@ -1031,6 +1038,7 @@ fn resolve_run_style(
                 xenon_raster::backend::TextDecoration::None,
                 0,
                 FontFamily::Carlito,
+                None,
             ),
             |s| {
                 (
@@ -1040,9 +1048,24 @@ fn resolve_run_style(
                     s.strike,
                     s.baseline_shift_pct1000,
                     s.family,
+                    s.typeface.as_deref(),
                 )
             },
         )
+}
+
+/// The run's own font bytes: the real installed face naming exactly this
+/// run's own resolved typeface when the **opt-in** host tier is active
+/// ([`crate::fonts::host_face`], LR-REQ-24's host precedence), else this
+/// engine's bundled metric-compatible substitute
+/// ([`resolve_face`]) — which is also always the answer by default, since
+/// `host_face` returns `None` unless `XENON_HOST_FONTS` is set (see
+/// [`crate::fonts::host_fonts_enabled`] for exactly why that tier is
+/// opt-in and what it trades away).
+fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
+    typeface
+        .and_then(|name| crate::fonts::host_face(name, bold, italic))
+        .unwrap_or_else(|| resolve_face(family, bold, italic))
 }
 
 /// Groups `text_runs` by `(shape_id, paragraph_index)` — already in
@@ -1632,9 +1655,9 @@ fn resolve_run_font(
     run: &ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
 ) -> Option<ResolvedRunFont> {
-    let (bold, italic, underline, strike, baseline_shift_pct1000, family) =
+    let (bold, italic, underline, strike, baseline_shift_pct1000, family, typeface) =
         resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
-    let font_bytes = resolve_face(family, bold, italic);
+    let font_bytes = run_font_bytes(typeface, family, bold, italic);
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
     Some((
         bold,
@@ -1968,13 +1991,22 @@ fn text_run_to_glyph_run(
     run: ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
 ) -> (ObjectId, GlyphRunPaint) {
-    let (bold, italic, underline, strike, baseline_shift_pct1000, family) =
+    let (bold, italic, underline, strike, baseline_shift_pct1000, family, typeface) =
         resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
-    let selected_font_bytes = resolve_face(family, bold, italic);
-    let glyphs_emu = if bold || italic || family != FontFamily::Carlito {
-        reshape_glyphs(&run.text, run.sz_centipt, selected_font_bytes).unwrap_or(run.glyphs_emu)
-    } else {
+    let selected_font_bytes = run_font_bytes(typeface, family, bold, italic);
+    // `run.glyphs_emu` was shaped upstream against CARLITO_REGULAR
+    // (`crate::text`'s own shaping font), so it is only reusable when the
+    // selected face is literally that same slice. Comparing the slice
+    // identity covers every reason it might not be -- a bold/italic
+    // weight file, a different bundled family, or (new) a real host face
+    // -- in one condition, instead of enumerating them and silently
+    // missing the next one added.
+    let selected_is_the_shaping_font =
+        std::ptr::eq(selected_font_bytes.as_ptr(), CARLITO_REGULAR.as_ptr());
+    let glyphs_emu = if selected_is_the_shaping_font {
         run.glyphs_emu
+    } else {
+        reshape_glyphs(&run.text, run.sz_centipt, selected_font_bytes).unwrap_or(run.glyphs_emu)
     };
     (
         run.shape_id,
@@ -2110,6 +2142,7 @@ mod glyph_run_conversion_tests {
             underline: xenon_raster::backend::TextDecoration::None,
             strike: xenon_raster::backend::TextDecoration::None,
             baseline_shift_pct1000: 0,
+            typeface: None,
             family,
         }
     }
@@ -2465,6 +2498,7 @@ mod glyph_run_conversion_tests {
             underline,
             strike,
             baseline_shift_pct1000,
+            typeface: None,
             family: FontFamily::Carlito,
         }
     }
@@ -2757,6 +2791,7 @@ mod build_glyph_runs_wrapping_tests {
             underline: xenon_raster::backend::TextDecoration::None,
             strike: xenon_raster::backend::TextDecoration::None,
             baseline_shift_pct1000: 0,
+            typeface: None,
             family: FontFamily::Carlito,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &run_styles, &[], &scene);
@@ -2887,6 +2922,7 @@ mod build_glyph_runs_wrapping_tests {
             underline: xenon_raster::backend::TextDecoration::None,
             strike: xenon_raster::backend::TextDecoration::None,
             baseline_shift_pct1000: 0,
+            typeface: None,
             family: FontFamily::Carlito,
         }];
 
@@ -2979,6 +3015,7 @@ mod build_glyph_runs_wrapping_tests {
             underline: xenon_raster::backend::TextDecoration::None,
             strike: xenon_raster::backend::TextDecoration::None,
             baseline_shift_pct1000: 0,
+            typeface: None,
             family: FontFamily::Carlito,
         }];
 

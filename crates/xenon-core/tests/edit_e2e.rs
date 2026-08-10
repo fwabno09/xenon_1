@@ -79,7 +79,7 @@ use xenon_core::render::{
     render_slide_png_with_theme, resolve_slide_scene_with_theme, slide_part_names,
 };
 use xenon_core::text::{resolve_slide_run_styles, resolve_slide_text_runs};
-use xenon_core::theme::{bg_solid_fill, ClrMap, ColorScheme, FillColorRef};
+use xenon_core::theme::{bg_solid_fill, ClrMap, ColorScheme, FillColorRef, FontScheme};
 use xenon_layout::color::ResolvedColor;
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_model::edit::{
@@ -346,7 +346,7 @@ fn real_file_edit_sets_bold_italic_underline_together_and_resolves_and_renders_t
         let lifted = lift_part(&tree, &slide1, &mut diags)
             .expect("lift_part must not hit E_INTERNAL")
             .expect("shape-bearing");
-        let styles_before = resolve_slide_run_styles(&lifted.tree);
+        let styles_before = resolve_slide_run_styles(&lifted.tree, &FontScheme::default());
         let before = styles_before
             .iter()
             .find(|s| {
@@ -405,7 +405,7 @@ fn real_file_edit_sets_bold_italic_underline_together_and_resolves_and_renders_t
         .expect("still shape-bearing");
     assert!(diags.is_empty(), "unexpected lift diagnostics: {diags:?}");
 
-    let styles_after = resolve_slide_run_styles(&lifted.tree);
+    let styles_after = resolve_slide_run_styles(&lifted.tree, &FontScheme::default());
     let target_style = styles_after
         .iter()
         .find(|s| {

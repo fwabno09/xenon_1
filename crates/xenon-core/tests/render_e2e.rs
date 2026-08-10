@@ -3769,7 +3769,7 @@ fn real_world_lo_sd_tdf114848_slide1_detects_the_authored_bold_wordart_run_and_n
         .expect("slide1 present");
 
     let tree = lift_part_tree(&bytes, slide1);
-    let styles = resolve_slide_run_styles(&tree);
+    let styles = resolve_slide_run_styles(&tree, &xenon_core::theme::FontScheme::default());
 
     let title_id = ObjectId::derive_shape(slide1, 2); // "Title 1"
     let subtitle_id = ObjectId::derive_shape(slide1, 3); // "Subtitle 2"
@@ -4641,7 +4641,7 @@ fn real_world_poi_pptx2svg_slide1_pangram_detects_underline_strike_and_baseline_
         &xenon_core::theme::ClrMap::default(),
         &xenon_core::theme::ColorScheme::default(),
     );
-    let styles = resolve_slide_run_styles(&tree);
+    let styles = resolve_slide_run_styles(&tree, &xenon_core::theme::FontScheme::default());
 
     let style_at = |run_index: u32| {
         styles
@@ -5558,7 +5558,7 @@ fn synthetic_courier_new_run_resolves_to_font_family_cousine_and_paints_through_
     let shape_id = ObjectId::derive_shape(slide1, 2);
 
     let tree = lift_part_tree(&bytes, slide1);
-    let styles = resolve_slide_run_styles(&tree);
+    let styles = resolve_slide_run_styles(&tree, &xenon_core::theme::FontScheme::default());
     let style = styles
         .iter()
         .find(|s| s.shape_id == shape_id)

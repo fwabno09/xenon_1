@@ -101,7 +101,7 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
-    parse_hex_rgb, preset_color_rgb, resolve_scheme_color_name, ClrMap, ColorScheme,
+    parse_hex_rgb, preset_color_rgb, resolve_scheme_color_name, ClrMap, ColorScheme, FontScheme,
 };
 
 /// ECMA's own `a:rPr@sz` terminal default (`spec01.tex`'s `a:rPr` table:
@@ -267,7 +267,10 @@ pub struct ResolvedTextRun {
 /// comment for why the two always produce matching triples over the same
 /// tree) to fill in [`xenon_raster::backend::GlyphRunPaint::bold`]/
 /// [`xenon_raster::backend::GlyphRunPaint::italic`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// No `Copy`: `typeface` is an owned `String` (see its own doc comment for
+// why the unsubstituted name has to be carried). Every consumer either
+// reads fields through a reference or clones explicitly.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRunStyle {
     /// The owning shape's identity — same identity space as
     /// [`ResolvedTextRun::shape_id`].
@@ -309,19 +312,49 @@ pub struct ResolvedRunStyle {
     /// list-style/placeholder chain, same direct-properties-only scope
     /// every other resolver in this crate takes.
     pub baseline_shift_pct1000: i32,
+    /// This run's own resolved typeface **name**, before bundled-family
+    /// substitution — [`Self::family`]'s own input, kept alongside it
+    /// rather than discarded. `a:rPr/a:latin@typeface` when the run
+    /// authors one; else the theme font slot this run inherits
+    /// ([`crate::theme::FontScheme`], LR-A1 step 6 / LR-REQ-28 step 4 —
+    /// `+mj-lt`'s `major_latin` for a title/`ctrTitle` placeholder,
+    /// `+mn-lt`'s `minor_latin` for everything else); `None` when neither
+    /// resolves.
+    ///
+    /// Preserved because bundled-family substitution is **lossy in
+    /// exactly the way the host-font tier needs to undo**: `"Calibri"`
+    /// and `"Calibri Light"` both substitute to
+    /// [`FontFamily::Carlito`] (the only Calibri-class face bundled),
+    /// so `family` alone cannot tell a caller which real typeface the
+    /// deck actually asked for. A caller with access to real installed
+    /// faces (LR-REQ-24's own opt-in host tier) needs this exact,
+    /// unsubstituted name to match one.
+    pub typeface: Option<String>,
     /// This run's own resolved bundled-[`FontFamily`] (SPEC-16 FONT-REQ-1/
-    /// 2, `font-intake-003-croscore-substitutes.md`), from **`a:rPr/
-    /// a:latin@typeface` only** (`RunProps::latin`, via
-    /// [`family_for_typeface`]) — the direct run property, not resolved
-    /// through any paragraph/list-style/placeholder chain (`a:pPr/
-    /// a:defRPr`, `p:lstStyle`, …), the same narrow-first-slice posture
-    /// every other field on this type already takes. Absent `a:rPr`/
-    /// `a:latin` collapses to [`FontFamily::Carlito`] — this engine's
-    /// existing default family, [`family_for_typeface`]'s own documented
-    /// fallback for an unrecognized/absent name too — so every deck with
-    /// no authored `a:latin` anywhere (or an authored name this engine
-    /// does not substitute, e.g. `"Arial"`) resolves exactly the family it
-    /// already did before this field existed.
+    /// 2, `font-intake-003-croscore-substitutes.md`) — [`Self::typeface`]
+    /// mapped through [`family_for_typeface`]. Absent `a:rPr`/`a:latin`
+    /// **and** no theme font slot collapses to [`FontFamily::Carlito`] —
+    /// this engine's existing default family, [`family_for_typeface`]'s
+    /// own documented fallback for an unrecognized/absent name too — so a
+    /// deck with neither an authored `a:latin` nor a theme `a:fontScheme`
+    /// resolves exactly the family it already did before either this
+    /// field or theme-slot inheritance existed.
+    ///
+    /// **Now theme-aware** (LR-A1 step 6): previously read `a:rPr/
+    /// a:latin@typeface` *only*, so a run with no direct typeface always
+    /// fell to Carlito regardless of what the deck's own theme declared.
+    /// A run with no own `a:latin` now inherits the theme's major
+    /// (title/`ctrTitle` placeholders) or minor (everything else) latin
+    /// slot first, and only falls back to Carlito when that too is absent
+    /// — the real, common case for every PowerPoint-authored deck, whose
+    /// runs overwhelmingly carry no explicit `a:latin` at all and rely
+    /// entirely on the theme.
+    ///
+    /// Still **not** resolved through the paragraph/list-style/placeholder
+    /// text-style chain (`a:pPr/a:defRPr`, `p:lstStyle`, the layout/master
+    /// `p:txStyles` levels) — LR-A1 steps 1-4 remain unimplemented for the
+    /// text-style category; this closes step 6's theme-slot dereference
+    /// specifically, which is what every real deck actually depends on.
     ///
     /// **`a:ea`/`a:cs` (the East-Asian/complex-script sibling typefaces)
     /// are deliberately not consulted here.** Real ECMA-376 rendering
@@ -382,28 +415,52 @@ pub fn strike_decoration(kind: StrikeKind) -> TextDecoration {
 /// that function, over the same tree (proven by
 /// `resolve_slide_run_styles_entries_line_up_with_resolve_slide_text_runs_entries`
 /// below).
+///
+/// `font_scheme` supplies the theme font slots a run with no direct
+/// `a:latin` inherits ([`ResolvedRunStyle::family`]'s own doc comment for
+/// the exact major-vs-minor rule). Pass [`FontScheme::default`] to opt out
+/// entirely — both slots `None` reproduces this function's own
+/// pre-theme-awareness behavior exactly (every `a:latin`-less run
+/// resolving [`FontFamily::Carlito`]), which is also what a deck whose
+/// theme genuinely declares no font scheme resolves.
 #[must_use]
-pub fn resolve_slide_run_styles(tree: &ShapeTree) -> Vec<ResolvedRunStyle> {
+pub fn resolve_slide_run_styles(
+    tree: &ShapeTree,
+    font_scheme: &FontScheme,
+) -> Vec<ResolvedRunStyle> {
     let mut out = Vec::new();
-    collect_run_styles(&tree.shapes, &mut out);
+    collect_run_styles(&tree.shapes, font_scheme, &mut out);
     out
 }
 
-fn collect_run_styles(nodes: &[ShapeNode], out: &mut Vec<ResolvedRunStyle>) {
+fn collect_run_styles(
+    nodes: &[ShapeNode],
+    font_scheme: &FontScheme,
+    out: &mut Vec<ResolvedRunStyle>,
+) {
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
-                out.extend(resolve_shape_run_styles(s));
+                out.extend(resolve_shape_run_styles(s, font_scheme));
             }
-            ShapeNode::Group(g) => collect_run_styles(&g.children, out),
+            ShapeNode::Group(g) => collect_run_styles(&g.children, font_scheme, out),
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
 
-fn resolve_shape_run_styles(shape: &Shape) -> Vec<ResolvedRunStyle> {
+fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<ResolvedRunStyle> {
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
+    };
+    // The theme slot this shape's runs inherit when they author no
+    // `a:latin` of their own -- LR-A1 step 6's `+mj-lt`/`+mn-lt` choice,
+    // decided once per shape (it depends only on the shape's own
+    // placeholder kind, never on the run) rather than re-derived per run.
+    let inherited_typeface = if is_title_placeholder(shape) {
+        font_scheme.major_latin.as_deref()
+    } else {
+        font_scheme.minor_latin.as_deref()
     };
     body.paragraphs
         .iter()
@@ -439,11 +496,23 @@ fn resolve_shape_run_styles(shape: &Shape) -> Vec<ResolvedRunStyle> {
                         .as_ref()
                         .and_then(|p| p.baseline_pct1000)
                         .unwrap_or(0);
-                    let family = run
+                    // Direct `a:rPr/a:latin` wins; absent that, the theme
+                    // slot this shape inherits (LR-A1's own "direct
+                    // properties win, then dereference the symbolic
+                    // reference" order). An authored-but-empty typeface
+                    // is treated as absent, same rule `FontScheme`'s own
+                    // reader applies to an empty `@typeface`.
+                    let typeface = run
                         .r_pr
                         .as_ref()
                         .and_then(|p| p.latin.as_ref())
-                        .map_or(FontFamily::Carlito, |f| family_for_typeface(&f.typeface));
+                        .map(|f| f.typeface.as_str())
+                        .filter(|t| !t.is_empty())
+                        .or(inherited_typeface)
+                        .map(str::to_string);
+                    let family = typeface
+                        .as_deref()
+                        .map_or(FontFamily::Carlito, family_for_typeface);
                     Some(ResolvedRunStyle {
                         shape_id: shape.id,
                         paragraph_index,
@@ -453,6 +522,7 @@ fn resolve_shape_run_styles(shape: &Shape) -> Vec<ResolvedRunStyle> {
                         underline,
                         strike,
                         baseline_shift_pct1000,
+                        typeface,
                         family,
                     })
                 })
@@ -611,23 +681,24 @@ pub fn resolve_slide_text_runs(
 /// by placeholder type per ECMA-376's own convention — see
 /// [`tx_style_name_for_ph_type`]) is consulted, at the run's own
 /// paragraph's list level (`a:pPr@lvl`, absent = level 0), for an
-/// `a:defRPr@sz` — before finally falling to [`DEFAULT_SZ_CENTIPT`].
+/// `a:defRPr@sz` — before finally falling to the same title-aware
+/// terminal default [`resolve_slide_text_runs`] itself falls to
+/// ([`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`]/[`DEFAULT_SZ_CENTIPT`]).
 /// Real corpus proof: `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's
 /// "Title 3" (`<p:ph type="title"/>`, no `sz` of its own) inherits its
-/// real master's `<p:titleStyle><a:lvl1pPr><a:defRPr sz="4400"/>` — 44pt,
-/// not the generic 18pt default (`docs/decisions/
-/// fix-plan-001-render-fidelity-defaults.tex` §3.3's own real-file
-/// finding, closed here).
+/// real master's `<p:titleStyle><a:lvl1pPr><a:defRPr sz="4400"/>` — 44pt
+/// (`docs/decisions/fix-plan-001-render-fidelity-defaults.tex` §3.3's own
+/// real-file finding, closed here).
 ///
 /// **Honestly scoped, matching the plan's own sequencing note**: only
 /// the master tier of the slide→layout→master chain is implemented —
 /// a placeholder's own `p:txStyles`-absent fallback to its matching
 /// *layout* placeholder shape's own defaults (the plan's §3.4 sketch's
 /// second tier) is not implemented in this slice; a run with no size at
-/// any level (own, master `txStyles`) falls straight to
-/// [`DEFAULT_SZ_CENTIPT`], skipping the layout tier entirely. This
-/// covers the one real, evidenced bug (a master-level `defRPr@sz`
-/// silently ignored) without inventing an untested second tier.
+/// any level (own, master `txStyles`) falls straight to the terminal
+/// default, skipping the layout tier entirely. This covers the one real,
+/// evidenced bug (a master-level `defRPr@sz` silently ignored) without
+/// inventing an untested second tier.
 #[must_use]
 pub fn resolve_slide_text_runs_with_chain(
     tree: &ShapeTree,
@@ -1772,7 +1843,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(styles.len(), 1);
         assert_eq!(styles[0].shape_id, ObjectId::from_key("a#1"));
         assert_eq!(styles[0].paragraph_index, 0);
@@ -1791,7 +1862,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(styles.len(), 1);
         assert!(!styles[0].bold, "no @b authored -> bold == false");
         assert!(
@@ -1813,7 +1884,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert!(styles[0].bold && styles[0].italic);
     }
 
@@ -1833,7 +1904,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(styles.len(), 2);
         for s in &styles {
             assert!(
@@ -1856,7 +1927,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(
             styles.len(),
             2,
@@ -1897,7 +1968,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(styles.len(), 2);
         assert_eq!(styles[0].paragraph_index, 0);
         assert!(styles[0].bold);
@@ -1931,7 +2002,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(styles.len(), 1);
         assert_eq!(styles[0].shape_id, ObjectId::from_key("a#1"));
         assert!(styles[0].bold);
@@ -1960,7 +2031,7 @@ mod tests {
             at: at(),
         };
         let text_runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(
             text_runs.len(),
             styles.len(),
@@ -2087,7 +2158,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(styles.len(), 1);
         assert_eq!(
             styles[0].underline,
@@ -2114,7 +2185,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(styles.len(), 1);
         assert_eq!(styles[0].underline, TextDecoration::None);
         assert_eq!(styles[0].strike, TextDecoration::None);
@@ -2148,7 +2219,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(styles.len(), 2);
         assert_eq!(styles[0].underline, TextDecoration::Single);
         assert_eq!(
@@ -2372,7 +2443,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(styles.len(), 1);
         assert_eq!(
             styles[0].family,
@@ -2391,13 +2462,122 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(styles.len(), 1);
         assert_eq!(
             styles[0].family,
             FontFamily::Carlito,
             "no a:rPr/a:latin at all must fall back to FontFamily::Carlito, the \
              engine's pre-existing behavior, so an unauthored deck renders unchanged"
+        );
+        assert_eq!(
+            styles[0].typeface, None,
+            "with no direct a:latin and an empty FontScheme, no typeface name resolves"
+        );
+    }
+
+    // -- theme font slots (LR-A1 step 6 / LR-REQ-28 step 4) --
+
+    /// A `FontScheme` shaped like this project's own real
+    /// `corpus/00_smoke/one-title.pptx` theme (hand-verified against its
+    /// raw `ppt/theme/theme1.xml`): major = "Calibri Light" (what
+    /// PowerPoint applies to titles), minor = "Calibri" (body).
+    fn one_title_font_scheme() -> FontScheme {
+        FontScheme {
+            major_latin: Some("Calibri Light".to_string()),
+            minor_latin: Some("Calibri".to_string()),
+        }
+    }
+
+    /// The headline theme-slot behavior: a **title** placeholder run with
+    /// no `a:latin` of its own inherits the theme's *major* latin slot
+    /// (`+mj-lt`), not the minor one and not the bare Carlito fallback.
+    #[test]
+    fn title_placeholder_with_no_own_latin_inherits_the_themes_major_font_slot() {
+        let body = text_body(vec![para_with_runs(vec![run_with("Title", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body_and_ph_type("a#1", "title", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree, &one_title_font_scheme());
+        assert_eq!(
+            styles[0].typeface.as_deref(),
+            Some("Calibri Light"),
+            "a title placeholder must inherit +mj-lt (majorFont), not +mn-lt"
+        );
+    }
+
+    /// The other half of the same rule: a **non-title** shape inherits the
+    /// theme's *minor* latin slot (`+mn-lt`) — proving the major/minor
+    /// choice is really keyed on placeholder kind, not applied uniformly.
+    #[test]
+    fn non_title_shape_with_no_own_latin_inherits_the_themes_minor_font_slot() {
+        let body = text_body(vec![para_with_runs(vec![run_with("Body", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree, &one_title_font_scheme());
+        assert_eq!(
+            styles[0].typeface.as_deref(),
+            Some("Calibri"),
+            "a non-title shape must inherit +mn-lt (minorFont), not +mj-lt"
+        );
+    }
+
+    /// LR-A1's own precedence, unchanged by theme-slot inheritance: a run
+    /// that authors its own `a:latin` keeps it, and the theme slot never
+    /// overrides it.
+    #[test]
+    fn a_runs_own_direct_latin_still_wins_over_the_theme_font_slot() {
+        let body = text_body(vec![para_with_runs(vec![run_with(
+            "Explicit",
+            Some(r_pr_with_latin("Courier New")),
+        )])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body_and_ph_type("a#1", "title", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree, &one_title_font_scheme());
+        assert_eq!(styles[0].typeface.as_deref(), Some("Courier New"));
+        assert_eq!(
+            styles[0].family,
+            FontFamily::Cousine,
+            "the run's own direct a:latin must still drive family resolution"
+        );
+    }
+
+    /// Both "Calibri" and "Calibri Light" substitute to the one bundled
+    /// Calibri-class face (Carlito) — the exact lossiness
+    /// [`ResolvedRunStyle::typeface`] exists to let a host-font caller
+    /// undo, pinned here so the two really are distinguishable by name
+    /// even though `family` collapses them.
+    #[test]
+    fn calibri_and_calibri_light_share_a_family_but_keep_distinct_typeface_names() {
+        let title = text_body(vec![para_with_runs(vec![run_with("T", None)])]);
+        let body = text_body(vec![para_with_runs(vec![run_with("B", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_with_body_and_ph_type("a#1", "title", Some(title)),
+                shape_with_body("a#2", Some(body)),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let styles = resolve_slide_run_styles(&tree, &one_title_font_scheme());
+        assert_eq!(styles[0].family, styles[1].family, "both map to Carlito");
+        assert_eq!(styles[0].family, FontFamily::Carlito);
+        assert_ne!(
+            styles[0].typeface, styles[1].typeface,
+            "the unsubstituted names must stay distinct: {:?} vs {:?}",
+            styles[0].typeface, styles[1].typeface
         );
     }
 
@@ -2414,7 +2594,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let styles = resolve_slide_run_styles(&tree);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(styles.len(), 3);
         assert_eq!(
             styles[0].family,

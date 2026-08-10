@@ -320,6 +320,97 @@ pub fn read_color_scheme(theme_tree: &RawTree) -> Option<ColorScheme> {
     Some(scheme)
 }
 
+/// A theme's own `a:fontScheme` latin typeface names — the `+mj-lt` /
+/// `+mn-lt` theme font slots SPEC-04's LR-A1 step 6 ("font via FontScheme
+/// per script class") and LR-REQ-28's own step 4 ("theme font slot")
+/// name. Read by [`read_font_scheme`]; consumed by
+/// [`crate::text::resolve_slide_run_styles`] as the typeface a run with no
+/// direct `a:rPr/a:latin` of its own inherits.
+///
+/// **Latin slot only** (`a:majorFont/a:latin@typeface`,
+/// `a:minorFont/a:latin@typeface`) — `a:ea`/`a:cs` (the East-Asian and
+/// complex-script slots) are deliberately not read, the exact same
+/// `a:latin`-only narrowing [`crate::text::ResolvedRunStyle::family`]'s own
+/// doc comment already documents and for the same reason: this engine has
+/// no script-itemization step feeding font selection yet, so there is
+/// nothing that could correctly *choose* between the three slots per run.
+/// Either field is `None` when the theme has no `a:fontScheme`, no such
+/// `a:majorFont`/`a:minorFont` child, no `a:latin` under it, or an empty
+/// `@typeface` (PowerPoint writes `typeface=""` for a genuinely unset
+/// slot, as this project's own `corpus/00_smoke/one-title.pptx` theme does
+/// for both `a:ea` and `a:cs` — an empty name must degrade to "nothing
+/// authored", never to a literal empty-string typeface lookup).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FontScheme {
+    /// `a:majorFont/a:latin@typeface` — the `+mj-lt` slot, which
+    /// PowerPoint applies to **title** placeholders.
+    pub major_latin: Option<String>,
+    /// `a:minorFont/a:latin@typeface` — the `+mn-lt` slot, PowerPoint's
+    /// own default for body text and every non-title shape.
+    pub minor_latin: Option<String>,
+}
+
+/// Read `a:fontScheme`'s major/minor latin typeface names from a parsed
+/// theme part (`a:theme/a:themeElements/a:fontScheme`) — see
+/// [`FontScheme`] for the exact, deliberately-narrow scope. Never fails:
+/// a theme with no font scheme at all returns
+/// [`FontScheme::default`] (both slots `None`), the same best-effort
+/// degrade [`read_color_scheme`]'s own `Option` return already gives its
+/// callers.
+#[must_use]
+pub fn read_font_scheme(theme_tree: &RawTree) -> FontScheme {
+    let mut out = FontScheme::default();
+    let Some(font_scheme) =
+        find_first_by_local_name(theme_tree, theme_tree.root_index(), b"fontScheme")
+    else {
+        return out;
+    };
+    let RawKind::Element { children, .. } = &theme_tree.node(font_scheme).kind else {
+        return out;
+    };
+    for &child in children {
+        let RawKind::Element {
+            name,
+            children: slot_children,
+            ..
+        } = &theme_tree.node(child).kind
+        else {
+            continue;
+        };
+        let slot = match local_tag(name) {
+            b"majorFont" => &mut out.major_latin,
+            b"minorFont" => &mut out.minor_latin,
+            _ => continue,
+        };
+        // `a:latin` is a *direct* child of a:majorFont/a:minorFont, and a
+        // direct-child-only scan is required rather than a recursive
+        // `find_first_by_local_name`: a font scheme's own `a:font`
+        // script-override children (`<a:font script="Grek"
+        // typeface="..."/>`, legal siblings of a:latin) would otherwise be
+        // reachable, and a recursive search could return one of those
+        // instead of the real latin slot.
+        *slot = slot_children.iter().find_map(|&c| {
+            let RawKind::Element { name, attrs, .. } = &theme_tree.node(c).kind else {
+                return None;
+            };
+            if local_tag(name) != b"latin" {
+                return None;
+            }
+            let attr = attrs.iter().find(|a| a.name.as_slice() == b"typeface")?;
+            let value = std::str::from_utf8(&attr.value_raw).ok()?;
+            // An empty `@typeface` means "no theme font authored for this
+            // slot", not a typeface literally named "" -- see FontScheme's
+            // own doc comment for the real-fixture evidence.
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        });
+    }
+    out
+}
+
 /// Shared by [`read_clr_map`] (`p:clrMap`'s own twelve attributes) and
 /// [`read_clr_map_ovr`] (`a:overrideClrMapping`'s own twelve attributes,
 /// the identical ECMA attribute set on a different element) -- an
@@ -3212,6 +3303,98 @@ mod tests {
         );
         assert_eq!(parse_hex_rgb("zzzzzz"), None);
         assert_eq!(parse_hex_rgb("ABC"), None);
+    }
+
+    // -- read_font_scheme (LR-A1 step 6 / LR-REQ-28 step 4 theme slots) --
+
+    /// Byte-for-byte this project's own real
+    /// `corpus/00_smoke/one-title.pptx` theme font scheme (copied out of
+    /// its raw `ppt/theme/theme1.xml`, not invented): a real major/minor
+    /// latin pair plus the empty `a:ea`/`a:cs` slots PowerPoint writes.
+    #[test]
+    fn read_font_scheme_reads_the_real_fixtures_major_and_minor_latin_slots() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:fontScheme name="Xenon Minimal">
+      <a:majorFont>
+        <a:latin typeface="Calibri Light"/>
+        <a:ea typeface=""/>
+        <a:cs typeface=""/>
+      </a:majorFont>
+      <a:minorFont>
+        <a:latin typeface="Calibri"/>
+        <a:ea typeface=""/>
+        <a:cs typeface=""/>
+      </a:minorFont>
+    </a:fontScheme>
+  </a:themeElements>
+</a:theme>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let scheme = read_font_scheme(&tree);
+        assert_eq!(scheme.major_latin.as_deref(), Some("Calibri Light"));
+        assert_eq!(scheme.minor_latin.as_deref(), Some("Calibri"));
+    }
+
+    /// A theme with no `a:fontScheme` at all degrades to both slots
+    /// `None` rather than failing — the same best-effort posture every
+    /// other reader in this module takes, and the state that reproduces
+    /// the pre-theme-awareness Carlito fallback exactly.
+    #[test]
+    fn read_font_scheme_returns_empty_slots_when_the_theme_has_no_font_scheme() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements/>
+</a:theme>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        assert_eq!(read_font_scheme(&tree), FontScheme::default());
+    }
+
+    /// An empty `@typeface` must read as "nothing authored" (`None`), not
+    /// as a typeface literally named `""` — PowerPoint writes exactly this
+    /// for an unset slot, so a naive reader would resolve an empty-string
+    /// font name and substitute off it.
+    #[test]
+    fn read_font_scheme_treats_an_empty_typeface_attribute_as_absent() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:fontScheme name="t">
+      <a:majorFont><a:latin typeface=""/></a:majorFont>
+      <a:minorFont><a:latin typeface="Cambria"/></a:minorFont>
+    </a:fontScheme>
+  </a:themeElements>
+</a:theme>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let scheme = read_font_scheme(&tree);
+        assert_eq!(scheme.major_latin, None, "empty @typeface is not a name");
+        assert_eq!(scheme.minor_latin.as_deref(), Some("Cambria"));
+    }
+
+    /// The direct-child-only scan `read_font_scheme`'s own inline comment
+    /// justifies: an `a:font` script-override sibling (a legal
+    /// `a:majorFont` child) must never be mistaken for the latin slot,
+    /// which a recursive descent could otherwise return.
+    #[test]
+    fn read_font_scheme_ignores_script_override_font_siblings() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:fontScheme name="t">
+      <a:majorFont>
+        <a:latin typeface="Cambria"/>
+        <a:font script="Grek" typeface="Times New Roman"/>
+      </a:majorFont>
+      <a:minorFont><a:latin typeface="Calibri"/></a:minorFont>
+    </a:fontScheme>
+  </a:themeElements>
+</a:theme>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        assert_eq!(
+            read_font_scheme(&tree).major_latin.as_deref(),
+            Some("Cambria"),
+            "the a:latin slot must win over an a:font script override sibling"
+        );
     }
 
     #[test]
