@@ -64,32 +64,46 @@ fn find_row<'a>(grid: &'a Grid, row_id: &str) -> &'a GridRow {
     matches[0]
 }
 
-/// STRUCTURE/ORDER: round 1 landed 10 rows; this round appends exactly 3
-/// more, in a specific order, and touches none of round 1's own 10. A
+/// STRUCTURE/ORDER: round 1 landed 10 rows; round 2 appended exactly 3
+/// more, in a specific order, and touched none of round 1's own 10. A
 /// refactor that re-sorted the array (e.g. alphabetically, or grouped by
 /// `family`) would keep every id "present" but silently fail this test --
 /// same class of bug `coverage.rs`'s own
 /// `parse_grid_preserves_row_order_exactly` unit test guards against for
 /// the parser in the abstract; this one pins the real, checked-in file's
 /// real order instead of a synthetic snippet.
+///
+/// The overall row-count assertion below is a whole-file invariant that
+/// necessarily grows with every later round's own additions (round 3 added
+/// 3 more on top of these 13, per `coverage_grid_round3_rows.rs`'s own
+/// identical-in-spirit checks for its own rows) -- bumped from 13 to 16
+/// this round alongside that edit, per this test's own doc comment above
+/// anticipating exactly this maintenance ("this count needs updating
+/// alongside the next round's own edit"). The *slice* below is narrowed
+/// from an open-ended `[10..]` to the closed `[10..13]` specifically so
+/// this test keeps proving only what it ever claimed -- round 2's own 3
+/// rows occupy indices 10..13 -- without also asserting anything about
+/// whatever a later round appends after them (that is round 3's own file's
+/// job, not this one's).
 #[test]
 fn round2_rows_are_appended_after_round1s_ten_in_the_authored_order() {
     let grid = load_grid();
     assert_eq!(
         grid.rows.len(),
-        13,
-        "expected round 1's 10 rows plus round 2's 3 new rows == 13 total; \
+        16,
+        "expected round 1's 10 rows + round 2's 3 + round 3's 3 == 16 total; \
          got {} -- a row was added, removed, or this count needs updating \
          alongside the next round's own edit",
         grid.rows.len()
     );
-    let tail: Vec<&str> = grid.rows[10..].iter().map(|r| r.row.as_str()).collect();
+    let round2_slice: Vec<&str> = grid.rows[10..13].iter().map(|r| r.row.as_str()).collect();
     assert_eq!(
-        tail,
+        round2_slice,
         ROUND2_ROW_IDS_IN_ORDER.to_vec(),
-        "the last 3 rows of the file must be exactly round 2's 3 new rows, in the \
-         order this round appended them -- round 1's own 10 rows must occupy \
-         indices 0..10 untouched"
+        "rows at indices 10..13 of the file must be exactly round 2's 3 new rows, in \
+         the order that round appended them -- round 1's own 10 rows must occupy \
+         indices 0..10 untouched, regardless of what any later round appends after \
+         index 13"
     );
 }
 
