@@ -39,6 +39,11 @@
 #![forbid(unsafe_code)]
 
 pub mod bundle;
+/// SPEC-03 IO-A4's container-level zero-silent-loss detector, wired into
+/// its first real (non-test) call site: see the module's own doc comment
+/// for the full account of what round 2 left standalone and what this
+/// wiring adds.
+pub mod container_loss;
 pub mod engine;
 pub mod error;
 pub mod fonts;
