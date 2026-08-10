@@ -1,15 +1,17 @@
 //! App K B.9's 187-preset table, this slice's still-tiny opening corner:
 //! which `p:spPr/a:prstGeom@prst` a shape declares, mapped to the
 //! [`xenon_raster::scene::PathKind`] the raster backend can actually
-//! paint distinctly (currently nine distinct geometries, thirteen
+//! paint distinctly (currently fourteen distinct geometries, twenty-one
 //! recognized `@prst` strings once aliases are counted — see that type's
 //! own doc comment for the full scope statement and, in particular, why
 //! `flowChartConnector`/`flowChartOr`/`flowChartSummingJunction` map onto
-//! the identical `Ellipse` geometry, and `flowChartDecision` onto
-//! `Diamond`, rather than getting their own `PathKind` variants each:
-//! ECMA-376 defines each of those flowchart presets' own *filled* region
-//! as literally the same path `ellipse`/`diamond` already use).
-//! Everything else (`custGeom`, any of the other ~174 presets, or no
+//! the identical `Ellipse` geometry, `flowChartDecision`/`flowChartSort`
+//! onto `Diamond`, `flowChartExtract` onto `Triangle`, and
+//! `flowChartOfflineStorage` onto `FlowChartMerge`, rather than getting
+//! their own `PathKind` variant each: ECMA-376 defines each of those
+//! flowchart presets' own *filled* region as literally the same path its
+//! target geometry already uses).
+//! Everything else (`custGeom`, any of the other ~166 presets, or no
 //! `prstGeom` at all) resolves to `PathKind::Rect` — the bounding box, an
 //! honest under-approximation, never a fabricated outline.
 //!
@@ -58,10 +60,24 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
             PathKind::Ellipse
         }
         // `flowChartDecision`'s own definition is the identical
-        // edge-midpoint rhombus path as `diamond`.
-        "diamond" | "flowChartDecision" => PathKind::Diamond,
+        // edge-midpoint rhombus path as `diamond`. `flowChartSort`
+        // (round 3) is a *third* alias onto the same geometry: its own
+        // pathLst has three sub-paths (this rhombus with `stroke="false"`
+        // as the fill, an unrelated internal horizontal decoration line
+        // with `fill="none"`, and a repeat of this same rhombus with
+        // `fill="none"` supplying the actual stroke) — same "fill
+        // sub-path aliases a geometry this module already has" pattern
+        // as `flowChartMerge`/`flowChartOfflineStorage` below, verified
+        // against the same real `presetShapeDefinitions.xml` copy.
+        "diamond" | "flowChartDecision" | "flowChartSort" => PathKind::Diamond,
         "rtTriangle" => PathKind::RightTriangle,
-        "triangle" => PathKind::Triangle,
+        // `flowChartExtract` (round 3) is an alias onto `triangle`'s own
+        // default apex-top-center geometry: its own single-sub-path
+        // pathLst (`<a:path w="2" h="2">`: `(0,2)`→bottom-left, `(1,0)`→
+        // apex, `(2,2)`→bottom-right) is the identical triangle, just
+        // starting from a different vertex in the closed loop — the same
+        // three points, same resulting fill.
+        "triangle" | "flowChartExtract" => PathKind::Triangle,
         // Four more no-`avLst` flowchart presets, each its own distinct
         // fixed polygon (verified this round — see
         // `xenon_raster::scene::PathKind`'s own doc comment for each
@@ -70,6 +86,22 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
         "flowChartManualOperation" => PathKind::FlowChartManualOperation,
         "flowChartPreparation" => PathKind::FlowChartPreparation,
         "flowChartManualInput" => PathKind::FlowChartManualInput,
+        // Round 3: five *more* distinct no-`avLst` polygons, plus the two
+        // aliases (`flowChartSort`/`flowChartExtract`, above) onto
+        // round-1 geometry — see `xenon_raster::scene::PathKind`'s own
+        // doc comment on each variant for exact source vertices and
+        // provenance (a freshly-fetched, independently-verified copy of
+        // the real `presetShapeDefinitions.xml`, not the same round-2
+        // fetch reused from memory).
+        "dodecagon" => PathKind::Dodecagon,
+        "flowChartOffpageConnector" => PathKind::FlowChartOffpageConnector,
+        "flowChartPunchedCard" => PathKind::FlowChartPunchedCard,
+        // `flowChartOfflineStorage`'s own main fill sub-path is byte-
+        // identical to `flowChartMerge`'s single sub-path (see
+        // `xenon_raster::scene::PathKind::FlowChartMerge`'s own doc
+        // comment) — both alias the same variant.
+        "flowChartMerge" | "flowChartOfflineStorage" => PathKind::FlowChartMerge,
+        "flowChartCollate" => PathKind::FlowChartCollate,
         _ => PathKind::Rect,
     })
 }
@@ -350,6 +382,55 @@ mod tests {
         );
     }
 
+    /// Round-3 addition: `flowChartSort`/`flowChartExtract` are two more
+    /// aliases onto round-1 geometry (`Diamond`/`Triangle` respectively)
+    /// -- verified against the same real `presetShapeDefinitions.xml`
+    /// copy as this round's five brand-new kinds (see this module's own
+    /// doc comment on the `match` arms for the exact provenance).
+    #[test]
+    fn prst_geom_kind_reads_the_round3_aliases_onto_existing_geometry() {
+        let sort = bag_with(br#"<a:prstGeom prst="flowChartSort"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&sort), Some(PathKind::Diamond));
+        let extract = bag_with(br#"<a:prstGeom prst="flowChartExtract"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&extract), Some(PathKind::Triangle));
+    }
+
+    /// Round-3 addition, same "pins each preset name to its *own
+    /// specific* `PathKind`" bar as the round-2 test above: five brand
+    /// new distinct fixed polygons, plus `flowChartOfflineStorage`'s own
+    /// alias onto `FlowChartMerge` (proven separately from
+    /// `flowChartMerge` itself, since a bug that only wired one of the
+    /// two names correctly would otherwise slip through).
+    #[test]
+    fn prst_geom_kind_reads_each_round3_polygon_to_its_own_distinct_kind() {
+        let dodecagon = bag_with(br#"<a:prstGeom prst="dodecagon"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&dodecagon), Some(PathKind::Dodecagon));
+        let offpage =
+            bag_with(br#"<a:prstGeom prst="flowChartOffpageConnector"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&offpage),
+            Some(PathKind::FlowChartOffpageConnector)
+        );
+        let punched_card =
+            bag_with(br#"<a:prstGeom prst="flowChartPunchedCard"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&punched_card),
+            Some(PathKind::FlowChartPunchedCard)
+        );
+        let merge = bag_with(br#"<a:prstGeom prst="flowChartMerge"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&merge), Some(PathKind::FlowChartMerge));
+        let offline_storage =
+            bag_with(br#"<a:prstGeom prst="flowChartOfflineStorage"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&offline_storage),
+            Some(PathKind::FlowChartMerge),
+            "flowChartOfflineStorage's own main fill sub-path is byte-identical \
+             to flowChartMerge's -- both alias the same variant"
+        );
+        let collate = bag_with(br#"<a:prstGeom prst="flowChartCollate"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&collate), Some(PathKind::FlowChartCollate));
+    }
+
     #[test]
     fn prst_geom_kind_none_without_a_prst_geom_element() {
         let bag = bag_with(br#"<a:custGeom><a:avLst/></a:custGeom>"#);
@@ -436,6 +517,60 @@ mod tests {
             "each shape must keep its own document position and its own \
              specific, distinct kind -- rect/no-prstGeom shapes excluded, \
              every other shape's own value distinct and correct"
+        );
+    }
+
+    /// Round-3 counterpart of the test above: this round's five brand-new
+    /// kinds plus both of its new aliases onto existing geometry
+    /// (`flowChartSort`->`Diamond`, `flowChartOfflineStorage`->
+    /// `FlowChartMerge`), eight shapes total, each at its own distinct
+    /// document position, interleaved with rect/no-`prstGeom` shapes that
+    /// must stay excluded -- same overwrite/ordering bar as the round-1
+    /// test: a bug that let an earlier shape's resolved kind leak onto a
+    /// later, genuinely different shape would fail this, not just a
+    /// "some non-Rect kind was found somewhere" check.
+    #[test]
+    fn slide_path_kinds_distinguishes_every_round3_kind_at_its_own_document_position() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("b#1", Some(br#"<a:prstGeom prst="dodecagon"/>"#)),
+                shape_node("b#2", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                shape_node(
+                    "b#3",
+                    Some(br#"<a:prstGeom prst="flowChartOffpageConnector"/>"#),
+                ),
+                shape_node("b#4", None),
+                shape_node("b#5", Some(br#"<a:prstGeom prst="flowChartPunchedCard"/>"#)),
+                shape_node("b#6", Some(br#"<a:prstGeom prst="flowChartMerge"/>"#)),
+                shape_node("b#7", Some(br#"<a:prstGeom prst="flowChartCollate"/>"#)),
+                shape_node("b#8", Some(br#"<a:prstGeom prst="flowChartSort"/>"#)),
+                shape_node(
+                    "b#9",
+                    Some(br#"<a:prstGeom prst="flowChartOfflineStorage"/>"#),
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let kinds = slide_path_kinds(&tree);
+        assert_eq!(
+            kinds,
+            vec![
+                (ObjectId::from_key("b#1"), PathKind::Dodecagon),
+                (
+                    ObjectId::from_key("b#3"),
+                    PathKind::FlowChartOffpageConnector
+                ),
+                (ObjectId::from_key("b#5"), PathKind::FlowChartPunchedCard),
+                (ObjectId::from_key("b#6"), PathKind::FlowChartMerge),
+                (ObjectId::from_key("b#7"), PathKind::FlowChartCollate),
+                (ObjectId::from_key("b#8"), PathKind::Diamond),
+                (ObjectId::from_key("b#9"), PathKind::FlowChartMerge),
+            ],
+            "every round-3 shape (five new kinds plus two new aliases) must \
+             keep its own document position and its own correct kind -- \
+             rect/no-prstGeom shapes excluded"
         );
     }
 
