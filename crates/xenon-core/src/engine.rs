@@ -34,10 +34,10 @@
 //! mapping site is `xenon-core`).
 
 use xenon_model::package::Package;
-use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 
 use crate::error::{map_package_error, XnCode, XnError};
+use crate::open_options::parse_open_options;
 use crate::render::slide_part_names;
 
 /// API-REQ-28's named byte attachment. `blobs[0]` must be named
@@ -63,6 +63,25 @@ const MAX_TOTAL_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 #[derive(Debug)]
 pub struct Engine {
     package: Package,
+    /// API-REQ-19 / App. L C.1: "Limits are engine-wide, fixed at `open`
+    /// ... and enforced by every heavy operation". The XML ceilings
+    /// [`Engine::open`] resolved from `opts_json` are therefore *kept*, not
+    /// consumed and dropped — `xenon_model::package::Part::xml` parses each
+    /// part lazily (a `OnceCell` filled on first touch), so parts that
+    /// `Package::open` itself never reads (`presentation.xml` among them)
+    /// are guarded by whatever limits the operation that first touches them
+    /// passes. Before this field existed, every such call site rebuilt
+    /// `XmlLimits::default()`, which silently un-tightened a caller's
+    /// ceilings the moment control left `open`.
+    ///
+    /// The container ceilings (`OpcLimits`) are deliberately *not* retained:
+    /// nothing in this crate reads a ZIP member after `Package::open`
+    /// returns, so a stored copy would be dead weight today. `serialize()`
+    /// — the operation App. L C.1 explicitly names as needing them ("this
+    /// resolves the review's serialize-has-no-limits gap") — does not exist
+    /// on this `Engine` yet; retaining them is that method's job, not a
+    /// speculative field now.
+    xml_limits: XmlLimits,
 }
 
 /// API-REQ-28's blob-attachment grammar, checked before any byte of
@@ -152,24 +171,36 @@ impl Engine {
     /// [`crate::error::map_package_error`] — the one site that turns a
     /// rich `PackageError` into a catalog [`XnError`].
     ///
-    /// `opts_json` is accepted (the spec's own contract names it) but not
-    /// yet parsed: no JSON-parsing crate exists in this workspace yet
-    /// (`docs/PROGRESS.md`'s "Network use to date" note: `serde`/
-    /// `serde_json` are both still `pending`, awaiting their own
-    /// dependency-intake round). Every option the real spec surface would
-    /// otherwise read from it (custom container/XML limits, attachment
-    /// role bindings for extra blobs) uses the built-in default instead.
-    /// This is a scope limit of this slice, not a claim that the spec's
-    /// contract has changed — the parameter's type and position match the
-    /// Rust surface listing exactly so a future slice can start parsing it
-    /// without an API break.
-    pub fn open(blobs: &[Blob<'_>], _opts_json: &str) -> Result<Engine, XnError> {
+    /// `opts_json` is parsed as of this run — see [`crate::open_options`]
+    /// for the grammar, and for the "unknown group vs. unknown ceiling"
+    /// strictness split. Until now it was bound to `_opts_json` and thrown
+    /// away, which meant a caller tightening an engine ceiling got neither
+    /// an error nor an effect; that is the specific defect this method now
+    /// closes. Options are validated *before* any byte of `blobs[0]`
+    /// reaches the container reader, in the same "every argument validated
+    /// pre-dispatch" pass [`validate_blobs`] already ran in.
+    ///
+    /// What `opts_json` still does *not* configure: App. L C.2's FontSet
+    /// directives and its (spec-reserved) `strictness` field. Those are
+    /// unknown fields to the parser and are skipped by the API-REQ-28
+    /// forward-compatibility rule — an honest gap, since `Engine` has no
+    /// FontSet plumbing to point them at.
+    ///
+    /// # Errors
+    /// `E_INVALID_ARG` for a blob-grammar violation (stage `"open"`) or an
+    /// unparseable/unknown-ceiling `opts_json` (stage `"open.options"`);
+    /// otherwise whatever [`map_package_error`] maps `Package::open`'s
+    /// fatal-at-`open` class to (`E_NOT_OPC`, `E_MALFORMED_REQUIRED`,
+    /// `E_RESOURCE`, `E_ENCRYPTED`).
+    pub fn open(blobs: &[Blob<'_>], opts_json: &str) -> Result<Engine, XnError> {
         validate_blobs(blobs)?;
-        let opc_limits = OpcLimits::default();
-        let xml_limits = XmlLimits::default();
-        let package = Package::open(blobs[0].bytes, &opc_limits, &xml_limits)
+        let opts = parse_open_options(opts_json)?;
+        let package = Package::open(blobs[0].bytes, &opts.opc_limits, &opts.xml_limits)
             .map_err(|e| map_package_error("open", &e))?;
-        Ok(Engine { package })
+        Ok(Engine {
+            package,
+            xml_limits: opts.xml_limits,
+        })
     }
 
     /// API-REQ-4/5's `slide_count`: true presentation order
@@ -182,10 +213,15 @@ impl Engine {
     /// work this run must not touch, so this function re-composes the
     /// same two public calls directly rather than either duplicating
     /// their logic or widening `render.rs`'s own surface.
+    ///
+    /// Reads `presentation.xml` under [`Engine::xml_limits`] — the ceilings
+    /// this engine was *opened* with (API-REQ-19), not a freshly-defaulted
+    /// set. `Package::open` never parses that part itself (its fatal set is
+    /// content types + the rels graph), so this is genuinely the call that
+    /// first guards it.
     #[must_use]
     pub fn slide_count(&self) -> u32 {
-        let xml_limits = XmlLimits::default();
-        let count = crate::presentation::slide_order(&self.package, &xml_limits)
+        let count = crate::presentation::slide_order(&self.package, &self.xml_limits)
             .map_or_else(|| slide_part_names(&self.package).len(), |v| v.len());
         u32::try_from(count).unwrap_or(u32::MAX)
     }
@@ -230,12 +266,15 @@ impl Engine {
     /// order for us, so the guarantee has to be a test, same posture
     /// `crate::error::XnError::record`'s own field-order test already
     /// established).
+    ///
+    /// Like [`Engine::slide_count`], the `p:sldSz` read runs under
+    /// [`Engine::xml_limits`] rather than a fresh default set (API-REQ-19).
     fn model_view_meta(&self) -> String {
-        let xml_limits = XmlLimits::default();
-        let (cx, cy) = crate::presentation::slide_size_emu(&self.package, &xml_limits).unwrap_or((
-            crate::presentation::DEFAULT_SLIDE_W_EMU,
-            crate::presentation::DEFAULT_SLIDE_H_EMU,
-        ));
+        let (cx, cy) = crate::presentation::slide_size_emu(&self.package, &self.xml_limits)
+            .unwrap_or((
+                crate::presentation::DEFAULT_SLIDE_W_EMU,
+                crate::presentation::DEFAULT_SLIDE_H_EMU,
+            ));
         let slide_count = self.slide_count();
         format!(
             "{{\"modelview_version\":\"0.1\",\"kind\":\"meta\",\"slide_count\":{slide_count},\

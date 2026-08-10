@@ -36,6 +36,18 @@
 //! scope and for why the other five named query kinds (`document`,
 //! `slide`, `shape`, `text`, `diagnostics`, `fonts`) parse but are not yet
 //! answered.
+//!
+//! **Third slice (this run)**: [`open_options`] finally makes
+//! `Engine::open`'s `opts_json` parameter *do* something. Until now it was
+//! bound to `_opts_json` and discarded, so a caller tightening an engine
+//! ceiling (App. L C.1 / API-REQ-19) got neither an error nor an effect.
+//! It now parses into the real `OpcLimits`/`XmlLimits` the open path
+//! already threads into `xenon_model::package::Package::open`, and those
+//! limits are retained on the [`engine::Engine`] for the operations that
+//! run after `open`. Every failure is a typed `E_INVALID_ARG`; nothing
+//! silently falls back to defaults. [`json`] is where the hand-rolled JSON
+//! scanner [`model_view`] wrote first now lives, so both callers share one
+//! parser instead of two.
 #![forbid(unsafe_code)]
 
 pub mod bundle;
@@ -44,9 +56,11 @@ pub mod error;
 pub mod fonts;
 pub mod image;
 pub mod inspect;
+pub(crate) mod json;
 pub(crate) mod model_view;
 pub mod obs;
 pub mod open;
+pub(crate) mod open_options;
 pub mod pdf;
 pub mod presentation;
 pub mod render;
