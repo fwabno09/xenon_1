@@ -1,8 +1,8 @@
 //! SPEC-07 §"Interfaces (summary; full contracts App. L)" / "Rust surface
 //! listing": the first real slice of the `Engine` facade.
 //!
-//! [`Engine::open`], [`Engine::slide_count`], and (this run, round 2)
-//! [`Engine::model_view`] exist so far — `model_view` only answers the
+//! [`Engine::open`], [`Engine::slide_count`], [`Engine::slide_size_emu`],
+//! and [`Engine::model_view`] exist so far — `model_view` only answers the
 //! `"meta"` query kind for now (API-REQ-4/5's other five named kinds
 //! parse but return a documented "recognized, not yet implemented"
 //! `E_QUERY`; see `crate::model_view`'s own module doc comment). Every
@@ -190,6 +190,49 @@ impl Engine {
         u32::try_from(count).unwrap_or(u32::MAX)
     }
 
+    /// App L C.2 / App F's `slide_size_emu`: the deck's slide dimensions
+    /// as `(cx, cy)` in EMU, read from the officeDocument part's `p:sldSz`
+    /// through [`crate::presentation::slide_size_emu`].
+    ///
+    /// The spec's own one-line contract for this method ("Constant-time
+    /// reads from the parsed presentation part. Never error (post-`open`
+    /// they are always defined)") is why the signature is infallible: the
+    /// `Option` the `presentation` module returns — `None` when the
+    /// officeDocument rel is missing, the part fails to parse, or `p:sldSz`
+    /// / its `cx`/`cy` attributes are absent or unparseable — collapses
+    /// here onto the App K "Typographic constants" 16:9 default
+    /// ([`crate::presentation::DEFAULT_SLIDE_W_EMU`] /
+    /// [`crate::presentation::DEFAULT_SLIDE_H_EMU`]), the identical
+    /// fallback every other consumer of that function in this crate already
+    /// takes (`crate::render`'s three render paths, `crate::pdf`,
+    /// `crate::verify`). Note that `p:sldSz` is *not* in `Engine::open`'s
+    /// fatal set — `presentation.xml` failing to parse at all is, but a
+    /// present-and-parsed presentation part with a missing/garbled
+    /// `p:sldSz` is recoverable, so this method really can be reached with
+    /// no authored size and must answer something rather than error.
+    ///
+    /// **Honest deviation from "constant-time"**: the officeDocument's raw
+    /// tree is parsed once and cached (`xenon_model::package::Part::xml`'s
+    /// `OnceCell<RawTree>`, IO-REQ-13), but `lift_presentation` re-mines
+    /// `p:sldSz` out of that cached tree on every call. Pre-resolving the
+    /// size into `Engine`'s own state belongs to the same future slice that
+    /// gives this struct a parsed-presentation field at all; nothing about
+    /// this method's signature or result changes when that lands.
+    ///
+    /// [`Engine::model_view`]'s `"meta"` response calls straight through to
+    /// this method rather than re-deriving the pair, so the two can never
+    /// silently disagree — exactly the arrangement `slide_count` already
+    /// has with the same response, and pinned by this module's own
+    /// `engine_slide_size_emu_agrees_with_model_view_meta_*` tests.
+    #[must_use]
+    pub fn slide_size_emu(&self) -> (i64, i64) {
+        let xml_limits = XmlLimits::default();
+        crate::presentation::slide_size_emu(&self.package, &xml_limits).unwrap_or((
+            crate::presentation::DEFAULT_SLIDE_W_EMU,
+            crate::presentation::DEFAULT_SLIDE_H_EMU,
+        ))
+    }
+
     /// API-REQ-4/5's `model_view`: this run answers exactly one of the six
     /// named query kinds, the read-only `"meta"` kind ("versions, slide
     /// size"). `query_json`'s grammar and the other five kinds' handling
@@ -219,23 +262,21 @@ impl Engine {
 
     /// The `"meta"` query kind's response body: `modelview_version` (every
     /// `model_view` response carries one, API-REQ-4/5), the kind echoed
-    /// back, the real slide count ([`Engine::slide_count`] — not
-    /// re-derived, so the two can never silently disagree), and the real
-    /// slide size in EMU (`crate::presentation::slide_size_emu`, falling
-    /// back to the same App K 16:9 default `crate::render`'s own render
-    /// paths already fall back to when `p:sldSz` is absent/unparseable —
-    /// see [`crate::presentation::DEFAULT_SLIDE_W_EMU`]'s doc comment).
-    /// Field order and shape are pinned exactly by this module's own tests
-    /// (no JSON library exists in this workspace to guarantee a stable key
-    /// order for us, so the guarantee has to be a test, same posture
+    /// back, the real slide count ([`Engine::slide_count`]), and the real
+    /// slide size in EMU ([`Engine::slide_size_emu`]) — **both** obtained by
+    /// calling the public `Engine` method rather than re-deriving them here,
+    /// so a caller that reads `slide_size_emu()` directly and a caller that
+    /// reads it out of this `"meta"` payload can never be told two different
+    /// numbers. (Until this run the size *was* re-derived inline, which was
+    /// a real, if latent, divergence risk: the fallback default in the two
+    /// places had to be kept in sync by hand.) Field order and shape are
+    /// pinned exactly by this module's own tests (no JSON library exists in
+    /// this workspace to guarantee a stable key order for us, so the
+    /// guarantee has to be a test, same posture
     /// `crate::error::XnError::record`'s own field-order test already
     /// established).
     fn model_view_meta(&self) -> String {
-        let xml_limits = XmlLimits::default();
-        let (cx, cy) = crate::presentation::slide_size_emu(&self.package, &xml_limits).unwrap_or((
-            crate::presentation::DEFAULT_SLIDE_W_EMU,
-            crate::presentation::DEFAULT_SLIDE_H_EMU,
-        ));
+        let (cx, cy) = self.slide_size_emu();
         let slide_count = self.slide_count();
         format!(
             "{{\"modelview_version\":\"0.1\",\"kind\":\"meta\",\"slide_count\":{slide_count},\
@@ -481,5 +522,185 @@ mod tests {
             .expect_err("a query with no kind field must be rejected");
         assert_eq!(err.code(), 11);
         assert_eq!(err.name(), "E_QUERY");
+    }
+
+    /// App L C.2's `slide_size_emu`, called as a real method on a real
+    /// `.pptx`: `three-slides.pptx` authors `<p:sldSz cx="12192000"
+    /// cy="6858000"/>` in `ppt/presentation.xml`, and that is what the
+    /// method must report.
+    ///
+    /// **What this test alone does NOT prove**, stated plainly because
+    /// every fixture in `corpus/00_smoke/` and `corpus/07_i18n/` authors
+    /// that exact 16:9 size: it cannot distinguish "read the authored
+    /// `p:sldSz`" from "fell back to [`crate::presentation::
+    /// DEFAULT_SLIDE_W_EMU`]/`DEFAULT_SLIDE_H_EMU`", which are the same two
+    /// numbers. That gap is closed by
+    /// [`engine_slide_size_emu_reads_a_perturbed_sldsz_not_the_fallback_default`]
+    /// below, which derives a deck with a genuinely different authored size.
+    #[test]
+    fn engine_slide_size_emu_reports_the_authored_size_of_a_real_fixture() {
+        let engine = open_real_fixture("three-slides.pptx");
+        assert_eq!(engine.slide_size_emu(), (12_192_000, 6_858_000));
+    }
+
+    /// PowerPoint's own "On-screen Show (16:10)" page setup, in EMU. Chosen
+    /// over the more obvious 4:3 (9144000 x 6858000) precisely because
+    /// *both* components differ from
+    /// [`crate::presentation::DEFAULT_SLIDE_W_EMU`]/`DEFAULT_SLIDE_H_EMU`
+    /// (4:3 shares the default's `cy`, so half of a fallback-instead-of-read
+    /// bug would slip through unnoticed).
+    const PERTURBED_SLDSZ: (i64, i64) = (9_144_000, 5_715_000);
+
+    /// Real container round-trip that replaces exactly one member's bytes,
+    /// carrying every other member through as an untouched raw copy
+    /// (original method/CRC/compressed bytes) — the same real IO-A5/IO-A7
+    /// reader+writer machinery, and the same
+    /// don't-recompress-clean-parts discipline (IO-REQ-6/7), that
+    /// `crates/xenon-core/tests/verify_document_e2e.rs`'s own
+    /// `with_replaced_member` helper already uses to derive a perturbed
+    /// deck from a governed corpus fixture rather than checking a new
+    /// fixture into `corpus/` (SPEC-20 territory this crate must not own).
+    fn with_replaced_member(original: &[u8], target_name: &str, new_bytes: Vec<u8>) -> Vec<u8> {
+        use xenon_opc::container::{read_inventory, read_member_raw_bytes};
+        use xenon_opc::writer::{compress_member, write_zip, RawMember};
+
+        let limits = OpcLimits::default();
+        let inventory = read_inventory(original, &limits).expect("read a real fixture's inventory");
+        let mut members = Vec::with_capacity(inventory.members.len());
+        let mut replaced = false;
+        for entry in &inventory.members {
+            if entry.name_raw == target_name.as_bytes() {
+                replaced = true;
+                members.push(compress_member(entry.name_raw.clone(), &new_bytes));
+            } else {
+                let raw = read_member_raw_bytes(original, entry, &limits)
+                    .unwrap_or_else(|e| panic!("raw-copy member {:?}: {e}", entry.name_raw));
+                members.push(RawMember {
+                    name: entry.name_raw.clone(),
+                    method: entry.method,
+                    crc32: entry.crc32,
+                    compressed: raw.bytes,
+                    uncompressed_size: entry.uncompressed_size,
+                });
+            }
+        }
+        assert!(
+            replaced,
+            "target member {target_name:?} was not found in the real archive's own inventory"
+        );
+        write_zip(&members).expect("reassemble a real, structurally valid ZIP/OPC container")
+    }
+
+    /// `three-slides.pptx`'s real bytes with its `ppt/presentation.xml`
+    /// re-authored to declare [`PERTURBED_SLDSZ`] instead of the 16:9
+    /// default. Everything else in the archive — content types, rels,
+    /// every slide/layout/master/theme part — is carried through
+    /// byte-identically, so `p:sldSz` is provably the only difference.
+    fn three_slides_with_perturbed_slide_size() -> Vec<u8> {
+        use xenon_opc::container::{read_inventory, read_member_bytes};
+
+        let original = fs::read(corpus_path("three-slides.pptx")).expect("read fixture");
+        let limits = OpcLimits::default();
+        let inventory = read_inventory(&original, &limits).expect("read inventory");
+        let entry = inventory
+            .members
+            .iter()
+            .find(|m| m.name_raw == b"ppt/presentation.xml")
+            .expect("three-slides.pptx has a ppt/presentation.xml member");
+        let xml = String::from_utf8(
+            read_member_bytes(&original, entry, &limits)
+                .expect("decode the real presentation.xml")
+                .bytes,
+        )
+        .expect("presentation.xml is UTF-8");
+
+        let authored = r#"<p:sldSz cx="12192000" cy="6858000"/>"#;
+        assert_eq!(
+            xml.matches(authored).count(),
+            1,
+            "expected exactly one authored p:sldSz to rewrite in: {xml}"
+        );
+        let (cx, cy) = PERTURBED_SLDSZ;
+        let rewritten = xml.replacen(authored, &format!(r#"<p:sldSz cx="{cx}" cy="{cy}"/>"#), 1);
+        assert_ne!(rewritten, xml, "the rewrite must actually change the bytes");
+
+        with_replaced_member(&original, "ppt/presentation.xml", rewritten.into_bytes())
+    }
+
+    /// The proof that [`Engine::slide_size_emu`] genuinely *reads*
+    /// `p:sldSz` rather than handing back the fallback default: a real,
+    /// still-valid deck derived from `three-slides.pptx` whose only
+    /// difference is an authored [`PERTURBED_SLDSZ`] reports exactly that
+    /// size, and reports something different from the default in both
+    /// components. The `slide_count` assertion is a guard, not the subject
+    /// — it fails first and loudly if the container round-trip produced a
+    /// deck that no longer opens/resolves properly, so a broken derivation
+    /// can never masquerade as a size result.
+    #[test]
+    fn engine_slide_size_emu_reads_a_perturbed_sldsz_not_the_fallback_default() {
+        let bytes = three_slides_with_perturbed_slide_size();
+        let blobs = [Blob {
+            name: "document",
+            bytes: &bytes,
+        }];
+        let engine = Engine::open(&blobs, "{}").expect("the derived deck must still open");
+        assert_eq!(engine.slide_count(), 3, "derived deck must still be intact");
+        assert_eq!(engine.slide_size_emu(), PERTURBED_SLDSZ);
+        assert_ne!(
+            engine.slide_size_emu(),
+            (
+                crate::presentation::DEFAULT_SLIDE_W_EMU,
+                crate::presentation::DEFAULT_SLIDE_H_EMU
+            ),
+            "a fallback-to-default here would mean p:sldSz was never read"
+        );
+    }
+
+    /// The anti-divergence pin the shared computation exists for: whatever
+    /// [`Engine::slide_size_emu`] answers, `model_view("meta")`'s
+    /// `"slide_size_emu"` object must carry the identical two numbers on a
+    /// real `.pptx`. Built from the method's own return value rather than
+    /// from a literal, so this test keeps holding (and keeps being
+    /// meaningful) if the fixture's authored size ever changes — it fails
+    /// only on genuine *disagreement* between the two surfaces.
+    #[test]
+    fn engine_slide_size_emu_agrees_with_model_view_meta_on_a_real_fixture() {
+        let mut engine = open_real_fixture("three-slides.pptx");
+        let (cx, cy) = engine.slide_size_emu();
+        let json = engine
+            .model_view(r#"{"kind":"meta"}"#)
+            .expect("meta query must succeed");
+        assert!(
+            json.contains(&format!(r#""slide_size_emu":{{"cx":{cx},"cy":{cy}}}"#)),
+            "model_view(\"meta\") must report the same size Engine::slide_size_emu() does \
+             ({cx},{cy}); got {json}"
+        );
+    }
+
+    /// Same agreement check on the perturbed deck, where the authored size
+    /// is *not* the fallback default. This is the case that actually
+    /// catches a future re-derivation inside `model_view_meta`: an inline
+    /// copy that lost the `p:sldSz` read (or kept a stale default) would
+    /// still agree with the method on every checked-in fixture, since all of
+    /// them author exactly the 16:9 default — but not here.
+    #[test]
+    fn engine_slide_size_emu_agrees_with_model_view_meta_on_a_perturbed_deck() {
+        let bytes = three_slides_with_perturbed_slide_size();
+        let blobs = [Blob {
+            name: "document",
+            bytes: &bytes,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the derived deck must still open");
+        let (cx, cy) = engine.slide_size_emu();
+        assert_eq!((cx, cy), PERTURBED_SLDSZ);
+        let json = engine
+            .model_view(r#"{"kind":"meta"}"#)
+            .expect("meta query must succeed");
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"modelview_version":"0.1","kind":"meta","slide_count":3,"slide_size_emu":{{"cx":{cx},"cy":{cy}}}}}"#
+            )
+        );
     }
 }

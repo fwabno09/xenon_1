@@ -19,8 +19,9 @@
 //! single frozen-catalog cross-boundary mapping site (API-REQ-25/27) that
 //! `xenon_opc::container::ContainerError`'s and `xenon_model::package::
 //! PackageError`'s own doc comments already point to; [`engine`] is the
-//! start of the real `Engine` facade (`Engine::open`/`Engine::
-//! slide_count` only so far — every other method in SPEC-07's "Rust
+//! start of the real `Engine` facade (`Engine::open`, `Engine::
+//! slide_count`, `Engine::slide_size_emu`, and the `"meta"` slice of
+//! `Engine::model_view` so far — every other method in SPEC-07's "Rust
 //! surface listing" section remains unimplemented). Per `crates/xenon-
 //! core/tests/layer_check.rs`'s ARCH-REQ-1 edges, `xenon-ffi`/`xenon-
 //! wasm`/`xenon-cli` may only depend on this crate, never on `xenon-
