@@ -4,6 +4,45 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-first run**: the PowerPoint-fidelity push continued (same
+  user thread as runs 99/100) — four landed commits driving the
+  whole-slide pixel difference against a real, COM-automated PowerPoint
+  PNG export of the same deck from 9,791 differing pixels to 3,560
+  (-64%), measured at identical 1280x720 scale throughout:
+  (1) `1b59553` theme font scheme resolution (`a:fontScheme` major/minor
+  latin slots — previously nowhere in the engine; runs with no direct
+  `a:latin` now inherit the theme typeface, title placeholders the major
+  slot) plus an **opt-in** host-font tier behind `XENON_HOST_FONTS=1`
+  (LR-REQ-24's host precedence; off by default so LR-INV-2 determinism
+  and FONT-REQ-1(b) engine-only conformance are untouched; name-table
+  ID-1-preferred matching, found by observation: Windows ships Calibri
+  Light with ID16="Calibri", so ID16-preference made the Light face
+  unreachable). `ResolvedRunStyle` gains `typeface` (pre-substitution
+  name), loses `Copy`.
+  (2) `51b22a1` horizontal text inset: `a:bodyPr@lIns` (+ ECMA defaults
+  91440/45720 EMU via `text::resolve_slide_text_insets`/`TextInsets`)
+  now offsets every line's start and alignment measures against the
+  content box — closed the measured ~9.6px left-edge error exactly.
+  (3) `479e293` vertical text origin: new
+  `GlyphRunPaint::line_top_offset_emu` (xenon-raster), computed per shape
+  as `tIns + (lnSpc * usWinAscent - 1em) * size` — winAscent read from
+  the run's own real font bytes via skrifa; `lnSpc` = 85% for
+  title/`ctrTitle` placeholders (PowerPoint's own built-in titleStyle
+  `a:lnSpc/a:spcPct val="85000"`, verified by per-column ink-bottom
+  baseline measurement: predicted 100.3px vs measured 100 for the
+  title, 489.6 vs 488 for the plain text box), 100% otherwise. Title
+  band is now positionally exact (best-fit shift (+0,+0), IoU 82.2% =
+  the tiny-skia-vs-DirectWrite antialiasing ceiling).
+  (4) `9c69dbe` line-ending restoration — commit (3)'s scripted edits
+  had silently converted four files LF->CRLF, inflating its diff to
+  ~17k lines; byte-level LF restore, no code change. **Lesson recorded:
+  Python text-mode writes on Windows rewrite line endings — use binary
+  mode (`'rb'`/`'wb'`) for any scripted source edit in this repo.**
+  Remaining, honestly scoped: line *advance* between baselines is still
+  1em (font asc+desc+gap spacing for multi-line text is a follow-up);
+  `a:bodyPr@anchor` still unread; author band sits within 1px on both
+  axes (sub-pixel grid-snap floor). Full lib suites green after every
+  commit (xenon-core 443, xenon-raster 135).
 - **Hundredth run**: another out-of-band fix, same user bug-report thread
   as the ninety-ninth run's own border fix — the reported font-size/
   font-family mismatch between Xenon's own render and real PowerPoint.
