@@ -1,0 +1,30 @@
+{
+  "expect_version": "0.1",
+  "fixture": "07_i18n/txt-gly-missing-glyph-notdef-baseline",
+  "capture": null,
+  "capture_note": "No PowerPoint-captured oracle exists for this claim (SPEC-13 CO-REQ-11 capture infrastructure -- licensed pinned PowerPoint runner, capture VM -- does not exist in this environment; docs/PROGRESS.md's own standing 'CI has never run' note). This claim's expectation is instead derived from an independent, in-repo code path: a direct read of the bundled Carlito Regular font's own cmap (confirming the missing codepoint truly has no cmap entry, not merely that the engine failed to find one that exists) and hmtx (for the .notdef glyph's own advance) tables via skrifa's Charmap/GlyphMetrics, which does not exercise rustybuzz's shaping engine (the system under test) at all. See the consuming test's own doc comment (crates/xenon-core/tests/font_conformance_missing_glyph.rs) for the full honesty statement, including exactly which clauses of SPEC-16's three-part 'Missing-glyph & notdef policy' this fixture does and does not prove.",
+  "schema_note": "Reuses the 'glyph_advance_sequence' claim kind the two predecessor 07_i18n fixtures introduced/extended (see txt-gly-latin-digits-baseline.expect.json and txt-gly-cyrillic-uppercase-baseline.expect.json for the full shape/rationale). No schema change from those fixtures -- the one difference here is that glyph_id 0 appears twice in the same sequence, at two different positions, each carrying the .notdef glyph's own real (non-zero) advance rather than a per-glyph-unique advance; a reader/consumer of this claim kind must not assume glyph_id 0 means 'no data' or 'skip this entry' -- it is a real, independently-verified expected value like any other entry in the sequence.",
+  "claims": [
+    {
+      "kind": "line_count",
+      "object": "TextBox 1/paragraph0",
+      "value": 1
+    },
+    {
+      "kind": "glyph_advance_sequence",
+      "object": "TextBox 1/paragraph0/run0",
+      "font": "carlito-regular",
+      "text": "A中B中C",
+      "sz_centipt": 4000,
+      "upem": 2048,
+      "value": [
+        { "glyph_id": 3, "x_advance_emu": 293936, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 0, "x_advance_emu": 257473, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 6, "x_advance_emu": 276324, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 0, "x_advance_emu": 257473, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 },
+        { "glyph_id": 7, "x_advance_emu": 270867, "y_advance_emu": 0, "x_offset_emu": 0, "y_offset_emu": 0 }
+      ],
+      "derivation_note": "Glyph ids 3/6/7 (for 'A'/'B'/'C') and glyph id 0 (.notdef, for both occurrences of U+4E2D, which has no cmap entry in Carlito Regular at all -- confirmed via a live skrifa::Charmap::map call returning None, not merely an engine lookup miss) independently derived via skrifa cmap+hmtx. Design-unit advances, in order: 1185 (A), 1038 (.notdef), 1114 (B), 1038 (.notdef), 1092 (C) -- each converted to EMU via xenon_layout::shape::advance_to_emu(advance, 4000, 2048) (the project's own already-independently-verified conversion formula, docs/PROGRESS.md flag (l)). Every one of the 5 resulting EMU values was independently recomputed a second way by hand -- round_emu's own documented half-away-from-zero formula applied directly to the numerator/denominator (numerator = advance_units * 4000 * 127; denominator = 2048), matching exactly: 1185 -> 601980000/2048 = 293935.546875 -> rounds up to 293936; 1038 -> 527304000/2048 = 257472.65625 -> rounds up to 257473; 1114 -> 565912000/2048 = 276324.21875 -> rounds down to 276324; 1092 -> 554736000/2048 = 270867.1875 -> rounds down to 270867. The .notdef glyph's own 1038-design-unit advance was independently confirmed via a live skrifa glyph_metrics lookup keyed on glyph id 0 directly (not inferred from any other fixture), and happens to equal txt-gly-latin-digits-baseline's own ten-digit tabular advance -- a real, separately-confirmed fact about this specific font's hmtx table, not copied from that fixture's expectation by assumption. The three Latin glyphs' own ids/advances (3/1185, 6/1114, 7/1092) were also confirmed unchanged from an isolated 'AB'/'ABC' probe run with no missing-glyph neighbor present at all, i.e. the adjacent .notdef entries do not perturb the surrounding real glyphs' own cmap/hmtx-derived values."
+    }
+  ]
+}
