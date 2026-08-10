@@ -19,7 +19,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use xenon_anim::node::{compile_timing, ContainerKind, TimingNode};
+use xenon_anim::node::{
+    compile_timing, ContainerKind, EffectClass, EffectClassification, EffectFilter, TimingNode,
+};
 use xenon_anim::time::ClockValue;
 use xenon_anim::trigger::Trigger;
 use xenon_model::lift::lift_part;
@@ -182,6 +184,20 @@ fn real_world_poi_keyframes_slide1_resolves_target_and_normalizes_triggers() {
     assert_eq!(
         effect_node.target, expected_target,
         "p:animEffect targets the identical shape as its sibling p:set"
+    );
+    // Round 3's own slice: this real fixture's own p:animEffect authors
+    // `transition="in" filter="slide(fromLeft)"` (confirmed by
+    // hand-inspecting the raw slide1.xml while building this test) --
+    // typed (base filter "slide" is in effects_set_v0), entrance class,
+    // with the parenthesized "fromLeft" parameter split into `dir`.
+    assert_eq!(
+        effect_node.classification,
+        Some(EffectClassification::Typed {
+            filter: EffectFilter::Slide,
+            class: EffectClass::Entrance,
+            dir: Some("fromLeft".to_string()),
+        }),
+        "real fixture's own transition=\"in\" filter=\"slide(fromLeft)\" must classify typed"
     );
 }
 

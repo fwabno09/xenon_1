@@ -156,7 +156,9 @@
 //!   module does not invent that override either, for the same "follow
 //!   the stated algorithm, disclose the gap" reason as the point above.
 
-use crate::node::{BehaviorNode, CommonTimeNode, ContainerKind, TimingContainer, TimingNode};
+use crate::node::{
+    BehaviorNode, CommonTimeNode, ContainerKind, EffectClassification, TimingContainer, TimingNode,
+};
 use crate::time::ClockValue;
 use crate::trigger::Trigger;
 use xenon_model::object_id::ObjectId;
@@ -185,6 +187,11 @@ pub struct FlatBehavior {
     pub start_ms: Option<u32>,
     pub ctn: CommonTimeNode,
     pub target: Option<ObjectId>,
+    /// [`crate::node::BehaviorNode::classification`], carried through
+    /// unchanged (see this module's own top doc comment's "residual gap"
+    /// precedent: fields are cloned verbatim, never rebuilt from
+    /// scratch).
+    pub classification: Option<EffectClassification>,
 }
 
 /// One flattened unmapped element — [`crate::node::TimingNode::Unmapped`]
@@ -380,6 +387,7 @@ fn assign_behavior(
             start_ms: t0,
             ctn: b.ctn.clone(),
             target: b.target,
+            classification: b.classification.clone(),
         }),
         end,
     )
@@ -795,5 +803,46 @@ mod tests {
         let (flat, _span) = flatten(&root);
         assert_eq!(flat.start_ms(), Some(0));
         assert_eq!(flat.id(), "n1");
+    }
+
+    /// [`crate::node::BehaviorNode::classification`] survives `flatten`
+    /// unchanged -- same "overwrite/verbatim" discipline as this module's
+    /// own pre-existing `flatten_preserves_every_ctn_field_verbatim_not_
+    /// just_some` test above, extended to the new field this round adds.
+    /// An implementation that rebuilt `FlatBehavior` without copying
+    /// `classification` (or defaulted it to `None`) would fail this.
+    #[test]
+    fn flatten_preserves_effect_classification_verbatim() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:childTnLst>\
+               <p:animEffect transition=\"in\" filter=\"wipe(right)\">\
+                 <p:cBhvr><p:cTn id=\"2\" dur=\"500\"/></p:cBhvr></p:animEffect>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let root = compile_clean(timing);
+
+        let TimingNode::Container(par) = &root else {
+            panic!("expected Container");
+        };
+        let TimingNode::Behavior(original) = &par.children[0] else {
+            panic!("expected Behavior");
+        };
+        let original_classification = original.classification.clone();
+        assert!(
+            matches!(
+                original_classification,
+                Some(crate::node::EffectClassification::Typed { .. })
+            ),
+            "sanity: this fixture really does classify Typed, not None -- \
+             a test that accidentally used an unclassifiable fixture would \
+             prove nothing: {original_classification:?}"
+        );
+
+        let (flat, _span) = flatten(&root);
+        let par = as_container(&flat);
+        let effect_node = as_behavior(&par.children[0]);
+        assert_eq!(
+            effect_node.classification, original_classification,
+            "classification must survive flatten unchanged, not reset to None"
+        );
     }
 }
