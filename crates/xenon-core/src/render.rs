@@ -33,8 +33,9 @@ use crate::image::resolve_slide_images;
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{slide_ole_object_ids, slide_path_kinds, slide_unpaintable_ids};
 use crate::text::{
-    resolve_slide_paragraph_aligns, resolve_slide_run_styles, resolve_slide_text_runs_with_chain,
-    ResolvedParagraphAlign, ResolvedRunStyle, ResolvedTextRun,
+    resolve_slide_paragraph_aligns, resolve_slide_run_styles, resolve_slide_text_insets,
+    resolve_slide_text_runs_with_chain, ResolvedParagraphAlign, ResolvedRunStyle, ResolvedTextRun,
+    TextInsets,
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
@@ -551,6 +552,16 @@ pub struct SlideSceneWithFills {
     /// deficit exactly (`justify_line`'s own doc comment has the full
     /// gap-selection and last-line-exclusion rules).
     pub paragraph_aligns: Vec<ResolvedParagraphAlign>,
+    /// `(shape id, resolved [`TextInsets`])` for every text-bearing shape
+    /// ([`crate::text::resolve_slide_text_insets`], `a:bodyPr@lIns`/`@tIns`/
+    /// `@rIns`/`@bIns`, each already defaulted to its ECMA value).
+    /// [`build_glyph_runs`] starts every line at the left inset and
+    /// measures alignment against the content box (shape width minus
+    /// left/right insets), not the raw shape box — see [`TextInsets`]'s
+    /// own doc comment for the measured left-edge error this closes. Top/
+    /// bottom insets are carried for the vertical-anchor work but not yet
+    /// consumed (a separate step from this horizontal fix).
+    pub text_insets: Vec<(ObjectId, TextInsets)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -747,6 +758,7 @@ pub fn resolve_slide_scene_with_theme(
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
     let run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
     let paragraph_aligns = resolve_slide_paragraph_aligns(&lifted.tree);
+    let text_insets = resolve_slide_text_insets(&lifted.tree);
 
     let images = resolve_slide_images(&lifted.tree, &package, part_name);
 
@@ -765,6 +777,7 @@ pub fn resolve_slide_scene_with_theme(
         images,
         run_styles,
         paragraph_aligns,
+        text_insets,
     })
 }
 
@@ -930,6 +943,7 @@ fn resolve_slide_render_inputs(
         images,
         run_styles,
         paragraph_aligns,
+        text_insets,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -962,7 +976,7 @@ fn resolve_slide_render_inputs(
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
     let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
-        build_glyph_runs(text_runs, &run_styles, &paragraph_aligns, &scene);
+        build_glyph_runs(text_runs, &run_styles, &paragraph_aligns, &text_insets, &scene);
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -1136,6 +1150,7 @@ fn build_glyph_runs(
     text_runs: Vec<ResolvedTextRun>,
     run_styles: &[ResolvedRunStyle],
     paragraph_aligns: &[ResolvedParagraphAlign],
+    text_insets: &[(ObjectId, TextInsets)],
     scene: &ResolvedScene,
 ) -> Vec<(ObjectId, GlyphRunPaint)> {
     let mut out = Vec::new();
@@ -1165,6 +1180,18 @@ fn build_glyph_runs(
             .iter()
             .find(|s| s.id == shape_id)
             .map(|s| s.local_ext.0);
+        // Apply exactly the insets resolved for this shape; a shape absent
+        // from `text_insets` gets no shift at all (zero insets), never a
+        // fabricated default. `resolve_slide_text_insets` -- the sole
+        // production producer of this slice -- already defaults every
+        // text-bearing shape to its ECMA margins, so "absent" only ever
+        // arises for a caller that deliberately opted out (the unit tests
+        // below, passing `&[]`), the same "absent = no contribution, the
+        // resolver owns the defaults" layering `run_styles` already uses.
+        let insets = text_insets
+            .iter()
+            .find(|(id, _)| *id == shape_id)
+            .map_or(TextInsets::ZERO, |&(_, i)| i);
 
         if j - i > 1 {
             let group = &text_runs[i..j];
@@ -1177,6 +1204,7 @@ fn build_glyph_runs(
                             align,
                             shape_width_emu,
                             idx == last_idx,
+                            insets,
                         );
                         let line_index = next_line_index;
                         for (id, mut glyph_run) in line_entries {
@@ -1198,7 +1226,7 @@ fn build_glyph_runs(
                         .iter()
                         .map(|run| text_run_to_glyph_run(run.clone(), run_styles))
                         .collect();
-                    apply_paragraph_alignment(&mut line_entries, align, shape_width_emu, true);
+                    apply_paragraph_alignment(&mut line_entries, align, shape_width_emu, true, insets);
                     for (id, mut glyph_run) in line_entries {
                         glyph_run.line_index = line_index;
                         out.push((id, glyph_run));
@@ -1223,6 +1251,7 @@ fn build_glyph_runs(
                             align,
                             shape_width_emu,
                             idx == last_idx,
+                            insets,
                         );
                         let line_index = next_line_index;
                         for (id, mut glyph_run) in line_entries {
@@ -1234,7 +1263,7 @@ fn build_glyph_runs(
                 }
                 None => {
                     let mut single = vec![text_run_to_glyph_run(run, run_styles)];
-                    apply_paragraph_alignment(&mut single, align, shape_width_emu, true);
+                    apply_paragraph_alignment(&mut single, align, shape_width_emu, true, insets);
                     let (id, mut glyph_run) = single.remove(0);
                     glyph_run.line_index = next_line_index;
                     next_line_index = next_line_index.saturating_add(1);
@@ -1320,23 +1349,38 @@ fn apply_paragraph_alignment(
     align: AlignKind,
     shape_width_emu: Option<i64>,
     is_last_line: bool,
+    insets: TextInsets,
 ) {
+    // Every line starts at the shape's own left text inset, whatever its
+    // alignment -- `a:bodyPr@lIns`'s whole meaning (see `TextInsets`'s own
+    // doc comment for the measured ~9.6px error this closes). Applied even
+    // when `shape_width_emu` is unknown, since a left inset needs no width
+    // to be correct; only the *centering/right* arithmetic below does.
+    for (_, g) in entries.iter_mut() {
+        g.line_start_offset_emu = insets.l;
+    }
     let Some(shape_width_emu) = shape_width_emu else {
         return;
     };
+    // Alignment measures against the *content* box (the shape's own box
+    // minus its left/right insets), not the raw shape box -- centering
+    // against the raw box would re-introduce exactly the offset the inset
+    // above just corrected, only halved.
+    let content_width_emu = shape_width_emu - insets.l - insets.r;
     let line_width_emu: i64 = entries
         .iter()
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
         .sum();
     match align {
         AlignKind::Center => {
-            let offset = round_emu(i128::from(shape_width_emu - line_width_emu), 2);
+            let offset =
+                insets.l + round_emu(i128::from(content_width_emu - line_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
         }
         AlignKind::Right => {
-            let offset = shape_width_emu - line_width_emu;
+            let offset = insets.l + content_width_emu - line_width_emu;
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
@@ -2661,7 +2705,7 @@ mod build_glyph_runs_wrapping_tests {
         let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
         let full_width_emu = total_advance(&run.glyphs_emu);
         let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
-        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &[], &scene);
         assert_eq!(
             glyph_runs.len(),
             1,
@@ -2701,7 +2745,7 @@ mod build_glyph_runs_wrapping_tests {
         );
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -2794,7 +2838,7 @@ mod build_glyph_runs_wrapping_tests {
             typeface: None,
             family: FontFamily::Carlito,
         }];
-        let glyph_runs = build_glyph_runs(vec![run], &run_styles, &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run], &run_styles, &[], &[], &scene);
 
         assert!(
             glyph_runs.len() > 1,
@@ -2822,7 +2866,7 @@ mod build_glyph_runs_wrapping_tests {
         let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run1.glyphs_emu);
         let scene = scene_with_shape_width(shape_id, combined_width_emu + 1_000_000);
 
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -2853,7 +2897,7 @@ mod build_glyph_runs_wrapping_tests {
         let narrow_width_emu = combined_width_emu / 8;
 
         let scene = scene_with_shape_width(shape_id, narrow_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -2883,7 +2927,7 @@ mod build_glyph_runs_wrapping_tests {
             shapes: vec![],
             notes: vec![],
         };
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &empty_scene);
+        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &empty_scene);
         assert_eq!(
             glyph_runs.len(),
             2,
@@ -2942,7 +2986,7 @@ mod build_glyph_runs_wrapping_tests {
         let shape_width_emu = word_bold_emu + space_regular_emu + 1000;
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -3027,7 +3071,7 @@ mod build_glyph_runs_wrapping_tests {
         let shape_width_emu = first_word_emu + 10;
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -3088,7 +3132,7 @@ mod build_glyph_runs_wrapping_tests {
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
         let glyph_runs =
-            build_glyph_runs(vec![wrapping_run, following_run.clone()], &[], &[], &scene);
+            build_glyph_runs(vec![wrapping_run, following_run.clone()], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -3128,7 +3172,7 @@ mod build_glyph_runs_wrapping_tests {
             shapes: vec![],
             notes: vec![],
         };
-        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &empty_scene);
+        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &[], &empty_scene);
         assert_eq!(
             glyph_runs.len(),
             1,
@@ -3152,7 +3196,7 @@ mod build_glyph_runs_wrapping_tests {
             paragraph_index: 0,
             align: AlignKind::Center,
         }];
-        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &scene);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
         assert_eq!(
             glyph_runs[0].1.line_start_offset_emu,
@@ -3173,7 +3217,7 @@ mod build_glyph_runs_wrapping_tests {
             paragraph_index: 0,
             align: AlignKind::Right,
         }];
-        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &scene);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
         assert_eq!(
             glyph_runs[0].1.line_start_offset_emu,
@@ -3196,13 +3240,13 @@ mod build_glyph_runs_wrapping_tests {
             paragraph_index: 0,
             align: AlignKind::Left,
         }];
-        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &scene);
+        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &scene);
         assert_eq!(glyph_runs[0].1.line_start_offset_emu, 0);
 
         // No entry at all for this (shape_id, paragraph_index) -- must
         // degrade to the identical Left behavior, not panic or fabricate a
         // shift.
-        let glyph_runs_no_entry = build_glyph_runs(vec![run], &[], &[], &scene);
+        let glyph_runs_no_entry = build_glyph_runs(vec![run], &[], &[], &[], &scene);
         assert_eq!(glyph_runs_no_entry[0].1.line_start_offset_emu, 0);
     }
 
@@ -3232,7 +3276,7 @@ mod build_glyph_runs_wrapping_tests {
             paragraph_index: 0,
             align: AlignKind::Center,
         }];
-        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &scene);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
 
         let line0_width_emu = total_advance(&glyph_runs[0].1.glyphs);
@@ -3271,7 +3315,7 @@ mod build_glyph_runs_wrapping_tests {
             paragraph_index: 0,
             align: AlignKind::Right,
         }];
-        let glyph_runs = build_glyph_runs(vec![run0, run1], &[], &aligns, &scene);
+        let glyph_runs = build_glyph_runs(vec![run0, run1], &[], &aligns, &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
         let expected_offset = shape_width_emu - combined_width_emu;
         assert_eq!(
@@ -3299,7 +3343,7 @@ mod build_glyph_runs_wrapping_tests {
             paragraph_index: 0,
             align: AlignKind::Center,
         }];
-        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &empty_scene);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &empty_scene);
         assert_eq!(
             glyph_runs.len(),
             1,
@@ -3331,7 +3375,7 @@ mod build_glyph_runs_wrapping_tests {
             paragraph_index: 0,
             align: AlignKind::Center,
         }];
-        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &scene);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &scene);
         let offset = glyph_runs
             .iter()
             .find(|(id, _)| *id == shape_id)
@@ -3362,7 +3406,7 @@ mod build_glyph_runs_wrapping_tests {
             paragraph_index: 0,
             align: AlignKind::Justify,
         }];
-        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &scene);
+        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
         assert_eq!(
             glyph_runs[0].1.glyphs, run.glyphs_emu,
@@ -3404,7 +3448,7 @@ mod build_glyph_runs_wrapping_tests {
             paragraph_index: 0,
             align: AlignKind::Justify,
         }];
-        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &scene);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &scene);
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines");
 
         let line0_width_emu = total_advance(&glyph_runs[0].1.glyphs);
@@ -3464,7 +3508,7 @@ mod build_glyph_runs_wrapping_tests {
         );
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -3528,7 +3572,7 @@ mod build_glyph_runs_wrapping_tests {
         assert!(full_width_emu > shape_width_emu, "sanity");
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &scene);
 
         // An all-level-0 line must stay exactly ONE entry (the fast path
         // `visual_line_token_runs` takes for a single-range line), not

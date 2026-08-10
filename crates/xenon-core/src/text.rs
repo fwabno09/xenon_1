@@ -531,6 +531,105 @@ fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<Reso
         .collect()
 }
 
+/// ECMA-376's own `a:bodyPr` inset defaults, in EMU — applied whenever a
+/// shape authors no explicit `@lIns`/`@tIns`/`@rIns`/`@bIns`. 91440 EMU =
+/// 0.1 inch (left/right), 45720 EMU = 0.05 inch (top/bottom).
+pub const DEFAULT_INSET_L_EMU: i64 = 91_440;
+/// See [`DEFAULT_INSET_L_EMU`].
+pub const DEFAULT_INSET_T_EMU: i64 = 45_720;
+/// See [`DEFAULT_INSET_L_EMU`].
+pub const DEFAULT_INSET_R_EMU: i64 = 91_440;
+/// See [`DEFAULT_INSET_L_EMU`].
+pub const DEFAULT_INSET_B_EMU: i64 = 45_720;
+
+/// One shape's own resolved text-body insets (`a:bodyPr@lIns`/`@tIns`/
+/// `@rIns`/`@bIns`), each already defaulted — the margin between a shape's
+/// own geometric box and the box its text actually lays out in.
+///
+/// **A real, measured gap this closes**: `xenon_model::tree::BodyPr` has
+/// carried these four fields since the P0 lift, but nothing ever read
+/// them, so text painted from the shape's own raw corner. Compared against
+/// a real PowerPoint PNG export of the same deck, that put every line
+/// ~9.6px too far left at scale 1.0 — exactly [`DEFAULT_INSET_L_EMU`]
+/// (91440 EMU / 9525 EMU-per-px), the single largest contributor to the
+/// residual pixel difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextInsets {
+    /// Left inset in EMU (`@lIns`, default [`DEFAULT_INSET_L_EMU`]).
+    pub l: i64,
+    /// Top inset in EMU (`@tIns`, default [`DEFAULT_INSET_T_EMU`]).
+    pub t: i64,
+    /// Right inset in EMU (`@rIns`, default [`DEFAULT_INSET_R_EMU`]).
+    pub r: i64,
+    /// Bottom inset in EMU (`@bIns`, default [`DEFAULT_INSET_B_EMU`]).
+    pub b: i64,
+}
+
+impl Default for TextInsets {
+    fn default() -> Self {
+        Self {
+            l: DEFAULT_INSET_L_EMU,
+            t: DEFAULT_INSET_T_EMU,
+            r: DEFAULT_INSET_R_EMU,
+            b: DEFAULT_INSET_B_EMU,
+        }
+    }
+}
+
+impl TextInsets {
+    /// All-zero insets — text laid out flush against the shape's own box.
+    /// Not a valid *resolved* value (a real shape with no authored insets
+    /// defaults to [`Self::default`]'s ECMA margins, not zero); used only
+    /// by [`crate::render::build_glyph_runs`] as the "this shape was not
+    /// in the resolved-insets slice at all" contribution, so a caller that
+    /// passes no insets gets no shift rather than a fabricated margin.
+    pub const ZERO: Self = Self {
+        l: 0,
+        t: 0,
+        r: 0,
+        b: 0,
+    };
+}
+
+/// `(shape id, resolved [`TextInsets`])` for every text-bearing shape on
+/// `tree` — same traversal, group descent, and `Picture`/`GraphicFrame`
+/// skipping as [`resolve_slide_run_styles`]. A shape with a `p:txBody` but
+/// no `a:bodyPr` at all, or one whose `a:bodyPr` omits a given attribute,
+/// resolves that side to its ECMA default rather than zero (absent means
+/// "the standard margin", never "no margin").
+///
+/// Direct `a:bodyPr` attributes only — not resolved through the
+/// placeholder/layout/master chain, the same narrow-first-slice posture
+/// every other resolver in this module documents about itself.
+#[must_use]
+pub fn resolve_slide_text_insets(tree: &ShapeTree) -> Vec<(ObjectId, TextInsets)> {
+    let mut out = Vec::new();
+    collect_text_insets(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_text_insets(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, TextInsets)>) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                let Some(body) = s.body.as_ref() else {
+                    continue;
+                };
+                let d = TextInsets::default();
+                let insets = body.body_pr.as_ref().map_or(d, |bp| TextInsets {
+                    l: bp.inset_l.unwrap_or(d.l),
+                    t: bp.inset_t.unwrap_or(d.t),
+                    r: bp.inset_r.unwrap_or(d.r),
+                    b: bp.inset_b.unwrap_or(d.b),
+                });
+                out.push((s.id, insets));
+            }
+            ShapeNode::Group(g) => collect_text_insets(&g.children, out),
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
 /// One paragraph's own resolved `a:pPr@algn` (SPEC-01 §16 `a:pPr` table,
 /// `xenon_model::tree::AlignKind`) — **paragraph** scope, unlike
 /// [`ResolvedRunStyle`]/[`ResolvedTextRun`], which are per-run: alignment
