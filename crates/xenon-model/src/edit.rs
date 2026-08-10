@@ -462,6 +462,7 @@ use xenon_opc::container::{
 use xenon_opc::writer::{compress_member, write_zip, RawMember, WriteError};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree, XmlError};
+use xenon_xml::text::escape_text;
 
 use crate::content_types;
 use crate::emit::{
@@ -663,6 +664,15 @@ pub enum EditError {
         paragraph_index: u32,
         run_index: u32,
     },
+    /// [`set_document_author_and_reserialize`]'s own `author` argument
+    /// contained an XML 1.0 illegal character -- the package-level
+    /// counterpart of [`EditError::InvalidRunText`] (identical `Char`
+    /// production reasoning; see that variant's own doc comment for the
+    /// full citation, unrepeated here). Carries no field: unlike a run
+    /// edit, there is no `(shape_id, paragraph_index, run_index)` triple
+    /// to identify — a document-level property has exactly one location,
+    /// already named by this primitive's own function name.
+    InvalidAuthorText,
     /// [`NewShapeSpec::ext`] passed to [`add_shape_and_reserialize`] had
     /// `cx < 0 || cy < 0` — the create-path counterpart of
     /// [`EditError::InvalidExtent`] (identical ECMA `a:ext`/
@@ -1384,6 +1394,11 @@ impl core::fmt::Display for EditError {
                  illegal XML C0 control character (only tab/LF/CR are legal among \
                  U+0000..U+001F)",
                 shape_id.to_hex()
+            ),
+            EditError::InvalidAuthorText => write!(
+                f,
+                "set_document_author: author contains an illegal XML C0 control character \
+                 (only tab/LF/CR are legal among U+0000..U+001F)"
             ),
             EditError::InvalidShapeExtent { cx, cy } => write!(
                 f,
@@ -6623,6 +6638,227 @@ fn reassemble_with_edited_parts(
         }
     }
     Ok(write_zip(&members)?)
+}
+
+// --------------------------------------------------- document-properties path
+
+/// OPC's own fixed relationship-type URI for a package's core-properties
+/// part (`docProps/core.xml`) -- ECMA-376 Part 2's own registered URI, a
+/// well-known OPC constant, the identical "cited as a general spec fact,
+/// not derived from this repo's own `specs/*.tex` files" honesty posture
+/// [`EditError::InvalidRunText`]'s own doc comment already takes for its
+/// XML 1.0 `Char` production citation.
+const CORE_PROPERTIES_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+
+/// `docProps/core.xml`'s own part name -- canonical and fixed (every real
+/// writer this engine has ever inventoried uses exactly this path; unlike
+/// `ppt/slides/slideN.xml` there is no numbering scheme, since a package
+/// has at most one core-properties part).
+const CORE_PROPERTIES_PART: &str = "/docProps/core.xml";
+
+/// A fresh, empty `docProps/core.xml` template -- every namespace
+/// declaration a real PowerPoint-authored core-properties part carries
+/// (ECMA-376 Part 1 15.2.12.1's own schema), no child properties yet.
+/// [`set_document_author_and_reserialize`]'s own "package has no
+/// core-properties part yet" branch splices exactly one child
+/// (`dc:creator`) into this template -- the identical "synthesize an
+/// empty template, then splice into it" posture [`EMPTY_RELS_XML`]'s own
+/// doc comment already establishes for a part with no `.rels` file yet.
+const EMPTY_CORE_PROPERTIES_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>"#;
+
+/// **Document-author WRITE primitive** -- sets `docProps/core.xml`'s own
+/// `dc:creator` element (ECMA-376 Part 1 15.2.12.1's own Dublin Core
+/// `dc:creator` row: "an entity primarily responsible for making the
+/// content of the resource" -- the field every real authoring tool's own
+/// File > Properties > Author UI reads and writes). The first WRITE
+/// primitive in this module to touch a genuinely PACKAGE-level (not
+/// part-, not shape-level) property, and the first that may need to
+/// create the core-properties part itself from nothing: most real-world
+/// fixtures this engine's own corpus has actually inventoried carry no
+/// `docProps/core.xml` at all (confirmed directly -- neither
+/// `corpus/00_smoke/one-title.pptx` nor `corpus/00_smoke/minimal.pptx`
+/// has one), so "the part doesn't exist yet" is the COMMON case this
+/// primitive must handle cleanly, not a rare edge case.
+///
+/// Three real cases, all exercised by this slice's own tests:
+///
+/// 1. **No `docProps/core.xml` part at all.** [`EMPTY_CORE_PROPERTIES_XML`]
+///    is used as the base; [`CORE_PROPERTIES_RELATIONSHIP_TYPE`] is
+///    spliced into the PACKAGE ROOT's own `/_rels/.rels` (never a
+///    part-scoped `.rels` -- core properties are related from the
+///    package itself, ECMA-376 Part 2's own package-relationships model,
+///    [`rels::PACKAGE_SOURCE`]); `[Content_Types].xml` gains a fresh
+///    `Override` row ([`content_types::append_override`] -- an
+///    `Override`, not a `Default`, the same "a generic `Default
+///    Extension=xml` row is not enough on its own, a real writer always
+///    emits a specific Override too" posture confirmed on every other
+///    XML-part-creating primitive in this module).
+/// 2. **The part already exists, but carries no `dc:creator` element
+///    yet.** [`append_last_child`] splices a fresh `<dc:creator>` in as
+///    the part's own new last child -- no `[Content_Types].xml`/`.rels`
+///    edit needed (both already correctly reference the already-existing
+///    part).
+/// 3. **The part already exists AND already carries a `dc:creator`
+///    element** (an author set by a real prior authoring tool, or by an
+///    earlier call to this same primitive). The EXISTING element's own
+///    inner text span is located and byte-range-replaced with the new,
+///    escaped author text ([`replace_element_text`]) -- a genuine
+///    OVERWRITE of an already-populated value, not merely filling an
+///    absent one (this project's own standing test-coverage discipline:
+///    an authored-but-absent case and an authored-and-present case are
+///    two distinct bug classes, proven separately here). The element's
+///    self-closing form (`<dc:creator/>`, a real, legal "creator element
+///    present but empty" authoring state) is handled too, rewritten to
+///    the open/text/close form rather than left self-closing with no
+///    interior span to hold text at all.
+///
+/// Matching `dc:creator` is by LOCAL NAME only ([`find_child_by_local_name`]
+/// -- the identical "one well-known infrastructure element, unambiguous
+/// in practice" posture already established for `p:sldIdLst`), not a true
+/// namespace-URI resolution: `docProps/core.xml` has no lifted/typed
+/// model in this crate (the same posture [`append_last_child`]'s own doc
+/// comment already states for `p:sldIdLst`), so there is no
+/// `xenon_model::lift`-style `NsIndex` to resolve through here either.
+///
+/// # Errors
+///
+/// [`EditError::InvalidAuthorText`] when `author` contains an XML 1.0
+/// illegal character (identical `Char`-production check
+/// [`EditError::InvalidRunText`]'s own doc comment already cites in
+/// full), checked before `pptx_bytes` is even opened.
+/// [`EditError::PartNotFound`] if `pptx_bytes` is itself missing
+/// `[Content_Types].xml` or `/_rels/.rels` (a malformed-beyond-repair
+/// package this primitive's own read-inventory step would already have
+/// rejected in practice; kept as a real, reachable-in-principle error
+/// rather than an `unwrap`, REL-REQ-5).
+pub fn set_document_author_and_reserialize(
+    pptx_bytes: &[u8],
+    author: impl Into<String>,
+) -> Result<Vec<u8>, EditError> {
+    let author = author.into();
+    if contains_illegal_xml_char(&author) {
+        return Err(EditError::InvalidAuthorText);
+    }
+    let escaped = escape_text(&author);
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+
+    let existing_core = find_part_entry(&inventory, CORE_PROPERTIES_PART);
+    let is_new_part = existing_core.is_none();
+
+    let base_core_bytes: Vec<u8> = match existing_core {
+        Some(entry) => read_member_bytes(pptx_bytes, entry, &opc_limits)?.bytes,
+        None => EMPTY_CORE_PROPERTIES_XML.to_vec(),
+    };
+    let core_tree = RawTree::parse(&base_core_bytes, &xml_limits)?;
+    let root = core_tree.root_index();
+
+    let new_core_bytes = match find_child_by_local_name(&core_tree, root, b"creator") {
+        Some(creator_node) => {
+            replace_element_text(&core_tree, creator_node, &escaped, b"dc:creator")
+        }
+        None => {
+            let elem = format!("<dc:creator>{escaped}</dc:creator>");
+            append_last_child(&core_tree, root, elem.as_bytes())
+        }
+    };
+
+    let mut edits: Vec<(&str, &[u8])> = vec![(CORE_PROPERTIES_PART, new_core_bytes.as_slice())];
+
+    let new_ct_bytes;
+    let new_root_rels_bytes;
+    if is_new_part {
+        let ct_entry = find_part_entry(&inventory, "/[Content_Types].xml").ok_or_else(|| {
+            EditError::PartNotFound {
+                name: "/[Content_Types].xml".to_string(),
+            }
+        })?;
+        let ct_member = read_member_bytes(pptx_bytes, ct_entry, &opc_limits)?;
+        let ct_tree = RawTree::parse(&ct_member.bytes, &xml_limits)?;
+        new_ct_bytes = content_types::append_override(
+            &ct_tree,
+            CORE_PROPERTIES_PART,
+            "application/vnd.openxmlformats-package.core-properties+xml",
+        );
+        edits.push(("/[Content_Types].xml", new_ct_bytes.as_slice()));
+
+        let root_rels_entry =
+            find_part_entry(&inventory, "/_rels/.rels").ok_or_else(|| EditError::PartNotFound {
+                name: "/_rels/.rels".to_string(),
+            })?;
+        let root_rels_member = read_member_bytes(pptx_bytes, root_rels_entry, &opc_limits)?;
+        let root_rels_tree = RawTree::parse(&root_rels_member.bytes, &xml_limits)?;
+        let mut rels_diags = Vec::new();
+        let rels_rows =
+            rels::parse_rels_tree(&root_rels_tree, rels::PACKAGE_SOURCE, &mut rels_diags);
+        let fresh_rid = mint_fresh_relationship_id(&rels_rows);
+        new_root_rels_bytes = rels::append_relationship(
+            &root_rels_tree,
+            &fresh_rid,
+            CORE_PROPERTIES_RELATIONSHIP_TYPE,
+            "docProps/core.xml",
+        );
+        edits.push(("/_rels/.rels", new_root_rels_bytes.as_slice()));
+    }
+
+    reassemble_with_edited_parts(pptx_bytes, &inventory, &opc_limits, &edits)
+}
+
+/// Byte-range-replace the inner text of `elem_node` (found via
+/// [`find_child_by_local_name`]) with `new_text` -- [`append_last_child`]'s
+/// own sibling for the "element already exists" case, independently
+/// implemented rather than a further stage of that function, since
+/// replacing an interior span and appending a brand-new final child are
+/// genuinely different splice shapes. Handles both authored forms: a
+/// self-closing `<name/>` (rewritten to the open/text/close form, since a
+/// self-closing element has no interior span to hold text at all -- same
+/// splice technique [`append_last_child`]'s own `empty_form` branch
+/// already uses, independently duplicated here for the same "small
+/// fixed helper, independently duplicated per shape" posture this file's
+/// own `local_name` already takes three times over) and an already-open
+/// `<name>…</name>` (the span strictly between `start_tag.end` and
+/// `end_tag.start` is replaced, whatever it previously held -- prior
+/// text, a prior escaped entity, or nothing at all).
+fn replace_element_text(tree: &RawTree, elem_node: usize, new_text: &str, tag: &[u8]) -> Vec<u8> {
+    let src = tree.src();
+    let RawKind::Element {
+        start_tag,
+        end_tag,
+        empty_form,
+        ..
+    } = &tree.node(elem_node).kind
+    else {
+        // Unreachable on any node index this function is ever handed (its
+        // one caller always passes a node index resolved by
+        // find_child_by_local_name, which only ever returns element
+        // indices) -- total rather than panicking (REL-REQ-5), the same
+        // posture append_last_child's own identical guard already takes.
+        return src.to_vec();
+    };
+    if *empty_form {
+        let tag_bytes = tree.bytes(*start_tag);
+        let close_at = start_tag.start + tag_bytes.len().saturating_sub(2);
+        let mut out = Vec::with_capacity(src.len() + new_text.len() + tag.len() * 2 + 5);
+        out.extend_from_slice(&src[..close_at]);
+        out.push(b'>');
+        out.extend_from_slice(new_text.as_bytes());
+        out.extend_from_slice(b"</");
+        out.extend_from_slice(tag);
+        out.push(b'>');
+        out.extend_from_slice(&src[start_tag.start + tag_bytes.len()..]);
+        out
+    } else {
+        let end = end_tag.unwrap_or(*start_tag);
+        let mut out = Vec::with_capacity(src.len() + new_text.len());
+        out.extend_from_slice(&src[..start_tag.end]);
+        out.extend_from_slice(new_text.as_bytes());
+        out.extend_from_slice(&src[end.start..]);
+        out
+    }
 }
 
 /// **Hyperlink WRITE primitive** -- sets, replaces, or removes a run's own
