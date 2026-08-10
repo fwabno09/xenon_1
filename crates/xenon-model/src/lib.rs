@@ -44,4 +44,11 @@ pub mod loss;
 pub mod object_id;
 pub mod package;
 pub mod rels;
+/// SPEC-03 §5's "ChangeSet from the model choke point": the first place in
+/// this workspace where a real mutation actually constructs an
+/// `xenon_opc::changeset::ChangeSet` instead of a test hand-building one.
+/// Three of `edit`'s thirty-six write primitives are wired; see the
+/// module's own doc comment for the exact table of what records and what
+/// deliberately does not.
+pub mod session;
 pub mod tree;

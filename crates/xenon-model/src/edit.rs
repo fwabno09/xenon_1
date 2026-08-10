@@ -5258,7 +5258,14 @@ pub fn set_shape_shadow_and_reserialize(
 /// `xenon_model::package`'s own private `rels_owner` goes the opposite way
 /// (rels-part name -> owner) and is not `pub(crate)` besides -- confirmed
 /// by reading it before writing this, not assumed reusable.
-fn rels_part_name(part_name: &str) -> String {
+///
+/// `pub(crate)` (was module-private) so [`crate::session::EditSession`]'s
+/// own `add_slide` recording can name the new slide's `.rels` part and
+/// `presentation.xml`'s own `.rels` part with the identical spelling this
+/// module's write primitives use -- two independent copies of the same
+/// convention is exactly how a `ChangeSet` record ends up naming a part
+/// that does not exist under that name.
+pub(crate) fn rels_part_name(part_name: &str) -> String {
     match part_name.rsplit_once('/') {
         Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
         None => format!("_rels/{part_name}.rels"),
