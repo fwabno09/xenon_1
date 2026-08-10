@@ -40,8 +40,16 @@
 # (g)'s `#![forbid(unsafe_code)]` presence check is not its own CI step here:
 # the root Cargo.toml's `[workspace.lints.rust] unsafe_code = "forbid"`
 # already makes `cargo build`/`cargo clippy` above fail on any `unsafe` block
-# workspace-wide, which is a stronger, always-on version of a presence grep —
-# recorded here so this comment keeps matching what actually runs, not an
+# in every crate that inherits it, which is a stronger, always-on version of a
+# presence grep. There is now exactly ONE crate that does not inherit it:
+# crates/xenon-ffi, which SPEC-07 sec "C FFI" names as "the workspace's only
+# `unsafe`" and which cannot host an `extern "C"` ABI otherwise (`forbid` is
+# the one level no in-source `#[allow]` can relax). Its manifest restates the
+# same lint table with `unsafe_code = "allow"`, and its src/lib.rs
+# immediately re-applies `#![deny(unsafe_code)]` with a single
+# `#[allow(unsafe_code)]` on `mod abi` — so `unsafe` anywhere else in that
+# crate still fails this pipeline, and the opt-out is one greppable line.
+# Recorded here so this comment keeps matching what actually runs, not an
 # aspirational list (SPEC-21 DEV-REQ-2's own "documentation expectations").
 #
 # STATUS: UNVERIFIED on GitHub itself — no CI runner on the dev machine; this
