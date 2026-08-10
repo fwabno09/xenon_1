@@ -811,8 +811,13 @@ mod tests {
         );
     }
 
-    /// App L C.2's "leaves engine state unchanged": the engine is still
-    /// fully usable, and answers identically, after a `serialize` call.
+    /// App L C.2's "leaves engine state unchanged", checked with reads
+    /// *interleaved* between two `serialize` calls rather than back to
+    /// back: a serialize must not disturb the read surface, and a read
+    /// must not disturb the next serialize. The closing assertion is the
+    /// load-bearing one — an implementation that consumed or rebased its
+    /// retained baseline during the first call cannot still produce the
+    /// original bytes after an intervening `model_view`.
     #[test]
     fn serialize_leaves_the_engine_usable_and_answering_identically() {
         let original = smoke_fixture_bytes("three-slides");
@@ -821,8 +826,9 @@ mod tests {
         let meta_before = engine
             .model_view(r#"{"kind":"meta"}"#)
             .expect("meta before serialize");
+        assert_eq!(count_before, 3, "fixture sanity: three-slides has 3 slides");
 
-        let (_bytes, _loss) = engine.serialize().expect("serialize must succeed");
+        let (_bytes, _loss) = engine.serialize().expect("first serialize must succeed");
 
         assert_eq!(engine.slide_count(), count_before);
         assert_eq!(
@@ -831,6 +837,10 @@ mod tests {
                 .expect("meta after serialize"),
             meta_before
         );
-        assert_eq!(count_before, 3, "fixture sanity: three-slides has 3 slides");
+
+        let (again, _loss) = engine
+            .serialize()
+            .expect("serialize must still work after intervening reads");
+        assert_byte_identical("three-slides: serialize after reads", &again, &original);
     }
 }
