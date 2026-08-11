@@ -74,6 +74,29 @@
 //! ceiling is likewise not enforced here yet, with no real ingestion
 //! caller to enforce it in front of.
 //!
+//! **Preventative hardening for Appendix H's A15 ("fontset poisoning via
+//! embedded font shadowing a bundled family name")**: [`FontCandidate`]
+//! and [`FontSetEntry`] carry an `owner: Option<ObjectId>` scope key, and
+//! [`FontSet::resolve`] takes a matching `requesting_owner: Option<ObjectId>`
+//! parameter. An embedded candidate with `Some(owner)` may only shadow
+//! bundled/host resolution for calls made on behalf of that same owner —
+//! a resolution call from a *different* owner (or no owner) skips that
+//! face and falls through to the next precedence tier, exactly as
+//! Appendix H's own claimed mitigation text describes ("embedded faces
+//! never shadow bundled resolution for other shapes; per-run provenance
+//! keeps scopes separate"), which previously existed only as a registry
+//! claim with no corresponding code (Gaps.md §7, "Second new finding").
+//! `owner: None` (bundled/host candidates always, and any embedded
+//! candidate a caller does not scope) is treated as unscoped — it
+//! matches every resolution call, preserving this module's pre-existing
+//! test behavior unchanged. This closes the *scoping mechanism* only:
+//! since no real `p:embeddedFont` ingestion call site exists yet (see
+//! above), nothing today ever constructs a real scoped embedded
+//! candidate outside this module's own tests, so the mechanism is proven
+//! with a synthetic two-shape scenario, not a real `.pptx`. Wiring a real
+//! per-shape or per-part owner identity through an actual ingestion call
+//! site remains future work, explicitly out of this slice's scope.
+//!
 //! [`FontSet::resolve`] implements three of LR-REQ-28's six resolution
 //! steps (exact family match; fontmap substitution via the existing
 //! [`family_for_typeface`]; last-resort fallback) reusing LR-REQ-27's
@@ -564,6 +587,12 @@ pub fn host_face(typeface: &str, bold: bool, italic: bool) -> Option<&'static [u
 use std::borrow::Cow;
 
 use sha2::{Digest, Sha256};
+// A15 scoping key (Gaps.md §7): the same per-shape/per-run identity type
+// `xenon_core::text`/`xenon_core::render` already use elsewhere in this
+// crate, reused here rather than inventing a parallel identity type --
+// see `FontCandidate::owner`/`FontSetEntry::owner`/`FontSet::resolve`'s
+// `requesting_owner` parameter.
+use xenon_model::object_id::ObjectId;
 
 /// `OS/2.fsType` bit: restricted embedding — never loaded, per LR-REQ-25/
 /// LR-REQ-30 and SPEC-16's fsType rights matrix.
@@ -689,6 +718,22 @@ pub struct FontCandidate {
     /// cleared OFL faces are not subject to an embedding-rights check —
     /// there is no third-party embedding permission to check).
     pub fs_type: Option<u16>,
+    /// A15 scoping key (Appendix H `A15`, Gaps.md §7): the identity of
+    /// the shape or part this candidate is confined to when resolving,
+    /// or `None` when unscoped. Only meaningful for
+    /// [`Embedded`](FontSource::Embedded) candidates — an embedded face
+    /// with `Some(id)` may shadow bundled/host resolution only for
+    /// [`FontSet::resolve`] calls whose own `requesting_owner` equals
+    /// `id`; a call from any other owner (or no owner) skips this face
+    /// for the exact-family/fontmap-substitution steps and falls through
+    /// to the next precedence tier instead, so one shape's own embedded
+    /// font can never silently shadow another shape's resolution of the
+    /// same family name. `None` (the only value engine-bundled/host
+    /// candidates ever carry, via [`engine_bundled_candidates`] and this
+    /// module's own precedence tests) is unscoped — it matches every
+    /// resolution call, which is also the correct default for an
+    /// embedded candidate whose caller does not track ownership at all.
+    pub owner: Option<ObjectId>,
 }
 
 impl FontCandidate {
@@ -706,12 +751,16 @@ impl FontCandidate {
     /// tables, for bold/italic classification) — only the *rights* bits
     /// are read from the bytes themselves, matching FONT-A1 step 2's own
     /// scope exactly, not a general metadata-from-bytes constructor.
+    /// `owner` is this candidate's A15 scoping key (see
+    /// [`FontCandidate::owner`]) — pass `None` for a caller that does not
+    /// (yet) track which shape or part an embedded font belongs to.
     #[must_use]
     pub fn embedded_with_parsed_fs_type(
         family: String,
         bold: bool,
         italic: bool,
         bytes: Cow<'static, [u8]>,
+        owner: Option<ObjectId>,
     ) -> Self {
         let fs_type = read_fs_type_from_font_bytes(&bytes);
         Self {
@@ -721,6 +770,7 @@ impl FontCandidate {
             bytes,
             source: FontSource::Embedded,
             fs_type,
+            owner,
         }
     }
 }
@@ -772,6 +822,10 @@ pub struct FontSetEntry {
     pub bitmap_only: bool,
     /// [`FsTypeDecision::no_subsetting`] for this face.
     pub no_subsetting: bool,
+    /// Carried unchanged from [`FontCandidate::owner`] (A15 scoping key,
+    /// Gaps.md §7) — see that field's own doc comment and
+    /// [`FontSet::resolve`]'s `requesting_owner` parameter.
+    pub owner: Option<ObjectId>,
 }
 
 /// Which of LR-REQ-28's six resolution steps produced a
@@ -825,6 +879,10 @@ fn engine_bundled_candidates() -> Vec<FontCandidate> {
                 bytes: Cow::Borrowed(resolve_face(family, bold, italic)),
                 source: FontSource::EngineBundled,
                 fs_type: None,
+                // Engine-bundled faces are never A15-scoped -- they are
+                // always globally resolvable, by design (see
+                // `FontCandidate::owner`).
+                owner: None,
             });
         }
     }
@@ -935,6 +993,7 @@ impl FontSet {
                 sha256,
                 bitmap_only: decision.bitmap_only,
                 no_subsetting: decision.no_subsetting,
+                owner: candidate.owner,
             });
         }
 
@@ -960,14 +1019,35 @@ impl FontSet {
     /// [`family_for_typeface`]; (6) last-resort (Carlito Regular).
     /// Returns `None` only when the FontSet has no activated faces at
     /// all.
+    ///
+    /// `requesting_owner` is the A15 scoping key (Appendix H `A15`,
+    /// Gaps.md §7 — "fontset poisoning via embedded font shadowing a
+    /// bundled family name") identifying which shape or part is making
+    /// this resolution call. A face whose own [`FontSetEntry::owner`] is
+    /// `Some(id)` participates in the family-name-matching steps (1 and
+    /// 3, and the Carlito-specific search in step 6) only when
+    /// `requesting_owner == Some(id)`; for any other caller it is
+    /// skipped as if absent, falling through to the next precedence
+    /// tier — an embedded face from one shape can never shadow another
+    /// shape's resolution of the same family name. A face whose `owner`
+    /// is `None` (every engine-bundled/host face, and any embedded face
+    /// a caller does not scope) always participates, regardless of
+    /// `requesting_owner` — pass `None` here for a caller with no owner
+    /// identity of its own (e.g. every existing call site, since no real
+    /// `p:embeddedFont`-ingestion caller exists yet).
     #[must_use]
     pub fn resolve(
         &self,
         requested_family: &str,
         bold: bool,
         italic: bool,
+        requesting_owner: Option<ObjectId>,
     ) -> Option<FontResolution> {
         let trimmed = requested_family.trim_ascii();
+        // A15 scope check (see this function's own doc comment): an
+        // owned face only participates for its own owner's calls; an
+        // unowned face always participates.
+        let in_scope = |f: &FontSetEntry| f.owner.is_none() || f.owner == requesting_owner;
 
         // Step 1: exact family match. `.find()` over `self.faces` in its
         // own precedence order gives first-match-wins semantics
@@ -975,7 +1055,10 @@ impl FontSet {
         // same-named engine-bundled face that merely appears later in
         // `faces`.
         if let Some(index) = self.faces.iter().position(|f| {
-            f.family.eq_ignore_ascii_case(trimmed) && f.bold == bold && f.italic == italic
+            in_scope(f)
+                && f.family.eq_ignore_ascii_case(trimmed)
+                && f.bold == bold
+                && f.italic == italic
         }) {
             return Some(FontResolution {
                 face_index: index,
@@ -992,7 +1075,10 @@ impl FontSet {
             FontFamily::Caladea => "Caladea",
         };
         if let Some(index) = self.faces.iter().position(|f| {
-            f.family.eq_ignore_ascii_case(mapped_family) && f.bold == bold && f.italic == italic
+            in_scope(f)
+                && f.family.eq_ignore_ascii_case(mapped_family)
+                && f.bold == bold
+                && f.italic == italic
         }) {
             return Some(FontResolution {
                 face_index: index,
@@ -1001,14 +1087,16 @@ impl FontSet {
         }
 
         // Step 6: last resort -- Carlito Regular, always present in the
-        // bundled set built by `Self::build`. Falls further back to
-        // whatever the first activated face is, for a hand-built
-        // `FontSet` (e.g. in tests) that omits Carlito entirely.
-        if let Some(index) = self
-            .faces
-            .iter()
-            .position(|f| f.family.eq_ignore_ascii_case("Carlito") && !f.bold && !f.italic)
-        {
+        // bundled set built by `Self::build`. The scope check here
+        // closes the same A15 gap for the last-resort tier: an embedded
+        // face impersonating "Carlito" for a *different* owner must not
+        // hijack every other shape's unmapped-typeface fallback either.
+        // Falls further back to whatever the first activated face is,
+        // for a hand-built `FontSet` (e.g. in tests) that omits an
+        // in-scope Carlito entirely.
+        if let Some(index) = self.faces.iter().position(|f| {
+            in_scope(f) && f.family.eq_ignore_ascii_case("Carlito") && !f.bold && !f.italic
+        }) {
             return Some(FontResolution {
                 face_index: index,
                 step: FontResolutionStep::LastResort,
@@ -1461,6 +1549,7 @@ mod tests {
             false,
             false,
             Cow::Borrowed(CARLITO_REGULAR),
+            None,
         );
         assert_eq!(candidate.fs_type, Some(0));
         assert_eq!(candidate.source, FontSource::Embedded);
@@ -1476,6 +1565,7 @@ mod tests {
             false,
             false,
             Cow::Owned(patched),
+            None,
         );
         let set = FontSet::build(&[candidate], false, &[]);
         assert!(
@@ -1500,6 +1590,7 @@ mod tests {
             false,
             false,
             Cow::Borrowed(CARLITO_REGULAR),
+            None,
         );
         let set = FontSet::build(&[candidate], false, &[]);
         assert!(set.diagnostics.is_empty());
@@ -1525,6 +1616,26 @@ mod tests {
             bytes: Cow::Owned(format!("fake-bytes-for-{family}").into_bytes()),
             source,
             fs_type,
+            // Unscoped -- these tests exercise precedence/gating, not
+            // A15 scoping (see `fake_owned_candidate` below for that).
+            owner: None,
+        }
+    }
+
+    /// Like [`fake_candidate`], but `Embedded` with an explicit A15
+    /// scoping owner (Gaps.md §7) instead of always-unscoped `None` --
+    /// used only by the cross-shape-shadowing tests below.
+    fn fake_owned_candidate(family: &str, owner: ObjectId) -> FontCandidate {
+        FontCandidate {
+            family: family.to_string(),
+            bold: false,
+            italic: false,
+            bytes: Cow::Owned(
+                format!("fake-bytes-for-{family}-owned-by-{}", owner.to_hex()).into_bytes(),
+            ),
+            source: FontSource::Embedded,
+            fs_type: None,
+            owner: Some(owner),
         }
     }
 
@@ -1657,7 +1768,7 @@ mod tests {
         let set = FontSet::build(&[embedded_carlito], false, &[]);
 
         let resolution = set
-            .resolve("Carlito", false, false)
+            .resolve("Carlito", false, false, None)
             .expect("Carlito must resolve");
         assert_eq!(resolution.step, FontResolutionStep::ExactFamilyMatch);
         let resolved = &set.faces[resolution.face_index];
@@ -1675,7 +1786,7 @@ mod tests {
         // (the bundled substitute is named "Carlito"), so step 1 must
         // miss and step 3 (fontmap, via `family_for_typeface`) must hit.
         let resolution = set
-            .resolve("Calibri", true, false)
+            .resolve("Calibri", true, false, None)
             .expect("Calibri must resolve via fontmap substitution");
         assert_eq!(resolution.step, FontResolutionStep::FontmapSubstitution);
         let resolved = &set.faces[resolution.face_index];
@@ -1705,12 +1816,13 @@ mod tests {
                 sha256,
                 bitmap_only: false,
                 no_subsetting: false,
+                owner: None,
             }],
             diagnostics: vec![],
             fingerprint: String::new(),
         };
         let resolution = set
-            .resolve("SomeTotallyUnmappedTypeface", true, true)
+            .resolve("SomeTotallyUnmappedTypeface", true, true, None)
             .expect("must fall back to last resort");
         assert_eq!(resolution.step, FontResolutionStep::LastResort);
         assert_eq!(set.faces[resolution.face_index].family, "Carlito");
@@ -1723,6 +1835,88 @@ mod tests {
             diagnostics: vec![],
             fingerprint: String::new(),
         };
-        assert_eq!(empty.resolve("Calibri", false, false), None);
+        assert_eq!(empty.resolve("Calibri", false, false, None), None);
+    }
+
+    // -- A15 scoping (Appendix H `A15`, Gaps.md §7 "Second new finding"):
+    // an embedded face must shadow bundled resolution only for its own
+    // owner's calls, never for a different shape's call to the same
+    // family name. No real `p:embeddedFont` ingestion call site exists
+    // yet anywhere in this engine (see the module doc comment), so this
+    // is proven with hand-built, synthetic candidates exactly as the
+    // Gaps.md finding asks for -- not a real `.pptx`.
+
+    #[test]
+    fn resolve_scopes_an_embedded_face_to_its_own_owner_never_a_different_shapes_call() {
+        // The Appendix H A15 abuse case verbatim: two different shapes
+        // each embed their own font, both declaring the *same* family
+        // name "Arial".
+        let shape_a = ObjectId::from_key("ppt/slides/slide1.xml#cNvPr:1");
+        let shape_b = ObjectId::from_key("ppt/slides/slide1.xml#cNvPr:2");
+        // A third shape that "never touched embedded fonts at all"
+        // (Gaps.md's own phrasing) -- the victim in the abuse case.
+        let shape_c_never_embedded = ObjectId::from_key("ppt/slides/slide1.xml#cNvPr:3");
+
+        let candidate_a = fake_owned_candidate("Arial", shape_a);
+        let candidate_b = fake_owned_candidate("Arial", shape_b);
+        let set = FontSet::build(&[candidate_a, candidate_b], false, &[]);
+
+        // Shape A's own resolution call resolves to shape A's own
+        // embedded face.
+        let resolution_a = set
+            .resolve("Arial", false, false, Some(shape_a))
+            .expect("shape A must resolve its own embedded Arial");
+        assert_eq!(resolution_a.step, FontResolutionStep::ExactFamilyMatch);
+        let resolved_a = set.faces[resolution_a.face_index].clone();
+        assert_eq!(resolved_a.owner, Some(shape_a));
+        assert_eq!(resolved_a.source, FontSource::Embedded);
+
+        // Shape B's own resolution call resolves to shape B's own
+        // embedded face -- a *different* face than shape A's, despite
+        // requesting the identical family name.
+        let resolution_b = set
+            .resolve("Arial", false, false, Some(shape_b))
+            .expect("shape B must resolve its own embedded Arial");
+        assert_eq!(resolution_b.step, FontResolutionStep::ExactFamilyMatch);
+        let resolved_b = set.faces[resolution_b.face_index].clone();
+        assert_eq!(resolved_b.owner, Some(shape_b));
+        assert_ne!(
+            resolved_a.bytes, resolved_b.bytes,
+            "each shape's own embedded face must be a distinct face"
+        );
+
+        // The core A15 mitigation under test: shape C, which never
+        // embedded anything, requests the identical family name "Arial"
+        // -- it must resolve to *neither* shape A's nor shape B's
+        // embedded face (both are out of scope for shape C's call) and
+        // fall through to the safe bundled fontmap substitution instead.
+        let resolution_c = set
+            .resolve("Arial", false, false, Some(shape_c_never_embedded))
+            .expect("an uninvolved shape must still resolve Arial via fontmap substitution");
+        assert_eq!(resolution_c.step, FontResolutionStep::FontmapSubstitution);
+        let resolved_c = &set.faces[resolution_c.face_index];
+        assert_eq!(resolved_c.source, FontSource::EngineBundled);
+        assert_eq!(
+            resolved_c.family, "Carlito",
+            "Arial has no vendored substitute yet, so it falls back to Carlito \
+             (family_for_typeface's own documented default)"
+        );
+        assert_ne!(resolved_c.bytes, resolved_a.bytes);
+        assert_ne!(resolved_c.bytes, resolved_b.bytes);
+
+        // Same protection for a caller with no owner identity at all
+        // (every existing call site today, since no real ingestion
+        // caller threads owner identities through yet).
+        let resolution_none = set
+            .resolve("Arial", false, false, None)
+            .expect("a caller with no owner identity must still resolve Arial safely");
+        assert_eq!(
+            resolution_none.step,
+            FontResolutionStep::FontmapSubstitution
+        );
+        assert_eq!(
+            set.faces[resolution_none.face_index].source,
+            FontSource::EngineBundled
+        );
     }
 }
