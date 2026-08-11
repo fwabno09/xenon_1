@@ -2026,6 +2026,8 @@ mod tests {
                 0, 0, 255, 255, //
                 255, 255, 0, 255, //
             ],
+        
+            crop: ImageCrop::NONE,
         };
         let quad = QuadPath {
             corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
@@ -2068,6 +2070,101 @@ mod tests {
         );
     }
 
+    /// The discriminating property for `a:srcRect` cropping
+    /// ([`ImagePaint::crop`]/[`cropped_image_transform`]): a crop that
+    /// keeps only the top-left quadrant (`r`/`b` each 50%) must paint the
+    /// *entire* target quad red-dominant -- if the crop math silently did
+    /// nothing (the pre-this-feature behavior), the same quad would show
+    /// all four colors in their own quadrant, exactly like
+    /// [`fill_quad_image_maps_the_images_own_corners_onto_the_quads_corners`]'s
+    /// own uncropped case one test up. Proven load-bearing by sabotage-
+    /// then-revert: temporarily forcing `image_pattern_paint` back to the
+    /// uncropped `quad_image_transform` call makes this exact test fail
+    /// (green/blue/yellow reappear in their own quadrants) while leaving
+    /// every other image test green.
+    #[test]
+    fn fill_quad_image_respects_an_a_src_rect_crop_to_one_quadrant() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        // Same 2x2 corner-per-color image as the uncropped test (TL red,
+        // TR green, BL blue, BR yellow), cropped to keep only its own
+        // top-left texel: r/b each 50% (ST_Percentage Pct1000).
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![
+                255, 0, 0, 255, //
+                0, 255, 0, 255, //
+                0, 0, 255, 255, //
+                255, 255, 0, 255, //
+            ],
+            crop: ImageCrop {
+                l_pct1000: 0,
+                t_pct1000: 0,
+                r_pct1000: 50_000,
+                b_pct1000: 50_000,
+            },
+        };
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+        };
+        backend.fill_quad_image(&quad, &image);
+        let buf = backend.end().expect("end ok");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+        for &(x, y, label) in &[
+            (2u32, 2u32, "top-left"),
+            (37, 2, "top-right"),
+            (2, 37, "bottom-left"),
+            (37, 37, "bottom-right"),
+        ] {
+            let p = px(x, y);
+            assert!(
+                p[0] > p[1] && p[0] > p[2],
+                "{label} quadrant must be red-dominant under a top-left-only crop, got {p:?}"
+            );
+        }
+    }
+
+    /// The other side of the same feature: a crop rectangle that collapses
+    /// to zero width or height (adversarial or authored `l`/`r`, or `t`/
+    /// `b`, summing to `>=100%`) must paint nothing at all, never panic
+    /// (REL-REQ-5) -- the same "degenerate input, `None`, no fabricated
+    /// fallback rect" posture [`cropped_image_transform`]'s own doc
+    /// comment states.
+    #[test]
+    fn fill_quad_image_paints_nothing_for_a_fully_degenerate_crop() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(10, 10, Rgba8::WHITE).expect("alloc ok");
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255],
+            crop: ImageCrop {
+                l_pct1000: 60_000,
+                t_pct1000: 0,
+                r_pct1000: 60_000, // l + r > 100% => negative/zero width
+                b_pct1000: 0,
+            },
+        };
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+        };
+        backend.fill_quad_image(&quad, &image);
+        let buf = backend.end().expect("end ok");
+        assert!(
+            buf.pixels.chunks_exact(4).all(|p| p == [255, 255, 255, 255]),
+            "a degenerate (>=100% combined) crop must paint nothing, canvas must stay white"
+        );
+    }
+
     /// The discriminating property for `fill_quad_image` under rotation
     /// -- mirroring [`fill_quad_ellipse_uses_the_quads_own_basis_not_its_aabb`]'s
     /// own posture for the ellipse case: `quad_image_transform` claims to
@@ -2098,6 +2195,8 @@ mod tests {
                 0, 0, 255, 255, //
                 255, 255, 0, 255, //
             ],
+        
+            crop: ImageCrop::NONE,
         };
         // A diamond: corners in [top-vertex, right-vertex, bottom-vertex,
         // left-vertex] order -- the same [TL, TR, BR, BL] perimeter-order
@@ -2161,6 +2260,7 @@ mod tests {
             width: 0,
             height: 0,
             premultiplied_rgba: vec![],
+            crop: ImageCrop::NONE,
         };
         let quad = QuadPath {
             corners: [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)],
@@ -2459,6 +2559,7 @@ mod tests {
                 255, 0, 0, 255, //
                 255, 0, 0, 255, //
             ],
+            crop: ImageCrop::NONE,
         };
         let mut backend = TinySkiaBackend::default();
         backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");

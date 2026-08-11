@@ -13,8 +13,8 @@ use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    GlyphRunPaint, LinearGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf, StrokeStyle,
-    TextDecoration, TinySkiaBackend,
+    GlyphRunPaint, ImageCrop, LinearGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf,
+    StrokeStyle, TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -494,7 +494,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
-    images: &[(ObjectId, Vec<u8>)],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
 ) -> Result<Vec<u8>, RasterError> {
     render_scene_png_core(
         resolved, fills, kinds, strokes, widths, styles, scale_fx, background, gradients,
@@ -533,7 +533,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
-    images: &[(ObjectId, Vec<u8>)],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
 ) -> Result<Vec<u8>, RasterError> {
     render_scene_jpeg_core(
         resolved, fills, kinds, strokes, widths, styles, scale_fx, background, gradients,
@@ -592,7 +592,7 @@ fn paint_scene(
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
-    images: &[(ObjectId, Vec<u8>)],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
 ) -> Result<RgbaBuf, RasterError> {
@@ -734,10 +734,18 @@ fn paint_scene(
         // names this as the one PathKind that gets a real clip).
         let image = images
             .iter()
-            .find(|(id, _)| *id == src.id)
-            .and_then(|(_, raw_bytes)| {
+            .find(|(id, _, _)| *id == src.id)
+            .and_then(|(_, raw_bytes, crop)| {
+                // `a:srcRect` only ever describes a real decoded image's
+                // own bounds -- applied to the two real-decode arms, never
+                // to the synthetic metafile hatch fallback (see that
+                // placeholder's own doc comment: it is never cropped).
                 crate::image::decode_png(raw_bytes)
                     .or_else(|| crate::image::decode_jpeg(raw_bytes))
+                    .map(|mut img| {
+                        img.crop = *crop;
+                        img
+                    })
                     .or_else(|| {
                         crate::placeholder::sniff_metafile(raw_bytes)
                             .map(|_kind| crate::placeholder::metafile_placeholder())
@@ -863,7 +871,7 @@ fn render_scene_png_core(
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
-    images: &[(ObjectId, Vec<u8>)],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -901,7 +909,7 @@ fn render_scene_jpeg_core(
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
-    images: &[(ObjectId, Vec<u8>)],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -962,7 +970,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
-    images: &[(ObjectId, Vec<u8>)],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
     ole_placeholders: &[ObjectId],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -1003,7 +1011,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
-    images: &[(ObjectId, Vec<u8>)],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
     ole_placeholders: &[ObjectId],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -1061,7 +1069,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
-    images: &[(ObjectId, Vec<u8>)],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
 ) -> Result<Vec<u8>, RasterError> {
@@ -1102,7 +1110,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
-    images: &[(ObjectId, Vec<u8>)],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
 ) -> Result<Vec<u8>, RasterError> {
@@ -4405,7 +4413,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                &[(id, png_bytes)],
+                &[(id, png_bytes, ImageCrop::NONE)],
             )
             .expect("renders with a resolved, real-encoded PNG image");
         let decode = |bytes: &[u8]| -> Vec<u8> {
@@ -4494,7 +4502,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                &[(id, png_bytes)],
+                &[(id, png_bytes, ImageCrop::NONE)],
             )
             .expect("renders with both a resolved image and a resolved stroke");
         let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes_result.as_slice()));
@@ -4551,7 +4559,7 @@ mod tests {
                 .collect();
             writer.write_image_data(&pixels).expect("valid image data");
         }
-        let entries = [(id, png_bytes)];
+        let entries = [(id, png_bytes, ImageCrop::NONE)];
         let render_once = || {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
                 &resolved,
@@ -4631,7 +4639,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                &[(id, png_bytes)],
+                &[(id, png_bytes, ImageCrop::NONE)],
             )
             .expect("renders with both an image and a fill sharing one id");
         let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes_result.as_slice()));
@@ -4713,7 +4721,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                &[(id, jpeg_bytes.to_vec())],
+                &[(id, jpeg_bytes.to_vec(), ImageCrop::NONE)],
             )
             .expect("renders with a resolved, real-encoded JPEG image");
         let decode = |bytes: &[u8]| -> Vec<u8> {
@@ -4860,7 +4868,7 @@ mod tests {
         let with =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
                 &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
-                &[(id, emf_bytes)],
+                &[(id, emf_bytes, ImageCrop::NONE)],
             )
             .expect("renders with a resolved EMF-backed image entry");
         let decode = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
@@ -4910,7 +4918,7 @@ mod tests {
         let with =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
                 &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
-                &[(id, wmf_bytes)],
+                &[(id, wmf_bytes, ImageCrop::NONE)],
             )
             .expect("renders with a resolved WMF-backed image entry");
         let decoder = png::Decoder::new(std::io::Cursor::new(with.as_slice()));
@@ -4963,7 +4971,7 @@ mod tests {
         let with =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
                 &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
-                &[(id, bmp_like)],
+                &[(id, bmp_like, ImageCrop::NONE)],
             )
             .expect("renders with an unrecognized images entry");
         assert_eq!(
@@ -5013,7 +5021,7 @@ mod tests {
         let with =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
                 &resolved, &[(id, green)], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[],
-                &[], &[], &[(id, build_minimal_emf())],
+                &[], &[], &[(id, build_minimal_emf(), ImageCrop::NONE)],
             )
             .expect("renders with both a pre-populated fill and an EMF image entry");
         let decode = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {

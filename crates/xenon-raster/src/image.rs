@@ -33,7 +33,7 @@
 //! scan-count DoS vector, rather than disabling it (see [`decode_jpeg`]'s
 //! own doc comment for the full account).
 
-use crate::backend::ImagePaint;
+use crate::backend::{ImageCrop, ImagePaint};
 
 /// MEDIA-REQ-4(e)'s own stated default pixel-count budget.
 pub const MAX_DECODED_PIXELS: u64 = 100_000_000;
@@ -90,6 +90,11 @@ pub fn decode_png(png_bytes: &[u8]) -> Option<ImagePaint> {
         width,
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
+        // Pure format decode has no per-shape crop context (the same
+        // bytes may back several shapes with different `a:srcRect`s) --
+        // `ImageCrop::NONE` here, the caller (`crate::render`'s own
+        // paint dispatch) sets the shape's own resolved crop afterward.
+        crop: ImageCrop::NONE,
     })
 }
 
@@ -182,6 +187,7 @@ pub fn decode_jpeg(jpeg_bytes: &[u8]) -> Option<ImagePaint> {
         width,
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
+        crop: ImageCrop::NONE, // see decode_png's own identical note
     })
 }
 

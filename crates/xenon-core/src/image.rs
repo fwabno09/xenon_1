@@ -27,10 +27,26 @@
 
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
-use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree};
+use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree, SrcRect};
+use xenon_raster::backend::ImageCrop;
 use xenon_xml::rawtree::RawTree;
 
 use crate::theme::{bg_blip_fill, shape_blip_fill_rid};
+
+/// [`SrcRect`] (`xenon-model`'s own mined `p:blipFill/a:srcRect`) ->
+/// [`ImageCrop`] (`xenon-raster`'s own backend-agnostic paint-parameter
+/// shape), field-by-field — the same "convert once, at the caller
+/// boundary" posture [`ImageCrop`]'s own doc comment already names
+/// relative to this exact type (`xenon-raster` sits below `xenon-model`
+/// in the locked layering, ARCH-REQ-1, and cannot depend on it directly).
+fn to_image_crop(src_rect: SrcRect) -> ImageCrop {
+    ImageCrop {
+        l_pct1000: src_rect.l_pct1000,
+        t_pct1000: src_rect.t_pct1000,
+        r_pct1000: src_rect.r_pct1000,
+        b_pct1000: src_rect.b_pct1000,
+    }
+}
 
 /// Resolve every `p:pic` shape's own raw (still-encoded) image bytes,
 /// recursing into groups (same convention as
@@ -43,7 +59,7 @@ pub fn resolve_slide_images(
     tree: &ShapeTree,
     package: &Package,
     part_name: &str,
-) -> Vec<(ObjectId, Vec<u8>)> {
+) -> Vec<(ObjectId, Vec<u8>, ImageCrop)> {
     let mut out = Vec::new();
     collect_images(&tree.shapes, package, part_name, &mut out);
     out
@@ -53,18 +69,23 @@ fn collect_images(
     nodes: &[ShapeNode],
     package: &Package,
     part_name: &str,
-    out: &mut Vec<(ObjectId, Vec<u8>)>,
+    out: &mut Vec<(ObjectId, Vec<u8>, ImageCrop)>,
 ) {
     for node in nodes {
         match node {
             ShapeNode::Picture(pic) => {
                 if let Some(bytes) = resolve_picture_bytes(pic, package, part_name) {
-                    out.push((pic.id, bytes));
+                    out.push((pic.id, bytes, to_image_crop(pic.src_rect)));
                 }
             }
             ShapeNode::Shape(s) => {
                 if let Some(bytes) = resolve_shape_blip_fill_bytes(s, package, part_name) {
-                    out.push((s.id, bytes));
+                    // A shape's own direct `a:blipFill` has no modeled
+                    // `a:srcRect` at this layer yet (`Shape` carries no
+                    // `src_rect` field -- only `Picture` does); `NONE`
+                    // here, not a fabricated crop, matches the module's
+                    // own "narrow first slice" posture.
+                    out.push((s.id, bytes, ImageCrop::NONE));
                 }
             }
             ShapeNode::Group(g) => collect_images(&g.children, package, part_name, out),
