@@ -21,14 +21,36 @@
 //! (`"diagnostics":[ ... ] // Appendix E records`).
 //!
 //! **What this slice deliberately does not compute**: `fontset_fp`
-//! (LR-REQ-26), `input document sha256`, real oracle results, A16
-//! truncation, and `risk_notes` producers all require inputs/detectors
-//! this run did not build (see this crate's own top-level doc comment).
-//! Every such field is a plain caller-supplied value here -- this module
-//! owns the envelope's *shape and assembly*, not those other detectors'
-//! outputs (SPEC-06's own "Must not own: detection inputs").
+//! (LR-REQ-26), `input document sha256`, real oracle results, and
+//! `risk_notes` producers all require inputs/detectors this run did not
+//! build (see this crate's own top-level doc comment). Every such field
+//! is a plain caller-supplied value here -- this module owns the
+//! envelope's *shape and assembly*, not those other detectors' outputs
+//! (SPEC-06's own "Must not own: detection inputs").
+//!
+//! **A16 report-size ceilings are computed here** (Appendix H's A16 row;
+//! spec06.tex "Report size accounting (A16 mechanics)") -- see
+//! [`MAX_DIAGNOSTICS_PER_CLASS`] / [`MAX_DIAGNOSTICS_TOTAL`] and
+//! [`Report::set_diagnostics`]. Assembly is the only correct site for
+//! them: it is the one place that sees the whole pooled diagnostic list
+//! from every detector at once, so a ceiling here bounds the report no
+//! matter which detector (or which future detector) produced the flood.
+//!
+//! **A third spec self-contradiction this module picked a reading for**:
+//! the "Report field dictionary" says `summary.errors/warnings/infos` are
+//! "post-truncation counts", while "Report size accounting (A16
+//! mechanics)" says "`summary` counts are pre-truncation truths with
+//! `dropped_counts` per class". This module follows the field dictionary
+//! (post-truncation), for two reasons stated rather than assumed: the
+//! field dictionary is the normative *shape* section consumers dispatch
+//! on, and post-truncation counts are the reading under which
+//! `errors + warnings + infos == diagnostics.len()` -- an invariant a
+//! consumer can actually check, and one the pre-truncation reading would
+//! quietly break. The honesty the other section is protecting is
+//! preserved by `dropped_counts` + `truncated`, which say exactly what
+//! was seen but not carried.
 
-use crate::diagnostic::{Diagnostic, Severity};
+use crate::diagnostic::{Diagnostic, DiagnosticClass, Severity};
 use crate::json::JsonValue;
 
 /// The quadruple DX-REQ-13/14 calls "byte-equality precondition" for a
@@ -193,13 +215,33 @@ pub struct Summary {
     /// any future detector that abstains the same way is counted for
     /// free, without a per-class special case here.
     pub abstentions: u32,
+    /// Field dictionary: "any ceiling fired". Set by
+    /// [`Report::set_diagnostics`] iff an A16 ceiling actually dropped a
+    /// record -- never set speculatively, and never left `false` when a
+    /// record was dropped (that combination is the one a consumer could
+    /// mistake for a clean report, so it is the pair the tests pin).
     pub truncated: bool,
+    /// Per-class A16 drop counts, indexed by
+    /// [`DiagnosticClass::index`]. Serialized (as an object keyed by the
+    /// wire class id, omitting zero entries) only when `truncated` --
+    /// the field dictionary's own "when truncated" nullability rule.
+    ///
+    /// A fixed-size array rather than a map: ARCH-REQ-18 bans
+    /// `HashMap`/`HashSet` on output-affecting paths, and this array
+    /// reaches the wire.
+    pub dropped_counts: [u32; DiagnosticClass::COUNT],
 }
 
 impl Summary {
+    /// Total records the A16 ceilings dropped, across all classes.
+    #[must_use]
+    pub fn dropped_total(&self) -> u32 {
+        self.dropped_counts.iter().sum()
+    }
+
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
-        JsonValue::Object(vec![
+        let mut pairs = vec![
             ("errors".to_string(), JsonValue::Int(i64::from(self.errors))),
             (
                 "warnings".to_string(),
@@ -211,7 +253,33 @@ impl Summary {
                 JsonValue::Int(i64::from(self.abstentions)),
             ),
             ("truncated".to_string(), JsonValue::Bool(self.truncated)),
-        ])
+        ];
+        if self.truncated {
+            // Zero-count classes are omitted rather than written as `0`:
+            // `dropped_counts` is the disclosure of what was *not*
+            // carried, and a wall of zeroes for the eight classes a
+            // hostile deck did not flood is noise, not disclosure. Keys
+            // are sorted (`object_sorted`) because this is a free-form
+            // map, the same canonical-map rule `detail` and hint `params`
+            // already follow -- class registry order would also be
+            // deterministic, but the crate has exactly one convention for
+            // maps and this is it.
+            let mut drops = Vec::new();
+            for class in DiagnosticClass::ALL {
+                let dropped = self.dropped_counts[class.index()];
+                if dropped > 0 {
+                    drops.push((
+                        class.as_str().to_string(),
+                        JsonValue::Int(i64::from(dropped)),
+                    ));
+                }
+            }
+            pairs.push((
+                "dropped_counts".to_string(),
+                JsonValue::object_sorted(drops),
+            ));
+        }
+        JsonValue::Object(pairs)
     }
 }
 
@@ -245,6 +313,148 @@ pub struct Report {
 /// v1.9 worked examples (see `diagnostic.rs`'s `HINTS_VERSION` doc
 /// comment for the same appendix's minority `"0.1.0"` spelling elsewhere).
 pub const REPORT_VERSION: &str = "0.1";
+
+/// **A16 per-class diagnostic ceiling.** Appendix H's A16 row names the
+/// abuse case -- "report-size bomb: deck engineered to emit millions of
+/// diagnostics (T1)" -- and its required mitigation: "per-class and total
+/// diagnostic ceilings with `truncated:true` envelope marker + counts
+/// (honesty preserved: truncation is declared, never silent)".
+///
+/// **Why this number**: spec06.tex's "Report size accounting (A16
+/// mechanics)" fixes it -- "per-class cap applies first (10k default),
+/// then the total cap (50k)". It is a *default* in the spec's sense (the
+/// limits profile carries it like every other ceiling); this constant is
+/// where a future profile plumbing lands, and until that exists a named
+/// constant with the spec's own number is the honest form -- not a magic
+/// literal buried in the assembly loop.
+///
+/// **Why per-class at all**, given the total cap below already bounds
+/// size: one flooding class must not be able to evict every other class's
+/// findings. A deck that provokes 5M `overflow` records would, under a
+/// total-only cap, produce a report containing nothing but `overflow` --
+/// technically bounded, practically useless, and it would hide the one
+/// `broken-reference` the operator needed to see. The per-class cap keeps
+/// the report's *shape* representative, not just its bytes small.
+pub const MAX_DIAGNOSTICS_PER_CLASS: usize = 10_000;
+
+/// **A16 total diagnostic ceiling**, applied after
+/// [`MAX_DIAGNOSTICS_PER_CLASS`].
+///
+/// **Why this number**: spec06.tex's "Report size accounting (A16
+/// mechanics)" fixes it at 50k and shows the arithmetic that justifies
+/// it -- "a worst-case record ~700 bytes canonical; 50k records ~35MB --
+/// the cap exists so hosted response sizes and viewer memory have a
+/// ceiling to design against". 35MB is a number an HTTP response budget
+/// and a viewer's memory budget can be sized against; unbounded is not.
+///
+/// Note the per-class cap alone does **not** imply this one: nine classes
+/// x 10k = 90k records ~= 63MB, so the total cap is load-bearing rather
+/// than decorative.
+pub const MAX_DIAGNOSTICS_TOTAL: usize = 50_000;
+
+/// The two-stage rule ("per-class cap applies first, then the total cap")
+/// only means anything while the per-class cap is the smaller of the two;
+/// at or above the total cap it would be dead code that reads like a
+/// mitigation. Enforced at compile time rather than in a test so a future
+/// limits-profile edit that inverts them cannot ship at all -- a ceiling
+/// that silently stops being a ceiling is precisely the A16 failure mode.
+const _: () = assert!(
+    MAX_DIAGNOSTICS_PER_CLASS < MAX_DIAGNOSTICS_TOTAL,
+    "A16: the per-class ceiling must stay below the total ceiling"
+);
+
+/// Apply the A16 ceilings to an **already canonically sorted** diagnostic
+/// list, returning the retained records (still in canonical order) and
+/// the per-class drop counts.
+///
+/// **Determinism is the whole point, so the ordering contract is stated
+/// explicitly**: this function is only ever called on a list that
+/// [`Report::set_diagnostics`] has already sorted into the "Report
+/// assembly order" canonical order. Truncating *after* the sort, never
+/// before, is what makes the retained subset a pure function of the
+/// document rather than of detector scheduling: two runs that pool the
+/// same findings in different insertion orders sort to the same sequence,
+/// so they see the same candidates in the same positions and drop the
+/// same ones. Truncating before the sort would make the surviving subset
+/// depend on which detector happened to run first -- DX-INV-3 ("pure
+/// function of inputs") violated silently, and, per spec06.tex, "the
+/// report goldens couldn't exist for hostile fixtures".
+///
+/// **Which records are dropped** (spec06.tex, "Report size accounting"):
+/// "truncation drops *lowest severity first, then highest slide index
+/// first* within a class". Equivalently, records are *kept* in ascending
+/// `(severity, slide)` order -- [`Severity`]'s own `Ord` is
+/// `Error < Warning < Info`, so ascending severity keeps errors and sheds
+/// advisories, and ascending slide keeps the front of the deck. Ties are
+/// broken by canonical position, which the stable sort supplies for free.
+///
+/// **The total-cap drop order is a documented reading, not a quotation**:
+/// the spec states the drop order "within a class" and does not restate
+/// it for the total cap. The same `(severity, slide, canonical position)`
+/// keep-order is applied globally here -- it is the only choice that is
+/// both deterministic and consistent with the per-class rule; the
+/// alternative (proportional per-class shaving) would be deterministic
+/// too but would let a slide-1 error be evicted by a slide-300 advisory
+/// of another class, which inverts the stated priority.
+fn apply_a16_ceilings(sorted: Vec<Diagnostic>) -> (Vec<Diagnostic>, [u32; DiagnosticClass::COUNT]) {
+    let mut dropped = [0u32; DiagnosticClass::COUNT];
+
+    // Fast path, and the overwhelmingly common one: a list no longer than
+    // the per-class cap cannot exceed either ceiling (any single class is
+    // at most the whole list, and the per-class cap is below the total
+    // cap). Real decks land here, so the ceiling logic costs them one
+    // integer comparison and zero allocations.
+    if sorted.len() <= MAX_DIAGNOSTICS_PER_CLASS {
+        return (sorted, dropped);
+    }
+
+    // Keep-priority over positions in the canonical list. `sort_by_key` is
+    // stable, so equal `(severity, slide)` pairs stay in ascending
+    // canonical-position order -- the third sort key, obtained without
+    // spelling it out.
+    let keep_key = |i: &usize| (sorted[*i].severity, sorted[*i].slide);
+
+    let mut keep = vec![false; sorted.len()];
+
+    // Stage 1: per-class cap.
+    let mut per_class: Vec<Vec<usize>> = vec![Vec::new(); DiagnosticClass::COUNT];
+    for (i, diag) in sorted.iter().enumerate() {
+        per_class[diag.class.index()].push(i);
+    }
+    for class in DiagnosticClass::ALL {
+        let slot = class.index();
+        let group = &mut per_class[slot];
+        if group.len() > MAX_DIAGNOSTICS_PER_CLASS {
+            group.sort_by_key(keep_key);
+            let over = group.len() - MAX_DIAGNOSTICS_PER_CLASS;
+            dropped[slot] = dropped[slot].saturating_add(u32::try_from(over).unwrap_or(u32::MAX));
+            group.truncate(MAX_DIAGNOSTICS_PER_CLASS);
+        }
+        for &i in group.iter() {
+            keep[i] = true;
+        }
+    }
+
+    // Stage 2: total cap, over whatever stage 1 left. Rebuilt in canonical
+    // order (ascending position) so the stable sort's tie-break below is
+    // canonical position again, exactly as in stage 1.
+    let mut survivors: Vec<usize> = (0..sorted.len()).filter(|&i| keep[i]).collect();
+    if survivors.len() > MAX_DIAGNOSTICS_TOTAL {
+        survivors.sort_by_key(keep_key);
+        for &i in &survivors[MAX_DIAGNOSTICS_TOTAL..] {
+            keep[i] = false;
+            let slot = sorted[i].class.index();
+            dropped[slot] = dropped[slot].saturating_add(1);
+        }
+    }
+
+    let retained = sorted
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(diag, kept)| kept.then_some(diag))
+        .collect();
+    (retained, dropped)
+}
 
 impl Report {
     #[must_use]
@@ -284,8 +494,20 @@ impl Report {
     /// (documented, not silent -- `ObjectId`'s own doc comment already
     /// states that ordering "is byte order ... never semantics", so nothing
     /// downstream can have been relying on it carrying reading order).
+    ///
+    /// **A16 ceilings fire here, after the sort.** The list is bounded by
+    /// [`MAX_DIAGNOSTICS_PER_CLASS`] then [`MAX_DIAGNOSTICS_TOTAL`] (see
+    /// [`apply_a16_ceilings`] for the ordering contract and the drop
+    /// rule), and `summary.truncated` / `summary.dropped_counts` record
+    /// what that cost -- so a consumer can never mistake a truncated
+    /// report for a clean one. Severity counts are tallied from the
+    /// *retained* list (the field dictionary's "post-truncation counts";
+    /// see this module's doc comment for the spec contradiction that
+    /// reading resolves).
     pub fn set_diagnostics(&mut self, mut diagnostics: Vec<Diagnostic>) {
         diagnostics.sort_by_key(|d| (d.slide, d.object_id, d.class, d.diagnostic_id));
+
+        let (diagnostics, dropped_counts) = apply_a16_ceilings(diagnostics);
 
         let mut summary = Summary::default();
         for d in &diagnostics {
@@ -298,11 +520,13 @@ impl Report {
                 summary.abstentions += 1;
             }
         }
-        // `truncated` stays false: A16 ceiling accounting isn't
-        // implemented this slice (no detector here can emit more than a
-        // handful of records), so asserting anything else would be
-        // fabricated, not measured.
-        summary.truncated = false;
+        summary.dropped_counts = dropped_counts;
+        // Derived from the drop counts rather than tracked separately:
+        // `truncated == true` with an all-zero `dropped_counts` (or the
+        // reverse) is then unrepresentable, so the "declared, never
+        // silent" property A16 asks for cannot drift apart from the
+        // numbers that justify it.
+        summary.truncated = summary.dropped_total() > 0;
 
         self.diagnostics = diagnostics;
         self.summary = summary;
@@ -565,6 +789,315 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {key} in {json}"));
             last += pos + key.len();
         }
+    }
+
+    // ---- A16 report-size ceilings (Appendix H A16; spec06.tex "Report
+    // size accounting (A16 mechanics)") ----
+
+    /// `n` diagnostics of one class, all the same severity and slide,
+    /// each with its own `ObjectId` (so the canonical sort is a total
+    /// order over them and "which ones survived" is a meaningful
+    /// question, not a coin flip between indistinguishable records).
+    fn flood(class: DiagnosticClass, severity: Severity, slide: u32, n: usize) -> Vec<Diagnostic> {
+        (0..n)
+            .map(|i| diag(class, severity, slide, &format!("flood#{i}")))
+            .collect()
+    }
+
+    #[test]
+    fn a16_ceilings_are_the_numbers_spec06_actually_names() {
+        // Every other ceiling test below is written *relative to* the
+        // constants on purpose -- that keeps them testing the mechanism
+        // if a limits profile ever moves the numbers. This test is the
+        // one that pins the numbers themselves, so "quietly raise the
+        // ceiling until the hostile fixture fits" is a red test rather
+        // than a silent loosening of a security mitigation.
+        assert_eq!(
+            MAX_DIAGNOSTICS_PER_CLASS, 10_000,
+            "spec06.tex 'Report size accounting (A16 mechanics)': \
+             per-class cap applies first (10k default)"
+        );
+        assert_eq!(
+            MAX_DIAGNOSTICS_TOTAL, 50_000,
+            "spec06.tex 'Report size accounting (A16 mechanics)': \
+             then the total cap (50k)"
+        );
+        // Their *ordering* invariant is a compile-time `const _` next to
+        // the constants themselves, not an assertion here -- see the
+        // comment on it for why that belongs in production code.
+    }
+
+    #[test]
+    fn a_report_under_the_per_class_ceiling_is_not_marked_truncated() {
+        let mut report = base_report();
+        report.set_diagnostics(flood(
+            DiagnosticClass::Overflow,
+            Severity::Error,
+            1,
+            MAX_DIAGNOSTICS_PER_CLASS,
+        ));
+
+        assert_eq!(report.diagnostics.len(), MAX_DIAGNOSTICS_PER_CLASS);
+        assert!(
+            !report.summary.truncated,
+            "exactly-at-the-cap must not be reported as truncated -- the cap is a \
+             ceiling on what is carried, not an exclusive bound"
+        );
+        assert_eq!(report.summary.dropped_total(), 0);
+        assert_eq!(
+            report.summary.errors, MAX_DIAGNOSTICS_PER_CLASS as u32,
+            "nothing dropped, so the post-truncation count is the full count"
+        );
+        assert!(
+            !report.to_json_string().contains("dropped_counts"),
+            "an untruncated report must not carry the truncation-only field"
+        );
+    }
+
+    #[test]
+    fn per_class_ceiling_caps_the_list_and_declares_the_truncation() {
+        // One class flooded past its own ceiling: the A16 abuse case in
+        // miniature (a hostile deck provoking an unbounded number of
+        // diagnostics of one kind).
+        const OVER: usize = 25;
+        let mut report = base_report();
+        report.set_diagnostics(flood(
+            DiagnosticClass::Overflow,
+            Severity::Error,
+            1,
+            MAX_DIAGNOSTICS_PER_CLASS + OVER,
+        ));
+
+        assert_eq!(
+            report.diagnostics.len(),
+            MAX_DIAGNOSTICS_PER_CLASS,
+            "the carried list must be bounded by the per-class ceiling"
+        );
+        assert!(
+            report.summary.truncated,
+            "truncation must be declared, never silent (A16)"
+        );
+        assert_eq!(report.summary.dropped_total(), OVER as u32);
+        assert_eq!(
+            report.summary.dropped_counts[DiagnosticClass::Overflow.index()],
+            OVER as u32,
+            "the drop must be attributed to the class that actually flooded"
+        );
+        assert_eq!(
+            report.summary.dropped_counts[DiagnosticClass::Collision.index()],
+            0,
+            "a class that emitted nothing must not be blamed for drops"
+        );
+
+        // Structurally distinguishable from a clean report, on the wire
+        // and not merely in the Rust struct: a consumer reading JSON sees
+        // both the flag and the per-class disclosure.
+        let json = report.to_json_string();
+        assert!(json.contains(r#""truncated":true"#), "{json:.400}");
+        assert!(
+            json.contains(&format!(r#""dropped_counts":{{"overflow":{OVER}}}"#)),
+            "{json:.400}"
+        );
+    }
+
+    #[test]
+    fn one_flooding_class_cannot_evict_another_classs_findings() {
+        // The reason the per-class cap exists at all (see the constant's
+        // own doc comment): under a total-only ceiling, a deck that
+        // provokes a flood of one class would bury the single finding an
+        // operator actually needed.
+        let mut diagnostics = flood(
+            DiagnosticClass::Overflow,
+            Severity::Warning,
+            1,
+            MAX_DIAGNOSTICS_PER_CLASS + 500,
+        );
+        diagnostics.push(diag(
+            DiagnosticClass::BrokenReference,
+            Severity::Error,
+            9,
+            "the-one-that-matters",
+        ));
+
+        let mut report = base_report();
+        report.set_diagnostics(diagnostics);
+
+        assert_eq!(
+            report
+                .diagnostics
+                .iter()
+                .filter(|d| d.class == DiagnosticClass::BrokenReference)
+                .count(),
+            1,
+            "the lone broken-reference must survive the overflow flood"
+        );
+        assert_eq!(
+            report.summary.dropped_counts[DiagnosticClass::BrokenReference.index()],
+            0
+        );
+    }
+
+    #[test]
+    fn truncation_drops_lowest_severity_first_even_from_the_lowest_slide() {
+        // spec06.tex: "truncation drops lowest severity first, then
+        // highest slide index first". This case separates the two keys:
+        // the over-cap records are `info` on slide 1 (the *best* slide to
+        // be on) while the cap-many keepers are `error` on slide 9. A
+        // slide-primary drop rule would shed the slide-9 errors instead.
+        let mut diagnostics = flood(
+            DiagnosticClass::Overflow,
+            Severity::Error,
+            9,
+            MAX_DIAGNOSTICS_PER_CLASS,
+        );
+        diagnostics.push(diag(DiagnosticClass::Overflow, Severity::Info, 1, "info#a"));
+        diagnostics.push(diag(DiagnosticClass::Overflow, Severity::Info, 1, "info#b"));
+
+        let mut report = base_report();
+        report.set_diagnostics(diagnostics);
+
+        assert_eq!(report.diagnostics.len(), MAX_DIAGNOSTICS_PER_CLASS);
+        assert_eq!(report.summary.infos, 0, "both advisories must be dropped");
+        assert_eq!(report.summary.errors, MAX_DIAGNOSTICS_PER_CLASS as u32);
+        assert_eq!(report.summary.dropped_total(), 2);
+    }
+
+    #[test]
+    fn truncation_drops_highest_slide_first_within_one_severity() {
+        // Same severity throughout, so the slide key is the only thing
+        // that can decide -- and the back of the deck is what goes.
+        let mut diagnostics = flood(
+            DiagnosticClass::Collision,
+            Severity::Warning,
+            1,
+            MAX_DIAGNOSTICS_PER_CLASS,
+        );
+        diagnostics.push(diag(
+            DiagnosticClass::Collision,
+            Severity::Warning,
+            7,
+            "late#a",
+        ));
+        diagnostics.push(diag(
+            DiagnosticClass::Collision,
+            Severity::Warning,
+            7,
+            "late#b",
+        ));
+
+        let mut report = base_report();
+        report.set_diagnostics(diagnostics);
+
+        assert_eq!(report.diagnostics.len(), MAX_DIAGNOSTICS_PER_CLASS);
+        assert!(
+            report.diagnostics.iter().all(|d| d.slide == 1),
+            "the two slide-7 records must be the ones dropped"
+        );
+        assert_eq!(report.summary.dropped_total(), 2);
+    }
+
+    #[test]
+    fn truncation_is_byte_identical_across_shuffled_input_orders() {
+        // DX-INV-3 applied to the hostile case: truncation happens after
+        // the canonical sort, so which records survive is a function of
+        // the document, never of detector scheduling. Truncating before
+        // the sort would pass every other test in this file and fail
+        // exactly this one.
+        let base: Vec<Diagnostic> = (0..MAX_DIAGNOSTICS_PER_CLASS + 40)
+            .map(|i| {
+                let severity = match i % 3 {
+                    0 => Severity::Error,
+                    1 => Severity::Warning,
+                    _ => Severity::Info,
+                };
+                diag(
+                    DiagnosticClass::Overflow,
+                    severity,
+                    (i % 11) as u32,
+                    &format!("mixed#{i}"),
+                )
+            })
+            .collect();
+
+        // A fixed, reproducible permutation (odd-indexed records first,
+        // then even ones reversed) -- no RNG, so a failure here is
+        // reproducible rather than a flake.
+        let shuffled: Vec<Diagnostic> = base
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .chain(base.iter().step_by(2).rev())
+            .cloned()
+            .collect();
+        assert_eq!(shuffled.len(), base.len());
+
+        let mut r1 = base_report();
+        r1.set_diagnostics(base);
+        let mut r2 = base_report();
+        r2.set_diagnostics(shuffled);
+
+        assert!(r1.summary.truncated, "the fixture must actually truncate");
+        assert_eq!(
+            r1.to_json_string(),
+            r2.to_json_string(),
+            "a truncated report must be byte-identical across input orders"
+        );
+    }
+
+    #[test]
+    fn total_ceiling_bounds_the_report_when_every_class_sits_at_its_own_cap() {
+        // The per-class cap alone permits 9 x 10k = 90k records, well
+        // past the 50k total ceiling -- so this is the case that proves
+        // the total cap is load-bearing rather than decorative. Six
+        // classes at their own cap (60k) is the smallest fixture that
+        // clears 50k while still leaving classes untouched.
+        const CLASSES: usize = 6;
+        let mut diagnostics = Vec::with_capacity(CLASSES * MAX_DIAGNOSTICS_PER_CLASS);
+        for (n, class) in DiagnosticClass::ALL.into_iter().take(CLASSES).enumerate() {
+            for i in 0..MAX_DIAGNOSTICS_PER_CLASS {
+                // Severity constant per class, ascending with the class
+                // index, so the global keep-order has something to bite
+                // on: the last classes are the advisory ones and are what
+                // the total cap should shed.
+                let severity = match n {
+                    0 | 1 => Severity::Error,
+                    2 | 3 => Severity::Warning,
+                    _ => Severity::Info,
+                };
+                diagnostics.push(diag(class, severity, 1, &format!("c{n}#{i}")));
+            }
+        }
+        assert_eq!(diagnostics.len(), CLASSES * MAX_DIAGNOSTICS_PER_CLASS);
+
+        let mut report = base_report();
+        report.set_diagnostics(diagnostics);
+
+        assert_eq!(
+            report.diagnostics.len(),
+            MAX_DIAGNOSTICS_TOTAL,
+            "the total ceiling must bound the report even when no single \
+             class exceeded its own ceiling"
+        );
+        assert!(report.summary.truncated);
+        // `saturating_sub`, not `-`: these expectations are derived from
+        // the constants, and a *lowered* ceiling must land here as a
+        // readable assertion failure rather than as a const-eval overflow
+        // that never reaches the assertion at all.
+        assert_eq!(
+            report.summary.dropped_total(),
+            ((CLASSES * MAX_DIAGNOSTICS_PER_CLASS).saturating_sub(MAX_DIAGNOSTICS_TOTAL)) as u32
+        );
+        // Lowest severity first, globally: the two `info` classes are
+        // what the total cap sheds, and the errors are untouched.
+        assert_eq!(report.summary.errors, 2 * MAX_DIAGNOSTICS_PER_CLASS as u32);
+        assert_eq!(
+            report.summary.warnings,
+            2 * MAX_DIAGNOSTICS_PER_CLASS as u32
+        );
+        assert_eq!(
+            report.summary.infos,
+            MAX_DIAGNOSTICS_TOTAL.saturating_sub(4 * MAX_DIAGNOSTICS_PER_CLASS) as u32
+        );
     }
 
     #[test]
