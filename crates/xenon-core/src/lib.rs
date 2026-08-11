@@ -37,6 +37,18 @@
 //! scope and for why the other five named query kinds (`document`,
 //! `slide`, `shape`, `text`, `diagnostics`, `fonts`) parse but are not yet
 //! answered.
+//!
+//! **Third slice (this run)**: [`engine::Engine::render_png`] finally
+//! routes SPEC-07's own API-REQ-1 render operation through the facade.
+//! The pipeline it drives is not new — [`render::render_slide_png_with_theme`]
+//! has existed and been proven for many runs — but until now only
+//! `xenon-cli` called it, so `xenon-ffi`'s `xn_render_png`, `xenon-wasm`,
+//! and SPEC-12's server had no route to a rendered pixel at all (ARCH-REQ-1
+//! forbids them from reaching `xenon-model`/`xenon-layout`/`xenon-raster`
+//! themselves). [`render_opts`] parses that method's `opts_json` (one
+//! understood option, `"scale"`), and [`error::map_render_slide_error`]
+//! closes the last gap `render::RenderSlideError`'s own doc comment
+//! flagged ("not yet mapped to the frozen SPEC-07 error catalog").
 #![forbid(unsafe_code)]
 
 pub mod bundle;
@@ -56,6 +68,7 @@ pub mod open;
 pub mod pdf;
 pub mod presentation;
 pub mod render;
+pub(crate) mod render_opts;
 pub mod shape_kind;
 pub mod text;
 pub mod theme;

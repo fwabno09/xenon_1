@@ -111,7 +111,18 @@ pub(crate) fn not_yet_implemented_error(kind: &str) -> XnError {
 
 /// Skip ASCII JSON whitespace (space, tab, CR, LF — the exact four bytes
 /// the JSON grammar, RFC 8259 §2, names as insignificant whitespace).
-fn skip_ws(chars: &[char], mut i: usize) -> usize {
+///
+/// `pub(crate)` (with [`parse_string`], [`skip_number`], and [`skip_value`]
+/// below) as of the `render_png` slice: [`crate::render_opts`] needs the
+/// same four scanning primitives to read `render_png`'s own `opts_json`
+/// envelope, and a second hand-rolled copy of a JSON scanner in this crate
+/// is exactly what [`crate::error::json_escape_into`]'s own `pub(crate)`
+/// promotion already refused for the escaping direction ("same crate, same
+/// JSON posture, one escaper"). The module doc comment's "not `pub`
+/// outside this crate" line still holds verbatim — `pub(crate)` is not a
+/// public API commitment, and no general JSON *value* model is exposed
+/// here either way.
+pub(crate) fn skip_ws(chars: &[char], mut i: usize) -> usize {
     while matches!(chars.get(i), Some(' ' | '\t' | '\r' | '\n')) {
         i += 1;
     }
@@ -127,7 +138,7 @@ fn skip_ws(chars: &[char], mut i: usize) -> usize {
 /// documented need for astral-plane characters in a `"kind"` string, and a
 /// half-implemented surrogate-pair joiner would be more attack surface than
 /// the cases it would fix.
-fn parse_string(chars: &[char], i: usize) -> Result<(String, usize), String> {
+pub(crate) fn parse_string(chars: &[char], i: usize) -> Result<(String, usize), String> {
     if chars.get(i) != Some(&'"') {
         return Err(format!("expected '\"' to start a string at position {i}"));
     }
@@ -213,7 +224,7 @@ fn skip_literal(chars: &[char], i: usize, lit: &str) -> Result<usize, String> {
 /// Skip a JSON number (RFC 8259 §6 grammar, structurally — the digits are
 /// never parsed into a Rust numeric type since no caller of this module
 /// needs the value, only to skip past it correctly).
-fn skip_number(chars: &[char], mut i: usize) -> Result<usize, String> {
+pub(crate) fn skip_number(chars: &[char], mut i: usize) -> Result<usize, String> {
     if chars.get(i) == Some(&'-') {
         i += 1;
     }
@@ -255,7 +266,7 @@ fn skip_number(chars: &[char], mut i: usize) -> Result<usize, String> {
 /// tolerate arbitrary caller fields it does not itself understand
 /// (API-REQ-28's forward-compatibility rule) without needing a full value
 /// model — the value's *bytes* are skipped, never built into a Rust value.
-fn skip_value(chars: &[char], i: usize) -> Result<usize, String> {
+pub(crate) fn skip_value(chars: &[char], i: usize) -> Result<usize, String> {
     let i = skip_ws(chars, i);
     match chars.get(i) {
         Some('"') => parse_string(chars, i).map(|(_, next)| next),

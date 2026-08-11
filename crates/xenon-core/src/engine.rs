@@ -2,18 +2,23 @@
 //! listing": the first real slice of the `Engine` facade.
 //!
 //! [`Engine::open`], [`Engine::slide_count`], [`Engine::slide_size_emu`],
-//! and [`Engine::model_view`] exist so far — `model_view` only answers the
-//! `"meta"` query kind for now (API-REQ-4/5's other five named kinds
-//! parse but return a documented "recognized, not yet implemented"
+//! [`Engine::render_png`], and [`Engine::model_view`] exist so far —
+//! `model_view` only answers the `"meta"` query kind for now (API-REQ-4/5's
+//! other five named kinds parse but return a documented "recognized, not
+//! yet implemented"
 //! `E_QUERY`; see `crate::model_view`'s own module doc comment). Every
 //! other method the spec's "Rust surface listing" section names (`verify`,
-//! `render_png`, `thumbnail_png`, `compile_timeline`, `apply_transaction`,
-//! `last_changeset`, `reset_mutations`, `serialize`, `cancel_handle`) is
-//! still unimplemented. Handle lifecycle (API-REQ-24: the FFI slot
-//! registry, generations, busy/poisoned/closed states) is out of scope
-//! here too — this `Engine` is a bare Rust value with no interior
+//! `version_json`, `thumbnail_png`, `compile_timeline`,
+//! `apply_transaction`, `last_changeset`, `reset_mutations`, `serialize`,
+//! `cancel_handle`) is still unimplemented. Handle lifecycle (API-REQ-24:
+//! the FFI slot registry, generations, busy/poisoned/closed states) is out
+//! of scope here too — this `Engine` is a bare Rust value with no interior
 //! mutability; the spec's own text scopes the registry to "handle
-//! validation" at the FFI boundary, not to this crate.
+//! validation" at the FFI boundary, not to this crate. Cancellation
+//! (API-REQ-24's epoch model) is likewise absent: `render_png` runs to
+//! completion with no poll points, so the 50 ms poll bound the spec
+//! states is not met by this slice and no `E_CANCELLED` can be returned
+//! from anywhere in this module.
 //!
 //! **Why this lives in `xenon-core` and not `xenon-ffi`**, despite
 //! `xenon-ffi`'s own stub doc comment describing itself as owning "the
@@ -37,8 +42,8 @@ use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 
-use crate::error::{map_package_error, XnCode, XnError};
-use crate::render::slide_part_names;
+use crate::error::{map_package_error, map_render_slide_error, XnCode, XnError};
+use crate::render::{render_slide_png_with_theme, slide_part_names};
 
 /// API-REQ-28's named byte attachment. `blobs[0]` must be named
 /// `"document"`; further blobs (fonts, oracle reference renders) are
@@ -63,6 +68,32 @@ const MAX_TOTAL_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 #[derive(Debug)]
 pub struct Engine {
     package: Package,
+    /// The `blobs[0]` bytes, retained verbatim.
+    ///
+    /// **Why a copy rather than a borrow or a re-derivation.**
+    /// [`Engine::render_png`] hands raw `.pptx` bytes to
+    /// [`render_slide_png_with_theme`], whose whole pipeline
+    /// (`Package::open` -> lift -> layout -> raster) starts from bytes;
+    /// [`Package`] itself keeps inflated *parts*, not the original
+    /// container, so the bytes cannot be recovered from `package`, and
+    /// [`Blob`]'s borrow cannot outlive the [`Engine::open`] call that
+    /// received it. SPEC-07's own WASM section already names this exact
+    /// cost and accepts it — "the retained-blob copy that makes replay
+    /// possible is the one deliberate duplicate of the document in worker
+    /// memory, counted in the budget notes" — so retaining it here is the
+    /// spec's own architecture, not an accident. The copy is made only
+    /// after `Package::open` succeeds, so a doomed open (garbage bytes, a
+    /// CFB envelope, a blown container ceiling) never pays for it.
+    ///
+    /// This is also what makes API-REQ-26's "per-slide results are
+    /// byte-identical regardless of call order or interleaving" cheap to
+    /// honor: every `render_png` call re-derives everything from the same
+    /// immutable bytes, so there is no cross-call cached state that could
+    /// make call *n* differ from call *1*. It is equally the reason this
+    /// slice does *not* satisfy API-REQ-1's "layout cached per slide"
+    /// performance clause — nothing is cached at all yet, and each call
+    /// re-opens the package from scratch.
+    document: Vec<u8>,
 }
 
 /// API-REQ-28's blob-attachment grammar, checked before any byte of
@@ -169,25 +200,41 @@ impl Engine {
         let xml_limits = XmlLimits::default();
         let package = Package::open(blobs[0].bytes, &opc_limits, &xml_limits)
             .map_err(|e| map_package_error("open", &e))?;
-        Ok(Engine { package })
+        // Retained only after the open succeeds — see the `document`
+        // field's own doc comment for why the copy exists at all.
+        let document = blobs[0].bytes.to_vec();
+        Ok(Engine { package, document })
     }
 
-    /// API-REQ-4/5's `slide_count`: true presentation order
+    /// This `Engine`'s slide parts in true presentation order
     /// (`crate::presentation::slide_order`, `p:sldIdLst` resolved through
     /// the rel graph) when it resolves, falling back to
-    /// [`slide_part_names`]'s lexicographic stopgap when it doesn't —
-    /// the exact two-step fallback `crate::render`'s own private
-    /// `ordered_slide_part_names` helper already established. That
-    /// helper is not `pub`, and `render.rs` carries unrelated concurrent
-    /// work this run must not touch, so this function re-composes the
-    /// same two public calls directly rather than either duplicating
-    /// their logic or widening `render.rs`'s own surface.
+    /// [`slide_part_names`]'s lexicographic stopgap when it doesn't — the
+    /// exact two-step fallback `crate::render`'s own private
+    /// `ordered_slide_part_names` helper already established. That helper
+    /// is not `pub`, and `render.rs` carries unrelated concurrent work
+    /// this run must not touch, so this method re-composes the same two
+    /// public calls directly rather than either duplicating their logic
+    /// or widening `render.rs`'s own surface.
+    ///
+    /// **One list, two callers, on purpose.** [`Engine::slide_count`]
+    /// reports this list's length and [`Engine::render_png`] indexes into
+    /// it, so the count a caller reads and the index space it may then
+    /// address are the same list by construction — they cannot disagree
+    /// about which fallback fired, or about how many slides exist, even
+    /// for a deck where `slide_order` resolves a different set than the
+    /// content-type scan would.
+    fn ordered_slide_part_names(&self) -> Vec<String> {
+        let xml_limits = XmlLimits::default();
+        crate::presentation::slide_order(&self.package, &xml_limits)
+            .unwrap_or_else(|| slide_part_names(&self.package))
+    }
+
+    /// API-REQ-4/5's `slide_count`: the length of
+    /// [`Engine::ordered_slide_part_names`]'s list.
     #[must_use]
     pub fn slide_count(&self) -> u32 {
-        let xml_limits = XmlLimits::default();
-        let count = crate::presentation::slide_order(&self.package, &xml_limits)
-            .map_or_else(|| slide_part_names(&self.package).len(), |v| v.len());
-        u32::try_from(count).unwrap_or(u32::MAX)
+        u32::try_from(self.ordered_slide_part_names().len()).unwrap_or(u32::MAX)
     }
 
     /// App L C.2 / App F's `slide_size_emu`: the deck's slide dimensions
@@ -282,6 +329,72 @@ impl Engine {
             "{{\"modelview_version\":\"0.1\",\"kind\":\"meta\",\"slide_count\":{slide_count},\
              \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}}}}"
         )
+    }
+
+    /// API-REQ-1's `render_png`: "render = full pipeline per slide". This
+    /// is the first time the real rendering pipeline is reachable through
+    /// the `Engine` facade at all — `crate::render`'s entry points have
+    /// existed and been proven for many runs, but only `xenon-cli` ever
+    /// called them, so every non-CLI binding (`xenon-ffi`'s
+    /// `xn_render_png`, `xenon-wasm`, SPEC-12's server) had no route to a
+    /// rendered pixel. It adds no rendering *capability*: it resolves the
+    /// caller's arguments (index, options) against this already-open
+    /// package and then calls [`render_slide_png_with_theme`] — the
+    /// stable "current richest render entry point" that function's own
+    /// doc comment names, and the exact same function
+    /// [`crate::render::render_slide_by_index`] reaches for
+    /// [`crate::render::RenderFormat::Png`]. Same pipeline, same App K
+    /// B.10 pinned encoder settings, same bytes.
+    ///
+    /// **`slide` is 0-based**, unlike `xenon render --slide N`. API-REQ-4/5
+    /// freezes the rule for this surface — "indexes are 0-based everywhere
+    /// (frozen)" — while the CLI's 1-based flag is SPEC-11 ergonomics,
+    /// which SPEC-07's own responsibilities section explicitly lists under
+    /// "Must not own". The two therefore differ by exactly one, converted
+    /// at the CLI boundary; `engine_render_png_e2e.rs` pins the
+    /// correspondence by asserting `render_png(0, …)` is byte-identical to
+    /// `render_slide_by_index(…, Some(1), …)` rather than leaving it as a
+    /// comment that could rot.
+    ///
+    /// `opts_json` is parsed for real (not accepted-and-ignored the way
+    /// [`Engine::open`]'s own `opts_json` still is): see
+    /// [`crate::render_opts`] for the grammar — one understood option,
+    /// `"scale"`, accepted in both the JSON-number and JSON-string
+    /// spellings SPEC-07's own chapter uses, validated against App K
+    /// B.52's decimal grammar and `(0, 16.0]` range; every other field is
+    /// ignored per API-REQ-28's forward-compatibility rule.
+    ///
+    /// `&mut self` matches the Rust surface listing's signature exactly.
+    /// Nothing in this slice actually mutates — no layout cache exists yet
+    /// (API-REQ-1's "layout cached per slide, invalidated by mutation"
+    /// clause is *not* honored here; every call re-opens the package and
+    /// re-resolves the scene from the retained bytes), and the signature
+    /// is what lets that cache land later without an API break.
+    ///
+    /// # Errors
+    /// `E_INVALID_ARG` when `opts_json` is not a JSON object or names an
+    /// out-of-grammar `"scale"`; `E_RANGE` when `slide` is at or past
+    /// [`Engine::slide_count`] (SPEC-07's own edge-case list: "slide index
+    /// out of range (`E_RANGE`)"); otherwise whatever
+    /// [`crate::error::map_render_slide_error`] maps the render failure to
+    /// (`E_MALFORMED_REQUIRED` for an unparseable or non-shape-bearing
+    /// slide part, `E_INTERNAL` for a lift/raster invariant).
+    pub fn render_png(&mut self, slide: u32, opts_json: &str) -> Result<Vec<u8>, XnError> {
+        let opts = crate::render_opts::parse_render_opts("render_png", opts_json)?;
+        let names = self.ordered_slide_part_names();
+        let part_name = names.get(slide as usize).ok_or_else(|| {
+            XnError::with_details(
+                XnCode::Range,
+                "render_png",
+                format!(
+                    "slide index {slide} out of range (deck has {} slide(s), 0-based)",
+                    names.len()
+                ),
+                &format!("{{\"requested\":{slide},\"available\":{}}}", names.len()),
+            )
+        })?;
+        render_slide_png_with_theme(&self.document, part_name, opts.scale_fx)
+            .map_err(|e| map_render_slide_error("render_png", &e))
     }
 }
 

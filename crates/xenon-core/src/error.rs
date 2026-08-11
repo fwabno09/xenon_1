@@ -19,13 +19,15 @@
 //! **Not yet mapped here** (an honest scope note, not an oversight this
 //! run missed): `xenon_model::lift::LiftError`, `xenon_model::edit::
 //! EditError`, `xenon_opc::writer::WriteError`. None of them are
-//! reachable from [`crate::engine::Engine::open`]/[`crate::engine::Engine::
-//! slide_count`] yet (this run's own slice covers only `open`'s fatal
-//! class), and `EditError`'s own doc comment already states it
-//! deliberately sits outside this catalog until a real `apply_transaction`
-//! lands ("a first-slice standalone function is not the API boundary
-//! those codes describe"). Extend this module's `map_*` functions, not a
-//! second file, when that day comes.
+//! reachable from any [`crate::engine::Engine`] method that exists today
+//! (`open`/`slide_count`/`slide_size_emu`/`render_png`/`model_view`), and
+//! `EditError`'s own doc comment already states it deliberately sits
+//! outside this catalog until a real `apply_transaction` lands ("a
+//! first-slice standalone function is not the API boundary those codes
+//! describe"). Extend this module's `map_*` functions, not a second file,
+//! when that day comes — which is exactly what [`map_render_slide_error`]
+//! does for `crate::render::RenderSlideError`, newly reachable now that
+//! `Engine::render_png` exists.
 //!
 //! **Now mapped, this slice:** `xenon_opc::package_loss::
 //! DetectPackageLossesError` ([`map_detect_package_losses_error`]) — the
@@ -36,6 +38,8 @@
 use xenon_model::package::PackageError;
 use xenon_opc::container::ContainerError;
 use xenon_opc::package_loss::DetectPackageLossesError;
+
+use crate::render::RenderSlideError;
 
 /// The frozen v0.1 error catalog (API-REQ-25, spec07.tex §"Error model").
 /// Discriminants match the spec text's own numbering exactly:
@@ -325,6 +329,78 @@ pub fn map_detect_package_losses_error(stage: &str, e: &DetectPackageLossesError
     }
 }
 
+/// The `RenderSlideError` -> `XnError` mapping, reachable as of
+/// [`crate::engine::Engine::render_png`] (that method is this function's
+/// only caller today). `RenderSlideError`'s own doc comment predicted
+/// this: "Not yet mapped to the frozen SPEC-07 error catalog (that
+/// mapping is a real public-API ticket); this is the crate-internal rich
+/// form" — this is that ticket's mapping, and it lives here rather than
+/// in `render.rs` because this module is the single cross-boundary
+/// mapping site (see the module doc comment).
+///
+/// The four interpretation choices worth recording, since none of the
+/// six variants is named verbatim in Appendix D's registry:
+///
+/// * `Package` cannot actually fire from `Engine::render_png` — the
+///   engine only ever re-renders bytes whose `Package::open` already
+///   succeeded inside [`crate::engine::Engine::open`] — but it is mapped
+///   through [`map_package_error`] rather than collapsed to
+///   `E_INTERNAL`, so that if a future caller does reach it (a
+///   standalone render entry point growing a catalog-facing wrapper) it
+///   reports the same code the same bytes would have reported at `open`.
+///   One rich variant, one catalog code, regardless of which call site
+///   surfaced it.
+/// * `PartNotFound` is `E_INTERNAL`, not `E_RANGE`/`E_UNKNOWN_OBJECT`:
+///   `Engine::render_png` resolves the part name out of *its own*
+///   already-open package before calling, so a missing part means this
+///   crate contradicted itself, which is precisely what API-REQ-25's
+///   `E_INTERNAL` is for. A caller-supplied index that is out of range
+///   never reaches here at all — `Engine::render_png` rejects it with
+///   `E_RANGE` (the spec's own edge-case list: "slide index out of range
+///   (`E_RANGE`)") before any render is attempted.
+/// * `NotShapeBearing` and `XmlParse` are `E_MALFORMED_REQUIRED`: the
+///   part the caller asked to render is required OOXML structure *for
+///   that request*, even though API-REQ-28's fatal-at-`open` set
+///   deliberately excludes individual slides ("every other malformed
+///   part is preserved-opaque + diagnosed, never fatal" — a rule about
+///   `open`, which is why such a deck opens fine and only fails here,
+///   per-slide, when that specific slide is asked for).
+/// * `Lift` and `Raster` are `E_INTERNAL`: `lift_part`'s own error class
+///   is documented as its internal-invariant class (not caller input),
+///   and a raster-backend failure on a scene this crate itself built is
+///   likewise an engine defect, not a statement about the document.
+#[must_use]
+pub fn map_render_slide_error(stage: &str, e: &RenderSlideError) -> XnError {
+    match e {
+        RenderSlideError::Package(inner) => map_package_error(stage, inner),
+        RenderSlideError::PartNotFound => XnError::new(
+            XnCode::Internal,
+            stage,
+            "slide part resolved from this package's own part list is missing at render time",
+        ),
+        RenderSlideError::NotShapeBearing => XnError::new(
+            XnCode::MalformedRequired,
+            stage,
+            "E_MALFORMED_REQUIRED: requested slide part has no p:cSld/p:spTree spine",
+        ),
+        RenderSlideError::XmlParse(detail) => XnError::new(
+            XnCode::MalformedRequired,
+            stage,
+            format!("E_MALFORMED_REQUIRED: requested slide part failed to parse: {detail}"),
+        ),
+        RenderSlideError::Lift(detail) => XnError::new(
+            XnCode::Internal,
+            stage,
+            format!("model lift internal invariant: {detail}"),
+        ),
+        RenderSlideError::Raster(detail) => XnError::new(
+            XnCode::Internal,
+            stage,
+            format!("rasterization failed: {detail}"),
+        ),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -506,5 +582,72 @@ mod tests {
             "two different DetectPackageLossesError variants must not collapse \
              to the same stage string"
         );
+    }
+
+    /// Every `RenderSlideError` variant maps to its documented catalog
+    /// code — the whole six-variant table at once (structure, not just
+    /// the common case), so a variant added later without a mapping
+    /// decision fails to compile here rather than silently inheriting a
+    /// neighbor's code.
+    #[test]
+    fn map_render_slide_error_covers_every_variant_with_the_right_code() {
+        let table: &[(RenderSlideError, i32, &str)] = &[
+            (
+                RenderSlideError::Package(PackageError::Container(ContainerError::Encrypted)),
+                13,
+                "E_ENCRYPTED",
+            ),
+            (
+                RenderSlideError::Package(PackageError::MalformedRequired {
+                    detail: "missing [Content_Types].xml",
+                }),
+                3,
+                "E_MALFORMED_REQUIRED",
+            ),
+            (RenderSlideError::PartNotFound, 99, "E_INTERNAL"),
+            (RenderSlideError::NotShapeBearing, 3, "E_MALFORMED_REQUIRED"),
+            (
+                RenderSlideError::XmlParse("unexpected eof".to_string()),
+                3,
+                "E_MALFORMED_REQUIRED",
+            ),
+            (
+                RenderSlideError::Lift("invariant".to_string()),
+                99,
+                "E_INTERNAL",
+            ),
+            (
+                RenderSlideError::Raster("pixmap alloc".to_string()),
+                99,
+                "E_INTERNAL",
+            ),
+        ];
+        for (e, code, name) in table {
+            let mapped = map_render_slide_error("render_png", e);
+            assert_eq!(mapped.code(), *code, "code for {e:?}");
+            assert_eq!(mapped.name(), *name, "name for {e:?}");
+            assert_eq!(mapped.stage(), "render_png", "stage for {e:?}");
+        }
+    }
+
+    /// The detail carried by a rich variant must reach the record rather
+    /// than being dropped for a generic message — two different
+    /// `XmlParse` details must not collapse to the same record (the same
+    /// "not a hardcoded constant" check
+    /// [`resource_error_details_reflect_the_specific_limit_not_a_constant`]
+    /// already applies to `E_RESOURCE`).
+    #[test]
+    fn map_render_slide_error_keeps_each_variants_own_detail_text() {
+        let a = map_render_slide_error(
+            "render_png",
+            &RenderSlideError::XmlParse("unclosed p:sp".to_string()),
+        );
+        let b = map_render_slide_error(
+            "render_png",
+            &RenderSlideError::XmlParse("bad attribute".to_string()),
+        );
+        assert!(a.message().contains("unclosed p:sp"), "{}", a.message());
+        assert!(b.message().contains("bad attribute"), "{}", b.message());
+        assert_ne!(a.record(), b.record());
     }
 }
