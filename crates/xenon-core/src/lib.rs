@@ -27,15 +27,23 @@
 //! model`/`xenon-opc` directly, so the real `Engine` has to live here
 //! (module M6's "one core"), not in any binding crate.
 //!
-//! **Second slice (this run, round 2)**: [`model_view`] gives
-//! `Engine::model_view` its first real query kind, `"meta"` (API-REQ-4/5)
-//! — a hand-rolled JSON query parser (still no `serde_json` in this
-//! workspace) plus a hand-rolled JSON response, following the exact same
-//! no-dependency posture [`error`]'s own record-building already
-//! established. See [`model_view`]'s module doc comment for the parser's
-//! scope and for why the other five named query kinds (`document`,
-//! `slide`, `shape`, `text`, `diagnostics`, `fonts`) parse but are not yet
-//! answered.
+//! **Second slice (round 2)**: [`model_view`] gave `Engine::model_view`
+//! its first real query kind, `"meta"` (API-REQ-4/5) — a hand-rolled JSON
+//! query parser (still no `serde_json` in this workspace) plus a
+//! hand-rolled JSON response, following the exact same no-dependency
+//! posture [`error`]'s own record-building already established.
+//!
+//! **Third slice (this run, round 4)**: four more of API-REQ-4/5's named
+//! query kinds answer for real — `document` (the paginated slide list),
+//! `slide` {index} (one slide's top-level shapes in z-order, paginated),
+//! `shape` {object_id}, and `text` {object_id} — each composed from
+//! capability this workspace already had ([`presentation::
+//! typed_slide_order`], `xenon_model::lift::lift_part`,
+//! `xenon_layout::geometry::resolve_shape_rects`,
+//! `xenon_model::object_id::ObjectId`'s SPEC-01 §5.1 derivations). The
+//! two that remain, `diagnostics` and `fonts`, still return a typed
+//! `E_QUERY`: [`model_view`]'s own module doc comment states exactly why
+//! each is deliberately unanswered rather than merely unbuilt.
 #![forbid(unsafe_code)]
 
 pub mod bundle;

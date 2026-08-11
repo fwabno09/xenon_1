@@ -1,11 +1,14 @@
 //! SPEC-07 §"Interfaces (summary; full contracts App. L)" / "Rust surface
 //! listing": the first real slice of the `Engine` facade.
 //!
-//! [`Engine::open`], [`Engine::slide_count`], and (this run, round 2)
-//! [`Engine::model_view`] exist so far — `model_view` only answers the
-//! `"meta"` query kind for now (API-REQ-4/5's other five named kinds
-//! parse but return a documented "recognized, not yet implemented"
-//! `E_QUERY`; see `crate::model_view`'s own module doc comment). Every
+//! [`Engine::open`], [`Engine::slide_count`], and [`Engine::model_view`]
+//! exist so far. `model_view` answers five of API-REQ-4/5's seven named
+//! query kinds — `meta` (an earlier round), plus `document`, `slide`,
+//! `shape`, and `text` (this round) — and returns a documented
+//! "recognized, not yet implemented" `E_QUERY` for the two that remain,
+//! `diagnostics` and `fonts`; `crate::model_view`'s own module doc comment
+//! states exactly why each of those two is deliberately unanswered rather
+//! than merely unbuilt. Every
 //! other method the spec's "Rust surface listing" section names (`verify`,
 //! `render_png`, `thumbnail_png`, `compile_timeline`, `apply_transaction`,
 //! `last_changeset`, `reset_mutations`, `serialize`, `cancel_handle`) is
@@ -38,7 +41,6 @@ use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 
 use crate::error::{map_package_error, XnCode, XnError};
-use crate::render::slide_part_names;
 
 /// API-REQ-28's named byte attachment. `blobs[0]` must be named
 /// `"document"`; further blobs (fonts, oracle reference renders) are
@@ -173,45 +175,84 @@ impl Engine {
     }
 
     /// API-REQ-4/5's `slide_count`: true presentation order
-    /// (`crate::presentation::slide_order`, `p:sldIdLst` resolved through
-    /// the rel graph) when it resolves, falling back to
-    /// [`slide_part_names`]'s lexicographic stopgap when it doesn't —
-    /// the exact two-step fallback `crate::render`'s own private
-    /// `ordered_slide_part_names` helper already established. That
-    /// helper is not `pub`, and `render.rs` carries unrelated concurrent
-    /// work this run must not touch, so this function re-composes the
-    /// same two public calls directly rather than either duplicating
-    /// their logic or widening `render.rs`'s own surface.
+    /// (`p:sldIdLst` resolved through the rel graph) when it resolves,
+    /// falling back to a lexicographic stopgap when it doesn't — the exact
+    /// two-step fallback `crate::render`'s own private
+    /// `ordered_slide_part_names` helper already established. That helper
+    /// is not `pub`, and `render.rs` carries unrelated concurrent work this
+    /// run must not touch, so the two steps are composed in
+    /// [`crate::model_view::ordered_slides`] instead — **the same one
+    /// helper every `model_view` query kind addresses slides through**, so
+    /// `slide_count`, `meta`'s `slide_count` field, `document`'s item list,
+    /// and `slide {index}`'s index resolution can never silently disagree
+    /// about which slides exist or in what order.
     #[must_use]
     pub fn slide_count(&self) -> u32 {
         let xml_limits = XmlLimits::default();
-        let count = crate::presentation::slide_order(&self.package, &xml_limits)
-            .map_or_else(|| slide_part_names(&self.package).len(), |v| v.len());
+        let count = crate::model_view::ordered_slides(&self.package, &xml_limits).len();
         u32::try_from(count).unwrap_or(u32::MAX)
     }
 
-    /// API-REQ-4/5's `model_view`: this run answers exactly one of the six
-    /// named query kinds, the read-only `"meta"` kind ("versions, slide
-    /// size"). `query_json`'s grammar and the other five kinds' handling
-    /// (parsed but reported as recognized-not-yet-implemented, vs. a truly
-    /// unknown kind string) both live in [`crate::model_view`] — see that
-    /// module's own doc comment for the full reasoning. `&mut self` matches
-    /// the Rust surface listing's signature exactly even though this
-    /// slice's `"meta"` handler does not itself need mutable access (no
-    /// lazy layout is triggered by a slide-count/slide-size read) — a
-    /// future kind that does trigger layout (`shape`/`text`) can land
-    /// without a signature break.
+    /// API-REQ-4/5's `model_view`. This run answers five of the seven
+    /// names in that requirement's own list — `meta` (versions + slide
+    /// size, a prior round), `document`, `slide` {index}, `shape`
+    /// {object_id}, and `text` {object_id} — and returns a typed,
+    /// documented `E_QUERY` for the remaining two, `diagnostics` and
+    /// `fonts`. The reason each of those two is *deliberately* unanswered
+    /// (not merely unbuilt) is stated in full in [`crate::model_view`]'s
+    /// own module doc comment; the short version is that this engine can
+    /// currently produce a `diagnostics` list that is systematically
+    /// incomplete in a way a caller cannot detect, and a `fonts` list that
+    /// is a build-time constant rather than a fact about the caller's
+    /// document. Neither is a shape worth freezing into a read API.
+    ///
+    /// `query_json`'s grammar, every response body, and the
+    /// recognized-but-unimplemented vs. truly-unknown distinction all live
+    /// in [`crate::model_view`]. `&mut self` matches the Rust surface
+    /// listing's signature exactly even though none of the five answered
+    /// kinds needs mutable access today (lift results are not yet cached
+    /// on the handle — each query re-lifts the parts it reads; a slice
+    /// that adds that cache, or the lazy layout the signature was written
+    /// for, can land without an API break).
     ///
     /// # Errors
     /// `E_QUERY` when `query_json` fails to parse, names no `"kind"`
-    /// field, names a kind outside API-REQ-4/5's six-kind grammar, or names
-    /// a real kind this slice does not yet answer.
+    /// field, names a kind outside API-REQ-4/5's grammar, omits a
+    /// parameter the named kind requires, carries a malformed parameter,
+    /// or names one of the two kinds this engine deliberately does not
+    /// answer; `E_RANGE` for a well-formed slide index past the last
+    /// slide; `E_UNKNOWN_OBJECT` for a canonical `object_id` that matches
+    /// no object in any slide.
     pub fn model_view(&mut self, query_json: &str) -> Result<String, XnError> {
-        let kind = crate::model_view::parse_query_kind(query_json)?;
-        match kind.as_str() {
+        let query = crate::model_view::parse_query(query_json)?;
+        let limits = XmlLimits::default();
+        match query.kind.as_str() {
             "meta" => Ok(self.model_view_meta()),
-            other if crate::model_view::SUPPORTED_KINDS.contains(&other) => {
-                Err(crate::model_view::not_yet_implemented_error(other))
+            "document" => {
+                let page = crate::model_view::resolve_page(&query)?;
+                Ok(crate::model_view::document_response(
+                    &self.package,
+                    &limits,
+                    &page,
+                ))
+            }
+            "slide" => {
+                let index = query
+                    .index
+                    .ok_or_else(|| crate::model_view::missing_parameter_error("slide", "index"))?;
+                let page = crate::model_view::resolve_page(&query)?;
+                crate::model_view::slide_response(&self.package, &limits, index, &page)
+            }
+            "shape" => {
+                let hex = crate::model_view::require_object_id("shape", &query)?;
+                crate::model_view::shape_response(&self.package, &limits, hex)
+            }
+            "text" => {
+                let hex = crate::model_view::require_object_id("text", &query)?;
+                crate::model_view::text_response(&self.package, &limits, hex)
+            }
+            kind @ ("diagnostics" | "fonts") => {
+                Err(crate::model_view::not_yet_implemented_error(kind))
             }
             other => Err(crate::model_view::unknown_kind_error(other)),
         }
@@ -237,8 +278,9 @@ impl Engine {
             crate::presentation::DEFAULT_SLIDE_H_EMU,
         ));
         let slide_count = self.slide_count();
+        let version = crate::model_view::MODELVIEW_VERSION;
         format!(
-            "{{\"modelview_version\":\"0.1\",\"kind\":\"meta\",\"slide_count\":{slide_count},\
+            "{{\"modelview_version\":\"{version}\",\"kind\":\"meta\",\"slide_count\":{slide_count},\
              \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}}}}"
         )
     }
@@ -444,19 +486,25 @@ mod tests {
         assert!(err.record().contains("\"supported\":[\"document\""));
     }
 
-    /// A kind string that *is* one of the six named in the spec, but that
-    /// this Engine slice does not yet answer, is still `E_QUERY` (the
+    /// A kind string that *is* one of the names in the spec, but that this
+    /// Engine slice deliberately does not answer, is still `E_QUERY` (the
     /// catalog has no separate "not implemented" code) but with a message
-    /// distinguishable from the truly-unknown case.
+    /// distinguishable from the truly-unknown case. Both remaining kinds
+    /// are checked, not just one — `crate::model_view`'s own module doc
+    /// comment gives each its own separate reason, so a change that
+    /// accidentally started answering one of them must not hide behind the
+    /// other.
     #[test]
     fn model_view_reports_a_recognized_but_unimplemented_kind_distinctly() {
         let mut engine = open_real_fixture("minimal.pptx");
-        let err = engine
-            .model_view(r#"{"kind":"slide"}"#)
-            .expect_err("an unimplemented kind must still fail, honestly");
-        assert_eq!(err.code(), 11);
-        assert_eq!(err.name(), "E_QUERY");
-        assert!(err.message().contains("not yet implemented"));
+        for kind in ["diagnostics", "fonts"] {
+            let err = engine
+                .model_view(&format!("{{\"kind\":\"{kind}\"}}"))
+                .expect_err("an unimplemented kind must still fail, honestly");
+            assert_eq!(err.code(), 11, "kind {kind}");
+            assert_eq!(err.name(), "E_QUERY", "kind {kind}");
+            assert!(err.message().contains("not yet implemented"), "kind {kind}");
+        }
     }
 
     /// Malformed `query_json` (not valid JSON at all) must not panic —
