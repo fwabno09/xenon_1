@@ -137,15 +137,15 @@
       "state": "P",
       "since": "0.1.0",
       "owner": "08",
-      "phase": "Phase 2/3 per appendix/appG.tex (xenon-anim crate is currently an empty 3-line stub -- no compiler exists to promote toward yet)",
-      "diag": "--- (falls under the same generic root-level UnknownBag mechanism as clrMapOvr; no dedicated diagnostic)",
-      "fixtures": [],
+      "phase": "Phase 2/3 per appendix/appG.tex. Round-3 correction (2026-08-10): the round-1 note that 'xenon-anim is an empty 3-line stub' is no longer true -- the crate is a real compiler (timing-tree walk, spTgt->ObjectId target resolution, ms/trigger normalization, deterministic pre-order ids + absolute-time flattening) and, as of this commit, has a real production call site in xenon_core::engine::Engine::compile_timeline. The state stays P, not M, for the reasons in notes below.",
+      "diag": "unsupported-feature / broken-reference / invalid-value / invalid-structure, surfaced in the diagnostics[] array of the IR document Engine::compile_timeline returns (xenon_anim::diag::Diagnostic -> xenon_core::timeline::push_diagnostic). Not yet mapped into the shared SPEC-06 Diagnostic envelope (no diagnostic_id/severity/object_id/hint), so this is a dedicated diagnostic surface but not the project-wide one. The p:timing bytes themselves still round-trip through the same generic root-level UnknownBag mechanism as clrMapOvr, untouched by the compile.",
+      "fixtures": ["00_smoke/anim-timing"],
       "attr_mask": null,
       "delta": null,
       "ppt_notes": [],
-      "tickets": ["fixture-gap: none of the four 00_smoke fixtures contain p:timing or p:transition, so this row's preservation claim is verified only by reading xenon_model::lift::lift_part's capture predicate (same mechanism proven live by the root-level-unlifted-siblings-of-cSld row above), not by a fixture that actually round-trips a real timing tree", "appendix/appG.tex lists 'Animation typed effect set' and 'Slide transitions' as M ('compile') / owner 08 -- crates/xenon-anim/src/lib.rs is a 3-line doc-comment-only stub as of this commit, so no compiler exists; the honest current state is P (generic preservation), not M"],
+      "tickets": ["appendix/appG.tex lists 'Animation typed effect set' and 'Slide transitions' as M ('compile') / owner 08. As of this commit p:timing is compiled but NOT typed-classified (no effects_set_v0 lookup, so no effect/class pair) and p:transition is not compiled at all, so the honest state remains P for this row as a whole rather than M.", "the Timeline IR document Engine::compile_timeline emits fills about seven of Appendix E section 3's ~30 leaf fields; transition, edges[], media_deps, effect, class, delay_ms, dir, iterate and autoreverse are all absent because no layer below models them (crates/xenon-core/src/timeline.rs's module doc comment carries the field-by-field count)."],
       "handler": null,
-      "notes": "recorded despite the fixture-gap because OOXML-REQ-1 requires every construct the corpus (eventually) exercises to have exactly one grid row, and this correction to appendix/appG.tex's claim is itself the finding worth keeping."
+      "notes": "Round 3 (2026-08-10) closed this row's original fixture-gap: corpus/00_smoke/anim-timing.pptx is a real .pptx carrying a real <p:timing> block (click-gated seq, after-previous par, p:set/p:animEffect behaviors, mainSeq prev/next nav conditions, one deliberately-unresolvable spTgt and one deliberately-unmapped p:animClr), and crates/xenon-core/tests/compile_timeline_e2e.rs pins the exact IR JSON bytes it produces through the real Engine entry point. State stays P rather than M on two grounds: p:timing is still never lifted into xenon-model's typed tree (it lives byte-verbatim in LiftedPart::root_unknown and is re-parsed on demand), and p:transition -- the other half of this row -- has no compiler at all."
     },
     {
       "row": "package-open-rejection-cfb-and-non-opc",

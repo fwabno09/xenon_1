@@ -1,0 +1,507 @@
+//! SPEC-07 API-REQ-18 / App L C.2 `compile_timeline`'s serializer: the
+//! Timeline IR JSON that [`crate::engine::Engine::compile_timeline`]
+//! returns.
+//!
+//! **This module adds no compilation capability at all.** Every field
+//! below is a projection of something `xenon-anim` already computes
+//! (`xenon_anim::node::compile_timing` -> `xenon_anim::flatten::flatten`);
+//! this module's entire job is to turn that Rust tree into the versioned,
+//! byte-stable JSON document App L C.2 promises callers ("emits TimelineIR
+//! JSON with `ir_version`"), because until this run `xenon-anim` had **no
+//! production call site whatsoever** — it was reachable only from its own
+//! test suite and from `crates/xenon-core/tests/anim_e2e.rs`. That is the
+//! gap this module and [`crate::engine::Engine::compile_timeline`] close.
+//!
+//! ## Honest coverage: what fraction of the IR schema this actually fills
+//!
+//! Appendix E §3 (`xenon-ir-0.1.json`) is the normative schema. Counting
+//! its leaf fields: 6 at the document level (`ir_version`, `slide`,
+//! `transition`, `nodes`, `edges`, `media_deps`), 5 inside `transition`
+//! (`kind`, `dir`, `duration_ms`, `advance.on_click`, `advance.after_ms`),
+//! 15 on a node (`id`, `kind`, `effect`, `class`, `target.object_id`,
+//! `duration_ms`, `delay_ms`, `dir`, `iterate.unit`, `iterate.interval_ms`,
+//! `repeat`, `autoreverse`, `children`, `trigger`, `reason`, counting
+//! `source.part`/`source.path` as one), and 4 on an edge (`edge`, `from`,
+//! `relation`, `delay_ms`) — about thirty in total.
+//!
+//! **This emitter fills seven of them**: `ir_version`, `slide`, `nodes`,
+//! and per node `id`, `kind`, `target.object_id`, `duration_ms`,
+//! `repeat`, `children`, `trigger`, `reason`, `source.part`. It does
+//! **not** emit `transition`, `edges`, `media_deps`, `effect`, `class`,
+//! `delay_ms`, `dir`, `iterate`, or `autoreverse`, and it cannot: the
+//! compiler behind it models none of them (see `xenon_anim`'s own
+//! top-level "What this slice deliberately does NOT do" list — typed
+//! effect classification against `effects_set_v0`, `p:transition`,
+//! `p:bldLst`, `media_deps` collection, and keyframe/`tavLst` parsing are
+//! all still absent). Emitting a `"class":"entrance"` or an
+//! `"effect":"fade"` here would be this layer inventing a classification
+//! no layer below it performed — exactly the kind of fabricated breadth
+//! this codebase's own scope notes exist to prevent.
+//!
+//! ## Extension fields (named, not smuggled)
+//!
+//! `xenon-anim` models a few things Appendix E §3 has no slot for. Rather
+//! than drop them on the last hop (a silent loss between the compiler and
+//! its only consumer, which AC-REQ-3's "the IR can always say what it
+//! didn't understand" contract argues against), they are emitted under
+//! names that are clearly not schema fields: `span_end_ms` (document
+//! level — [`xenon_anim::flatten::flatten`]'s own returned overall span
+//! end), `start_ms` (per node — the absolute start the AC-REQ-10
+//! flattening pass computed; Appendix E has only the *relative*
+//! `delay_ms`, which is a different quantity), `element` (a behavior's own
+//! raw tag name, the honest stand-in for the `effect`/`class` pair this
+//! slice cannot fill), `ctn_id`/`fill`/`node_type` (the authored
+//! `p:cTn@id`/`@fill`/`@nodeType`), `nav_triggers` (a `p:seq`'s own
+//! `prevCondLst`/`nextCondLst`, which the v1.9 mapping table says to
+//! record but Appendix E gives no field for), `approx` (the v1.9 mapping
+//! table's own `approx:"excl_as_par"`/`approx:"unmapped_element"` marks),
+//! `from_ctn_id` (see below), and `diagnostics` (which Appendix E §3 omits
+//! but spec08.tex's own "Worked IR example" shows at the document level,
+//! `"diagnostics":[]`). The schema declares no `additionalProperties:
+//! false`, so a 0.1-pinned consumer still parses this document.
+//!
+//! **`from_ctn_id`, not `from`.** Appendix E's `edge` definition says
+//! `from` "resolves to a node id or the edge compiles opaque". An
+//! `evt="onBegin"`/`"onEnd"` condition carries a `p:tn@val` pointing at an
+//! *authored* `p:cTn@id`, and `xenon-anim` deliberately stops there
+//! ([`xenon_anim::trigger::Trigger::NodeBegin`]'s own doc comment: "not
+//! yet an IR node id"). Emitting that raw number in a field named `from`
+//! would tell a consumer it is an `"n"`+ordinal node id when it is not, so
+//! it is emitted under a distinct name; `ctn_id` on every node is what
+//! makes the reference resolvable client-side in the meantime.
+//!
+//! ## Two spec shapes, and which one this follows
+//!
+//! spec08.tex carries two mutually inconsistent IR encodings: Appendix
+//! E §3's flat `nodes[]` array with `children` as id references, and the
+//! v1.9 "Worked IR example"'s nested `{"root":{"t":"seq","ch":[…]}}` form
+//! with abbreviated keys. They cannot both be produced. This module
+//! follows **Appendix E §3**, on the grounds that App E is the section
+//! spec08.tex's own "IR full schema (normative)" heading points at
+//! ("Appendix E §3 carries the JSON Schema") while the worked example is
+//! illustrative prose — flagged here rather than silently resolved, the
+//! same posture `xenon_anim::flatten`'s own top doc comment takes for
+//! AC-REQ-10's three-way self-contradiction.
+//!
+//! ## Determinism
+//!
+//! AC-REQ-10 requires `nodes[]` in id order. Ids come from
+//! [`xenon_anim::flatten::flatten`]'s monotonic pre-order counter, so a
+//! pre-order emission walk *is* id order — no sort is performed, and none
+//! is needed. Every optional key is emitted at a fixed position in a fixed
+//! order (see [`push_node`]), so the same document always produces the
+//! same bytes; the tests in this module and in
+//! `crates/xenon-core/tests/compile_timeline_e2e.rs` pin the exact string,
+//! not a `contains` check — the same posture `crate::error::XnError::
+//! record` and `crate::engine::Engine::model_view`'s `"meta"` response
+//! already established, for the same reason (no JSON library exists in
+//! this workspace to guarantee key order for us).
+
+use xenon_anim::diag::Diagnostic;
+use xenon_anim::flatten::FlatNode;
+use xenon_anim::node::{CommonTimeNode, ContainerKind};
+use xenon_anim::time::{ClockValue, RepeatCount};
+use xenon_anim::trigger::Trigger;
+
+use crate::error::json_string;
+
+/// `xenon-ir-0.1.json`'s version this emitter implements (AC-INV-4/
+/// API-REQ-18: the IR is independently versioned from the engine).
+/// Bump alongside any field-shape change to the JSON built below.
+pub(crate) const IR_VERSION: &str = "0.1";
+
+/// Serialize one slide's compiled timeline into the Appendix E §3
+/// document. `root` is `None` for the "no `p:timing`" / "empty
+/// `p:timing`" cases, which spec08.tex's own edge-case table requires to
+/// produce "IR with no nodes; no diagnostics" — an empty `nodes[]`, not
+/// an error and not a missing document.
+///
+/// `span_end` is [`xenon_anim::flatten::flatten`]'s own second return
+/// value (the whole tree's overall span end, `None` when a click/nav gate
+/// or an indefinite duration makes it genuinely unknowable at compile
+/// time); it is emitted as the extension field `span_end_ms`.
+///
+/// `part_name` is the slide part this timeline was compiled from — it
+/// backs Appendix E's `source.part` on opaque nodes, and is threaded in
+/// rather than read off the nodes because `xenon_anim::flatten::
+/// FlatUnmapped` records no part of its own (every node in one call comes
+/// from one part by construction).
+pub(crate) fn timeline_ir_json(
+    slide_index: u32,
+    part_name: &str,
+    root: Option<&FlatNode>,
+    span_end: Option<u32>,
+    diags: &[Diagnostic],
+) -> String {
+    let mut out = String::new();
+    out.push_str("{\"ir_version\":");
+    out.push_str(&json_string(IR_VERSION));
+    out.push_str(",\"slide\":");
+    out.push_str(&slide_index.to_string());
+    out.push_str(",\"span_end_ms\":");
+    push_opt_u32(span_end, &mut out);
+    out.push_str(",\"nodes\":[");
+    if let Some(node) = root {
+        let mut first = true;
+        push_node(node, part_name, &mut first, &mut out);
+    }
+    out.push_str("],\"diagnostics\":[");
+    for (i, d) in diags.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_diagnostic(d, &mut out);
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Emit `node` and then, recursively and in document order, its children
+/// — a pre-order walk, which is exactly AC-REQ-10's own id order (see
+/// this module's "Determinism" note). `first` tracks comma placement
+/// across the whole flattened array rather than per recursion level.
+fn push_node(node: &FlatNode, part_name: &str, first: &mut bool, out: &mut String) {
+    if *first {
+        *first = false;
+    } else {
+        out.push(',');
+    }
+    match node {
+        FlatNode::Container(c) => {
+            out.push_str("{\"id\":");
+            out.push_str(&json_string(&c.id));
+            out.push_str(",\"kind\":");
+            out.push_str(match c.kind {
+                ContainerKind::Par => "\"par\"",
+                ContainerKind::Seq => "\"seq\"",
+            });
+            if c.excl_as_par {
+                // v1.9 node-mapping table: `p:excl` -> "par +
+                // approx:"excl_as_par"".
+                out.push_str(",\"approx\":\"excl_as_par\"");
+            }
+            out.push_str(",\"start_ms\":");
+            push_opt_u32(c.start_ms, out);
+            push_common_time_node(&c.ctn, out);
+            if !c.nav_triggers.is_empty() {
+                out.push_str(",\"nav_triggers\":[");
+                for (i, t) in c.nav_triggers.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    push_trigger(t, out);
+                }
+                out.push(']');
+            }
+            out.push_str(",\"children\":[");
+            for (i, child) in c.children.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_string(child.id()));
+            }
+            out.push_str("]}");
+            for child in &c.children {
+                push_node(child, part_name, first, out);
+            }
+        }
+        FlatNode::Behavior(b) => {
+            out.push_str("{\"id\":");
+            out.push_str(&json_string(&b.id));
+            // Appendix E's node `kind` enum is seq|par|effect|opaque. A
+            // behavior this slice parsed successfully (target resolved,
+            // duration normalized) is genuinely more than "opaque", so it
+            // is an `effect` — but with no `effect`/`class` pair, because
+            // no layer below classified it (see this module's coverage
+            // note). `element` carries the raw tag name instead.
+            out.push_str(",\"kind\":\"effect\",\"element\":");
+            out.push_str(&json_string(&b.element));
+            out.push_str(",\"start_ms\":");
+            push_opt_u32(b.start_ms, out);
+            push_common_time_node(&b.ctn, out);
+            out.push_str(",\"target\":");
+            match &b.target {
+                Some(id) => {
+                    out.push_str("{\"object_id\":");
+                    out.push_str(&json_string(&id.to_hex()));
+                    out.push('}');
+                }
+                // AC-REQ-2: an unresolvable `p:spTgt@spid` keeps its
+                // node, with an explicit null target plus the
+                // `broken-reference` diagnostic already in `diagnostics`
+                // — never a dropped node, never a silently absent key.
+                None => out.push_str("null"),
+            }
+            out.push('}');
+        }
+        FlatNode::Unmapped(u) => {
+            out.push_str("{\"id\":");
+            out.push_str(&json_string(&u.id));
+            out.push_str(",\"kind\":\"opaque\",\"approx\":\"unmapped_element\",\"reason\":");
+            // spec08.tex names exactly two `reason` prefixes,
+            // `unsupported-effect:` and `broken-target:`. An unmapped
+            // *timing element* is neither, strictly — it is the v1.9
+            // table's own "generic raw-preserve path". This picks the
+            // closer of the two named prefixes ("not in the supported
+            // set") and additionally emits the table's own
+            // `approx:"unmapped_element"` mark above, so a consumer can
+            // tell this apart from a genuinely unsupported *effect*
+            // without guessing from the string.
+            out.push_str(&json_string(&format!("unsupported-effect:p:{}", u.tag)));
+            out.push_str(",\"start_ms\":");
+            push_opt_u32(u.start_ms, out);
+            // Appendix E's `source` is `{part, path}`. The part is real;
+            // `path` (an XPath-ish pointer into the source XML) is not
+            // modeled by `xenon-anim` at all, so the key is omitted
+            // rather than filled with a guess.
+            out.push_str(",\"source\":{\"part\":");
+            out.push_str(&json_string(part_name));
+            out.push_str("}}");
+        }
+    }
+}
+
+/// The `p:cTn`-derived keys every node kind shares, in fixed order:
+/// `ctn_id`, `fill`, `node_type`, `duration_ms`, `repeat`, `trigger`.
+/// Each is emitted only when the source authored it (an absent attribute
+/// stays absent — this emitter never invents a default, so a consumer can
+/// tell "authored 0" from "not authored").
+fn push_common_time_node(ctn: &CommonTimeNode, out: &mut String) {
+    if let Some(id) = ctn.id {
+        out.push_str(",\"ctn_id\":");
+        out.push_str(&id.to_string());
+    }
+    if let Some(fill) = &ctn.fill {
+        out.push_str(",\"fill\":");
+        out.push_str(&json_string(fill));
+    }
+    if let Some(node_type) = &ctn.node_type {
+        out.push_str(",\"node_type\":");
+        out.push_str(&json_string(node_type));
+    }
+    if let Some(dur) = &ctn.dur_ms {
+        out.push_str(",\"duration_ms\":");
+        push_clock_value(dur, out);
+    }
+    if let Some(repeat) = &ctn.repeat {
+        out.push_str(",\"repeat\":");
+        push_repeat(repeat, out);
+    }
+    if let Some(trigger) = &ctn.start_trigger {
+        out.push_str(",\"trigger\":");
+        push_trigger(trigger, out);
+    }
+}
+
+/// AC-REQ-11 / v1.9 mapping table: `"indefinite"` crosses as the string,
+/// "never a sentinel number". An unparseable value crosses as
+/// `{"raw":"…"}` — a distinct shape, so a consumer can never confuse a
+/// literal authored `"indefinite"` with an authored `"3s"` this slice
+/// failed to parse (both already carry a diagnostic).
+///
+/// Note this contradicts Appendix E §3's own `"duration_ms":{"type":
+/// "integer"}`; the v1.9 mapping table is the later and more specific
+/// statement, and a sentinel integer would lose information the compiler
+/// really has.
+fn push_clock_value(v: &ClockValue, out: &mut String) {
+    match v {
+        ClockValue::Ms(n) => out.push_str(&n.to_string()),
+        ClockValue::Indefinite => out.push_str("\"indefinite\""),
+        ClockValue::Raw(raw) => {
+            out.push_str("{\"raw\":");
+            out.push_str(&json_string(raw));
+            out.push('}');
+        }
+    }
+}
+
+/// v1.9 mapping table: `cTn@repeatCount` -> `repeat{count_x1000}`,
+/// thousandths of a repeat (a different unit from every millisecond field
+/// around it, hence the explicit key name rather than a bare number).
+fn push_repeat(v: &RepeatCount, out: &mut String) {
+    match v {
+        RepeatCount::CountX1000(n) => {
+            out.push_str("{\"count_x1000\":");
+            out.push_str(&n.to_string());
+            out.push('}');
+        }
+        RepeatCount::Indefinite => out.push_str("{\"indefinite\":true}"),
+        RepeatCount::Raw(raw) => {
+            out.push_str("{\"raw\":");
+            out.push_str(&json_string(raw));
+            out.push('}');
+        }
+    }
+}
+
+/// SPEC-08's "Trigger & condition mapping (expanded)" table, projected
+/// onto Appendix E's `edge` definition where that definition has a row
+/// (`{"edge":"on_click"}`; `relation` in `with-previous|after-previous|
+/// on-begin|on-end` plus `delay_ms`) and onto named extensions where it
+/// does not (`nav-prev`/`nav-next`/`unrecognized`, none of which appear in
+/// Appendix E's `relation` enum at all even though the trigger table
+/// mandates the `onPrev`/`onNext` rows, and `from_ctn_id` — see this
+/// module's own doc comment for why that is not called `from`).
+fn push_trigger(t: &Trigger, out: &mut String) {
+    match t {
+        Trigger::Auto { delay_ms } => {
+            // Trigger table: "delay alone = after-previous".
+            out.push_str("{\"relation\":\"after-previous\",\"delay_ms\":");
+            out.push_str(&delay_ms.to_string());
+            out.push('}');
+        }
+        Trigger::Click => out.push_str("{\"edge\":\"on_click\"}"),
+        Trigger::ClickTarget { target } => {
+            out.push_str("{\"edge\":\"on_click\",\"target\":");
+            match target {
+                Some(id) => {
+                    out.push_str("{\"object_id\":");
+                    out.push_str(&json_string(&id.to_hex()));
+                    out.push('}');
+                }
+                None => out.push_str("null"),
+            }
+            out.push('}');
+        }
+        Trigger::NavPrev => out.push_str("{\"relation\":\"nav-prev\"}"),
+        Trigger::NavNext => out.push_str("{\"relation\":\"nav-next\"}"),
+        Trigger::NodeBegin { ctn_id } => {
+            out.push_str("{\"relation\":\"on-begin\",\"from_ctn_id\":");
+            out.push_str(&ctn_id.to_string());
+            out.push('}');
+        }
+        Trigger::NodeEnd { ctn_id } => {
+            out.push_str("{\"relation\":\"on-end\",\"from_ctn_id\":");
+            out.push_str(&ctn_id.to_string());
+            out.push('}');
+        }
+        Trigger::Unrecognized { raw } => {
+            out.push_str("{\"relation\":\"unrecognized\",\"raw\":");
+            out.push_str(&json_string(raw));
+            out.push('}');
+        }
+    }
+}
+
+/// `xenon_anim::diag::Diagnostic` -> the project-wide diagnostic
+/// *vocabulary* spec08.tex names (`broken-reference`/`unsupported-
+/// feature`/`invalid-value`/`invalid-structure`). This is a class + detail
+/// pair only, deliberately **not** the full SPEC-06 `Diagnostic` envelope
+/// (`diagnostic_id`, `severity`, `object_id`, `source`, `hint`): mapping
+/// `xenon-anim`'s crate-scoped enum into that shared catalog is explicitly
+/// out of scope in `xenon_anim::diag`'s own module doc comment, and
+/// inventing a `diagnostic_id` here — App L C.2 defines it as a truncated
+/// SHA-256 over (class, object_id, quantized geometry), none of which a
+/// timing diagnostic has — would be a fabricated identity, not a
+/// projection.
+fn push_diagnostic(d: &Diagnostic, out: &mut String) {
+    let (class, detail) = match d {
+        Diagnostic::BrokenTarget { spid } => (
+            "broken-reference",
+            format!("p:spTgt@spid={spid} does not resolve to a shape on this slide"),
+        ),
+        Diagnostic::UnsupportedFeature { detail } => ("unsupported-feature", detail.clone()),
+        Diagnostic::InvalidValue { detail } => ("invalid-value", detail.clone()),
+        Diagnostic::UnparseableClockValue { context, raw } => (
+            "invalid-value",
+            format!("{context}: unparseable clock value {raw:?}"),
+        ),
+        Diagnostic::InvalidStructure { detail } => ("invalid-structure", detail.clone()),
+        Diagnostic::DanglingNodeReference { evt } => (
+            "unsupported-feature",
+            format!("evt={evt:?}: no usable p:tn@val node reference"),
+        ),
+    };
+    out.push_str("{\"class\":");
+    out.push_str(&json_string(class));
+    out.push_str(",\"detail\":");
+    out.push_str(&json_string(&detail));
+    out.push('}');
+}
+
+fn push_opt_u32(v: Option<u32>, out: &mut String) {
+    match v {
+        Some(n) => out.push_str(&n.to_string()),
+        None => out.push_str("null"),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// spec08.tex's own edge-case table, first row: "Empty `p:timing` ->
+    /// IR with no nodes; no diagnostics". The document still exists and
+    /// still carries its `ir_version` — an absent timing block is not an
+    /// absent answer.
+    #[test]
+    fn absent_timing_tree_serializes_to_an_empty_but_versioned_document() {
+        assert_eq!(
+            timeline_ir_json(4, "/ppt/slides/slide5.xml", None, None, &[]),
+            r#"{"ir_version":"0.1","slide":4,"span_end_ms":null,"nodes":[],"diagnostics":[]}"#
+        );
+    }
+
+    /// Every [`Diagnostic`] variant maps to one of the four class strings
+    /// spec08.tex's shared vocabulary names — pinned exactly, because the
+    /// class string is the machine-matchable half of the pair.
+    #[test]
+    fn every_diagnostic_variant_maps_to_a_named_vocabulary_class() {
+        let diags = vec![
+            Diagnostic::BrokenTarget { spid: 99 },
+            Diagnostic::UnsupportedFeature {
+                detail: "unmapped timing element p:animClr".to_string(),
+            },
+            Diagnostic::InvalidValue {
+                detail: "clamped".to_string(),
+            },
+            Diagnostic::UnparseableClockValue {
+                context: "p:cTn@dur".to_string(),
+                raw: "3s".to_string(),
+            },
+            Diagnostic::InvalidStructure {
+                detail: "bad".to_string(),
+            },
+            Diagnostic::DanglingNodeReference {
+                evt: "onBegin".to_string(),
+            },
+        ];
+        assert_eq!(
+            timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, &diags),
+            concat!(
+                r#"{"ir_version":"0.1","slide":0,"span_end_ms":null,"nodes":[],"diagnostics":["#,
+                r#"{"class":"broken-reference","detail":"p:spTgt@spid=99 does not resolve to a shape on this slide"},"#,
+                r#"{"class":"unsupported-feature","detail":"unmapped timing element p:animClr"},"#,
+                r#"{"class":"invalid-value","detail":"clamped"},"#,
+                r#"{"class":"invalid-value","detail":"p:cTn@dur: unparseable clock value \"3s\""},"#,
+                r#"{"class":"invalid-structure","detail":"bad"},"#,
+                r#"{"class":"unsupported-feature","detail":"evt=\"onBegin\": no usable p:tn@val node reference"}"#,
+                r#"]}"#
+            )
+        );
+    }
+
+    /// The diagnostics array preserves the compiler's own emission order
+    /// (document order), rather than sorting or de-duplicating: two
+    /// diagnostics of the *same* class with different details must both
+    /// survive, in the order given.
+    #[test]
+    fn diagnostics_preserve_emission_order_and_are_not_deduplicated() {
+        let diags = vec![
+            Diagnostic::UnsupportedFeature {
+                detail: "second".to_string(),
+            },
+            Diagnostic::UnsupportedFeature {
+                detail: "first".to_string(),
+            },
+        ];
+        let json = timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, &diags);
+        let second = json.find("second").expect("both diagnostics present");
+        let first = json.find("first").expect("both diagnostics present");
+        assert!(
+            second < first,
+            "emission order must survive verbatim, not be sorted: {json}"
+        );
+    }
+}
