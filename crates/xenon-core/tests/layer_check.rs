@@ -20,6 +20,19 @@
 //!   model -> xml (RawTree/UnknownBag + part writers live above opc, which
 //!   itself "has no XML knowledge" per SPEC-02). Widening this needs a spec
 //!   amendment through the registry discipline, not an edit here.
+//! - xenon-ffi is, likewise, not one of the nine module names ARCH-REQ-1's
+//!   literal edge set enumerates (`api`/`verify`/`scene`/`layout`/`model`/
+//!   `opc`/`anim`/`determinism`/`cli`/`viewer` -- `cli` and `viewer` map to
+//!   xenon-cli/xenon-wasm, but nothing maps to xenon-ffi). The `xenon-ffi ->
+//!   xenon-core` edge below rests instead on `specs/spec02.tex:78-79`'s own
+//!   prose, which groups `xenon-ffi`/`xenon-wasm`/`xenon-cli` together as
+//!   the workspace's three binding crates and states plainly that "the
+//!   layering lint forbids binding crates from depending on anything below
+//!   xenon-core" -- i.e. exactly one edge each, straight to xenon-core, for
+//!   all three. Same posture as the xenon-xml note above: a provisional
+//!   reading grounded in spec prose, not literal ARCH-REQ-1 text; widening
+//!   it needs a spec amendment through the registry discipline, not an edit
+//!   here.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
@@ -64,6 +77,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "xenon-anim",
         ],
     ),
+    // xenon-ffi, like xenon-xml above, is absent from ARCH-REQ-1's literal
+    // node list -- see the module doc comment's "xenon-ffi is, likewise,
+    // not one of the nine module names..." note for the spec02.tex:78-79
+    // grounding this single edge to xenon-core rests on.
     ("xenon-ffi", &["xenon-core"]),
     ("xenon-wasm", &["xenon-core"]),
     ("xenon-cli", &["xenon-core"]),

@@ -27,6 +27,8 @@
 
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
+#[cfg(test)]
+use xenon_model::tree::SrcRect;
 use xenon_model::tree::{Picture, ShapeNode, ShapeTree};
 
 /// Resolve every `p:pic` shape's own raw (still-encoded) image bytes,
@@ -104,6 +106,7 @@ mod tests {
             ph: None,
             image_rel: image_rel.map(str::to_string),
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],

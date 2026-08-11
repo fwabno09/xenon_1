@@ -3817,6 +3817,133 @@ mod tests {
         assert_eq!(resolve_shape_gradient_fill(&bag, &map, &scheme), None);
     }
 
+    /// spec05.tex's own worked example (line 148) requires gradient stops
+    /// to be "sorted by `pos` (ties: document order)" -- the direct,
+    /// minimal shape of that rule: two stops sharing the exact same `pos`.
+    /// `Vec::sort_by_key` is a stable sort, so document order (accent1
+    /// authored first, white second) must survive untouched. See
+    /// [`resolve_shape_gradient_fill_preserves_tie_order_at_scale_where_unstable_sort_would_reorder_it`]
+    /// immediately below for *why* this small, direct case is not by
+    /// itself sufficient to catch a `sort_by_key` -> `sort_unstable_by_key`
+    /// regression on this toolchain.
+    #[test]
+    fn resolve_shape_gradient_fill_two_stops_at_identical_pos_preserve_document_order() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="50000"><a:schemeClr val="accent1"/></a:gs>"#,
+                r#"<a:gs pos="50000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        let grad = resolve_shape_gradient_fill(&bag, &map, &scheme).expect("resolves");
+        assert_eq!(grad.stops.len(), 2);
+        assert_eq!(grad.stops[0].pos, 50_000);
+        assert_eq!(grad.stops[1].pos, 50_000);
+        assert_eq!(
+            (
+                grad.stops[0].color.r,
+                grad.stops[0].color.g,
+                grad.stops[0].color.b
+            ),
+            (0x44, 0x72, 0xC4),
+            "the accent1 stop was authored first and must sort first among the tie"
+        );
+        assert_eq!(
+            (
+                grad.stops[1].color.r,
+                grad.stops[1].color.g,
+                grad.stops[1].color.b
+            ),
+            (0xFF, 0xFF, 0xFF),
+            "the white stop was authored second and must sort second among the tie"
+        );
+    }
+
+    /// The load-bearing sabotage-catching sibling of the direct two-stop
+    /// tie test above. A naive two-stop tie test cannot actually
+    /// distinguish `stops.sort_by_key(|s| s.pos)` (correct, stable) from
+    /// the easy, common, wrong substitution `sort_unstable_by_key` that
+    /// docs/Gaps.md's spec05 finding names as the real risk: empirically
+    /// probed against this exact toolchain (rustc 1.97.1,
+    /// x86_64-pc-windows-gnu), `[T]::sort_unstable_by_key` happens to
+    /// preserve the relative order of equal keys too for any input this
+    /// small, because the standard library's small-input sort path is a
+    /// sorting network that only ever swaps on strict `<`, never on `==`
+    /// -- so equal-keyed elements are never swapped regardless of the
+    /// "unstable" label. That accidental stability only breaks down once
+    /// the input is large enough to leave the small-sort path; an offline
+    /// brute-force/randomized search (see docs/Gaps.md section 10, "spec05
+    /// (gradient fills)") found no reordering for any permutation up to 32
+    /// elements, and the first reproducible reordering at 33-34.
+    ///
+    /// `DOC_ORDER` below is exactly such a witness: 34 stops, 17 distinct
+    /// `pos` values each shared by exactly one tied pair (`pos = (slot /
+    /// 2) * 1000` for "slot" 0..34), authored in the permutation that a
+    /// randomized search confirmed makes `sort_unstable_by_key` visibly
+    /// flip two of the seventeen tied pairs (slots 30/31 at `pos=15000`,
+    /// and slots 32/33 at `pos=16000`). Every other slot shares one
+    /// throwaway color (`000000`) since only those two pairs are
+    /// asserted on. This test passes today (`sort_by_key`) and was
+    /// confirmed, by temporarily substituting `sort_unstable_by_key` in
+    /// [`resolve_shape_gradient_fill`], to fail with those two groups
+    /// visibly reordered -- see the commit message for the exact
+    /// before/after output.
+    #[test]
+    fn resolve_shape_gradient_fill_preserves_tie_order_at_scale_where_unstable_sort_would_reorder_it(
+    ) {
+        let (scheme, map) = scheme_and_map();
+
+        const DOC_ORDER: [u32; 34] = [
+            32, 23, 7, 14, 10, 19, 16, 21, 17, 33, 22, 12, 8, 2, 26, 15, 5, 31, 24, 6, 4, 20, 13,
+            27, 3, 30, 9, 0, 28, 1, 25, 11, 29, 18,
+        ];
+        let mut xml = String::from("<a:gradFill><a:gsLst>");
+        for &slot in &DOC_ORDER {
+            let pos = (slot / 2) * 1000;
+            let color = match slot {
+                30 => "AAAAAA",
+                31 => "BBBBBB",
+                32 => "CCCCCC",
+                33 => "DDDDDD",
+                _ => "000000",
+            };
+            xml.push_str(&format!(
+                r#"<a:gs pos="{pos}"><a:srgbClr val="{color}"/></a:gs>"#
+            ));
+        }
+        xml.push_str(r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#);
+
+        let bag = bag_with(xml.as_bytes());
+        let grad = resolve_shape_gradient_fill(&bag, &map, &scheme).expect("resolves");
+        assert_eq!(grad.stops.len(), 34);
+
+        let group_at = |pos: u32| -> Vec<(u8, u8, u8)> {
+            grad.stops
+                .iter()
+                .filter(|s| s.pos == pos)
+                .map(|s| (s.color.r, s.color.g, s.color.b))
+                .collect()
+        };
+        // Document order: slot 31 (BBBBBB) is authored before slot 30
+        // (AAAAAA) -- it appears at DOC_ORDER index 17, slot 30 at index
+        // 25.
+        assert_eq!(
+            group_at(15_000),
+            vec![(0xBB, 0xBB, 0xBB), (0xAA, 0xAA, 0xAA)],
+            "tied stops at pos=15000 must stay in document order (slot 31 before slot 30)"
+        );
+        // Document order: slot 32 (CCCCCC) is authored before slot 33
+        // (DDDDDD) -- it appears at DOC_ORDER index 0, slot 33 at index 9.
+        assert_eq!(
+            group_at(16_000),
+            vec![(0xCC, 0xCC, 0xCC), (0xDD, 0xDD, 0xDD)],
+            "tied stops at pos=16000 must stay in document order (slot 32 before slot 33)"
+        );
+    }
+
     #[test]
     fn resolve_slide_gradient_fills_resolves_only_shapes_with_their_own_gradfill() {
         let (scheme, map) = scheme_and_map();
@@ -5372,6 +5499,7 @@ mod tests {
             ph: None,
             image_rel: None,
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -5589,6 +5717,7 @@ mod tests {
             ph: None,
             image_rel: None,
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -5958,7 +6087,7 @@ mod tests {
     // ---- resolve_slide_fills_with_chain: placeholder fill inheritance --
 
     use xenon_model::object_id::ObjectId;
-    use xenon_model::tree::{ChildRef, GroupShape, PhRef, Picture, Shape, SpPr};
+    use xenon_model::tree::{ChildRef, GroupShape, PhRef, Picture, Shape, SpPr, SrcRect};
 
     fn cr() -> ChildRef {
         ChildRef {
@@ -6015,6 +6144,7 @@ mod tests {
             }),
             image_rel: None,
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
