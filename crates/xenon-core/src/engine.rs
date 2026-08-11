@@ -34,16 +34,24 @@
 //! edit` ships.
 //!
 //! Every other method the spec's "Rust surface listing" section names
-//! (`thumbnail_png`, `apply_transaction`, `cancel_handle`) is still
-//! unimplemented. Handle lifecycle (API-REQ-24: the FFI slot registry,
-//! generations, busy/poisoned/closed states) is out of scope here too —
-//! this `Engine` is a bare Rust value with no interior
-//! mutability; the spec's own text scopes the registry to "handle
-//! validation" at the FFI boundary, not to this crate. Cancellation
-//! (API-REQ-24's epoch model) is likewise absent: `render_png` runs to
-//! completion with no poll points, so the 50 ms poll bound the spec
-//! states is not met by this slice and no `E_CANCELLED` can be returned
-//! from anywhere in this module.
+//! (`thumbnail_png`, `apply_transaction`) is still unimplemented.
+//!
+//! **[`Engine::cancel_handle`] lands this run** (API-REQ-24's epoch
+//! model; the primitive itself lives in [`crate::cancel`]). The rest of
+//! handle lifecycle — the FFI slot registry, generations, the
+//! `IDLE`/`BUSY`/`CANCEL_REQUESTED`/`POISONED`/`CLOSED` state machine,
+//! `close`'s bounded wait — is still out of scope here: this `Engine` is
+//! a bare Rust value whose only interior mutability is the cancel epoch's
+//! own atomic, and the spec's own text scopes the registry to "handle
+//! validation" at the FFI boundary, not to this crate. Note the honest
+//! consequence: of this `Engine`'s own long-running methods, only
+//! [`Engine::render_png`]'s sibling batch entry point,
+//! [`crate::render::render_all_slides_cancellable`] (the whole-deck
+//! render behind `xenon render --all`), actually polls the token — no
+//! single-slide `Engine` method takes a cancel token yet, so `render_png`
+//! itself still runs to completion with no poll points and cannot return
+//! `E_CANCELLED`. [`Engine::cancel_handle`]'s own doc comment spells that
+//! out.
 //!
 //! **Two deliberate deviations from the "signatures of record", stated up
 //! front rather than discovered later.**
@@ -108,6 +116,7 @@ use xenon_opc::container::{read_inventory, OpcLimits};
 use xenon_opc::writer::reserialize_unedited;
 use xenon_xml::guard::XmlLimits;
 
+use crate::cancel::CancelHandle;
 use crate::error::{
     map_container_error, map_edit_error, map_package_error, map_render_slide_error,
     map_write_error, XnCode, XnError,
@@ -220,6 +229,11 @@ pub struct Engine {
     /// on this `Engine` yet; retaining them is that method's job, not a
     /// speculative field now.
     xml_limits: XmlLimits,
+    /// This engine's own cancellation epoch (API-REQ-24). Created at
+    /// [`Engine::open`] and handed out by clone through
+    /// [`Engine::cancel_handle`], so every handle a caller holds for this
+    /// engine shares one counter and two engines never share one.
+    cancel: CancelHandle,
 }
 
 /// API-REQ-28's blob-attachment grammar, checked before any byte of
@@ -344,7 +358,36 @@ impl Engine {
             current: blobs[0].bytes.to_vec(),
             changeset: ChangeSet::new(),
             xml_limits: opts.xml_limits,
+            cancel: CancelHandle::new(),
         })
+    }
+
+    /// SPEC-07's Rust surface listing: `pub fn cancel_handle(&self) ->
+    /// CancelHandle; // Send + Sync`. Returns a clone of *this* engine's
+    /// handle — every call yields a handle onto the same epoch counter
+    /// (so a UI thread and a worker thread can each hold one), and two
+    /// engines never share a counter (so cancelling one document's work
+    /// cannot stop another's).
+    ///
+    /// **What actually observes it, stated plainly.** API-REQ-24 says
+    /// "every poll point ... compares and returns `E_CANCELLED` on
+    /// mismatch", and none of this engine's own methods contains a poll
+    /// point yet: `open`/`slide_count`/`model_view`'s `"meta"` kind are all
+    /// microsecond reads, and — despite existing — `verify`, `render_png`,
+    /// `compile_timeline`, and `serialize` were each written before this
+    /// epoch existed and take no token, so none of them can return
+    /// `E_CANCELLED` either. The operation that does poll is
+    /// [`crate::render::render_all_slides_cancellable`], the whole-deck
+    /// render behind SPEC-11's `xenon render --all`: hand it
+    /// `engine.cancel_handle().token()` and cancelling through any clone of
+    /// this handle stops that render at its next slide boundary with
+    /// `E_CANCELLED`. Threading this same epoch into the frozen-surface
+    /// long-running `Engine` methods themselves remains future work; the
+    /// epoch already lives on `Engine` (not invented per call site) so
+    /// that wiring is additive when it lands.
+    #[must_use]
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.cancel.clone()
     }
 
     /// This `Engine`'s slide parts in true presentation order
@@ -1266,6 +1309,45 @@ mod tests {
             .expect_err("malformed query_json must be rejected");
         assert_eq!(err.code(), 11);
         assert_eq!(err.name(), "E_QUERY");
+    }
+
+    /// SPEC-07's Rust surface listing: every handle this engine hands out
+    /// shares one epoch counter (API-REQ-24), so a cancel through any of
+    /// them is visible to a token taken from any other. The real
+    /// behavioral consequence — a whole-deck render stopping early — is
+    /// proven through the real entry point in
+    /// `crates/xenon-core/tests/cancel_e2e.rs`; this is the narrower unit
+    /// fact that makes it possible.
+    #[test]
+    fn cancel_handle_hands_out_clones_of_one_shared_epoch() {
+        let engine = open_real_fixture("three-slides.pptx");
+        let first = engine.cancel_handle();
+        let second = engine.cancel_handle();
+        let token = first.token();
+        second.cancel();
+        assert!(
+            token.is_cancelled(),
+            "a cancel through one handle must reach a token from another"
+        );
+        assert_eq!(first.epoch(), 1);
+        assert_eq!(second.epoch(), 1);
+    }
+
+    /// Two engines never share a counter — cancelling one document's work
+    /// must not stop another's. (A process-global cancel flag would pass
+    /// the test above and fail this one.)
+    #[test]
+    fn two_engines_have_independent_cancel_epochs() {
+        let a = open_real_fixture("three-slides.pptx");
+        let b = open_real_fixture("one-title.pptx");
+        let token_b = b.cancel_handle().token();
+        a.cancel_handle().cancel();
+        assert_eq!(a.cancel_handle().epoch(), 1);
+        assert_eq!(b.cancel_handle().epoch(), 0);
+        assert!(
+            !token_b.is_cancelled(),
+            "cancelling one engine must not cancel another"
+        );
     }
 
     /// Missing `"kind"` field entirely.

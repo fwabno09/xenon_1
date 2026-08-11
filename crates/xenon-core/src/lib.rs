@@ -79,9 +79,27 @@
 //! [`timeline`]'s own doc comment for the field-by-field account of which
 //! Appendix E §3 schema fields are filled (seven) and which are absent
 //! because no layer below computes them.
+//!
+//! **Seventh slice (this run): cancellation.** [`cancel`] implements
+//! API-REQ-24's epoch model — [`cancel::CancelHandle`] (SPEC-07's Rust
+//! surface listing calls it "the only `Sync` piece") and the
+//! [`cancel::CancelToken`] snapshot a long-running operation polls — and
+//! [`engine::Engine::cancel_handle`] hands one out. It is wired into
+//! exactly one real long-running operation,
+//! [`render::render_all_slides_cancellable`] (the whole-deck render behind
+//! SPEC-11's `xenon render --all`), which polls once per slide boundary
+//! and returns the catalog's `E_CANCELLED` instead of finishing the deck.
+//! [`cancel`]'s own module doc comment states precisely what that slice
+//! does *not* cover (the spec's finer per-part/per-paragraph/per-shape
+//! poll points, its 50 ms inter-poll bound, and the whole FFI slot
+//! registry).
 #![forbid(unsafe_code)]
 
 pub mod bundle;
+/// SPEC-07 API-REQ-24's cancellation epoch: the workspace's only
+/// cancellation primitive. See the module doc comment for why it is a
+/// counter rather than a flag, and for this slice's exact wiring scope.
+pub mod cancel;
 /// SPEC-03 IO-A4's container-level zero-silent-loss detector, wired into
 /// its first real (non-test) call site: see the module's own doc comment
 /// for the full account of what round 2 left standalone and what this
