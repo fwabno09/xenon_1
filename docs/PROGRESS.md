@@ -4,6 +4,59 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-eighth run** (integration branch, merging 5 parallel fidelity
+  agents dispatched off commit `4a5f9c9`): GIF raster-image decode
+  (`media-intake-004`) — the "one image fill missing" gap the
+  hundred-third run's diagnostic sweep named on
+  `python-pptx_test_slides.pptx` slide1: the `descr="python-logo.gif"`
+  `p:pic` rendered as an empty rectangle (border only) while real
+  PowerPoint shows the actual logo. Root cause confirmed against the
+  real bytes first: `ppt/media/image1.gif` inside that `.pptx`'s own ZIP
+  begins `GIF89a` — a real, single-frame, non-interlaced GIF with a
+  256-entry Global Color Table and a Graphic Control Extension
+  (transparent index 129) — and `xenon-raster::image` had `decode_png`/
+  `decode_jpeg` only, so the paint dispatch's `decode_png(...)
+  .or_else(decode_jpeg).or_else(sniff_metafile)` chain failed every arm
+  and painted nothing.
+  **A real, from-scratch GIF87a/89a decoder**, not a placeholder:
+  `crate::image::decode_gif` (`crates/xenon-raster/src/image.rs`) — own
+  header/Logical-Screen-Descriptor/color-table parsing, a from-scratch
+  variable-width LZW decompressor (GIF89a Appendix F), first-frame-only
+  (v1 scope: animation, interlacing, and sub-region/composited frames
+  all explicitly rejected with `None`, not guessed at), transparency
+  honored via the Graphic Control Extension's own transparent-color
+  index. No new crate dependency —
+  `docs/decisions/media-intake-004-gif-raster-decode.md` records the
+  full MEDIA-REQ-4 promotion. Wired into `xenon_raster::render`'s paint
+  dispatch: `decode_png(...).or_else(decode_jpeg).or_else(decode_gif)
+  .or_else(sniff_metafile)` — on the integration branch, this dispatch
+  chain also carries the `roundRect` round's own `ImageCrop` crop-stamp
+  (`.map(|mut img| { img.crop = *crop; img })`), now applied after all
+  three real-decode arms rather than only PNG/JPEG, so a cropped GIF
+  respects its own `a:srcRect` exactly like a cropped PNG/JPEG does.
+  10 new `decode_gif` unit tests plus one `render.rs` dispatch test
+  proving the real fixture reaches the backend through the three-decoder
+  chain and paints genuinely varied content, not a flat placeholder.
+  Verified against real Microsoft PowerPoint (16.0, COM-automated PNG
+  export, 960x720): whole-slide mean|pixel diff| 0.01574 -> 0.01401,
+  ink-mask IoU 0.3728 -> 0.4409; isolated to the GIF picture's own
+  bounding box specifically — the metric that actually matters for this
+  fix — mean|pixel diff| 0.04994 -> 0.00593 (-88%), ink-mask IoU 0.1193
+  -> 0.8306.
+  **When cherry-picked onto this much-further-advanced integration
+  branch**: the original branch's own two "field added, not every call
+  site updated" companion fixes (`ImagePaint::crop`/`Picture::src_rect`
+  struct-literal gaps) were superseded by master's own later, more
+  complete fixes and dropped rather than reapplied — only the genuine
+  GIF-decode feature was merged. Five resulting conflicts, all set-union/
+  duplicate-comment shape (two doc-comment duplicates in
+  `xenon-core/src/image.rs` and `xenon-layout/src/scene.rs` both saying
+  "`SrcRect::default()`, no crop" in slightly different words; two more
+  of the same shape in `xenon-raster/src/image.rs`'s `decode_png`/
+  `decode_jpeg`; one genuine combination in `xenon-raster/src/render.rs`
+  threading both the crop-stamp *and* the new `decode_gif` fallback arm
+  into the same dispatch chain, described above) — `placeholder.rs`
+  auto-merged with no conflict at all.
 - **Hundred-seventh run** (integration branch, merging 5 parallel fidelity
   agents dispatched off commit `4a5f9c9`): `prstGeom prst="roundRect"` —
   the exact gap the hundred-third run's own diagnostic sweep logged

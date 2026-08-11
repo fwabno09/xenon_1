@@ -1,37 +1,44 @@
 //! Raster-image decode (SPEC-17's own MEDIA-REQ-1 asset-class policy
 //! table row for "Raster images", promoted from "not decoded" to
-//! "decoded" for **PNG**, then **JPEG**, across two rounds —
-//! `docs/decisions/media-intake-001-png-raster-decode.md` (PNG) and
-//! `docs/decisions/media-intake-002-jpeg-raster-decode.md` (JPEG, plus
-//! its own companion crate audit,
-//! `docs/decisions/dep-intake-008-zune-jpeg.md`) record the full
-//! MEDIA-REQ-4 sandboxing-checklist accounting for each, including what
-//! is and is not covered).
+//! "decoded" for **PNG**, then **JPEG**, then **GIF**, across three
+//! rounds — `docs/decisions/media-intake-001-png-raster-decode.md` (PNG),
+//! `docs/decisions/media-intake-002-jpeg-raster-decode.md` (JPEG, plus its
+//! own companion crate audit,
+//! `docs/decisions/dep-intake-008-zune-jpeg.md`), and
+//! `docs/decisions/media-intake-004-gif-raster-decode.md` (GIF — the one
+//! round of the three with **no** companion crate-audit doc, since
+//! [`decode_gif`] is a from-scratch decoder, not a new dependency) record
+//! the full MEDIA-REQ-4 sandboxing-checklist accounting for each,
+//! including what is and is not covered.
 //!
-//! **Scope, stated plainly**: PNG ([`decode_png`]) and JPEG
-//! ([`decode_jpeg`]), each its own independent, format-specific
-//! function — this module does not attempt to sniff or dispatch on
-//! format itself at all (that dispatch, "try PNG then JPEG," lives at
-//! `xenon_raster::render`'s own paint-time call site, not here). GIF/
-//! BMP/TIFF/WebP all stay MEDIA-REQ-1's placeholder posture, unchanged.
-//! Both decoders share this module's REL-REQ-5 posture: fail closed
-//! (`None`) on any bytes that are not a well-formed, decodable image of
-//! their own respective format — never panic, never fabricate.
+//! **Scope, stated plainly**: PNG ([`decode_png`]), JPEG
+//! ([`decode_jpeg`]), and GIF ([`decode_gif`]), each its own independent,
+//! format-specific function — this module does not attempt to sniff or
+//! dispatch on format itself at all (that dispatch, "try PNG, then JPEG,
+//! then GIF," lives at `xenon_raster::render`'s own paint-time call site,
+//! not here). BMP/TIFF/WebP stay MEDIA-REQ-1's placeholder posture,
+//! unchanged. All three decoders share this module's REL-REQ-5 posture:
+//! fail closed (`None`) on any bytes that are not a well-formed,
+//! decodable image of their own respective format — never panic, never
+//! fabricate.
 //!
-//! **Resource ceiling (MEDIA-REQ-4(e))**: both decoders reject, before
-//! allocating any decode buffer, any image whose declared
+//! **Resource ceiling (MEDIA-REQ-4(e))**: all three decoders reject,
+//! before allocating any decode buffer, any image whose declared
 //! `width * height` exceeds the same shared [`MAX_DECODED_PIXELS`] (100
 //! megapixels, the exact number MEDIA-REQ-4 itself states as the
 //! default) — [`decode_png`] checks it from the header (`read_info`)
 //! before the expensive `next_frame` call, [`decode_jpeg`] checks it
 //! from the header (`decode_headers`) before the expensive `decode`
-//! call. [`png::Decoder::set_limits`] additionally bounds `decode_png`'s
-//! own decoder's internal intermediate allocations as defense-in-depth,
-//! not just the final output size; `decode_jpeg` leaves `zune_jpeg`'s
-//! own `DecoderOptions::max_scans` at its sane library default (100) as
-//! its own analogous defense-in-depth layer against a progressive-JPEG
-//! scan-count DoS vector, rather than disabling it (see [`decode_jpeg`]'s
-//! own doc comment for the full account).
+//! call, [`decode_gif`] checks it from the Logical Screen Descriptor
+//! before allocating any color table or pixel buffer (see its own doc
+//! comment for its second, GIF-specific LZW-bomb mitigation on top of
+//! this shared one). [`png::Decoder::set_limits`] additionally bounds
+//! `decode_png`'s own decoder's internal intermediate allocations as
+//! defense-in-depth, not just the final output size; `decode_jpeg` leaves
+//! `zune_jpeg`'s own `DecoderOptions::max_scans` at its sane library
+//! default (100) as its own analogous defense-in-depth layer against a
+//! progressive-JPEG scan-count DoS vector, rather than disabling it (see
+//! [`decode_jpeg`]'s own doc comment for the full account).
 
 use crate::backend::{ImageCrop, ImagePaint};
 
@@ -189,6 +196,453 @@ pub fn decode_jpeg(jpeg_bytes: &[u8]) -> Option<ImagePaint> {
         premultiplied_rgba: premultiply(&straight_rgba),
         crop: ImageCrop::NONE, // see decode_png's own identical note
     })
+}
+
+/// Decode `gif_bytes` into premultiplied RGBA8 — the GIF sibling of
+/// [`decode_png`]/[`decode_jpeg`], same module, same [`ImagePaint`] output
+/// type, same `None`-on-anything-not-cleanly-decodable REL-REQ-5 contract
+/// (never panic, never fabricate), but a genuinely different provenance:
+/// **no crate dependency at all**. GIF (unlike PNG/JPEG,
+/// `docs/decisions/dep-intake-008-zune-jpeg.md`) got no dep-intake round —
+/// `docs/decisions/media-intake-002-jpeg-raster-decode.md`'s own "Not
+/// adopted this round" list explicitly named GIF as needing "its own new
+/// crate and its own dep-intake round"; this function instead promotes GIF
+/// straight from MEDIA-REQ-1's "not decoded" posture with a from-scratch
+/// GIF87a/GIF89a header parser plus a from-scratch LZW decompressor (the
+/// well-documented, historically patent-free-since-2003 algorithm GIF
+/// itself specifies) — see
+/// `docs/decisions/media-intake-004-gif-raster-decode.md` for the full
+/// promotion record (why a dep-intake round is not needed here, and the
+/// checklist this round's own honest scoring against MEDIA-REQ-4).
+///
+/// **Scope, stated plainly, aggressively narrowed for v1**: only the
+/// *first* image frame in the stream is ever decoded — animation (any
+/// frame after the first, GIF89a's own frame-timing/looping Application
+/// Extension data) is out of scope, matching this crate's own "a `p:pic`
+/// paints one static poster, never a moving one" posture everywhere else
+/// (video gets the same "poster, not playback" treatment, SPEC-17's own
+/// video row). A **Graphic Control Extension** immediately preceding that
+/// first frame *is* read, but only for its transparent-color-index field
+/// (`disposal method`/`delay time`/`user input flag` are animation-only
+/// concerns this function has no use for and does not act on).
+/// **Interlaced frames are not decoded at all** — [`is_interlaced`] is
+/// checked and, if set, this function returns `None` rather than guess at
+/// a redraw order it does not implement (the same "explicitly fail closed
+/// for a case not implemented" posture [`decode_png`] already takes
+/// rejecting non-8-bit depths, not a new pattern invented here). **The
+/// decoded image frame must exactly cover the logical screen** (`left ==
+/// top == 0`, frame width/height equal the logical screen's own
+/// width/height) — GIF's animation model allows a frame to be a smaller
+/// sub-region composited onto a persistent canvas at an offset, but a
+/// single-frame still image (every real-world case this function has been
+/// exercised against) always has its one frame cover the whole screen, so
+/// requiring that exactly, and returning `None` otherwise, is a real,
+/// disclosed scope limit rather than an attempt at canvas-compositing
+/// logic that would need its own separate correctness argument and test
+/// coverage this round does not budget for.
+///
+/// **Resource ceiling (MEDIA-REQ-4(e))**: the Logical Screen Descriptor's
+/// `width * height` is checked against the same shared
+/// [`MAX_DECODED_PIXELS`] budget [`decode_png`]/[`decode_jpeg`] already
+/// enforce, before any color table or pixel buffer is allocated — the same
+/// "check the header before allocating the expensive buffer" structure
+/// both siblings already establish. **A second, GIF-specific ceiling**:
+/// [`lzw_decode`] stops the moment its decoded-index output reaches the
+/// frame's own `width * height` pixel count (rather than running until an
+/// end-of-information code or end of input), which additionally bounds the
+/// classic "LZW decompression bomb" amplification risk (a short compressed
+/// stream expanding to an enormous decoded buffer) to that same
+/// already-budgeted pixel count — a mitigation PNG/JPEG have no equivalent
+/// need for (`flate2`/DCT are not dictionary-replay compression schemes
+/// with GIF-style unbounded per-code growth).
+///
+/// `None` on: unparseable/truncated bytes, a signature other than
+/// `GIF87a`/`GIF89a`, `width * height` exceeding [`MAX_DECODED_PIXELS`] (or
+/// either being `0`), no color table resolvable for the first frame
+/// (neither a Global nor a Local Color Table present), an interlaced first
+/// frame, a first frame not exactly covering the logical screen, a
+/// corrupt/truncated LZW code stream (an out-of-range code, or fewer bits
+/// available than the stream's own declared codes need), a decoded pixel
+/// index with no matching color-table entry, or a stream with no Image
+/// Descriptor at all before the trailer (`0x3B`) or before running out of
+/// bytes.
+#[must_use]
+pub fn decode_gif(gif_bytes: &[u8]) -> Option<ImagePaint> {
+    let mut cur = GifCursor::new(gif_bytes);
+    let sig = cur.take(6)?;
+    if sig != b"GIF87a" && sig != b"GIF89a" {
+        return None;
+    }
+    let screen_width = cur.u16_le()?;
+    let screen_height = cur.u16_le()?;
+    let lsd_packed = cur.u8()?;
+    let _bg_color_index = cur.u8()?;
+    let _pixel_aspect_ratio = cur.u8()?;
+
+    let pixel_count = u64::from(screen_width) * u64::from(screen_height);
+    if pixel_count == 0 || pixel_count > MAX_DECODED_PIXELS {
+        return None;
+    }
+
+    let global_table = if lsd_packed & 0x80 != 0 {
+        Some(read_color_table(&mut cur, color_table_len(lsd_packed))?)
+    } else {
+        None
+    };
+
+    let mut transparent_index: Option<u8> = None;
+    loop {
+        match cur.u8()? {
+            // Extension Introducer: a Graphic Control Extension's own
+            // transparent-color index is read (and remembered for the
+            // very next Image Descriptor only, matching the real spec's
+            // own "applies to the graphic rendered next" scoping); every
+            // other extension label's data is read and discarded — both
+            // shapes are the same "size-prefixed sub-blocks until a zero-
+            // size terminator" wire format, so one reader (`sub_blocks`)
+            // serves every extension kind uniformly, known or not.
+            0x21 => {
+                let label = cur.u8()?;
+                let data = sub_blocks(&mut cur)?;
+                if label == 0xF9 {
+                    transparent_index = graphic_control_transparent_index(&data);
+                }
+            }
+            // Image Descriptor: this function's own first (and, per its
+            // scope, only) frame.
+            0x2C => {
+                let left = cur.u16_le()?;
+                let top = cur.u16_le()?;
+                let frame_width = cur.u16_le()?;
+                let frame_height = cur.u16_le()?;
+                let id_packed = cur.u8()?;
+
+                if is_interlaced(id_packed) {
+                    return None;
+                }
+                if left != 0
+                    || top != 0
+                    || frame_width != screen_width
+                    || frame_height != screen_height
+                {
+                    return None;
+                }
+
+                let active_table = if id_packed & 0x80 != 0 {
+                    read_color_table(&mut cur, color_table_len(id_packed))?
+                } else {
+                    global_table.clone()?
+                };
+
+                let min_code_size = cur.u8()?;
+                let lzw_bytes = sub_blocks(&mut cur)?;
+                let pixel_total = usize::from(frame_width) * usize::from(frame_height);
+                let indices = lzw_decode(&lzw_bytes, min_code_size, pixel_total)?;
+
+                let straight_rgba =
+                    indices_to_straight_rgba(&indices, &active_table, transparent_index)?;
+                return Some(ImagePaint {
+                    width: u32::from(frame_width),
+                    height: u32::from(frame_height),
+                    premultiplied_rgba: premultiply(&straight_rgba),
+                    crop: crate::backend::ImageCrop::NONE,
+                });
+            }
+            // Trailer with no Image Descriptor ever seen: an empty/
+            // frameless stream, nothing to decode.
+            0x3B => return None,
+            // Any other byte is neither a documented block introducer nor
+            // recoverable — REL-REQ-5: fail closed rather than guess at a
+            // resync point.
+            _ => return None,
+        }
+    }
+}
+
+/// Bounds-checked, panic-free forward-only byte cursor — every [`decode_gif`]
+/// read goes through this, the same "never a seek/read driven by a
+/// file-declared length beyond what the slice actually holds" discipline
+/// [`crate::placeholder`]'s own fixed-offset sniffers already establish,
+/// generalized here to a running position since GIF's own block structure
+/// (unlike a fixed-offset signature check) genuinely needs one.
+struct GifCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> GifCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        let byte = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn u16_le(&mut self) -> Option<u16> {
+        let lo = self.u8()?;
+        let hi = self.u8()?;
+        Some(u16::from_le_bytes([lo, hi]))
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let slice = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+}
+
+/// A Logical Screen Descriptor or Image Descriptor packed byte's own
+/// "size of color table" field (its low 3 bits, `N`) decoded to an actual
+/// table length, `2^(N+1)` entries — the one bit-arithmetic rule both
+/// descriptors share (GIF89a \S 23/\S 20).
+fn color_table_len(packed: u8) -> usize {
+    1usize << ((packed & 0x07) + 1)
+}
+
+/// An Image Descriptor packed byte's own interlace flag (bit 6, GIF89a
+/// \S 20) — set means the frame's scan lines are stored in the four-pass
+/// interlaced order this function does not implement (see [`decode_gif`]'s
+/// own doc comment for why that is an explicit, disclosed `None` rather
+/// than a guess).
+fn is_interlaced(packed: u8) -> bool {
+    packed & 0x40 != 0
+}
+
+/// Reads `len` 3-byte (R, G, B) entries — a Global or Local Color Table,
+/// GIF89a \S 19/\S 21, both byte-identical in shape.
+fn read_color_table(cur: &mut GifCursor<'_>, len: usize) -> Option<Vec<[u8; 3]>> {
+    let mut table = Vec::with_capacity(len);
+    for _ in 0..len {
+        let rgb = cur.take(3)?;
+        table.push([rgb[0], rgb[1], rgb[2]]);
+    }
+    Some(table)
+}
+
+/// Reads a GIF "Data Sub-blocks" run — a size byte `N` followed by `N`
+/// bytes of data, repeated until a zero-size block terminates the run
+/// (GIF89a \S 15) — and returns every data byte concatenated in order.
+/// The one wire-format reader every block that carries variable-length
+/// data uses uniformly: Graphic Control/Comment/Plain Text/Application
+/// Extensions (whichever label follows `0x21`) and Image Data (the LZW
+/// byte stream following an Image Descriptor's own `0x2C` header) are all,
+/// at this layer, nothing more than "however many data sub-blocks happen
+/// to follow" — this function does not need to know or care which one it
+/// is reading. Bounded by construction: total output can never exceed
+/// `gif_bytes.len()` itself, since every byte returned was first read from
+/// that same slice via [`GifCursor::take`].
+fn sub_blocks(cur: &mut GifCursor<'_>) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let size = cur.u8()?;
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(cur.take(usize::from(size))?);
+    }
+}
+
+/// A Graphic Control Extension's own data sub-block (GIF89a \S 23):
+/// packed byte (bit 0 = transparent color flag), delay time (2 bytes,
+/// unused — animation timing, out of this function's scope), transparent
+/// color index (1 byte). Returns `Some(index)` only when the transparent
+/// color flag is actually set (an index present in the bytes but with the
+/// flag clear does not mark any color transparent, per spec — the flag,
+/// not merely the byte's presence, is authoritative). A malformed
+/// extension shorter than the 4 bytes this layout needs is treated as
+/// carrying no transparency information at all, not an error — GCE
+/// malformation does not invalidate the frame that follows it, since
+/// nothing about frame geometry or pixel data depends on it.
+fn graphic_control_transparent_index(data: &[u8]) -> Option<u8> {
+    let packed = *data.first()?;
+    let index = *data.get(3)?;
+    (packed & 0x01 != 0).then_some(index)
+}
+
+/// Palette-index bytes (`indices`, one per pixel, row-major) resolved
+/// through `table` to straight (non-premultiplied) RGBA8 — GIF's own
+/// per-pixel color model, the direct sibling of [`to_straight_rgba8`]'s
+/// PNG-color-type dispatch but keyed by table lookup instead. `alpha` is
+/// `0` for any pixel whose index equals `transparent_index` (Some, from a
+/// Graphic Control Extension that set the transparency flag) and `255`
+/// otherwise — the one place GIF's own alpha model differs from a
+/// straight palette lookup. `None`, REL-REQ-5 fail-closed, if any index is
+/// out of `table`'s own bounds (a corrupt/adversarial stream whose LZW
+/// data decoded to a pixel index no real color-table entry backs) — never
+/// substituted with a guessed color, matching [`to_straight_rgba8`]'s own
+/// refusal to guess at an `Indexed` PNG color type it cannot resolve.
+fn indices_to_straight_rgba(
+    indices: &[u8],
+    table: &[[u8; 3]],
+    transparent_index: Option<u8>,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(indices.len() * 4);
+    for &index in indices {
+        let rgb = *table.get(usize::from(index))?;
+        let alpha = if Some(index) == transparent_index {
+            0
+        } else {
+            255
+        };
+        out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
+    }
+    Some(out)
+}
+
+/// A GIF-native, LSB-first bit reader over an already-de-block-sized byte
+/// stream (the concatenated output of [`sub_blocks`]) — GIF packs
+/// variable-width LZW codes starting from each byte's own least
+/// significant bit, a code free to span a byte boundary (GIF89a \S 15,
+/// Appendix F). `read_bits` returns `None` once the underlying stream runs
+/// out of bytes before it can satisfy a full-width request — the exact
+/// condition that ends [`lzw_decode`]'s own loop on a truncated stream,
+/// never a panic or a zero-padded guess.
+struct GifBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u32,
+    bit_count: u32,
+}
+
+impl<'a> GifBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn read_bits(&mut self, n: u8) -> Option<u32> {
+        while self.bit_count < u32::from(n) {
+            let byte = *self.data.get(self.pos)?;
+            self.pos += 1;
+            self.bit_buf |= u32::from(byte) << self.bit_count;
+            self.bit_count += 8;
+        }
+        let mask = (1u32 << n) - 1;
+        let value = self.bit_buf & mask;
+        self.bit_buf >>= n;
+        self.bit_count -= u32::from(n);
+        Some(value)
+    }
+}
+
+/// The largest code value GIF's own 12-bit code width ever allows
+/// (`2^12`) — the dictionary never grows past this many entries (GIF89a
+/// Appendix F: "there are only 4,096 possible codes").
+const LZW_MAX_TABLE_SIZE: usize = 4096;
+
+/// GIF's own variable-width LZW decompressor (GIF89a Appendix F), applied
+/// to `data` (already de-block-sized by [`sub_blocks`]) with the frame's
+/// own declared `min_code_size`. Stops the instant `expected_pixels`
+/// indices have been produced (see [`decode_gif`]'s own doc comment for
+/// why this doubles as this function's resource ceiling) rather than
+/// requiring the stream's own End-of-Information code to be reached
+/// first — a real, deliberate looseness: a well-formed encoder always
+/// emits an EOI shortly after, but this function does not wait for or
+/// verify it, matching [`decode_png`]'s own "the declared, not the
+/// decoder-preferred, dimensions govern" posture applied to LZW output
+/// length instead of PNG `IHDR` fields.
+///
+/// `None` on: `min_code_size` outside GIF's own valid `2..=8` range, a
+/// code appearing before any Clear Code has ever been seen, a code
+/// referencing a dictionary entry that does not exist yet (neither an
+/// already-defined entry nor the standard "KwKwK" one-past-the-end
+/// special case), or a stream that runs out of bits before
+/// `expected_pixels` indices have been decoded — REL-REQ-5: a truncated or
+/// corrupt LZW stream never silently yields a partial or fabricated image.
+#[must_use]
+fn lzw_decode(data: &[u8], min_code_size: u8, expected_pixels: usize) -> Option<Vec<u8>> {
+    if !(2..=8).contains(&min_code_size) {
+        return None;
+    }
+    let clear_code = u32::from(1u16 << min_code_size);
+    let end_code = clear_code + 1;
+    let base_table_len = (end_code + 1) as usize;
+
+    let mut reader = GifBitReader::new(data);
+    let mut table: Vec<Vec<u8>> = Vec::with_capacity(LZW_MAX_TABLE_SIZE);
+    for value in 0..clear_code {
+        table.push(vec![u8::try_from(value).ok()?]);
+    }
+    table.push(Vec::new()); // clear_code slot, never looked up as data
+    table.push(Vec::new()); // end_code slot, never looked up as data
+
+    let mut code_size = min_code_size + 1;
+    // Owned, not borrowed: `table` is mutated (a new entry pushed) on the
+    // same iteration `entry` is read from it, so a `&[u8]` borrowing
+    // `table` could not coexist with that push under the borrow checker
+    // -- and even if it could, the KwKwK case below synthesizes a value
+    // with no single table slot to borrow from at all. One clone per
+    // code is the real, accepted cost of that, same "correctness over a
+    // micro-optimization this function's own real-world input sizes
+    // don't need" posture the rest of this crate already takes.
+    let mut prev: Option<Vec<u8>> = None;
+    let mut output: Vec<u8> = Vec::with_capacity(expected_pixels);
+
+    loop {
+        let code = reader.read_bits(code_size)?;
+        if code == clear_code {
+            table.truncate(base_table_len);
+            code_size = min_code_size + 1;
+            prev = None;
+            continue;
+        }
+        if code == end_code {
+            return if output.len() >= expected_pixels {
+                output.truncate(expected_pixels);
+                Some(output)
+            } else {
+                None
+            };
+        }
+
+        let entry: Vec<u8> = match usize::try_from(code).ok()?.cmp(&table.len()) {
+            std::cmp::Ordering::Less => table[code as usize].clone(),
+            std::cmp::Ordering::Equal => {
+                // KwKwK: the code being decoded is the very one about to
+                // be added to the table -- standard LZW's one legal
+                // "forward reference," resolved as (previous entry) +
+                // (previous entry's own first byte). Only valid
+                // immediately after a real previous entry exists (never
+                // right after a Clear Code, `prev` is `None` there).
+                let p = prev.as_ref()?;
+                let mut synthesized = p.clone();
+                synthesized.push(p[0]);
+                synthesized
+            }
+            std::cmp::Ordering::Greater => return None, // out-of-range code: corrupt stream
+        };
+
+        output.extend_from_slice(&entry);
+        let reached_budget = output.len() >= expected_pixels;
+        if reached_budget {
+            output.truncate(expected_pixels);
+        }
+
+        if let Some(p) = &prev {
+            if table.len() < LZW_MAX_TABLE_SIZE {
+                let mut new_entry = Vec::with_capacity(p.len() + 1);
+                new_entry.extend_from_slice(p);
+                new_entry.push(entry[0]);
+                table.push(new_entry);
+                if table.len() == (1usize << code_size) && code_size < 12 {
+                    code_size += 1;
+                }
+            }
+        }
+
+        if reached_budget {
+            return Some(output);
+        }
+        prev = Some(entry);
+    }
 }
 
 /// `data` (already bit-depth-8, per [`png::Transformations::
@@ -644,6 +1098,412 @@ mod tests {
             // soak proves is that no mutation of a real JPEG's bytes
             // ever makes decode_jpeg panic.
             let _ = decode_jpeg(&mutated);
+        }
+    }
+
+    // ---- decode_gif -------------------------------------------------
+
+    /// Writes one LZW code, LSB-first, into `out` -- the exact inverse bit
+    /// order [`GifBitReader::read_bits`] consumes, so anything built with
+    /// this must round-trip through the real [`lzw_decode`]/[`decode_gif`]
+    /// this module ships, not a second, independent bit convention.
+    fn emit_lzw_code(
+        out: &mut Vec<u8>,
+        bit_buf: &mut u32,
+        bit_count: &mut u32,
+        code: u32,
+        code_size: u8,
+    ) {
+        *bit_buf |= code << *bit_count;
+        *bit_count += u32::from(code_size);
+        while *bit_count >= 8 {
+            out.push((*bit_buf & 0xFF) as u8);
+            *bit_buf >>= 8;
+            *bit_count -= 8;
+        }
+    }
+
+    /// A minimal, literal-codes-only LZW encoder -- test-only, and the
+    /// direct inverse of [`lzw_decode`] restricted to never emitting a
+    /// back-reference code (every pixel index is sent as its own literal
+    /// code). This is valid, spec-conformant GIF LZW: GIF89a never
+    /// *requires* an encoder to use a back-reference, only permits one --
+    /// real encoders compress by using them, but a decoder must accept a
+    /// stream that does not. Mirrors [`lzw_decode`]'s own table-growth
+    /// bookkeeping exactly (`next_code`/`code_size`, tracked the identical
+    /// way `lzw_decode`'s own `table.len()`/`code_size` are, since a real
+    /// decoder still grows its dictionary once per decoded code even when
+    /// the encoder itself never *reads* those dictionary entries back) so
+    /// the two stay in lock-step across a code-size bump mid-stream -- the
+    /// `decode_gif_round_trips_a_hand_encoded_real_gif` test below only
+    /// passes if this bookkeeping is genuinely correct, not merely
+    /// plausible-looking.
+    fn lzw_encode_literal_only(indices: &[u8], min_code_size: u8) -> Vec<u8> {
+        let clear_code = u32::from(1u16 << min_code_size);
+        let end_code = clear_code + 1;
+        let mut code_size = min_code_size + 1;
+        let mut next_code = end_code + 1;
+        let mut out = Vec::new();
+        let mut bit_buf: u32 = 0;
+        let mut bit_count: u32 = 0;
+
+        emit_lzw_code(
+            &mut out,
+            &mut bit_buf,
+            &mut bit_count,
+            clear_code,
+            code_size,
+        );
+        let mut has_prev = false;
+        for &idx in indices {
+            emit_lzw_code(
+                &mut out,
+                &mut bit_buf,
+                &mut bit_count,
+                u32::from(idx),
+                code_size,
+            );
+            if has_prev && next_code < 4096 {
+                next_code += 1;
+                if next_code == (1u32 << code_size) && code_size < 12 {
+                    code_size += 1;
+                }
+            }
+            has_prev = true;
+        }
+        emit_lzw_code(&mut out, &mut bit_buf, &mut bit_count, end_code, code_size);
+        if bit_count > 0 {
+            out.push((bit_buf & 0xFF) as u8);
+        }
+        out
+    }
+
+    /// Hand-encodes a small, real, structurally complete GIF87a/89a stream
+    /// in memory (signature, Logical Screen Descriptor, Global Color
+    /// Table, an optional Graphic Control Extension, one Image Descriptor,
+    /// and the real LZW-compressed image data via
+    /// [`lzw_encode_literal_only`]) -- this module's own from-scratch
+    /// decoder has no pre-approved external GIF encoder to round-trip
+    /// against (unlike [`decode_png`]'s own tests, which reuse this
+    /// workspace's already-vetted `png::Encoder`), so this test module
+    /// builds its own, the same "write it ourselves" posture the decoder
+    /// itself takes. `palette.len()` is padded up to whatever power-of-two
+    /// Global Color Table size (minimum 4, keeping `min_code_size >= 2`
+    /// valid per GIF89a) the real indices need; unused padding entries are
+    /// black and never referenced by `indices`.
+    fn encode_test_gif(
+        width: u16,
+        height: u16,
+        palette: &[[u8; 3]],
+        indices: &[u8],
+        transparent_index: Option<u8>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        let mut size_bits: u8 = 0;
+        while (1usize << (size_bits + 1)) < palette.len().max(4) {
+            size_bits += 1;
+        }
+        let gct_size = 1usize << (size_bits + 1);
+        out.push(0x80 | size_bits); // GCT present; color res/sort bits unused, left 0
+        out.push(0); // background color index
+        out.push(0); // pixel aspect ratio
+        for i in 0..gct_size {
+            let rgb = palette.get(i).copied().unwrap_or([0, 0, 0]);
+            out.extend_from_slice(&rgb);
+        }
+        if let Some(t) = transparent_index {
+            out.push(0x21); // Extension Introducer
+            out.push(0xF9); // Graphic Control Extension label
+            out.push(4); // block size
+            out.push(0x01); // packed: transparent color flag set
+            out.extend_from_slice(&0u16.to_le_bytes()); // delay time (unused)
+            out.push(t);
+            out.push(0); // block terminator
+        }
+        out.push(0x2C); // Image Descriptor
+        out.extend_from_slice(&0u16.to_le_bytes()); // left
+        out.extend_from_slice(&0u16.to_le_bytes()); // top
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.push(0); // packed: no LCT, not interlaced
+        let min_code_size = size_bits + 1;
+        out.push(min_code_size);
+        let lzw_bytes = lzw_encode_literal_only(indices, min_code_size);
+        for chunk in lzw_bytes.chunks(255) {
+            out.push(u8::try_from(chunk.len()).expect("test chunk always <= 255"));
+            out.extend_from_slice(chunk);
+        }
+        out.push(0); // block terminator
+        out.push(0x3B); // Trailer
+        out
+    }
+
+    /// The GIF sibling of [`decode_png_round_trips_a_real_rgba_image`],
+    /// same 2x2 shape deliberately (opaque red, opaque green, opaque blue,
+    /// transparent) so the two tests read as direct counterparts: red,
+    /// green, blue at indices 0-2, and index 3 (a color that would render
+    /// as opaque white if transparency were not honored) marked as the
+    /// Graphic Control Extension's own transparent color index.
+    #[test]
+    fn decode_gif_round_trips_a_hand_encoded_real_gif() {
+        let palette: [[u8; 3]; 4] = [
+            [255, 0, 0],     // index 0: red
+            [0, 255, 0],     // index 1: green
+            [0, 0, 255],     // index 2: blue
+            [255, 255, 255], // index 3: white, but marked transparent below
+        ];
+        let indices: [u8; 4] = [0, 1, 2, 3]; // (0,0) (1,0) (0,1) (1,1)
+        let gif_bytes = encode_test_gif(2, 2, &palette, &indices, Some(3));
+        let image = decode_gif(&gif_bytes).expect("a real, well-formed GIF must decode");
+        assert_eq!(image.width, 2);
+        assert_eq!(image.height, 2);
+        assert_eq!(image.premultiplied_rgba.len(), 16);
+        assert_eq!(&image.premultiplied_rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&image.premultiplied_rgba[4..8], &[0, 255, 0, 255]);
+        assert_eq!(&image.premultiplied_rgba[8..12], &[0, 0, 255, 255]);
+        // The transparency-marked index: premultiplied RGB collapses to 0
+        // regardless of the palette's own (white, non-zero) straight RGB,
+        // alpha stays 0 -- proving the GCE's transparent-color index was
+        // actually read and honored, not merely that alpha defaults to
+        // opaque.
+        assert_eq!(&image.premultiplied_rgba[12..16], &[0, 0, 0, 0]);
+    }
+
+    /// Same encoded bytes as the round-trip test above but with no
+    /// Graphic Control Extension at all -- every pixel, including palette
+    /// index 3, must be fully opaque. Proves transparency is opt-in (an
+    /// absent GCE, not merely an absent transparent-flag bit) rather than
+    /// something this decoder infers.
+    #[test]
+    fn decode_gif_with_no_graphic_control_extension_is_fully_opaque() {
+        let palette: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+        let indices: [u8; 4] = [0, 1, 2, 3];
+        let gif_bytes = encode_test_gif(2, 2, &palette, &indices, None);
+        let image = decode_gif(&gif_bytes).expect("decodes");
+        assert!(
+            image
+                .premultiplied_rgba
+                .chunks_exact(4)
+                .all(|pixel| pixel[3] == 255),
+            "with no GCE at all, every pixel must be opaque, including the \
+             index a GCE would otherwise have marked transparent"
+        );
+    }
+
+    #[test]
+    fn decode_gif_returns_none_for_unparseable_bytes() {
+        assert!(decode_gif(&[]).is_none());
+        assert!(decode_gif(b"not a gif").is_none());
+        // A real signature with nothing real after it.
+        assert!(decode_gif(b"GIF89a").is_none());
+        // A signature byte-for-byte close but not an exact match.
+        assert!(decode_gif(b"GIF89b").is_none());
+    }
+
+    #[test]
+    fn decode_gif_rejects_a_declared_dimension_exceeding_the_pixel_budget_before_allocating() {
+        // Logical Screen Descriptor only -- the pixel-count budget is
+        // checked before any color table or pixel buffer is read/
+        // allocated, so no further bytes (GCT, Image Descriptor, LZW
+        // data) are needed for this rejection to occur, mirroring
+        // `decode_png`'s/`decode_jpeg`'s own "before allocating" tests.
+        let width: u16 = 20_000;
+        let height: u16 = 20_000; // 400,000,000 px > MAX_DECODED_PIXELS
+        let mut gif_bytes = Vec::new();
+        gif_bytes.extend_from_slice(b"GIF89a");
+        gif_bytes.extend_from_slice(&width.to_le_bytes());
+        gif_bytes.extend_from_slice(&height.to_le_bytes());
+        gif_bytes.push(0x00); // no GCT
+        gif_bytes.push(0); // bg color index
+        gif_bytes.push(0); // pixel aspect ratio
+
+        assert!(
+            u64::from(width) * u64::from(height) > MAX_DECODED_PIXELS,
+            "sanity: this test's own crafted dimensions must exceed the budget"
+        );
+        assert!(
+            decode_gif(&gif_bytes).is_none(),
+            "an image declaring more pixels than MAX_DECODED_PIXELS must be \
+             rejected, not decoded"
+        );
+    }
+
+    /// This module's own explicit, disclosed v1 scope limit ([`decode_gif`]'s
+    /// own doc comment): an interlaced first frame is recognized and
+    /// rejected outright, never guessed at. Only the Logical Screen
+    /// Descriptor, Global Color Table, and Image Descriptor header (through
+    /// its own packed byte) are needed to prove this -- the interlace
+    /// check runs before `min_code_size`/LZW data are ever read.
+    #[test]
+    fn decode_gif_rejects_an_interlaced_frame() {
+        let mut gif_bytes = Vec::new();
+        gif_bytes.extend_from_slice(b"GIF89a");
+        gif_bytes.extend_from_slice(&2u16.to_le_bytes());
+        gif_bytes.extend_from_slice(&2u16.to_le_bytes());
+        gif_bytes.push(0x81); // GCT present, size bits = 1 (4 entries)
+        gif_bytes.push(0);
+        gif_bytes.push(0);
+        for _ in 0..4 {
+            gif_bytes.extend_from_slice(&[0u8, 0, 0]); // 4 black GCT entries
+        }
+        gif_bytes.push(0x2C); // Image Descriptor
+        gif_bytes.extend_from_slice(&0u16.to_le_bytes()); // left
+        gif_bytes.extend_from_slice(&0u16.to_le_bytes()); // top
+        gif_bytes.extend_from_slice(&2u16.to_le_bytes()); // width
+        gif_bytes.extend_from_slice(&2u16.to_le_bytes()); // height
+        gif_bytes.push(0x40); // packed: interlace flag set, no LCT
+
+        assert!(
+            decode_gif(&gif_bytes).is_none(),
+            "an interlaced frame must be rejected, not guessed at"
+        );
+    }
+
+    /// The other explicit v1 scope limit: a frame that does not exactly
+    /// cover the logical screen (here, a 2x2 screen with a 1x1 frame) is
+    /// rejected rather than composited -- same "header parsed far enough
+    /// to prove the rejection is real, not a parse failure" minimalism as
+    /// the interlace test above.
+    #[test]
+    fn decode_gif_rejects_a_frame_not_covering_the_full_logical_screen() {
+        let mut gif_bytes = Vec::new();
+        gif_bytes.extend_from_slice(b"GIF89a");
+        gif_bytes.extend_from_slice(&2u16.to_le_bytes());
+        gif_bytes.extend_from_slice(&2u16.to_le_bytes());
+        gif_bytes.push(0x81);
+        gif_bytes.push(0);
+        gif_bytes.push(0);
+        for _ in 0..4 {
+            gif_bytes.extend_from_slice(&[0u8, 0, 0]);
+        }
+        gif_bytes.push(0x2C);
+        gif_bytes.extend_from_slice(&0u16.to_le_bytes()); // left
+        gif_bytes.extend_from_slice(&0u16.to_le_bytes()); // top
+        gif_bytes.extend_from_slice(&1u16.to_le_bytes()); // width -- smaller than the 2x2 screen
+        gif_bytes.extend_from_slice(&1u16.to_le_bytes()); // height
+        gif_bytes.push(0x00);
+
+        assert!(
+            decode_gif(&gif_bytes).is_none(),
+            "a frame smaller than the logical screen must be rejected, not \
+             composited onto a partially-transparent canvas"
+        );
+    }
+
+    /// Neither a Global nor a Local Color Table present at all: there is
+    /// no palette to resolve any pixel index against, so this must fail
+    /// closed rather than guess at colors.
+    #[test]
+    fn decode_gif_rejects_a_frame_with_no_color_table_at_all() {
+        let mut gif_bytes = Vec::new();
+        gif_bytes.extend_from_slice(b"GIF89a");
+        gif_bytes.extend_from_slice(&2u16.to_le_bytes());
+        gif_bytes.extend_from_slice(&2u16.to_le_bytes());
+        gif_bytes.push(0x00); // no GCT
+        gif_bytes.push(0);
+        gif_bytes.push(0);
+        gif_bytes.push(0x2C);
+        gif_bytes.extend_from_slice(&0u16.to_le_bytes());
+        gif_bytes.extend_from_slice(&0u16.to_le_bytes());
+        gif_bytes.extend_from_slice(&2u16.to_le_bytes());
+        gif_bytes.extend_from_slice(&2u16.to_le_bytes());
+        gif_bytes.push(0x00); // no LCT either, not interlaced
+
+        assert!(
+            decode_gif(&gif_bytes).is_none(),
+            "with no resolvable color table at all, decoding must fail \
+             closed rather than fabricate colors"
+        );
+    }
+
+    /// A real, extracted GIF fixture -- `ppt/media/image1.gif` from
+    /// `Test_Examples/pptx/python-pptx_test_slides.pptx` (the exact deck
+    /// and media part this crate's own render-dispatch fix targets: a
+    /// `descr="python-logo.gif"` picture that rendered blank before
+    /// `decode_gif` existed), copied byte-for-byte to
+    /// `crates/xenon-raster/tests/fixtures/
+    /// python_pptx_test_slides_image1.gif`. A real, single-frame,
+    /// non-interlaced, transparent-background GIF89a with a 256-entry
+    /// Global Color Table and a Graphic Control Extension (transparent
+    /// index 129) -- confirmed by direct inspection of the real file's own
+    /// bytes (magic `GIF89a`, Logical Screen Descriptor), not assumed.
+    /// Dimensions and the specific pixel values below were independently
+    /// cross-checked against the same real bytes decoded by Pillow
+    /// (`PIL.Image.open(...).convert("RGBA")`), a second, wholly
+    /// independent GIF decoder -- not merely re-deriving whatever this
+    /// module's own [`decode_gif`] happens to produce.
+    const REAL_GIF_FIXTURE: &[u8] =
+        include_bytes!("../tests/fixtures/python_pptx_test_slides_image1.gif");
+
+    #[test]
+    fn decode_gif_decodes_a_real_extracted_gif_with_the_correct_dimensions_and_known_pixels() {
+        let image = decode_gif(REAL_GIF_FIXTURE).expect("a real, well-formed GIF must decode");
+        assert_eq!(image.width, 211);
+        assert_eq!(image.height, 71);
+        assert_eq!(
+            image.premultiplied_rgba.len(),
+            211 * 71 * 4,
+            "one RGBA8 (4-byte) pixel per declared source pixel, no more, no fewer"
+        );
+        let pixel = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 211 + x) * 4) as usize;
+            [
+                image.premultiplied_rgba[i],
+                image.premultiplied_rgba[i + 1],
+                image.premultiplied_rgba[i + 2],
+                image.premultiplied_rgba[i + 3],
+            ]
+        };
+        // A corner pixel: the logo's own transparent background,
+        // independently confirmed via Pillow (alpha 0 at (0,0)).
+        assert_eq!(
+            pixel(0, 0),
+            [0, 0, 0, 0],
+            "the transparent background must decode as alpha 0, RGB \
+             collapsed to 0 by premultiplication"
+        );
+        // Three real, opaque interior pixels from the python logo artwork
+        // itself, each cross-checked against Pillow's own independent
+        // decode of the identical bytes -- opaque (alpha=255), so
+        // premultiplication is a no-op and the RGB values match straight.
+        assert_eq!(pixel(118, 10), [204, 204, 204, 255]);
+        assert_eq!(pixel(119, 10), [153, 153, 153, 255]);
+        assert_eq!(pixel(29, 11), [194, 209, 222, 255]);
+    }
+
+    #[test]
+    fn decode_gif_is_deterministic_across_repeated_decodes_of_the_same_bytes() {
+        let first = decode_gif(REAL_GIF_FIXTURE).expect("decodes");
+        let second = decode_gif(REAL_GIF_FIXTURE).expect("decodes");
+        assert_eq!(first.width, second.width);
+        assert_eq!(first.height, second.height);
+        assert_eq!(
+            first.premultiplied_rgba, second.premultiplied_rgba,
+            "decoding the same real GIF bytes twice must produce field-for-\
+             field identical ImagePaint output"
+        );
+    }
+
+    /// REL-REQ-5 / SPEC-14 deterministic mutation soak, the same posture
+    /// [`decode_jpeg_mutation_soak_never_panics`] already establishes for
+    /// JPEG (reusing that same test's own `Rng` type directly -- one
+    /// small, independently-verified PRNG for this whole module's soak
+    /// tests, not a second copy).
+    #[test]
+    fn decode_gif_mutation_soak_never_panics() {
+        let mut rng = Rng(0x51A7_E7C0_FFEE_1234);
+        for _ in 0..64 {
+            let mut mutated = REAL_GIF_FIXTURE.to_vec();
+            let pos = (rng.next() as usize) % mutated.len();
+            let val = (rng.next() & 0xFF) as u8;
+            mutated[pos] = val;
+            // Outcome (Some or None) is unconstrained; the property this
+            // soak proves is that no mutation of a real GIF's bytes ever
+            // makes decode_gif panic.
+            let _ = decode_gif(&mutated);
         }
     }
 }

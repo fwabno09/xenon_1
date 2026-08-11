@@ -241,6 +241,10 @@ mod tests {
             ph: None,
             image_rel: image_rel.map(str::to_string),
             image_link: None,
+            // No `a:srcRect` authored in this test helper's own synthetic
+            // fixtures -- `SrcRect::default()` is the same "absent = 0,
+            // no crop" value `xenon_model::tree::SrcRect`'s own doc
+            // comment states as ECMA's default.
             src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
