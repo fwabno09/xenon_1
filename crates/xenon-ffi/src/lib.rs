@@ -1,40 +1,64 @@
 //! xenon-ffi: the 14-symbol C ABI (SPEC-07, Appendix L C.7).
 //! The ONLY crate where `unsafe` is permitted (slot registry + buffer handoff);
 //! every unsafe block carries the safety-comment template (App H PR checklist).
-#![deny(unsafe_code)] // flipped to allow-with-comments when the registry lands (W2)
+#![deny(unsafe_code)] // per-site `#[allow(unsafe_code)]` + SAFETY comments (see Cargo.toml)
 
-//! **Current status (this run)**: no `extern "C"` symbols exist yet — the
-//! slot registry, `XnHandle`, and the fourteen `xn_*` entry points are all
-//! still future work (App L C.3/C.7). What exists so far is a thin,
-//! zero-`unsafe` re-export of the real `Engine` facade and the frozen
-//! error catalog, both of which had to be implemented in `xenon-core`
-//! rather than here: `crates/xenon-core/tests/layer_check.rs`'s
+//! **Current status: four of the fourteen `extern "C"` symbols exist** —
+//! [`abi::xn_open`], [`abi::xn_close`], [`abi::xn_model_view`], and
+//! [`buf::xn_free_buf`]. They are deliberately a spine rather than a
+//! sample: between them they stand up the App L C.3 slot registry and its
+//! generation-checked handle validation ([`registry`]), the `XnBuf`
+//! allocate/hand-off/free ownership cycle ([`buf`]), C.3's fixed
+//! precondition order, and ARCH-REQ-12 panic containment ([`guard`]). The
+//! remaining ten symbols are inventoried by name in [`abi`]'s own module
+//! doc comment, along with the most user-visible consequence of their
+//! absence (`xn_take_last_error` is not among the four, so a C caller
+//! receives a catalog `int32_t` but cannot yet retrieve the API-REQ-27
+//! record behind it). There is no `include/xenon.h` and no `cbindgen`
+//! golden either — see [`abi`] for why that is an ARCH-REQ-18 intake
+//! question, not something this slice could settle.
+//!
+//! **The lint flip this required.** SPEC-02 ARCH-REQ-13 forbids `unsafe` in
+//! engine crates and App L C.3 names this crate as the single sanctioned
+//! exception ("The FFI crate is the workspace's only `unsafe`"). Inheriting
+//! `[workspace.lints]` made that exception unusable — `forbid` cannot be
+//! overridden, so even a commented per-site `#[allow(unsafe_code)]` was a
+//! hard `error[E0453]`. `crates/xenon-ffi/Cargo.toml` now spells the lints
+//! table out locally with exactly one difference from the workspace's
+//! (`deny`, not `forbid`); that file's comment carries the verbatim error
+//! and the full reasoning. Undeclared `unsafe` still fails this crate's
+//! build.
+//!
+//! Everything above sits on a zero-`unsafe` re-export of the real `Engine`
+//! facade and the frozen error catalog, both of which had to be implemented
+//! in `xenon-core` rather than here: `crates/xenon-core/tests/layer_check.rs`'s
 //! ARCH-REQ-1 edge set only allows this crate to depend on `xenon-core`,
 //! never on `xenon-model`/`xenon-opc`/`xenon-xml` directly, and a real
 //! `Engine::open` has to call `xenon_model::package::Package::open`. See
-//! `xenon_core::engine`'s own doc comment for the full reasoning. This
-//! crate's job, once the C ABI itself lands, is to wrap these same types
-//! behind `XnHandle`/slot-registry validation and `catch_unwind` — the
-//! Rust-level contract underneath does not change.
-//!
-//! **This run's own slice (ARCH-REQ-12)**: the `catch_unwind` half of that
-//! promise lands now, ahead of the `extern "C"` symbols themselves --- see
-//! [`guard::call_guarded`] and [`open_guarded`]. The symbols still do not
-//! exist; what exists is the seam every future `xn_*` entry point will call
-//! through so panic containment is not a last-minute addition once App L
-//! C.7's registry work starts.
+//! `xenon_core::engine`'s own doc comment for the full reasoning.
+pub mod abi;
+pub mod buf;
 pub mod guard;
+pub mod registry;
 
+pub use abi::{xn_close, xn_model_view, xn_open, XnBlob, XnBuf};
+pub use buf::xn_free_buf;
 pub use guard::call_guarded;
+pub use registry::XnHandle;
 pub use xenon_core::engine::{Blob, Engine};
 pub use xenon_core::error::{map_container_error, map_package_error, XnCode, XnError};
 
 /// [`Engine::open`], run through [`call_guarded`] (stage `"open"`). This is
-/// the panic-contained entry point a future `xn_open` C symbol calls
-/// through rather than `Engine::open` directly --- identical behavior on
-/// every path `Engine::open` itself already covers (validation errors,
-/// container errors, success), plus ARCH-REQ-12's containment for a panic
-/// this crate does not control (e.g. one from a transitive dependency).
+/// the panic-contained entry point [`abi::xn_open`] calls through rather
+/// than `Engine::open` directly --- identical behavior on every path
+/// `Engine::open` itself already covers (validation errors, container
+/// errors, success), plus ARCH-REQ-12's containment for a panic this crate
+/// does not control (e.g. one from a transitive dependency). It predates
+/// the C symbol and stays `pub` because it is also the Rust-level
+/// entry point a `xenon-core` consumer that wants containment without a
+/// handle can use; `xn_open` calling it (rather than re-wrapping
+/// `Engine::open` in a second, parallel `call_guarded`) is what keeps the
+/// two from drifting.
 pub fn open_guarded(blobs: &[Blob<'_>], opts_json: &str) -> Result<Engine, XnError> {
     call_guarded("open", || Engine::open(blobs, opts_json))
 }

@@ -1175,6 +1175,138 @@ fn schemeclr_solid_fill_is_ignored_by_the_simple_and_chain_only_paths() {
     );
 }
 
+/// A minimal, *incomplete* package deliberately missing every link past
+/// the slideLayout -- no `_rels` file for the layout at all (so
+/// `find_rel_target` for the slideMaster edge returns `None`), and
+/// therefore no slideMaster or theme part either. Real-world shape:
+/// exactly `step5.pptx` from the FIX-PLAN incremental-fidelity harness,
+/// which ships only `ppt/slides/slide1.xml` + `ppt/slideLayouts/
+/// slideLayout1.xml`.
+///
+/// The one shape carries a direct, literal `a:solidFill/a:srgbClr` *and*
+/// a direct `a:ln/a:solidFill/a:srgbClr` -- colors `resolve_shape_fill`/
+/// `shape_line_solid_fill` resolve without ever touching `clr_map`,
+/// `scheme`, or `theme_tree` (see `resolve_shape_fill_full`'s/
+/// `resolve_shape_line_color_full`'s own doc comments in `theme.rs`), so
+/// nothing about a missing theme should stop them from painting.
+fn build_no_master_theme_package() -> Vec<u8> {
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldSz cx="1828800" cy="914400"/>
+</p:presentation>"#;
+
+    const SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Rect"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:srgbClr val="336699"/></a:solidFill>
+        <a:ln><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:ln>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+
+    const SLIDE_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+    const LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sldLayout>"#;
+
+    // Deliberately no `ppt/slideLayouts/_rels/slideLayout1.xml.rels` --
+    // the layout has no slideMaster edge to follow at all, exactly
+    // `step5.pptx`'s own real shape.
+
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_XML),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_RELS),
+        ("ppt/slideLayouts/slideLayout1.xml", LAYOUT_XML),
+    ])
+}
+
+/// The regression this fixture exists to pin: before this fix, `fills`/
+/// `strokes` in `resolve_slide_scene_with_theme` were each computed by an
+/// all-`?`-must-succeed closure requiring a resolvable slideMaster and
+/// theme part before *any* color resolved -- a missing slideMaster edge
+/// (this fixture's own layout has no `_rels` at all) short-circuited the
+/// whole closure to `None`, and `.unwrap_or_default()` silently dropped
+/// every shape's fill/stroke, including this one's direct, literal
+/// `a:srgbClr` that needs no theme at all. `resolve_shape_fill_full`/
+/// `resolve_shape_line_color_full`'s first, unconditional tier
+/// (`resolve_shape_fill`/`shape_line_solid_fill`) never needed `clr_map`,
+/// `scheme`, or `theme_tree` in the first place -- see their own doc
+/// comments in `theme.rs`.
+#[test]
+fn direct_solid_fill_and_line_color_resolve_with_no_slide_master_or_theme_at_all() {
+    let bytes = build_no_master_theme_package();
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let resolved = resolve_slide_scene_with_theme(&bytes, &names[0]).expect("resolves");
+    assert_eq!(resolved.scene.shapes.len(), 1);
+    assert_eq!(
+        resolved.fills.len(),
+        1,
+        "the shape's direct, literal srgbClr solidFill needs no theme to resolve: {:?}",
+        resolved.fills
+    );
+    let (_, fill_rgb) = resolved.fills[0];
+    assert_eq!(
+        (fill_rgb.r, fill_rgb.g, fill_rgb.b),
+        (0x33, 0x66, 0x99),
+        "the fill's own literal srgbClr val=\"336699\""
+    );
+    assert_eq!(
+        resolved.strokes.len(),
+        1,
+        "the shape's direct, literal a:ln/a:solidFill/srgbClr needs no theme to resolve either: {:?}",
+        resolved.strokes
+    );
+    let (_, stroke_rgb) = resolved.strokes[0];
+    assert_eq!(
+        (stroke_rgb.r, stroke_rgb.g, stroke_rgb.b),
+        (0x11, 0x22, 0x33),
+        "the stroke's own literal srgbClr val=\"112233\""
+    );
+
+    // Reaches the raster backend too, through the real entry point, not
+    // just the resolver layer -- the whole shape fills the slide, so its
+    // center pixel must be the fill color.
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let center = ((h / 2 * w + w / 2) * 4) as usize;
+    assert_eq!(
+        &pixels[center..center + 4],
+        &[0x33, 0x66, 0x99, 0xFF],
+        "the direct fill must reach the rendered PNG even with no slideMaster/theme chain"
+    );
+}
+
 // ---------------------------------------------------------------------
 // LR-A2 color-transform pipeline (xenon_layout::color), against real-
 // world (non-corpus, not hand-built) files -- this iteration's brief's
@@ -4162,7 +4294,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     };
 
     let render_with = |bold_override: Option<bool>| -> Vec<u8> {
-        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
             &resolved.scene,
             &fills,
             &resolved.kinds,
@@ -4175,6 +4307,9 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             &glyph_runs_with(bold_override),
             xenon_core::fonts::CARLITO_REGULAR,
             &resolved.images,
+            &resolved.ole_objects,
+            resolved.background_image.as_deref(),
+            resolved.background_tile.as_ref(),
         )
         .expect("renders")
     };
@@ -4609,7 +4744,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     };
 
     let render_with = |italic_override: Option<bool>| -> Vec<u8> {
-        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
             &resolved.scene,
             &fills,
             &resolved.kinds,
@@ -4622,6 +4757,9 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             &glyph_runs_with(italic_override),
             xenon_core::fonts::CARLITO_REGULAR,
             &resolved.images,
+            &resolved.ole_objects,
+            resolved.background_image.as_deref(),
+            resolved.background_tile.as_ref(),
         )
         .expect("renders")
     };
@@ -5175,7 +5313,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     };
 
     let render_with = |force_decorations_off: bool| -> Vec<u8> {
-        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
             &resolved.scene,
             &fills,
             &resolved.kinds,
@@ -5188,6 +5326,9 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             &glyph_runs_with(force_decorations_off),
             xenon_core::fonts::CARLITO_REGULAR,
             &resolved.images,
+            &resolved.ole_objects,
+            resolved.background_image.as_deref(),
+            resolved.background_tile.as_ref(),
         )
         .expect("renders")
     };

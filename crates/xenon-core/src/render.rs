@@ -19,7 +19,8 @@ use xenon_model::package::{Package, PackageError};
 use xenon_model::tree::{AlignKind, BulletKind, PctOrPts};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
-    GlyphRunPaint, GradientStop, ImageCrop, LineEndArrows, LinearGradient, Rgba8, StrokeStyle,
+    BgTileInfo, GlyphRunPaint, GradientStop, ImageCrop, LineEndArrows, LinearGradient, Rgba8,
+    StrokeStyle,
 };
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image,
@@ -431,16 +432,6 @@ pub struct SlideSceneWithFills {
     /// partial, same posture as `strokes` (not `widths`): a shape absent
     /// here keeps the raster layer's own default (butt cap, miter join).
     pub styles: Vec<(ObjectId, StrokeStyle)>,
-    /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
-    /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
-    /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
-    /// ends`] -- direct properties only, `p:cxnSp`-scoped, v1's
-    /// `triangle`/`arrow` end-type subset; that function's own doc
-    /// comment has the full disclosed scope). Genuinely partial, same
-    /// posture as `styles`: a shape absent here paints no arrowhead
-    /// decoration at all (real PowerPoint's own "no `a:headEnd`/
-    /// `a:tailEnd` at all = no decoration" default).
-    pub line_ends: Vec<(ObjectId, LineEndArrows)>,
     /// The resolved slide background color
     /// ([`crate::theme::resolve_slide_background`], SPEC-04's own chain:
     /// slide `p:bg` -> layout `p:bg` -> master `p:bg` -> default white).
@@ -616,6 +607,21 @@ pub struct SlideSceneWithFills {
     /// "solid fill first, then this image on top, only if present" — see
     /// that function's own doc comment.
     pub background_image: Option<Vec<u8>>,
+    /// [`Self::background_image`]'s own further-resolved paint-mode
+    /// detail — the same winning level's `p:bg/p:bgPr/a:blipFill@a:tile`
+    /// repeat parameters ([`crate::image::resolve_slide_background_image`]'s
+    /// own doc comment), when that level authors `a:tile` rather than
+    /// `a:stretch`/nothing. Always `None` whenever [`Self::background_image`]
+    /// itself is `None` (there is no image to tile); may also be `None`
+    /// even when [`Self::background_image`] is `Some`, for the ordinary
+    /// `a:stretch`/absent case — [`render_slide_png_with_theme`]/
+    /// [`render_slide_jpeg_with_theme`] then paint the pre-existing
+    /// single full-canvas stretch, unchanged. When `Some`, they instead
+    /// paint a repeating tile grid (`xenon_raster::render::
+    /// paint_tiled_background`) — `tl`-alignment only, `flip` ignored,
+    /// see [`crate::theme::BgTileInfo`]'s own doc comment for the full
+    /// disclosed scope.
+    pub background_tile: Option<BgTileInfo>,
     /// Every real, parseable `a:tbl` table on this slide
     /// ([`crate::shape_kind::slide_tables`], `(graphic-frame id,
     /// RawTable)` pairs) — [`resolve_slide_render_inputs`] is what
@@ -635,6 +641,16 @@ pub struct SlideSceneWithFills {
     /// [`xenon_layout::scene::LayoutNote::MissingTransform`] already has
     /// for every other shape kind.
     pub tables: Vec<(ObjectId, RawTable)>,
+    /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
+    /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
+    /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
+    /// ends`] -- direct properties only, `p:cxnSp`-scoped, v1's
+    /// `triangle`/`arrow` end-type subset; that function's own doc
+    /// comment has the full disclosed scope). Genuinely partial, same
+    /// posture as `styles`: a shape absent here paints no arrowhead
+    /// decoration at all (real PowerPoint's own "no `a:headEnd`/
+    /// `a:tailEnd` at all = no decoration" default).
+    pub line_ends: Vec<(ObjectId, LineEndArrows)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -691,61 +707,18 @@ pub fn resolve_slide_scene_with_theme(
     let theme_name = master_name
         .as_deref()
         .and_then(|master| find_rel_target(&package, master, THEME_REL_SUFFIX));
-    let fills = (|| {
-        let master = master_name.as_deref()?;
-        let clr_map = read_clr_map_for(&package, master, &xml_limits)?;
-        let theme_part = package.part(theme_name.as_deref()?)?;
-        let theme_tree = theme_part.xml(&xml_limits).ok()?;
-        let scheme = read_color_scheme(theme_tree)?;
-        Some(resolve_slide_fills_with_chain(
-            &lifted.tree,
-            layout_tree.as_ref(),
-            master_tree.as_ref(),
-            theme_tree,
-            &clr_map,
-            &scheme,
-        ))
-    })()
-    .unwrap_or_default();
 
-    let kinds = slide_path_kinds(&lifted.tree);
-
-    let strokes = (|| {
-        let master = master_name.as_deref()?;
-        let clr_map = read_clr_map_for(&package, master, &xml_limits)?;
-        let theme_part = package.part(theme_name.as_deref()?)?;
-        let theme_tree = theme_part.xml(&xml_limits).ok()?;
-        let scheme = read_color_scheme(theme_tree)?;
-        Some(resolve_slide_strokes_with_chain(
-            &lifted.tree,
-            layout_tree.as_ref(),
-            master_tree.as_ref(),
-            theme_tree,
-            &clr_map,
-            &scheme,
-        ))
-    })()
-    .unwrap_or_default();
-
-    let widths = (|| {
-        let theme_part = package.part(theme_name.as_deref()?)?;
-        let theme_tree = theme_part.xml(&xml_limits).ok()?;
-        Some(resolve_slide_stroke_widths(&lifted.tree, theme_tree))
-    })()
-    .unwrap_or_default();
-
-    // Direct properties only (no theme/style-ref involved), so this
-    // needs no `.unwrap_or_default()` gate the way `widths` does.
-    let styles = resolve_slide_stroke_styles(&lifted.tree);
-    // Same "direct properties only, no style-matrix indirection" posture
-    // as `styles` immediately above -- `a:headEnd`/`a:tailEnd` have no
-    // `p:style`-level fallback in ECMA-376 at all.
-    let line_ends = resolve_slide_stroke_arrow_ends(&lifted.tree);
-
-    // Background resolution is total (always resolves to *something*,
-    // defaulting to white) so it does not need the fills/strokes/widths
-    // `.unwrap_or_default()` gating pattern -- an empty ClrMap/ColorScheme
-    // still lets direct (non-schemeClr) background colors resolve.
+    // Total-with-defaults resolution context -- hoisted here (previously
+    // computed further down, just before `background`) since `fills`/
+    // `strokes` now also need it, for the identical graceful-degrade
+    // posture `background` already has: an empty ClrMap/ColorScheme still
+    // lets direct (non-schemeClr) colors resolve, and an absent
+    // `theme_raw` still lets a shape's own direct/literal solidFill
+    // resolve (`resolve_shape_fill_full`'s/`resolve_shape_line_color_
+    // full`'s own `Option<&RawTree>` gating in `theme.rs`) -- a missing or
+    // unresolvable slideLayout->slideMaster->theme chain now degrades to
+    // "only direct fills/strokes resolve", not "no fills/strokes resolve
+    // at all" (the previous all-`?`-must-succeed closure below).
     let clr_map = master_name
         .as_deref()
         .and_then(|m| read_clr_map_for(&package, m, &xml_limits))
@@ -768,6 +741,51 @@ pub fn resolve_slide_scene_with_theme(
         .as_deref()
         .and_then(|n| package.part(n))
         .and_then(|p| p.xml(&xml_limits).ok());
+
+    let fills = resolve_slide_fills_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        theme_raw,
+        &clr_map,
+        &scheme,
+    );
+
+    let kinds = slide_path_kinds(&lifted.tree);
+
+    let strokes = resolve_slide_strokes_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        theme_raw,
+        &clr_map,
+        &scheme,
+    );
+
+    let widths = (|| {
+        let theme_part = package.part(theme_name.as_deref()?)?;
+        let theme_tree = theme_part.xml(&xml_limits).ok()?;
+        Some(resolve_slide_stroke_widths(&lifted.tree, theme_tree))
+    })()
+    .unwrap_or_default();
+
+    // Direct properties only (no theme/style-ref involved), so this
+    // needs no `.unwrap_or_default()` gate the way `widths` does.
+    let styles = resolve_slide_stroke_styles(&lifted.tree);
+
+    // Same "direct properties only, no style-matrix indirection" posture
+    // as `styles` immediately above -- `a:headEnd`/`a:tailEnd` have no
+    // `p:style`-level fallback in ECMA-376 at all.
+    let line_ends = resolve_slide_stroke_arrow_ends(&lifted.tree);
+
+    let tables = slide_tables(&lifted.tree);
+
+    // Background resolution is total (always resolves to *something*,
+    // defaulting to white) so it does not need the fills/strokes/widths
+    // `.unwrap_or_default()` gating pattern -- an empty ClrMap/ColorScheme
+    // still lets direct (non-schemeClr) background colors resolve.
+    // Reuses the `clr_map`/`scheme`/`layout_raw`/`master_raw`/`theme_raw`
+    // hoisted above for `fills`/`strokes`.
     let background =
         resolve_slide_background(tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme);
     // `background`'s own picture-fill sibling (`p:bg/p:bgPr/a:blipFill`,
@@ -775,7 +793,7 @@ pub fn resolve_slide_scene_with_theme(
     // reuses the same already-parsed `tree`/`layout_raw`/`master_raw` and
     // `layout_name`/`master_name` part-name strings the solid-color chain
     // just above already computed, no new part lookup or lift.
-    let background_image = resolve_slide_background_image(
+    let (background_image, background_tile) = match resolve_slide_background_image(
         tree,
         part_name,
         layout_raw,
@@ -783,7 +801,10 @@ pub fn resolve_slide_scene_with_theme(
         master_raw,
         master_name.as_deref(),
         &package,
-    );
+    ) {
+        Some((bytes, tile)) => (Some(bytes), tile),
+        None => (None, None),
+    };
 
     // Direct a:gradFill, a p:style/a:fillRef pointing at a gradFill
     // style-list slot, or (absent both) the matching layout/master
@@ -832,7 +853,6 @@ pub fn resolve_slide_scene_with_theme(
 
     let unpaintable = slide_unpaintable_ids(&lifted.tree);
     let ole_objects = slide_ole_object_ids(&lifted.tree);
-    let tables = slide_tables(&lifted.tree);
 
     // Reuses the same already-computed total-with-defaults `clr_map`/
     // `scheme` as `background` above -- an empty ClrMap/ColorScheme
@@ -863,7 +883,6 @@ pub fn resolve_slide_scene_with_theme(
         strokes,
         widths,
         styles,
-        line_ends,
         background,
         gradients,
         unpaintable,
@@ -876,7 +895,9 @@ pub fn resolve_slide_scene_with_theme(
         paragraph_spacing,
         paragraph_bullets,
         background_image,
+        background_tile,
         tables,
+        line_ends,
     })
 }
 
@@ -942,7 +963,7 @@ pub fn render_slide_png_with_theme(
         &inputs.images,
         &inputs.ole_objects,
         inputs.background_image.as_deref(),
-        None,
+        inputs.background_tile.as_ref(),
         &inputs.line_ends,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
@@ -992,7 +1013,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.images,
         &inputs.ole_objects,
         inputs.background_image.as_deref(),
-        None,
+        inputs.background_tile.as_ref(),
         &inputs.line_ends,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
@@ -1016,7 +1037,6 @@ struct SlideRenderInputs {
     strokes: Vec<(ObjectId, Rgba8)>,
     widths: Vec<(ObjectId, i64)>,
     styles: Vec<(ObjectId, StrokeStyle)>,
-    line_ends: Vec<(ObjectId, LineEndArrows)>,
     background: Rgba8,
     gradients: Vec<(ObjectId, LinearGradient)>,
     glyph_runs: Vec<(ObjectId, GlyphRunPaint)>,
@@ -1035,6 +1055,14 @@ struct SlideRenderInputs {
     /// background image is a whole-slide concept, matching `background`'s
     /// own scalar (not per-shape) shape just above.
     background_image: Option<Vec<u8>>,
+    /// [`SlideSceneWithFills::background_tile`], carried straight through
+    /// unchanged — `background_image`'s own further-resolved paint-mode
+    /// detail, same "whole-slide concept, no per-shape `ObjectId`" shape.
+    background_tile: Option<BgTileInfo>,
+    /// [`SlideSceneWithFills::line_ends`], carried straight through
+    /// unchanged — connector arrowhead decorations, one more per-shape
+    /// paint parameter alongside `fills`/`strokes`/`widths`/`styles`.
+    line_ends: Vec<(ObjectId, LineEndArrows)>,
 }
 
 fn resolve_slide_render_inputs(
@@ -1048,7 +1076,6 @@ fn resolve_slide_render_inputs(
         strokes,
         widths,
         styles,
-        line_ends,
         background,
         gradients,
         unpaintable,
@@ -1061,7 +1088,9 @@ fn resolve_slide_render_inputs(
         paragraph_spacing,
         paragraph_bullets,
         background_image,
+        background_tile,
         tables,
+        line_ends,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -1132,13 +1161,14 @@ fn resolve_slide_render_inputs(
         strokes,
         widths,
         styles,
-        line_ends,
         background: resolved_color_to_rgba8(background),
         gradients,
         glyph_runs,
         images,
         ole_objects,
         background_image,
+        background_tile,
+        line_ends,
     })
 }
 

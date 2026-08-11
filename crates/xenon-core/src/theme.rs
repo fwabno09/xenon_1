@@ -896,11 +896,20 @@ pub fn fill_style_slot_phclr_ops(theme_tree: &RawTree, idx: u32) -> Option<Vec<C
 /// second, on top of the substituted value) as a single ordered chain
 /// through one [`apply_color_transforms`] call, per the module docs'
 /// composition note.
+///
+/// **Graceful degrade, mirroring [`resolve_slide_background`]'s posture**:
+/// `theme_tree` is `Option<&RawTree>`, not a bare `&RawTree` -- the first,
+/// unconditional tier above (a shape's own direct/literal `a:solidFill`,
+/// via [`resolve_shape_fill`]) needs no theme at all, so a slide whose
+/// slideMaster/theme chain is missing or unresolvable still gets that
+/// tier's colors. Only the later `p:style/a:fillRef` style-matrix tier
+/// below (which genuinely needs the theme's own `a:fmtScheme/a:fillStyleLst`)
+/// is gated on `theme_tree.is_some()`, via the early `?` a few lines down.
 #[must_use]
 pub fn resolve_shape_fill_full(
     shape_bag: &UnknownBag,
     sp_pr_bag: &UnknownBag,
-    theme_tree: &RawTree,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     parent_group_fill: Option<&ResolvedColor>,
@@ -928,6 +937,10 @@ pub fn resolve_shape_fill_full(
         return None;
     }
     let style_ref = shape_style_fill_ref(shape_bag)?;
+    // Graceful degrade (see this function's own doc comment): no theme
+    // means no style-matrix tier, not a lost shape -- `resolve_shape_fill`
+    // above already had its unconditional chance.
+    let theme_tree = theme_tree?;
     let entry_ops = fill_style_slot_phclr_ops(theme_tree, style_ref.idx)?;
     let rgb = resolve_fill_color_ref(&style_ref.fill.base, clr_map, scheme)?;
     let mut ops = style_ref.fill.transforms;
@@ -1609,11 +1622,19 @@ pub fn line_style_slot_phclr_ops(theme_tree: &RawTree, idx: u32) -> Option<Vec<C
 /// guard [`collect_strokes_with_chain`] already applies before
 /// placeholder-chain inheritance -- this function did not previously
 /// apply the same guard to its own `p:style/a:lnRef` fallback.
+///
+/// **Graceful degrade, the line/stroke-category mirror of
+/// [`resolve_shape_fill_full`]'s own**: `theme_tree` is `Option<&RawTree>`
+/// -- the unconditional first tier above (a shape's own direct
+/// `a:ln/a:solidFill`) needs no theme, so it still resolves when the
+/// slideMaster/theme chain is missing or unresolvable. Only the
+/// `p:style/a:lnRef` style-matrix tier below is gated on
+/// `theme_tree.is_some()`, via the early `?` a few lines down.
 #[must_use]
 pub fn resolve_shape_line_color_full(
     shape_bag: &UnknownBag,
     sp_pr_bag: &UnknownBag,
-    theme_tree: &RawTree,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedColor> {
@@ -1632,6 +1653,9 @@ pub fn resolve_shape_line_color_full(
         return None;
     }
     let style_ref = shape_style_line_ref(shape_bag)?;
+    // Graceful degrade (see this function's own doc comment): no theme
+    // means no style-matrix tier, not a lost line.
+    let theme_tree = theme_tree?;
     let entry_ops = line_style_slot_phclr_ops(theme_tree, style_ref.idx)?;
     let rgb = resolve_fill_color_ref(&style_ref.fill.base, clr_map, scheme)?;
     let mut ops = style_ref.fill.transforms;
@@ -1688,7 +1712,7 @@ fn collect_strokes(
                     if let Some(rgb) = resolve_shape_line_color_full(
                         &s.unknown,
                         &sp_pr.unknown,
-                        theme_tree,
+                        Some(theme_tree),
                         clr_map,
                         scheme,
                     ) {
@@ -1703,7 +1727,7 @@ fn collect_strokes(
                     if let Some(rgb) = resolve_shape_line_color_full(
                         &p.unknown,
                         &sp_pr.unknown,
-                        theme_tree,
+                        Some(theme_tree),
                         clr_map,
                         scheme,
                     ) {
@@ -1966,6 +1990,88 @@ pub fn bg_blip_fill(tree: &RawTree) -> Option<String> {
     extract_own_attr(text, blip_start, "r:embed")
 }
 
+/// [`bg_blip_fill_tile`]'s own return shape: a background `a:blipFill`'s
+/// `a:tile` repeat parameters, read but not yet resolved against any
+/// particular canvas size or decoded image (that happens at paint time,
+/// `xenon_raster::render::paint_tiled_background`, the only place a
+/// concrete device-pixel tile size can be computed — this type carries
+/// just the four raw authored numbers — `crate::image`'s own private
+/// `to_bg_tile_info` helper converts it field-by-field into that crate's
+/// own identically-shaped [`xenon_raster::backend::BgTileInfo`] at the
+/// caller boundary, the same "backend-agnostic local type" split
+/// `crate::image`'s own private `to_image_crop` already establishes for
+/// [`xenon_model::tree::SrcRect`] -> [`xenon_raster::backend::ImageCrop`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BgTileInfo {
+    /// `a:tile@sx`, `ST_Percentage`/Pct1000 (`100_000` = 100%), defaulting
+    /// to `100_000` when absent or unparsable — ECMA's own default,
+    /// "tile at the image's own native pixel size."
+    pub sx_pct1000: i32,
+    /// `a:tile@sy`, the same `sx_pct1000` shape for the vertical axis.
+    pub sy_pct1000: i32,
+    /// `a:tile@tx`, `ST_Coordinate` EMU, defaulting to `0` when absent or
+    /// unparsable — the first tile's own horizontal phase offset.
+    pub tx_emu: i64,
+    /// `a:tile@ty`, the same `tx_emu` shape for the vertical axis.
+    pub ty_emu: i64,
+}
+
+/// [`bg_blip_fill`]'s own `a:blipFill`, further resolved for its own
+/// `EG_FillModeProperties` choice child (`a:tile` | `a:stretch`; ECMA-376
+/// §20.1.8.55's own stated default when *neither* is present is
+/// stretch-to-fill — exactly this crate's own pre-existing unconditional
+/// behavior, so `None` here, for any reason, correctly leaves that
+/// behavior unchanged). `Some` only when the child actually present is
+/// `a:tile`, carrying `CT_TileInfoProperties`' own repeat parameters —
+/// see [`BgTileInfo`]'s own doc comment for each field's exact meaning
+/// and default. Each of the four attributes defaults independently,
+/// exactly ECMA's own stated default, whenever it is either absent from
+/// `<a:tile>` or present but unparsable as its own expected integer type
+/// — a garbled single attribute degrades that one field to its default
+/// rather than voiding the whole read (unlike [`parse_gs_lst_and_lin`]'s
+/// own `pos`, a genuinely required field with no sane default to fall
+/// back to; a tile's own scale/offset all have real ECMA-specified
+/// defaults, so there is one here).
+///
+/// **`algn`/`flip` are read nowhere here at all**: `a:tile@algn` (which
+/// corner/edge the tile grid is anchored to) and `a:tile@flip`
+/// (alternate-tile mirroring) are both real `CT_TileInfoProperties`
+/// attributes [`BgTileInfo`] simply does not carry — the paint step
+/// (`xenon_raster::render::paint_tiled_background`) always tiles as if
+/// `algn="tl"` (both ECMA's own default and this module's real-file
+/// motivating case, `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's own
+/// authored `algn="tl"`) and never mirrors alternate tiles — a
+/// documented, narrower-than-full-`CT_TileInfoProperties` scope, the same
+/// "narrow first slice" posture this module's other gaps already take
+/// (see this module's own top-of-file doc comment).
+#[must_use]
+pub fn bg_blip_fill_tile(tree: &RawTree) -> Option<BgTileInfo> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
+    let blip_fill = direct_child_by_local_name(tree, bg_pr, b"blipFill")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(blip_fill).span)).ok()?;
+    let tile_start = find_tag_start(text, "tile")?;
+    let sx_pct1000 = extract_own_attr(text, tile_start, "sx")
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(100_000);
+    let sy_pct1000 = extract_own_attr(text, tile_start, "sy")
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(100_000);
+    let tx_emu = extract_own_attr(text, tile_start, "tx")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let ty_emu = extract_own_attr(text, tile_start, "ty")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    Some(BgTileInfo {
+        sx_pct1000,
+        sy_pct1000,
+        tx_emu,
+        ty_emu,
+    })
+}
+
 /// `node`'s first *direct* child (not a recursive descendant, unlike
 /// [`find_first_by_local_name`]) whose local element name is `local`.
 fn direct_child_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
@@ -2136,12 +2242,18 @@ pub fn resolve_slide_background(
 /// shapes (placeholders are never nested inside a `p:grpSp`), regardless
 /// of how deeply the querying shape is itself nested inside slide-side
 /// groups.
+///
+/// **Graceful degrade**: `theme_tree` is `Option<&RawTree>`, mirroring
+/// [`resolve_shape_line_color_full`]'s own -- a missing/unresolvable theme
+/// still lets a shape's own direct `a:ln/a:solidFill` (and the implicit-
+/// line-color default) resolve, same posture [`resolve_slide_background`]
+/// already established for this function's `background` sibling.
 #[must_use]
 pub fn resolve_slide_strokes_with_chain(
     tree: &ShapeTree,
     layout_tree: Option<&ShapeTree>,
     master_tree: Option<&ShapeTree>,
-    theme_tree: &RawTree,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<(xenon_model::object_id::ObjectId, ResolvedColor)> {
@@ -2162,7 +2274,7 @@ fn collect_strokes_with_chain(
     nodes: &[ShapeNode],
     layout_tree: Option<&ShapeTree>,
     master_tree: Option<&ShapeTree>,
-    theme_tree: &RawTree,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedColor)>,
@@ -2354,7 +2466,7 @@ fn collect_fills(
                     if let Some(rgb) = resolve_shape_fill_full(
                         &s.unknown,
                         &sp_pr.unknown,
-                        theme_tree,
+                        Some(theme_tree),
                         clr_map,
                         scheme,
                         parent_group_fill,
@@ -2833,12 +2945,19 @@ fn collect_gradient_fills_with_chain(
 /// default fill ([`resolve_object_defaults_fill`]) â€” see
 /// [`collect_fills_with_chain`]'s own doc comment for exactly where that
 /// tier sits in the per-shape resolution order.
+///
+/// **Graceful degrade**: `theme_tree` is `Option<&RawTree>`, mirroring
+/// [`resolve_shape_fill_full`]'s own -- a missing/unresolvable theme still
+/// lets a shape's own direct/literal `a:solidFill` resolve (the
+/// placeholder-chain and objectDefaults tiers below simply have nothing to
+/// consult and are skipped), same posture [`resolve_slide_background`]
+/// already established for this function's `background` sibling.
 #[must_use]
 pub fn resolve_slide_fills_with_chain(
     tree: &ShapeTree,
     layout_tree: Option<&ShapeTree>,
     master_tree: Option<&ShapeTree>,
-    theme_tree: &RawTree,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<(xenon_model::object_id::ObjectId, ResolvedColor)> {
@@ -2874,7 +2993,7 @@ fn collect_fills_with_chain(
     nodes: &[ShapeNode],
     layout_tree: Option<&ShapeTree>,
     master_tree: Option<&ShapeTree>,
-    theme_tree: &RawTree,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     parent_group_fill: Option<&ResolvedColor>,
@@ -2952,7 +3071,11 @@ fn collect_fills_with_chain(
                     if has_own_direct_fill {
                         return None;
                     }
-                    resolve_object_defaults_fill(theme_tree, clr_map, scheme)
+                    // Graceful degrade: no theme means no objectDefaults
+                    // tier either (there is nothing to consult), not a
+                    // lost shape -- the earlier tiers above already had
+                    // their unconditional/best-effort chance.
+                    theme_tree.and_then(|tt| resolve_object_defaults_fill(tt, clr_map, scheme))
                 });
                 if let Some(rgb) = with_object_defaults {
                     out.push((s.id, rgb));
@@ -4450,7 +4573,7 @@ mod tests {
             .as_bytes(),
         );
         assert_eq!(
-            resolve_shape_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme, None),
+            resolve_shape_fill_full(&shape_bag, &sp_pr_bag, Some(&theme), &map, &scheme, None),
             None,
             "a direct a:gradFill must suppress the style-ref solid entirely"
         );
@@ -4667,7 +4790,7 @@ mod tests {
         );
         let sp_pr_bag = bag_with(br#"<a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>"#);
         assert_eq!(
-            resolve_shape_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme, None),
+            resolve_shape_fill_full(&shape_bag, &sp_pr_bag, Some(&theme), &map, &scheme, None),
             Some(ResolvedColor {
                 r: 0,
                 g: 255,
@@ -4697,7 +4820,7 @@ mod tests {
         );
         let empty_sp_pr = UnknownBag::new();
         assert_eq!(
-            resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme, None),
+            resolve_shape_fill_full(&shape_bag, &empty_sp_pr, Some(&theme), &map, &scheme, None),
             Some(ResolvedColor {
                 r: 0x44,
                 g: 0x72,
@@ -4728,7 +4851,7 @@ mod tests {
         );
         let empty_sp_pr = UnknownBag::new();
         let resolved =
-            resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme, None)
+            resolve_shape_fill_full(&shape_bag, &empty_sp_pr, Some(&theme), &map, &scheme, None)
                 .expect("resolves");
         // shade 50% on 4472C4 in linear sRGB, per xenon_layout::color.
         let expected =
@@ -4750,7 +4873,14 @@ mod tests {
             br#"<p:style><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
         );
         assert_eq!(
-            resolve_shape_fill_full(&gradient_bag, &empty_sp_pr, &theme, &map, &scheme, None),
+            resolve_shape_fill_full(
+                &gradient_bag,
+                &empty_sp_pr,
+                Some(&theme),
+                &map,
+                &scheme,
+                None
+            ),
             None
         );
 
@@ -4759,7 +4889,14 @@ mod tests {
             br#"<p:style><a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
         );
         assert_eq!(
-            resolve_shape_fill_full(&no_fill_bag, &empty_sp_pr, &theme, &map, &scheme, None),
+            resolve_shape_fill_full(
+                &no_fill_bag,
+                &empty_sp_pr,
+                Some(&theme),
+                &map,
+                &scheme,
+                None
+            ),
             None
         );
     }
@@ -4792,7 +4929,7 @@ mod tests {
         );
         let empty_sp_pr = UnknownBag::new();
         let resolved =
-            resolve_shape_fill_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme, None)
+            resolve_shape_fill_full(&shape_bag, &empty_sp_pr, Some(&theme), &map, &scheme, None)
                 .expect("resolves");
 
         let composed_in_authored_order = apply_color_transforms(
@@ -5419,7 +5556,7 @@ mod tests {
         let sp_pr_bag =
             bag_with(br#"<a:ln><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:ln>"#);
         assert_eq!(
-            resolve_shape_line_color_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme),
+            resolve_shape_line_color_full(&shape_bag, &sp_pr_bag, Some(&theme), &map, &scheme),
             Some(ResolvedColor {
                 r: 0,
                 g: 255,
@@ -5439,7 +5576,7 @@ mod tests {
         );
         let empty_sp_pr = UnknownBag::new();
         assert_eq!(
-            resolve_shape_line_color_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme),
+            resolve_shape_line_color_full(&shape_bag, &empty_sp_pr, Some(&theme), &map, &scheme),
             Some(ResolvedColor {
                 r: 0x44,
                 g: 0x72,
@@ -5458,7 +5595,7 @@ mod tests {
         );
         let empty_sp_pr = UnknownBag::new();
         let resolved =
-            resolve_shape_line_color_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme)
+            resolve_shape_line_color_full(&shape_bag, &empty_sp_pr, Some(&theme), &map, &scheme)
                 .expect("resolves");
         let expected =
             apply_color_transforms((0x44, 0x72, 0xC4), &[ColorTransformOp::Shade(50_000)]);
@@ -5479,7 +5616,13 @@ mod tests {
             br#"<p:style><a:lnRef idx="2"><a:schemeClr val="accent1"/></a:lnRef></p:style>"#,
         );
         assert_eq!(
-            resolve_shape_line_color_full(&non_phclr_bag, &empty_sp_pr, &theme, &map, &scheme),
+            resolve_shape_line_color_full(
+                &non_phclr_bag,
+                &empty_sp_pr,
+                Some(&theme),
+                &map,
+                &scheme
+            ),
             None
         );
 
@@ -5488,7 +5631,7 @@ mod tests {
             br#"<p:style><a:lnRef idx="0"><a:schemeClr val="accent1"/></a:lnRef></p:style>"#,
         );
         assert_eq!(
-            resolve_shape_line_color_full(&no_line_bag, &empty_sp_pr, &theme, &map, &scheme),
+            resolve_shape_line_color_full(&no_line_bag, &empty_sp_pr, Some(&theme), &map, &scheme),
             None
         );
     }
@@ -5509,7 +5652,7 @@ mod tests {
         );
         let empty_sp_pr = UnknownBag::new();
         let resolved =
-            resolve_shape_line_color_full(&shape_bag, &empty_sp_pr, &theme, &map, &scheme)
+            resolve_shape_line_color_full(&shape_bag, &empty_sp_pr, Some(&theme), &map, &scheme)
                 .expect("resolves");
 
         let expected = apply_color_transforms(
@@ -6261,6 +6404,91 @@ mod tests {
         );
     }
 
+    // ---- p:bgPr/a:blipFill/a:tile (the same background blipFill's own
+    // tile-repeat parameters) ----------------------------------------------
+
+    /// `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's own real, exact
+    /// `a:tile` -- every attribute explicitly authored, none defaulted.
+    #[test]
+    fn bg_blip_fill_tile_reads_the_real_files_own_explicit_attributes() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill rotWithShape="1"><a:blip r:embed="rId2"/>
+               <a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none" algn="tl"/>
+               </a:blipFill><a:effectLst/></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_tile(&parse_bytes(&xml)),
+            Some(BgTileInfo {
+                sx_pct1000: 100_000,
+                sy_pct1000: 100_000,
+                tx_emu: 0,
+                ty_emu: 0,
+            })
+        );
+    }
+
+    /// A non-default, non-zero authored tile -- confirms every one of the
+    /// four numeric fields (not just the real file's own all-defaults-
+    /// anyway values above) is actually read, not hardcoded.
+    #[test]
+    fn bg_blip_fill_tile_reads_non_default_scale_and_phase() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:tile tx="45720" ty="-91440" sx="50000" sy="200000"/>
+               </a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_tile(&parse_bytes(&xml)),
+            Some(BgTileInfo {
+                sx_pct1000: 50_000,
+                sy_pct1000: 200_000,
+                tx_emu: 45_720,
+                ty_emu: -91_440,
+            })
+        );
+    }
+
+    /// `<a:tile/>` with no attributes of its own at all -- every field
+    /// must independently fall back to ECMA's own stated default
+    /// (`sx`/`sy` 100%, `tx`/`ty` 0), not `None` outright (the element
+    /// itself is still genuinely present, just fully defaulted).
+    #[test]
+    fn bg_blip_fill_tile_defaults_every_attribute_when_the_tile_element_has_none() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/><a:tile/></a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_tile(&parse_bytes(&xml)),
+            Some(BgTileInfo {
+                sx_pct1000: 100_000,
+                sy_pct1000: 100_000,
+                tx_emu: 0,
+                ty_emu: 0,
+            })
+        );
+    }
+
+    /// `a:stretch` instead of `a:tile` -- ECMA's `EG_FillModeProperties`
+    /// choice, the sibling this reader must not mistake for its own
+    /// child. Also covers no `p:bg` at all and a solid-fill background
+    /// (no `blipFill`/`tile` anywhere to find).
+    #[test]
+    fn bg_blip_fill_tile_none_for_stretch_no_bg_or_solid_fill() {
+        let stretch_xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_tile(&parse_bytes(&stretch_xml)),
+            None,
+            "a:stretch is bg_blip_fill_tile's own EG_FillModeProperties sibling, not a tile"
+        );
+        assert_eq!(bg_blip_fill_tile(&parse_bytes(&sld_with_bg(""))), None);
+        let solid_xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_fill_tile(&parse_bytes(&solid_xml)), None);
+    }
+
     // ---- p:bgRef (style-matrix background indirection, the 1000-offset
     // bgFillStyleLst convention) -----------------------------------------
 
@@ -6648,8 +6876,14 @@ mod tests {
             Some(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
         )]);
 
-        let fills =
-            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let fills = resolve_slide_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].0, ObjectId::from_key("slide#title"));
         assert_eq!(
@@ -6676,8 +6910,14 @@ mod tests {
             Some(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
         )]);
 
-        let fills =
-            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let fills = resolve_slide_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert_eq!(fills.len(), 1);
         assert_eq!(
             (fills[0].1.r, fills[0].1.g, fills[0].1.b),
@@ -6717,7 +6957,7 @@ mod tests {
             &slide,
             Some(&layout),
             Some(&master),
-            &theme,
+            Some(&theme),
             &map,
             &scheme,
         );
@@ -6757,8 +6997,14 @@ mod tests {
             Some(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
         )]);
 
-        let fills =
-            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let fills = resolve_slide_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert!(
             fills.is_empty(),
             "a shape with no p:ph link must never inherit a placeholder's fill"
@@ -6799,7 +7045,7 @@ mod tests {
         });
         let slide = tree_of_shapes(vec![plain_shape]);
 
-        let fills = resolve_slide_fills_with_chain(&slide, None, None, &theme, &map, &scheme);
+        let fills = resolve_slide_fills_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
         assert_eq!(
             fills.len(),
             1,
@@ -6841,8 +7087,14 @@ mod tests {
             Some(br#"<a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>"#),
         )]);
 
-        let fills =
-            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let fills = resolve_slide_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert_eq!(fills.len(), 1);
         assert_eq!(
             (fills[0].1.r, fills[0].1.g, fills[0].1.b),
@@ -6874,8 +7126,14 @@ mod tests {
             None,
         )]);
 
-        let fills =
-            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let fills = resolve_slide_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert_eq!(
             fills.len(),
             1,
@@ -6911,7 +7169,7 @@ mod tests {
             Some(br#"<a:blipFill><a:blip r:embed="rId1"/></a:blipFill>"#),
         )]);
 
-        let fills = resolve_slide_fills_with_chain(&slide, None, None, &theme, &map, &scheme);
+        let fills = resolve_slide_fills_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
         assert!(
             fills.is_empty(),
             "a direct a:blipFill must suppress objectDefaults too, not just placeholder \
@@ -6943,8 +7201,14 @@ mod tests {
             Some(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
         )]);
 
-        let fills =
-            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let fills = resolve_slide_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].0, ObjectId::from_key("slide#g#title"));
     }
@@ -7018,7 +7282,7 @@ mod tests {
         );
         let slide = tree_of_shapes(vec![group]);
 
-        let fills = resolve_slide_fills_with_chain(&slide, None, None, &theme, &map, &scheme);
+        let fills = resolve_slide_fills_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].0, ObjectId::from_key("slide#g#child"));
         assert_eq!(
@@ -7045,7 +7309,7 @@ mod tests {
         let group = group_node("slide#g", None, vec![child]);
         let slide = tree_of_shapes(vec![group]);
 
-        let fills = resolve_slide_fills_with_chain(&slide, None, None, &theme, &map, &scheme);
+        let fills = resolve_slide_fills_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
         assert!(
             fills.is_empty(),
             "no fabricated color when the parent group itself has no resolvable direct fill: {fills:?}"
@@ -7320,8 +7584,14 @@ mod tests {
             Some(br#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
         )]);
 
-        let fills =
-            resolve_slide_fills_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let fills = resolve_slide_fills_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert!(
             fills.is_empty(),
             "a direct a:blipFill must suppress solid-fill inheritance entirely: {fills:?}"
@@ -7385,8 +7655,14 @@ mod tests {
             Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
         )]);
 
-        let strokes =
-            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let strokes = resolve_slide_strokes_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert_eq!(strokes.len(), 1);
         assert_eq!(strokes[0].0, ObjectId::from_key("slide#title"));
         assert_eq!(
@@ -7418,8 +7694,14 @@ mod tests {
             Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
         )]);
 
-        let strokes =
-            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let strokes = resolve_slide_strokes_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert_eq!(strokes.len(), 1);
         assert_eq!(
             (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b),
@@ -7460,7 +7742,7 @@ mod tests {
             &slide,
             Some(&layout),
             Some(&master),
-            &theme,
+            Some(&theme),
             &map,
             &scheme,
         );
@@ -7501,8 +7783,14 @@ mod tests {
             Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
         )]);
 
-        let strokes =
-            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let strokes = resolve_slide_strokes_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert!(
             strokes.is_empty(),
             "a shape with no p:ph link must never inherit a placeholder's line color"
@@ -7533,8 +7821,14 @@ mod tests {
             Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
         )]);
 
-        let strokes =
-            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let strokes = resolve_slide_strokes_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert_eq!(strokes.len(), 1);
         assert_eq!(strokes[0].0, ObjectId::from_key("slide#g#title"));
     }
@@ -7594,8 +7888,14 @@ mod tests {
             Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
         )]);
 
-        let strokes =
-            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let strokes = resolve_slide_strokes_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert_eq!(
             strokes,
             vec![(ObjectId::from_key("slide#title"), IMPLICIT_LINE_COLOR)],
@@ -7635,8 +7935,14 @@ mod tests {
             Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
         )]);
 
-        let strokes =
-            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let strokes = resolve_slide_strokes_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert_eq!(
             strokes.len(),
             1,
@@ -7667,8 +7973,14 @@ mod tests {
             Some(br#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#),
         )]);
 
-        let strokes =
-            resolve_slide_strokes_with_chain(&slide, Some(&layout), None, &theme, &map, &scheme);
+        let strokes = resolve_slide_strokes_with_chain(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        );
         assert_eq!(strokes.len(), 1);
         assert_eq!(
             (strokes[0].1.r, strokes[0].1.g, strokes[0].1.b),

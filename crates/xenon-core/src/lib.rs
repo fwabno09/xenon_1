@@ -79,6 +79,19 @@
 //! [`timeline`]'s own doc comment for the field-by-field account of which
 //! Appendix E §3 schema fields are filled (seven) and which are absent
 //! because no layer below computes them.
+//!
+//! **Seventh slice (this run)**: [`engine::Engine::thumbnail_png`] — the
+//! first `Engine` method that actually rasterizes at a *different* scale
+//! than the source, not merely a second caller of the same render path.
+//! It is a real composition of what already existed rather than new
+//! rendering capability: [`render::render_slide_png_with_theme`]'s
+//! existing App K B.10/B.52 render-scale parameter, driven from SPEC-05
+//! RN-REQ-8's "longest edge equals `max_edge_px`, no upscaling, never
+//! post-downsampled" rule, sharing [`error::map_render_slide_error`] with
+//! `render_png` (that function gained its one `RasterError::PixelCap` ->
+//! `E_RESOURCE` classification this run, motivated by `thumbnail_png`
+//! being the first caller likely to hit a render-pixel ceiling in
+//! practice).
 #![forbid(unsafe_code)]
 
 pub mod bundle;

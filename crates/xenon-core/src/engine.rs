@@ -2,18 +2,29 @@
 //! listing": the first real slice of the `Engine` facade.
 //!
 //! [`Engine::open`], [`Engine::slide_count`], [`Engine::slide_size_emu`],
-//! [`Engine::render_png`], [`Engine::verify`], [`Engine::model_view`], and
-//! [`Engine::compile_timeline`] exist so far. `model_view` only answers
-//! the `"meta"` query kind for now (API-REQ-4/5's other five named kinds
-//! parse but return a documented "recognized, not yet implemented"
-//! `E_QUERY`; see `crate::model_view`'s own module doc comment). `verify`
-//! runs the real detector set `crate::verify` ships — one of SPEC-06's
-//! nine diagnostic classes, with all three oracles `not_run`; see
-//! [`Engine::verify`]'s own doc comment for the exact scope line,
-//! including what a clean report from it does and does not entitle a
+//! [`Engine::render_png`], [`Engine::thumbnail_png`], [`Engine::verify`],
+//! [`Engine::model_view`], and [`Engine::compile_timeline`] exist so far.
+//! `model_view` only answers the `"meta"` query kind for now (API-REQ-4/5's
+//! other five named kinds parse but return a documented "recognized, not
+//! yet implemented" `E_QUERY`; see `crate::model_view`'s own module doc
+//! comment). `verify` runs the real detector set `crate::verify` ships —
+//! one of SPEC-06's nine diagnostic classes, with all three oracles
+//! `not_run`; see [`Engine::verify`]'s own doc comment for the exact scope
+//! line, including what a clean report from it does and does not entitle a
 //! consumer to conclude. `compile_timeline` emits only the fraction of the
 //! Appendix E §3 Timeline IR schema that `xenon-anim` actually models (see
 //! `crate::timeline`'s own module doc comment, which counts the fields).
+//!
+//! **`render_png` and `thumbnail_png` are two distinct methods, not one
+//! wrapping the other's option grammar**, and that is a deliberate scope
+//! line rather than an oversight: `thumbnail_png` needs exactly one
+//! caller-facing knob (`max_edge`, SPEC-05 RN-REQ-8) whose whole
+//! definition is "derive the render scale for me", whereas `render_png`'s
+//! `opts_json` is the full App. L C.2 render-options surface (`scale`,
+//! DPI, format, background, cancellation) — a larger contract not worth
+//! collapsing into one half-specified grammar. The two share
+//! [`Engine::ordered_slide_part_names`], [`slide_index_range_error`], and
+//! [`crate::error::map_render_slide_error`].
 //!
 //! [`Engine::serialize`] joins them, but **only for the zero-edit case**:
 //! it re-emits the as-opened package verbatim through `xenon_opc::writer::
@@ -34,10 +45,10 @@
 //! edit` ships.
 //!
 //! Every other method the spec's "Rust surface listing" section names
-//! (`thumbnail_png`, `apply_transaction`, `cancel_handle`) is still
-//! unimplemented. Handle lifecycle (API-REQ-24: the FFI slot registry,
-//! generations, busy/poisoned/closed states) is out of scope here too —
-//! this `Engine` is a bare Rust value with no interior
+//! (`apply_transaction`, `cancel_handle`) is still unimplemented. Handle
+//! lifecycle (API-REQ-24: the FFI slot registry, generations,
+//! busy/poisoned/closed states) is out of scope here too — this `Engine`
+//! is a bare Rust value with no interior
 //! mutability; the spec's own text scopes the registry to "handle
 //! validation" at the FFI boundary, not to this crate. Cancellation
 //! (API-REQ-24's epoch model) is likewise absent: `render_png` runs to
@@ -97,6 +108,7 @@
 //! (`ContainerError`/`PackageError`'s own doc comments already say the
 //! mapping site is `xenon-core`).
 
+use xenon_layout::math::{emu_to_px, round_emu, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_model::edit::{
     add_slide_and_reserialize_recording, set_run_text_and_reserialize_recording,
     set_shape_transform_and_reserialize_recording, ShapeTransformEdit,
@@ -220,6 +232,133 @@ pub struct Engine {
     /// on this `Engine` yet; retaining them is that method's job, not a
     /// speculative field now.
     xml_limits: XmlLimits,
+}
+
+/// SPEC-05 §"Thumbnails & output" (RN-REQ-9..12, "defaults 96 DPI /
+/// 256-px thumbnails") — the longest-edge target in device pixels
+/// [`Engine::thumbnail_png`] uses when `opts_json` names no `max_edge`.
+const DEFAULT_THUMBNAIL_MAX_EDGE_PX: i64 = 256;
+
+/// SPEC-05 RN-REQ-8 (amended v1.7): "thumbnails render *at target size
+/// directly* — scale chosen so the longest edge equals `max_edge_px`
+/// (default 256), no upscaling, *never* post-downsampled". This function
+/// is the "scale chosen so" half, expressed in the one render-scale unit
+/// [`crate::render::render_slide_png_with_theme`] already takes (App K
+/// B.10/B.52's Q16.16 `k`) so the thumbnail travels the *same* scaling
+/// path as any other scaled render — there is deliberately no second
+/// resampling step anywhere in [`Engine::thumbnail_png`], which is exactly
+/// what "never post-downsampled" forbids.
+///
+/// The raster backend sizes its canvas with
+/// `xenon_layout::math::emu_to_px_scaled(slide_edge_emu, scale_fx)`
+/// (`xenon_raster::render`'s own `px_dimension`), i.e.
+/// `round_emu(emu * k, 9525 * 65536)`. Inverting that for `k` given a
+/// target pixel count is one [`round_emu`] call — ARCH-REQ-18's single
+/// rounding site, never an ad-hoc float divide.
+///
+/// Three guards, in order. What each one is *uniquely* responsible for was
+/// established by sabotaging it and watching which test failed — the two
+/// upper-bound guards overlap on the no-upscale outcome, and saying so is
+/// more useful than implying each is the sole owner of a property:
+///
+/// 1. A non-positive longest edge cannot be inverted at all (the divisor
+///    would be zero or negative, which [`round_emu`] documents as a
+///    caller error). Scale 1.0 is returned so the degenerate size reaches
+///    the raster backend's own `InvalidDimensions` floor unchanged,
+///    rather than being masked by a bogus scale computed here.
+/// 2. The early return when the slide already fits inside `max_edge_px` at
+///    scale 1.0. This *contributes* to RN-REQ-8's "no upscaling" but is
+///    not solely responsible for it — guard 3's upper clamp independently
+///    caps the result at 1.0. What this guard uniquely owns is **range**:
+///    it is the only reason step 3's arithmetic cannot overflow. Past it,
+///    `max_edge_px < longest_emu / 9525` holds, which bounds the quotient
+///    at roughly `SCALE_FX_ONE` however enormous a `max_edge_px` the
+///    caller passed; without it, a `max_edge` near `i64::MAX` drives
+///    [`round_emu`]'s documented `i64` overflow **panic** straight from
+///    caller input. `thumbnail_png_survives_an_absurdly_large_max_edge`
+///    in `crates/xenon-core/tests/thumbnail_e2e.rs` is the test that
+///    pins exactly this, and nothing else in the suite does.
+/// 3. A clamp into `1..=SCALE_FX_ONE`. The lower half matters when
+///    `max_edge_px` is so small relative to the slide that the exact scale
+///    rounds to zero, which would otherwise ask the backend to render at
+///    scale 0; one Q16.16 tick is the smallest scale the pipeline can
+///    express, so the thumbnail is then simply the smallest one this
+///    engine can produce for that deck and its longest edge may land
+///    *above* `max_edge_px` — a documented floor, not a silent success.
+///    The upper half makes "never upscale" an unconditional postcondition
+///    of this function rather than a consequence of guard 2's arithmetic,
+///    which is worth keeping even though guard 2 makes it hard to reach.
+fn thumbnail_scale_fx(slide_w_emu: i64, slide_h_emu: i64, max_edge_px: i64) -> i64 {
+    let longest_emu = slide_w_emu.max(slide_h_emu);
+    if longest_emu <= 0 {
+        return SCALE_FX_ONE;
+    }
+    if emu_to_px(longest_emu) <= max_edge_px {
+        return SCALE_FX_ONE;
+    }
+    let den = i128::from(EMU_PER_PX_AT_SCALE_1) * i128::from(SCALE_FX_ONE);
+    let scale_fx = round_emu(i128::from(max_edge_px) * den, i128::from(longest_emu));
+    scale_fx.clamp(1, SCALE_FX_ONE)
+}
+
+/// `opts_json` -> the validated `max_edge` pixel target for
+/// [`Engine::thumbnail_png`].
+///
+/// The envelope is parsed by the same top-level-field scanner
+/// `model_view`'s `query_json` uses ([`crate::model_view::
+/// extract_top_level_integer`]), so API-REQ-28's "Unknown JSON option
+/// fields are ignored" holds here for free: `{"max_edge":128,"future":
+/// {...}}` is accepted, and a future option lands without breaking
+/// today's callers. `"{}"` is the no-options form; a non-object
+/// `opts_json` (including the empty string) is rejected rather than
+/// silently treated as `{}` — SPEC-07's own contract is that options
+/// "cross every boundary as UTF-8 JSON", and quietly accepting a
+/// malformed envelope is how a caller's typo becomes a wrong-sized image
+/// instead of an error.
+///
+/// Both failure classes are `E_INVALID_ARG` (catalog code 1): a
+/// malformed/mistyped envelope, and SPEC-05 RN-REQ-8's literal
+/// "`max_edge` <= 0 is `E_INVALID_ARG`". `E_RANGE` deliberately does
+/// *not* appear here — that code is this engine's slide-index code
+/// (SPEC-12's own `E_RANGE` -> 422 row carries `details.slide_count`),
+/// and RN-REQ-8 names `E_INVALID_ARG` for this argument by number.
+fn parse_thumbnail_max_edge(opts_json: &str) -> Result<i64, XnError> {
+    let max_edge = match crate::model_view::extract_top_level_integer(opts_json, "max_edge") {
+        Ok(Some(v)) => v,
+        Ok(None) => DEFAULT_THUMBNAIL_MAX_EDGE_PX,
+        Err(reason) => {
+            return Err(XnError::new(
+                XnCode::InvalidArg,
+                "thumbnail_png",
+                format!("malformed thumbnail_png opts_json: {reason}"),
+            ))
+        }
+    };
+    if max_edge <= 0 {
+        return Err(XnError::new(
+            XnCode::InvalidArg,
+            "thumbnail_png",
+            format!("max_edge must be a positive pixel count (SPEC-05 RN-REQ-8), got {max_edge}"),
+        ));
+    }
+    Ok(max_edge)
+}
+
+/// A 0-based slide index outside the deck, as SPEC-12's own transport row
+/// requires it to look: `E_RANGE` carrying `details.slide_count` (that
+/// spec's "`E_RANGE` -> 422 with `details.slide_count`" is the only place
+/// the detail shape is pinned, and the record has to be identical whether
+/// the caller reached this method over HTTP, the C ABI, or Rust).
+fn slide_index_range_error(stage: &str, requested: u32, slide_count: usize) -> XnError {
+    XnError::with_details(
+        XnCode::Range,
+        stage,
+        format!(
+            "slide index {requested} out of range (indexes are 0-based; deck has \
+             {slide_count} slide(s))"
+        ),
+        &format!("{{\"slide_count\":{slide_count}}}"),
+    )
 }
 
 /// API-REQ-28's blob-attachment grammar, checked before any byte of
@@ -358,13 +497,16 @@ impl Engine {
     /// public calls directly rather than either duplicating their logic
     /// or widening `render.rs`'s own surface.
     ///
-    /// **One list, two callers, on purpose.** [`Engine::slide_count`]
-    /// reports this list's length and [`Engine::render_png`] indexes into
-    /// it, so the count a caller reads and the index space it may then
-    /// address are the same list by construction — they cannot disagree
-    /// about which fallback fired, or about how many slides exist, even
-    /// for a deck where `slide_order` resolves a different set than the
-    /// content-type scan would.
+    /// **One list, three callers, on purpose.** [`Engine::slide_count`]
+    /// reports this list's length and [`Engine::render_png`]/
+    /// [`Engine::thumbnail_png`] both index into it, so the count a caller
+    /// reads and the index space either render method addresses can never
+    /// come from two different derivations — they cannot disagree about
+    /// which fallback fired, or about how many slides exist, even for a
+    /// deck where `slide_order` resolves a different set than the
+    /// content-type scan would. A `slide_count` of 3 and a
+    /// `thumbnail_png(2, …)` that reports `E_RANGE` would be an incoherent
+    /// pair of answers about the same document.
     ///
     /// Reads `presentation.xml` under [`Engine::xml_limits`] — the ceilings
     /// this engine was *opened* with (API-REQ-19), not a freshly-defaulted
@@ -428,6 +570,79 @@ impl Engine {
             crate::presentation::DEFAULT_SLIDE_W_EMU,
             crate::presentation::DEFAULT_SLIDE_H_EMU,
         ))
+    }
+
+    /// SPEC-07's `thumbnail_png(slide, opts_json)` (Rust surface listing;
+    /// App. L C.2's v0.1 operation set), implementing SPEC-05 RN-REQ-8 as
+    /// amended in v1.7: **the thumbnail is rendered at its target size
+    /// directly**, by handing
+    /// [`crate::render::render_slide_png_with_theme`] a smaller render
+    /// scale — the *same* App K B.10/B.52 Q16.16 `k` knob every other
+    /// scaled render in this engine already uses. There is no resampling
+    /// step anywhere in this function, which is the point: RN-REQ-8's
+    /// "*never* post-downsampled" closes the downscale-filter question by
+    /// making a downscale filter something this engine does not have. A
+    /// deck too large to rasterize at scale 1.0 at all (SPEC-14's
+    /// `pixel_cap`) therefore still thumbnails successfully, which a
+    /// render-then-shrink implementation could not do — the property
+    /// `thumbnail_of_a_deck_too_large_to_render_at_full_scale_still_succeeds`
+    /// in `crates/xenon-core/tests/thumbnail_e2e.rs` pins.
+    ///
+    /// `slide` is **0-based** (API-REQ-4/5: "indexes are 0-based
+    /// everywhere (frozen)"), addressed against
+    /// [`Engine::ordered_slide_part_names`] — the deck's real
+    /// `p:sldIdLst` presentation order, not lexicographic part-name order.
+    ///
+    /// `opts_json` carries one option this slice understands, `max_edge`
+    /// (the longest edge's target in device pixels, default
+    /// [`DEFAULT_THUMBNAIL_MAX_EDGE_PX`] per SPEC-05's "defaults 96 DPI /
+    /// 256-px thumbnails"). Unknown fields are ignored per API-REQ-28.
+    /// See [`parse_thumbnail_max_edge`] and [`thumbnail_scale_fx`] for
+    /// the full grammar, the no-upscaling rule, and the arithmetic.
+    ///
+    /// `&mut self` matches the Rust surface listing's signature exactly.
+    /// Nothing in this slice actually mutates via its own logic (no layout
+    /// or scene cache exists yet — SPEC-01's per-(slide, scale-bucket)
+    /// sidecar is its own ticket, and this method re-derives everything
+    /// from `self.current`/`self.package` on every call); taking `&mut
+    /// self` now means the day that cache lands it does so without an API
+    /// break, exactly as [`Engine::model_view`]'s own doc comment already
+    /// argued for the identical situation.
+    ///
+    /// # Errors
+    /// - `E_INVALID_ARG` when `opts_json` is not a JSON object, when
+    ///   `max_edge` is present but is not a JSON integer, or when it is
+    ///   <= 0 (SPEC-05 RN-REQ-8, by number).
+    /// - `E_RANGE`, with `details.slide_count` (SPEC-12's own row), when
+    ///   `slide` is outside the deck — including every index on a deck
+    ///   with no slide-typed parts at all.
+    /// - Whatever [`crate::error::map_render_slide_error`] classifies the
+    ///   render pipeline's own failure as (`E_MALFORMED_REQUIRED` for a
+    ///   slide part that will not parse or has no shape spine,
+    ///   `E_RESOURCE` for SPEC-14's `pixel_cap`, `E_INTERNAL` otherwise).
+    pub fn thumbnail_png(&mut self, slide: u32, opts_json: &str) -> Result<Vec<u8>, XnError> {
+        let max_edge_px = parse_thumbnail_max_edge(opts_json)?;
+        let names = self.ordered_slide_part_names();
+        let index = usize::try_from(slide).unwrap_or(usize::MAX);
+        let part_name = names
+            .get(index)
+            .ok_or_else(|| slide_index_range_error("thumbnail_png", slide, names.len()))?;
+        // The same slide size, from the same source and with the same
+        // App K 16:9 fallback, that the render path itself resolves
+        // (`crate::render::resolve_slide_scene_with_theme`) — so the scale
+        // computed here is inverting the very mapping the raster backend
+        // is about to apply, never a second, possibly-disagreeing notion
+        // of how big this slide is. Reads under `self.xml_limits`, the
+        // same open-time ceilings every other method in this file uses
+        // (API-REQ-19).
+        let (cx, cy) = crate::presentation::slide_size_emu(&self.package, &self.xml_limits)
+            .unwrap_or((
+                crate::presentation::DEFAULT_SLIDE_W_EMU,
+                crate::presentation::DEFAULT_SLIDE_H_EMU,
+            ));
+        let scale_fx = thumbnail_scale_fx(cx, cy, max_edge_px);
+        render_slide_png_with_theme(&self.current, part_name, scale_fx)
+            .map_err(|e| map_render_slide_error("thumbnail_png", &e))
     }
 
     /// API-REQ-4/5's `model_view`: this run answers exactly one of the six

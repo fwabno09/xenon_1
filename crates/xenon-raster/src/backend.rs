@@ -373,10 +373,13 @@ pub struct ImagePaint {
 /// [`ImagePaint::crop`]'s own shape — four `ST_Percentage` insets in
 /// Pct1000 (100_000 = 100%), each measured inward from that side of the
 /// *source image's own pixel bounds*. A field can be negative (the crop
-/// rectangle extends past the source image's own edge on that side); out-
-/// of-bounds sampling this produces is left to whatever `SpreadMode` the
-/// caller's own pattern shader already uses (`image_pattern_paint`'s own
-/// `SpreadMode::Pad` clamps to the nearest edge pixel).
+/// rectangle extends past the source image's own edge on that side);
+/// [`RasterBackend::fill_quad_image`] gives that out-of-bounds overhang
+/// *decal* semantics — the overhang region is left unpainted, matching
+/// PowerPoint ([`image_decal_subquad`]) — while the ellipse variant
+/// still fills it via `image_pattern_paint`'s own `SpreadMode::Pad`
+/// nearest-edge clamp (see [`RasterBackend::fill_quad_ellipse_image`]'s
+/// own scope note).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ImageCrop {
     /// Left inset, Pct1000 of the source image's own width.
@@ -756,20 +759,24 @@ pub trait RasterBackend {
         gradient: &LinearGradient,
     );
     /// Paint `image` mapped onto `quad`'s true (possibly rotated/
-    /// flipped) device-space parallelogram — `image`'s own `(0, 0)`..
-    /// `(width, height)` pixel rect maps onto `quad`'s own `[TL, TR, BR,
-    /// BL]` corners via an affine transform (the same "3 corners fully
-    /// determine a parallelogram map" technique [`quad_ellipse_transform`]
-    /// already uses for the inscribed-ellipse case). Always the full
-    /// rectangular quad, regardless of `PathKind` — this method does not
-    /// clip to an ellipse-kind shape or respect any `a:srcRect` crop; a
-    /// picture shape marked `prstGeom="ellipse"` should route to
+    /// flipped) device-space parallelogram — the sub-rect `image.crop`
+    /// (`a:srcRect`) selects of `image`'s own pixel bounds (the full
+    /// `(0, 0)`..`(width, height)` rect when uncropped) maps onto
+    /// `quad`'s own `[TL, TR, BR, BL]` corners via an affine transform
+    /// (the same "3 corners fully determine a parallelogram map"
+    /// technique [`quad_ellipse_transform`] already uses for the
+    /// inscribed-ellipse case). An *out-of-bounds* crop window (any
+    /// negative inset) paints with decal semantics: only the window's
+    /// in-bounds sub-parallelogram is filled, the overhang past the
+    /// source's own edges stays unpainted ([`image_decal_subquad`] —
+    /// PowerPoint's own observed behavior, whatever sits behind the
+    /// picture shows through). Never clipped to an ellipse-kind shape,
+    /// regardless of `PathKind` — a picture shape marked
+    /// `prstGeom="ellipse"` should route to
     /// [`Self::fill_quad_ellipse_image`] instead (`crate::render`'s own
     /// paint dispatch does this by `PathKind`, mirroring how it already
     /// picks between [`Self::fill_quad_gradient`]/
-    /// [`Self::fill_quad_ellipse_gradient`]) — not respecting any
-    /// `a:srcRect` crop either way, a documented, narrower scope than
-    /// shape fills already have (`media-intake-001-png-raster-decode.md`).
+    /// [`Self::fill_quad_ellipse_gradient`]).
     fn fill_quad_image(&mut self, quad: &QuadPath, image: &ImagePaint);
     /// [`Self::fill_quad_image`]'s inscribed-ellipse sibling — same image
     /// sampling (the identical affine corner map), but clipped to the
@@ -778,6 +785,14 @@ pub trait RasterBackend {
     /// counterpart of [`Self::fill_quad_ellipse_gradient`]. Closes the
     /// "picture shape marked `prstGeom=\"ellipse\"` paints as a full
     /// rectangle" gap [`Self::fill_quad_image`]'s own doc comment names.
+    /// **Scope note**: the negative-crop *decal* clipping
+    /// [`Self::fill_quad_image`] performs (an out-of-bounds `a:srcRect`
+    /// window's overhang left unpainted) is deliberately not applied to
+    /// this ellipse variant yet — an out-of-bounds window here still
+    /// paints the full inscribed ellipse, its overhang filled by the
+    /// pattern's own `SpreadMode::Pad` edge clamp (a documented,
+    /// narrower scope, same posture as the crop feature itself before
+    /// decal landed).
     fn fill_quad_ellipse_image(&mut self, quad: &QuadPath, image: &ImagePaint);
     /// Fill an arbitrary triangle given in already-resolved device-pixel
     /// space (nonzero winding, same rule every other `fill_*` method
@@ -1313,6 +1328,11 @@ pub(crate) fn quad_from_local_rect(quad: &QuadPath, rect: &RectPath) -> Option<Q
 fn image_pattern_paint<'a>(quad: &QuadPath, image: &'a ImagePaint) -> Option<Paint<'a>> {
     let image_ref = PixmapRef::from_bytes(&image.premultiplied_rgba, image.width, image.height)?;
     let transform = cropped_image_transform(quad, image.width, image.height, image.crop)?;
+    // `Pad` stays even now that `fill_quad_image` clips a negative
+    // crop's overhang away entirely ([`image_decal_subquad`]): sub-pixel
+    // bilinear sampling right at the image's own edge still wants
+    // nearest-edge clamping, and with the overhang never painted the
+    // clamp can no longer smear an edge row/column across it.
     let shader = Pattern::new(
         image_ref,
         SpreadMode::Pad,
@@ -1369,6 +1389,74 @@ fn cropped_image_transform(
     let crop_h = crop_y1 - crop_y0;
     let base = quad_image_transform(quad, crop_w, crop_h)?;
     Some(base.pre_translate(-crop_x0, -crop_y0))
+}
+
+/// The sub-parallelogram of `quad` that an `a:srcRect` crop window's
+/// **in-bounds** portion covers — PowerPoint's *decal* semantics for an
+/// out-of-bounds crop (any negative `ImageCrop` inset, ECMA-376
+/// `CT_RelativeRect` allowing them explicitly): the part of the window
+/// hanging past the source image's own edge is left **unpainted** (the
+/// paint behind the picture shows through), never filled with a
+/// `SpreadMode::Pad`-style edge-clamped smear of the nearest source row/
+/// column. Diagnosed against a real PowerPoint export:
+/// `Test_Examples/pptx/poi_54542_cropped_bitmap.pptx` slide1 "Picture 7"
+/// (`<a:srcRect t="52941" b="-17647"/>`) leaves its 17.647% bottom
+/// overhang transparent — the blue rectangle shape behind it shows
+/// through — where the pre-decal Pad clamp painted an opaque smear of
+/// the source's white bottom row (~9,600 diff px on that one picture).
+///
+/// Derivation, all in the crop window's own unit source space (`[0, 1]`
+/// spans the real image bounds): the window is `x0 = l, x1 = 1 - r,
+/// y0 = t, y1 = 1 - b` (each inset as a fraction; a negative inset
+/// pushes that edge past the source's bounds). Its in-bounds
+/// intersection with `[0, 1]^2` is `(ix0..ix1, iy0..iy1)`; expressed as
+/// *fractions along the window* (`fx0 = (ix0 - x0) / (x1 - x0)`, …),
+/// those are exactly bilinear coordinates over `quad`'s own
+/// parallelogram (`P(u, v) = TL + u*(TR - TL) + v*(BL - TL)`, the same
+/// implied-fourth-corner affine frame [`quad_image_transform`] maps the
+/// window onto), so the four sub-corners drop straight out. The divides
+/// are safe: `ix1 > ix0` forces `x1 > x0` (`ix0 >= x0`, `ix1 <= x1`),
+/// likewise for `y`.
+///
+/// `None` when the intersection is empty (`ix1 <= ix0` or `iy1 <= iy0`)
+/// — nothing of the window overlaps the real source, so nothing paints;
+/// this subsumes the degenerate `>=100%` combined-inset case
+/// [`cropped_image_transform`] already returns `None` for (REL-REQ-5:
+/// nothing painted, never a panic or fabricated fallback). For every
+/// all-non-negative crop the fractions come out exactly `0`/`1` (IEEE:
+/// `(x1 - x0) / (x1 - x0)` is exactly `1.0` for finite nonzero widths),
+/// and `quad` is returned **verbatim** — bit-identical paths, zero
+/// behavior change for every previously-supported crop.
+fn image_decal_subquad(quad: &QuadPath, crop: ImageCrop) -> Option<QuadPath> {
+    let pct = |v: i32| v as f32 / 100_000.0;
+    let x0 = pct(crop.l_pct1000);
+    let x1 = 1.0 - pct(crop.r_pct1000);
+    let y0 = pct(crop.t_pct1000);
+    let y1 = 1.0 - pct(crop.b_pct1000);
+    let ix0 = x0.max(0.0);
+    let ix1 = x1.min(1.0);
+    let iy0 = y0.max(0.0);
+    let iy1 = y1.min(1.0);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return None;
+    }
+    let fx0 = (ix0 - x0) / (x1 - x0);
+    let fx1 = (ix1 - x0) / (x1 - x0);
+    let fy0 = (iy0 - y0) / (y1 - y0);
+    let fy1 = (iy1 - y0) / (y1 - y0);
+    if fx0 == 0.0 && fy0 == 0.0 && fx1 == 1.0 && fy1 == 1.0 {
+        return Some(*quad);
+    }
+    let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
+    let at = |u: f32, v: f32| {
+        (
+            tlx + u * (trx - tlx) + v * (blx - tlx),
+            tly + u * (try_ - tly) + v * (bly - tly),
+        )
+    };
+    Some(QuadPath {
+        corners: [at(fx0, fy0), at(fx1, fy0), at(fx1, fy1), at(fx0, fy1)],
+    })
 }
 
 fn linear_gradient_shader(quad: &QuadPath, gradient: &LinearGradient) -> Option<Shader<'static>> {
@@ -1720,7 +1808,17 @@ impl RasterBackend for TinySkiaBackend {
         let Some(paint) = image_pattern_paint(quad, image) else {
             return;
         };
-        if let Some(sk_path) = quad_path(quad) {
+        // Decal semantics for an out-of-bounds `a:srcRect` window: fill
+        // only the in-bounds sub-parallelogram, not the full quad — the
+        // overhang of a negative crop stays unpainted instead of getting
+        // the pattern's Pad-clamped edge smear ([`image_decal_subquad`];
+        // the pattern transform itself is unchanged, it maps the full
+        // window onto the full quad, so painting a smaller area does not
+        // change which texel any covered pixel samples).
+        let Some(sub_quad) = image_decal_subquad(quad, image.crop) else {
+            return;
+        };
+        if let Some(sk_path) = quad_path(&sub_quad) {
             pixmap.fill_path(
                 &sk_path,
                 &paint,
@@ -1738,6 +1836,8 @@ impl RasterBackend for TinySkiaBackend {
         let Some(paint) = image_pattern_paint(quad, image) else {
             return;
         };
+        // Deliberately no `image_decal_subquad` clipping here yet — see
+        // the trait declaration's own scope note on the ellipse variant.
         if let Some(sk_path) = quad_ellipse_path(quad) {
             pixmap.fill_path(
                 &sk_path,
@@ -2455,6 +2555,99 @@ mod tests {
                 p[0] > p[1] && p[0] > p[2],
                 "{label} quadrant must be red-dominant under a top-left-only crop, got {p:?}"
             );
+        }
+    }
+
+    /// Decal semantics for an *out-of-bounds* `a:srcRect` window
+    /// (RN-REQ-16 fidelity, diagnosed against a real PowerPoint export):
+    /// `Test_Examples/pptx/poi_54542_cropped_bitmap.pptx` slide1
+    /// "Picture 7" authors `<a:srcRect t="52941" b="-17647"/>` -- the
+    /// negative `b` stretches the crop window 17.647% *past* the source
+    /// image's own bottom edge, and PowerPoint leaves that overhang
+    /// region **unpainted** (the blue rectangle shape behind the picture
+    /// shows through), while Xenon's `SpreadMode::Pad` pattern clamp
+    /// repeated the source's bottom row across it (white, covering the
+    /// shape behind -- ~9,600 diff px measured on that fixture from this
+    /// alone; the in-bounds rows matched essentially pixel-perfectly).
+    ///
+    /// This test is that fixture reduced to its smallest discriminating
+    /// shape: a 2x2 image with *distinct rows* (top red, bottom green),
+    /// `b = -100%` (window = 2x the image's own height, entire bottom
+    /// half overhang), filled onto a 40x40 quad over a white canvas. The
+    /// image's real content must map onto the quad's top half (red then
+    /// green -- same in-bounds mapping as ever), and the overhang bottom
+    /// half must stay *white* (unpainted -- decal). Pre-fix, Pad clamping
+    /// painted the whole bottom half with the repeated green bottom row,
+    /// which is exactly what the white assertions catch.
+    #[test]
+    fn fill_quad_image_leaves_a_negative_crops_out_of_bounds_overhang_unpainted() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        // 2x2, one opaque color per ROW: top row red, bottom row green --
+        // the smallest image whose rows are distinguishable, so the
+        // in-bounds mapping and the overhang are independently checkable.
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+                0, 255, 0, 255, //
+                0, 255, 0, 255, //
+            ],
+            crop: ImageCrop {
+                l_pct1000: 0,
+                t_pct1000: 0,
+                r_pct1000: 0,
+                b_pct1000: -100_000, // window extends 100% past the bottom edge
+            },
+        };
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+        };
+        backend.fill_quad_image(&quad, &image);
+        let buf = backend.end().expect("end ok");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+        // In-bounds content: the real 2 image rows land on canvas rows
+        // 0..20 (the window's top half), red over green.
+        let top = px(20, 4);
+        assert!(
+            top[0] > top[1] && top[0] > top[2],
+            "in-bounds top of the window must still paint the image's own red \
+             top row: {top:?}"
+        );
+        let mid = px(20, 15);
+        assert!(
+            mid[1] > mid[0] && mid[1] > mid[2],
+            "in-bounds bottom of the image must still paint its own green \
+             bottom row: {mid:?}"
+        );
+        // The overhang (canvas rows 20..40 sample past the source's own
+        // bottom edge): decal semantics, nothing painted, canvas stays
+        // white -- NOT the Pad-clamped repeat of the green bottom row.
+        let over = px(20, 30);
+        assert!(
+            over[0] > 200 && over[1] > 200 && over[2] > 200,
+            "the out-of-bounds overhang must stay white/unpainted (decal), \
+             not the Pad-repeated bottom row: {over:?}"
+        );
+        for y in 21..40u32 {
+            for x in 0..40u32 {
+                assert_eq!(
+                    px(x, y),
+                    [255, 255, 255, 255],
+                    "overhang pixel ({x}, {y}) must stay exactly white -- the \
+                     out-of-bounds region of a negative crop is never painted"
+                );
+            }
         }
     }
 

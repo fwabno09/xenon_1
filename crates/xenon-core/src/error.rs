@@ -47,12 +47,22 @@
 //! unexplained loss-detector finding), because no loss detector runs
 //! anywhere in this crate yet — see [`crate::engine::Engine::serialize`]'s
 //! own doc comment for that gap, stated in full.
+//!
+//! **[`map_render_slide_error`] now has a second real caller**,
+//! [`crate::engine::Engine::thumbnail_png`] alongside `render_png` — and
+//! gained the one classification only a real second caller motivated
+//! writing: SPEC-14's render-pixel ceiling (`RasterError::PixelCap`) now
+//! maps to `E_RESOURCE` rather than falling into the generic `E_INTERNAL`
+//! every other raster failure gets. See that function's own doc comment
+//! for the one classification it can only make by string equality today,
+//! and why.
 
 use xenon_model::edit::EditError;
 use xenon_model::package::PackageError;
 use xenon_opc::container::ContainerError;
 use xenon_opc::package_loss::DetectPackageLossesError;
 use xenon_opc::writer::WriteError;
+use xenon_raster::raster::RasterError;
 
 use crate::render::RenderSlideError;
 
@@ -420,46 +430,56 @@ pub fn map_detect_package_losses_error(stage: &str, e: &DetectPackageLossesError
     }
 }
 
-/// The `RenderSlideError` -> `XnError` mapping, reachable as of
-/// [`crate::engine::Engine::render_png`] (that method is this function's
-/// only caller today). `RenderSlideError`'s own doc comment predicted
-/// this: "Not yet mapped to the frozen SPEC-07 error catalog (that
-/// mapping is a real public-API ticket); this is the crate-internal rich
-/// form" — this is that ticket's mapping, and it lives here rather than
-/// in `render.rs` because this module is the single cross-boundary
-/// mapping site (see the module doc comment).
+/// The `crate::render::RenderSlideError` -> `XnError` mapping, reachable
+/// from [`crate::engine::Engine::render_png`] and
+/// [`crate::engine::Engine::thumbnail_png`] alike (this module's own doc
+/// comment: "Extend this module's `map_*` functions, not a second file,
+/// when that day comes"). Every classification below, and the one gap
+/// this slice does *not* close:
 ///
-/// The four interpretation choices worth recording, since none of the
-/// six variants is named verbatim in Appendix D's registry:
-///
-/// * `Package` cannot actually fire from `Engine::render_png` — the
-///   engine only ever re-renders bytes whose `Package::open` already
-///   succeeded inside [`crate::engine::Engine::open`] — but it is mapped
-///   through [`map_package_error`] rather than collapsed to
-///   `E_INTERNAL`, so that if a future caller does reach it (a
-///   standalone render entry point growing a catalog-facing wrapper) it
+/// - `Package` delegates straight to [`map_package_error`] — the same
+///   fatal-at-open class. It cannot actually fire from `render_png`
+///   (which re-renders bytes whose `Package::open` already succeeded
+///   inside [`crate::engine::Engine::open`]), but `thumbnail_png` re-opens
+///   the document bytes for itself, so this arm is real for that caller —
+///   mapped rather than collapsed to `E_INTERNAL` so either caller
 ///   reports the same code the same bytes would have reported at `open`.
-///   One rich variant, one catalog code, regardless of which call site
-///   surfaced it.
-/// * `PartNotFound` is `E_INTERNAL`, not `E_RANGE`/`E_UNKNOWN_OBJECT`:
-///   `Engine::render_png` resolves the part name out of *its own*
-///   already-open package before calling, so a missing part means this
-///   crate contradicted itself, which is precisely what API-REQ-25's
-///   `E_INTERNAL` is for. A caller-supplied index that is out of range
-///   never reaches here at all — `Engine::render_png` rejects it with
-///   `E_RANGE` (the spec's own edge-case list: "slide index out of range
-///   (`E_RANGE`)") before any render is attempted.
-/// * `NotShapeBearing` and `XmlParse` are `E_MALFORMED_REQUIRED`: the
-///   part the caller asked to render is required OOXML structure *for
-///   that request*, even though API-REQ-28's fatal-at-`open` set
-///   deliberately excludes individual slides ("every other malformed
-///   part is preserved-opaque + diagnosed, never fatal" — a rule about
-///   `open`, which is why such a deck opens fine and only fails here,
-///   per-slide, when that specific slide is asked for).
-/// * `Lift` and `Raster` are `E_INTERNAL`: `lift_part`'s own error class
-///   is documented as its internal-invariant class (not caller input),
-///   and a raster-backend failure on a scene this crate itself built is
-///   likewise an engine defect, not a statement about the document.
+/// - `NotShapeBearing` / `XmlParse` are `E_MALFORMED_REQUIRED`: a part
+///   already classified as a *slide* that then has no `p:cSld/p:spTree`
+///   spine, or whose XML does not parse at all, is exactly API-REQ-28's
+///   "required OOXML structure is missing" class, not `E_NOT_OPC` (the
+///   container itself was fine — it opened).
+/// - `PartNotFound` is `E_INTERNAL`: the only part names either caller
+///   ever passes come out of its *own* enumeration of the very same
+///   package moments earlier, so a miss here is a broken engine
+///   invariant, not anything the caller or the document did. A
+///   caller-supplied index that is out of range never reaches here at
+///   all — both callers reject it with `E_RANGE` (the spec's own
+///   edge-case list: "slide index out of range (`E_RANGE`)") before any
+///   render is attempted.
+/// - `Lift` is `E_INTERNAL` because `RenderSlideError::Lift`'s own doc
+///   comment already names it "`lift_part`'s internal-invariant class".
+/// - `Raster` is `E_INTERNAL` **except** for the one variant whose own
+///   catalog class is unambiguous and load-bearing: SPEC-14's render-pixel
+///   ceiling (`RasterError::PixelCap`, error-detail key `pixel_cap`) is
+///   `E_RESOURCE`, the code SEC-REQ-1/A10's ceiling story requires a
+///   caller to see.
+///
+/// **The recorded ugliness, and why it is still the right call here:**
+/// `RenderSlideError::Raster` carries a `String` (`e.to_string()`), not a
+/// typed `RasterError`, so recovering that one class means comparing
+/// against `RasterError::PixelCap.to_string()` — an exact equality against
+/// the canonical `Display` value, never a substring or prefix sniff. This
+/// is the identical idiom `crates/xenon-core/tests/pixel_cap_e2e.rs`
+/// already uses to assert the same fact, so the comparison is pinned from
+/// both sides. The honest fix is to type that variant
+/// (`Raster(RasterError)`) in `crate::render`; that is deliberately out of
+/// this slice's scope because `render.rs` carries unrelated concurrent
+/// work and the change would ripple through its existing consumers. Until
+/// then: every other raster failure (`InvalidDimensions`,
+/// `PixmapAllocation`, `Encode`, `JpegEncode`) lands on `E_INTERNAL`,
+/// which is honest — none of them is caller-shaped once `max_edge` has
+/// already been validated.
 #[must_use]
 pub fn map_render_slide_error(stage: &str, e: &RenderSlideError) -> XnError {
     match e {
@@ -467,23 +487,31 @@ pub fn map_render_slide_error(stage: &str, e: &RenderSlideError) -> XnError {
         RenderSlideError::PartNotFound => XnError::new(
             XnCode::Internal,
             stage,
-            "slide part resolved from this package's own part list is missing at render time",
+            "slide part named by the engine's own part enumeration is absent from the package",
         ),
         RenderSlideError::NotShapeBearing => XnError::new(
             XnCode::MalformedRequired,
             stage,
-            "E_MALFORMED_REQUIRED: requested slide part has no p:cSld/p:spTree spine",
+            "E_MALFORMED_REQUIRED: slide part has no p:cSld/p:spTree spine",
         ),
         RenderSlideError::XmlParse(detail) => XnError::new(
             XnCode::MalformedRequired,
             stage,
-            format!("E_MALFORMED_REQUIRED: requested slide part failed to parse: {detail}"),
+            format!("E_MALFORMED_REQUIRED: slide XML parse failed: {detail}"),
         ),
         RenderSlideError::Lift(detail) => XnError::new(
             XnCode::Internal,
             stage,
-            format!("model lift internal invariant: {detail}"),
+            format!("model lift internal-invariant failure: {detail}"),
         ),
+        RenderSlideError::Raster(detail) if *detail == RasterError::PixelCap.to_string() => {
+            XnError::with_details(
+                XnCode::Resource,
+                stage,
+                format!("E_RESOURCE: {detail}"),
+                &resource_detail("pixel_cap"),
+            )
+        }
         RenderSlideError::Raster(detail) => XnError::new(
             XnCode::Internal,
             stage,

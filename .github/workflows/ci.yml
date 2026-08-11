@@ -35,14 +35,24 @@
 #                                     tools/extract_pr_labels.py and that
 #                                     job's own comment below.
 # Deferred until their subjects exist: feature-matrix (no [features] tables
-# yet, ARCH-REQ-15), cbindgen header golden (no ABI surface yet), grep-lints
-# with red fixtures (lint-fixture ticket), fuzz smoke (W2 fuzz targets).
+# yet, ARCH-REQ-15), cbindgen header golden (there IS an ABI surface as of
+# the xenon-ffi C.7 slice, but cbindgen is not an ARCH-REQ-18 approved
+# dependency, so the golden has no generator yet — crates/xenon-ffi/src/abi.rs
+# pins struct layout with const assertions in the meantime), grep-lints with
+# red fixtures (lint-fixture ticket), fuzz smoke (W2 fuzz targets).
 # (g)'s `#![forbid(unsafe_code)]` presence check is not its own CI step here:
 # the root Cargo.toml's `[workspace.lints.rust] unsafe_code = "forbid"`
 # already makes `cargo build`/`cargo clippy` above fail on any `unsafe` block
-# workspace-wide, which is a stronger, always-on version of a presence grep —
-# recorded here so this comment keeps matching what actually runs, not an
-# aspirational list (SPEC-21 DEV-REQ-2's own "documentation expectations").
+# in every crate that inherits it, which is a stronger, always-on version of a
+# presence grep. ONE crate does not inherit it, by design: `crates/xenon-ffi`
+# is App L C.3's named exception ("The FFI crate is the workspace's only
+# unsafe") and spells its own lints table out with `unsafe_code = "deny"`
+# instead, because `forbid` cannot be overridden even by a commented per-site
+# `#[allow]` (`error[E0453]`). Undeclared `unsafe` still fails there; a
+# per-site `#[allow(unsafe_code)]` with a SAFETY comment is what the deny
+# level buys. Recorded here so this comment keeps matching what actually runs,
+# not an aspirational list (SPEC-21 DEV-REQ-2's own "documentation
+# expectations").
 #
 # STATUS: UNVERIFIED on GitHub itself — no CI runner on the dev machine; this
 # file has not executed on GitHub's own runners yet. The `rust` and
