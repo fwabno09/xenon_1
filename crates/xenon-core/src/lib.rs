@@ -36,6 +36,20 @@
 //! scope and for why the other five named query kinds (`document`,
 //! `slide`, `shape`, `text`, `diagnostics`, `fonts`) parse but are not yet
 //! answered.
+//!
+//! **Third slice (this run)**: [`engine::Engine::thumbnail_png`] — the
+//! first `Engine` method that actually rasterizes. It is a real
+//! composition of what already existed rather than new rendering
+//! capability: [`render::render_slide_png_with_theme`]'s existing App K
+//! B.10/B.52 render-scale parameter, driven from SPEC-05 RN-REQ-8's
+//! "longest edge equals `max_edge_px`, no upscaling, never
+//! post-downsampled" rule, with the render pipeline's own
+//! [`render::RenderSlideError`] reaching the frozen catalog for the first
+//! time via [`error::map_render_slide_error`]. The two paragraphs above
+//! are left as written even though `Engine::model_view` and now
+//! `Engine::thumbnail_png` have overtaken their "only so far" wording —
+//! [`engine`]'s own module doc comment carries the current, authoritative
+//! list of what does and does not exist.
 #![forbid(unsafe_code)]
 
 pub mod bundle;
