@@ -78,8 +78,8 @@ use crate::tree::{
     GraphicFrame, GraphicRef, GroupShape, HlinkClick, LiftedPart, LiftedPresentation, LnProps,
     NotesMasterIdRef, ParaProps, Paragraph, PctOrPts, PhRef, Picture, PointEl, Run, RunKind,
     RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SizeEmu, SlideIdRef, SlideMasterIdRef, SpPr,
-    SpacingSpec, StrikeKind, TabAlignKind, TabList, TabStop, TextBody, UnderlineKind, VertKind,
-    WrapKind, Xfrm,
+    SpacingSpec, SrcRect, StrikeKind, TabAlignKind, TabList, TabStop, TextBody, UnderlineKind,
+    VertKind, WrapKind, Xfrm,
 };
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 use xenon_xml::text::{attr_value, element_text};
@@ -653,6 +653,43 @@ fn mine_blip_rels(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> (Option<String>,
     (embed, link)
 }
 
+/// Mine `p:blipFill/a:srcRect`'s four inset attributes (`@l`/`@t`/`@r`/
+/// `@b`, each `ST_Percentage` in Pct1000) from the same bag-preserved
+/// `p:blipFill` [`mine_blip_rels`] already reaches into — the identical
+/// "navigate to one specific child inside an otherwise-unmodeled bag
+/// parent" shape, one level deeper (`a:srcRect` is `a:blip`'s own
+/// sibling, not `a:blip`'s child). Absent element or absent individual
+/// attribute both default to `0` per ECMA's own stated default for this
+/// element — [`SrcRect`]'s own doc comment has the full account,
+/// including why a parsed-negative value is kept verbatim, not clamped.
+fn mine_src_rect(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> SrcRect {
+    let mut out = SrcRect::default();
+    let Some(blip_fill) = find_child(tree, &ctx.ns, pic, Family::Pml, b"blipFill") else {
+        return out;
+    };
+    let Some(src_rect) = find_child(tree, &ctx.ns, blip_fill, Family::Dml, b"srcRect") else {
+        return out;
+    };
+    let Some((attrs, _)) = elem_parts(tree, src_rect) else {
+        return out;
+    };
+    // `parse_num`'s own `None`/`Some(None)`/`Some(Some(v))` split
+    // (absent/unparseable/parsed) collapses the first two into the same
+    // `0` default here -- unlike `autofit_fields`'s own use of the
+    // identical helper, an unparseable single crop side is not treated as
+    // "reject the whole element" (there is no schema-invalid state a
+    // partially-unparseable `a:srcRect` could put this struct into,
+    // unlike a malformed `a:normAutofit` choice-group child): each side
+    // degrades independently, REL-REQ-5's own "never fabricate, never
+    // reject on adversarial input" posture applied per-attribute instead
+    // of per-element.
+    out.l_pct1000 = parse_num::<i32>(attrs, b"l").flatten().unwrap_or(0);
+    out.t_pct1000 = parse_num::<i32>(attrs, b"t").flatten().unwrap_or(0);
+    out.r_pct1000 = parse_num::<i32>(attrs, b"r").flatten().unwrap_or(0);
+    out.b_pct1000 = parse_num::<i32>(attrs, b"b").flatten().unwrap_or(0);
+    out
+}
+
 /// Mine `p:graphicFrame/a:graphic/a:graphicData@uri` (a plain, non-
 /// namespaced attribute) by navigation, the same node-walk style as
 /// [`mine_blip_rels`] rather than a raw-text scan. `None` covers both "no
@@ -1109,6 +1146,60 @@ fn autofit_fields(tree: &RawTree, ns: &NsIndex, node: usize) -> Option<AutofitKi
         }
         _ => None,
     }
+}
+
+/// On-demand re-check: does `body_pr_node` (an `a:bodyPr` node whose own
+/// attribute trial already succeeded --
+/// [`crate::edit::EditError::ShapeHasNoBodyPr`] covers the "attrs
+/// themselves failed" case one level up) have a genuine
+/// `a:noAutofit`/`a:normAutofit`/`a:spAutoFit` child element in the raw
+/// XML, independent of whether [`autofit_fields`]'s own trial succeeded on
+/// it -- the identical ambiguity [`paragraph_has_ppr_element`]'s own doc
+/// comment already states one choice-group over (`a:pPr`'s presence there
+/// vs. this choice group's own three possible tag names here):
+/// [`crate::tree::BodyPr::autofit`] reads `None` both when no such element
+/// exists at all AND when one exists but failed its own trial (non-empty
+/// children, or an unparseable `a:normAutofit@fontScale`/
+/// `@lnSpcReduction`) -- the two need different treatment on a
+/// fresh-insert path, the former safe to synthesize a brand-new autofit
+/// child into, the latter NOT (a second, schema-invalid `EG_TextAutofit`
+/// choice-group sibling). A throwaway [`NsIndex`] rebuild, the same
+/// on-demand-scan-at-edit-time posture [`paragraph_has_ppr_element`]'s own
+/// doc comment already establishes.
+pub(crate) fn body_pr_has_autofit_element(tree: &RawTree, body_pr_node: usize) -> bool {
+    let ns = NsIndex::build(tree);
+    let Some((_, children)) = elem_parts(tree, body_pr_node) else {
+        return false;
+    };
+    children.iter().any(|&c| {
+        let Some((Family::Dml, local)) = ns.elem_name(tree, c) else {
+            return false;
+        };
+        matches!(local, b"noAutofit" | b"spAutoFit" | b"normAutofit")
+    })
+}
+
+/// `body_pr_node`'s own `a:prstTxWarp` child, if any --
+/// [`crate::emit::emit_body_pr_autofit`]'s own fresh-insert placement
+/// anchor: `CT_TextBodyProperties`'s own fixed sequence is `prstTxWarp?,
+/// (noAutofit|normAutofit|spAutoFit)?, scene3d?, (sp3d|flatTx)?, extLst?`
+/// (ECMA-376 confirmed directly against the schema -- not itself cited
+/// anywhere in this repo's own specs/*.tex files, the same "flag a general
+/// ECMA constraint honestly rather than invent a local citation that
+/// doesn't exist" posture this crate already takes for `CT_TextBody`'s
+/// analogous sequence one level up) -- `a:prstTxWarp` is the ONE element
+/// that ever schema-precedes the autofit choice group, so this is the one
+/// anchor a fresh insert needs to splice AFTER; every other possible
+/// sibling schema-FOLLOWS the autofit slot regardless of whether
+/// `a:prstTxWarp` itself is present. `a:prstTxWarp` stays permanently
+/// unmodeled ([`crate::tree::BodyPr`]'s own doc comment, SPEC-01 §16's "U
+/// (declared A-row)"), so this is a throwaway, on-demand scan, never a
+/// typed field -- the identical write-time-JIT posture
+/// [`scan_sp_pr_fill_and_ln`]'s own doc comment already establishes for an
+/// analogous positional-anchor lookup one struct over.
+pub(crate) fn body_pr_prst_tx_warp_node(tree: &RawTree, body_pr_node: usize) -> Option<usize> {
+    let ns = NsIndex::build(tree);
+    find_child(tree, &ns, body_pr_node, Family::Dml, b"prstTxWarp")
 }
 
 /// Trial + typed attrs of `a:xfrm`. An authored-but-unparseable typed
@@ -2088,6 +2179,38 @@ pub(crate) fn paragraph_has_ppr_element(tree: &RawTree, para_node: usize) -> boo
     para_ppr_node(tree, &ns, para_node).is_some()
 }
 
+// ---------------------------------------- line-spacing / tab-stops JIT scans
+//
+// Own separate block (own cluster, own lines) -- avoids editing
+// `paragraph_has_ppr_element`/`scan_rpr_has_hlink_click` above while several
+// other clusters extend this same file concurrently. Both functions mirror
+// [`scan_rpr_has_hlink_click`]'s own "write-time JIT existence check" idiom
+// one level down (`a:pPr`'s own direct children, not `a:rPr`'s) for
+// `crate::edit::set_paragraph_line_spacing_and_reserialize`/
+// `set_paragraph_tab_stops_and_reserialize`: true when `ppr_node`'s own
+// direct children include a namespace-resolved `a:lnSpc`/`a:tabLst`,
+// regardless of whether [`build_para_props`]'s own trial actually typed it
+// into [`crate::tree::ParaProps::line_spacing`]/`tab_lst` (a malformed
+// `a:lnSpc`/`a:tabLst` -- [`spacing_wrapper_value`]/[`tab_lst_fields`]'s own
+// doc comments -- fails that ONE child's own trial without failing the
+// whole `a:pPr`, and stays in [`crate::tree::ParaProps::unknown`] instead,
+// same "one bad child fails only itself, preserved in the parent's own bag"
+// shape [`build_para_props`]'s own capture loop already established for
+// every other spacing/bullet/tab-stop slot). Each write primitive's own
+// guard against silently inserting a SECOND, schema-invalid `a:lnSpc`/
+// `a:tabLst` alongside one already present but untyped mirrors
+// [`crate::edit::set_run_hyperlink_and_reserialize`]'s own
+// `EditError::UnsupportedExistingHyperlink` guard one tree level up.
+pub(crate) fn scan_ppr_has_lnspc(tree: &RawTree, ppr_node: usize) -> bool {
+    let ns = NsIndex::build(tree);
+    find_child(tree, &ns, ppr_node, Family::Dml, b"lnSpc").is_some()
+}
+
+pub(crate) fn scan_ppr_has_tab_lst(tree: &RawTree, ppr_node: usize) -> bool {
+    let ns = NsIndex::build(tree);
+    find_child(tree, &ns, ppr_node, Family::Dml, b"tabLst").is_some()
+}
+
 /// Build `a:bodyPr` (SPEC-01 §16): the typed attribute subset plus the
 /// autofit child (`a:prstTxWarp`, out-of-subset attributes, stay in the
 /// bag — see [`BodyPr`]'s own doc comment).
@@ -2398,6 +2521,7 @@ fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture>
     for ct in &cap.typed {
         sp_pr = Some(build_sppr(tree, ctx, child_ref(ct)));
     }
+    let src_rect = mine_src_rect(tree, ctx, at.node);
     let (attrs, _) = elem_parts(tree, at.node)?;
     Some(Picture {
         id,
@@ -2406,6 +2530,7 @@ fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture>
         ph,
         image_rel,
         image_link,
+        src_rect,
         sp_pr,
         unknown_attrs: attrs.to_vec(),
         unknown: cap.bag,

@@ -1494,15 +1494,39 @@ pub struct Shape {
     pub at: ChildRef,
 }
 
+/// `p:blipFill/a:srcRect` — the source-image crop rectangle (ECMA-376
+/// `CT_RelativeRect`), each side an `ST_Percentage` in Pct1000
+/// (thousandths of a percent, `100_000` = 100%) measured inward from that
+/// side of the *source image's own bounds*, absent = `0` (ECMA's own
+/// default: that side is not cropped at all). A field can legally be
+/// **negative** — the crop rectangle then extends *past* the source
+/// image's own edge on that side (real authored decks do this, e.g.
+/// `t="52941" b="-17647"`), which a renderer honors by sampling beyond the
+/// image's own bounds (this engine's own raster backend already pads
+/// out-of-bounds sampling to the nearest edge pixel via
+/// `SpreadMode::Pad`, the same behavior real PowerPoint's own edge
+/// handling degrades to for this case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SrcRect {
+    /// Left inset, Pct1000 of the source image's own width.
+    pub l_pct1000: i32,
+    /// Top inset, Pct1000 of the source image's own height.
+    pub t_pct1000: i32,
+    /// Right inset, Pct1000 of the source image's own width.
+    pub r_pct1000: i32,
+    /// Bottom inset, Pct1000 of the source image's own height.
+    pub b_pct1000: i32,
+}
+
 /// `p:pic` — picture (B.3 row: blip `r:embed` resolves via part rels).
-/// `p:blipFill` stays in the bag; the rel ids are mined copies. **At
-/// this model layer, bytes are never decoded** — `image_rel`/
-/// `image_link` are mined relationship-id/link strings only, never
-/// resolved to media-part content here (D14's own model/engine split).
-/// This is no longer the *whole engine's* posture, though: SPEC-17
-/// MEDIA-REQ-1's own raster-image row has since been promoted from
-/// "not decoded" to "decoded" for **PNG only**, at the `xenon-core`/
-/// `xenon-raster` layers, at render time
+/// `p:blipFill` stays in the bag apart from [`Self::src_rect`]; the rel
+/// ids are mined copies. **At this model layer, bytes are never
+/// decoded** — `image_rel`/`image_link` are mined relationship-id/link
+/// strings only, never resolved to media-part content here (D14's own
+/// model/engine split). This is no longer the *whole engine's* posture,
+/// though: SPEC-17 MEDIA-REQ-1's own raster-image row has since been
+/// promoted from "not decoded" to "decoded" for **PNG only**, at the
+/// `xenon-core`/`xenon-raster` layers, at render time
 /// (`docs/decisions/media-intake-001-png-raster-decode.md`) —
 /// `xenon_core::image::resolve_slide_images` resolves this struct's own
 /// `image_rel` to the target media part's raw bytes, and
@@ -1535,6 +1559,11 @@ pub struct Picture {
     /// `a:blip@r:link` (external media; never fetched — MEDIA-REQ-6
     /// posture). Mined copy.
     pub image_link: Option<String>,
+    /// `p:blipFill/a:srcRect`, already defaulted (each side `0` when the
+    /// element or that specific attribute is absent — [`SrcRect`]'s own
+    /// doc comment). Mined copy; `p:blipFill` itself otherwise stays
+    /// entirely in [`Self::unknown`].
+    pub src_rect: SrcRect,
     /// `p:spPr` (typed: owns the xfrm write path).
     pub sp_pr: Option<SpPr>,
     /// Unmodeled attributes.
