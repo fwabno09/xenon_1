@@ -114,6 +114,14 @@ pub enum QuarantineReason {
     EmptySegment,
     /// Not valid UTF-8, so no part-name lookup form exists.
     NotUtf8,
+    /// Leading Windows drive-letter form (`C:...`, e.g. `C:/Windows/win.ini`
+    /// or the drive-relative `C:secret.txt`) — SEC-REQ-3's "no drive/UNC
+    /// forms" clause; a bare ASCII letter + `:` at the start of the name
+    /// never legitimately appears in an OPC part name (no fixture, no
+    /// ECMA-376 part-name grammar use, ever relies on a colon there), so
+    /// any name shaped like one is quarantined rather than risking a host
+    /// filesystem API reinterpreting it as an absolute path on Windows.
+    DriveLetter,
 }
 
 /// One central-directory row, preserved in CD order. Bytes-level facts only;
@@ -665,6 +673,22 @@ fn quarantine_reason(name: &[u8]) -> Option<QuarantineReason> {
     }
     if name.is_empty() {
         return Some(QuarantineReason::EmptySegment);
+    }
+    // SEC-REQ-3 "no drive/UNC forms": a single ASCII letter immediately
+    // followed by `:` at the very start of the name is the Windows
+    // drive-letter form, whether drive-absolute ("C:/Windows/win.ini") or
+    // drive-relative ("C:secret.txt" — resolves against that drive's CWD).
+    // OPC part names never legitimately start this way (no colon appears
+    // anywhere in the ECMA-376 part-name grammar), so any name shaped like
+    // one is quarantined before it can be handed to a host filesystem API
+    // that might reinterpret it. Checked on `chars()` (post-UTF-8-decode)
+    // rather than bytes so a multi-byte lead character can never
+    // false-positive by having `:` as one of its continuation bytes.
+    let mut leading = name.chars();
+    if let (Some(first), Some(':')) = (leading.next(), leading.next()) {
+        if first.is_ascii_alphabetic() {
+            return Some(QuarantineReason::DriveLetter);
+        }
     }
     for segment in name.split('/') {
         match segment {

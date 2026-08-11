@@ -275,7 +275,16 @@ fn tiny_zip(names: &[&str]) -> Vec<u8> {
 
 #[test]
 fn traversal_names_are_quarantined_not_dropped() {
-    let zip = tiny_zip(&["ok.xml", "../evil", "a\\b", "/abs", "d/./x", "d//x"]);
+    let zip = tiny_zip(&[
+        "ok.xml",
+        "../evil",
+        "a\\b",
+        "/abs",
+        "d/./x",
+        "d//x",
+        "C:/Windows/win.ini",
+        "C:secret.txt",
+    ]);
     let inv = read_inventory(&zip, &OpcLimits::default()).expect("container itself is valid");
     let got: Vec<(Option<QuarantineReason>, Option<String>)> = inv
         .members
@@ -291,13 +300,22 @@ fn traversal_names_are_quarantined_not_dropped() {
             (Some(QuarantineReason::AbsolutePath), None),
             (Some(QuarantineReason::DotSegment), None),
             (Some(QuarantineReason::EmptySegment), None),
+            // SEC-REQ-3 "no drive/UNC forms": a leading ASCII-letter + `:`
+            // is the Windows drive-letter form, whether followed by a `/`
+            // (absolute-on-that-drive, "C:/Windows/win.ini") or not
+            // (drive-relative, "C:secret.txt"). Neither has a backslash,
+            // a leading `/`, or a dot-segment, so only a dedicated check
+            // catches them (docs/Gaps.md §7 "A3 ... only three-quarters
+            // guarded").
+            (Some(QuarantineReason::DriveLetter), None),
+            (Some(QuarantineReason::DriveLetter), None),
         ],
         "quarantine flags per SPEC-03 part-name normalization; \
          entries preserved in slot order"
     );
     assert_eq!(
         inv.members.len(),
-        6,
+        8,
         "quarantined entries stay in the inventory"
     );
 }
