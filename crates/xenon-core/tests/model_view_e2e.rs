@@ -488,7 +488,10 @@ fn shape_lookup_resolves_each_distinct_id_to_its_own_shape() {
         (BETA_ID, "Beta", 3),
         (ALPHA_ID, "Alpha", 5),
     ] {
-        let json = query(&deck, &format!("{{\"kind\":\"shape\",\"object_id\":\"{id}\"}}"));
+        let json = query(
+            &deck,
+            &format!("{{\"kind\":\"shape\",\"object_id\":\"{id}\"}}"),
+        );
         assert!(json.contains(&format!("\"name\":\"{name}\"")), "{json}");
         assert!(json.contains(&format!("\"ooxml_id\":{ooxml_id}")), "{json}");
         assert!(json.contains(&format!("\"object_id\":\"{id}\"")), "{json}");

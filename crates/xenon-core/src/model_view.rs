@@ -557,7 +557,9 @@ pub(crate) fn missing_parameter_error(kind: &str, field: &str) -> XnError {
 /// given is never affected; only a caller that hand-uppercased an id is,
 /// and telling it so (`E_QUERY`) is better than quietly normalizing.
 fn is_canonical_object_id(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// API-REQ-4/5's pagination pair, resolved against one request:
@@ -900,7 +902,9 @@ pub(crate) fn slide_response(
             &supported_kinds_detail_json(),
         )
     })?;
-    let (part_name, _layout) = slides.get(idx).ok_or_else(|| range_error(index, slides.len()))?;
+    let (part_name, _layout) = slides
+        .get(idx)
+        .ok_or_else(|| range_error(index, slides.len()))?;
 
     // A slide with no `p:cSld/p:spTree` spine, or one whose part/XML/lift
     // fails, is a slide with no addressable shapes -- not an error (see
@@ -1083,9 +1087,7 @@ pub(crate) fn require_object_id<'q>(kind: &str, query: &'q Query) -> Result<&'q 
         return Err(XnError::with_details(
             XnCode::Query,
             "model_view",
-            format!(
-                "\"object_id\" must be 32 lowercase hex characters (SPEC-01 4.2), got {hex:?}"
-            ),
+            format!("\"object_id\" must be 32 lowercase hex characters (SPEC-01 4.2), got {hex:?}"),
             &supported_kinds_detail_json(),
         ));
     }
@@ -1137,14 +1139,18 @@ mod tests {
     #[test]
     fn duplicate_kind_keys_resolve_to_the_last_one() {
         assert_eq!(
-            parse_query_object(r#"{"kind":"document","kind":"meta"}"#).unwrap().kind,
+            parse_query_object(r#"{"kind":"document","kind":"meta"}"#)
+                .unwrap()
+                .kind,
             Some("meta".to_string())
         );
         // And the reverse order, so this isn't secretly a
         // first-vs-second-position coincidence rather than a genuine
         // last-wins rule.
         assert_eq!(
-            parse_query_object(r#"{"kind":"meta","kind":"document"}"#).unwrap().kind,
+            parse_query_object(r#"{"kind":"meta","kind":"document"}"#)
+                .unwrap()
+                .kind,
             Some("document".to_string())
         );
     }
