@@ -20,8 +20,9 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 # may depend on xenon-core only, never on xenon-model/xenon-opc/xenon-xml
 # directly -- the real Engine/error-catalog composition lives in
 # xenon-core (module M6's "one core"; see xenon_core::engine's own doc
-# comment for why). This crate re-exports that facade until the 14-symbol
-# C ABI itself (unsafe slot registry + buffer handoff) has its own ticket.
+# comment for why). The C ABI in `src/abi.rs` wraps that same facade behind
+# `XnHandle`/slot-registry validation and `catch_unwind`; it does not, and
+# must not, reach past xenon-core for its own copy of the model.
 xenon-core = { path = "../xenon-core" }
 
 # SPEC-02 ARCH-REQ-13 ("unsafe forbidden in engine crates", App B registry
