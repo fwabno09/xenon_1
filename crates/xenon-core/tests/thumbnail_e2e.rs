@@ -181,6 +181,36 @@ fn a_max_edge_larger_than_the_slide_never_upscales() {
     );
 }
 
+/// A `max_edge` at the very top of `i64` must clamp to scale 1.0 like any
+/// other oversized request — **not panic**.
+///
+/// This is not a hypothetical: the scale is derived by inverting the
+/// backend's own `round_emu(emu * k, 9525 * 65536)` mapping, and
+/// `round_emu`'s own doc comment says in as many words that it *panics*
+/// when the quotient does not fit in `i64`. A caller-supplied `max_edge`
+/// is the one input that can drive that quotient arbitrarily high, so the
+/// "does the slide already fit?" early return in `thumbnail_scale_fx` is
+/// load-bearing for range, not merely for the no-upscale outcome (the
+/// clamp covers that outcome too). This test exists because sabotaging
+/// that early return left every *other* test in this file green.
+#[test]
+fn thumbnail_png_survives_an_absurdly_large_max_edge() {
+    let bytes = corpus_pptx("three-slides.pptx");
+    let full = render_slide_png_with_theme(&bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+        .expect("full render succeeds");
+    let mut engine = open_engine(&bytes);
+    for max_edge in [i64::MAX, i64::MAX - 1, 1 << 62, 4_000_000_000i64] {
+        let png = engine
+            .thumbnail_png(0, &format!("{{\"max_edge\":{max_edge}}}"))
+            .unwrap_or_else(|e| panic!("max_edge={max_edge} must not error: {e}"));
+        assert_eq!(
+            png, full,
+            "max_edge={max_edge} must clamp to scale 1.0, reproducing the full render"
+        );
+        assert_eq!(decode_png(&png).0, 1280);
+    }
+}
+
 // ---------------------------------------------------------------------
 // Determinism (RN-INV-1 / SPEC-07 API-REQ-26's "byte-identical
 // regardless of call order or interleaving").

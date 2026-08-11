@@ -126,27 +126,38 @@ pub struct Engine {
 /// target pixel count is one [`round_emu`] call — ARCH-REQ-18's single
 /// rounding site, never an ad-hoc float divide.
 ///
-/// Three guards, in order, and each is load-bearing:
+/// Three guards, in order. What each one is *uniquely* responsible for was
+/// established by sabotaging it and watching which test failed — the two
+/// upper-bound guards overlap on the no-upscale outcome, and saying so is
+/// more useful than implying each is the sole owner of a property:
 ///
 /// 1. A non-positive longest edge cannot be inverted at all (the divisor
 ///    would be zero or negative, which [`round_emu`] documents as a
 ///    caller error). Scale 1.0 is returned so the degenerate size reaches
 ///    the raster backend's own `InvalidDimensions` floor unchanged,
 ///    rather than being masked by a bogus scale computed here.
-/// 2. **No upscaling** (RN-REQ-8, literal): if the slide's longest edge
-///    already fits inside `max_edge_px` at scale 1.0, render at exactly
-///    1.0. This is also what keeps step 3's arithmetic in range — it can
-///    only be reached when `max_edge_px < longest_emu / 9525`, which
-///    bounds the quotient below `SCALE_FX_ONE` however large a
-///    `max_edge_px` the caller passed, so [`round_emu`]'s documented
-///    `i64` overflow panic is unreachable from caller input.
-/// 3. A clamp to at least `1` (the smallest positive Q16.16 value): a
-///    `max_edge_px` so small relative to the slide that the exact scale
-///    rounds to zero would otherwise ask the backend to render at scale
-///    0. One Q16.16 tick is the smallest scale the pipeline can express;
-///    the resulting thumbnail is then simply the smallest one this engine
-///    can produce for that deck, and its longest edge may land above
-///    `max_edge_px` — a documented floor, not a silent success.
+/// 2. The early return when the slide already fits inside `max_edge_px` at
+///    scale 1.0. This *contributes* to RN-REQ-8's "no upscaling" but is
+///    not solely responsible for it — guard 3's upper clamp independently
+///    caps the result at 1.0. What this guard uniquely owns is **range**:
+///    it is the only reason step 3's arithmetic cannot overflow. Past it,
+///    `max_edge_px < longest_emu / 9525` holds, which bounds the quotient
+///    at roughly `SCALE_FX_ONE` however enormous a `max_edge_px` the
+///    caller passed; without it, a `max_edge` near `i64::MAX` drives
+///    [`round_emu`]'s documented `i64` overflow **panic** straight from
+///    caller input. `thumbnail_png_survives_an_absurdly_large_max_edge`
+///    in `crates/xenon-core/tests/thumbnail_e2e.rs` is the test that
+///    pins exactly this, and nothing else in the suite does.
+/// 3. A clamp into `1..=SCALE_FX_ONE`. The lower half matters when
+///    `max_edge_px` is so small relative to the slide that the exact scale
+///    rounds to zero, which would otherwise ask the backend to render at
+///    scale 0; one Q16.16 tick is the smallest scale the pipeline can
+///    express, so the thumbnail is then simply the smallest one this
+///    engine can produce for that deck and its longest edge may land
+///    *above* `max_edge_px` — a documented floor, not a silent success.
+///    The upper half makes "never upscale" an unconditional postcondition
+///    of this function rather than a consequence of guard 2's arithmetic,
+///    which is worth keeping even though guard 2 makes it hard to reach.
 fn thumbnail_scale_fx(slide_w_emu: i64, slide_h_emu: i64, max_edge_px: i64) -> i64 {
     let longest_emu = slide_w_emu.max(slide_h_emu);
     if longest_emu <= 0 {
