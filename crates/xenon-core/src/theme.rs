@@ -170,6 +170,25 @@
 //! [`resolve_shape_fill_full`] entry points, are left for a follow-up
 //! slice.
 //!
+//! **Also reads `p:style/a:fontRef`'s color** ([`shape_style_font_ref`] +
+//! [`resolve_shape_font_ref_color`]): `CT_ShapeStyle`'s fourth style-matrix
+//! reference (`lnRef`/`fillRef`/`effectRef`/`fontRef`) -- the run-text-color
+//! fallback a run with no own direct `a:rPr` color falls back to, consumed
+//! by `xenon_core::text::resolve_paragraph_text_runs`. Unlike
+//! `a:fillRef`/`a:lnRef`, `a:fontRef@idx` is not a numeric style-matrix
+//! index at all (ECMA's `ST_FontCollectionIndex`: the literal string
+//! `"major"`/`"minor"`/`"none"`, selecting a theme font-scheme *typeface*
+//! slot, a separate concern this slice records but does not resolve), and
+//! its color child is the final color directly, not a `phClr` substitution
+//! into an `a:fmtScheme` list entry -- so no style-list lookup or op-chain
+//! composition step is needed, unlike [`resolve_shape_fill_full`]. Real
+//! motivating file: `Test_Examples/pptx/python-pptx_test_slides.pptx`
+//! slide1's "Box 1"/"Box 2", whose run text carries no direct color at all
+//! and is white in real PowerPoint purely via `a:fontRef idx="minor"`'s own
+//! `<a:schemeClr val="lt1"/>`. **`effectRef`** (shadow/glow/reflection) is
+//! `CT_ShapeStyle`'s one remaining unread reference -- still out of scope,
+//! no wired caller exists for any effect category yet.
+//!
 //! **Deliberately out of scope, still**: `a:pattFill`/`a:blipFill` shape
 //! fills (only `a:solidFill` is read directly here; `a:gradFill` is
 //! [`resolve_slide_gradient_fills`]'s own separate function, not this
@@ -914,6 +933,89 @@ pub fn resolve_shape_fill_full(
     let mut ops = style_ref.fill.transforms;
     ops.extend(entry_ops);
     Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops))
+}
+
+/// A shape's `p:style/a:fontRef` -- `CT_ShapeStyle`'s fourth style-matrix
+/// reference (`lnRef`/`fillRef`/`effectRef`/`fontRef`), the one this
+/// module had left unread until now. **`a:fontRef@idx` is not a numeric
+/// style-matrix index the way `a:fillRef`/`a:lnRef`/`a:effectRef`'s own
+/// `idx` is** -- ECMA-376's `ST_FontCollectionIndex` restricts it to the
+/// literal strings `"major"`/`"minor"`/`"none"`, selecting which of the
+/// theme's `a:fontScheme/{a:majorFont,a:minorFont}` slots governs this
+/// style level's *typeface* ([`FontScheme`], read for a different purpose
+/// elsewhere in this crate). That typeface-selection half is **not**
+/// resolved here -- [`idx`](StyleFontRef::idx) is recorded verbatim,
+/// unvalidated, and no caller consults it yet; only the *color* half
+/// (`a:fontRef`'s own color child) is wired into run-color resolution
+/// ([`resolve_shape_font_ref_color`], consumed by
+/// `xenon_core::text::resolve_paragraph_text_runs`). Unlike
+/// [`StyleFillRef`]/`StyleLineRef`, whose color child substitutes for a
+/// `phClr` placeholder inside a numerically-indexed `a:fmtScheme` list
+/// entry, `a:fontRef`'s color child (`CT_FontReference`'s `EG_ColorChoice`)
+/// **is** the final resolved color directly -- no style-matrix list lookup
+/// or op-chain composition is needed, see
+/// [`resolve_shape_font_ref_color`]'s own doc comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleFontRef {
+    /// `a:fontRef@idx`, verbatim (`"major"`, `"minor"`, `"none"`, or
+    /// absent) -- unvalidated; see this struct's own doc comment for why
+    /// no caller resolves it yet.
+    pub idx: Option<String>,
+    /// The color `a:fontRef`'s own child declares.
+    pub color: FillRef,
+}
+
+/// Scan a shape's *own* [`UnknownBag`] (`p:style`'s bytes, same source as
+/// [`shape_style_fill_ref`]/[`shape_style_line_ref`]) for `p:style/
+/// a:fontRef` and extract its `idx` attribute plus color reference.
+#[must_use]
+pub fn shape_style_font_ref(shape_bag: &UnknownBag) -> Option<StyleFontRef> {
+    let style_bytes = shape_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"style".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(style_bytes).ok()?;
+    let font_ref_start = find_tag_start(text, "fontRef")?;
+    let idx = extract_own_attr(text, font_ref_start, "idx");
+    let font_ref_end = find_tag_close(text, font_ref_start, "fontRef")?;
+    let font_ref_text = &text[font_ref_start..font_ref_end];
+    let color = color_ref_in(font_ref_text)?;
+    Some(StyleFontRef { idx, color })
+}
+
+/// Fully resolve a shape's `p:style/a:fontRef` color -- the run-text-color
+/// fallback a run with no own direct `a:rPr/a:solidFill` color falls back
+/// to (`xenon_core::text::resolve_paragraph_text_runs`'s own precedence:
+/// direct `a:rPr` color, then this, then the engine's terminal default).
+/// Real motivating case: `Test_Examples/pptx/python-pptx_test_slides.pptx`
+/// slide1's "Box 1"/"Box 2" shapes carry `<p:style><a:fontRef idx="minor">
+/// <a:schemeClr val="lt1"/></a:fontRef></p:style>` and a bare `<a:rPr
+/// lang="en-US" .../>` with no color child of its own at all -- their run
+/// text is white in real PowerPoint (theme `lt1`) but resolved to this
+/// module's hardcoded black default before this function existed.
+///
+/// Only [`resolve_fill_color_ref`] (base color) then
+/// [`apply_color_transforms`] (the style-ref's own transform-child ops) are
+/// needed -- unlike [`resolve_shape_fill_full`]'s `a:fillRef`/`a:lnRef`
+/// handling, there is no `a:fmtScheme` style-list entry to look up or
+/// compose ops with here, since `a:fontRef`'s color child is not a `phClr`
+/// substitution (see [`StyleFontRef`]'s own doc comment). `None` when the
+/// shape has no `p:style/a:fontRef` at all, or its color reference doesn't
+/// resolve (e.g. an unmapped `schemeClr` slot) -- callers substitute their
+/// own terminal default, never fabricated here.
+#[must_use]
+pub fn resolve_shape_font_ref_color(
+    shape_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let style_font_ref = shape_style_font_ref(shape_bag)?;
+    let rgb = resolve_fill_color_ref(&style_font_ref.color.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &style_font_ref.color.transforms,
+    ))
 }
 
 /// `a:theme/a:objectDefaults/a:spDef` -- ECMA's `CT_ObjectStyleDefaults`'
@@ -4349,6 +4451,111 @@ mod tests {
     }
 
     #[test]
+    fn shape_style_font_ref_reads_idx_and_scheme_color() {
+        // The real "Box 1" shape from
+        // Test_Examples/pptx/python-pptx_test_slides.pptx slide1.
+        let bag = bag_with(
+            br#"<p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#,
+        );
+        let style_ref = shape_style_font_ref(&bag).expect("fontRef found");
+        assert_eq!(style_ref.idx.as_deref(), Some("minor"));
+        assert_eq!(
+            style_ref.color,
+            FillRef {
+                base: FillColorRef::Scheme("lt1".to_string()),
+                transforms: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn shape_style_font_ref_reads_its_own_transform_chain() {
+        let bag = bag_with(
+            br#"<p:style><a:fontRef idx="major"><a:schemeClr val="dk1"><a:lumMod val="75000"/></a:schemeClr></a:fontRef></p:style>"#,
+        );
+        let style_ref = shape_style_font_ref(&bag).expect("fontRef found");
+        assert_eq!(style_ref.idx.as_deref(), Some("major"));
+        assert_eq!(
+            style_ref.color,
+            FillRef {
+                base: FillColorRef::Scheme("dk1".to_string()),
+                transforms: vec![ColorTransformOp::LumMod(75_000)],
+            }
+        );
+    }
+
+    #[test]
+    fn shape_style_font_ref_none_without_a_style_element() {
+        let bag = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(shape_style_font_ref(&bag), None);
+    }
+
+    #[test]
+    fn shape_style_font_ref_none_without_a_fontref_child() {
+        let bag = bag_with(
+            br#"<p:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        assert_eq!(shape_style_font_ref(&bag), None);
+    }
+
+    #[test]
+    fn resolve_shape_font_ref_color_resolves_the_real_box1_case() {
+        // lt1 is a direct-only scheme slot name (bypasses clrMap
+        // entirely, same as resolve_scheme_color_name_resolves_direct_
+        // only_slot_names_without_the_map already proves) -- an empty
+        // ClrMap must not block this resolution.
+        let (scheme, _map) = scheme_and_map();
+        let empty_map = ClrMap::default();
+        let bag = bag_with(
+            br#"<p:style><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#,
+        );
+        assert_eq!(
+            resolve_shape_font_ref_color(&bag, &empty_map, &scheme),
+            Some(ResolvedColor {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255
+            }),
+            "fontRef idx=minor's own lt1 schemeClr must resolve to the theme's light1 color"
+        );
+    }
+
+    #[test]
+    fn resolve_shape_font_ref_color_applies_its_own_transform_chain() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            br#"<p:style><a:fontRef idx="minor"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:fontRef></p:style>"#,
+        );
+        let resolved = resolve_shape_font_ref_color(&bag, &map, &scheme).expect("resolves");
+        let expected =
+            apply_color_transforms((0x44, 0x72, 0xC4), &[ColorTransformOp::Shade(50_000)]);
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (expected.r, expected.g, expected.b)
+        );
+    }
+
+    #[test]
+    fn resolve_shape_font_ref_color_none_without_a_fontref() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            br#"<p:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        assert_eq!(resolve_shape_font_ref_color(&bag, &map, &scheme), None);
+    }
+
+    #[test]
+    fn resolve_shape_font_ref_color_none_when_the_scheme_color_is_unmapped() {
+        let scheme = ColorScheme::default(); // no slots populated
+        let map = ClrMap::default();
+        let bag = bag_with(
+            br#"<p:style><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#,
+        );
+        assert_eq!(resolve_shape_font_ref_color(&bag, &map, &scheme), None);
+    }
+
+    #[test]
     fn resolve_shape_fill_full_prefers_direct_solid_fill_over_style() {
         let (scheme, map) = scheme_and_map();
         let theme = fmt_scheme_theme_tree();
@@ -5427,6 +5634,7 @@ mod tests {
             ph: None,
             image_rel: None,
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -5644,6 +5852,7 @@ mod tests {
             ph: None,
             image_rel: None,
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -6049,7 +6258,7 @@ mod tests {
     // ---- resolve_slide_fills_with_chain: placeholder fill inheritance --
 
     use xenon_model::object_id::ObjectId;
-    use xenon_model::tree::{ChildRef, GroupShape, PhRef, Picture, Shape, SpPr};
+    use xenon_model::tree::{ChildRef, GroupShape, PhRef, Picture, Shape, SpPr, SrcRect};
 
     fn cr() -> ChildRef {
         ChildRef {
@@ -6106,6 +6315,7 @@ mod tests {
             }),
             image_rel: None,
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],

@@ -33,7 +33,7 @@
 //! scan-count DoS vector, rather than disabling it (see [`decode_jpeg`]'s
 //! own doc comment for the full account).
 
-use crate::backend::ImagePaint;
+use crate::backend::{ImageCrop, ImagePaint};
 
 /// MEDIA-REQ-4(e)'s own stated default pixel-count budget.
 pub const MAX_DECODED_PIXELS: u64 = 100_000_000;
@@ -90,6 +90,11 @@ pub fn decode_png(png_bytes: &[u8]) -> Option<ImagePaint> {
         width,
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
+        // This decoder has no `p:blipFill/a:srcRect` in scope at all (it
+        // only ever sees raw image bytes) -- crop is a caller-side concern
+        // applied on top of the decoded pixels, not a decode-time one; see
+        // `ImagePaint::crop`'s own doc comment.
+        crop: ImageCrop::NONE,
     })
 }
 
@@ -182,6 +187,9 @@ pub fn decode_jpeg(jpeg_bytes: &[u8]) -> Option<ImagePaint> {
         width,
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
+        // Same "no crop context at decode time" posture as `decode_png`'s
+        // own identical field, immediately above.
+        crop: ImageCrop::NONE,
     })
 }
 

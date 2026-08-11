@@ -45,7 +45,7 @@
 //! this same call site, a real but separable follow-up left for a future
 //! slice rather than rushed into this one.
 
-use crate::backend::ImagePaint;
+use crate::backend::{ImageCrop, ImagePaint};
 
 /// Which of the two legacy Windows metafile container formats
 /// [`sniff_metafile`] recognized. EMF+ (GDI+ records embedded inside EMF
@@ -214,6 +214,10 @@ pub fn metafile_placeholder() -> ImagePaint {
         width: side,
         height: side,
         premultiplied_rgba: crate::image::premultiply(&straight),
+        // A fixed, deterministic placeholder tile has no `a:srcRect` of
+        // its own to crop against -- same "no crop context" posture
+        // `crate::image::decode_png`/`decode_jpeg` already take.
+        crop: ImageCrop::NONE,
     }
 }
 
@@ -295,6 +299,9 @@ pub fn ole_object_placeholder() -> ImagePaint {
         width: side,
         height: side,
         premultiplied_rgba: crate::image::premultiply(&straight),
+        // Same "fixed, deterministic tile, no crop context" posture as
+        // `metafile_placeholder`'s own identical field, above.
+        crop: ImageCrop::NONE,
     }
 }
 
