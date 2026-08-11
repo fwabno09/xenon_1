@@ -865,6 +865,38 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, points, stroke, width_px, style);
                 }
             }
+            PathKind::RightArrow | PathKind::LeftArrow => {
+                // A real per-shape `w`/`h` formula, not a fixed point
+                // list (`PathKind::arrow_points`'s own doc comment has
+                // the full fetched-formula derivation) — `local_ext` is
+                // the shape's own *true* pre-rotation/-flip authored
+                // width/height, the `w`/`h` ECMA-376's own guide formulas
+                // for this preset are defined in terms of; `rect_px`'s
+                // AABB width/height would be wrong here for a rotated
+                // arrow (rotation is folded into `quad_px`, not
+                // `local_ext`). `arrow_points` is `None` only for a
+                // degenerate non-positive extent (or a kind other than
+                // these two, which never reaches this arm) — falls back
+                // to a zero-area point list, painting nothing, same
+                // "degrade, don't panic" posture the polygon arm's own
+                // empty-slice fallback above already has.
+                let (w, h) = src.local_ext;
+                let points = kind.arrow_points(w, h).unwrap_or([(0.0, 0.0); 7]);
+                if let Some(image) = &image {
+                    // Full rectangular quad, not clipped to the arrow
+                    // outline — same disclosed scope limit as the
+                    // polygon arm above (`fill_quad_image`'s own doc
+                    // comment).
+                    backend.fill_quad_image(&quad, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
         }
         // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
         // — within one shape, not across shapes). A shape may have

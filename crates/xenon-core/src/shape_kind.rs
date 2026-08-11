@@ -1,7 +1,7 @@
 //! App K B.9's 187-preset table, this slice's still-tiny opening corner:
 //! which `p:spPr/a:prstGeom@prst` a shape declares, mapped to the
 //! [`xenon_raster::scene::PathKind`] the raster backend can actually
-//! paint distinctly (currently fourteen distinct geometries, twenty-one
+//! paint distinctly (currently sixteen distinct geometries, twenty-three
 //! recognized `@prst` strings once aliases are counted — see that type's
 //! own doc comment for the full scope statement and, in particular, why
 //! `flowChartConnector`/`flowChartOr`/`flowChartSummingJunction` map onto
@@ -11,7 +11,7 @@
 //! their own `PathKind` variant each: ECMA-376 defines each of those
 //! flowchart presets' own *filled* region as literally the same path its
 //! target geometry already uses).
-//! Everything else (`custGeom`, any of the other ~166 presets, or no
+//! Everything else (`custGeom`, any of the other ~164 presets, or no
 //! `prstGeom` at all) resolves to `PathKind::Rect` — the bounding box, an
 //! honest under-approximation, never a fabricated outline.
 //!
@@ -102,6 +102,14 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
         // comment) — both alias the same variant.
         "flowChartMerge" | "flowChartOfflineStorage" => PathKind::FlowChartMerge,
         "flowChartCollate" => PathKind::FlowChartCollate,
+        // Round 4: the first *adjustable-guide* (`avLst`) presets this
+        // module maps to their own dedicated `PathKind` variant, rather
+        // than a fixed polygon — see `xenon_raster::scene::PathKind`'s
+        // own doc comment (round-4 note) for the fetched `<a:avLst>`/
+        // `<a:gdLst>`/`<a:pathLst>` this maps onto and the real per-shape
+        // `w`/`h` formula `PathKind::arrow_points` evaluates from it.
+        "rightArrow" => PathKind::RightArrow,
+        "leftArrow" => PathKind::LeftArrow,
         _ => PathKind::Rect,
     })
 }
@@ -429,6 +437,19 @@ mod tests {
         );
         let collate = bag_with(br#"<a:prstGeom prst="flowChartCollate"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&collate), Some(PathKind::FlowChartCollate));
+    }
+
+    /// Round-4 addition: `rightArrow`/`leftArrow` each map to their own
+    /// dedicated `PathKind` variant (the actual `poi_pptx2svg.pptx`
+    /// slide1 bug report this round fixes -- both preset names were
+    /// previously absent from the `match`, silently falling through to
+    /// `PathKind::Rect`, i.e. a plain rectangle instead of an arrow).
+    #[test]
+    fn prst_geom_kind_reads_the_round4_arrow_presets_to_their_own_distinct_kind() {
+        let right = bag_with(br#"<a:prstGeom prst="rightArrow"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&right), Some(PathKind::RightArrow));
+        let left = bag_with(br#"<a:prstGeom prst="leftArrow"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&left), Some(PathKind::LeftArrow));
     }
 
     #[test]
