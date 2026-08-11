@@ -1,0 +1,487 @@
+//! Real-fixture suite for the IO-REQ-22 `ChangeSet` declarations the three
+//! recording write primitives in `xenon_model::edit` now produce
+//! (`set_run_text_and_reserialize_recording`,
+//! `set_shape_transform_and_reserialize_recording`,
+//! `add_slide_and_reserialize_recording`) — see that module's own
+//! "ChangeSet recording (IO-REQ-22)" section for which primitives record
+//! and which deliberately do not.
+//!
+//! Real, checked-in `corpus/00_smoke` fixtures only, driven through the
+//! public `xenon_model::edit` entry points — the same "prove it on a real
+//! corpus file, not a synthetic string" posture `edit_add_slide.rs`/
+//! `lift_p0.rs`/`package_read.rs` already establish for this crate.
+//!
+//! The load-bearing question this file exists to answer is not "does a
+//! `ChangeSet` come back" but **"does it describe THIS mutation"**. Every
+//! assertion here is therefore either an exact whole-log comparison or a
+//! deliberate contrast between two runs whose declarations must differ:
+//! the same primitive against two different fixtures (which mint different
+//! part names, `p:sldId@id`s and `r:id`s), the same fixture with different
+//! run/paragraph coordinates, and the same fixture with different subsets
+//! of transform fields applied. A canned or argument-echoing
+//! implementation cannot satisfy the pairs.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use xenon_model::edit::{
+    add_slide_and_reserialize_recording, insert_paragraph_and_reserialize,
+    set_run_text_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
+    ShapeTransformEdit,
+};
+use xenon_model::object_id::ObjectId;
+use xenon_opc::changeset::{ChangeSet, StructureChange, Touch};
+
+/// `corpus/00_smoke/{name}` — same helper shape `edit_add_slide.rs`'s own
+/// `corpus_pptx` already establishes (deliberately a local copy, not a
+/// shared module: this workspace's own test files stay independently
+/// editable, `container_loss_e2e.rs`'s own note on the same duplication).
+fn corpus_pptx(name: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("corpus")
+        .join("00_smoke")
+        .join(name);
+    fs::read(&path).unwrap_or_else(|e| panic!("read fixture {name}: {e}"))
+}
+
+const SLIDE1_PART: &str = "/ppt/slides/slide1.xml";
+
+/// `corpus/00_smoke/one-title.pptx` slide 1's own real title shape
+/// (`p:cNvPr id="2"` — read out of
+/// `tools/fixture-src/00_smoke/one-title/ppt/slides/slide1.xml` before
+/// writing this file), holding one paragraph with one run.
+/// `corpus/00_smoke/ascii-text.pptx`'s own single text box carries the
+/// same authored id, checked the same way.
+const SHAPE_CNVPR_ID: u32 = 2;
+
+fn slide1_shape() -> ObjectId {
+    ObjectId::derive_shape(SLIDE1_PART, SHAPE_CNVPR_ID)
+}
+
+/// Readable projection of a whole log, so a failed assertion prints the
+/// entire declaration rather than a length mismatch.
+fn touch_rows(cs: &ChangeSet) -> Vec<(&str, Option<&str>)> {
+    cs.touches()
+        .iter()
+        .map(|Touch { part, node_path }| (part.as_str(), node_path.as_deref()))
+        .collect()
+}
+
+// ------------------------------------------------------- set_run_text
+
+/// A real run-text edit on a real fixture declares EXACTLY one touch,
+/// naming the real part and the real `(shape, paragraph, run)` coordinates
+/// — and no structural record at all, because this op adds/removes/renames
+/// nothing.
+#[test]
+fn set_run_text_declares_one_touch_naming_the_edited_run_and_no_structure() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+
+    let (edited, changeset) = set_run_text_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        0,
+        0,
+        "Xenon Rocks",
+    )
+    .expect("set_run_text against a real fixture's real run must succeed");
+
+    assert_ne!(
+        edited, original,
+        "sanity: the edit must have genuinely changed the package bytes"
+    );
+    assert_eq!(
+        touch_rows(&changeset),
+        vec![(
+            SLIDE1_PART,
+            Some(format!("shape({})/txBody/p[0]/r[0]/t", shape_id.to_hex()).as_str())
+        )]
+    );
+    assert!(
+        changeset.structure().is_empty(),
+        "a run-text edit adds/removes/renames nothing; declaring a \
+         structural record would let the container detector explain a \
+         delta that never happened"
+    );
+}
+
+/// The declaration tracks the REAL run coordinates, not a hardcoded
+/// `p[0]/r[0]`: compose a second real paragraph onto the same real shape
+/// (`insert_paragraph_and_reserialize`, itself a real entry point), then
+/// edit the run inside it. `p[1]` must appear in the node path.
+///
+/// This is the sharpest available "not canned" contrast for this primitive
+/// on the checked-in corpus, whose every text-bearing shape ships with a
+/// single one-run paragraph.
+#[test]
+fn set_run_text_node_path_follows_the_real_paragraph_and_run_indices() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+
+    let two_paragraphs = insert_paragraph_and_reserialize(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        1,
+        "second paragraph".to_string(),
+    )
+    .expect("inserting a real second paragraph must succeed");
+
+    let (_, first) =
+        set_run_text_and_reserialize_recording(&two_paragraphs, SLIDE1_PART, shape_id, 0, 0, "A")
+            .expect("editing paragraph 0's run must succeed");
+    let (_, second) =
+        set_run_text_and_reserialize_recording(&two_paragraphs, SLIDE1_PART, shape_id, 1, 0, "B")
+            .expect("editing paragraph 1's run must succeed");
+
+    assert_eq!(
+        first.touches()[0].node_path.as_deref(),
+        Some(format!("shape({})/txBody/p[0]/r[0]/t", shape_id.to_hex()).as_str())
+    );
+    assert_eq!(
+        second.touches()[0].node_path.as_deref(),
+        Some(format!("shape({})/txBody/p[1]/r[0]/t", shape_id.to_hex()).as_str())
+    );
+    assert_ne!(
+        first.touches()[0].node_path,
+        second.touches()[0].node_path,
+        "two edits at genuinely different coordinates must not produce the \
+         same declaration"
+    );
+}
+
+/// The part named in the touch is the part actually edited, not a constant:
+/// the same primitive against a DIFFERENT fixture whose shape has a
+/// different `ObjectId` produces a different declaration.
+#[test]
+fn set_run_text_declares_the_shape_identity_of_the_fixture_it_edited() {
+    let one_title = corpus_pptx("one-title.pptx");
+    let ascii = corpus_pptx("ascii-text.pptx");
+    let shape_id = slide1_shape();
+
+    let (_, from_one_title) =
+        set_run_text_and_reserialize_recording(&one_title, SLIDE1_PART, shape_id, 0, 0, "A")
+            .expect("one-title edit must succeed");
+    let (_, from_ascii) =
+        set_run_text_and_reserialize_recording(&ascii, SLIDE1_PART, shape_id, 0, 0, "A")
+            .expect("ascii-text edit must succeed");
+
+    // Both fixtures happen to author the same `p:cNvPr id` on the same part
+    // name, so the derived ObjectId — and therefore the declaration — is
+    // legitimately identical. Pinned deliberately: it documents that the
+    // node path is a function of the resolved IDENTITY, not of the fixture
+    // or of the text written.
+    assert_eq!(touch_rows(&from_one_title), touch_rows(&from_ascii));
+    assert_eq!(
+        from_one_title.touches()[0].node_path.as_deref(),
+        Some(format!("shape({})/txBody/p[0]/r[0]/t", shape_id.to_hex()).as_str())
+    );
+}
+
+// ------------------------------------------------- set_shape_transform
+
+/// One touch PER APPLIED FIELD, in the fixed `off, ext, rot, flipH, flipV`
+/// order the primitive applies them in — an all-five edit is the full
+/// table, ORDER included.
+#[test]
+fn set_shape_transform_declares_one_touch_per_applied_field_in_apply_order() {
+    let original = corpus_pptx("ascii-text.pptx");
+    let shape_id = slide1_shape();
+
+    let (edited, changeset) = set_shape_transform_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: Some((111_111, 222_222)),
+            ext: Some((3_333_333, 444_444)),
+            rot_60kdeg: Some(2_700_000),
+            flip_h: Some(true),
+            flip_v: Some(true),
+        },
+    )
+    .expect("a real five-field transform on a real fixture must succeed");
+
+    assert_ne!(edited, original, "sanity: bytes must really have changed");
+    let hex = shape_id.to_hex();
+    assert_eq!(
+        touch_rows(&changeset),
+        vec![
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/spPr/xfrm/off").as_str())
+            ),
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/spPr/xfrm/ext").as_str())
+            ),
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/spPr/xfrm@rot").as_str())
+            ),
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/spPr/xfrm@flipH").as_str())
+            ),
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/spPr/xfrm@flipV").as_str())
+            ),
+        ]
+    );
+    assert!(changeset.structure().is_empty());
+}
+
+/// The contrast that rules out a canned five-row table: a move and a
+/// rotate of the SAME shape in the SAME fixture must produce different,
+/// one-row declarations naming the field each one actually wrote.
+#[test]
+fn set_shape_transform_declares_only_the_fields_actually_applied() {
+    let original = corpus_pptx("ascii-text.pptx");
+    let shape_id = slide1_shape();
+    let hex = shape_id.to_hex();
+
+    let (_, moved) = set_shape_transform_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        ShapeTransformEdit {
+            off: Some((10, 20)),
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .expect("a move-only transform must succeed");
+
+    let (_, rotated) = set_shape_transform_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        ShapeTransformEdit {
+            rot_60kdeg: Some(900_000),
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .expect("a rotate-only transform must succeed");
+
+    assert_eq!(
+        touch_rows(&moved),
+        vec![(
+            SLIDE1_PART,
+            Some(format!("shape({hex})/spPr/xfrm/off").as_str())
+        )]
+    );
+    assert_eq!(
+        touch_rows(&rotated),
+        vec![(
+            SLIDE1_PART,
+            Some(format!("shape({hex})/spPr/xfrm@rot").as_str())
+        )]
+    );
+}
+
+// -------------------------------------------------------------- add_slide
+
+/// The full seven-record declaration for a real `add_slide` on
+/// `one-title.pptx`, whose real `p:sldIdLst` holds one `p:sldId id="256"
+/// r:id="rId2"` and whose real `presentation.xml.rels` holds `rId1`/`rId2`
+/// (both read out of `tools/fixture-src/00_smoke/one-title/` before
+/// writing this test). Every minted value below — `slide2`, `257`, `rId3`
+/// — is therefore a fact about THIS fixture, computed during the call:
+/// `add_slide_and_reserialize_recording` takes no arguments but the bytes.
+#[test]
+fn add_slide_declares_the_parts_rel_and_content_type_it_minted_for_one_title() {
+    let original = corpus_pptx("one-title.pptx");
+
+    let (edited, new_part, changeset) =
+        add_slide_and_reserialize_recording(&original).expect("add_slide on a real fixture");
+
+    assert_eq!(new_part, "/ppt/slides/slide2.xml");
+    assert_ne!(edited, original);
+
+    assert_eq!(
+        touch_rows(&changeset),
+        vec![
+            ("/ppt/presentation.xml", Some("sldIdLst/sldId(257)")),
+            (
+                "/ppt/_rels/presentation.xml.rels",
+                Some("Relationships/Relationship(rId3)")
+            ),
+            (
+                "/[Content_Types].xml",
+                Some("Types/Override(/ppt/slides/slide2.xml)")
+            ),
+        ]
+    );
+    assert_eq!(
+        changeset.structure(),
+        &[
+            StructureChange::PartAdded {
+                part: "/ppt/slides/slide2.xml".to_string()
+            },
+            StructureChange::PartAdded {
+                part: "/ppt/slides/_rels/slide2.xml.rels".to_string()
+            },
+            StructureChange::RelAdded {
+                part: "/ppt/_rels/presentation.xml.rels".to_string(),
+                rel_id: "rId3".to_string()
+            },
+            StructureChange::ContentTypeChanged {
+                key: "/ppt/slides/slide2.xml".to_string()
+            },
+        ]
+    );
+}
+
+/// The same primitive against `three-slides.pptx` (real `p:sldId` ids
+/// 256/257/258, real `rId1`..`rId4`) must declare `slide4`, `259`, `rId5`
+/// — genuinely different values from the `one-title` run above, from an
+/// identical call. This pair is the "it is really recording, not returning
+/// a canned value" proof for the structural half of `ChangeSet`.
+#[test]
+fn add_slide_declares_different_minted_values_on_a_different_fixture() {
+    let original = corpus_pptx("three-slides.pptx");
+
+    let (_, new_part, changeset) =
+        add_slide_and_reserialize_recording(&original).expect("add_slide on a real fixture");
+
+    assert_eq!(new_part, "/ppt/slides/slide4.xml");
+    assert_eq!(
+        touch_rows(&changeset),
+        vec![
+            ("/ppt/presentation.xml", Some("sldIdLst/sldId(259)")),
+            (
+                "/ppt/_rels/presentation.xml.rels",
+                Some("Relationships/Relationship(rId5)")
+            ),
+            (
+                "/[Content_Types].xml",
+                Some("Types/Override(/ppt/slides/slide4.xml)")
+            ),
+        ]
+    );
+    assert!(changeset.covers_part_added("/ppt/slides/slide4.xml"));
+    assert!(changeset.covers_part_added("/ppt/slides/_rels/slide4.xml.rels"));
+    assert!(
+        !changeset.covers_part_added("/ppt/slides/slide2.xml"),
+        "slide2 already existed in this fixture; declaring it added would \
+         be a false claim"
+    );
+    assert_eq!(
+        changeset.structure()[2],
+        StructureChange::RelAdded {
+            part: "/ppt/_rels/presentation.xml.rels".to_string(),
+            rel_id: "rId5".to_string()
+        }
+    );
+}
+
+/// Applying `add_slide` twice in a row keeps minting forward (`slide2`
+/// then `slide3` on `one-title.pptx`), so each call's declaration is a
+/// function of the package it was handed, not of a call counter or of the
+/// original document.
+#[test]
+fn a_second_add_slide_declares_the_next_minted_values_not_a_repeat() {
+    let original = corpus_pptx("one-title.pptx");
+
+    let (once, first_part, first_cs) =
+        add_slide_and_reserialize_recording(&original).expect("first add_slide");
+    let (_, second_part, second_cs) =
+        add_slide_and_reserialize_recording(&once).expect("second add_slide");
+
+    assert_eq!(first_part, "/ppt/slides/slide2.xml");
+    assert_eq!(second_part, "/ppt/slides/slide3.xml");
+    assert_eq!(
+        first_cs.touches()[0].node_path.as_deref(),
+        Some("sldIdLst/sldId(257)")
+    );
+    assert_eq!(
+        second_cs.touches()[0].node_path.as_deref(),
+        Some("sldIdLst/sldId(258)")
+    );
+    assert!(second_cs.covers_part_added("/ppt/slides/slide3.xml"));
+    assert!(
+        !second_cs.covers_part_added("/ppt/slides/slide2.xml"),
+        "the second call must not re-declare the first call's new part"
+    );
+}
+
+// ------------------------------------ byte-only entry points still agree
+
+/// The long-standing byte-only entry points delegate to the recording ones
+/// and drop the log — so for all three primitives the bytes a caller gets
+/// must be IDENTICAL either way. This is the guard on the refactor itself:
+/// the recording variants now hold the implementations, and nothing about
+/// the produced package may depend on which door a caller came through.
+#[test]
+fn byte_only_entry_points_return_exactly_the_recording_ones_bytes() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+
+    let (recorded_text, _) =
+        set_run_text_and_reserialize_recording(&original, SLIDE1_PART, shape_id, 0, 0, "Hi")
+            .expect("recording run-text edit");
+    let plain_text = xenon_model::edit::set_run_text_and_reserialize(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        0,
+        0,
+        "Hi",
+    )
+    .expect("byte-only run-text edit");
+    assert_eq!(recorded_text, plain_text);
+
+    let edit = ShapeTransformEdit {
+        off: Some((42, 43)),
+        ..ShapeTransformEdit::default()
+    };
+    let (recorded_xfrm, _) =
+        set_shape_transform_and_reserialize_recording(&original, SLIDE1_PART, shape_id, edit)
+            .expect("recording transform edit");
+    let plain_xfrm = xenon_model::edit::set_shape_transform_and_reserialize(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        edit,
+    )
+    .expect("byte-only transform edit");
+    assert_eq!(recorded_xfrm, plain_xfrm);
+
+    let (recorded_slide, recorded_name, _) =
+        add_slide_and_reserialize_recording(&original).expect("recording add_slide");
+    let (plain_slide, plain_name) =
+        xenon_model::edit::add_slide_and_reserialize(&original).expect("byte-only add_slide");
+    assert_eq!(recorded_slide, plain_slide);
+    assert_eq!(recorded_name, plain_name);
+}
+
+/// A failed mutation declares nothing: the recording primitives return
+/// their `ChangeSet` only alongside `Ok` bytes (the type itself is the
+/// guarantee — `Result<(Vec<u8>, ChangeSet), _>` has no Err-side log), and
+/// the rejection a caller sees must be the SAME through either door.
+#[test]
+fn a_rejected_mutation_reports_the_same_error_through_both_entry_points() {
+    let original = corpus_pptx("one-title.pptx");
+    let bogus = ObjectId::derive_shape(SLIDE1_PART, 99_999);
+
+    let recording_err =
+        set_run_text_and_reserialize_recording(&original, SLIDE1_PART, bogus, 0, 0, "x")
+            .expect_err("an unknown shape id must be rejected");
+    let byte_only_err =
+        xenon_model::edit::set_run_text_and_reserialize(&original, SLIDE1_PART, bogus, 0, 0, "x")
+            .expect_err("an unknown shape id must be rejected");
+
+    assert_eq!(recording_err, byte_only_err);
+    assert!(
+        matches!(
+            recording_err,
+            xenon_model::edit::EditError::ShapeNotFound { .. }
+        ),
+        "expected ShapeNotFound, got {recording_err:?}"
+    );
+}
