@@ -4,6 +4,44 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifth run**: closed the gap the last several concurrent commits
+  (`b0d5193`, `6ee3679`, `da64891`, `8142a72`) built scaffolding for but
+  never actually connected: `p:blipFill/a:srcRect` image cropping. Every
+  `ImagePaint` reaching the raster backend still got `ImageCrop::NONE`
+  regardless of a picture's own authored crop, because
+  `xenon_core::image::resolve_slide_images`'s own return type never grew
+  past `(ObjectId, Vec<u8>)` to actually carry a crop alongside the bytes
+  — `8142a72`'s own commit message assumed that conversion already
+  existed; it did not. `crates/xenon-core/src/image.rs` now returns
+  `(ObjectId, Vec<u8>, ImageCrop)` triples (`to_image_crop` converts
+  `xenon-model`'s mined `SrcRect` field-by-field, the same "convert once
+  at the caller boundary" posture `ImageCrop`'s own doc comment already
+  names); `xenon-raster/src/render.rs`'s `images` parameter widened
+  across all 9 entry points, `paint_scene`'s own per-shape lookup stamps
+  the resolved crop onto the decoded `ImagePaint` for the two real-decode
+  arms only (never the synthetic metafile-hatch fallback). Two new crop-
+  correctness unit tests in `backend.rs` (quadrant-crop, degenerate-crop),
+  red-then-green verified by sabotage. Full `cargo test -p xenon-raster
+  --lib` (138/138) and `-p xenon-core --lib` (460/460) green; commit
+  `d2c0091`. Re-rendered `poi_54542_cropped_bitmap.pptx` slide1 against
+  its already-captured real-PowerPoint PNG (established runs 99-104
+  methodology): pixel diff dropped from 10.41% (71,925px) to 5.47%
+  (37,798px) of the canvas — a real, substantial improvement, not yet
+  zero (residual is very likely the still-undocumented `Shape`-level
+  `a:blipFill` crop scope limit `to_image_crop`'s own call site already
+  discloses, plus ordinary antialiasing floor). Also launched a
+  background 5-phase workflow (user-requested, explicit repeated opt-in)
+  to build 5 progressively richer synthetic slides via the tested
+  `xenon-model::edit` API, render each in real PowerPoint + Xenon, diff,
+  and fix the worst gaps — results land in a future run's own entry.
+  **Heavy concurrent-collision environment note**: this run's own
+  in-progress edits to `xenon-core/src/image.rs`, `xenon-raster/src/
+  {render,backend,image,placeholder}.rs`, and `xenon-core/src/render.rs`
+  were each wiped and had to be reapplied at least once by other
+  concurrent sessions' broader working-tree operations mid-edit (not
+  malicious, just the same shared-directory race this whole thread has
+  hit before) — final commit content was verified byte-for-byte against
+  a fresh build+test pass immediately before committing, not assumed.
 - **Hundred-fourth run**: same PowerPoint-fidelity thread — dispatched 4
   parallel fix agents against `Test_Examples/pptx/poi_pptx2svg.pptx`
   slide1 (real PowerPoint PNG export as ground truth, as established
