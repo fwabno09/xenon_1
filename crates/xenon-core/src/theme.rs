@@ -523,6 +523,30 @@ pub fn shape_solid_fill(sp_pr_bag: &UnknownBag) -> Option<FillRef> {
     color_ref_in(text)
 }
 
+/// [`shape_solid_fill`]'s picture-fill sibling: a shape's `p:spPr/
+/// a:blipFill/a:blip/@r:embed`, read verbatim — [`bg_blip_fill`]'s own
+/// `UnknownBag`-scanning counterpart (that one scans a freshly-navigated
+/// `p:bgPr`; a shape's `p:spPr` already arrives as one, the same "raw rel
+/// id, not yet resolved to bytes" posture [`xenon_model::tree::Picture::
+/// image_rel`] has for `p:pic`). `None` when there is no direct
+/// `a:blipFill` at all, or its `a:blip` has an `r:link` (externally-
+/// linked media) instead of `r:embed` — same MEDIA-REQ-6 out-of-scope
+/// posture `crate::image::resolve_slide_images`'s own doc comment already
+/// establishes for `p:pic`. Resolving the id to real media-part bytes
+/// needs a [`Package`], one layer up
+/// ([`crate::image::resolve_slide_shape_fill_images`]).
+#[must_use]
+pub fn shape_blip_fill_rid(sp_pr_bag: &UnknownBag) -> Option<String> {
+    let blip_fill_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(blip_fill_bytes).ok()?;
+    let blip_start = find_tag_start(text, "blip")?;
+    extract_own_attr(text, blip_start, "r:embed")
+}
+
 /// Find the first recognized color-base element (`a:schemeClr`/
 /// `a:srgbClr`/`a:sysClr`/`a:prstClr`, checked in that order â€” only one
 /// is ever present per ECMA's `EG_ColorChoice` choice group) anywhere in
@@ -1704,6 +1728,37 @@ pub fn bg_solid_fill(tree: &RawTree) -> Option<FillRef> {
     let solid_fill = direct_child_by_local_name(tree, bg_pr, b"solidFill")?;
     let text = std::str::from_utf8(tree.bytes(tree.node(solid_fill).span)).ok()?;
     color_ref_in(text)
+}
+
+/// [`bg_solid_fill`]'s `EG_FillProperties` sibling for the picture-fill
+/// choice: `p:cSld/p:bg/p:bgPr/a:blipFill/a:blip/@r:embed` -- the
+/// background's own image relationship id, read verbatim, same "raw
+/// rel id, not yet resolved to bytes" posture
+/// [`xenon_model::tree::Picture::image_rel`] already has for `p:pic`
+/// shapes (resolving it to real media-part bytes needs a [`Package`],
+/// one layer up: `crate::image::resolve_slide_background_image`).
+/// `None` when there is no `p:bg`/`p:bgPr` at all, `p:bg` uses `p:bgRef`
+/// instead, `p:bgPr` has some other `EG_FillProperties` choice
+/// (`a:solidFill`/`a:gradFill`/`a:pattFill`/`a:noFill`), or the `a:blip`
+/// has an `r:link` (externally-linked media) instead of `r:embed` --
+/// external background images are out of scope here, the same MEDIA-
+/// REQ-6 posture [`crate::image::resolve_slide_images`]'s own doc
+/// comment already establishes for `p:pic`.
+#[must_use]
+pub fn bg_blip_fill(tree: &RawTree) -> Option<String> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
+    // Same direct-child-only lookup as bg_solid_fill's own, and for the
+    // same reason: bgPr's EG_FillProperties choice is exactly one direct
+    // child, and a recursive scan risks finding an unrelated nested
+    // element first (not actually possible for `blipFill` today, since
+    // `a:blip` only ever nests inside `a:blipFill`, but kept consistent
+    // with the sibling reader rather than relying on that coincidence).
+    let blip_fill = direct_child_by_local_name(tree, bg_pr, b"blipFill")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(blip_fill).span)).ok()?;
+    let blip_start = find_tag_start(text, "blip")?;
+    extract_own_attr(text, blip_start, "r:embed")
 }
 
 /// `node`'s first *direct* child (not a recursive descendant, unlike
@@ -5668,6 +5723,42 @@ mod tests {
         );
         let nofill_xml = sld_with_bg(r#"<p:bg><p:bgPr><a:noFill/></p:bgPr></p:bg>"#);
         assert_eq!(bg_solid_fill(&parse_bytes(&nofill_xml)), None);
+    }
+
+    // ---- p:bgPr/a:blipFill (background picture fill's own embed rel id) --
+
+    #[test]
+    fn bg_blip_fill_reads_the_blips_own_r_embed() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/><a:tile/></a:blipFill>
+               <a:effectLst/></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_fill(&parse_bytes(&xml)), Some("rId2".to_string()));
+    }
+
+    #[test]
+    fn bg_blip_fill_none_for_solid_fill_bgref_no_bg_or_external_link() {
+        assert_eq!(bg_blip_fill(&parse_bytes(&sld_with_bg(""))), None);
+        let solid_xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_fill(&parse_bytes(&solid_xml)), None);
+        let bgref_xml = sld_with_bg(
+            r#"<p:bg><p:bgRef idx="1001"><a:schemeClr val="accent1"/></p:bgRef></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill(&parse_bytes(&bgref_xml)),
+            None,
+            "p:bgRef never carries a blipFill of its own"
+        );
+        let link_xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:link="rId9"/></a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill(&parse_bytes(&link_xml)),
+            None,
+            "r:link (external media) is out of scope, same MEDIA-REQ-6 posture as p:pic"
+        );
     }
 
     // ---- p:bgRef (style-matrix background indirection, the 1000-offset

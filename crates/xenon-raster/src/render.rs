@@ -568,6 +568,17 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// lives — every one of this module's existing ~12 call sites into
 /// [`render_scene_png_core`]/[`render_scene_jpeg_core`] keeps its exact
 /// pre-existing signature and behavior, unchanged.
+///
+/// `background_image` (`xenon_core::image::resolve_slide_background_image`,
+/// SPEC-04's own background chain, applied to the picture-fill
+/// (`a:blipFill`) choice `background`/`Rgba8` above never covers) is the
+/// identical "new parameter lives one layer down" pattern
+/// `ole_placeholders` just above already established: [`render_scene_png_core`]/
+/// [`render_scene_jpeg_core`] (and, by extension, every one of this
+/// module's pre-existing public wrappers, including the two
+/// `..._and_ole_placeholders` entry points) pass `None`, unchanged
+/// behavior; only [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image`]
+/// and its JPEG sibling below pass a real value.
 #[allow(clippy::too_many_arguments)]
 fn paint_scene(
     resolved: &ResolvedScene,
@@ -583,6 +594,7 @@ fn paint_scene(
     font_bytes: &[u8],
     images: &[(ObjectId, Vec<u8>)],
     ole_placeholders: &[ObjectId],
+    background_image: Option<&[u8]>,
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -597,6 +609,34 @@ fn paint_scene(
     let scene = build_scene_with_kinds_and_scale(resolved, kinds, scale_fx);
     let mut backend = TinySkiaBackend::default();
     backend.begin(w, h, background)?;
+    // `p:bg/p:bgPr/a:blipFill` (`xenon_core::image::
+    // resolve_slide_background_image`, SPEC-04's own background chain
+    // applied to the picture-fill choice instead of the solid-color
+    // one) — painted immediately after `begin`'s own solid `background`
+    // fill and before any shape, exactly like a picture shape's own
+    // `images` entry (see this function's own sibling entry point's doc
+    // comment): decode PNG first, JPEG on PNG failure, same two-decoder
+    // dispatch. Undecodable bytes (neither format recognized, or a
+    // decode failure) simply leave `background`'s own solid fill as the
+    // base layer — never a panic, never a partially-painted canvas.
+    // `fill_quad_image`'s own full-canvas-quad affine map is exactly
+    // ECMA-376's "stretch to fill" background semantics
+    // (`a:stretch/a:fillRect`) — `xenon_core::image::
+    // resolve_slide_background_image`'s own doc comment has the full
+    // account of why this is a deliberately narrow first slice that
+    // does not distinguish `a:stretch` from `a:tile`.
+    if let Some(bg_bytes) = background_image {
+        if let Some(image) = crate::image::decode_png(bg_bytes)
+            .or_else(|| crate::image::decode_jpeg(bg_bytes))
+        {
+            #[allow(clippy::cast_precision_loss)]
+            let (w_f32, h_f32) = (w as f32, h as f32);
+            let full_canvas = QuadPath {
+                corners: [(0.0, 0.0), (w_f32, 0.0), (w_f32, h_f32), (0.0, h_f32)],
+            };
+            backend.fill_quad_image(&full_canvas, &image);
+        }
+    }
     for node in paint_order(&scene) {
         let SceneNode::Path {
             quad_px, src, kind, ..
@@ -675,17 +715,24 @@ fn paint_scene(
         // WMF signature paints the fixed deterministic hatch instead of
         // leaving the shape blank; anything still unrecognized falls
         // through to `None`, painting nothing, exactly as before this
-        // addition. `image_painted` then gates `fill`/`gradient` below
-        // out entirely: today a shape's `images`/`fills`/`gradients`
-        // entries never actually coexist in practice (`xenon-core::
-        // theme`'s own fill/gradient collectors explicitly skip
-        // `ShapeNode::Picture`), but that is an invariant enforced in a
-        // *different crate*, not by this function's own logic — this
-        // explicit skip makes "an image (real or placeholder), if
-        // resolved, always wins over a fill/gradient for the same shape"
-        // a real property of this code, not merely an accident of what
-        // today's only caller happens to ever supply.
-        let image_painted = images
+        // addition. `image` then gates `fill`/`gradient` below out
+        // entirely wherever it is `Some`: today a shape's `images`/
+        // `fills`/`gradients` entries never actually coexist in practice
+        // (`xenon-core::theme`'s own fill/gradient collectors explicitly
+        // skip `ShapeNode::Picture`, and gate a direct `a:blipFill` shape
+        // out of fill/gradient resolution too), but that is an invariant
+        // enforced in a *different crate*, not by this function's own
+        // logic — this explicit skip makes "an image (real or
+        // placeholder), if resolved, always wins over a fill/gradient
+        // for the same shape" a real property of this code, not merely
+        // an accident of what today's only caller happens to ever
+        // supply. Decoded once, painted per-`PathKind` arm below (not
+        // eagerly here) so `PathKind::Ellipse` can route to
+        // [`RasterBackend::fill_quad_ellipse_image`] instead of the
+        // always-rectangular [`RasterBackend::fill_quad_image`] every
+        // other kind still uses (`fill_quad_image`'s own doc comment
+        // names this as the one PathKind that gets a real clip).
+        let image = images
             .iter()
             .find(|(id, _)| *id == src.id)
             .and_then(|(_, raw_bytes)| {
@@ -695,10 +742,6 @@ fn paint_scene(
                         crate::placeholder::sniff_metafile(raw_bytes)
                             .map(|_kind| crate::placeholder::metafile_placeholder())
                     })
-            })
-            .is_some_and(|image| {
-                backend.fill_quad_image(&quad, &image);
-                true
             });
         match kind {
             PathKind::Rect => {
@@ -707,9 +750,8 @@ fn paint_scene(
                 // ancestor chain has quad_px == rect_px's four corners,
                 // so this renders identically to the old rect path in
                 // that (common) case and correctly slanted otherwise.
-                if image_painted {
-                    // Already painted above; an image always wins over
-                    // a fill/gradient for the same shape.
+                if let Some(image) = &image {
+                    backend.fill_quad_image(&quad, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_gradient(&quad, gradient);
                 } else if let Some(fill) = fill {
@@ -725,12 +767,8 @@ fn paint_scene(
                 // shape's quad equals its AABB corners, so this renders
                 // identically to the old bounding-box-only ellipse path
                 // in that (common) case and correctly slanted otherwise.
-                if image_painted {
-                    // Already painted above (as the full rectangular
-                    // quad, not clipped to the ellipse — see
-                    // `RasterBackend::fill_quad_image`'s own doc
-                    // comment); an image always wins over a fill/
-                    // gradient for the same shape.
+                if let Some(image) = &image {
+                    backend.fill_quad_ellipse_image(&quad, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_ellipse_gradient(&quad, gradient);
                 } else if let Some(fill) = fill {
@@ -760,9 +798,11 @@ fn paint_scene(
                 // empty slice degrades to painting nothing rather than
                 // panicking.
                 let points = kind.polygon_points().unwrap_or(&[]);
-                if image_painted {
-                    // Already painted above; an image always wins over
-                    // a fill/gradient for the same shape.
+                if let Some(image) = &image {
+                    // Full rectangular quad, not clipped to the polygon —
+                    // `fill_quad_image`'s own doc comment names this scope
+                    // limit; only `Ellipse` gets a real clip so far.
+                    backend.fill_quad_image(&quad, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, points, gradient);
                 } else if let Some(fill) = fill {
@@ -839,6 +879,7 @@ fn render_scene_png_core(
         font_bytes,
         images,
         &[],
+        None,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -876,6 +917,7 @@ fn render_scene_jpeg_core(
         font_bytes,
         images,
         &[],
+        None,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -937,6 +979,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         font_bytes,
         images,
         ole_placeholders,
+        None,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -977,6 +1020,107 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         font_bytes,
         images,
         ole_placeholders,
+        None,
+    )?;
+    encode_jpeg(buf.width, buf.height, &buf.pixels)
+}
+
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders`]'s
+/// sibling with one further capability layered on top: `background_image`
+/// (`xenon_core::image::resolve_slide_background_image`, SPEC-04's own
+/// background chain applied to the `p:bg/p:bgPr/a:blipFill` picture-fill
+/// choice, which `background`'s own solid [`Rgba8`] never covers), when
+/// `Some`, paints the whole canvas — stretched to exactly the resolved
+/// slide pixel dimensions — as the base layer, immediately after
+/// `background`'s own solid fill and before any shape ([`paint_scene`]'s
+/// own doc comment has the full account: PNG decode tried first, JPEG on
+/// PNG failure, undecodable bytes simply leaving `background`'s solid
+/// fill as-is). `background_image = None` is behavior-identical to
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders`].
+///
+/// Same "new function rather than extending the existing one in place"
+/// rationale that function's own doc comment already states for
+/// `ole_placeholders`: this crate's own dozen-plus existing call sites
+/// (this module's unit tests, `xenon-core`'s `render_e2e.rs` suite) stay
+/// signature-stable; `render_scene_png_core`/`render_scene_jpeg_core`
+/// (every other public wrapper's own shared plumbing) default this new
+/// parameter to `None`. This function, and its JPEG sibling below, are
+/// the only two callers that ever pass a real `background_image` —
+/// `xenon_core::render::render_slide_png_with_theme`/`render_slide_jpeg_
+/// with_theme`'s own new `SlideSceneWithFills::background_image` field.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>)],
+    ole_placeholders: &[ObjectId],
+    background_image: Option<&[u8]>,
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        background_image,
+    )?;
+    encode_png(buf.width, buf.height, &buf.pixels)
+}
+
+/// The direct JPEG sibling of
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image`]
+/// — identical parameters and paint pipeline, diverging only at the final
+/// [`encode_jpeg`] call, same relationship every other PNG/JPEG pair in
+/// this module already has.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>)],
+    ole_placeholders: &[ObjectId],
+    background_image: Option<&[u8]>,
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        background_image,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }

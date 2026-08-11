@@ -356,6 +356,49 @@ pub struct ImagePaint {
     /// [`crate::image::decode_png`], not carried around straight and
     /// premultiplied late).
     pub premultiplied_rgba: Vec<u8>,
+    /// `p:blipFill/a:srcRect`, already resolved and defaulted by the
+    /// caller ([`ImageCrop::NONE`] when the picture authors no crop at
+    /// all) — the source-rectangle half of the map [`image_pattern_paint`]
+    /// builds onto a shape's own device-space quad. This crate owns its
+    /// own copy of the crop shape rather than depending on
+    /// `xenon_model::tree::SrcRect` directly, the same "backend-agnostic
+    /// local type, converted field-by-field at the caller boundary"
+    /// posture [`Rgba8`] already takes relative to
+    /// `xenon_layout::color::ResolvedColor` — this crate sits below
+    /// `xenon-model` in the locked layering (ARCH-REQ-1) and cannot
+    /// depend on it.
+    pub crop: ImageCrop,
+}
+
+/// [`ImagePaint::crop`]'s own shape — four `ST_Percentage` insets in
+/// Pct1000 (100_000 = 100%), each measured inward from that side of the
+/// *source image's own pixel bounds*. A field can be negative (the crop
+/// rectangle extends past the source image's own edge on that side); out-
+/// of-bounds sampling this produces is left to whatever `SpreadMode` the
+/// caller's own pattern shader already uses (`image_pattern_paint`'s own
+/// `SpreadMode::Pad` clamps to the nearest edge pixel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImageCrop {
+    /// Left inset, Pct1000 of the source image's own width.
+    pub l_pct1000: i32,
+    /// Top inset, Pct1000 of the source image's own height.
+    pub t_pct1000: i32,
+    /// Right inset, Pct1000 of the source image's own width.
+    pub r_pct1000: i32,
+    /// Bottom inset, Pct1000 of the source image's own height.
+    pub b_pct1000: i32,
+}
+
+impl ImageCrop {
+    /// No crop at all — every side `0`, the full source image paints.
+    /// [`ImageCrop::default`] is identical; named explicitly so a caller
+    /// site reads as "deliberately uncropped," not "forgot to set crop."
+    pub const NONE: Self = Self {
+        l_pct1000: 0,
+        t_pct1000: 0,
+        r_pct1000: 0,
+        b_pct1000: 0,
+    };
 }
 
 /// `a:ln@cap` (App K B.10/`spec05.tex`'s own data table row: `"flat,
@@ -624,10 +667,22 @@ pub trait RasterBackend {
     /// already uses for the inscribed-ellipse case). Always the full
     /// rectangular quad, regardless of `PathKind` — this method does not
     /// clip to an ellipse-kind shape or respect any `a:srcRect` crop; a
-    /// picture shape marked `prstGeom="ellipse"` still paints its image
-    /// as the full rectangular quad, a documented, narrower scope than
+    /// picture shape marked `prstGeom="ellipse"` should route to
+    /// [`Self::fill_quad_ellipse_image`] instead (`crate::render`'s own
+    /// paint dispatch does this by `PathKind`, mirroring how it already
+    /// picks between [`Self::fill_quad_gradient`]/
+    /// [`Self::fill_quad_ellipse_gradient`]) — not respecting any
+    /// `a:srcRect` crop either way, a documented, narrower scope than
     /// shape fills already have (`media-intake-001-png-raster-decode.md`).
     fn fill_quad_image(&mut self, quad: &QuadPath, image: &ImagePaint);
+    /// [`Self::fill_quad_image`]'s inscribed-ellipse sibling — same image
+    /// sampling (the identical affine corner map), but clipped to the
+    /// ellipse inscribed in `quad`'s own true parallelogram
+    /// ([`Self::fill_quad_ellipse`]'s own clip path), the fill-category
+    /// counterpart of [`Self::fill_quad_ellipse_gradient`]. Closes the
+    /// "picture shape marked `prstGeom=\"ellipse\"` paints as a full
+    /// rectangle" gap [`Self::fill_quad_image`]'s own doc comment names.
+    fn fill_quad_ellipse_image(&mut self, quad: &QuadPath, image: &ImagePaint);
     /// RN-REQ-19 glyph compositing — no-op (no `GlyphRun` nodes exist).
     fn blit_glyphs(&mut self);
     /// RN-REQ-20 clip-stack push (`true`) / pop (`false`) — no-op (no
@@ -996,6 +1051,78 @@ pub(crate) fn quad_from_local_rect(quad: &QuadPath, rect: &RectPath) -> Option<Q
 /// comment for why. `None` when `gradient` has fewer than two stops, or
 /// `tiny_skia::LinearGradient::new` itself rejects the computed axis
 /// (start == end, a `quad` collapsed to a single point).
+/// The `Paint` shared by [`TinySkiaBackend::fill_quad_image`] and
+/// [`TinySkiaBackend::fill_quad_ellipse_image`] — the two differ only in
+/// which clip path they fill it through ([`quad_path`] vs
+/// [`quad_ellipse_path`]), so this factors out the identical image-
+/// sampling half (the affine corner map, `Pattern`/`FilterQuality::
+/// Bilinear`, anti-aliasing). Borrows `image`'s own pixel bytes for the
+/// returned `Paint`'s own lifetime (`PixmapRef::from_bytes` is a
+/// reference, not a copy) — unlike [`linear_gradient_shader`]'s owned
+/// `Shader<'static>`, which never needed one. `None` on a zero-sized
+/// image or a `quad` collapsed to a degenerate parallelogram
+/// ([`quad_image_transform`]'s own `None` cases).
+fn image_pattern_paint<'a>(quad: &QuadPath, image: &'a ImagePaint) -> Option<Paint<'a>> {
+    let image_ref = PixmapRef::from_bytes(&image.premultiplied_rgba, image.width, image.height)?;
+    let transform = cropped_image_transform(quad, image.width, image.height, image.crop)?;
+    let shader = Pattern::new(
+        image_ref,
+        SpreadMode::Pad,
+        FilterQuality::Bilinear,
+        1.0,
+        transform,
+    );
+    let mut paint = Paint {
+        shader,
+        ..Paint::default()
+    };
+    paint.anti_alias = true;
+    Some(paint)
+}
+
+/// [`quad_image_transform`], extended to map the **cropped** sub-rect of
+/// the image's own local frame onto `quad` — `a:srcRect`'s own real
+/// meaning (ECMA-376 `CT_RelativeRect`, each side an inset from that side
+/// of the *source image's own bounds*), not the full `(0,0)..(width,
+/// height)` rect every image previously used unconditionally.
+///
+/// Derivation: [`quad_image_transform`] already maps local `(0,0)` to
+/// `quad`'s own top-left corner using *whatever width/height it is given*
+/// as the unit basis — calling it with the crop rect's own width/height
+/// (`crop_w`/`crop_h`) instead of the full image's produces exactly the
+/// map this function needs, except its own local origin is still `(0,0)`
+/// rather than the crop rect's own top-left corner `(crop_x0, crop_y0)`.
+/// `Transform::pre_translate` composes a translation *before* the
+/// existing map is applied (`result(p) = base(p + (dx, dy))`), so
+/// translating by `(-crop_x0, -crop_y0)` first turns "map the crop
+/// rect's own local (0,0)" into "map image-local `(crop_x0, crop_y0)`" —
+/// exactly `a:srcRect`'s own corner — onto `quad`'s own top-left corner,
+/// with every other point following the same shift.
+///
+/// `None` on a degenerate crop (non-positive width or height after
+/// applying `crop`'s own insets — a crop of `>=100%` combined width/
+/// height, adversarial or authored, REL-REQ-5: nothing painted, never a
+/// panic or a fabricated fallback rect) or a degenerate `quad`, the same
+/// "nothing to paint" posture [`quad_image_transform`] already has.
+fn cropped_image_transform(
+    quad: &QuadPath,
+    width: u32,
+    height: u32,
+    crop: ImageCrop,
+) -> Option<Transform> {
+    #[allow(clippy::cast_precision_loss)]
+    let (width, height) = (width as f32, height as f32);
+    let pct = |v: i32| v as f32 / 100_000.0;
+    let crop_x0 = width * pct(crop.l_pct1000);
+    let crop_y0 = height * pct(crop.t_pct1000);
+    let crop_x1 = width * (1.0 - pct(crop.r_pct1000));
+    let crop_y1 = height * (1.0 - pct(crop.b_pct1000));
+    let crop_w = crop_x1 - crop_x0;
+    let crop_h = crop_y1 - crop_y0;
+    let base = quad_image_transform(quad, crop_w, crop_h)?;
+    Some(base.pre_translate(-crop_x0, -crop_y0))
+}
+
 fn linear_gradient_shader(quad: &QuadPath, gradient: &LinearGradient) -> Option<Shader<'static>> {
     if gradient.stops.len() < 2 {
         return None;
@@ -1280,28 +1407,28 @@ impl RasterBackend for TinySkiaBackend {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let Some(image_ref) =
-            PixmapRef::from_bytes(&image.premultiplied_rgba, image.width, image.height)
-        else {
+        let Some(paint) = image_pattern_paint(quad, image) else {
             return;
         };
-        #[allow(clippy::cast_precision_loss)]
-        let Some(transform) = quad_image_transform(quad, image.width as f32, image.height as f32) else {
-            return;
-        };
-        let shader = Pattern::new(
-            image_ref,
-            SpreadMode::Pad,
-            FilterQuality::Bilinear,
-            1.0,
-            transform,
-        );
-        let mut paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        paint.anti_alias = true;
         if let Some(sk_path) = quad_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_ellipse_image(&mut self, quad: &QuadPath, image: &ImagePaint) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(paint) = image_pattern_paint(quad, image) else {
+            return;
+        };
+        if let Some(sk_path) = quad_ellipse_path(quad) {
             pixmap.fill_path(
                 &sk_path,
                 &paint,
@@ -2308,6 +2435,47 @@ mod tests {
             px(&buf, 1, 1),
             [255, 255, 255, 255],
             "the quad's corner, outside the inscribed ellipse, stays unpainted"
+        );
+    }
+
+    /// [`fill_quad_ellipse_gradient_paints_only_inside_the_inscribed_
+    /// ellipse`]'s own image-fill sibling: closes the "picture shape
+    /// marked `prstGeom=\"ellipse\"` paints as a full rectangle" gap
+    /// [`RasterBackend::fill_quad_image`]'s own doc comment names —
+    /// [`RasterBackend::fill_quad_ellipse_image`] must sample the
+    /// identical image content (same corner-mapped `Pattern`) but clip it
+    /// to the inscribed ellipse, not the raw quad.
+    #[test]
+    fn fill_quad_ellipse_image_paints_only_inside_the_inscribed_ellipse() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+        };
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+            ],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_ellipse_image(&quad, &image);
+        let buf = backend.end().expect("end ok");
+
+        assert_eq!(
+            px(&buf, 20, 20),
+            [255, 0, 0, 255],
+            "the ellipse's own center must be painted with the image's own color"
+        );
+        assert_eq!(
+            px(&buf, 1, 1),
+            [255, 255, 255, 255],
+            "the quad's corner, outside the inscribed ellipse, stays unpainted \
+             -- proves this is genuinely clipped, not the full rectangular quad \
+             fill_quad_image itself paints"
         );
     }
 

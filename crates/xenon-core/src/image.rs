@@ -27,7 +27,10 @@
 
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
-use xenon_model::tree::{Picture, ShapeNode, ShapeTree};
+use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree};
+use xenon_xml::rawtree::RawTree;
+
+use crate::theme::{bg_blip_fill, shape_blip_fill_rid};
 
 /// Resolve every `p:pic` shape's own raw (still-encoded) image bytes,
 /// recursing into groups (same convention as
@@ -59,10 +62,39 @@ fn collect_images(
                     out.push((pic.id, bytes));
                 }
             }
+            ShapeNode::Shape(s) => {
+                if let Some(bytes) = resolve_shape_blip_fill_bytes(s, package, part_name) {
+                    out.push((s.id, bytes));
+                }
+            }
             ShapeNode::Group(g) => collect_images(&g.children, package, part_name, out),
-            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::GraphicFrame(_) => {}
+            ShapeNode::Connector(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
+}
+
+/// A shape's own direct `p:spPr/a:blipFill/a:blip@r:embed`
+/// ([`shape_blip_fill_rid`]) resolved to the target media part's raw,
+/// still-encoded bytes — [`resolve_picture_bytes`]'s own `p:sp` sibling
+/// (a `p:sp` with `a:blipFill` is the "photo used as a shape's own fill"
+/// pattern, e.g. a picture cropped to a circle: `prstGeom="ellipse"` +
+/// `a:blipFill` rather than a dedicated `p:pic`). Same `None` cases: no
+/// `p:spPr` at all, no direct `a:blipFill`, an `r:link`-only blip, a
+/// dangling/self-loop/external-mode rel, or a resolved target part the
+/// package doesn't actually contain.
+fn resolve_shape_blip_fill_bytes(
+    shape: &Shape,
+    package: &Package,
+    part_name: &str,
+) -> Option<Vec<u8>> {
+    let sp_pr = shape.sp_pr.as_ref()?;
+    let rid = shape_blip_fill_rid(&sp_pr.unknown)?;
+    let target = package
+        .rel_graph()
+        .edge(part_name, &rid)?
+        .navigable_target()?;
+    let media_part = package.part(target)?;
+    Some(media_part.bytes().to_vec())
 }
 
 /// `pic`'s own `a:blip@r:embed` -> the target media part's raw bytes,
@@ -74,12 +106,96 @@ fn collect_images(
 /// target part name the package doesn't actually contain.
 fn resolve_picture_bytes(pic: &Picture, package: &Package, part_name: &str) -> Option<Vec<u8>> {
     let rid = pic.image_rel.as_deref()?;
+    resolve_embed_bytes(package, part_name, rid)
+}
+
+/// The shared `(source part name, rel id)` -> target media part's raw
+/// bytes lookup both [`resolve_picture_bytes`] and
+/// [`resolve_slide_background_image`] reduce to — factored out once two
+/// real call sites needed the identical `rel_graph().edge().
+/// navigable_target()` -> `package.part().bytes()` chain, rather than
+/// duplicating it a second time.
+fn resolve_embed_bytes(package: &Package, part_name: &str, rid: &str) -> Option<Vec<u8>> {
     let target = package
         .rel_graph()
         .edge(part_name, rid)?
         .navigable_target()?;
     let media_part = package.part(target)?;
     Some(media_part.bytes().to_vec())
+}
+
+/// SPEC-04's own background chain (`crate::theme::resolve_slide_
+/// background`'s own doc comment: "slide `p:bg` -> layout `p:bg` ->
+/// master `p:bg` -> default"), applied to a `p:bg/p:bgPr/a:blipFill`
+/// picture fill instead of that function's own solid-color-only
+/// resolution: the first level (slide, then layout, then master) whose
+/// own `p:bgPr` declares a `blipFill` **and** whose `a:blip@r:embed`
+/// resolves through that level's own rel graph to a media part actually
+/// present in the package wins — a level with a `blipFill` present but
+/// an unresolvable/external/dangling rel is skipped, falling through to
+/// the next level, same "`None` at this level -> try the next" chain
+/// posture [`crate::theme::resolve_bg_full`] already has for the solid-
+/// color category.
+///
+/// **Independent of, not integrated with,
+/// [`crate::theme::resolve_slide_background`]'s own solid-color chain**:
+/// the two walk the same three levels in the same order but resolve
+/// completely separately. A slide whose own `p:bg` is a `blipFill` (so
+/// `resolve_slide_background`'s solid-color reader finds nothing at the
+/// slide level and, by that function's own existing behavior, falls
+/// through to the layout's/master's own color) can therefore end up with
+/// *both* a resolved background image here *and* a resolved, layout/
+/// master-sourced solid background color from that other chain at the
+/// same time; [`crate::render::resolve_slide_scene_with_theme`] paints
+/// the image, when present, as the base layer *instead of* the solid
+/// color (never both — see that function's own doc comment). Making a
+/// real, present `p:bg` at any fill kind fully block color inheritance
+/// the way ECMA-376 actually specifies (regardless of whether *this*
+/// codebase's resolver recognizes that fill kind) is a pre-existing,
+/// separate gap this addition does not take on.
+///
+/// **Stretch-to-fill only, first slice**: the returned bytes, once
+/// decoded and painted (`xenon_raster::render`'s own paint step), are
+/// scaled to exactly the slide's own pixel dimensions — real ECMA-376
+/// `a:blipFill` background semantics also include `a:tile` (repeat the
+/// image at its own native size, the child this function's own real-
+/// file target, `Test_Examples/pptx/poi_pptx2svg.pptx` slide1, actually
+/// authors) and rotation-aware placement; neither is read or honored
+/// here — `a:stretch` and `a:tile` are not even distinguished, both
+/// simply stretch. A documented, narrower scope than a full `a:tile`
+/// implementation, consistent with this crate's other "narrow first
+/// slice" gaps (e.g. [`crate::image`]'s own module doc comment on
+/// `p:pic`'s `a:srcRect` crop).
+#[must_use]
+pub fn resolve_slide_background_image(
+    slide_tree: &RawTree,
+    slide_part_name: &str,
+    layout_tree: Option<&RawTree>,
+    layout_part_name: Option<&str>,
+    master_tree: Option<&RawTree>,
+    master_part_name: Option<&str>,
+    package: &Package,
+) -> Option<Vec<u8>> {
+    let levels: [(Option<&RawTree>, Option<&str>); 3] = [
+        (Some(slide_tree), Some(slide_part_name)),
+        (layout_tree, layout_part_name),
+        (master_tree, master_part_name),
+    ];
+    for (tree, part_name) in levels {
+        // A missing tree/part name at *this* level (e.g. no layout found
+        // at all) must fall through to the next level, not abort the
+        // whole chain — unlike the `bg_blip_fill`/`resolve_embed_bytes`
+        // `?`s below, which are scoped to a `(|| ...)()` closure so their
+        // own `None` only skips this one level too.
+        let resolved = (|| {
+            let rid = bg_blip_fill(tree?)?;
+            resolve_embed_bytes(package, part_name?, &rid)
+        })();
+        if resolved.is_some() {
+            return resolved;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -236,6 +352,76 @@ mod tests {
             images[0].1, media_bytes,
             "the resolved bytes must be the media part's own raw content, \
              byte-for-byte, not re-encoded or otherwise altered"
+        );
+    }
+
+    fn shape_node_with_blip_fill(id_key: &str, r_embed: Option<&str>) -> ShapeNode {
+        let mut unknown = UnknownBag::new();
+        if let Some(rid) = r_embed {
+            unknown.push(
+                xenon_xml::emit::Anchor::AtStart,
+                format!(r#"<a:blipFill><a:blip r:embed="{rid}"/></a:blipFill>"#).into_bytes(),
+            );
+        }
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown,
+                at: at(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    /// The real-file-motivated fix this round adds: a plain `p:sp` (not
+    /// a `p:pic`) with a direct `a:blipFill` -- the "photo cropped to a
+    /// shape" pattern (e.g. `prstGeom="ellipse"` + `a:blipFill`, a
+    /// circular avatar) -- must resolve its own image bytes exactly like
+    /// a picture does, not be silently skipped. Real-file confirmation:
+    /// `Test_Examples/pptx/lo_sd_tdf134210.pptx` slide1 renders a blank
+    /// circle without this (0% ink-overlap against a real PowerPoint PNG
+    /// export of the same file); with it, the same real photo paints.
+    #[test]
+    fn resolve_slide_images_finds_a_shapes_own_direct_blip_fill_not_just_a_pictures() {
+        let media_bytes = b"not really a png, just raw bytes to round-trip".to_vec();
+        let (package, part_name) = package_with_one_image(&media_bytes);
+        let tree = ShapeTree {
+            shapes: vec![shape_node_with_blip_fill("a#1", Some("rId1"))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let images = resolve_slide_images(&tree, &package, part_name);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].0, ObjectId::from_key("a#1"));
+        assert_eq!(
+            images[0].1, media_bytes,
+            "a shape's own direct blipFill must resolve the identical \
+             byte-for-byte media bytes a p:pic would"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_images_skips_a_shape_with_no_blip_fill_at_all() {
+        let (package, part_name) = package_with_one_image(b"unused");
+        let tree = ShapeTree {
+            shapes: vec![shape_node_with_blip_fill("a#1", None)],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert!(
+            resolve_slide_images(&tree, &package, part_name).is_empty(),
+            "a plain shape with no a:blipFill at all must contribute no \
+             image entry, not fabricate one"
         );
     }
 
