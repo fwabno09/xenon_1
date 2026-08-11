@@ -4,6 +4,68 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-eighth run**: continuing the diagnostic-sweep thread — dispatched
+  to fix a specific reported bug: a prior read-only diagnostic agent
+  (real PowerPoint COM-automation comparison) reportedly root-caused
+  `Test_Examples/pptx/lo_sd_group.pptx` slide1 painting a doubled bullet
+  glyph ("••Visionary leadership") on the "Capabilities" shape (cNvPr
+  id=14) specifically, while the "Values" (id=12) and "Enablers" (id=13)
+  shapes — byte-identical `<a:pPr>...<a:buChar char="\u{2022}\u{2022}"/>
+  </a:pPr>` XML, all three authored with the real LibreOffice-export
+  quirk of two literal U+2022 characters in one `char` attribute —
+  correctly collapse to one glyph. **Could not reproduce, after a
+  genuinely thorough attempt, not a quick give-up**: traced the full
+  bullet path end to end against this exact fixture. (1)
+  `xenon_core::text::resolve_slide_paragraph_bullets` and the raw lifted
+  `ShapeTree` both give all three shapes exactly one `Shape` node, six
+  paragraphs, and one `ResolvedParagraphBullet` per paragraph — no
+  duplication anywhere in the model layer, for any of the three shapes.
+  (2) `RustybuzzShaper.shape(CARLITO_REGULAR, "\u{2022}\u{2022}")` does
+  genuinely shape two real, separate glyphs (`glyph_id` 334 twice,
+  `x_advance` 1020 font units = 0.498em each, `upem` 2048 — confirmed by
+  direct call, not assumed) — the raw two-codepoint string is never
+  truncated or deduped before reaching the shaper. (3)
+  `crates/xenon-core/src/render.rs`'s `build_glyph_runs` bullet-painting
+  pass (`for pb in paragraph_bullets`, ~line 1696) pushes that full,
+  un-truncated 2-glyph `Vec` as one `GlyphRunPaint.glyphs`, and
+  `xenon-raster/src/render.rs`'s `paint_glyph_run` iterates and paints
+  every glyph in that `Vec`, advancing `pen_x` by each one's own
+  `x_advance` — nothing in either function, read end to end, stops a
+  second glyph from painting. And yet: rendered
+  `render_slide_png_with_theme` at 4x/16x `scale_fx` and located each
+  shape's own first-bullet glyph precisely (flood-filled each shape's
+  own known fill color to get its exact pixel bbox, then flood-filled
+  bright pixels within it to get real connected components, not just an
+  eyeballed crop) — **Values' and Capabilities' own first-bullet
+  connected component are pixel-identical**: an 18x18px (at 4x scale),
+  ~81%-filled (matching a circle's own fill ratio of its bounding
+  square, `pi/4`) single dot, same bounding box, same pixel count, for
+  both shapes. No doubling, no width/shape difference, on either. Given
+  a genuine 0.498em second-glyph offset would be trivially visible at
+  this resolution (glyph0's own `x_advance_px` alone is 27px at 4x scale,
+  more than a whole dot-width past the first), this rules out "the two
+  glyphs overlap so much they look like one" as an explanation — the
+  most defensible reading of this evidence is that **the described
+  defect does not currently exist in this codebase** against this real
+  fixture, not that it exists but is hard to see. Did not chase *why*
+  `reshape_glyphs`'s own verified 2-glyph shape result doesn't visibly
+  double-paint (a merge/dedup pass elsewhere never located, or an
+  in-pipeline-vs-isolated-call shaping difference) — an open question,
+  not pursued further, since there is no reproducible visual defect left
+  to explain or fix. **No code changed** (`render.rs`/`text.rs` both
+  read-only this run; `render.rs` was also mid-edit by a concurrent
+  session the entire run — an unrelated `a:effectLst/a:outerShdw`
+  drop-shadow feature, diffed and confirmed it never touches the
+  bullet-painting block above — so no edit was made there regardless).
+  One throwaway diagnostic example,
+  `crates/xenon-core/examples/zz_debug_bullet_dup.rs`, was used to drive
+  points (1)-(3) above via the crate's own public API
+  (`resolve_slide_paragraph_bullets`/`resolve_slide_text_runs`/
+  `render_slide_png_with_theme`) and deleted before this report, per this
+  file's own established convention. `cargo test -p xenon-core --lib`
+  (555/555) and `cargo test --workspace --lib` (every crate green, no
+  failures) both confirm the tree's current health independent of this
+  run's own (nonexistent) change. Files touched: `docs/PROGRESS.md` only.
 - **Hundred-seventh run**: continuing the diagnostic-sweep thread — a prior
   read-only diagnostic agent had already root-caused (via real PowerPoint
   COM-automation pixel comparison) a specific visual bug: a **hairline**
