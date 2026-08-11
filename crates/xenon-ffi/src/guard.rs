@@ -4,21 +4,26 @@
 //!
 //! This crate is the ABI boundary (App L C.7's fourteen `xn_*` entry
 //! points are the only `extern "C"` surface the workspace will ever have —
-//! `lib.rs`'s own doc comment). An unwind that crosses an `extern "C"`
-//! frame is undefined behavior; the C ABI itself does not exist yet (no
-//! `extern "C"` symbol is declared anywhere in this crate today), but the
-//! panic-containment mechanism those future symbols need is independent of
-//! the symbols themselves, so it lands first rather than waiting on App L
-//! C.7's own ticket: [`call_guarded`] is the one seam every `xn_*` entry
-//! point will eventually call through, matching this crate's own
-//! module-doc promise ("wrap these same types behind XnHandle/slot-registry
-//! validation and `catch_unwind`").
+//! `lib.rs`'s own doc comment; ARCH-REQ-16, and `crates/` contains no other
+//! `extern "C"` item). An unwind that crosses an `extern "C"` frame is
+//! undefined behavior, so this module landed BEFORE any symbol existed:
+//! containment is independent of the symbols themselves and it would have
+//! been the worst possible thing to bolt on afterwards.
+//!
+//! **Status update (this run).** The "no `extern "C"` symbol is declared
+//! anywhere in this crate today" this comment used to carry is now false:
+//! [`crate::abi`] declares `xn_open`, `xn_close`, `xn_model_view` and
+//! [`crate::buf`] declares `xn_free_buf`. Every one of them that can run
+//! engine code does so through [`call_guarded`] — `xn_open` by way of
+//! [`crate::open_guarded`], `xn_model_view` directly — so the seam this
+//! module promised to be is the seam they actually use. The ten symbols
+//! still missing must keep that property.
 //!
 //! [`call_guarded`] never changes the *result* of a call that returns
 //! normally (`Ok`/`Err(XnError)` both pass through byte-for-byte) --- it
 //! only replaces "the closure panicked" with a catalog [`XnError`]
 //! (`XnCode::Internal`, i.e. `E_INTERNAL`) so a caller on the other side of
-//! a future ABI boundary always gets a well-formed error record, never an
+//! the ABI boundary always gets a well-formed error record, never an
 //! aborted process or an unwind into foreign-language stack frames it
 //! cannot interpret.
 
