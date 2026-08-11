@@ -4928,6 +4928,7 @@ mod tests {
                 &[],
                 Some(&red_corner_2x2_png()),
                 tile,
+                &[],
             )
             .expect("renders");
         let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -5392,7 +5393,7 @@ mod tests {
         let with =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
                 &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
-                &[(id, gif_bytes.to_vec())],
+                &[(id, gif_bytes.to_vec(), ImageCrop::NONE)],
             )
             .expect("renders with a resolved, real-encoded GIF image");
         let decode = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
