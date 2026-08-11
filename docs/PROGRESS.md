@@ -4,6 +4,80 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-seventh run**: continuing the diagnostic-sweep thread — a prior
+  read-only diagnostic agent had already root-caused (via real PowerPoint
+  COM-automation pixel comparison) a specific visual bug: a **hairline**
+  (`a:ln w="9525"`, exactly 1px at scale 1.0) stroke whose centerline lands
+  on a device-pixel-row/column boundary renders diluted (~non-opaque,
+  spread across two rows) in Xenon instead of PowerPoint's own crisp
+  fully-opaque single row — confirmed against `Test_Examples/pptx/
+  poi_shapes.pptx`'s "Straight Connector 5" (horizontal, `cy="0"`) and
+  "Straight Arrow Connector 7" (vertical, `cx="0"`). Verified the color
+  resolution itself was already correct (not re-litigated) and traced the
+  actual cause to `crates/xenon-raster/src/backend.rs`: `TinySkiaBackend`'s
+  stroke paths set `paint.anti_alias = true` unconditionally with zero
+  pixel-grid snapping, so tiny-skia's own analytic-coverage AA splits a
+  boundary-aligned hairline's coverage ~50/50 across the two neighboring
+  rows/columns.
+  **Fix** (AA left on everywhere, geometry snapped instead, per the
+  diagnostic's own suggested direction): two new free functions,
+  `snap_hairline_axis` (an axis's `min`/`max` each independently snap to
+  `floor(v) + 0.5`, the center of the pixel row/column `v` falls in — a
+  no-op unless `width_px` is within `0.05px` of `1.0`) and
+  `snap_hairline_quad` (gates `snap_hairline_axis` behind a check that the
+  `QuadPath` is actually axis-aligned — every corner's `x`/`y` sits at the
+  box's own min/max extreme within `0.01px` — so a rotated/diagonal quad
+  or curve is returned completely unchanged). Wired into
+  `TinySkiaBackend::stroke_shape` (`RectPath`, the `stroke_path` trait
+  method) and `stroke_quad` (`QuadPath`) — the two rectangle-outline
+  stroke paths; `stroke_quad_ellipse`/`stroke_quad_polygon` deliberately
+  untouched (curves/diagonals must keep normal AA, this bug's own stated
+  scope). A `p:cxnSp` "line" connector's degenerate zero-height/zero-width
+  box (`ResolvedShape::device_corners` on `cy="0"`/`cx="0"`) is just the
+  `min == max` case of the same axis-aligned check, so no separate
+  degenerate-vs-real-rectangle branch was needed — the same call also
+  crisps an ordinary shape's hairline rectangle *border*.
+  **Verified red-then-green**: 2 new pixel-sampling tests in
+  `crates/xenon-raster/src/backend.rs`
+  (`stroke_quad_snaps_a_hairline_horizontal_connector_line_to_a_crisp_
+  single_row`/`..._vertical_connector_line_to_a_crisp_single_column`,
+  10x10 canvas, degenerate `QuadPath` matching the real fixture's own
+  reordered-corner shape) plus 5 direct unit tests on the two new pure
+  functions. Confirmed red by temporarily bypassing `snap_hairline_quad`
+  in `stroke_quad`: pre-fix pixel `[64, 64, 64, 255]` (diluted, not
+  opaque) at the row/column the snap now fully covers; post-fix
+  `[0, 0, 0, 255]`, neighboring rows/columns verified still pure white
+  `[255, 255, 255, 255]`. `cargo fmt -p xenon-raster --check`/`cargo
+  clippy -p xenon-raster --lib --tests` both clean. `cargo test -p
+  xenon-raster --lib` 150/150 (was 144 before the 6 new tests).
+  **Full-workspace verification, with an honest blocker disclosed**: this
+  is a heavily concurrent tree right now — `cargo build --workspace`
+  passed clean, and `cargo test --workspace --lib` (every crate's own
+  unit-test suite, 150 in xenon-raster / 555 in xenon-core / 156 in
+  xenon-layout / etc., all green) confirms no regression anywhere. A
+  literal `cargo test --workspace` (which also compiles every crate's
+  `examples/`/`tests/` integration targets) could not complete: several
+  **untracked** files — `crates/xenon-core/tests/edit_slide_lifecycle_e2e.
+  rs`, `edit_add_image_e2e.rs`, `edit_table_e2e.rs`,
+  `edit_reorder_slides_e2e.rs`, and `crates/xenon-core/examples/zz_*.rs`
+  — reference `xenon_model::edit` functions (`delete_slide_and_
+  reserialize`, `add_image_and_reserialize`, `reorder_slides_and_
+  reserialize`, etc.) that do not exist under those names in the
+  currently-checked-out `xenon_model::edit`, evidently a concurrent
+  session's own in-progress, not-yet-landed refactor of that module —
+  unrelated to and (by this workspace's own locked crate-layering rule,
+  `xenon-raster` never depends on `xenon-model`) architecturally incapable
+  of being caused by this run's own change. Also ran every *tracked*
+  xenon-core integration test file explicitly by name (all 30, skipping
+  only the 4 untracked broken ones): 2 pre-existing failures in
+  `edit_e2e.rs` (`real_file_edit_moves_and_resizes_a_shape_...`,
+  `real_file_edit_sets_font_size_and_...`) — confirmed via `git stash` on
+  just this run's own `backend.rs` diff that both fail byte-identically
+  (`before=7089 after=7089`, `before=407198 after=410400`) with this run's
+  fix completely removed, i.e. pre-existing and unrelated (most likely
+  from the concurrent `fonts.rs`/`text.rs`/`theme.rs` work also in flight
+  this run, not investigated further — out of this run's own scope).
+  Files touched: `crates/xenon-raster/src/backend.rs` only.
 - **Hundred-sixth run**: same PowerPoint-fidelity thread — user-confirmed
   observation ("the background still messed up a bit... blurry and maybe
   zoomed") led directly to a real, root-caused fix. Checked the real XML

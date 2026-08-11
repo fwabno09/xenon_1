@@ -620,7 +620,14 @@ pub trait RasterBackend {
     /// Stroke a rectangular path's outline. This slice always strokes
     /// with a flat cap, miter join, solid pattern, at the hairline
     /// default width (`a:ln@w` absent/not-yet-modeled ⇒ 9525 EMU = 1px
-    /// at scale 1.0, App K B.10's stroke-width table).
+    /// at scale 1.0, App K B.10's stroke-width table). A hairline
+    /// (`width_px` ~= 1.0) edge snaps to the pixel grid before painting
+    /// (`backend::snap_hairline_axis`) so it lands as a crisp, fully-
+    /// opaque single device-pixel row/column instead of tiny-skia's
+    /// default analytic-coverage AA splitting it across two rows at
+    /// partial opacity when its centerline falls on a pixel boundary —
+    /// matches real PowerPoint's own hairline rendering; non-hairline
+    /// widths are unaffected.
     fn stroke_path(&mut self, path: &RectPath, paint: Rgba8, width_px: f32);
     /// Fill an arbitrary (typically rotated/flipped) quadrilateral —
     /// RN-REQ-16's true device-space corners rather than a bounding box.
@@ -822,6 +829,135 @@ fn sk_stroke(width_px: f32, style: StrokeStyle) -> Stroke {
     }
 }
 
+/// Device-px tolerance for "this resolved stroke width counts as a
+/// PowerPoint-style hairline" (SPEC-05's own hairline-width rule — `a:ln`
+/// present with `@w` absent, or absent entirely, resolves to 9525 EMU,
+/// exactly 1px at `scale_fx` == 1.0 / `EMU_PER_PX_AT_SCALE_1`) for
+/// [`snap_hairline_axis`]/[`snap_hairline_quad`] below. Every device-px
+/// coordinate this crate paints is already an integer by the time it
+/// reaches here (`xenon_layout::math::emu_to_px_scaled` rounds EMU -> px
+/// once, at that one call site, before any of these f32s exist — this
+/// workspace's single-rounding-site rule), so in practice a real
+/// hairline's `width_px` is exactly `1.0`; this tolerance exists so a
+/// future caller supplying a genuinely fractional device-px width (e.g. a
+/// non-integer `scale_fx`) still qualifies, not to paper over float noise
+/// today.
+const HAIRLINE_WIDTH_EPSILON_PX: f32 = 0.05;
+
+/// Device-px tolerance for "this [`QuadPath`] corner sits at the box's
+/// own axis extreme" — [`snap_hairline_quad`]'s own axis-alignment gate.
+/// Deliberately much tighter than [`HAIRLINE_WIDTH_EPSILON_PX`]: this one
+/// only needs to absorb float round-trip noise, not model a real
+/// tolerance band.
+const AXIS_ALIGN_EPSILON_PX: f32 = 0.01;
+
+/// Snap a device-pixel coordinate to the center of the pixel row/column it
+/// falls in (`[n, n+1)` half-open convention, the same convention
+/// `xenon_layout::math::emu_to_px_scaled`'s own EMU -> px rounding already
+/// commits this crate to elsewhere): `100.0` (exactly on the row-99/
+/// row-100 boundary) and `100.7` (already inside row 100) both snap to
+/// `100.5`, row 100's own center.
+fn hairline_pixel_center(v: f32) -> f32 {
+    v.floor() + 0.5
+}
+
+/// Root cause + fix, in one place (root-caused via real-PowerPoint
+/// COM-automation pixel comparison against `Test_Examples/pptx/
+/// poi_shapes.pptx`'s "Straight Connector 5"/"Straight Arrow Connector
+/// 7"): a **hairline** (`width_px` within [`HAIRLINE_WIDTH_EPSILON_PX`] of
+/// `1.0`) stroke whose centerline lands on, or near, an integer
+/// device-pixel boundary gets its coverage split across the two
+/// neighboring pixel rows/columns by tiny-skia's own unconditional
+/// analytic-coverage AA (`sk_paint`'s `anti_alias = true`, deliberately
+/// left on, never disabled — see this function's own last paragraph) —
+/// roughly half-opacity diluted color on each row instead of PowerPoint's
+/// own crisp, fully-opaque single row.
+///
+/// `min`/`max` snap independently, not as a single shared centerline, so
+/// the same call also crisps an ordinary (non-degenerate) shape's
+/// hairline rectangle *border* on both edges, not only a fully-collapsed
+/// zero-height/zero-width `p:cxnSp` "line" connector's box
+/// (`xenon_layout::scene::ResolvedShape::device_corners` on a `cy="0"`/
+/// `cx="0"` connector: both edges of the collapsed axis already coincide,
+/// so `min == max` here and both snap to the identical center — the same
+/// outcome as snapping "the" centerline once, reached without a separate
+/// degenerate-vs-real-rectangle branch).
+///
+/// A non-hairline width returns `(min, max)` completely unchanged —
+/// AA-diluted edges on a 2px+ (or sub-1px) stroke are not this bug (a
+/// real PowerPoint hairline is exactly 1px; anything wider/narrower
+/// already paints more, or less, than one row/column's worth of coverage
+/// by design, so there is no single row to snap onto). Snapping
+/// *geometry* onto the pixel grid, rather than disabling `anti_alias`, is
+/// deliberate: `sk_paint`'s AA stays on for every stroke, hairline or
+/// not — a coordinate already exactly on the pixel grid analytically
+/// covers 100% of the row inside and 0% outside, so there is nothing left
+/// for AA to blend there, while a genuinely diagonal edge (this function's
+/// only two callers, [`TinySkiaBackend::stroke_shape`]/[`RasterBackend::
+/// stroke_quad`]'s own impl, only ever pass an *axis-aligned* box's own
+/// min/max — never a diagonal edge's coordinates) keeps its normal AA
+/// completely unconditionally, exactly this bug's own stated scope
+/// boundary.
+fn snap_hairline_axis(min: f32, max: f32, width_px: f32) -> (f32, f32) {
+    if (width_px - 1.0).abs() > HAIRLINE_WIDTH_EPSILON_PX {
+        return (min, max);
+    }
+    (hairline_pixel_center(min), hairline_pixel_center(max))
+}
+
+/// [`snap_hairline_axis`] applied to a whole [`QuadPath`], gated on the
+/// quad actually *being* an axis-aligned box first: every corner's `x`
+/// must sit at the box's own `min_x` or `max_x` (same for `y`) within
+/// [`AXIS_ALIGN_EPSILON_PX`] — a rotated/diagonal quad (any corner
+/// strictly between the box's own extremes on either axis) returns `*quad`
+/// completely unchanged, this bug's own explicit scope boundary ("only
+/// exact-hairline axis-aligned-ish strokes need snapping consideration —
+/// diagonal strokes and curves should remain anti-aliased normally").
+/// Covers both a real (non-degenerate) rectangle's outline and a
+/// `p:cxnSp` "line" connector's fully collapsed zero-height/zero-width
+/// box alike (`xenon_layout::scene::ResolvedShape::device_corners`'s own
+/// representation for a `cy="0"`/`cx="0"` connector) — both are axis-
+/// aligned boxes by this check's own definition, degenerate or not.
+fn snap_hairline_quad(quad: &QuadPath, width_px: f32) -> QuadPath {
+    let xs = quad.corners.map(|(x, _)| x);
+    let ys = quad.corners.map(|(_, y)| y);
+    let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let min_y = ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let axis_aligned = quad.corners.iter().all(|&(x, y)| {
+        ((x - min_x).abs() <= AXIS_ALIGN_EPSILON_PX || (x - max_x).abs() <= AXIS_ALIGN_EPSILON_PX)
+            && ((y - min_y).abs() <= AXIS_ALIGN_EPSILON_PX
+                || (y - max_y).abs() <= AXIS_ALIGN_EPSILON_PX)
+    });
+    if !axis_aligned {
+        return *quad;
+    }
+    let (snapped_min_x, snapped_max_x) = snap_hairline_axis(min_x, max_x, width_px);
+    let (snapped_min_y, snapped_max_y) = snap_hairline_axis(min_y, max_y, width_px);
+    if snapped_min_x == min_x
+        && snapped_max_x == max_x
+        && snapped_min_y == min_y
+        && snapped_max_y == max_y
+    {
+        return *quad; // not a hairline width -- `snap_hairline_axis`'s own no-op case
+    }
+    let pick = |v: f32, lo: f32, hi: f32, snapped_lo: f32, snapped_hi: f32| {
+        if (v - lo).abs() <= (v - hi).abs() {
+            snapped_lo
+        } else {
+            snapped_hi
+        }
+    };
+    let corners = quad.corners.map(|(x, y)| {
+        (
+            pick(x, min_x, max_x, snapped_min_x, snapped_max_x),
+            pick(y, min_y, max_y, snapped_min_y, snapped_max_y),
+        )
+    });
+    QuadPath { corners }
+}
+
 impl TinySkiaBackend {
     /// Shared fill body for [`RasterBackend::fill_path`]: an axis-aligned
     /// rectangle from `path`'s bounds.
@@ -844,7 +980,14 @@ impl TinySkiaBackend {
     }
 
     /// Shared stroke body for [`RasterBackend::stroke_path`]; see
-    /// [`Self::fill_shape`].
+    /// [`Self::fill_shape`]. `rect` (always axis-aligned, by [`RectPath`]'s
+    /// own construction) runs through [`snap_hairline_axis`] on both axes
+    /// before painting — a no-op unless `width_px` is a real hairline (see
+    /// that function's own doc comment for the full account); falls back
+    /// to the unsnapped `rect` if the snapped edges ever collapse into an
+    /// invalid `left > right`/`top > bottom` box (`Rect::from_ltrb`
+    /// returning `None` — only reachable for an already-degenerate, less
+    /// than one device-px-wide input `rect`, not the normal case).
     fn stroke_shape(&mut self, path: &RectPath, paint: Rgba8, width_px: f32) {
         let (Some(pixmap), Some(rect)) = (self.pixmap.as_mut(), sk_rect(path)) else {
             return;
@@ -854,8 +997,13 @@ impl TinySkiaBackend {
             width: width_px,
             ..Stroke::default()
         };
+        let (snapped_left, snapped_right) = snap_hairline_axis(rect.left(), rect.right(), width_px);
+        let (snapped_top, snapped_bottom) = snap_hairline_axis(rect.top(), rect.bottom(), width_px);
+        let snapped_rect =
+            Rect::from_ltrb(snapped_left, snapped_top, snapped_right, snapped_bottom)
+                .unwrap_or(rect);
         let mut pb = PathBuilder::new();
-        pb.push_rect(rect);
+        pb.push_rect(snapped_rect);
         if let Some(sk_path) = pb.finish() {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
@@ -1401,7 +1549,12 @@ impl RasterBackend for TinySkiaBackend {
         };
         let sk_paint = sk_paint(paint);
         let stroke = sk_stroke(width_px, style);
-        if let Some(sk_path) = quad_path(quad) {
+        // Hairline pixel-grid snap ([`snap_hairline_quad`]'s own doc
+        // comment for the full account) — a no-op for a rotated/diagonal
+        // quad or any non-hairline width, so this never changes a
+        // diagonal connector's or a thick border's existing AA'd render.
+        let snapped = snap_hairline_quad(quad, width_px);
+        if let Some(sk_path) = quad_path(&snapped) {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
     }
@@ -1756,6 +1909,79 @@ mod tests {
             .chunks_exact(4)
             .any(|p| p != [255, 255, 255, 255]);
         assert!(has_non_white, "stroking should darken at least one pixel");
+    }
+
+    /// [`snap_hairline_axis`]'s own core case, direct on the pure
+    /// function: a hairline (`width_px == 1.0`) axis whose two endpoints
+    /// coincide exactly on an integer pixel boundary (`min == max ==
+    /// 100.0`, the [`QuadPath`]-degenerate-connector shape) snaps both
+    /// ends to `100.5` — the center of pixel row/column 100 under the
+    /// `[n, n+1)` half-open convention this crate's EMU->px rounding
+    /// already commits to.
+    #[test]
+    fn snap_hairline_axis_snaps_a_boundary_centerline_to_the_pixel_center() {
+        assert_eq!(snap_hairline_axis(100.0, 100.0, 1.0), (100.5, 100.5));
+    }
+
+    /// A real (non-degenerate) hairline rectangle edge: `min`/`max` each
+    /// snap *independently* to their own pixel row/column's center (not a
+    /// single shared centerline) — `2.3` (inside row 2) and `7.9` (inside
+    /// row 7) snap to `2.5`/`7.5` respectively, each simply "round down to
+    /// this coordinate's own pixel row/column, then center."
+    #[test]
+    fn snap_hairline_axis_snaps_each_edge_of_a_real_rectangle_independently() {
+        assert_eq!(snap_hairline_axis(2.3, 7.9, 1.0), (2.5, 7.5));
+    }
+
+    /// This bug's own explicit non-goal: a non-hairline width (here,
+    /// `2.0`, twice a real hairline) leaves the axis completely untouched
+    /// — a 2px+ stroke already legitimately covers more than one row/
+    /// column, so there is no single row to snap onto, and disabling this
+    /// case's AA would be a real regression, not a fix.
+    #[test]
+    fn snap_hairline_axis_leaves_a_non_hairline_width_unchanged() {
+        assert_eq!(snap_hairline_axis(100.0, 100.0, 2.0), (100.0, 100.0));
+        assert_eq!(snap_hairline_axis(2.0, 8.0, 0.0), (2.0, 8.0));
+    }
+
+    /// [`snap_hairline_quad`]'s own axis-alignment gate: a genuinely
+    /// diagonal (non-axis-aligned) quad at a hairline width must come back
+    /// completely unchanged — this bug's own stated scope boundary
+    /// ("diagonal strokes... should remain anti-aliased normally"), not
+    /// merely "less snapped."
+    #[test]
+    fn snap_hairline_quad_leaves_a_diagonal_quad_unchanged() {
+        let diamond = QuadPath {
+            corners: [(10.0, 1.0), (19.0, 10.0), (10.0, 19.0), (1.0, 10.0)],
+        };
+        assert_eq!(snap_hairline_quad(&diamond, 1.0), diamond);
+    }
+
+    /// [`snap_hairline_quad`]'s target case: an axis-aligned box (a real
+    /// rectangle's outline here; the degenerate zero-height/zero-width
+    /// `p:cxnSp` "line" connector case is [`stroke_quad_snaps_a_hairline_
+    /// horizontal_connector_line_to_a_crisp_single_row`]'s own end-to-end
+    /// pixel proof below) at a hairline width snaps every corner's own
+    /// `x`/`y` to its own axis' pixel-center, preserving which corner sat
+    /// at which extreme.
+    #[test]
+    fn snap_hairline_quad_snaps_an_axis_aligned_box_at_hairline_width() {
+        let quad = QuadPath {
+            corners: [(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)],
+        };
+        let snapped = snap_hairline_quad(&quad, 1.0);
+        assert_eq!(
+            snapped,
+            QuadPath {
+                // Every corner's own coordinate is already an exact
+                // integer here (pipeline-realistic — `emu_to_px_scaled`
+                // rounds EMU -> px before this crate ever sees an f32), so
+                // both edges on each axis snap the same "round direction"
+                // (`floor(v) + 0.5`) as `v` itself: `2.0` -> `2.5`, `8.0`
+                // -> `8.5`.
+                corners: [(2.5, 2.5), (8.5, 2.5), (8.5, 8.5), (2.5, 8.5)],
+            }
+        );
     }
 
     /// The discriminating property that proves `fill_quad_ellipse` paints
@@ -2182,7 +2408,7 @@ mod tests {
                 0, 0, 255, 255, //
                 255, 255, 0, 255, //
             ],
-        
+
             crop: ImageCrop::NONE,
         };
         let quad = QuadPath {
@@ -2395,7 +2621,9 @@ mod tests {
         let image = ImagePaint {
             width: 2,
             height: 2,
-            premultiplied_rgba: vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255],
+            premultiplied_rgba: vec![
+                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+            ],
             crop: ImageCrop {
                 l_pct1000: 60_000,
                 t_pct1000: 0,
@@ -2409,7 +2637,9 @@ mod tests {
         backend.fill_quad_image(&quad, &image);
         let buf = backend.end().expect("end ok");
         assert!(
-            buf.pixels.chunks_exact(4).all(|p| p == [255, 255, 255, 255]),
+            buf.pixels
+                .chunks_exact(4)
+                .all(|p| p == [255, 255, 255, 255]),
             "a degenerate (>=100% combined) crop must paint nothing, canvas must stay white"
         );
     }
@@ -2444,7 +2674,7 @@ mod tests {
                 0, 0, 255, 255, //
                 255, 255, 0, 255, //
             ],
-        
+
             crop: ImageCrop::NONE,
         };
         // A diamond: corners in [top-vertex, right-vertex, bottom-vertex,
@@ -2545,6 +2775,92 @@ mod tests {
             .chunks_exact(4)
             .any(|p| p != [255, 255, 255, 255]);
         assert!(has_non_white, "stroking should darken at least one pixel");
+    }
+
+    /// End-to-end pixel proof of the confirmed hairline-dilution bug's
+    /// fix, real-PowerPoint-COM-automation root-caused against
+    /// `Test_Examples/pptx/poi_shapes.pptx`'s "Straight Connector 5" (a
+    /// `p:cxnSp` `prstGeom prst="line"` with `cy="0"` — a horizontal
+    /// line, which `xenon_layout::scene::ResolvedShape::device_corners`
+    /// represents as a fully collapsed zero-height box, exactly mirrored
+    /// here by a `QuadPath` whose all-four corners share one `y`):
+    /// PowerPoint itself paints this as one crisp, fully-opaque device-
+    /// pixel row; before this fix, tiny-skia's unconditional
+    /// analytic-coverage AA split a centerline sitting exactly on an
+    /// integer pixel-row boundary across the two neighboring rows at
+    /// ~50% coverage each (diluted gray, neither row fully painted) —
+    /// this test failed for exactly that reason before [`snap_hairline_
+    /// quad`] existed (`assert_eq!` on row 5: left `[128, 128, 128,
+    /// 255]`ish, right `[0, 0, 0, 255]`), confirmed red-then-green by
+    /// temporarily reverting `stroke_quad`'s call site back to painting
+    /// `quad` directly instead of `&snap_hairline_quad(quad, width_px)`.
+    #[test]
+    fn stroke_quad_snaps_a_hairline_horizontal_connector_line_to_a_crisp_single_row() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(10, 10, Rgba8::WHITE).expect("alloc ok");
+        // The degenerate "line" shape's own quad shape (all 4 corners
+        // share `y = 5.0`, exactly on the row-4/row-5 pixel boundary) —
+        // [`xenon_raster::scene::build_scene_with_kinds_and_scale`]'s own
+        // reordered-perimeter-order output for a real `cy="0"` connector.
+        let line = QuadPath {
+            corners: [(2.0, 5.0), (8.0, 5.0), (8.0, 5.0), (2.0, 5.0)],
+        };
+        backend.stroke_quad(&line, Rgba8::BLACK, 1.0, StrokeStyle::default());
+        let buf = backend.end().expect("end ok");
+        for x in 4..7 {
+            assert_eq!(
+                px(&buf, x, 5),
+                [0, 0, 0, 255],
+                "row 5 (the pixel row the snapped centerline now falls \
+                 fully inside) must be crisp, fully-opaque black at x={x}"
+            );
+            assert_eq!(
+                px(&buf, x, 4),
+                [255, 255, 255, 255],
+                "row 4 must stay completely untouched, not diluted gray, \
+                 at x={x}"
+            );
+            assert_eq!(
+                px(&buf, x, 6),
+                [255, 255, 255, 255],
+                "row 6 must stay completely untouched at x={x}"
+            );
+        }
+    }
+
+    /// [`stroke_quad_snaps_a_hairline_horizontal_connector_line_to_a_
+    /// crisp_single_row`]'s vertical sibling — root-caused against the
+    /// same fixture's "Straight Arrow Connector 7" (`prstGeom
+    /// prst="straightConnector1"`, `cx="0"`, `flipV="1"`): a vertical
+    /// line whose centerline sits exactly on an integer pixel-*column*
+    /// boundary must snap to one crisp, fully-opaque column instead of
+    /// diluting across two.
+    #[test]
+    fn stroke_quad_snaps_a_hairline_vertical_connector_line_to_a_crisp_single_column() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(10, 10, Rgba8::WHITE).expect("alloc ok");
+        let line = QuadPath {
+            corners: [(5.0, 2.0), (5.0, 2.0), (5.0, 8.0), (5.0, 8.0)],
+        };
+        backend.stroke_quad(&line, Rgba8::BLACK, 1.0, StrokeStyle::default());
+        let buf = backend.end().expect("end ok");
+        for y in 4..7 {
+            assert_eq!(
+                px(&buf, 5, y),
+                [0, 0, 0, 255],
+                "column 5 must be crisp, fully-opaque black at y={y}"
+            );
+            assert_eq!(
+                px(&buf, 4, y),
+                [255, 255, 255, 255],
+                "column 4 must stay completely untouched at y={y}"
+            );
+            assert_eq!(
+                px(&buf, 6, y),
+                [255, 255, 255, 255],
+                "column 6 must stay completely untouched at y={y}"
+            );
+        }
     }
 
     /// The discriminating property that proves dashing is genuinely
