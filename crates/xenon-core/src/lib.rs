@@ -56,6 +56,7 @@ pub mod pdf;
 pub mod presentation;
 pub mod render;
 pub mod shape_kind;
+pub mod table;
 pub mod text;
 pub mod theme;
 /// SPEC-06's first production `verify()` entry point: see the module's
