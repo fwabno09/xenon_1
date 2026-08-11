@@ -84,7 +84,7 @@
   landing is the likely trigger, not this run's own work. Not fixed
   here: out of scope (text-run wrapping logic, a different subsystem),
   and not this thread's own regression.
-  Commit `<fill in after commit>`.
+  Commit `34f0394`.
 - **Hundred-third run**: same PowerPoint-fidelity thread, a different
   angle — dispatched 5 parallel read-only diagnostic agents (real
   PowerPoint PNG export + Xenon render + per-pixel diff, no code edits)
