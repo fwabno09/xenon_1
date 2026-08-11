@@ -146,11 +146,28 @@ pub(crate) fn json_string(s: &str) -> String {
     out
 }
 
-/// API-REQ-27's structured error record: `error_version, code, message,
-/// stage, details`. The JSON is built once at construction (`record()`
-/// returns the already-built string — the Rust surface listing's own
-/// `record(&self) -> &str` signature, never re-serialized per call, so
-/// every binding that reads it back sees the exact same bytes every time).
+/// API-REQ-27's structured error record: `error_version, code, name,
+/// stage, message, details`. The JSON is built once at construction
+/// (`record()` returns the already-built string — the Rust surface
+/// listing's own `record(&self) -> &str` signature, never re-serialized
+/// per call, so every binding that reads it back sees the exact same
+/// bytes every time).
+///
+/// The `name` field (added per `docs/Gaps.md` §10's "spec07/Appendix D"
+/// finding) carries the same symbol [`XnCode::name`] returns and the
+/// CLI's `Display` impl already prints on stderr (CLI-REQ-2) — one
+/// source of truth for the symbol, never re-derived or independently
+/// spelled here. Appendix D's own "Per-code error-record examples
+/// (v1.9)" section (`appendix/appD.tex:30-97`) gives one concrete JSON
+/// record per catalog code, and every single one includes `"name"`
+/// right after `"code"` (e.g. `{"error_version":"0.1","code":1,
+/// "name":"E_INVALID_ARG","stage":"api.validate","message":"...",
+/// "details":{...}}`) — this builder now matches that worked-example
+/// field order exactly, not just the field *set*, so an FFI/WASM/hosted
+/// caller reading only the structured record (via `take_last_error`)
+/// gets the symbolic name in the same payload as the numeric code,
+/// without needing its own independently-maintained copy of the
+/// code-to-name table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XnError {
     code: XnCode,
@@ -184,11 +201,12 @@ impl XnError {
         let stage = stage.into();
         let message = message.into();
         let record = format!(
-            "{{\"error_version\":{},\"code\":{},\"message\":{},\"stage\":{},\"details\":{}}}",
+            "{{\"error_version\":{},\"code\":{},\"name\":{},\"stage\":{},\"message\":{},\"details\":{}}}",
             json_string(ERROR_SCHEMA_VERSION),
             code.as_i32(),
-            json_string(&message),
+            json_string(code.name()),
             json_string(&stage),
+            json_string(&message),
             details_json,
         );
         XnError {
@@ -359,19 +377,75 @@ mod tests {
         }
     }
 
-    /// `record()`'s exact JSON shape and field ORDER (API-REQ-27:
-    /// `error_version, code, message, stage, details`) — an exact string
-    /// match, not a substring/`.contains` check, so field order and
-    /// surrounding punctuation are both pinned.
+    /// `record()`'s exact JSON shape and field ORDER (API-REQ-27 plus the
+    /// `docs/Gaps.md` §10 "spec07/Appendix D" fix: `error_version, code,
+    /// name, stage, message, details` — six fields, matching Appendix
+    /// D's own worked JSON examples, `appendix/appD.tex:30-97`, field for
+    /// field) — an exact string match, not a substring/`.contains` check,
+    /// so field order and surrounding punctuation are both pinned.
     #[test]
     fn record_has_the_exact_api_req_27_field_order_and_shape() {
         let e = XnError::new(XnCode::Range, "render_png", "slide index out of range");
         assert_eq!(
             e.record(),
-            r#"{"error_version":"0.1","code":6,"message":"slide index out of range","stage":"render_png","details":{}}"#
+            r#"{"error_version":"0.1","code":6,"name":"E_RANGE","stage":"render_png","message":"slide index out of range","details":{}}"#
         );
         assert_eq!(e.code(), 6);
         assert_eq!(e.name(), "E_RANGE");
+    }
+
+    /// The `name` field inside `record()` must carry the exact same
+    /// symbol string the CLI's `Display` impl prints on stderr
+    /// (Appendix D: "The CLI prints the symbolic name on stderr
+    /// (CLI-REQ-2)") — checked across three different catalog codes
+    /// against hardcoded spec-text literals (not just cross-checked
+    /// against `XnError::name()`/`Display` themselves, which would let a
+    /// wrong-but-*consistent* symbol slip through both sides), so this
+    /// pins `record()`'s `name` field to the actual Appendix D symbol for
+    /// each code, not just "record() agrees with Display" in the
+    /// abstract. `XnError`'s own `Display` impl (`{name} ({stage}):
+    /// {message}`, above) is the only `Display` this catalog symbol ever
+    /// reaches a terminal through today — `xenon-cli`'s own error paths
+    /// print `XnError`/its wrapped rich errors via that same `Display`
+    /// (`xenon-wasm` does not reference `XnError` at all yet, an honest
+    /// state this run confirmed by inspection, not silently assumed) — so
+    /// checking `to_string()`'s leading symbol here is checking the exact
+    /// bytes the CLI's stderr line starts with.
+    #[test]
+    fn record_name_field_matches_the_cli_display_symbol_for_multiple_codes() {
+        let cases: &[(XnError, &str)] = &[
+            (
+                XnError::new(XnCode::InvalidArg, "api.validate", "bad arg"),
+                "E_INVALID_ARG",
+            ),
+            (
+                XnError::new(XnCode::NotOpc, "open.container", "not opc"),
+                "E_NOT_OPC",
+            ),
+            (
+                XnError::new(XnCode::Internal, "raster.tile", "contained panic"),
+                "E_INTERNAL",
+            ),
+        ];
+        for (e, expected_name) in cases {
+            // `XnCode::name()`/`XnError::name()` return the literal.
+            assert_eq!(e.name(), *expected_name);
+            // The CLI's `Display` line leads with that same literal.
+            let cli_display = e.to_string();
+            assert!(
+                cli_display.starts_with(expected_name),
+                "CLI Display {cli_display:?} must lead with {expected_name:?}"
+            );
+            // `record()`'s JSON `name` field carries that same literal,
+            // in the exact `"name":"<literal>"` shape Appendix D's worked
+            // examples use.
+            let expected_field = format!(r#""name":"{expected_name}""#);
+            assert!(
+                e.record().contains(&expected_field),
+                "record() must contain {expected_field:?} for {expected_name}; got {}",
+                e.record()
+            );
+        }
     }
 
     /// Escaping: a message containing a quote, a backslash, and a
@@ -386,7 +460,7 @@ mod tests {
         );
         assert_eq!(
             e.record(),
-            r#"{"error_version":"0.1","code":99,"message":"bad \"quote\", back\\slash, and\nnewline","stage":"open","details":{}}"#
+            r#"{"error_version":"0.1","code":99,"name":"E_INTERNAL","stage":"open","message":"bad \"quote\", back\\slash, and\nnewline","details":{}}"#
         );
     }
 
