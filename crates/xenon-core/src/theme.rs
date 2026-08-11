@@ -663,7 +663,21 @@ fn color_transform_ops(text: &str, tag_start: usize, tag_end: usize) -> Vec<Colo
 /// child-walks) â€” unlike shape-side `p:spPr`/`p:style` reads, which only
 /// ever have the raw `UnknownBag` byte span available, never a parsed
 /// tree, hence [`color_transform_ops`]'s text-scanning approach there.
-fn color_transform_ops_from_children(tree: &RawTree, color_node: usize) -> Vec<ColorTransformOp> {
+///
+/// `pub(crate)`, not private: `xenon_core::text::resolve_run_color_full`
+/// reuses this exact function for a **third** already-parsed-tree case --
+/// a run's own direct `a:rPr/a:solidFill` transform chain, read via the
+/// lifted [`xenon_model::tree::ColorSpec`]'s own `at.node` provenance
+/// (the *only* place those transform-op children still live: unlike
+/// `p:spPr`, whose fill choices are all untyped and so keep their full raw
+/// byte span in `SpPr::unknown`, `RunProps` types `a:solidFill` into
+/// `ColorSpec`, so there is no raw span left in `RunProps::unknown` to
+/// rescan the [`color_transform_ops`] way -- see that function's own
+/// caller in `text.rs` for the full rationale).
+pub(crate) fn color_transform_ops_from_children(
+    tree: &RawTree,
+    color_node: usize,
+) -> Vec<ColorTransformOp> {
     let RawKind::Element { children, .. } = &tree.node(color_node).kind else {
         return Vec::new();
     };
@@ -758,6 +772,80 @@ pub fn shape_style_fill_ref(shape_bag: &UnknownBag) -> Option<StyleFillRef> {
     let fill_ref_text = &text[fill_ref_start..fill_ref_end];
     let fill = color_ref_in(fill_ref_text)?;
     Some(StyleFillRef { idx, fill })
+}
+
+/// A shape's `p:style/a:fontRef`: the font-collection slot it names
+/// (`@idx`, ECMA `ST_FontCollectionIndex` -- `"major"`/`"minor"`/`"none"`,
+/// **not** the numeric `ST_StyleMatrixColumnIndex` [`StyleFillRef::idx`]/
+/// [`StyleLineRef::idx`] carry) plus the color reference (base + transform
+/// chain) declared as its own child. Kept as a raw string, never parsed
+/// into an enum or consulted for color resolution at all -- unlike
+/// `a:fillRef`/`a:lnRef`, whose numeric idx selects a `a:fmtScheme` style-
+/// list entry that must be composed with the ref's own color
+/// ([`resolve_shape_fill_full`]'s own doc comment), `a:fontRef` has no
+/// matching style-list to index into; its own child color IS the complete
+/// answer, subject only to its own transform chain
+/// ([`resolve_shape_font_ref_color`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleFontRef {
+    /// `a:fontRef@idx`, verbatim, unconsulted (see this type's own doc
+    /// comment for why).
+    pub idx: String,
+    /// The color `a:fontRef`'s own child declares.
+    pub color: FillRef,
+}
+
+/// [`shape_style_fill_ref`]'s structural sibling for the text-style
+/// category: scan a shape's *own* [`UnknownBag`] for `p:style/a:fontRef`
+/// and extract its idx + color reference. This is the run-color style-
+/// matrix tier a bare, colorless run (no `a:rPr/a:solidFill` at all, or an
+/// `a:rPr` with no `@sz`-sibling color child) falls back to before this
+/// engine's own hardcoded terminal default â€” see `xenon_core::text::
+/// resolve_run_color_full`'s own doc comment for the full three-tier
+/// precedence and the real `poi_pptx2svg.pptx` slide1 "POI" run this
+/// closes (`p:style/a:fontRef` names `<a:schemeClr val="lt1"/>`, real
+/// PowerPoint's own white "POI" text; this engine previously always fell
+/// straight to opaque black for a colorless run, never consulting the
+/// shape's own style-ref at all).
+#[must_use]
+pub fn shape_style_font_ref(shape_bag: &UnknownBag) -> Option<StyleFontRef> {
+    let style_bytes = shape_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"style".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(style_bytes).ok()?;
+    let font_ref_start = find_tag_start(text, "fontRef")?;
+    let idx = extract_own_attr(text, font_ref_start, "idx")?;
+    let font_ref_end = find_tag_close(text, font_ref_start, "fontRef")?;
+    let font_ref_text = &text[font_ref_start..font_ref_end];
+    let color = color_ref_in(font_ref_text)?;
+    Some(StyleFontRef { idx, color })
+}
+
+/// Fully resolve a shape's `p:style/a:fontRef` color: base color
+/// resolution ([`resolve_fill_color_ref`]) followed by the fontRef's own
+/// LR-A2 transform chain ([`apply_color_transforms`]) -- **no further
+/// style-list indirection** (unlike [`resolve_shape_fill_full`]/
+/// [`resolve_shape_line_color_full`], which compose their ref's own ops
+/// with a second `a:fmtScheme` list-entry's own ops): see
+/// [`StyleFontRef`]'s own doc comment for exactly why `a:fontRef` has no
+/// such list to consult in the first place. `None` when the shape has no
+/// `p:style` at all, no `a:fontRef` child, an unsupported color kind
+/// (`a:hslClr`/`a:scrgbClr`, same narrow-first-slice gap [`color_ref_in`]
+/// already has), or an unresolvable scheme name.
+#[must_use]
+pub fn resolve_shape_font_ref_color(
+    shape_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let style_ref = shape_style_font_ref(shape_bag)?;
+    let rgb = resolve_fill_color_ref(&style_ref.color.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &style_ref.color.transforms,
+    ))
 }
 
 /// `a:fmtScheme/a:fillStyleLst`'s `idx`-th entry (1-based, ECMA's
