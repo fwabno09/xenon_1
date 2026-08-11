@@ -17,11 +17,13 @@ use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
 use xenon_model::tree::AlignKind;
 use xenon_opc::container::OpcLimits;
-use xenon_raster::backend::{GlyphRunPaint, GradientStop, LinearGradient, Rgba8, StrokeStyle};
+use xenon_raster::backend::{
+    GlyphRunPaint, GradientStop, LineEndArrows, LinearGradient, Rgba8, StrokeStyle,
+};
 use xenon_raster::render::{
-    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders,
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_line_ends,
     render_scene_png_with_fills_kinds_and_strokes,
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders,
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_line_ends,
 };
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
@@ -41,7 +43,8 @@ use crate::text::{
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
     resolve_slide_fills_with_chain, resolve_slide_gradient_fills_with_chain,
-    resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
+    resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
+    resolve_slide_strokes_with_chain,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -423,6 +426,16 @@ pub struct SlideSceneWithFills {
     /// partial, same posture as `strokes` (not `widths`): a shape absent
     /// here keeps the raster layer's own default (butt cap, miter join).
     pub styles: Vec<(ObjectId, StrokeStyle)>,
+    /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
+    /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
+    /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
+    /// ends`] -- direct properties only, `p:cxnSp`-scoped, v1's
+    /// `triangle`/`arrow` end-type subset; that function's own doc
+    /// comment has the full disclosed scope). Genuinely partial, same
+    /// posture as `styles`: a shape absent here paints no arrowhead
+    /// decoration at all (real PowerPoint's own "no `a:headEnd`/
+    /// `a:tailEnd` at all = no decoration" default).
+    pub line_ends: Vec<(ObjectId, LineEndArrows)>,
     /// The resolved slide background color
     /// ([`crate::theme::resolve_slide_background`], SPEC-04's own chain:
     /// slide `p:bg` -> layout `p:bg` -> master `p:bg` -> default white).
@@ -672,6 +685,10 @@ pub fn resolve_slide_scene_with_theme(
     // Direct properties only (no theme/style-ref involved), so this
     // needs no `.unwrap_or_default()` gate the way `widths` does.
     let styles = resolve_slide_stroke_styles(&lifted.tree);
+    // Same "direct properties only, no style-matrix indirection" posture
+    // as `styles` immediately above -- `a:headEnd`/`a:tailEnd` have no
+    // `p:style`-level fallback in ECMA-376 at all.
+    let line_ends = resolve_slide_stroke_arrow_ends(&lifted.tree);
 
     // Background resolution is total (always resolves to *something*,
     // defaulting to white) so it does not need the fills/strokes/widths
@@ -778,6 +795,7 @@ pub fn resolve_slide_scene_with_theme(
         strokes,
         widths,
         styles,
+        line_ends,
         background,
         gradients,
         unpaintable,
@@ -838,7 +856,7 @@ pub fn render_slide_png_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_line_ends(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
@@ -852,6 +870,7 @@ pub fn render_slide_png_with_theme(
         CARLITO_REGULAR,
         &inputs.images,
         &inputs.ole_objects,
+        &inputs.line_ends,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -885,7 +904,7 @@ pub fn render_slide_jpeg_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
-    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_line_ends(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
@@ -899,6 +918,7 @@ pub fn render_slide_jpeg_with_theme(
         CARLITO_REGULAR,
         &inputs.images,
         &inputs.ole_objects,
+        &inputs.line_ends,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -921,6 +941,7 @@ struct SlideRenderInputs {
     strokes: Vec<(ObjectId, Rgba8)>,
     widths: Vec<(ObjectId, i64)>,
     styles: Vec<(ObjectId, StrokeStyle)>,
+    line_ends: Vec<(ObjectId, LineEndArrows)>,
     background: Rgba8,
     gradients: Vec<(ObjectId, LinearGradient)>,
     glyph_runs: Vec<(ObjectId, GlyphRunPaint)>,
@@ -945,6 +966,7 @@ fn resolve_slide_render_inputs(
         strokes,
         widths,
         styles,
+        line_ends,
         background,
         gradients,
         unpaintable,
@@ -1002,6 +1024,7 @@ fn resolve_slide_render_inputs(
         strokes,
         widths,
         styles,
+        line_ends,
         background: resolved_color_to_rgba8(background),
         gradients,
         glyph_runs,

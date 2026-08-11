@@ -598,6 +598,7 @@ mod tests {
             }),
             image_rel: None,
             image_link: None,
+            src_rect: xenon_model::tree::SrcRect::default(),
             sp_pr: sp_xfrm.map(|xfrm| SpPr {
                 xfrm: Some(xfrm),
                 unknown_attrs: vec![],

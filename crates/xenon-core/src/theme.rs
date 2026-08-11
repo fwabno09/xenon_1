@@ -194,7 +194,7 @@ use xenon_layout::color::{
 use xenon_layout::math::EMU_PER_PX_AT_SCALE_1;
 use xenon_model::package::Package;
 use xenon_model::tree::{ShapeNode, ShapeTree};
-use xenon_raster::backend::{DashPattern, LineCap, LineJoin, StrokeStyle};
+use xenon_raster::backend::{DashPattern, LineCap, LineEndArrows, LineJoin, StrokeStyle};
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
@@ -1307,6 +1307,54 @@ fn shape_ln_dash_in(text: &str) -> DashPattern {
     }
 }
 
+/// Scan a shape's own `p:spPr` [`UnknownBag`] for its `a:ln` child and
+/// extract whether its `a:headEnd`/`a:tailEnd` children ([`LineEndArrows`],
+/// ECMA-376 §20.1.8.32/.33 `CT_LineEndProperties`) author a paintable
+/// arrowhead -- the exact "find `a:ln`'s own text span, scan it for a
+/// child tag" shape [`shape_ln_dash_in`] already established one call up,
+/// applied to a different child pair. `None` when there is no `a:ln`
+/// entry at all -- same "no line, no line-end properties either"
+/// convention every other `a:ln`-scoped reader in this module already
+/// has; an `a:ln` with neither `a:headEnd` nor `a:tailEnd` (or with one/
+/// both present but resolving to something other than `type="triangle"`/
+/// `"arrow"`) still resolves to `Some(LineEndArrows::default())` (both
+/// `false`), distinct from "no `a:ln` at all" the same way [`shape_ln_
+/// style`]'s own `Some(StrokeStyle::default())` case is.
+#[must_use]
+pub fn shape_ln_end_arrows(sp_pr_bag: &UnknownBag) -> Option<LineEndArrows> {
+    let ln_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(ln_bytes).ok()?;
+    Some(LineEndArrows {
+        head: shape_ln_end_is_paintable_arrow(text, "headEnd"),
+        tail: shape_ln_end_is_paintable_arrow(text, "tailEnd"),
+    })
+}
+
+/// `a:ln`'s own raw text span (`text`, the same span [`shape_ln_end_
+/// arrows`] already has in hand) -> whether the named end tag (`tag` =
+/// `"headEnd"`/`"tailEnd"`) is present and its own `@type` is one of this
+/// engine's v1-supported arrowhead types -- `"triangle"` (ECMA-376's own
+/// schema enum value) or `"arrow"` (a common non-schema alias real
+/// authoring tools emit for the identical filled-triangle appearance;
+/// the fixture this feature was built against, `python-pptx_test_
+/// slides.pptx`, authors exactly `<a:tailEnd type="arrow"/>`). `false`
+/// for an absent tag, an absent `@type`, or any other `@type` value
+/// (`"stealth"`/`"diamond"`/`"oval"`/`"none"`) -- [`LineEndArrows`]'s own
+/// doc comment has the full disclosed v1 scope.
+fn shape_ln_end_is_paintable_arrow(text: &str, tag: &str) -> bool {
+    let Some(tag_start) = find_tag_start(text, tag) else {
+        return false;
+    };
+    matches!(
+        extract_own_attr(text, tag_start, "type").as_deref(),
+        Some("triangle") | Some("arrow")
+    )
+}
+
 /// Scan a shape's *own* [`UnknownBag`] (`p:style`'s bytes, same source as
 /// [`shape_style_fill_ref`]) for `p:style/a:lnRef` and extract its index
 /// + color reference.
@@ -1690,6 +1738,61 @@ fn collect_stroke_styles(
             }
             ShapeNode::Group(g) => collect_stroke_styles(&g.children, out),
             ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+/// Every connector's (id, resolved [`LineEndArrows`]) pair in `tree`
+/// whose own `a:ln` resolves one ([`shape_ln_end_arrows`], direct
+/// properties only -- `a:headEnd`/`a:tailEnd` have no `p:style`-level
+/// style-matrix indirection in ECMA-376 at all, unlike color/width/dash,
+/// so there is no style-ref fallback category to add later the way
+/// there is for those). Genuinely partial, same "absent means paint
+/// nothing extra" posture [`resolve_slide_stroke_styles`] already has.
+///
+/// **Scoped to `ShapeNode::Connector` (`p:cxnSp`) only** -- deliberately
+/// narrower than [`collect_stroke_styles`]'s own `Shape(s) | Connector(s)`
+/// combined arm (and it does not descend into `ShapeNode::Picture`
+/// either, unlike every stroke-color/-width/-style category above).
+/// `a:headEnd`/`a:tailEnd` are technically legal on any `a:ln`
+/// (`CT_LineProperties`, ECMA-376 §20.1.2.2.24), not just a connector's,
+/// but this feature's whole premise -- "paint an arrowhead at the line's
+/// own resolved endpoint" -- only makes geometric sense for the one-
+/// dimensional line a `straightConnector1`-style preset draws; a plain
+/// `p:sp`'s stroked quad has no single "endpoint" for a triangle to sit
+/// at (`xenon_raster::render::paint_scene`'s own `PathKind::Rect` arm
+/// only ever looks up `line_ends` for painting an arrowhead, but keeping
+/// the *resolution* scoped here too, not just the paint site, keeps this
+/// predicate's own contract narrow and honest: "connector arrowheads",
+/// not "line-end decorations on anything"). A `p:sp` with an authored-
+/// but-vanishingly-rare arrow end is a disclosed, out-of-scope gap this
+/// round, not a silent omission.
+#[must_use]
+pub fn resolve_slide_stroke_arrow_ends(
+    tree: &ShapeTree,
+) -> Vec<(xenon_model::object_id::ObjectId, LineEndArrows)> {
+    let mut out = Vec::new();
+    collect_stroke_arrow_ends(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_stroke_arrow_ends(
+    nodes: &[ShapeNode],
+    out: &mut Vec<(xenon_model::object_id::ObjectId, LineEndArrows)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Connector(s) => {
+                if let Some(sp_pr) = &s.sp_pr {
+                    if let Some(ends) = shape_ln_end_arrows(&sp_pr.unknown) {
+                        if ends.head || ends.tail {
+                            out.push((s.id, ends));
+                        }
+                    }
+                }
+            }
+            ShapeNode::Shape(_) | ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+            ShapeNode::Group(g) => collect_stroke_arrow_ends(&g.children, out),
         }
     }
 }
@@ -4949,6 +5052,67 @@ mod tests {
         );
     }
 
+    // ---- a:ln/a:headEnd, a:tailEnd (connector arrowhead end types) -----
+
+    /// The real fixture this feature was built against
+    /// (`Test_Examples/pptx/python-pptx_test_slides.pptx` slide 1's
+    /// "Straight Arrow Connector 14"): only `a:tailEnd type="arrow"`,
+    /// no `a:headEnd` at all.
+    #[test]
+    fn shape_ln_end_arrows_reads_a_tail_only_arrow() {
+        let bag = bag_with(br#"<a:ln><a:tailEnd type="arrow"/></a:ln>"#);
+        assert_eq!(
+            shape_ln_end_arrows(&bag),
+            Some(LineEndArrows {
+                head: false,
+                tail: true,
+            })
+        );
+    }
+
+    /// `type="triangle"` (ECMA-376's own schema enum spelling) is
+    /// recognized identically to the `"arrow"` alias, on both ends at
+    /// once.
+    #[test]
+    fn shape_ln_end_arrows_reads_triangle_on_both_ends() {
+        let bag =
+            bag_with(br#"<a:ln><a:headEnd type="triangle"/><a:tailEnd type="triangle"/></a:ln>"#);
+        assert_eq!(
+            shape_ln_end_arrows(&bag),
+            Some(LineEndArrows {
+                head: true,
+                tail: true,
+            })
+        );
+    }
+
+    /// v1's disclosed scope: `stealth`/`diamond`/`oval`/`none` end types
+    /// all resolve to `false` -- not implemented, not silently painted as
+    /// a triangle anyway.
+    #[test]
+    fn shape_ln_end_arrows_unsupported_types_resolve_to_false() {
+        for ty in ["stealth", "diamond", "oval", "none"] {
+            let xml = format!(r#"<a:ln><a:headEnd type="{ty}"/><a:tailEnd type="{ty}"/></a:ln>"#);
+            let bag = bag_with(xml.as_bytes());
+            assert_eq!(
+                shape_ln_end_arrows(&bag),
+                Some(LineEndArrows::default()),
+                "type={ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn shape_ln_end_arrows_some_default_for_a_bare_ln_with_no_end_children() {
+        let bag = bag_with(br#"<a:ln w="9525"/>"#);
+        assert_eq!(shape_ln_end_arrows(&bag), Some(LineEndArrows::default()));
+    }
+
+    #[test]
+    fn shape_ln_end_arrows_none_for_absent_ln() {
+        assert_eq!(shape_ln_end_arrows(&UnknownBag::new()), None);
+    }
+
     // ---- p:style/a:lnRef (style-matrix line-color resolution) ----------
 
     #[test]
@@ -5427,6 +5591,7 @@ mod tests {
             ph: None,
             image_rel: None,
             image_link: None,
+            src_rect: xenon_model::tree::SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -5644,6 +5809,7 @@ mod tests {
             ph: None,
             image_rel: None,
             image_link: None,
+            src_rect: xenon_model::tree::SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -5669,6 +5835,133 @@ mod tests {
                 }
             )],
             "a picture's own direct a:ln/a:prstDash resolves through to the styles table, not just its cap/join: {styles:?}"
+        );
+    }
+
+    // ---- a:ln/a:headEnd, a:tailEnd (connector arrowhead resolution) ----
+
+    /// [`resolve_slide_stroke_arrow_ends`]'s own disclosed narrower scope
+    /// (unlike every stroke color/width/style category above): a
+    /// `ShapeNode::Connector` with a real arrow end resolves, but a
+    /// plain `ShapeNode::Shape` authoring the byte-identical `a:ln/
+    /// a:tailEnd type="arrow"` XML does not -- and a connector with no
+    /// `a:ln` at all, or one whose `a:headEnd`/`a:tailEnd` resolve to
+    /// neither end being a supported arrow type, is simply absent, same
+    /// "genuinely partial" posture every other category in this module
+    /// already has.
+    #[test]
+    fn resolve_slide_stroke_arrow_ends_resolves_only_connectors_with_a_real_arrow() {
+        let arrow_xml = br#"<a:ln><a:tailEnd type="arrow"/></a:ln>"#;
+        let connector_with_arrow = ShapeNode::Connector(Shape {
+            id: ObjectId::from_key("cxn#arrow"),
+            cnvpr_id: 1,
+            name: String::from("Straight Arrow Connector 14"),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(arrow_xml),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let plain_shape_same_xml = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("s#not-a-connector"),
+            cnvpr_id: 2,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(arrow_xml),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let connector_no_arrow = ShapeNode::Connector(Shape {
+            id: ObjectId::from_key("cxn#none"),
+            cnvpr_id: 3,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(br#"<a:ln w="9525"/>"#),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let tree = tree_of_shapes(vec![
+            connector_with_arrow,
+            plain_shape_same_xml,
+            connector_no_arrow,
+        ]);
+
+        let arrow_ends = resolve_slide_stroke_arrow_ends(&tree);
+        assert_eq!(
+            arrow_ends,
+            vec![(
+                ObjectId::from_key("cxn#arrow"),
+                LineEndArrows {
+                    head: false,
+                    tail: true,
+                }
+            )],
+            "only the connector with a real, supported arrow end appears: {arrow_ends:?}"
+        );
+    }
+
+    /// Same recursion shape [`collect_stroke_styles`] already proves for
+    /// the style category: a connector nested inside a `p:grpSp` still
+    /// resolves.
+    #[test]
+    fn resolve_slide_stroke_arrow_ends_descends_into_groups() {
+        let nested = ShapeNode::Connector(Shape {
+            id: ObjectId::from_key("cxn#nested"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(br#"<a:ln><a:headEnd type="triangle"/></a:ln>"#),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let group = ShapeNode::Group(GroupShape {
+            id: ObjectId::from_key("g#1"),
+            cnvpr_id: 2,
+            name: String::new(),
+            grp_sp_pr: None,
+            children: vec![nested],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let tree = tree_of_shapes(vec![group]);
+
+        assert_eq!(
+            resolve_slide_stroke_arrow_ends(&tree),
+            vec![(
+                ObjectId::from_key("cxn#nested"),
+                LineEndArrows {
+                    head: true,
+                    tail: false,
+                }
+            )]
         );
     }
 
@@ -6106,6 +6399,7 @@ mod tests {
             }),
             image_rel: None,
             image_link: None,
+            src_rect: xenon_model::tree::SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],

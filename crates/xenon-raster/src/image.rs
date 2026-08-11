@@ -90,6 +90,12 @@ pub fn decode_png(png_bytes: &[u8]) -> Option<ImagePaint> {
         width,
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
+        // `decode_png`/`decode_jpeg` decode raw pixel bytes only -- they
+        // have no access to any `a:srcRect` crop (a model-layer, per-
+        // shape XML fact, not a property of the bytes themselves), so
+        // this is deliberately uncropped; a caller that has resolved a
+        // real crop is expected to overwrite this field afterward.
+        crop: crate::backend::ImageCrop::NONE,
     })
 }
 
@@ -182,6 +188,12 @@ pub fn decode_jpeg(jpeg_bytes: &[u8]) -> Option<ImagePaint> {
         width,
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
+        // `decode_png`/`decode_jpeg` decode raw pixel bytes only -- they
+        // have no access to any `a:srcRect` crop (a model-layer, per-
+        // shape XML fact, not a property of the bytes themselves), so
+        // this is deliberately uncropped; a caller that has resolved a
+        // real crop is expected to overwrite this field afterward.
+        crop: crate::backend::ImageCrop::NONE,
     })
 }
 

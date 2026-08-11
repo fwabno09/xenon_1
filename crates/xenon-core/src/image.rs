@@ -220,6 +220,7 @@ mod tests {
             ph: None,
             image_rel: image_rel.map(str::to_string),
             image_link: None,
+            src_rect: xenon_model::tree::SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
