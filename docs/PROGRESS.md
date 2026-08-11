@@ -4,6 +4,45 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-third run**: same PowerPoint-fidelity thread, a different
+  angle — dispatched 5 parallel read-only diagnostic agents (real
+  PowerPoint PNG export + Xenon render + per-pixel diff, no code edits)
+  across random `Test_Examples/pptx` fixtures at the user's own explicit
+  request, to find gaps beyond the one deck this thread had been
+  measuring against. Findings: `lo_sd_cshapes.pptx` (29% diff — ~180
+  `prstGeom` presets all fall back to rect, the already-known, licence-
+  blocked `presetShapeDefinitions.xml` gap, plus a missing logo image
+  and title/footer text); `lo_sd_altdescription.pptx` (12% diff, 98.5%
+  IoU — pure image-resample antialiasing, not a bug); `lo_sd_
+  tdf134210.pptx` (0% ink overlap — a real gap, fixed this run, see
+  below); `lo_sd_bnc862510_5.pptx` (21% diff — a `dgm:` SmartArt
+  diagram, out of scope: needs a full constraint-layout engine, and a
+  placeholder hatch wouldn't reduce pixel diff against real content
+  anyway); `python-pptx_test_slides.pptx` (8.7% diff, 49% IoU — table
+  not rendered at all, one image fill missing, `roundRect` falls back to
+  `rect`, text color/bold wrong, connector arrowheads missing — logged,
+  not fixed this run).
+  **Fixed**: `a:blipFill` on a plain `p:sp` (not `p:pic`) — the "photo
+  cropped to a shape" pattern (`prstGeom="ellipse"` + `a:blipFill`, a
+  circular avatar). `xenon_core::theme`'s own module doc comment already
+  named this "deliberately out of scope, still"; only the fill/gradient-
+  suppression half was wired (`shape_has_any_direct_fill` already listed
+  `blipFill`), not the "go paint the image" half.
+  `theme::shape_blip_fill_rid` + `image::resolve_shape_blip_fill_bytes`
+  resolve it; `xenon_raster::backend::fill_quad_ellipse_image` (new —
+  `fill_quad_ellipse_gradient`'s clip path + `fill_quad_image`'s
+  sampling) closes a *second*, already-documented gap in the same
+  commit: `fill_quad_image`'s own doc comment already admitted images
+  painted as the full rectangular quad even for `PathKind::Ellipse`,
+  never clipped. Verified against the real fixture: mean pixel diff
+  0.88 -> 0.30, ink-mask IoU 0% -> 62% (residual is `a:srcRect` crop-
+  framing, not yet read, a disclosed scope limit matching `p:pic`'s own
+  existing one). Commits `6ee3679` (feature) and `b0d5193` (a small,
+  mostly-not-authored-here `Picture::src_rect` wiring completion caught
+  along the way — another concurrent session's own finished `SrcRect`
+  struct was one call site short of compiling; disclosed in that
+  commit's own message, not claimed as this run's work). Full `cargo
+  test --workspace` green throughout.
 - **Hundred-second run**: continuation of the same PowerPoint-fidelity
   thread — `a:pPr/a:spcBef`/`a:spcAft` (paragraph-to-paragraph vertical
   gaps) implemented (`resolve_slide_paragraph_spacing`/`spacing_to_emu`
