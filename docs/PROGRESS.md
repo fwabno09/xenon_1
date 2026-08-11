@@ -4,6 +4,76 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-seventh run**: regression-test gap closure, not a fidelity fix
+  — `shape_line_top_offset_emu`'s own `return 0; // TEMP isolation probe`
+  (a debugging aid, left in by mistake while diagnosing the hundred-second
+  run's own paragraph-spacing change) had already been silently removed by
+  an unrelated concurrent commit (`5463a5c`, the same placeholder-"test"-
+  message commit the hundred-fourth run's own entry already discloses)
+  before this run started — confirmed via `git log -S "TEMP isolation
+  probe"` (introduced `2b08b6d`, gone by `5463a5c`) and direct inspection
+  of current `master`. What was still missing, and what this run actually
+  adds: no test anywhere pinned this function's real, non-zero winAscent-
+  based return value, so the same regression shape would go undetected
+  again (`cargo test --workspace` stayed green through the whole window
+  the bug was live). Added
+  `shape_line_top_offset_emu_uses_the_real_win_ascent_calculation_not_zero`
+  (text.rs), three golden cases (zero insets/100% spacing/18pt; a title-
+  like 85%-spacing/24pt/non-zero-inset case; the `font_bytes: None`
+  REL-REQ-5 degrade path, the one case 0 is actually correct) — golden
+  values captured by running the real, fixed calculation once against the
+  real bundled Carlito bytes, not hand-derived. Red-then-green sabotage-
+  verified directly: reinstating the exact `return 0;` line makes the new
+  test fail (`assertion left != right failed`, `0 != 0`); removing it
+  again passes. The same sabotage also re-rendered
+  `Test_Examples/pptx/poi_pptx2svg.pptx` slide1 with and without the bug
+  (`render_slide` example) — the two renders differ in 61,748 of 691,200
+  pixels, the title's own ink-top row shifting 6px, confirming the
+  calculation has a real, live effect on production rendering, not just
+  on the function in isolation.
+  **Also unblocked an unrelated, pre-existing build break** hit while
+  getting to a compilable state at all: the hundred-sixth run's own
+  `a:tile` background-repeat work landed `render.rs`'s own caller already
+  expecting `resolve_slide_background_image` to return `(bytes,
+  Option<BgTileInfo>)`, but `image.rs`'s own definition (and its one test)
+  still returned bare `Vec<u8>` — a mid-flight signature split from
+  concurrent work, not this thread's own feature. Wired
+  `crate::theme::bg_blip_fill_tile` through (a small `to_bg_tile_info`
+  field-by-field convert, mirroring `to_image_crop`'s own established
+  posture) rather than duplicating the missing half. Narrow, mechanical,
+  disclosed, same posture as `8142a72`/`ad77e83`/`c55a130`.
+  **Real-PowerPoint verification, honestly scoped**: COM-exported a fresh
+  `poi_pptx2svg.pptx` slide1 PNG (960x720, PowerPoint 16.0) and compared
+  the title's own ink-top row against Xenon's own render at the same
+  scale — 29px apart, *not* the "positionally exact" result the hundred-
+  first run's own entry reported for its own (differently measured,
+  best-fit-shift-calibrated) comparison. Root-caused, not hand-waved: this
+  fixture's own title `a:bodyPr` authors `anchor="ctr"` (vertical
+  centering within the box), a separate, already-disclosed gap (hundred-
+  first run's own entry: "`a:bodyPr@anchor` still unread") that
+  `shape_line_top_offset_emu` was never scoped to close — its own doc
+  comment covers only the first line's own baseline distance from the box
+  top, not box-level anchor. The winAscent correction this run confirmed
+  live actually *widens* the raw pixel gap for this specific fixture
+  (moves ink 6px further from where real PowerPoint's anchor-centered text
+  lands), purely because the larger anchor gap dominates and the two
+  don't compose additively — disclosed rather than omitted, so a future
+  `anchor="ctr"` fix isn't surprised by these numbers.
+  **Known pre-existing failures, confirmed unrelated**: `cargo test
+  --workspace` (with this run's fix applied) has 2 failures in
+  `edit_e2e.rs` (`real_file_edit_moves_and_resizes_a_shape_and_resolves_
+  and_renders_the_change`, `real_file_edit_sets_font_size_and_resolves_
+  and_renders_the_change`) — both about this same fixture's own text-ink
+  pixel counts after resize/font-size edits, both root-traceable to the
+  very recent `a:lnSpc`/bullets paragraph-spacing work (`5463a5c`, same
+  commit as above), neither touched by this run's own changes (verified:
+  the `image.rs` change is scoped to background-tile resolution only; the
+  new test is additive-only, inside `#[cfg(test)]`). Not fixed here, out
+  of this thread's own scope, disclosed rather than silently left broken.
+  Done in an isolated worktree/branch (`fix/line-top-offset-regression-
+  test`, off `master` at `e62dfab`), not on `master` or any other
+  session's active branch. Full `cargo test --workspace`: the 2 known
+  pre-existing failures above, everything else green.
 - **Hundred-sixth run**: same PowerPoint-fidelity thread — user-confirmed
   observation ("the background still messed up a bit... blurry and maybe
   zoomed") led directly to a real, root-caused fix. Checked the real XML
