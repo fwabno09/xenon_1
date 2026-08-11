@@ -502,12 +502,14 @@ fn host_font_index() -> &'static [HostFaceEntry] {
             // a duplicate (family, bold, italic) key -- is identical across
             // runs on the same machine, rather than depending on the
             // filesystem's own enumeration order.
-            let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            let mut paths: Vec<std::path::PathBuf> =
+                entries.flatten().map(|e| e.path()).collect();
             paths.sort();
             for path in paths {
-                let is_font = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                    e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf")
-                });
+                let is_font = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"));
                 if !is_font {
                     continue;
                 }

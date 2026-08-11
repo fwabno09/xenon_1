@@ -4049,8 +4049,8 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                                 align,
                                 shape_width_emu,
                                 idx == last_idx,
-                                insets,
-                            );
+                            insets,
+                        );
                             let line_index = next_line_index;
                             for (id, mut paint) in line_entries {
                                 paint.line_index = line_index;
@@ -4070,7 +4070,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                             align,
                             shape_width_emu,
                             true,
-                            insets,
+                        insets,
                         );
                         for (id, paint) in line_entries {
                             let mut paint = paint;
@@ -4105,8 +4105,8 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                                 align,
                                 shape_width_emu,
                                 idx == last_idx,
-                                insets,
-                            );
+                            insets,
+                        );
                             let (id, mut paint) = single.remove(0);
                             paint.line_index = next_line_index;
                             next_line_index += 1;
@@ -4120,7 +4120,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                             align,
                             shape_width_emu,
                             true,
-                            insets,
+                        insets,
                         );
                         let (id, mut paint) = single.remove(0);
                         paint.line_index = next_line_index;
@@ -5062,8 +5062,8 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                                 align,
                                 shape_width_emu,
                                 idx == last_idx,
-                                insets,
-                            );
+                            insets,
+                        );
                             let line_index = next_line_index;
                             for (id, mut paint) in line_entries {
                                 paint.line_index = line_index;
@@ -5083,7 +5083,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                             align,
                             shape_width_emu,
                             true,
-                            insets,
+                        insets,
                         );
                         for (id, paint) in line_entries {
                             let mut paint = paint;
@@ -5118,8 +5118,8 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                                 align,
                                 shape_width_emu,
                                 idx == last_idx,
-                                insets,
-                            );
+                            insets,
+                        );
                             let (id, mut paint) = single.remove(0);
                             paint.line_index = next_line_index;
                             next_line_index += 1;
@@ -5133,7 +5133,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                             align,
                             shape_width_emu,
                             true,
-                            insets,
+                        insets,
                         );
                         let (id, mut paint) = single.remove(0);
                         paint.line_index = next_line_index;
