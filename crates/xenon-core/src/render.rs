@@ -926,6 +926,7 @@ pub fn render_slide_png_with_theme(
         &inputs.images,
         &inputs.ole_objects,
         inputs.background_image.as_deref(),
+        None,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -974,6 +975,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.images,
         &inputs.ole_objects,
         inputs.background_image.as_deref(),
+        None,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
