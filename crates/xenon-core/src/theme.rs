@@ -1757,6 +1757,385 @@ fn collect_stroke_widths(
     }
 }
 
+// ------------------------------------------------------- effect (outer shadow)
+// (`a:effectRef`, `a:fillRef`/`a:lnRef`'s style-matrix sibling for the
+// *effect* category -- SPEC-04 LR-A1's combined "fill/line/effect"
+// property category, LR-REQ-20's "style refs into
+// Fill/Line/EffectStyleLists". Only the `a:outerShdw` effect kind is
+// resolved -- the overwhelmingly dominant real-world entry (Office's own
+// default theme's `a:effectStyleLst` authors nothing else) -- and only
+// its `blurRad`/`dist`/`dir`/color; `sx`/`sy`/`kx`/`ky`/`algn`/
+// `rotWithShape` skew-scale parameters, and every other effect kind
+// (`a:innerShdw`/`a:glow`/`a:reflection`/...), are a disclosed scope gap,
+// left unresolved, never guessed.)
+
+/// A shape's `p:style/a:effectRef`: the style-matrix index it points at
+/// (0 = "no effect", same convention as `a:fillRef`/`a:lnRef`) plus the
+/// color reference (base + transform chain) declared as its own child
+/// (the value that substitutes for `phClr` in the theme's list entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleEffectRef {
+    /// `a:effectRef@idx`.
+    pub idx: u32,
+    /// The color `a:effectRef`'s own child declares.
+    pub color: FillRef,
+}
+
+/// Scan a shape's *own* [`UnknownBag`] (`p:sp`'s children, not
+/// `p:spPr`'s -- `p:style` is `p:spPr`'s sibling, not its child) for
+/// `p:style/a:effectRef` and extract its index + color reference --
+/// [`shape_style_fill_ref`]/[`shape_style_line_ref`]'s structural sibling
+/// for the effect category.
+#[must_use]
+pub fn shape_style_effect_ref(shape_bag: &UnknownBag) -> Option<StyleEffectRef> {
+    let style_bytes = shape_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"style".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(style_bytes).ok()?;
+    let effect_ref_start = find_tag_start(text, "effectRef")?;
+    let idx: u32 = extract_own_attr(text, effect_ref_start, "idx").and_then(|s| s.parse().ok())?;
+    let effect_ref_end = find_tag_close(text, effect_ref_start, "effectRef")?;
+    let effect_ref_text = &text[effect_ref_start..effect_ref_end];
+    let color = color_ref_in(effect_ref_text)?;
+    Some(StyleEffectRef { idx, color })
+}
+
+/// `a:fmtScheme/a:effectStyleLst`'s `idx`-th entry (1-based; `idx == 0`
+/// is always "no effect" by the style-matrix convention and is never
+/// looked up), as the arena index of its `a:effectStyle` element --
+/// [`find_ln_style_entry`]'s effect-category sibling, same 1-based
+/// element-children lookup, same local-name verification.
+fn find_effect_style_entry(theme_tree: &RawTree, idx: u32) -> Option<usize> {
+    if idx == 0 {
+        return None;
+    }
+    let list_node =
+        find_first_by_local_name(theme_tree, theme_tree.root_index(), b"effectStyleLst")?;
+    let RawKind::Element { children, .. } = &theme_tree.node(list_node).kind else {
+        return None;
+    };
+    let element_children: Vec<usize> = children
+        .iter()
+        .copied()
+        .filter(|&c| matches!(theme_tree.node(c).kind, RawKind::Element { .. }))
+        .collect();
+    let &entry = element_children.get((idx - 1) as usize)?;
+    let RawKind::Element { name, .. } = &theme_tree.node(entry).kind else {
+        return None;
+    };
+    if local_tag(name) != b"effectStyle" {
+        return None; // not even an effect-style entry (shouldn't happen in conformant XML)
+    }
+    Some(entry)
+}
+
+/// One fully resolved `a:outerShdw` drop shadow: the resolved color
+/// (base + full LR-A2 transform chain, so the authored `a:alpha` lands in
+/// [`ResolvedColor::a`]) plus the offset already decomposed into
+/// horizontal/vertical EMU components -- `dist * cos(dir)` /
+/// `dist * sin(dir)` (`@dir` is sixty-thousandths of a degree, clockwise
+/// from +x, so `dir="5400000"` = 90 degrees = straight down = `(0,
+/// +dist)`), computed here in `f64` and rounded to EMU once, keeping the
+/// trig out of the raster layer entirely -- and the blur radius, still in
+/// EMU so the render scale `k` applies at paint time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedOuterShadow {
+    /// The resolved shadow color, alpha included.
+    pub color: ResolvedColor,
+    /// Horizontal offset, EMU (`dist * cos(dir)`, rounded).
+    pub dx_emu: i64,
+    /// Vertical offset, EMU (`dist * sin(dir)`, rounded; positive =
+    /// down, slide coordinates).
+    pub dy_emu: i64,
+    /// `a:outerShdw@blurRad`, EMU (`0` when unauthored, ECMA's default).
+    pub blur_emu: i64,
+}
+
+/// `dist`/`dir` (EMU / sixty-thousandths-of-a-degree, ECMA
+/// `ST_PositiveFixedAngle`) -> `(dx, dy)` EMU offset components. The one
+/// trig site in this category (see [`ResolvedOuterShadow`]'s own doc
+/// comment for why the decomposition happens at the resolver, not the
+/// raster layer).
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn shadow_offset_emu(dist_emu: i64, dir_60000ths: i64) -> (i64, i64) {
+    let theta_rad = (dir_60000ths as f64) / 60_000.0 * std::f64::consts::PI / 180.0;
+    let dx = (dist_emu as f64) * theta_rad.cos();
+    let dy = (dist_emu as f64) * theta_rad.sin();
+    (dx.round() as i64, dy.round() as i64)
+}
+
+/// The `blurRad`/`dist`/`dir` attribute triple off an already-located
+/// `a:outerShdw` element's own [`RawAttr`] list, each defaulting to `0`
+/// when absent or unparseable (ECMA's own stated defaults for all
+/// three) -- shared by the theme-entry reader below; the direct-`p:spPr`
+/// reader ([`shape_direct_outer_shadow`]) reads the same triple off raw
+/// text via [`extract_own_attr`] instead, since a shape bag has no parsed
+/// tree (the same split [`color_transform_ops`]/
+/// [`color_transform_ops_from_children`] already embody).
+fn outer_shadow_attrs(attrs: &[RawAttr]) -> (i64, i64, i64) {
+    let attr_i64 = |name: &[u8]| -> i64 {
+        attrs
+            .iter()
+            .find(|a| a.name.as_slice() == name)
+            .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    };
+    (attr_i64(b"blurRad"), attr_i64(b"dist"), attr_i64(b"dir"))
+}
+
+/// If `a:fmtScheme/a:effectStyleLst`'s `idx`-th entry authors an
+/// `a:effectLst/a:outerShdw`, resolve it fully against `ref_color` (the
+/// shape's own `a:effectRef` child color): parse `blurRad`/`dist`/`dir`
+/// ([`outer_shadow_attrs`]), then resolve the `a:outerShdw`'s own color
+/// child -- when that child is `<a:schemeClr val="phClr">`, substitute
+/// the *entire* `ref_color` reference (base plus its own ops) and compose
+/// the entry's own transform-child ops on top, ref ops first then entry
+/// ops, the exact [`resolve_shape_line_color_full`] composition this
+/// mirrors for the effect category (see the module docs' composition
+/// note); a literal `srgbClr`/`sysClr`/`prstClr`/non-`phClr` `schemeClr`
+/// child (the real Office default theme authors literal
+/// `<a:srgbClr val="000000"><a:alpha val="35000"/></a:srgbClr>` here)
+/// resolves on its own, `ref_color` unused. `None` for `idx == 0`, an
+/// out-of-range `idx`, an entry with no `a:effectLst/a:outerShdw`
+/// (including the schema-legal empty `<a:effectLst/>` entry -- a real
+/// "no effects" declaration), or an unresolvable color.
+#[must_use]
+pub fn effect_style_slot_outer_shadow(
+    theme_tree: &RawTree,
+    idx: u32,
+    ref_color: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedOuterShadow> {
+    let entry = find_effect_style_entry(theme_tree, idx)?;
+    let effect_lst = element_child_by_local_name(theme_tree, entry, b"effectLst")?;
+    let outer_shdw = element_child_by_local_name(theme_tree, effect_lst, b"outerShdw")?;
+    let RawKind::Element {
+        attrs, children, ..
+    } = &theme_tree.node(outer_shdw).kind
+    else {
+        return None;
+    };
+    let (blur_emu, dist, dir) = outer_shadow_attrs(attrs);
+    // The a:outerShdw's own EG_ColorChoice child (required by schema;
+    // absent -> unresolvable, not defaulted).
+    let color_node = children.iter().copied().find(|&c| {
+        matches!(&theme_tree.node(c).kind, RawKind::Element { name, .. }
+            if matches!(local_tag(name), b"schemeClr" | b"srgbClr" | b"sysClr" | b"prstClr"))
+    })?;
+    let RawKind::Element {
+        name: color_name,
+        attrs: color_attrs,
+        ..
+    } = &theme_tree.node(color_node).kind
+    else {
+        return None;
+    };
+    let attr_str = |name: &[u8]| -> Option<String> {
+        color_attrs
+            .iter()
+            .find(|a| a.name.as_slice() == name)
+            .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+            .map(str::to_string)
+    };
+    let entry_ops = color_transform_ops_from_children(theme_tree, color_node);
+    let (base, ops) = match local_tag(color_name) {
+        b"schemeClr" => {
+            let val = attr_str(b"val")?;
+            if val == "phClr" {
+                // Substituting phClr means substituting the entire
+                // effectRef color reference: its base, its own ops
+                // first, then the entry's own ops on top (the module
+                // docs' composition note, same as fill/line).
+                let mut ops = ref_color.transforms.clone();
+                ops.extend(entry_ops);
+                (ref_color.base.clone(), ops)
+            } else {
+                (FillColorRef::Scheme(val), entry_ops)
+            }
+        }
+        b"srgbClr" => (
+            FillColorRef::Srgb(parse_hex_rgb(&attr_str(b"val")?)?),
+            entry_ops,
+        ),
+        b"sysClr" => (
+            FillColorRef::Srgb(parse_hex_rgb(&attr_str(b"lastClr")?)?),
+            entry_ops,
+        ),
+        b"prstClr" => (
+            FillColorRef::Srgb(preset_color_rgb(&attr_str(b"val")?)?),
+            entry_ops,
+        ),
+        _ => return None,
+    };
+    let rgb = resolve_fill_color_ref(&base, clr_map, scheme)?;
+    let color = apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops);
+    let (dx_emu, dy_emu) = shadow_offset_emu(dist, dir);
+    Some(ResolvedOuterShadow {
+        color,
+        dx_emu,
+        dy_emu,
+        blur_emu,
+    })
+}
+
+/// The *direct* element child of `node` whose local name is `local` --
+/// unlike [`find_first_by_local_name`] (arbitrary-depth descent), this
+/// deliberately looks exactly one level down: an `a:effectStyle` entry's
+/// own `a:effectLst` must not be confused with anything nested deeper.
+fn element_child_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
+    let RawKind::Element { children, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    children.iter().copied().find(|&c| {
+        matches!(&tree.node(c).kind, RawKind::Element { name, .. } if local_tag(name) == local)
+    })
+}
+
+/// Whether a shape's own `p:spPr` authors a direct `EG_EffectProperties`
+/// choice at all (`a:effectLst` or the rarely-authored `a:effectDag`) --
+/// [`shape_ln_has_any_direct_fill`]'s effect-category sibling: a direct,
+/// authored effect list (even an *empty* `<a:effectLst/>`, a real "no
+/// effects" declaration, and even an `a:effectDag` this engine resolves
+/// nothing from) fully determines the shape's own effects and must
+/// suppress the `p:style/a:effectRef` fallback entirely.
+fn sp_pr_has_direct_effect_props(sp_pr_bag: &UnknownBag) -> bool {
+    sp_pr_bag.entries().iter().any(|e| {
+        matches!(
+            element_local_name(&e.bytes),
+            Some(b"effectLst") | Some(b"effectDag")
+        )
+    })
+}
+
+/// A shape's own direct `p:spPr/a:effectLst/a:outerShdw`, fully resolved
+/// ([`color_ref_in`] on the `a:outerShdw`'s own span for the color,
+/// [`extract_own_attr`] for the `blurRad`/`dist`/`dir` triple, ECMA's
+/// `0` defaults when absent). `None` when the effect list has no
+/// `a:outerShdw` (including the explicit empty `<a:effectLst/>`) or its
+/// color doesn't resolve. A `phClr` color here does not resolve (there
+/// is no style-matrix substitution source in a direct effect list) --
+/// [`resolve_scheme_color_name`] simply finds no `"phClr"` slot, an
+/// honest unresolved, not a guess.
+fn shape_direct_outer_shadow(
+    sp_pr_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedOuterShadow> {
+    let effect_lst_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"effectLst".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(effect_lst_bytes).ok()?;
+    let shdw_start = find_tag_start(text, "outerShdw")?;
+    let shdw_end = find_tag_close(text, shdw_start, "outerShdw")?;
+    let attr_i64 = |name: &str| -> i64 {
+        extract_own_attr(text, shdw_start, name)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    };
+    let (blur_emu, dist, dir) = (attr_i64("blurRad"), attr_i64("dist"), attr_i64("dir"));
+    let FillRef { base, transforms } = color_ref_in(&text[shdw_start..shdw_end])?;
+    let rgb = resolve_fill_color_ref(&base, clr_map, scheme)?;
+    let color = apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms);
+    let (dx_emu, dy_emu) = shadow_offset_emu(dist, dir);
+    Some(ResolvedOuterShadow {
+        color,
+        dx_emu,
+        dy_emu,
+        blur_emu,
+    })
+}
+
+/// Fully resolve a shape's outer drop shadow: its own direct
+/// `p:spPr/a:effectLst` first -- **direct properties win full stop**
+/// ([`resolve_shape_line_color_full`]'s own guard, mirrored): any
+/// authored direct effect choice, including an empty `<a:effectLst/>`
+/// (a real "no effects" declaration) or an effect list with no
+/// `a:outerShdw`, fully determines the shape's own effects and never
+/// falls through to the style reference -- then `p:style/a:effectRef`
+/// through the theme's `a:effectStyleLst`
+/// ([`effect_style_slot_outer_shadow`]).
+///
+/// **Graceful degrade, the effect-category mirror of
+/// [`resolve_shape_line_color_full`]'s own**: `theme_tree` is
+/// `Option<&RawTree>` -- the direct tier needs no theme; only the
+/// style-matrix tier is gated on `theme_tree.is_some()` via the early
+/// `?`. No placeholder-chain inheritance in this first slice (unlike
+/// fill/line) -- a documented scope gap, not an oversight.
+#[must_use]
+pub fn resolve_shape_effect_shadow_full(
+    shape_bag: &UnknownBag,
+    sp_pr_bag: &UnknownBag,
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedOuterShadow> {
+    if sp_pr_has_direct_effect_props(sp_pr_bag) {
+        return shape_direct_outer_shadow(sp_pr_bag, clr_map, scheme);
+    }
+    let style_ref = shape_style_effect_ref(shape_bag)?;
+    // Graceful degrade (see this function's own doc comment): no theme
+    // means no style-matrix tier, not a fabricated shadow.
+    let theme_tree = theme_tree?;
+    effect_style_slot_outer_shadow(theme_tree, style_ref.idx, &style_ref.color, clr_map, scheme)
+}
+
+/// Every shape's (id, [`ResolvedOuterShadow`]) pair in `tree` that
+/// resolves one ([`resolve_shape_effect_shadow_full`]) -- descends into
+/// groups exactly as [`collect_strokes`] does; skips
+/// [`ShapeNode::Picture`]/[`ShapeNode::GraphicFrame`] (a picture's
+/// `p:sp`-style shadow authoring is rare and untested here, a disclosed
+/// first-slice scope; a graphic frame has no `p:spPr`/`p:style` at all).
+/// **No placeholder-chain inheritance** (unlike the fill/line
+/// categories' own `_with_chain` siblings) -- a placeholder shape with no
+/// effect of its own is simply absent, a documented v1 scope gap.
+#[must_use]
+pub fn resolve_slide_shadows(
+    tree: &ShapeTree,
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedOuterShadow)> {
+    let mut out = Vec::new();
+    collect_shadows(&tree.shapes, theme_tree, clr_map, scheme, &mut out);
+    out
+}
+
+fn collect_shadows(
+    nodes: &[ShapeNode],
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedOuterShadow)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                if let Some(sp_pr) = &s.sp_pr {
+                    if let Some(shadow) = resolve_shape_effect_shadow_full(
+                        &s.unknown,
+                        &sp_pr.unknown,
+                        theme_tree,
+                        clr_map,
+                        scheme,
+                    ) {
+                        out.push((s.id, shadow));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_shadows(&g.children, theme_tree, clr_map, scheme, out),
+            // See resolve_slide_shadows's own doc comment for the
+            // deliberate Picture/GraphicFrame exclusion.
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
 /// Every shape's (id, resolved [`StrokeStyle`]) pair in `tree` whose own
 /// `a:ln` element resolves one ([`shape_ln_style`], direct properties
 /// only -- no `p:style/a:lnRef` style-ref for this category yet, same
@@ -5384,6 +5763,242 @@ mod tests {
             (resolved.r, resolved.g, resolved.b),
             (expected.r, expected.g, expected.b),
             "the lnRef's own tint must apply before the lnStyleLst entry's own shade+satMod"
+        );
+    }
+
+    // ---- effect (a:effectRef / a:effectStyleLst / a:outerShdw) ----
+
+    /// A theme whose `a:effectStyleLst` copies the real
+    /// `Test_Examples/pptx/poi_54542_cropped_bitmap.pptx` theme1.xml's
+    /// own first two entries byte-for-byte (Office's long-standing
+    /// default effect style matrix: entry 2 is the `blurRad="40000"
+    /// dist="23000" dir="5400000"` 35%-black `a:outerShdw` the whole
+    /// slide's shapes reference), plus two hand-authored entries this
+    /// suite needs: entry 3 swaps the literal color for
+    /// `<a:schemeClr val="phClr">` with its own op (the substitution
+    /// case, with real `a:scene3d`/`a:sp3d` siblings to prove the
+    /// `a:effectLst` descent isn't confused by them); entry 4 is the
+    /// schema-legal empty `<a:effectLst/>` (a real "no effects" entry).
+    /// Kept separate from [`FMT_SCHEME_THEME`] so no existing test's own
+    /// list numbering is disturbed.
+    fn effect_style_theme_tree() -> RawTree {
+        const EFFECT_STYLE_THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:fmtScheme name="t">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:fillStyleLst>
+      <a:lnStyleLst>
+        <a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+      </a:lnStyleLst>
+      <a:effectStyleLst>
+        <a:effectStyle><a:effectLst><a:outerShdw blurRad="40000" dist="20000" dir="5400000" rotWithShape="0"><a:srgbClr val="000000"><a:alpha val="38000"/></a:srgbClr></a:outerShdw></a:effectLst></a:effectStyle>
+        <a:effectStyle><a:effectLst><a:outerShdw blurRad="40000" dist="23000" dir="5400000" rotWithShape="0"><a:srgbClr val="000000"><a:alpha val="35000"/></a:srgbClr></a:outerShdw></a:effectLst></a:effectStyle>
+        <a:effectStyle><a:effectLst><a:outerShdw blurRad="40000" dist="23000" dir="5400000" rotWithShape="0"><a:schemeClr val="phClr"><a:alpha val="40000"/></a:schemeClr></a:outerShdw></a:effectLst><a:scene3d><a:camera prst="orthographicFront"><a:rot lat="0" lon="0" rev="0"/></a:camera><a:lightRig rig="threePt" dir="t"/></a:scene3d><a:sp3d><a:bevelT w="63500" h="25400"/></a:sp3d></a:effectStyle>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+      </a:effectStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>"#;
+        RawTree::parse(EFFECT_STYLE_THEME, &XmlLimits::default()).expect("parses")
+    }
+
+    #[test]
+    fn shape_style_effect_ref_reads_idx_and_color_from_the_real_fixture_style_bytes() {
+        // The exact p:style block all six p:sp of
+        // Test_Examples/pptx/poi_54542_cropped_bitmap.pptx slide1 carry
+        // (verbatim, see render_e2e.rs's real-file test).
+        let bag = bag_with(
+            br#"<p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#,
+        );
+        let style_ref = shape_style_effect_ref(&bag).expect("effectRef found");
+        assert_eq!(style_ref.idx, 2);
+        assert_eq!(
+            style_ref.color,
+            FillRef {
+                base: FillColorRef::Scheme("accent1".to_string()),
+                transforms: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn shape_style_effect_ref_none_without_a_style_element() {
+        let bag = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(shape_style_effect_ref(&bag), None);
+    }
+
+    #[test]
+    fn effect_style_slot_outer_shadow_resolves_the_real_office_default_entry() {
+        let (scheme, map) = scheme_and_map();
+        let theme = effect_style_theme_tree();
+        // The effectRef's own accent1 child is unused for a literal
+        // srgbClr entry -- passed anyway, exactly as the fixture authors.
+        let ref_color = FillRef {
+            base: FillColorRef::Scheme("accent1".to_string()),
+            transforms: vec![],
+        };
+        let shadow = effect_style_slot_outer_shadow(&theme, 2, &ref_color, &map, &scheme)
+            .expect("entry 2 resolves");
+        assert_eq!(
+            (
+                shadow.color.r,
+                shadow.color.g,
+                shadow.color.b,
+                shadow.color.a
+            ),
+            (0, 0, 0, 89),
+            "srgbClr 000000 at alpha 35000 -> 35% of 255 = 89"
+        );
+        assert_eq!(
+            (shadow.dx_emu, shadow.dy_emu, shadow.blur_emu),
+            (0, 23_000, 40_000),
+            "dir=5400000 (90 deg, straight down) decomposes dist=23000 to (0, +23000)"
+        );
+    }
+
+    #[test]
+    fn effect_style_slot_outer_shadow_none_for_idx_zero_out_of_range_or_effectless_entry() {
+        let (scheme, map) = scheme_and_map();
+        let theme = effect_style_theme_tree();
+        let ref_color = FillRef {
+            base: FillColorRef::Scheme("accent1".to_string()),
+            transforms: vec![],
+        };
+        // idx=0 is the "no effect" marker.
+        assert_eq!(
+            effect_style_slot_outer_shadow(&theme, 0, &ref_color, &map, &scheme),
+            None
+        );
+        // Out of range.
+        assert_eq!(
+            effect_style_slot_outer_shadow(&theme, 99, &ref_color, &map, &scheme),
+            None
+        );
+        // Entry 4 is the schema-legal empty <a:effectLst/> -- a real "no
+        // effects" entry, not an error.
+        assert_eq!(
+            effect_style_slot_outer_shadow(&theme, 4, &ref_color, &map, &scheme),
+            None
+        );
+    }
+
+    #[test]
+    fn effect_style_slot_outer_shadow_substitutes_phclr_composing_ref_ops_then_entry_ops() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4, mapped identity
+        let theme = effect_style_theme_tree();
+        // Entry 3's own color child is <a:schemeClr val="phClr"><a:alpha
+        // val="40000"/></a:schemeClr> (plus real scene3d/sp3d siblings
+        // after the a:effectLst). The effectRef's own child carries a
+        // shade -- the ref's op must apply first (substituting for
+        // phClr), then the entry's own alpha on top.
+        let ref_color = FillRef {
+            base: FillColorRef::Scheme("accent1".to_string()),
+            transforms: vec![ColorTransformOp::Shade(50_000)],
+        };
+        let shadow = effect_style_slot_outer_shadow(&theme, 3, &ref_color, &map, &scheme)
+            .expect("entry 3 resolves via phClr substitution");
+        let expected = apply_color_transforms(
+            (0x44, 0x72, 0xC4),
+            &[
+                ColorTransformOp::Shade(50_000),
+                ColorTransformOp::Alpha(40_000),
+            ],
+        );
+        assert_eq!(
+            shadow.color, expected,
+            "the effectRef's own shade must apply before the entry's own alpha"
+        );
+        assert_eq!((shadow.dx_emu, shadow.dy_emu, shadow.blur_emu), (0, 23_000, 40_000));
+    }
+
+    #[test]
+    fn resolve_shape_effect_shadow_full_direct_effectlst_wins_over_the_style_ref() {
+        let (scheme, map) = scheme_and_map();
+        let theme = effect_style_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef></p:style>"#,
+        );
+        let sp_pr_bag = bag_with(
+            br#"<a:effectLst><a:outerShdw blurRad="12700" dist="10000" dir="0"><a:srgbClr val="FF0000"><a:alpha val="50000"/></a:srgbClr></a:outerShdw></a:effectLst>"#,
+        );
+        let shadow = resolve_shape_effect_shadow_full(
+            &shape_bag,
+            &sp_pr_bag,
+            Some(&theme),
+            &map,
+            &scheme,
+        )
+        .expect("the direct a:effectLst resolves");
+        assert_eq!(
+            (
+                shadow.color.r,
+                shadow.color.g,
+                shadow.color.b,
+                shadow.color.a
+            ),
+            (255, 0, 0, 128),
+            "the direct outerShdw's own red at 50% -- not the style entry's black"
+        );
+        assert_eq!(
+            (shadow.dx_emu, shadow.dy_emu, shadow.blur_emu),
+            (10_000, 0, 12_700),
+            "dir=0 decomposes dist=10000 to (+10000, 0)"
+        );
+    }
+
+    #[test]
+    fn resolve_shape_effect_shadow_full_empty_direct_effectlst_suppresses_the_style_ref() {
+        let (scheme, map) = scheme_and_map();
+        let theme = effect_style_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef></p:style>"#,
+        );
+        // An explicit, empty effect list is a real "no effects"
+        // declaration -- direct properties win full stop, the style ref
+        // must never resurrect a shadow.
+        let sp_pr_bag = bag_with(br#"<a:effectLst/>"#);
+        assert_eq!(
+            resolve_shape_effect_shadow_full(&shape_bag, &sp_pr_bag, Some(&theme), &map, &scheme),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_shape_effect_shadow_full_falls_back_to_the_style_ref_and_degrades_without_a_theme()
+    {
+        let (scheme, map) = scheme_and_map();
+        let theme = effect_style_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef></p:style>"#,
+        );
+        let empty_sp_pr = UnknownBag::new();
+        let shadow = resolve_shape_effect_shadow_full(
+            &shape_bag,
+            &empty_sp_pr,
+            Some(&theme),
+            &map,
+            &scheme,
+        )
+        .expect("no direct effects: the style ref's entry 2 resolves");
+        assert_eq!(
+            (
+                shadow.color.r,
+                shadow.color.g,
+                shadow.color.b,
+                shadow.color.a,
+                shadow.dx_emu,
+                shadow.dy_emu,
+                shadow.blur_emu
+            ),
+            (0, 0, 0, 89, 0, 23_000, 40_000)
+        );
+        // Graceful degrade: no theme tree means no style-matrix tier --
+        // None, never a panic, never a fabricated shadow.
+        assert_eq!(
+            resolve_shape_effect_shadow_full(&shape_bag, &empty_sp_pr, None, &map, &scheme),
+            None
         );
     }
 

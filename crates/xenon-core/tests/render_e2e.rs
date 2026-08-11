@@ -1368,6 +1368,109 @@ fn real_world_literal_hex_solid_fill_paints_the_exact_authored_color() {
     );
 }
 
+/// The same real found file as
+/// `real_world_literal_hex_solid_fill_paints_the_exact_authored_color`,
+/// now for the *effect* style-matrix category (SPEC-04 LR-A1's combined
+/// fill/line/effect property category): all six `p:sp` on slide1 carry
+/// the identical `<a:effectRef idx="2"><a:schemeClr val="accent1"/>
+/// </a:effectRef>`, and `ppt/theme/theme1.xml`'s `a:effectStyleLst`
+/// entry 2 (1-based, hand-verified) is `<a:outerShdw blurRad="40000"
+/// dist="23000" dir="5400000"><a:srgbClr val="000000"><a:alpha
+/// val="35000"/></a:srgbClr></a:outerShdw>` — Office's own default
+/// drop shadow: 35% black, 3.15pt blur, 1.81pt straight down. Pinned
+/// against PowerPoint's own 960x720 export of this exact slide
+/// (measured during this feature's investigation): the gray falloff
+/// below Rectangle 6's bottom edge (edge y=697.33 at col 310) spans
+/// rows 698-704 with alpha 0.318 -> 0.008, i.e. mid-ramp pixels land
+/// as neutral gray in the ~174..253 range; before this feature, every
+/// one of those pixels rendered pure background white (255).
+#[test]
+fn real_world_theme_effectref_outer_shadow_resolves_and_paints_below_the_shapes() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_54542_cropped_bitmap.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, &names[0]).expect("resolves");
+    assert_eq!(
+        with_fills.shadows.len(),
+        6,
+        "all six p:sp share the same effectRef idx=2 -> all six resolve the same shadow"
+    );
+    for (id, shadow) in &with_fills.shadows {
+        assert_eq!(
+            (
+                shadow.color.r,
+                shadow.color.g,
+                shadow.color.b,
+                shadow.color.a
+            ),
+            (0, 0, 0, 89),
+            "shape {id:?}: srgbClr 000000 at alpha 35000 -> 35% of 255 = 89"
+        );
+        assert_eq!(
+            (shadow.dx_emu, shadow.dy_emu, shadow.blur_emu),
+            (0, 23_000, 40_000),
+            "shape {id:?}: dir=5400000 (90 deg) decomposes dist=23000 to (0, +23000)"
+        );
+    }
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+    let px_at = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    // Inside the falloff band below Rectangle 6's bottom edge: a real,
+    // neutral-gray, non-background pixel (PowerPoint's own export shows
+    // gray 174..253 across rows 698-704 at this column; the ring
+    // approximation reconstructs the same profile within ~3 gray
+    // levels -- asserted loosely here, exact-alpha pinning lives in
+    // xenon-raster's own unit test).
+    let ramp = px_at(310, 700);
+    assert_eq!(ramp[3], 255, "opaque canvas");
+    assert_eq!(
+        (ramp[0], ramp[1]),
+        (ramp[1], ramp[2]),
+        "a 35%-black shadow over white is neutral gray (r==g==b): {ramp:?}"
+    );
+    assert!(
+        ramp[0] >= 165 && ramp[0] <= 240,
+        "row 700 sits mid-ramp, clearly darker than background white \
+         but far from solid: {ramp:?}"
+    );
+
+    // The falloff is bounded: dist + 2 sigma is ~5.8px, so 15px below
+    // the edge the canvas is untouched white again.
+    assert_eq!(
+        px_at(310, 712),
+        [255, 255, 255, 255],
+        "beyond dist + 2 sigma the shadow must not reach"
+    );
+
+    // dir=90 deg casts straight down: nothing may paint above
+    // Rectangle 5's own top edge (y~=43; the ring stack's upward
+    // overhang is under 1px, so 5px above the edge is pure white).
+    assert_eq!(
+        px_at(200, 38),
+        [255, 255, 255, 255],
+        "a straight-down shadow must never cast upward"
+    );
+
+    // The shadow never tints the shape's own interior: the exact fill
+    // assertion the literal-hex test above pins, re-checked here on the
+    // shadowed render path (same sample point, clear of Picture 4).
+    assert_eq!(
+        px_at(68, 90),
+        [0x33, 0x33, 0xCC, 0xFF],
+        "Rectangle 5's own fill stays the exact authored color"
+    );
+}
+
 /// The same real found file and shape as
 /// `real_world_literal_hex_solid_fill_paints_the_exact_authored_color`,
 /// rendered through the CLI-facing `render_slide_png_with_theme` at App K

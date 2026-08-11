@@ -18,12 +18,13 @@ use xenon_model::package::{Package, PackageError};
 use xenon_model::tree::{AlignKind, BulletKind, PctOrPts};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
-    BgTileInfo, GlyphRunPaint, GradientStop, ImageCrop, LinearGradient, Rgba8, StrokeStyle,
+    BgTileInfo, GlyphRunPaint, GradientStop, ImageCrop, LinearGradient, Rgba8, ShadowPaint,
+    StrokeStyle,
 };
 use xenon_raster::render::{
-    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image,
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows,
     render_scene_png_with_fills_kinds_and_strokes,
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image,
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows,
 };
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
@@ -43,7 +44,8 @@ use crate::text::{
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
     resolve_slide_fills_with_chain, resolve_slide_gradient_fills_with_chain,
-    resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
+    resolve_slide_shadows, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
+    resolve_slide_strokes_with_chain, ResolvedOuterShadow,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -615,6 +617,18 @@ pub struct SlideSceneWithFills {
     /// see [`crate::theme::BgTileInfo`]'s own doc comment for the full
     /// disclosed scope.
     pub background_tile: Option<BgTileInfo>,
+    /// `(shape id, resolved outer drop shadow)` for every shape that
+    /// resolves one ([`crate::theme::resolve_slide_shadows`]: a direct
+    /// `p:spPr/a:effectLst/a:outerShdw`, or the theme's
+    /// `a:effectStyleLst` entry the shape's `p:style/a:effectRef` points
+    /// at — SPEC-04 LR-A1's combined fill/line/*effect* property
+    /// category, the `a:fillRef`/`a:lnRef` sibling mechanism). Shapes
+    /// without a resolvable outer shadow are simply absent — never a
+    /// fabricated default, the same posture as [`Self::fills`]/
+    /// [`Self::strokes`]. See that resolver's own doc comments for the
+    /// disclosed v1 scope (outerShdw only, no placeholder-chain
+    /// inheritance, Picture/GraphicFrame excluded).
+    pub shadows: Vec<(ObjectId, ResolvedOuterShadow)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -725,6 +739,12 @@ pub fn resolve_slide_scene_with_theme(
         &clr_map,
         &scheme,
     );
+
+    // The effect category's own resolver (a:effectRef / a:outerShdw) --
+    // same graceful theme_raw degrade as fills/strokes just above: a
+    // missing theme still lets a direct p:spPr/a:effectLst shadow
+    // resolve, only the style-matrix tier needs the theme tree.
+    let shadows = resolve_slide_shadows(&lifted.tree, theme_raw, &clr_map, &scheme);
 
     let widths = (|| {
         let theme_part = package.part(theme_name.as_deref()?)?;
@@ -863,6 +883,7 @@ pub fn resolve_slide_scene_with_theme(
         paragraph_bullets,
         background_image,
         background_tile,
+        shadows,
     })
 }
 
@@ -913,7 +934,7 @@ pub fn render_slide_png_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
@@ -929,6 +950,7 @@ pub fn render_slide_png_with_theme(
         &inputs.ole_objects,
         inputs.background_image.as_deref(),
         inputs.background_tile.as_ref(),
+        &inputs.shadows,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -962,7 +984,7 @@ pub fn render_slide_jpeg_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
-    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
@@ -978,6 +1000,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.ole_objects,
         inputs.background_image.as_deref(),
         inputs.background_tile.as_ref(),
+        &inputs.shadows,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -1022,6 +1045,12 @@ struct SlideRenderInputs {
     /// unchanged — `background_image`'s own further-resolved paint-mode
     /// detail, same "whole-slide concept, no per-shape `ObjectId`" shape.
     background_tile: Option<BgTileInfo>,
+    /// [`SlideSceneWithFills::shadows`], converted to the raster
+    /// backend's own [`ShadowPaint`] (color through the same
+    /// [`resolved_color_to_rgba8`] every other color field uses; the
+    /// EMU offset/blur fields copied verbatim — they stay EMU so the
+    /// caller's own `scale_fx` applies at paint time).
+    shadows: Vec<(ObjectId, ShadowPaint)>,
 }
 
 fn resolve_slide_render_inputs(
@@ -1048,6 +1077,7 @@ fn resolve_slide_render_inputs(
         paragraph_bullets,
         background_image,
         background_tile,
+        shadows,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -1079,6 +1109,20 @@ fn resolve_slide_render_inputs(
         .into_iter()
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
+    let shadows: Vec<(ObjectId, ShadowPaint)> = shadows
+        .into_iter()
+        .map(|(id, sh)| {
+            (
+                id,
+                ShadowPaint {
+                    color: resolved_color_to_rgba8(sh.color),
+                    dx_emu: sh.dx_emu,
+                    dy_emu: sh.dy_emu,
+                    blur_emu: sh.blur_emu,
+                },
+            )
+        })
+        .collect();
     let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
         build_glyph_runs(
             text_runs,
@@ -1103,6 +1147,7 @@ fn resolve_slide_render_inputs(
         ole_objects,
         background_image,
         background_tile,
+        shadows,
     })
 }
 
