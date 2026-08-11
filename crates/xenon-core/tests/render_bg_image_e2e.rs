@@ -108,7 +108,7 @@ fn real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_real_media_p
         .expect("lifts without an internal-invariant error")
         .expect("shape-bearing part");
 
-    let resolved = resolve_slide_background_image(
+    let (resolved, _tile) = resolve_slide_background_image(
         slide_tree,
         part_name,
         None,
