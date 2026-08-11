@@ -33,7 +33,7 @@
 //! scan-count DoS vector, rather than disabling it (see [`decode_jpeg`]'s
 //! own doc comment for the full account).
 
-use crate::backend::ImagePaint;
+use crate::backend::{ImageCrop, ImagePaint};
 
 /// MEDIA-REQ-4(e)'s own stated default pixel-count budget.
 pub const MAX_DECODED_PIXELS: u64 = 100_000_000;
@@ -90,6 +90,18 @@ pub fn decode_png(png_bytes: &[u8]) -> Option<ImagePaint> {
         width,
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
+        // This function decodes raw bytes only -- it has no access to the
+        // owning shape's own `p:blipFill/a:srcRect` (a model-layer fact,
+        // ARCH-REQ-1 layering keeps this crate from ever seeing it), so
+        // it can never resolve a real crop itself. `ImageCrop::NONE` is
+        // this field's own documented default for exactly that case
+        // (`ImagePaint::crop`'s own doc comment) -- a caller that *does*
+        // have a resolved crop overwrites this field before painting;
+        // none does yet (a pre-existing, disclosed gap this fix does not
+        // close -- see this crate's own git history for the `a:srcRect`
+        // model-layer wiring landing separately from its raster-side
+        // consumer).
+        crop: ImageCrop::NONE,
     })
 }
 
@@ -182,6 +194,9 @@ pub fn decode_jpeg(jpeg_bytes: &[u8]) -> Option<ImagePaint> {
         width,
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
+        // See `decode_png`'s own identical field, just above -- same
+        // reasoning applies unchanged.
+        crop: ImageCrop::NONE,
     })
 }
 
