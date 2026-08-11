@@ -195,7 +195,9 @@ fn thumbnail_png_is_deterministic_across_calls_and_across_engine_instances() {
     let bytes = corpus_pptx("three-slides.pptx");
 
     let mut engine = open_engine(&bytes);
-    let first = engine.thumbnail_png(1, r#"{"max_edge":128}"#).expect("first");
+    let first = engine
+        .thumbnail_png(1, r#"{"max_edge":128}"#)
+        .expect("first");
     let second = engine
         .thumbnail_png(1, r#"{"max_edge":128}"#)
         .expect("second");
@@ -206,7 +208,9 @@ fn thumbnail_png_is_deterministic_across_calls_and_across_engine_instances() {
 
     // Interleave a different request between two identical ones: a cached
     // or otherwise order-dependent implementation would show up here.
-    let _other = engine.thumbnail_png(1, r#"{"max_edge":64}"#).expect("other");
+    let _other = engine
+        .thumbnail_png(1, r#"{"max_edge":64}"#)
+        .expect("other");
     let third = engine
         .thumbnail_png(1, r#"{"max_edge":128}"#)
         .expect("third");
@@ -468,7 +472,9 @@ fn a_malformed_or_mistyped_opts_json_is_e_invalid_arg() {
 fn unknown_option_fields_are_ignored() {
     let bytes = corpus_pptx("three-slides.pptx");
     let mut engine = open_engine(&bytes);
-    let plain = engine.thumbnail_png(0, r#"{"max_edge":96}"#).expect("plain");
+    let plain = engine
+        .thumbnail_png(0, r#"{"max_edge":96}"#)
+        .expect("plain");
     let with_extras = engine
         .thumbnail_png(
             0,

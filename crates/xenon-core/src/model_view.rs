@@ -437,13 +437,11 @@ pub(crate) fn extract_top_level_integer(json: &str, key: &str) -> Result<Option<
     };
     let digits = raw.strip_prefix('-').unwrap_or(&raw);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "field {key:?} must be a JSON integer, got {raw}"
-        ));
+        return Err(format!("field {key:?} must be a JSON integer, got {raw}"));
     }
-    raw.parse::<i64>().map(Some).map_err(|_| {
-        format!("field {key:?} value {raw} does not fit in a 64-bit signed integer")
-    })
+    raw.parse::<i64>()
+        .map(Some)
+        .map_err(|_| format!("field {key:?} value {raw} does not fit in a 64-bit signed integer"))
 }
 
 /// [`extract_top_level_kind`], mapped to the [`XnError`] the caller-facing
