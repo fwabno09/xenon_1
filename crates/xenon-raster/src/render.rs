@@ -13,8 +13,8 @@ use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    GlyphRunPaint, ImageCrop, LinearGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf,
-    StrokeStyle, TextDecoration, TinySkiaBackend,
+    BgTileInfo, GlyphRunPaint, ImageCrop, ImagePaint, LinearGradient, QuadPath, RasterBackend,
+    RectPath, Rgba8, RgbaBuf, StrokeStyle, TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -579,6 +579,12 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// `..._and_ole_placeholders` entry points) pass `None`, unchanged
 /// behavior; only [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image`]
 /// and its JPEG sibling below pass a real value.
+///
+/// `background_tile` (`xenon_core::theme::bg_blip_fill_tile`) is
+/// `background_image`'s own further-resolved paint-mode detail, not an
+/// independent new capability — same `None`-by-default posture, same two
+/// real callers, see [`paint_tiled_background`]'s own doc comment for the
+/// full account of the grid this builds when it is `Some`.
 #[allow(clippy::too_many_arguments)]
 fn paint_scene(
     resolved: &ResolvedScene,
@@ -595,6 +601,7 @@ fn paint_scene(
     images: &[(ObjectId, Vec<u8>, ImageCrop)],
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
+    background_tile: Option<&BgTileInfo>,
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -619,22 +626,31 @@ fn paint_scene(
     // dispatch. Undecodable bytes (neither format recognized, or a
     // decode failure) simply leave `background`'s own solid fill as the
     // base layer — never a panic, never a partially-painted canvas.
-    // `fill_quad_image`'s own full-canvas-quad affine map is exactly
-    // ECMA-376's "stretch to fill" background semantics
-    // (`a:stretch/a:fillRect`) — `xenon_core::image::
-    // resolve_slide_background_image`'s own doc comment has the full
-    // account of why this is a deliberately narrow first slice that
-    // does not distinguish `a:stretch` from `a:tile`.
+    // `background_tile` (`xenon_core::theme::bg_blip_fill_tile`'s own
+    // `a:tile` read, `None` for the ordinary `a:stretch`/absent case)
+    // switches this to a repeating grid of tiles instead of one
+    // full-canvas-quad stretch — see [`paint_tiled_background`]'s own doc
+    // comment for the full account (`tl`-alignment only, `flip` ignored,
+    // a defensive tile-count cap). `paint_tiled_background` itself falls
+    // back to `false` on any degenerate input (zero/negative tile size,
+    // too many tiles), in which case this still runs the pre-existing
+    // full-canvas stretch below — `fill_quad_image`'s own full-canvas-quad
+    // affine map is exactly ECMA-376's "stretch to fill" background
+    // semantics (`a:stretch/a:fillRect`).
     if let Some(bg_bytes) = background_image {
         if let Some(image) = crate::image::decode_png(bg_bytes)
             .or_else(|| crate::image::decode_jpeg(bg_bytes))
         {
-            #[allow(clippy::cast_precision_loss)]
-            let (w_f32, h_f32) = (w as f32, h as f32);
-            let full_canvas = QuadPath {
-                corners: [(0.0, 0.0), (w_f32, 0.0), (w_f32, h_f32), (0.0, h_f32)],
-            };
-            backend.fill_quad_image(&full_canvas, &image);
+            let tiled = background_tile
+                .is_some_and(|tile| paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx));
+            if !tiled {
+                #[allow(clippy::cast_precision_loss)]
+                let (w_f32, h_f32) = (w as f32, h as f32);
+                let full_canvas = QuadPath {
+                    corners: [(0.0, 0.0), (w_f32, 0.0), (w_f32, h_f32), (0.0, h_f32)],
+                };
+                backend.fill_quad_image(&full_canvas, &image);
+            }
         }
     }
     for node in paint_order(&scene) {
@@ -858,6 +874,149 @@ fn paint_scene(
     backend.end()
 }
 
+/// A pathological `a:tile@sx`/`@sy` (far below 100%, adversarial or
+/// authored) tiling a large canvas with tiny tiles could otherwise demand
+/// an unbounded number of [`RasterBackend::fill_quad_image`] calls —
+/// [`paint_tiled_background`] refuses to loop past this many tiles total,
+/// falling back to the caller's own pre-existing single-stretch behavior
+/// instead (REL-REQ-5: never hang, never crash). Not an ECMA-376
+/// requirement, a performance/DoS guard only; the real motivating fixture
+/// (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1, 960x720px canvas,
+/// 128x128px tile at 100% scale) needs only 48 tiles, far under this.
+const MAX_BACKGROUND_TILES: i64 = 65_536;
+
+/// [`paint_scene`]'s own `background_tile` branch: ECMA-376 `a:tile`'s
+/// repeat-paint step, called once per slide render. Computes one tile's
+/// own device-pixel size — the decoded image's native `width`/`height`,
+/// scaled by `tile`'s own `sx_pct1000`/`sy_pct1000` (Pct1000, a
+/// non-positive value defaulting to `100_000` = 100%, i.e. native size —
+/// the same "garbled/absent -> ECMA's own stated default" posture
+/// `xenon_core::theme::bg_blip_fill_tile` already applies when *reading*
+/// these fields; this is the second, paint-time half, since only here is
+/// a real `scale_fx` and decoded image available), through the same
+/// EMU -> device-px pipeline (`EMU_PER_PX_AT_SCALE_1`, [`emu_to_px_scaled`])
+/// every other quantity in this module already goes through — then
+/// paints a grid of independent [`RasterBackend::fill_quad_image`] calls,
+/// one per tile, starting from `tile`'s own `tx_emu`/`ty_emu` phase
+/// offset (reduced into `[0, tile size)` via `rem_euclid`, so an offset
+/// larger than one tile period, or negative, still lands at the correct
+/// visual phase), covering the whole canvas.
+///
+/// **No separate edge-tile clipping step**: a tile quad whose own right/
+/// bottom edge extends past the canvas (the last column/row, whenever the
+/// canvas size is not an exact multiple of the tile size — the
+/// overwhelmingly common case) needs none — [`RasterBackend::
+/// fill_quad_image`] fills through a concrete polygon path, and
+/// `tiny_skia::Pixmap::fill_path` already clips to the pixmap's own
+/// allocated bounds, so a corner beyond `(w, h)` simply rasterizes
+/// nothing out there.
+///
+/// **`tl`-alignment only, `flip` ignored**: the grid's own first tile is
+/// always anchored at the canvas's own top-left corner (`a:tile@algn`,
+/// which selects one of eight *other* corner/edge anchors, is not read at
+/// all — `xenon_core::theme::BgTileInfo` carries no `algn` field; see
+/// that type's own doc comment) and every tile paints identically
+/// (`a:tile@flip`'s alternate-tile mirroring is not implemented either) —
+/// a disclosed, narrower-than-full-`CT_TileInfoProperties` scope, not a
+/// silently incomplete one.
+///
+/// Returns `false` — meaning [`paint_scene`]'s own caller must still fall
+/// back to its pre-existing full-canvas stretch — on any degenerate
+/// input: a computed tile size `<= 0` device px on either axis (a zero/
+/// near-zero `sx`/`sy`, or an image so small at this render scale it
+/// rounds to zero), or a tile grid whose total tile count would exceed
+/// [`MAX_BACKGROUND_TILES`]. Returns `true` once at least one
+/// `fill_quad_image` call has actually been made.
+fn paint_tiled_background(
+    backend: &mut TinySkiaBackend,
+    w: u32,
+    h: u32,
+    image: &ImagePaint,
+    tile: &BgTileInfo,
+    scale_fx: i64,
+) -> bool {
+    let tile_w_px = tile_dim_px(image.width, tile.sx_pct1000, scale_fx);
+    let tile_h_px = tile_dim_px(image.height, tile.sy_pct1000, scale_fx);
+    if tile_w_px <= 0 || tile_h_px <= 0 {
+        return false;
+    }
+
+    let tx_px = emu_to_px_scaled(tile.tx_emu, scale_fx);
+    let ty_px = emu_to_px_scaled(tile.ty_emu, scale_fx);
+    // The first tile at or before the canvas origin: reducing the phase
+    // into `[0, tile size)` first (`rem_euclid`, sign-symmetric — a
+    // negative tx/ty lands at the same visual phase a positive one would)
+    // then stepping back one full tile guarantees `start_x`/`start_y` are
+    // always <= 0, so the grid below always fully covers `x=0`/`y=0`.
+    let start_x = tx_px.rem_euclid(tile_w_px) - tile_w_px;
+    let start_y = ty_px.rem_euclid(tile_h_px) - tile_h_px;
+
+    // Manual ceiling division (`i64::div_ceil` is still unstable for
+    // *signed* integers on this workspace's pinned toolchain, unlike the
+    // already-stable unsigned version) -- safe here since both the
+    // numerator (`w`/`h` already pixel-cap-checked positive, `start_x`/
+    // `start_y` always `<= 0`) and the divisor (`tile_w_px`/`tile_h_px`,
+    // already checked `> 0` just above) are positive.
+    let cols = (i64::from(w) - start_x + tile_w_px - 1) / tile_w_px;
+    let rows = (i64::from(h) - start_y + tile_h_px - 1) / tile_h_px;
+    if cols <= 0 || rows <= 0 || i128::from(cols) * i128::from(rows) > i128::from(MAX_BACKGROUND_TILES)
+    {
+        return false;
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    let (tile_w_f32, tile_h_f32) = (tile_w_px as f32, tile_h_px as f32);
+    for row in 0..rows {
+        for col in 0..cols {
+            #[allow(clippy::cast_precision_loss)]
+            let (x0, y0) = ((start_x + col * tile_w_px) as f32, (start_y + row * tile_h_px) as f32);
+            let quad = QuadPath {
+                corners: [
+                    (x0, y0),
+                    (x0 + tile_w_f32, y0),
+                    (x0 + tile_w_f32, y0 + tile_h_f32),
+                    (x0, y0 + tile_h_f32),
+                ],
+            };
+            backend.fill_quad_image(&quad, image);
+        }
+    }
+    true
+}
+
+/// One tile axis's own device-pixel size: `image_px` (the decoded
+/// image's own native width or height) at 100% is exactly `image_px`
+/// device pixels at render scale 1.0 (`EMU_PER_PX_AT_SCALE_1` is, by
+/// construction, "1 image pixel == 1 device pixel at scale 1.0"), scaled
+/// by `pct1000` (a non-positive value — absent was already defaulted by
+/// `xenon_core::theme::bg_blip_fill_tile`, so `<= 0` here only ever means
+/// a genuinely authored zero/negative `sx`/`sy`, ECMA-nonsensical —
+/// falls back to `100_000` = 100% rather than producing a zero/negative
+/// tile), then converted to this render's own `scale_fx` via
+/// [`emu_to_px_scaled`], the same EMU pipeline every other quantity in
+/// this module already goes through.
+///
+/// All intermediate arithmetic is `i128` specifically so a large,
+/// adversarial `pct1000` (parsed as a bare `i32`, so up to ~2.1 billion,
+/// i.e. ~21474%) cannot overflow the multiply the way it could in `i64`
+/// (`image_px` is bounded by [`crate::image::MAX_DECODED_PIXELS`], but
+/// `image_px * EMU_PER_PX_AT_SCALE_1 * pct1000` at that ceiling still
+/// exceeds `i64::MAX`) — the final `i64::try_from` only ever saturates on
+/// such a degenerate input, at which point the resulting tile is already
+/// far larger than any reachable canvas edge (`MAX_RENDER_EDGE_PX`), so
+/// clamping changes no real, in-range result.
+fn tile_dim_px(image_px: u32, pct1000: i32, scale_fx: i64) -> i64 {
+    let pct1000 = if pct1000 > 0 {
+        i128::from(pct1000)
+    } else {
+        100_000
+    };
+    let native_emu = i128::from(image_px) * i128::from(EMU_PER_PX_AT_SCALE_1);
+    let scaled_emu = native_emu * pct1000 / 100_000;
+    let scaled_emu = i64::try_from(scaled_emu).unwrap_or(i64::MAX);
+    emu_to_px_scaled(scaled_emu, scale_fx)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_scene_png_core(
     resolved: &ResolvedScene,
@@ -887,6 +1046,7 @@ fn render_scene_png_core(
         font_bytes,
         images,
         &[],
+        None,
         None,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
@@ -925,6 +1085,7 @@ fn render_scene_jpeg_core(
         font_bytes,
         images,
         &[],
+        None,
         None,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
@@ -988,6 +1149,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         images,
         ole_placeholders,
         None,
+        None,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1029,6 +1191,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         images,
         ole_placeholders,
         None,
+        None,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -1046,16 +1209,24 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// fill as-is). `background_image = None` is behavior-identical to
 /// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders`].
 ///
-/// Same "new function rather than extending the existing one in place"
-/// rationale that function's own doc comment already states for
-/// `ole_placeholders`: this crate's own dozen-plus existing call sites
-/// (this module's unit tests, `xenon-core`'s `render_e2e.rs` suite) stay
-/// signature-stable; `render_scene_png_core`/`render_scene_jpeg_core`
-/// (every other public wrapper's own shared plumbing) default this new
-/// parameter to `None`. This function, and its JPEG sibling below, are
-/// the only two callers that ever pass a real `background_image` —
-/// `xenon_core::render::render_slide_png_with_theme`/`render_slide_jpeg_
-/// with_theme`'s own new `SlideSceneWithFills::background_image` field.
+/// **`background_tile`** (`xenon_core::theme::bg_blip_fill_tile`, the
+/// same `p:bg/p:bgPr/a:blipFill`'s own `EG_FillModeProperties` choice,
+/// read one level deeper than `background_image` itself): when `Some`
+/// *and* `background_image` decodes successfully, [`paint_tiled_background`]
+/// paints a repeating grid instead of one full-canvas stretch — ECMA-376
+/// `a:tile` (ECMA's own default when neither `a:tile` nor `a:stretch` is
+/// present is stretch-to-fill, so `background_tile = None` is exactly
+/// today's pre-existing, unchanged stretch behavior, not a regression for
+/// every background image that isn't authored as a tile). Threaded
+/// through as one more parameter on *this exact function* rather than a
+/// new `..._and_background_tile` sibling: unlike `ole_placeholders`/
+/// `background_image` themselves (each of which needed a new function
+/// because `render_scene_png_core`'s own dozen-plus pre-existing callers
+/// had to stay signature-stable), this function has exactly two callers
+/// in the whole workspace (this crate's own doc comments aside) —
+/// `xenon_core::render::render_slide_png_with_theme` and its JPEG
+/// sibling — so extending it in place, the same posture that function's
+/// own doc comment mandates for itself, costs nothing here either.
 #[allow(clippy::too_many_arguments)]
 pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
     resolved: &ResolvedScene,
@@ -1072,6 +1243,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     images: &[(ObjectId, Vec<u8>, ImageCrop)],
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
+    background_tile: Option<&BgTileInfo>,
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -1088,6 +1260,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         images,
         ole_placeholders,
         background_image,
+        background_tile,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1113,6 +1286,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     images: &[(ObjectId, Vec<u8>, ImageCrop)],
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
+    background_tile: Option<&BgTileInfo>,
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -1129,6 +1303,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         images,
         ole_placeholders,
         background_image,
+        background_tile,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -4441,6 +4616,161 @@ mod tests {
             &[255, 0, 0, 255],
             "a resolved, real-encoded PNG image must actually decode and paint \
              its own real red pixels, not just be accepted and ignored"
+        );
+    }
+
+    /// A real, small, encoded 2x2 PNG whose own top-left pixel is opaque
+    /// red and every other pixel is opaque white -- deliberately
+    /// non-uniform (unlike the solid-color fixtures above) so a tiled
+    /// render and a stretched render of the *same* image produce
+    /// genuinely different pixels at the same canvas coordinate, which a
+    /// solid color could never distinguish.
+    fn red_corner_2x2_png() -> Vec<u8> {
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("valid header");
+            #[rustfmt::skip]
+            let pixels: [u8; 16] = [
+                255, 0, 0, 255,      255, 255, 255, 255,
+                255, 255, 255, 255,  255, 255, 255, 255,
+            ];
+            writer.write_image_data(&pixels).expect("valid image data");
+        }
+        png_bytes
+    }
+
+    /// Renders an 8x8px canvas (`76_200` EMU/side at scale 1.0) whose
+    /// background is [`red_corner_2x2_png`], with `tile` passed straight
+    /// through to the real, richest PNG entry point's own new
+    /// `background_tile` parameter -- decodes the result back to raw
+    /// RGBA8 for per-pixel assertions.
+    fn render_bg_tile_test_canvas(tile: Option<&BgTileInfo>) -> Vec<u8> {
+        let resolved = ResolvedScene {
+            slide_w_emu: 76_200, // 8px
+            slide_h_emu: 76_200, // 8px
+            shapes: vec![],
+            notes: vec![],
+        };
+        let png_bytes =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(&red_corner_2x2_png()),
+                tile,
+            )
+            .expect("renders");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        assert_eq!(reader.info().width, 8);
+        assert_eq!(reader.info().height, 8);
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        buf
+    }
+
+    fn px(buf: &[u8], x: u32, y: u32) -> &[u8] {
+        let i = ((y * 8 + x) * 4) as usize;
+        &buf[i..i + 4]
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    /// The real, motivating fix (`Test_Examples/pptx/poi_pptx2svg.pptx`
+    /// slide1's own `a:tile tx="0" ty="0" sx="100000" sy="100000"
+    /// flip="none" algn="tl"`): with `background_tile` `Some` at 100%
+    /// scale and zero phase, the 2x2 source image repeats every 2 device
+    /// px in both axes, `tl`-anchored, across the whole canvas -- not
+    /// stretched once across all 8. Every tile's own top-left pixel (the
+    /// only red source pixel) must land at `(0,0)`, `(2,0)`, `(4,0)`,
+    /// `(6,0)`, `(0,2)`, ... i.e. wherever `x % 2 == 0 && y % 2 == 0`;
+    /// every other pixel must stay white.
+    #[test]
+    fn background_tile_paints_a_repeating_grid_not_one_stretched_image() {
+        let tile = BgTileInfo {
+            sx_pct1000: 100_000,
+            sy_pct1000: 100_000,
+            tx_emu: 0,
+            ty_emu: 0,
+        };
+        let buf = render_bg_tile_test_canvas(Some(&tile));
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                let expected = if x % 2 == 0 && y % 2 == 0 { RED } else { WHITE };
+                assert_eq!(
+                    px(&buf, x, y),
+                    &expected,
+                    "pixel ({x},{y}): a correctly tiled 2x2-native-size image on an \
+                     8x8 canvas must repeat its own red top-left corner every 2px, \
+                     not just once near the canvas's own top-left corner"
+                );
+            }
+        }
+    }
+
+    /// The negative control [`background_tile_paints_a_repeating_grid_not_one_stretched_image`]
+    /// needs: `background_tile = None` (no authored `a:tile`, or an
+    /// authored `a:stretch` -- `xenon_core::theme::bg_blip_fill_tile`
+    /// returns `None` for both) must keep this module's own pre-existing
+    /// behavior, stretching the whole 2x2 source once across the full 8x8
+    /// canvas. `(6, 6)` is the discriminating sample: under real tiling
+    /// (the test above) it is the *next tile's own* red corner; under a
+    /// stretch, device px `(6, 6)` maps to source-local `(1.5, 1.5)` --
+    /// deep in the image's own white bottom-right quadrant -- so it must
+    /// stay white here.
+    #[test]
+    fn background_tile_none_keeps_the_pre_existing_stretch_behavior() {
+        let buf = render_bg_tile_test_canvas(None);
+        assert_eq!(
+            px(&buf, 6, 6),
+            &WHITE,
+            "with no tile info at all, (6,6) must be the stretched image's own \
+             white bottom-right region, not a repeated red tile corner"
+        );
+        assert_eq!(
+            px(&buf, 0, 0),
+            &RED,
+            "sanity: the canvas's own true top-left corner still samples the \
+             source image's own red corner either way"
+        );
+    }
+
+    /// REL-REQ-5: a degenerate authored `sx`/`sy` (here, `1` -- 0.001%,
+    /// far below any sane percentage) must never hang or panic computing
+    /// a tile grid -- [`paint_tiled_background`]'s own `tile_w_px <= 0`
+    /// guard catches the resulting near-zero device-pixel tile size and
+    /// signals its caller to fall back to the ordinary stretch path
+    /// instead, byte-for-byte identical to passing `background_tile =
+    /// None` outright.
+    #[test]
+    fn background_tile_with_a_degenerate_scale_falls_back_to_stretch_without_crashing() {
+        let tile = BgTileInfo {
+            sx_pct1000: 1,
+            sy_pct1000: 1,
+            tx_emu: 0,
+            ty_emu: 0,
+        };
+        let degenerate = render_bg_tile_test_canvas(Some(&tile));
+        let no_tile = render_bg_tile_test_canvas(None);
+        assert_eq!(
+            degenerate, no_tile,
+            "a tile scale so small it rounds to a zero/negative device-pixel tile \
+             size must fall back to the exact pre-existing stretch render, not \
+             paint a degenerate/partial grid"
         );
     }
 

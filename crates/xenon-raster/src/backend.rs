@@ -401,6 +401,33 @@ impl ImageCrop {
     };
 }
 
+/// A slide background `a:blipFill`'s own `a:tile` repeat parameters —
+/// ECMA-376 `CT_TileInfoProperties`, resolved by `xenon_core::theme::
+/// bg_blip_fill_tile` (that crate's own identically-shaped, identically-
+/// named type; this is the "backend-agnostic local type, converted
+/// field-by-field at the caller boundary" copy [`ImageCrop`]'s own doc
+/// comment already establishes the posture for, since this crate sits
+/// below `xenon-core` in the locked layering, ARCH-REQ-1, and cannot
+/// depend on it directly). Consumed only by [`crate::render::
+/// paint_tiled_background`] — unlike [`ImageCrop`], this type is not part
+/// of [`ImagePaint`] itself or the [`RasterBackend`] trait's own
+/// vocabulary; `fill_quad_image` has no tiling primitive of its own, so
+/// the tile grid is built one quad-sized [`RasterBackend::fill_quad_image`]
+/// call at a time, one layer up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BgTileInfo {
+    /// `a:tile@sx`, `ST_Percentage`/Pct1000 (`100_000` = 100%) — the
+    /// image's own native pixel width, scaled, is one tile's own width.
+    pub sx_pct1000: i32,
+    /// `a:tile@sy`, the same `sx_pct1000` shape for tile height.
+    pub sy_pct1000: i32,
+    /// `a:tile@tx`, `ST_Coordinate` EMU — the first tile's own horizontal
+    /// phase offset from the canvas origin.
+    pub tx_emu: i64,
+    /// `a:tile@ty`, the same `tx_emu` shape for the vertical phase.
+    pub ty_emu: i64,
+}
+
 /// `a:ln@cap` (App K B.10/`spec05.tex`'s own data table row: `"flat,
 /// round, sq" -> "butt / round / square caps"`). Backend-agnostic (same
 /// posture as [`Rgba8`] not leaking a raw `tiny_skia::Color`) — this
