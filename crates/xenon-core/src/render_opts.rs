@@ -53,7 +53,7 @@
 //! part that genuinely differs.
 
 use crate::error::{XnCode, XnError};
-use crate::model_view::{parse_string, skip_number, skip_value, skip_ws};
+use crate::json::{parse_string, skip_number, skip_value, skip_ws};
 
 /// Every caller-supplied render knob this slice understands, already
 /// validated and converted into the exact types the render entry point

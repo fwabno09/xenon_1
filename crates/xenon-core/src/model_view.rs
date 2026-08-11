@@ -17,24 +17,36 @@
 //! a truly unrecognized string — see [`not_yet_implemented_error`]'s own
 //! doc comment for why both still map to the same `E_QUERY` catalog code.
 //!
-//! **Deliberately not a general-purpose JSON library.** The parser below
-//! (`skip_value`/`skip_container`) *does* walk arbitrarily nested
+//! **Deliberately not a general-purpose JSON library.** The scanner this
+//! module drives ([`crate::json`]) *does* walk arbitrarily nested
 //! objects/arrays/strings/numbers/literals correctly (API-REQ-28's own
 //! "Unknown JSON option fields are ignored" forward-compatibility rule
 //! means a caller's `{"kind":"slide","index":5,"future":{"nested":[1,2]}}`
 //! must not fail just because this slice doesn't understand `index` or
-//! `future`), but it never *materializes* a general JSON value type, never
-//! parses numbers into a Rust numeric type, and is not `pub` outside this
-//! crate — it exists solely to answer one question: "what string, if any,
-//! is `query_json`'s top-level `\"kind\"` field?" A real JSON-value model
-//! (for `slide`/`shape`/`text`/`diagnostics` query *parameters*, and for
-//! the eventual response bodies those kinds would need) is exactly the
-//! "hand-rolled JSON responder... for one simple query" scope line this
-//! run's task brief drew, on purpose — a second, larger hand-rolled parser
-//! is not free of bugs either, and every kind past `meta` still needs one
-//! before it can do anything real.
+//! `future`), but it never *materializes* a general JSON value type and is
+//! not `pub` outside this crate — this module exists solely to answer one
+//! question: "what string, if any, is `query_json`'s top-level `\"kind\"`
+//! field?" A real JSON-value model (for `slide`/`shape`/`text`/
+//! `diagnostics` query *parameters*, and for the eventual response bodies
+//! those kinds would need) is exactly the "hand-rolled JSON responder...
+//! for one simple query" scope line that run's task brief drew, on
+//! purpose — a second, larger hand-rolled parser is not free of bugs
+//! either, and every kind past `meta` still needs one before it can do
+//! anything real.
+//!
+//! **Where the scanner itself now lives** (moved this run, unchanged in
+//! behavior): `skip_ws`/`parse_string`/`skip_value`/`skip_container` and
+//! friends were private to this module until [`crate::open_options`]
+//! became a second caller that needed the identical primitives to read
+//! `Engine::open`'s `opts_json`. They moved verbatim into [`crate::json`]
+//! rather than being copied — the same "same crate, same JSON posture, one
+//! escaper" reasoning [`crate::error::json_escape_into`] already records
+//! for the writing side. Every parser test below still exercises them
+//! through [`extract_top_level_kind`], which is how the move is known to
+//! have been faithful.
 
 use crate::error::{json_string, XnCode, XnError};
+use crate::json::{parse_string, skip_container, skip_value, skip_ws};
 
 /// API-REQ-4/5's own six-kinds-plus-`meta` list, spec order (the spec
 /// text's own enumeration order: "`document`, `slide` ..., `shape` ...,
@@ -107,212 +119,6 @@ pub(crate) fn not_yet_implemented_error(kind: &str) -> XnError {
         ),
         &supported_kinds_detail_json(),
     )
-}
-
-/// Skip ASCII JSON whitespace (space, tab, CR, LF — the exact four bytes
-/// the JSON grammar, RFC 8259 §2, names as insignificant whitespace).
-///
-/// `pub(crate)` (with [`parse_string`], [`skip_number`], and [`skip_value`]
-/// below) as of the `render_png` slice: [`crate::render_opts`] needs the
-/// same four scanning primitives to read `render_png`'s own `opts_json`
-/// envelope, and a second hand-rolled copy of a JSON scanner in this crate
-/// is exactly what [`crate::error::json_escape_into`]'s own `pub(crate)`
-/// promotion already refused for the escaping direction ("same crate, same
-/// JSON posture, one escaper"). The module doc comment's "not `pub`
-/// outside this crate" line still holds verbatim — `pub(crate)` is not a
-/// public API commitment, and no general JSON *value* model is exposed
-/// here either way.
-pub(crate) fn skip_ws(chars: &[char], mut i: usize) -> usize {
-    while matches!(chars.get(i), Some(' ' | '\t' | '\r' | '\n')) {
-        i += 1;
-    }
-    i
-}
-
-/// Parse a JSON string starting at `chars[i] == '"'`. Returns the
-/// unescaped value and the index just past the closing quote. Handles the
-/// full RFC 8259 escape set (`\" \\ \/ \b \f \n \r \t \uXXXX`) — deliberately
-/// *not* surrogate-pair aware for `\uD800`-`\uDFFF` (a lone/paired
-/// surrogate escape is rejected via [`char::from_u32`] returning `None`):
-/// none of the six real query kinds' own grammar (App. L C.2) has any
-/// documented need for astral-plane characters in a `"kind"` string, and a
-/// half-implemented surrogate-pair joiner would be more attack surface than
-/// the cases it would fix.
-pub(crate) fn parse_string(chars: &[char], i: usize) -> Result<(String, usize), String> {
-    if chars.get(i) != Some(&'"') {
-        return Err(format!("expected '\"' to start a string at position {i}"));
-    }
-    let mut j = i + 1;
-    let mut out = String::new();
-    loop {
-        match chars.get(j) {
-            None => return Err("unterminated JSON string".to_string()),
-            Some('"') => return Ok((out, j + 1)),
-            Some('\\') => {
-                let esc = *chars
-                    .get(j + 1)
-                    .ok_or_else(|| "unterminated escape sequence".to_string())?;
-                match esc {
-                    '"' => {
-                        out.push('"');
-                        j += 2;
-                    }
-                    '\\' => {
-                        out.push('\\');
-                        j += 2;
-                    }
-                    '/' => {
-                        out.push('/');
-                        j += 2;
-                    }
-                    'n' => {
-                        out.push('\n');
-                        j += 2;
-                    }
-                    't' => {
-                        out.push('\t');
-                        j += 2;
-                    }
-                    'r' => {
-                        out.push('\r');
-                        j += 2;
-                    }
-                    'b' => {
-                        out.push('\u{8}');
-                        j += 2;
-                    }
-                    'f' => {
-                        out.push('\u{c}');
-                        j += 2;
-                    }
-                    'u' => {
-                        let hex: String = chars.get(j + 2..j + 6).map_or_else(
-                            || Err("truncated \\u escape".to_string()),
-                            |cs| Ok(cs.iter().collect()),
-                        )?;
-                        let cp = u32::from_str_radix(&hex, 16)
-                            .map_err(|_| format!("invalid \\u escape hex digits {hex:?}"))?;
-                        let ch = char::from_u32(cp)
-                            .ok_or_else(|| format!("invalid \\u escape codepoint {cp:#06x}"))?;
-                        out.push(ch);
-                        j += 6;
-                    }
-                    other => return Err(format!("unsupported escape sequence \\{other}")),
-                }
-            }
-            Some(&c) => {
-                out.push(c);
-                j += 1;
-            }
-        }
-    }
-}
-
-/// Skip a `true`/`false`/`null` literal, requiring an exact match.
-fn skip_literal(chars: &[char], i: usize, lit: &str) -> Result<usize, String> {
-    let lit_len = lit.chars().count();
-    if chars
-        .get(i..i + lit_len)
-        .is_some_and(|s| s.iter().copied().eq(lit.chars()))
-    {
-        Ok(i + lit_len)
-    } else {
-        Err(format!("expected literal {lit:?}"))
-    }
-}
-
-/// Skip a JSON number (RFC 8259 §6 grammar, structurally — the digits are
-/// never parsed into a Rust numeric type since no caller of this module
-/// needs the value, only to skip past it correctly).
-pub(crate) fn skip_number(chars: &[char], mut i: usize) -> Result<usize, String> {
-    if chars.get(i) == Some(&'-') {
-        i += 1;
-    }
-    let int_start = i;
-    while chars.get(i).is_some_and(char::is_ascii_digit) {
-        i += 1;
-    }
-    if i == int_start {
-        return Err("invalid number: no integer digits".to_string());
-    }
-    if chars.get(i) == Some(&'.') {
-        i += 1;
-        let frac_start = i;
-        while chars.get(i).is_some_and(char::is_ascii_digit) {
-            i += 1;
-        }
-        if i == frac_start {
-            return Err("invalid number: no digits after decimal point".to_string());
-        }
-    }
-    if matches!(chars.get(i), Some('e' | 'E')) {
-        i += 1;
-        if matches!(chars.get(i), Some('+' | '-')) {
-            i += 1;
-        }
-        let exp_start = i;
-        while chars.get(i).is_some_and(char::is_ascii_digit) {
-            i += 1;
-        }
-        if i == exp_start {
-            return Err("invalid number: no digits in exponent".to_string());
-        }
-    }
-    Ok(i)
-}
-
-/// Skip one JSON value of any kind (string/number/`true`/`false`/`null`/
-/// object/array), recursively. This is what lets [`extract_top_level_kind`]
-/// tolerate arbitrary caller fields it does not itself understand
-/// (API-REQ-28's forward-compatibility rule) without needing a full value
-/// model — the value's *bytes* are skipped, never built into a Rust value.
-pub(crate) fn skip_value(chars: &[char], i: usize) -> Result<usize, String> {
-    let i = skip_ws(chars, i);
-    match chars.get(i) {
-        Some('"') => parse_string(chars, i).map(|(_, next)| next),
-        Some('{') => skip_container(chars, i, '{', '}'),
-        Some('[') => skip_container(chars, i, '[', ']'),
-        Some('t') => skip_literal(chars, i, "true"),
-        Some('f') => skip_literal(chars, i, "false"),
-        Some('n') => skip_literal(chars, i, "null"),
-        Some(c) if *c == '-' || c.is_ascii_digit() => skip_number(chars, i),
-        Some(other) => Err(format!(
-            "unexpected character {other:?} starting a JSON value"
-        )),
-        None => Err("unexpected end of input while skipping a JSON value".to_string()),
-    }
-}
-
-/// Skip a `{...}` or `[...]` container starting at `chars[i] == open`.
-/// Object keys are validated as JSON strings but not otherwise inspected —
-/// this is a structural skip, not a search (the one field this module
-/// searches for, top-level `"kind"`, is handled by
-/// [`extract_top_level_kind`] itself, one nesting level up).
-fn skip_container(chars: &[char], i: usize, open: char, close: char) -> Result<usize, String> {
-    debug_assert_eq!(chars.get(i), Some(&open));
-    let mut j = skip_ws(chars, i + 1);
-    if chars.get(j) == Some(&close) {
-        return Ok(j + 1);
-    }
-    loop {
-        if open == '{' {
-            j = skip_ws(chars, j);
-            let (_key, next) = parse_string(chars, j)?;
-            j = skip_ws(chars, next);
-            if chars.get(j) != Some(&':') {
-                return Err("expected ':' after an object key".to_string());
-            }
-            j = skip_value(chars, j + 1)?;
-        } else {
-            j = skip_value(chars, j)?;
-        }
-        j = skip_ws(chars, j);
-        match chars.get(j) {
-            Some(',') => j += 1,
-            Some(c) if *c == close => return Ok(j + 1),
-            _ => return Err(format!("expected ',' or {close:?} in a JSON container")),
-        }
-    }
 }
 
 /// Parse `query_json` as a top-level JSON object and return its `"kind"`
@@ -389,11 +195,10 @@ pub(crate) fn extract_top_level_kind(query_json: &str) -> Result<Option<String>,
 /// truncated object, two top-level values) has made a real, reportable
 /// mistake that App. L C.6.4 assigns `E_INVALID_ARG`.
 ///
-/// **Why this lives in a module named for `model_view`**: the JSON scanner
-/// it needs (`skip_container`/`skip_value`/`parse_string`) is here, and is
-/// the only one in this workspace. A second, separately-written copy next
-/// to its other caller would be a second home for the same string-escape
-/// and nesting bugs — the exact trap
+/// Uses [`crate::json`]'s shared scanner (`skip_container`/`skip_value`/
+/// `parse_string`) — the only one in this workspace. A second,
+/// separately-written copy next to its other caller would be a second home
+/// for the same string-escape and nesting bugs — the exact trap
 /// `skips_a_string_value_containing_braces_and_an_escaped_quote_without_confusion`
 /// below exists to pin. This does not make the scanner a general-purpose
 /// JSON library (see this module's own doc comment): nothing is
