@@ -86,7 +86,7 @@ fn resolve_picture_bytes(pic: &Picture, package: &Package, part_name: &str) -> O
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use xenon_model::tree::{ChildRef, GroupShape, SpPr};
+    use xenon_model::tree::{ChildRef, GroupShape, SpPr, SrcRect};
     use xenon_xml::emit::UnknownBag;
 
     fn at() -> ChildRef {
@@ -104,6 +104,7 @@ mod tests {
             ph: None,
             image_rel: image_rel.map(str::to_string),
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],

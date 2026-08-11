@@ -40,25 +40,48 @@
 //! [`map_broken_reference`]'s own doc comment for the severity
 //! self-contradiction this mapping had to pick a reading for.
 //!
+//! **This round's own addition: `font-substitution` (FONT-REQ-6,
+//! `specs/spec16.tex:14`: "every fixture with a non-resolvable requested
+//! face must yield exactly one `font-substitution` diagnostic per (face,
+//! fixture) ... absence = defect").** `crate::fonts::FontSet::resolve`
+//! has returned a `step: FontResolutionStep` (`ExactFamilyMatch` /
+//! `FontmapSubstitution` / `LastResort`) since it was first added, but
+//! until [`detect_font_substitution`] no caller anywhere read it -- the
+//! signal was computed and discarded on every call. Same "detection site
+//! is upstream but the reporting contract lives here" pattern as
+//! `broken-reference` above, with the detection site this time being
+//! `crate::text::resolve_slide_run_styles` (a run's own requested
+//! typeface) plus `FontSet::resolve` (does it match an activated face
+//! exactly, or only after fontmap/last-resort substitution), composed
+//! per-slide inside [`verify_document`]'s own loop and deduplicated by
+//! requested face name across the *whole document* (FONT-REQ-6's own
+//! "(face, fixture)" pairing is document-scoped, not per-slide or
+//! per-run). See [`detect_font_substitution`]'s own doc comment for the
+//! exact scope this pass covers and does not.
+//!
 //! **What is still honestly missing** (this run's own scope line, not a
-//! silent gap): 7 of the 9 v0.1 detector classes (`broken-reference` and
-//! `off-slide` are the two landed so far); only *dangling internal rel
-//! edges* are mapped for `broken-reference` -- DX-A5's other named
-//! sub-checks (timing/`spid` targets, notes-slide links specifically, the
-//! `anim_target_missing`/`external_never_fetched` detail modes) are not;
-//! every oracle (`semantic`/`geometry`/`perceptual` all report
-//! `not_run: not_implemented` -- never a fabricated `ran` result);
-//! `fontset_fp`/the input document's real SHA-256 (both hardcoded
-//! `"unset"` -- SPEC-03's real IO-REQ-23 fingerprint already exists in
-//! `xenon-opc`, this slice just does not wire it through yet); and A16
-//! truncation. A per-slide XML-parse or lift failure degrades that one
-//! slide to a `skipped_detectors` entry rather than failing the whole
-//! document (see [`verify_document`]'s own doc comment) -- no real
-//! 00_smoke fixture actually exercises that path (every slide in every
-//! corpus fixture parses and lifts cleanly), so it is defensive, honestly
+//! silent gap): 6 of the 9 v0.1 detector classes (`broken-reference`,
+//! `off-slide`, and `font-substitution` are the three landed so far);
+//! only *dangling internal rel edges* are mapped for `broken-reference` --
+//! DX-A5's other named sub-checks (timing/`spid` targets, notes-slide
+//! links specifically, the `anim_target_missing`/`external_never_fetched`
+//! detail modes) are not; `font-substitution` only evaluates a run's own
+//! direct `a:rPr/a:latin` typeface (see [`detect_font_substitution`]'s own
+//! doc comment for why theme-inherited typefaces are out of scope here,
+//! and why the LR-REQ-29 weighted score is never recorded); every oracle
+//! (`semantic`/`geometry`/`perceptual` all report `not_run:
+//! not_implemented` -- never a fabricated `ran` result); `fontset_fp`/the
+//! input document's real SHA-256 (both hardcoded `"unset"` -- SPEC-03's
+//! real IO-REQ-23 fingerprint already exists in `xenon-opc`, this slice
+//! just does not wire it through yet); and A16 truncation. A per-slide
+//! XML-parse or lift failure degrades that one slide to a
+//! `skipped_detectors` entry rather than failing the whole document (see
+//! [`verify_document`]'s own doc comment) -- no real 00_smoke fixture
+//! actually exercises that path (every slide in every corpus fixture
+//! parses and lifts cleanly), so it is defensive, honestly
 //! unproven-by-a-real-file code, not a claim this run tested it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use xenon_layout::geometry::resolve_shape_rects;
 use xenon_model::diag::Diagnostic as ModelDiagnostic;
@@ -72,8 +95,11 @@ use xenon_verify::report::{DeterminismEnvelope, DocumentInfo, OracleSection, Ora
 use xenon_xml::guard::XmlLimits;
 
 use crate::error::{map_package_error, XnError};
+use crate::fonts::{FontResolutionStep, FontSet};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
+use crate::text::{resolve_slide_run_styles, ResolvedRunStyle};
+use crate::theme::FontScheme;
 
 /// Best-effort `kind` classification for a broken-reference detail record
 /// (Appendix E's own broken-reference detail dictionary: closed enum
@@ -177,12 +203,144 @@ fn map_broken_reference(
     .with_hint(hint)
 }
 
+/// FONT-REQ-6 (`specs/spec16.tex:14`): "every fixture with a
+/// non-resolvable requested face must yield exactly one
+/// `font-substitution` diagnostic per (face, fixture) ... absence =
+/// defect." spec06.tex's own class registry row spells the trigger
+/// precisely: "any LR-A4 outcome != step-1/2 exact match" -> `info`
+/// severity, `embed_font` hint -- this function's `Severity::Info` /
+/// `HintAction::EmbedFont` follow that row directly, and its
+/// `resolution.step != FontResolutionStep::ExactFamilyMatch` guard is the
+/// same condition restated in terms of the three steps `FontSet::resolve`
+/// actually implements (step 2, the alias-table match, is not one of
+/// them -- see `fonts.rs`'s own module doc comment -- so this guard cannot
+/// distinguish "step-1 exact" from "step-2 exact", only "exact" from
+/// "substituted"; honestly the coarser of the two, not a silent narrowing
+/// since step 2 was never implemented to narrow away from).
+///
+/// The detection signal itself -- [`FontSet::resolve`]'s own `step:
+/// FontResolutionStep` -- has existed on every call since `FontSet` was
+/// added; this function is the first caller anywhere that reads it rather
+/// than discarding it (the exact gap the continuous audit loop's spec16
+/// finding named). Same "detection site is upstream, reporting contract
+/// lives here" pattern this module's own top doc comment documents for
+/// `broken-reference` ([`map_broken_reference`]), applied to font
+/// substitution instead.
+///
+/// `seen_faces` is owned and threaded by [`verify_document`] across its
+/// *entire* per-slide loop, not reset per slide -- FONT-REQ-6's own
+/// "(face, fixture)" pairing is document-scoped: a deck with fifty runs
+/// across many slides all requesting `"Calibri"` must still yield exactly
+/// one `font-substitution` diagnostic for `"Calibri"`, not fifty or even
+/// one-per-slide. The first run (slide order, then paragraph order, then
+/// run order -- [`resolve_slide_run_styles`]'s own document-order
+/// traversal) that requests a given face wins the diagnostic's
+/// `object_id`/`slide`; every later request for the same face is recorded
+/// as already-seen and contributes nothing further.
+///
+/// **Only direct `a:rPr/a:latin` requests are evaluated.** `runs` is
+/// [`resolve_slide_run_styles`]'s own output, called by
+/// [`verify_document`] with [`FontScheme::default`] (both theme font
+/// slots empty) -- `verify_document` does not load the
+/// slideLayout/slideMaster/theme relationship chain at all today (a
+/// separate, pre-existing gap this function inherits rather than
+/// introduces: no other detector in this module is theme-aware either).
+/// A run that inherits its typeface from the deck's own `a:fontScheme`
+/// rather than authoring `a:latin` directly resolves
+/// [`ResolvedRunStyle::typeface`] to `None` and is therefore invisible to
+/// this pass -- a real, narrower-than-FONT-REQ-6's-literal-text scope,
+/// disclosed here rather than silently dropped.
+///
+/// **`detail`'s three keys follow Appendix E's own closed field set for
+/// `font-substitution`** (`appendix/appE.tex`'s "detail object's closed
+/// field set per class" section) as far as this pass can honestly fill
+/// them: `requested` (the requested face) and `used` (the resolved
+/// bundled family) are exactly the appendix's own field names; `reason`
+/// is always `"not_in_fontset"` -- the only one of the appendix's four
+/// enumerated reasons (`not_in_fontset`/`embedding_restricted`/
+/// `missing_glyphs`/`face_parse_failed`) an exact-name-miss in
+/// [`FontSet::resolve`] can honestly mean (`embedding_restricted` and
+/// `face_parse_failed` are decided at [`FontSet::build`] time, a
+/// different code path this pass does not touch; `missing_glyphs` needs
+/// per-face cmap/glyph-coverage data this crate has no way to compute --
+/// same gap as the score below).
+///
+/// **Two of the appendix's fields it marks required are never recorded,
+/// disclosed rather than fabricated**: `metric_compatible` (required
+/// whenever `used` is present) and `layout_affecting` (required
+/// unconditionally, and the field the appendix's own severity-rationale
+/// section says `font-substitution`'s info/warning split is actually
+/// decided by) both need real advance-width/metrics comparison between
+/// the requested and substituted faces -- data this crate cannot compute
+/// without real font parsing it does not do, the identical gap
+/// `fonts.rs`'s own module doc comment already names for **the LR-REQ-29
+/// weighted score**, which is likewise never recorded here (`Diagnostic`
+/// has no dedicated score field to put it in even if it were computed).
+/// Severity therefore always takes spec06.tex's own class-registry-table
+/// default (`info`) rather than attempting the finer `layout_affecting`
+/// split this pass cannot honestly make.
+fn detect_font_substitution(
+    runs: &[ResolvedRunStyle],
+    font_set: &FontSet,
+    slide: u32,
+    seen_faces: &mut BTreeSet<String>,
+) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for run in runs {
+        let Some(face) = &run.typeface else {
+            continue;
+        };
+        if !seen_faces.insert(face.clone()) {
+            // FONT-REQ-6: one diagnostic per (face, fixture), not per run
+            // -- already emitted for an earlier run in this document.
+            continue;
+        }
+        let Some(resolution) = font_set.resolve(face, run.bold, run.italic) else {
+            // Only possible for a hand-built FontSet with zero activated
+            // faces (see FontSet::resolve's own doc comment) -- never
+            // FontSet::default_engine_only, which verify_document always
+            // passes.
+            continue;
+        };
+        if resolution.step == FontResolutionStep::ExactFamilyMatch {
+            continue;
+        }
+        let used = font_set.faces[resolution.face_index].family.as_str();
+        let detail = vec![
+            ("requested".to_string(), JsonValue::str(face.as_str())),
+            ("used".to_string(), JsonValue::str(used)),
+            ("reason".to_string(), JsonValue::str("not_in_fontset")),
+        ];
+        // Appendix E's own font-substitution worked example
+        // (`appendix/appE.tex`): `hint.params = {"family": "Calibri"}`.
+        let hint = Hint {
+            action: HintAction::EmbedFont,
+            params: vec![("family".to_string(), JsonValue::str(face.as_str()))],
+        };
+        let message =
+            format!("requested typeface {face:?} is not present in the active FontSet; substituted with {used:?}");
+        out.push(
+            Diagnostic::new(
+                DiagnosticClass::FontSubstitution,
+                Severity::Info,
+                slide,
+                run.shape_id,
+                None,
+                message,
+            )
+            .with_detail(detail)
+            .with_hint(hint),
+        );
+    }
+    out
+}
+
 /// SPEC-06's own "Rust sketch" `verify()`: open `pptx_bytes`, resolve
 /// geometry for every slide-typed part in presentation order, run every
-/// detector this slice has (today: off-slide, DX-A1's sibling, plus the
-/// package-wide broken-reference mapping pass -- see this module's own
-/// top-of-file doc comment), and assemble one [`Report`]. Diagnostics
-/// from every slide pool into a
+/// detector this slice has (today: off-slide, DX-A1's sibling; the
+/// package-wide broken-reference mapping pass; and the font-substitution
+/// pass -- see this module's own top-of-file doc comment), and assemble
+/// one [`Report`]. Diagnostics from every slide pool into a
 /// single list before [`Report::set_diagnostics`] sorts it, and
 /// `document.slide_count` is the real presentation-order count (the same
 /// order [`crate::engine::Engine::slide_count`] and `xenon render --all`
@@ -219,6 +377,18 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
 
     let mut diagnostics = Vec::new();
     let mut skipped_detectors = Vec::new();
+
+    // FONT-REQ-1(b)'s canonical engine-only conformance FontSet, built
+    // once for the whole document (not per slide) -- both because it is
+    // the same set for every slide (no embedded/host fonts are extracted
+    // by this entry point yet) and because FONT-REQ-6's own "(face,
+    // fixture)" dedup (`seen_faces` below) needs one shared FontSet to
+    // resolve consistently against.
+    let font_set = FontSet::default_engine_only();
+    // FONT-REQ-6: "exactly one font-substitution diagnostic per (face,
+    // fixture)" -- threaded across the whole per-slide loop below, not
+    // reset per slide (see detect_font_substitution's own doc comment).
+    let mut seen_faces: BTreeSet<String> = BTreeSet::new();
 
     // DX-A5's "rels: dangling targets" row: every dangling internal rel
     // edge Package::open already found, package-wide, mapped into this
@@ -261,6 +431,18 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
         };
         let rects = resolve_shape_rects(&lifted.tree);
         diagnostics.extend(detect_off_slide(&rects, slide_cx, slide_cy, slide_number));
+
+        // FONT-REQ-6: font-substitution completeness (see
+        // detect_font_substitution's own doc comment for the exact
+        // direct-a:latin-only scope and the FontScheme::default() theme
+        // posture this call takes).
+        let runs = resolve_slide_run_styles(&lifted.tree, &FontScheme::default());
+        diagnostics.extend(detect_font_substitution(
+            &runs,
+            &font_set,
+            slide_number,
+            &mut seen_faces,
+        ));
     }
 
     let mut report = Report::new(
@@ -341,5 +523,61 @@ mod tests {
         let bytes = b"this is not a zip file at all, just text".to_vec();
         let err = verify_document(&bytes).expect_err("garbage bytes must not verify");
         assert_eq!(err.name(), "E_NOT_OPC");
+    }
+
+    /// FONT-REQ-6 real end-to-end proof (`specs/spec16.tex:14`):
+    /// `corpus/00_smoke/font-substitution.pptx` (built by
+    /// `tools/build_smoke_fixtures.ps1` from
+    /// `tools/fixture-src/00_smoke/font-substitution`) authors three runs
+    /// in one text body -- paragraph 1 and 3 both request `a:latin
+    /// typeface="Calibri"` (not an activated face name in
+    /// `FontSet::default_engine_only`, so both resolve via fontmap
+    /// substitution to Carlito), paragraph 2 requests
+    /// `typeface="Carlito"` (an exact activated-face match). This is the
+    /// exact real-entry-point (`verify_document`, real `.pptx` bytes, the
+    /// real `xenon_model`/`xenon_layout` lift+resolve pipeline) proof the
+    /// spec16 finding asked for: exactly one `font-substitution`
+    /// diagnostic for the whole document, for the "Calibri" face, not two
+    /// (paragraph 3 must not duplicate paragraph 1's), and none at all for
+    /// "Carlito".
+    #[test]
+    fn verify_document_real_font_substitution_fixture_yields_exactly_one_diagnostic_for_the_non_matching_face(
+    ) {
+        let bytes = corpus_pptx("font-substitution.pptx");
+        let report = verify_document(&bytes).expect("verify a real, well-formed fixture");
+        assert_eq!(report.document.slide_count, 1);
+
+        let font_diags: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.class == DiagnosticClass::FontSubstitution)
+            .collect();
+        assert_eq!(
+            font_diags.len(),
+            1,
+            "expected exactly one font-substitution diagnostic (FONT-REQ-6: one per (face, \
+             fixture), Calibri requested twice must not double-emit, Carlito is an exact match \
+             and must emit none), got {font_diags:?}"
+        );
+
+        let d = font_diags[0];
+        assert_eq!(d.severity, Severity::Info);
+        assert_eq!(d.slide, 1);
+        let detail = d.detail.as_ref().expect("font-substitution detail present");
+        let get = |key: &str| {
+            detail
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(get("requested"), Some(JsonValue::str("Calibri")));
+        assert_eq!(get("used"), Some(JsonValue::str("Carlito")));
+        assert_eq!(get("reason"), Some(JsonValue::str("not_in_fontset")));
+        let hint = d.hint.as_ref().expect("embed_font hint present");
+        assert_eq!(hint.action, HintAction::EmbedFont);
+        assert_eq!(
+            hint.params,
+            vec![("family".to_string(), JsonValue::str("Calibri"))]
+        );
     }
 }

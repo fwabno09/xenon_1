@@ -1,0 +1,21 @@
+{
+  "id": "00_smoke/font-substitution",
+  "sha256": "d6c10b77a04cb3a9bbc5bfbe079baf7c597dc925c8bef4a13b1712099a90c80a",
+  "bucket": "00_smoke",
+  "source": { "kind": "synthetic", "ref": "tools/fixture-src/00_smoke/font-substitution (hand-authored per App K B.31; built by tools/build_smoke_fixtures.ps1)" },
+  "licence": { "spdx": "Apache-2.0", "terms_ref": "workspace licence (Cargo.toml [workspace.package])" },
+  "redistributable": true,
+  "sensitivity": "none",
+  "oracle": "invariant",
+  "feature_tags": ["txBox", "explicit-xfrm", "prstGeom.rect", "noFill", "txBody", "run", "a:latin", "font-substitution"],
+  "expected": { "behavior_ref": "FONT-REQ-6 / exactly one font-substitution diagnostic per (face, fixture): paragraph 1 and 3 both request Calibri (non-exact vs the engine-only FontSet, one diagnostic total, not two); paragraph 2 requests Carlito (exact bundled-face match, zero diagnostics)" },
+  "added": "2026-08-11",
+  "intake": { "reviewer": "pending (authored-for-project synthetic; human intake sign-off outstanding per CORPUS-REQ-1)", "date": "2026-08-11" },
+  "intent": {
+    "question": "Does a run requesting a typeface with no exact bundled-face match yield exactly one font-substitution diagnostic for that face, deduplicated across repeated requests within the same document, while a run requesting an exact bundled-face name (Carlito) yields none?",
+    "observable": "verify_document's real diagnostic pool contains exactly one DiagnosticClass::FontSubstitution record, whose detail.requested_face is \"Calibri\" -- never \"Carlito\", never duplicated for the second Calibri run",
+    "anchor": "FONT-REQ-6 (specs/spec16.tex:14); FontSet::resolve's FontResolutionStep (crates/xenon-core/src/fonts.rs)",
+    "expect": ["font-substitution"]
+  },
+  "notes": "Validation status 2026-08-11: XML well-formedness (DTD prohibited), same-machine double-build byte-identity, and zip round-open byte-comparison verified by tools/build_smoke_fixtures.ps1. NOT yet validated: ECMA-376 schema conformance, PowerPoint acceptance, engine round-trip (B.31's serialize --check gate; engine not yet implemented)."
+}
