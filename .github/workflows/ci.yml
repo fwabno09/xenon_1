@@ -17,6 +17,21 @@
 #                                     passing `cargo test`
 #                                     (crates/xenon-core/tests/license_gate.rs).
 #   registry-diff (F7a / DEV-REQ-2) — projections regenerated + byte-diffed
+#   test-matrix-diff (DEV-REQ-3)    — tools/gen_test_matrix.py scans every
+#                                     real #[test] under crates/*/tests and
+#                                     crates/*/src for requirement-id
+#                                     citations in doc comments / adjacent
+#                                     line comments, and the derived
+#                                     tools/test-matrix.csv is byte-diffed
+#                                     against a fresh run, the same
+#                                     registry-diff pattern applied to
+#                                     Appendix C's own claimed mechanism
+#                                     (appendix/appC.tex:138); see
+#                                     tools/gen_test_matrix.py's own module
+#                                     doc for exactly what does and does not
+#                                     count as a citation, and for the
+#                                     honest "Suite column not populated"
+#                                     scope note.
 #   DCO sign-off (DEV-REQ-9)        — tools/check_dco.py, added SPEC-21 slice;
 #                                     see that job's own comment below
 #   PR requirement-id (DEV-REQ-2)   — tools/check_pr_requirement_id.py,
@@ -55,14 +70,15 @@
 # expectations").
 #
 # STATUS: UNVERIFIED on GitHub itself — no CI runner on the dev machine; this
-# file has not executed on GitHub's own runners yet. The `rust` and
-# `registry-freshness` jobs' own commands, and the `dco-check` and
-# `pr-requirement-id` jobs' own `tools/check_dco.py` /
+# file has not executed on GitHub's own runners yet. The `rust`,
+# `registry-freshness`, and `test-matrix-freshness` jobs' own commands, and
+# the `dco-check` and `pr-requirement-id` jobs' own `tools/check_dco.py` /
 # `tools/check_pr_requirement_id.py`, are each independently exercised
-# locally (`cargo test --workspace`, the registry generators' byte-diffs,
-# and each script's own `tools/test_*.py` respectively — see
-# docs/PROGRESS.md for exact counts) — this file's own YAML/trigger wiring
-# around them is what remains unverified end-to-end. `pr-requirement-id`
+# locally (`cargo test --workspace`, the registry and test-matrix
+# generators' byte-diffs, and each script's own `tools/test_*.py`
+# respectively — see docs/PROGRESS.md for exact counts) — this file's own
+# YAML/trigger wiring around them is what remains unverified end-to-end.
+# `pr-requirement-id`
 # specifically has an additional untested seam: `${{
 # github.event.pull_request.body }}` may be null (GitHub allows a PR with
 # no description at all), and this file has never observed what
@@ -149,6 +165,32 @@ jobs:
         run: |
           python3 tools/gen_registry_table.py
           git diff --exit-code -- appendix/appB-registry-table.tex
+
+  test-matrix-freshness:
+    name: test matrix fresh (Appendix C / DEV-REQ-3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Appendix C's own claimed mechanism (appendix/appC.tex:138): "Suite
+      # membership is machine-derived (test names cite requirement IDs;
+      # the join is the coverage report); this catalog is the
+      # human-readable index and is CI-diffed against the derived list
+      # the same way Appendix B is against registry.csv." This job is
+      # that mechanism: tools/gen_test_matrix.py scans every real
+      # #[test] under crates/*/tests and crates/*/src for requirement-id
+      # citations and regenerates the derived list; byte-diff against the
+      # checked-in tools/test-matrix.csv the same way registry-freshness
+      # above diffs tools/registry.csv. See tools/gen_test_matrix.py's own
+      # module doc for the exact citation rules and its honest scope note
+      # (Appendix C's per-suite "opc-bomb" style column is NOT derived
+      # here — only the underlying requirement-id-citation join is).
+      - name: test-matrix.csv byte-diff
+        run: |
+          python3 tools/gen_test_matrix.py > /tmp/test-matrix-candidate.csv
+          cmp tools/test-matrix.csv /tmp/test-matrix-candidate.csv
 
   dco-check:
     name: DCO sign-off enforced (DEV-REQ-9)
