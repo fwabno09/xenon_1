@@ -10,13 +10,26 @@
 //! `crate::verify` ships — one of SPEC-06's nine diagnostic classes, with
 //! all three oracles `not_run`; see [`Engine::verify`]'s own doc comment
 //! for the exact scope line, including what a clean report from it does
-//! and does not entitle a consumer to conclude. Every other method the
-//! spec's "Rust surface listing" section names (`thumbnail_png`,
-//! `compile_timeline`, `apply_transaction`, `last_changeset`,
-//! `reset_mutations`, `serialize`, `cancel_handle`) is still
-//! unimplemented. Handle lifecycle (API-REQ-24: the FFI slot registry,
-//! generations, busy/poisoned/closed states) is out of scope here too —
-//! this `Engine` is a bare Rust value with no interior
+//! and does not entitle a consumer to conclude.
+//!
+//! [`Engine::serialize`] joins them this run, but **only for the zero-edit
+//! case**: it re-emits the as-opened package verbatim through
+//! `xenon_opc::writer::reserialize_unedited` and returns a loss summary
+//! that says, in its own payload, that no loss detector was run. Neither
+//! dirty-part rewriting nor loss detection exists behind it. That is
+//! stated at length on [`Engine::serialize`] itself rather than summarized
+//! away here, because "serialize exists" is exactly the kind of half-true
+//! headline this module's doc comments are supposed to prevent.
+//!
+//! Every other method the spec's "Rust surface listing" section names
+//! (`thumbnail_png`, `compile_timeline`, `apply_transaction`,
+//! `last_changeset`, `reset_mutations`, `cancel_handle`) is still
+//! unimplemented — and the three mutation-side ones in that list are
+//! precisely why `serialize` cannot yet be more than a verbatim round
+//! trip: there is no way to make an `Engine` dirty in the first place.
+//! Handle lifecycle (API-REQ-24: the FFI slot registry, generations,
+//! busy/poisoned/closed states) is out of scope here too — this `Engine`
+//! is a bare Rust value with no interior
 //! mutability; the spec's own text scopes the registry to "handle
 //! validation" at the FFI boundary, not to this crate. Cancellation
 //! (API-REQ-24's epoch model) is likewise absent: `render_png` runs to
@@ -43,10 +56,14 @@
 //! mapping site is `xenon-core`).
 
 use xenon_model::package::Package;
-use xenon_opc::container::OpcLimits;
+use xenon_opc::container::{read_inventory, OpcLimits};
+use xenon_opc::writer::reserialize_unedited;
 use xenon_xml::guard::XmlLimits;
 
-use crate::error::{map_package_error, map_render_slide_error, XnCode, XnError};
+use crate::error::{
+    map_container_error, map_package_error, map_render_slide_error, map_write_error, XnCode,
+    XnError,
+};
 use crate::render::{render_slide_png_with_theme, slide_part_names};
 
 /// API-REQ-28's named byte attachment. `blobs[0]` must be named
@@ -67,27 +84,69 @@ const MAX_ATTACHMENT_NAME_LEN: usize = 256;
 const MAX_ATTACHMENTS: usize = 64;
 const MAX_TOTAL_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 
+/// The exact string [`Engine::serialize`] returns as its loss summary
+/// today. It is shaped to Appendix E's `xenon-lossreport-0.1.json`
+/// (`required: ["explained","unexplained"]`) so a consumer written against
+/// the published schema does not choke, and then carries two extra fields
+/// that say plainly what produced it.
+///
+/// **Why the two arrays are empty is a structural fact, not a detector
+/// result, and the payload says so.** `reserialize_unedited` copies every
+/// member's still-compressed bytes, name, method, CRC and declared size
+/// straight out of the input stream, in input order — there is no code
+/// path by which a part could be added, dropped, renamed or altered, so
+/// IO-A4's steps 2-3 have nothing to classify and steps 4-6 have nothing
+/// to explain. `"detector":"not-run"` is there so no caller mistakes this
+/// for `xenon_opc::package_loss::detect_package_losses` having actually
+/// executed and returned clean: it did not run, and wiring it in would
+/// require a `ChangeSet` this crate cannot produce (see
+/// [`Engine::serialize`]'s doc comment). The moment a real dirty-part
+/// write path lands, this constant must be deleted, not extended — a
+/// computed report is the only honest thing to return once edits are
+/// possible.
+///
+/// Field order is pinned by this module's own tests (no JSON library
+/// exists in this workspace, the same posture `crate::error::XnError::
+/// record`'s field-order test already established).
+const UNEDITED_LOSS_SUMMARY: &str = concat!(
+    r#"{"explained":[],"unexplained":[],"#,
+    r#""detector":"not-run","mode":"unedited-verbatim"}"#
+);
+
 /// An opened document. Read-only so far — see the module doc comment for
 /// the full list of not-yet-implemented spec methods.
 #[derive(Debug)]
 pub struct Engine {
     package: Package,
-    /// The `blobs[0]` bytes, retained verbatim.
+    /// API-REQ-28's `blobs[0]` ("document"), retained verbatim: the exact
+    /// bytes handed to [`Engine::open`], byte-for-byte, before any ZIP or
+    /// OPC interpretation.
     ///
-    /// **Why a copy rather than a borrow or a re-derivation.**
-    /// [`Engine::render_png`] hands raw `.pptx` bytes to
-    /// [`render_slide_png_with_theme`], whose whole pipeline
-    /// (`Package::open` -> lift -> layout -> raster) starts from bytes;
-    /// [`Package`] itself keeps inflated *parts*, not the original
-    /// container, so the bytes cannot be recovered from `package`, and
-    /// [`Blob`]'s borrow cannot outlive the [`Engine::open`] call that
-    /// received it. SPEC-07's own WASM section already names this exact
-    /// cost and accepts it — "the retained-blob copy that makes replay
-    /// possible is the one deliberate duplicate of the document in worker
-    /// memory, counted in the budget notes" — so retaining it here is the
-    /// spec's own architecture, not an accident. The copy is made only
-    /// after `Package::open` succeeds, so a doomed open (garbage bytes, a
-    /// CFB envelope, a blown container ceiling) never pays for it.
+    /// **Why a copy is unavoidable here — two independent reasons, both
+    /// real.** First, [`Engine::render_png`] hands raw `.pptx` bytes to
+    /// [`render_slide_png_with_theme`], whose whole pipeline (`Package::
+    /// open` -> lift -> layout -> raster) starts from bytes; [`Package`]
+    /// itself keeps inflated *parts*, not the original container, so the
+    /// bytes cannot be recovered from `package`, and [`Blob`]'s borrow
+    /// cannot outlive the [`Engine::open`] call that received it. Second,
+    /// SPEC-03's write path needs the original *container* stream for the
+    /// lifetime of the engine: IO-REQ-6/7's clean-part rule says an
+    /// unedited part streams back its original **compressed** bytes and is
+    /// never decompressed-then-recompressed, and the only place those
+    /// compressed bytes exist is the input file — `xenon_model::package::
+    /// Part::bytes` is the *decompressed* content, so reconstructing the
+    /// archive from a `Package` alone would mean recompressing every clean
+    /// part, which is precisely what IO-REQ-7 forbids and what would break
+    /// the byte-identity property `crates/xenon-opc/tests/
+    /// roundtrip_write.rs` pins.
+    ///
+    /// SPEC-07's own WASM section already names this exact cost and
+    /// accepts it — "the retained-blob copy that makes replay possible is
+    /// the one deliberate duplicate of the document in worker memory,
+    /// counted in the budget notes" — so retaining it here is the spec's
+    /// own architecture, not an accident. The copy is made only after
+    /// `Package::open` succeeds, so a doomed open (garbage bytes, a CFB
+    /// envelope, a blown container ceiling) never pays for it.
     ///
     /// This is also what makes API-REQ-26's "per-slide results are
     /// byte-identical regardless of call order or interleaving" cheap to
@@ -97,6 +156,10 @@ pub struct Engine {
     /// slice does *not* satisfy API-REQ-1's "layout cached per slide"
     /// performance clause — nothing is cached at all yet, and each call
     /// re-opens the package from scratch.
+    ///
+    /// This field is written once at `open` and never mutated: SPEC-03's
+    /// "`serialize` never rebases the as-opened baseline" is enforced by
+    /// there being no code that can write it again.
     document: Vec<u8>,
 }
 
@@ -204,8 +267,9 @@ impl Engine {
         let xml_limits = XmlLimits::default();
         let package = Package::open(blobs[0].bytes, &opc_limits, &xml_limits)
             .map_err(|e| map_package_error("open", &e))?;
-        // Retained only after the open succeeds — see the `document`
-        // field's own doc comment for why the copy exists at all.
+        // Retained only after the open succeeds — a rejected document
+        // never costs a copy (see the `document` field's own doc comment
+        // for why the copy exists at all).
         let document = blobs[0].bytes.to_vec();
         Ok(Engine { package, document })
     }
@@ -481,6 +545,86 @@ impl Engine {
         })?;
         render_slide_png_with_theme(&self.document, part_name, opts.scale_fx)
             .map_err(|e| map_render_slide_error("render_png", &e))
+    }
+
+    /// SPEC-07's `serialize` (Rust surface listing:
+    /// `serialize(&mut self) -> Result<(Vec<u8>, String), XnError>`) —
+    /// **the zero-edit verbatim round trip, and nothing else**.
+    ///
+    /// What this actually does: re-read the retained input stream's
+    /// central directory ([`read_inventory`]), then hand every member to
+    /// `xenon_opc::writer::reserialize_unedited`, which copies each one's
+    /// still-compressed bytes/name/method/CRC/declared size out of that
+    /// same stream, in the same order, and reassembles the archive under
+    /// SPEC-03's pinned ZIP writer settings. This is IO-A7's plan with
+    /// every slot taking the `Emit::Raw` arm — the whole "no parts are
+    /// dirty" case, which on the checked-in `corpus/00_smoke` fixtures
+    /// reproduces the original file **byte for byte** (proven below
+    /// through this method, and independently at the layer beneath by
+    /// `crates/xenon-opc/tests/roundtrip_write.rs`, whose own module doc
+    /// explains why byte identity — as opposed to mere semantic
+    /// equivalence — is a property of how those fixtures were built).
+    ///
+    /// # What is NOT implemented, stated plainly
+    ///
+    /// 1. **Dirty-part rewriting.** There is no re-emit path here at all.
+    ///    Every member takes the raw-copy arm unconditionally, because
+    ///    nothing in this `Engine` can mark a part dirty: `apply_transaction`,
+    ///    `last_changeset` and `reset_mutations` are all still unimplemented
+    ///    (module doc comment). So this method cannot lose an edit — there
+    ///    are no edits — but neither can it write one. App K B.5's write
+    ///    side and `xenon_model`'s `emit_children` merge remain unwired.
+    /// 2. **Loss-summary computation.** No detector runs. The returned
+    ///    `String` is the fixed [`UNEDITED_LOSS_SUMMARY`] constant, which
+    ///    labels itself `"detector":"not-run"` for exactly this reason.
+    ///    `xenon_opc::package_loss::detect_package_losses` (IO-A4 steps
+    ///    1-4 at the container layer) does exist one crate down, but it
+    ///    takes a `ChangeSet` describing which deltas are *authorized*,
+    ///    and with no mutation surface the only `ChangeSet` this crate
+    ///    could construct is the empty one — against a byte-identical
+    ///    output that reduces to a tautology, and calling it would dress
+    ///    up "we made no edits" as "we verified no loss". The two are not
+    ///    the same claim, and this method makes only the first.
+    /// 3. **The `E_SERIALIZE` zero-silent-loss gate** (SPEC-03 step 6 /
+    ///    App D row 9: unexplained findings mean the error is returned and
+    ///    *no bytes* are emitted) therefore cannot fire, because (2) never
+    ///    produces a finding. `E_SERIALIZE` is reachable from here only
+    ///    through the writer's own format ceilings — see
+    ///    [`crate::error::map_write_error`].
+    /// 4. **Per-operation limits/options.** `OpcLimits::default()` is used,
+    ///    matching [`Engine::open`]; API-REQ-19's "engine-wide limits fixed
+    ///    at open" is honored only in the sense that both calls use the
+    ///    same defaults — `open` does not yet store a limits profile for
+    ///    `serialize` to inherit, because `opts_json` is still unparsed.
+    ///
+    /// `&mut self` matches the spec signature exactly. This slice does not
+    /// need it (nothing is mutated; `document` is written once at `open`
+    /// and read-only thereafter), but SPEC-03's "repeated serialization of
+    /// an unchanged engine is byte-identical; `serialize` never rebases
+    /// the as-opened baseline" is a statement about a method that *may*
+    /// touch engine state, and a real dirty-part path will. Taking `&mut`
+    /// now means that lands without an API break — and the repeat-call
+    /// byte-identity property is pinned by a test below regardless.
+    ///
+    /// # Errors
+    /// Container-class errors if the retained bytes' central directory
+    /// cannot be re-read (in practice unreachable: [`Engine::open`]
+    /// already parsed the same bytes successfully, and they are immutable
+    /// afterwards — but it is mapped rather than unwrapped, because
+    /// "cannot happen" is not a licence to panic under this crate's
+    /// `clippy::unwrap_used` deny), and `E_SERIALIZE` / `E_RESOURCE` /
+    /// `E_NOT_OPC` from the writer per [`crate::error::map_write_error`].
+    /// Both stages report as `serialize.zip` (SPEC-19 OBS-REQ-5's stage
+    /// vocabulary: `serialize.emit` / `serialize.zip` / `serialize.loss`;
+    /// this method only ever reaches the middle one, since it emits
+    /// nothing and detects nothing).
+    pub fn serialize(&mut self) -> Result<(Vec<u8>, String), XnError> {
+        let opc_limits = OpcLimits::default();
+        let inventory = read_inventory(&self.document, &opc_limits)
+            .map_err(|e| map_container_error("serialize.zip", &e))?;
+        let bytes = reserialize_unedited(&self.document, &inventory.members, &opc_limits)
+            .map_err(|e| map_write_error("serialize.zip", &e))?;
+        Ok((bytes, String::from(UNEDITED_LOSS_SUMMARY)))
     }
 }
 
@@ -1023,5 +1167,207 @@ mod tests {
         // rejected argument must not have poisoned or half-consumed
         // anything (nothing ran, so nothing could have).
         assert!(engine.verify("{}").is_ok());
+    }
+
+    // ------------------------------------------------- Engine::serialize
+
+    /// Every checked-in `corpus/00_smoke` package. The same four
+    /// `crates/xenon-opc/tests/roundtrip_write.rs` uses one layer down —
+    /// deliberately the identical set, so a fixture that stops round-
+    /// tripping fails at both layers and the difference between "the
+    /// writer broke" and "the Engine wiring broke" is visible from which
+    /// suites go red.
+    const SMOKE_FIXTURES: [&str; 4] = ["ascii-text", "minimal", "one-title", "three-slides"];
+
+    fn smoke_fixture_bytes(name: &str) -> Vec<u8> {
+        let path = corpus_path(&format!("{name}.pptx"));
+        fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    fn open_bytes(bytes: &[u8]) -> Engine {
+        let blobs = [Blob {
+            name: "document",
+            bytes,
+        }];
+        Engine::open(&blobs, "{}").expect("open document bytes")
+    }
+
+    /// Byte comparison that fails with the first differing offset and both
+    /// lengths instead of dumping two multi-kilobyte `Vec<u8>` literals
+    /// into the test log (what a bare `assert_eq!` on these would do).
+    fn assert_byte_identical(label: &str, got: &[u8], want: &[u8]) {
+        if got == want {
+            return;
+        }
+        let first_diff = (0..got.len().min(want.len())).find(|&i| got[i] != want[i]);
+        panic!(
+            "{label}: not byte-identical (got {} bytes, want {} bytes, first differing \
+             offset {first_diff:?})",
+            got.len(),
+            want.len()
+        );
+    }
+
+    /// The headline pin, through the real public entry point: open a real
+    /// `.pptx` with `Engine::open` and re-emit it with `Engine::serialize`
+    /// — the result is the original file, byte for byte, for every
+    /// `00_smoke` fixture. Four different fixtures of four different sizes
+    /// also rule out a stub that returns one memorized blob.
+    #[test]
+    fn serialize_reproduces_every_smoke_fixture_byte_for_byte() {
+        for name in SMOKE_FIXTURES {
+            let original = smoke_fixture_bytes(name);
+            let mut engine = open_bytes(&original);
+            let (bytes, _loss) = engine.serialize().expect("serialize must succeed");
+            assert_byte_identical(name, &bytes, &original);
+        }
+    }
+
+    /// SPEC-03's own write-path sentence: "Repeated serialization of an
+    /// unchanged engine is byte-identical; `serialize` never rebases the
+    /// as-opened baseline." Both halves are checked — pass 2 equals pass 1
+    /// *and* pass 2 still equals the original input, so a hypothetical
+    /// implementation that quietly re-baselined onto its own previous
+    /// output would fail the second assertion even while passing the
+    /// first. The loss summary must be stable across calls too.
+    #[test]
+    fn repeated_serialize_on_an_unchanged_engine_is_byte_identical() {
+        for name in SMOKE_FIXTURES {
+            let original = smoke_fixture_bytes(name);
+            let mut engine = open_bytes(&original);
+            let (first, first_loss) = engine.serialize().expect("serialize pass 1");
+            let (second, second_loss) = engine.serialize().expect("serialize pass 2");
+            assert_byte_identical(&format!("{name}: pass 2 vs pass 1"), &second, &first);
+            assert_byte_identical(&format!("{name}: pass 2 vs original"), &second, &original);
+            assert_eq!(first_loss, second_loss, "{name}: loss summary drifted");
+        }
+    }
+
+    /// The output is a real package, not merely a byte string that happens
+    /// to match: feed `serialize`'s bytes straight back into
+    /// `Engine::open` and ask the reopened engine the same `"meta"`
+    /// question. Nothing here trusts the byte comparison above — this path
+    /// would still hold for a writer that produced a *different* but
+    /// equally valid archive.
+    #[test]
+    fn serialized_bytes_reopen_through_engine_open_with_identical_meta() {
+        for name in SMOKE_FIXTURES {
+            let original = smoke_fixture_bytes(name);
+            let mut engine = open_bytes(&original);
+            let before = engine
+                .model_view(r#"{"kind":"meta"}"#)
+                .expect("meta before serialize");
+            let (bytes, _loss) = engine.serialize().expect("serialize must succeed");
+
+            let mut reopened = open_bytes(&bytes);
+            let after = reopened
+                .model_view(r#"{"kind":"meta"}"#)
+                .expect("meta after reopening serialized bytes");
+            assert_eq!(
+                after, before,
+                "{name}: reopened package reports different meta"
+            );
+        }
+    }
+
+    /// ORDER, checked structurally rather than inferred from the byte
+    /// comparison: the members of the serialized archive appear in the
+    /// input's member order with the same names, methods, CRCs and
+    /// declared sizes (IO-REQ-9 / IO-INV-5 — "original slots ... this
+    /// module does not reorder"). A writer that sorted its members, or
+    /// dropped/duplicated one, fails here with the offending index named.
+    #[test]
+    fn serialize_preserves_member_order_and_identity_for_every_fixture() {
+        let limits = OpcLimits::default();
+        for name in SMOKE_FIXTURES {
+            let original = smoke_fixture_bytes(name);
+            let mut engine = open_bytes(&original);
+            let (bytes, _loss) = engine.serialize().expect("serialize must succeed");
+
+            let before = read_inventory(&original, &limits).expect("inventory of the original");
+            let after = read_inventory(&bytes, &limits).expect("inventory of the serialized bytes");
+            assert_eq!(
+                before.members.len(),
+                after.members.len(),
+                "{name}: member count changed"
+            );
+            for (i, (b, a)) in before.members.iter().zip(after.members.iter()).enumerate() {
+                assert_eq!(
+                    String::from_utf8_lossy(&b.name_raw),
+                    String::from_utf8_lossy(&a.name_raw),
+                    "{name}: member {i} reordered or renamed"
+                );
+                assert_eq!(b.method, a.method, "{name}: member {i} method changed");
+                assert_eq!(b.crc32, a.crc32, "{name}: member {i} CRC changed");
+                assert_eq!(
+                    b.uncompressed_size, a.uncompressed_size,
+                    "{name}: member {i} declared size changed"
+                );
+            }
+        }
+    }
+
+    /// The loss summary's exact bytes and field order (an exact match, not
+    /// a `.contains` check — the same posture `crate::error`'s own
+    /// record-shape test uses).
+    #[test]
+    fn serialize_returns_the_exact_unedited_loss_summary() {
+        let original = smoke_fixture_bytes("minimal");
+        let mut engine = open_bytes(&original);
+        let (_bytes, loss) = engine.serialize().expect("serialize must succeed");
+        assert_eq!(
+            loss,
+            r#"{"explained":[],"unexplained":[],"detector":"not-run","mode":"unedited-verbatim"}"#
+        );
+    }
+
+    /// The honesty pin, kept as its own named test so that deleting it is
+    /// a visible act: the two empty arrays are a structural consequence of
+    /// the verbatim write path, NOT the output of a loss detector, and the
+    /// payload has to keep saying so. An implementation that started
+    /// returning a bare `{"explained":[],"unexplained":[]}` would be
+    /// claiming a clean detector run it never performed, and fails here.
+    #[test]
+    fn the_loss_summary_never_silently_claims_a_detector_result() {
+        let original = smoke_fixture_bytes("three-slides");
+        let mut engine = open_bytes(&original);
+        let (_bytes, loss) = engine.serialize().expect("serialize must succeed");
+        assert!(
+            loss.contains(r#""detector":"not-run""#),
+            "loss summary must disclaim the detector it never ran, got: {loss}"
+        );
+    }
+
+    /// App L C.2's "leaves engine state unchanged", checked with reads
+    /// *interleaved* between two `serialize` calls rather than back to
+    /// back: a serialize must not disturb the read surface, and a read
+    /// must not disturb the next serialize. The closing assertion is the
+    /// load-bearing one — an implementation that consumed or rebased its
+    /// retained baseline during the first call cannot still produce the
+    /// original bytes after an intervening `model_view`.
+    #[test]
+    fn serialize_leaves_the_engine_usable_and_answering_identically() {
+        let original = smoke_fixture_bytes("three-slides");
+        let mut engine = open_bytes(&original);
+        let count_before = engine.slide_count();
+        let meta_before = engine
+            .model_view(r#"{"kind":"meta"}"#)
+            .expect("meta before serialize");
+        assert_eq!(count_before, 3, "fixture sanity: three-slides has 3 slides");
+
+        let (_bytes, _loss) = engine.serialize().expect("first serialize must succeed");
+
+        assert_eq!(engine.slide_count(), count_before);
+        assert_eq!(
+            engine
+                .model_view(r#"{"kind":"meta"}"#)
+                .expect("meta after serialize"),
+            meta_before
+        );
+
+        let (again, _loss) = engine
+            .serialize()
+            .expect("serialize must still work after intervening reads");
+        assert_byte_identical("three-slides: serialize after reads", &again, &original);
     }
 }

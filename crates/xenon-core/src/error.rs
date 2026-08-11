@@ -16,28 +16,49 @@
 //! only ever receive an already-mapped [`XnError`] from an [`crate::
 //! engine::Engine`] method.
 //!
-//! **Not yet mapped here** (an honest scope note, not an oversight this
+//! **Newly mapped this run**: `xenon_opc::writer::WriteError`, via
+//! [`map_write_error`] — [`crate::engine::Engine::serialize`] now reaches
+//! the IO-A7 writer, so the write side needs its catalog row (App D 9
+//! `E_SERIALIZE`) exactly as the read side already had one. That mapping
+//! covers only the writer's own failure surface; it says nothing about the
+//! zero-silent-loss gate (`E_SERIALIZE`'s *other* documented trigger, an
+//! unexplained loss-detector finding), because no loss detector runs
+//! anywhere in this crate yet — see [`crate::engine::Engine::serialize`]'s
+//! own doc comment for that gap, stated in full.
+//!
+//! **Still not mapped here** (an honest scope note, not an oversight this
 //! run missed): `xenon_model::lift::LiftError`, `xenon_model::edit::
-//! EditError`, `xenon_opc::writer::WriteError`. None of them are
-//! reachable from any [`crate::engine::Engine`] method that exists today
-//! (`open`/`slide_count`/`slide_size_emu`/`render_png`/`model_view`), and
-//! `EditError`'s own doc comment already states it deliberately sits
-//! outside this catalog until a real `apply_transaction` lands ("a
-//! first-slice standalone function is not the API boundary those codes
-//! describe"). Extend this module's `map_*` functions, not a second file,
-//! when that day comes — which is exactly what [`map_render_slide_error`]
-//! does for `crate::render::RenderSlideError`, newly reachable now that
-//! `Engine::render_png` exists.
+//! EditError`. Neither is reachable from any [`crate::engine::Engine`]
+//! method that exists today (`open`/`slide_count`/`slide_size_emu`/
+//! `render_png`/`model_view`/`verify`/`serialize`), and `EditError`'s own
+//! doc comment already states it deliberately sits outside this catalog
+//! until a real `apply_transaction` lands ("a first-slice standalone
+//! function is not the API boundary those codes describe"). Extend this
+//! module's `map_*` functions, not a second file, when that day comes —
+//! which is exactly what [`map_render_slide_error`] does for `crate::
+//! render::RenderSlideError`, newly reachable now that `Engine::
+//! render_png` exists.
 //!
 //! **Now mapped, this slice:** `xenon_opc::package_loss::
 //! DetectPackageLossesError` ([`map_detect_package_losses_error`]) — the
 //! first real (non-test) caller of `xenon_opc::changeset::ChangeSet`/
 //! `xenon_opc::package_loss::detect_package_losses` anywhere in this
 //! workspace, `crate::container_loss::verify_no_silent_loss`.
+//!
+//! **Newly mapped this run**: `xenon_opc::writer::WriteError`, via
+//! [`map_write_error`] — [`crate::engine::Engine::serialize`] now reaches
+//! the IO-A7 writer, so the write side needs its catalog row (App D 9
+//! `E_SERIALIZE`) exactly as the read side already had one. That mapping
+//! covers only the writer's own failure surface; it says nothing about the
+//! zero-silent-loss gate (`E_SERIALIZE`'s *other* documented trigger, an
+//! unexplained loss-detector finding), because no loss detector runs
+//! anywhere in this crate yet — see [`crate::engine::Engine::serialize`]'s
+//! own doc comment for that gap, stated in full.
 
 use xenon_model::package::PackageError;
 use xenon_opc::container::ContainerError;
 use xenon_opc::package_loss::DetectPackageLossesError;
+use xenon_opc::writer::WriteError;
 
 use crate::render::RenderSlideError;
 
@@ -401,6 +422,57 @@ pub fn map_render_slide_error(stage: &str, e: &RenderSlideError) -> XnError {
     }
 }
 
+/// The `WriteError` -> `XnError` mapping (SPEC-07 Appendix D row 9:
+/// `E_SERIALIZE` is "write-back failed: dirty-part emit, ZIP, or an
+/// *unexplained* loss-detector finding ... no bytes emitted"). Reached
+/// from [`crate::engine::Engine::serialize`], the only writer call site
+/// above this layer today.
+///
+/// **`Read` deliberately delegates to [`map_container_error`] rather than
+/// collapsing to `E_SERIALIZE`.** `WriteError::Read` is not a writer
+/// failure at all: it is `xenon_opc::container::read_member_raw_bytes`
+/// refusing to hand back one member's still-compressed bytes, i.e. an
+/// input-side fact discovered late (a malformed local header, member data
+/// running past end-of-file, or the `max_part_bytes` ceiling). Two of
+/// those have precise catalog rows already — `E_RESOURCE` even carries the
+/// breached ceiling's name in its `details` — and flattening them into
+/// `E_SERIALIZE` would throw that precision away to say only "writing
+/// failed", which the `stage` string already says. The catalog code
+/// carries the *class* of failure; the stage carries *where* it happened
+/// (SPEC-19's own stage vocabulary names `serialize.emit`/`serialize.zip`/
+/// `serialize.loss` for exactly this purpose), so both facts survive.
+///
+/// The writer's own three variants — `TooManyMembers`, `NameTooLong`,
+/// `Requires64` — are genuine write-back failures with no other catalog
+/// home, and are App D row 9's "ZIP" clause verbatim. Note that all three
+/// are *format ceilings of this writer*, not corrupt input: a package that
+/// opened cleanly can still fail to write back if it needs ZIP64 output,
+/// which `xenon_opc::writer` does not implement (its own module doc says
+/// so). That combination is honest to surface as `E_SERIALIZE` — the
+/// engine really cannot produce bytes — rather than as `E_INTERNAL`, which
+/// would imply a defect rather than a documented unimplemented capability.
+#[must_use]
+pub fn map_write_error(stage: &str, e: &WriteError) -> XnError {
+    match e {
+        WriteError::Read(inner) => map_container_error(stage, inner),
+        WriteError::TooManyMembers => XnError::new(
+            XnCode::Serialize,
+            stage,
+            "E_SERIALIZE: too many members for a non-ZIP64 end-of-central-directory record",
+        ),
+        WriteError::NameTooLong { len } => XnError::new(
+            XnCode::Serialize,
+            stage,
+            format!("E_SERIALIZE: member name too long for a ZIP local header ({len} bytes)"),
+        ),
+        WriteError::Requires64 { detail } => XnError::new(
+            XnCode::Serialize,
+            stage,
+            format!("E_SERIALIZE: ZIP64 output required but not implemented: {detail}"),
+        ),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -649,5 +721,74 @@ mod tests {
         assert!(a.message().contains("unclosed p:sp"), "{}", a.message());
         assert!(b.message().contains("bad attribute"), "{}", b.message());
         assert_ne!(a.record(), b.record());
+    }
+
+    /// Every `WriteError` variant maps to its documented catalog code —
+    /// STRUCTURE across all four variants, including the deliberate
+    /// non-`E_SERIALIZE` delegation on `Read` (see [`map_write_error`]'s
+    /// own doc comment for why that arm is not flattened to code 9).
+    #[test]
+    fn map_write_error_covers_every_variant_with_the_right_code() {
+        let too_many = map_write_error("serialize.zip", &WriteError::TooManyMembers);
+        assert_eq!(too_many.code(), 9);
+        assert_eq!(too_many.name(), "E_SERIALIZE");
+
+        let name_too_long =
+            map_write_error("serialize.zip", &WriteError::NameTooLong { len: 70000 });
+        assert_eq!(name_too_long.code(), 9);
+        assert_eq!(name_too_long.name(), "E_SERIALIZE");
+        assert!(name_too_long.message().contains("70000"));
+
+        let requires64 = map_write_error(
+            "serialize.zip",
+            &WriteError::Requires64 {
+                detail: "central directory offset > 4 GiB",
+            },
+        );
+        assert_eq!(requires64.code(), 9);
+        assert_eq!(requires64.name(), "E_SERIALIZE");
+        assert!(requires64.message().contains("central directory offset"));
+    }
+
+    /// The `Read` arm's delegation, pinned as its own case because it is
+    /// the one arm a "everything from the writer is E_SERIALIZE" rewrite
+    /// would silently break: a ceiling breach must stay `E_RESOURCE` (4)
+    /// *and* keep naming the breached ceiling in `details`, and a
+    /// malformed member must stay `E_NOT_OPC` (2) — neither may collapse
+    /// to code 9.
+    #[test]
+    fn map_write_error_read_arm_preserves_the_underlying_container_class() {
+        let resource = map_write_error(
+            "serialize.zip",
+            &WriteError::Read(ContainerError::Resource {
+                limit: "max_part_bytes",
+            }),
+        );
+        assert_eq!(resource.code(), 4);
+        assert_eq!(resource.name(), "E_RESOURCE");
+        assert!(resource
+            .record()
+            .contains(r#""details":{"limit":"max_part_bytes"}"#));
+
+        let malformed = map_write_error(
+            "serialize.zip",
+            &WriteError::Read(ContainerError::MemberMalformed {
+                detail: "member data outside file",
+            }),
+        );
+        assert_eq!(malformed.code(), 2);
+        assert_eq!(malformed.name(), "E_NOT_OPC");
+    }
+
+    /// The `stage` a caller passes reaches the record verbatim — pinned
+    /// here on the write side because SPEC-19's stage vocabulary
+    /// (`serialize.emit`/`serialize.zip`/`serialize.loss`) is what carries
+    /// the "where" that [`map_write_error`]'s doc comment argues justifies
+    /// keeping the precise class in the `code` field.
+    #[test]
+    fn map_write_error_records_the_caller_supplied_stage() {
+        let e = map_write_error("serialize.zip", &WriteError::TooManyMembers);
+        assert_eq!(e.stage(), "serialize.zip");
+        assert!(e.record().contains(r#""stage":"serialize.zip""#));
     }
 }
