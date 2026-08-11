@@ -33,6 +33,25 @@
 //! run's task brief drew, on purpose — a second, larger hand-rolled parser
 //! is not free of bugs either, and every kind past `meta` still needs one
 //! before it can do anything real.
+//!
+//! **Second consumer, this run (`Engine::thumbnail_png`'s `opts_json`).**
+//! Every SPEC-07 method takes its arguments as "UTF-8 JSON against
+//! published schemas" (API-REQ-6..10's own wording; API-REQ-28's "Unknown
+//! JSON option fields are ignored" forward-compatibility rule applies to
+//! `opts_json` exactly as it does to `query_json`), so
+//! [`crate::engine::Engine::thumbnail_png`] needs the *same* top-level-
+//! field lookup out of the *same* envelope grammar — for one integer,
+//! `max_edge`, instead of one string, `kind`. That lookup lives here,
+//! sharing this module's `skip_ws`/`parse_string`/`skip_value`
+//! primitives ([`extract_top_level_raw`], which
+//! [`extract_top_level_kind`] is now itself expressed in terms of), rather
+//! than as a second hand-rolled scanner somewhere else: a duplicate
+//! `skip_value` is precisely the thing that would drift, and the traps its
+//! own tests already pin (a `}` inside a string value, an escaped quote, a
+//! nested container) are identical for both callers. The module keeps its
+//! `model_view` name because that is still the only *query* surface it
+//! serves; the JSON-emission half of the same no-`serde_json` posture
+//! already lives one module over, in [`crate::error::json_string`].
 
 use crate::error::{json_string, XnCode, XnError};
 
@@ -304,49 +323,60 @@ fn skip_container(chars: &[char], i: usize, open: char, close: char) -> Result<u
     }
 }
 
-/// Parse `query_json` as a top-level JSON object and return its `"kind"`
-/// field's string value, if any (`Ok(None)` when the object parses but has
-/// no `"kind"` key at all). **Duplicate `"kind"` keys: last one wins** —
-/// this project's own standing test-coverage rule calls out "overwriting
-/// an already-populated value" as a real, previously-missed bug class, so
-/// this function's own loop deliberately *keeps assigning* to `kind` on
-/// every match rather than short-circuiting on the first hit (a `if
-/// kind.is_none() { kind = Some(value) }` guard would silently prefer the
-/// *first* key instead and this project has no documented reason to prefer
-/// first-over-last for repeated JSON object keys — "last write wins" is the
-/// behavior every mainstream JSON decoder this ecosystem's callers are
-/// likely to have used already converges on, so it is the least surprising
-/// choice here too). Every field that is not `"kind"`, and any content
-/// after the top-level object's closing `}` besides trailing whitespace,
-/// is an error — being strict here catches caller mistakes (a stray
-/// trailing comma, a second top-level value) rather than silently ignoring
-/// them.
-pub(crate) fn extract_top_level_kind(query_json: &str) -> Result<Option<String>, String> {
-    let chars: Vec<char> = query_json.chars().collect();
+/// Parse `json` as a top-level JSON object and return the **raw source
+/// text** of its field named `key`, if any (`Ok(None)` when the object
+/// parses but has no such key at all). Every other field's value is
+/// skipped structurally via [`skip_value`], which is what lets both
+/// callers tolerate arbitrary fields they do not understand (API-REQ-28's
+/// "Unknown JSON option fields are ignored" forward-compatibility rule).
+/// The returned slice is the value's own bytes exactly as the caller wrote
+/// them (`"meta"` *including* its quotes, `256`, `{"a":1}`), leaving the
+/// typed interpretation to the caller — [`extract_top_level_kind`] wants a
+/// JSON string, [`extract_top_level_integer`] wants a JSON integer, and
+/// neither has to teach this walker about the other's type.
+///
+/// **Duplicate keys: last one wins** — this project's own standing
+/// test-coverage rule calls out "overwriting an already-populated value" as
+/// a real, previously-missed bug class, so this function's own loop
+/// deliberately *keeps assigning* on every match rather than
+/// short-circuiting on the first hit (a `if found.is_none() { … }` guard
+/// would silently prefer the *first* key instead and this project has no
+/// documented reason to prefer first-over-last for repeated JSON object
+/// keys — "last write wins" is the behavior every mainstream JSON decoder
+/// this ecosystem's callers are likely to have used already converges on,
+/// so it is the least surprising choice here too). **Because the walker
+/// now skips every occurrence structurally and only *then* types the
+/// surviving one, last-wins holds even when the losing duplicate has a
+/// different JSON type** (`{"kind":5,"kind":"meta"}` answers `"meta"`);
+/// the previous, `kind`-specialized loop typed each occurrence as it went
+/// and so rejected that input outright, contradicting the very rule its own
+/// doc comment stated. Any content after the top-level object's closing `}`
+/// besides trailing whitespace is an error — being strict here catches
+/// caller mistakes (a stray trailing comma, a second top-level value)
+/// rather than silently ignoring them.
+pub(crate) fn extract_top_level_raw(json: &str, key: &str) -> Result<Option<String>, String> {
+    let chars: Vec<char> = json.chars().collect();
     let mut i = skip_ws(&chars, 0);
     if chars.get(i) != Some(&'{') {
-        return Err("query_json must be a JSON object".to_string());
+        return Err("expected a top-level JSON object".to_string());
     }
     i = skip_ws(&chars, i + 1);
-    let mut kind: Option<String> = None;
+    let mut found: Option<String> = None;
     if chars.get(i) != Some(&'}') {
         loop {
             i = skip_ws(&chars, i);
-            let (key, next) = parse_string(&chars, i)?;
+            let (k, next) = parse_string(&chars, i)?;
             i = skip_ws(&chars, next);
             if chars.get(i) != Some(&':') {
                 return Err("expected ':' after an object key".to_string());
             }
-            i = skip_ws(&chars, i + 1);
-            if key == "kind" {
-                let (value, next) = parse_string(&chars, i)
-                    .map_err(|_| "\"kind\" must be a JSON string".to_string())?;
-                kind = Some(value); // last-wins: see doc comment above.
-                i = next;
-            } else {
-                i = skip_value(&chars, i)?;
+            let value_start = skip_ws(&chars, i + 1);
+            let value_end = skip_value(&chars, value_start)?;
+            if k == key {
+                // last-wins: see doc comment above.
+                found = Some(chars[value_start..value_end].iter().collect());
             }
-            i = skip_ws(&chars, i);
+            i = skip_ws(&chars, value_end);
             match chars.get(i) {
                 Some(',') => {
                     i += 1;
@@ -355,7 +385,7 @@ pub(crate) fn extract_top_level_kind(query_json: &str) -> Result<Option<String>,
                     i += 1;
                     break;
                 }
-                _ => return Err("expected ',' or '}' in the query object".to_string()),
+                _ => return Err("expected ',' or '}' in the top-level object".to_string()),
             }
         }
     } else {
@@ -363,9 +393,57 @@ pub(crate) fn extract_top_level_kind(query_json: &str) -> Result<Option<String>,
     }
     let end = skip_ws(&chars, i);
     if end != chars.len() {
-        return Err("trailing content after the top-level query object".to_string());
+        return Err("trailing content after the top-level object".to_string());
     }
-    Ok(kind)
+    Ok(found)
+}
+
+/// [`extract_top_level_raw`] for the one field API-REQ-4/5's query
+/// envelope names, typed as the JSON string the grammar requires
+/// (`Ok(None)` when the object parses but has no `"kind"` key at all; an
+/// `Err` when it is present but is not a string).
+pub(crate) fn extract_top_level_kind(query_json: &str) -> Result<Option<String>, String> {
+    match extract_top_level_raw(query_json, "kind")? {
+        None => Ok(None),
+        Some(raw) => {
+            let raw_chars: Vec<char> = raw.chars().collect();
+            parse_string(&raw_chars, 0)
+                .map(|(value, _)| Some(value))
+                .map_err(|_| "\"kind\" must be a JSON string".to_string())
+        }
+    }
+}
+
+/// [`extract_top_level_raw`] typed as a JSON **integer** — the shape
+/// [`crate::engine::Engine::thumbnail_png`]'s `max_edge` option needs
+/// (SPEC-05 RN-REQ-8's "`max_edge` $\le$ 0 is `E_INVALID_ARG`" is the
+/// *caller's* check, deliberately not this function's: a `0` or `-1` that
+/// really is in the JSON must reach the caller as a value so the caller can
+/// produce that specific catalog error, rather than being flattened into a
+/// generic parse failure here).
+///
+/// Only the integer subset of JSON numbers is accepted: an optional `-`
+/// then ASCII digits, nothing else. `1.0`, `1e3`, `"256"`, `true` and
+/// `null` are all rejected, even though [`skip_value`] happily walks past
+/// every one of them structurally — a pixel count is a count, and silently
+/// truncating `1.9` to `1` (or coercing a stringly-typed `"256"`) is
+/// exactly the sort of quiet reinterpretation API-REQ-28's "every argument
+/// validated pre-dispatch" rule exists to prevent. Values outside `i64` are
+/// rejected too, so no caller-supplied digit string can reach the scale
+/// arithmetic as a wrapped or saturated number.
+pub(crate) fn extract_top_level_integer(json: &str, key: &str) -> Result<Option<i64>, String> {
+    let Some(raw) = extract_top_level_raw(json, key)? else {
+        return Ok(None);
+    };
+    let digits = raw.strip_prefix('-').unwrap_or(&raw);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "field {key:?} must be a JSON integer, got {raw}"
+        ));
+    }
+    raw.parse::<i64>().map(Some).map_err(|_| {
+        format!("field {key:?} value {raw} does not fit in a 64-bit signed integer")
+    })
 }
 
 /// [`extract_top_level_kind`], mapped to the [`XnError`] the caller-facing
@@ -434,6 +512,100 @@ mod tests {
         assert_eq!(
             extract_top_level_kind(r#"{"kind":"meta","kind":"document"}"#).unwrap(),
             Some("document".to_string())
+        );
+    }
+
+    /// The same last-wins rule, across *different JSON types* — the case
+    /// the pre-[`extract_top_level_raw`] loop got wrong (it typed each
+    /// occurrence as it walked, so a non-string first duplicate aborted the
+    /// whole parse instead of losing to the later one). Both orders are
+    /// asserted so this is a genuine "the surviving occurrence decides"
+    /// rule, not a coincidence of which position happens to be a string.
+    #[test]
+    fn duplicate_kind_keys_of_mixed_json_types_still_resolve_to_the_last_one() {
+        assert_eq!(
+            extract_top_level_kind(r#"{"kind":5,"kind":"meta"}"#).unwrap(),
+            Some("meta".to_string())
+        );
+        assert!(
+            extract_top_level_kind(r#"{"kind":"meta","kind":5}"#).is_err(),
+            "a non-string LAST occurrence must still lose the type check"
+        );
+    }
+
+    /// `max_edge`'s own extraction (`Engine::thumbnail_png`'s one option):
+    /// present, absent, and negative — the negative case must come back as
+    /// a *value*, not a parse error, because SPEC-05 RN-REQ-8's
+    /// "`max_edge` <= 0 is `E_INVALID_ARG`" is the caller's judgement to
+    /// make.
+    #[test]
+    fn extracts_an_integer_option_including_zero_and_negative_values() {
+        assert_eq!(
+            extract_top_level_integer(r#"{"max_edge":128}"#, "max_edge").unwrap(),
+            Some(128)
+        );
+        assert_eq!(
+            extract_top_level_integer(r#"{}"#, "max_edge").unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_top_level_integer(r#"{"other":1}"#, "max_edge").unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_top_level_integer(r#"{"max_edge":0}"#, "max_edge").unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            extract_top_level_integer(r#"{"max_edge":-7}"#, "max_edge").unwrap(),
+            Some(-7)
+        );
+    }
+
+    /// The non-integer JSON shapes [`skip_value`] would happily walk past
+    /// must all be rejected rather than silently truncated or coerced.
+    #[test]
+    fn rejects_non_integer_json_values_for_an_integer_option() {
+        for bad in [
+            r#"{"max_edge":1.9}"#,
+            r#"{"max_edge":1e3}"#,
+            r#"{"max_edge":"256"}"#,
+            r#"{"max_edge":true}"#,
+            r#"{"max_edge":null}"#,
+            r#"{"max_edge":[256]}"#,
+            r#"{"max_edge":{"px":256}}"#,
+        ] {
+            assert!(
+                extract_top_level_integer(bad, "max_edge").is_err(),
+                "{bad} must not parse as an integer option"
+            );
+        }
+    }
+
+    /// A digit string too large for `i64` must fail loudly, never wrap or
+    /// saturate into the render-scale arithmetic.
+    #[test]
+    fn rejects_an_integer_option_outside_i64() {
+        assert!(
+            extract_top_level_integer(r#"{"max_edge":99999999999999999999}"#, "max_edge").is_err()
+        );
+    }
+
+    /// Same last-wins rule for the integer extractor, and the same
+    /// forward-compatible tolerance of unrelated neighbouring fields.
+    #[test]
+    fn integer_option_is_last_wins_and_ignores_unrelated_fields() {
+        assert_eq!(
+            extract_top_level_integer(r#"{"max_edge":64,"max_edge":256}"#, "max_edge").unwrap(),
+            Some(256)
+        );
+        assert_eq!(
+            extract_top_level_integer(
+                r#"{"future":{"a":[1,2]},"max_edge":32,"scale":"1.0"}"#,
+                "max_edge"
+            )
+            .unwrap(),
+            Some(32)
         );
     }
 

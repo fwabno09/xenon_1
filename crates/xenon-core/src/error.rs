@@ -32,10 +32,18 @@
 //! first real (non-test) caller of `xenon_opc::changeset::ChangeSet`/
 //! `xenon_opc::package_loss::detect_package_losses` anywhere in this
 //! workspace, `crate::container_loss::verify_no_silent_loss`.
+//!
+//! **Also now mapped:** `crate::render::RenderSlideError`
+//! ([`map_render_slide_error`]) — the render pipeline's own failure enum,
+//! reached for the first time from a real `Engine` method
+//! ([`crate::engine::Engine::thumbnail_png`]). See that function's own doc
+//! comment for the one classification it can only make by string equality
+//! today, and why.
 
 use xenon_model::package::PackageError;
 use xenon_opc::container::ContainerError;
 use xenon_opc::package_loss::DetectPackageLossesError;
+use xenon_raster::raster::RasterError;
 
 /// The frozen v0.1 error catalog (API-REQ-25, spec07.tex §"Error model").
 /// Discriminants match the spec text's own numbering exactly:
@@ -322,6 +330,90 @@ pub fn map_detect_package_losses_error(stage: &str, e: &DetectPackageLossesError
         DetectPackageLossesError::PartUnreadable { part, source } => {
             map_container_error(&format!("{stage}.part_unreadable:{part}"), source)
         }
+    }
+}
+
+/// The `crate::render::RenderSlideError` -> `XnError` mapping — the
+/// render pipeline's own rich failure enum reaching the frozen catalog for
+/// the first time, from [`crate::engine::Engine::thumbnail_png`] (this
+/// module's own doc comment: "Extend this module's `map_*` functions, not
+/// a second file, when that day comes"). Every classification below, and
+/// the one gap this slice does *not* close:
+///
+/// - `Package` delegates straight to [`map_package_error`] — the same
+///   fatal-at-open class, reached a second time because the render path
+///   re-opens the document bytes for itself rather than borrowing an
+///   already-open `Package` (see `Engine::thumbnail_png`'s own note).
+/// - `NotShapeBearing` / `XmlParse` are `E_MALFORMED_REQUIRED`: a part the
+///   A14 content-type table already classified as a *slide* that then has
+///   no `p:cSld/p:spTree` spine, or whose XML does not parse at all, is
+///   exactly API-REQ-28's "required OOXML structure is missing" class, not
+///   `E_NOT_OPC` (the container itself was fine — it opened).
+/// - `PartNotFound` is `E_INTERNAL`: the only part name
+///   `Engine::thumbnail_png` ever passes came out of its *own* enumeration
+///   of the very same package moments earlier, so a miss here is a broken
+///   engine invariant, not anything the caller or the document did.
+/// - `Lift` is `E_INTERNAL` because `RenderSlideError::Lift`'s own doc
+///   comment already names it "`lift_part`'s internal-invariant class".
+/// - `Raster` is `E_INTERNAL` **except** for the one variant whose own
+///   catalog class is unambiguous and load-bearing: SPEC-14's render-pixel
+///   ceiling (`RasterError::PixelCap`, error-detail key `pixel_cap`) is
+///   `E_RESOURCE`, the code SEC-REQ-1/A10's ceiling story requires a
+///   caller to see.
+///
+/// **The recorded ugliness, and why it is still the right call here:**
+/// `RenderSlideError::Raster` carries a `String` (`e.to_string()`), not a
+/// typed `RasterError`, so recovering that one class means comparing
+/// against `RasterError::PixelCap.to_string()` — an exact equality against
+/// the canonical `Display` value, never a substring or prefix sniff. This
+/// is the identical idiom `crates/xenon-core/tests/pixel_cap_e2e.rs`
+/// already uses to assert the same fact, so the comparison is pinned from
+/// both sides. The honest fix is to type that variant
+/// (`Raster(RasterError)`) in `crate::render`; that is deliberately out of
+/// this slice's scope because `render.rs` carries unrelated concurrent
+/// work and the change would ripple through its existing consumers. Until
+/// then: every other raster failure (`InvalidDimensions`,
+/// `PixmapAllocation`, `Encode`, `JpegEncode`) lands on `E_INTERNAL`,
+/// which is honest — none of them is caller-shaped once `max_edge` has
+/// already been validated.
+#[must_use]
+pub fn map_render_slide_error(stage: &str, e: &crate::render::RenderSlideError) -> XnError {
+    use crate::render::RenderSlideError;
+    match e {
+        RenderSlideError::Package(inner) => map_package_error(stage, inner),
+        RenderSlideError::PartNotFound => XnError::new(
+            XnCode::Internal,
+            stage,
+            "slide part named by the engine's own part enumeration is absent from the package",
+        ),
+        RenderSlideError::NotShapeBearing => XnError::new(
+            XnCode::MalformedRequired,
+            stage,
+            "E_MALFORMED_REQUIRED: slide part has no p:cSld/p:spTree spine",
+        ),
+        RenderSlideError::XmlParse(detail) => XnError::new(
+            XnCode::MalformedRequired,
+            stage,
+            format!("E_MALFORMED_REQUIRED: slide XML parse failed: {detail}"),
+        ),
+        RenderSlideError::Lift(detail) => XnError::new(
+            XnCode::Internal,
+            stage,
+            format!("model lift internal-invariant failure: {detail}"),
+        ),
+        RenderSlideError::Raster(detail) if *detail == RasterError::PixelCap.to_string() => {
+            XnError::with_details(
+                XnCode::Resource,
+                stage,
+                format!("E_RESOURCE: {detail}"),
+                &resource_detail("pixel_cap"),
+            )
+        }
+        RenderSlideError::Raster(detail) => XnError::new(
+            XnCode::Internal,
+            stage,
+            format!("rasterization failed: {detail}"),
+        ),
     }
 }
 
