@@ -1,0 +1,360 @@
+//! App L C.7 conformance: the four implemented `extern "C"` symbols
+//! driven the way a C caller drives them, on real `.pptx` files from
+//! `corpus/00_smoke/`.
+//!
+//! **Why an integration test and not `#[cfg(test)] mod tests`.** These are
+//! deliberately *outside* the crate. An in-crate unit test can reach
+//! private helpers and can accidentally prove that the internals work while
+//! the exported surface does not; a `tests/` binary links `xenon-ffi` the
+//! way any other consumer does and can only touch `pub` items. Every call
+//! below is built from the same raw materials a C caller has — a
+//! `*const XnBlob` over a real file's bytes, a NUL-terminated `const char*`
+//! from `CString`, an out-parameter the callee writes through — so the code
+//! under test is the ABI, not a Rust-shaped shadow of it.
+//!
+//! **What these tests do NOT prove.** They run in-process, so they exercise
+//! the symbols' bodies and the calling convention rustc generates, not a
+//! real cross-language link against `xenon_ffi.dll`/`libxenon_ffi.a`
+//! (compiling a C program needs a C toolchain and a `build.rs`, neither of
+//! which this slice adds). They are also single-threaded per test: App L
+//! C.6.8's ASan/TSan concurrent-cancel battery has no counterpart here.
+#![allow(unsafe_code)] // the point of this file: call the C ABI as C does.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::ffi::CString;
+use std::fs;
+use std::path::PathBuf;
+
+use xenon_ffi::abi::{xn_close, xn_model_view, xn_open, XnBlob, XnBuf};
+use xenon_ffi::buf::xn_free_buf;
+use xenon_ffi::registry::XnHandle;
+
+/// The frozen catalog values App L C.7's header `#define`s, restated here
+/// as literals on purpose: a test that imported `XnCode` would still pass
+/// if somebody renumbered the enum, and API-REQ-25 says the numbers
+/// themselves are frozen.
+const XN_OK: i32 = 0;
+const XN_E_INVALID_ARG: i32 = 1;
+const XN_E_NOT_OPC: i32 = 2;
+const XN_E_QUERY: i32 = 11;
+const XN_E_INVALID_HANDLE: i32 = 14;
+
+fn corpus_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("corpus")
+        .join("00_smoke")
+        .join(name)
+}
+
+/// A caller-side `XnBuf` variable, deliberately pre-filled with a bogus
+/// pointer so "the callee zeroed my out-parameter" is distinguishable from
+/// "the callee left my zeroes alone".
+fn poisoned_out_buf() -> XnBuf {
+    XnBuf {
+        ptr: 0xDEAD_BEEF_usize as *mut u8,
+        len: 999,
+        cap: 999,
+    }
+}
+
+/// Build the `XnBlob` a C caller builds for `blobs[0]` (API-REQ-28's
+/// `"document"` role). `name` and `bytes` must outlive the `xn_open` call.
+fn document_blob(name: &[u8], bytes: &[u8]) -> XnBlob {
+    XnBlob {
+        name: name.as_ptr().cast::<core::ffi::c_char>(),
+        name_len: name.len(),
+        bytes: bytes.as_ptr(),
+        len: bytes.len(),
+    }
+}
+
+/// `xn_open` on a real fixture, exactly as App F's C example does it:
+/// `XnHandle h = 0; int32_t rc = xn_open(&b, 1, "{}", &h);`
+fn open_fixture(file: &str) -> (Vec<u8>, XnHandle) {
+    let bytes = fs::read(corpus_path(file)).expect("read fixture");
+    let name = b"document";
+    let blob = document_blob(name, &bytes);
+    let opts = CString::new("{}").unwrap();
+    let mut handle: XnHandle = 0;
+    let rc = unsafe { xn_open(&blob, 1, opts.as_ptr(), &mut handle) };
+    assert_eq!(rc, XN_OK, "xn_open must succeed on {file}");
+    assert_ne!(
+        handle, 0,
+        "a successful xn_open must not hand back handle 0"
+    );
+    (bytes, handle)
+}
+
+/// Read an engine-owned buffer back the way a C caller does
+/// (`ctypes.string_at(buf.ptr, buf.len)` in App F's Python example).
+fn read_buf(buf: &XnBuf) -> String {
+    assert!(!buf.ptr.is_null(), "a successful call must fill ptr");
+    assert_eq!(
+        buf.cap, buf.len,
+        "this implementation hands back exactly-sized buffers (crate::buf)"
+    );
+    let bytes = unsafe { core::slice::from_raw_parts(buf.ptr, buf.len) };
+    core::str::from_utf8(bytes)
+        .expect("model_view responses are UTF-8 JSON")
+        .to_string()
+}
+
+/// The whole spine on a real three-slide `.pptx`: open, ask a real
+/// question, read real bytes back out of an engine-owned buffer, free the
+/// buffer, close the handle. The JSON is compared byte-for-byte rather
+/// than with `contains`, so the buffer's *length* is pinned too — a
+/// off-by-one in the `XnBuf` hand-off that truncated or over-reported
+/// `len` would change this string.
+#[test]
+fn c_abi_open_model_view_free_close_round_trip_on_a_real_pptx() {
+    let (_bytes, handle) = open_fixture("three-slides.pptx");
+
+    let query = CString::new(r#"{"kind":"meta"}"#).unwrap();
+    let mut out = poisoned_out_buf();
+    let rc = unsafe { xn_model_view(handle, query.as_ptr(), &mut out) };
+    assert_eq!(rc, XN_OK);
+    assert_eq!(
+        read_buf(&out),
+        r#"{"modelview_version":"0.1","kind":"meta","slide_count":3,"slide_size_emu":{"cx":12192000,"cy":6858000}}"#
+    );
+
+    unsafe { xn_free_buf(out) };
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+/// The registry must map each handle to *its own* engine, not merely to
+/// "an" engine. Two documents with different slide counts are opened at
+/// once and interrogated in the reverse of the order they were opened, so a
+/// registry that returned the most recently allocated slot, or the first
+/// live one, would report 1 where 3 is expected (or vice versa). Closing
+/// one handle must not disturb the other.
+#[test]
+fn c_abi_two_live_handles_address_their_own_engines_and_close_independently() {
+    let (_a_bytes, three) = open_fixture("three-slides.pptx");
+    let (_b_bytes, one) = open_fixture("one-title.pptx");
+    assert_ne!(three, one, "two live engines must not share a handle value");
+
+    let query = CString::new(r#"{"kind":"meta"}"#).unwrap();
+
+    // Reverse order on purpose (second-opened first).
+    let mut out_one = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_model_view(one, query.as_ptr(), &mut out_one) },
+        XN_OK
+    );
+    assert!(read_buf(&out_one).contains(r#""slide_count":1"#));
+    unsafe { xn_free_buf(out_one) };
+
+    let mut out_three = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_model_view(three, query.as_ptr(), &mut out_three) },
+        XN_OK
+    );
+    assert!(read_buf(&out_three).contains(r#""slide_count":3"#));
+    unsafe { xn_free_buf(out_three) };
+
+    // Closing one must leave the other fully usable.
+    assert_eq!(xn_close(one), XN_OK);
+    let mut still = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_model_view(three, query.as_ptr(), &mut still) },
+        XN_OK
+    );
+    assert!(read_buf(&still).contains(r#""slide_count":3"#));
+    unsafe { xn_free_buf(still) };
+    assert_eq!(xn_close(three), XN_OK);
+}
+
+/// OVERWRITE semantics for `xn_open`'s out-parameter (App L C.3's "zeroing
+/// of out-buffers" precondition). A caller that reuses one `XnHandle`
+/// variable must not be left holding a live handle from an earlier
+/// successful open after a *failed* one — otherwise the failure path's
+/// `xn_close(h)` would close a document the caller believes it already
+/// discarded. The variable starts out holding a genuinely live handle, and
+/// the failing call must clear it to 0.
+#[test]
+fn c_abi_open_clears_a_live_out_handle_to_zero_when_it_fails() {
+    let (_bytes, live) = open_fixture("minimal.pptx");
+    let mut handle: XnHandle = live;
+
+    let garbage = b"this is not a zip file at all, just text";
+    let name = b"document";
+    let blob = document_blob(name, garbage);
+    let opts = CString::new("{}").unwrap();
+    let rc = unsafe { xn_open(&blob, 1, opts.as_ptr(), &mut handle) };
+
+    assert_eq!(rc, XN_E_NOT_OPC, "garbage bytes must map to E_NOT_OPC");
+    assert_eq!(
+        handle, 0,
+        "a failed xn_open must overwrite the caller's out-parameter with 0, \
+         not leave the previous live handle in it"
+    );
+    // The engine behind `live` is untouched by the failed open and still
+    // needs closing through its own (still valid) handle value.
+    assert_eq!(xn_close(live), XN_OK);
+}
+
+/// OVERWRITE semantics for `xn_model_view`'s out-buffer. A failing call
+/// must leave the caller's `XnBuf` all-zero, which is what makes the
+/// header's unconditional-cleanup idiom (`xn_free_buf(buf)` on the error
+/// path, "`{0}` buf is a no-op") correct rather than a double free of
+/// whatever the variable held before.
+#[test]
+fn c_abi_model_view_zeroes_the_out_buffer_before_running_and_on_failure() {
+    let (_bytes, handle) = open_fixture("minimal.pptx");
+
+    // First fill the variable with a real, engine-owned buffer.
+    let good = CString::new(r#"{"kind":"meta"}"#).unwrap();
+    let mut out = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_model_view(handle, good.as_ptr(), &mut out) },
+        XN_OK
+    );
+    assert!(!out.ptr.is_null());
+    unsafe { xn_free_buf(out) };
+    // `out` is now a dangling copy — exactly the state a real caller's
+    // variable is in after freeing, and precisely why the next call must
+    // overwrite it rather than trust it.
+
+    let bad = CString::new(r#"{"kind":"bogus"}"#).unwrap();
+    let rc = unsafe { xn_model_view(handle, bad.as_ptr(), &mut out) };
+    assert_eq!(rc, XN_E_QUERY, "an unknown query kind is E_QUERY");
+    assert!(out.ptr.is_null(), "a failed call must zero ptr");
+    assert_eq!(out.len, 0);
+    assert_eq!(out.cap, 0);
+    // The unconditional-cleanup idiom must now be a genuine no-op, not a
+    // second free of the buffer released above.
+    unsafe { xn_free_buf(out) };
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+/// Every null-pointer argument App L C.3's precondition list names, plus
+/// the two length-shaped ones. None of these may reach the engine, and
+/// none may be dereferenced: a null `bytes` with `len == 0` is rejected
+/// too, because forming even a zero-length Rust slice from a null pointer
+/// is undefined behavior rather than an empty slice.
+#[test]
+fn c_abi_open_rejects_every_null_and_out_of_range_argument() {
+    let bytes = fs::read(corpus_path("minimal.pptx")).expect("read fixture");
+    let name = b"document";
+    let blob = document_blob(name, &bytes);
+    let opts = CString::new("{}").unwrap();
+    let mut handle: XnHandle = 0;
+
+    // Null out-parameter: cannot be zeroed, so it is checked first.
+    assert_eq!(
+        unsafe { xn_open(&blob, 1, opts.as_ptr(), core::ptr::null_mut()) },
+        XN_E_INVALID_ARG
+    );
+    // Null blob array.
+    assert_eq!(
+        unsafe { xn_open(core::ptr::null(), 1, opts.as_ptr(), &mut handle) },
+        XN_E_INVALID_ARG
+    );
+    assert_eq!(handle, 0);
+    // Zero and over-ceiling counts.
+    assert_eq!(
+        unsafe { xn_open(&blob, 0, opts.as_ptr(), &mut handle) },
+        XN_E_INVALID_ARG
+    );
+    assert_eq!(
+        unsafe { xn_open(&blob, 65, opts.as_ptr(), &mut handle) },
+        XN_E_INVALID_ARG
+    );
+    // Null options string.
+    assert_eq!(
+        unsafe { xn_open(&blob, 1, core::ptr::null(), &mut handle) },
+        XN_E_INVALID_ARG
+    );
+    // Null `bytes` inside an otherwise well-formed blob, with len 0.
+    let null_bytes = XnBlob {
+        name: name.as_ptr().cast::<core::ffi::c_char>(),
+        name_len: name.len(),
+        bytes: core::ptr::null(),
+        len: 0,
+    };
+    assert_eq!(
+        unsafe { xn_open(&null_bytes, 1, opts.as_ptr(), &mut handle) },
+        XN_E_INVALID_ARG
+    );
+    // Null `name` inside an otherwise well-formed blob.
+    let null_name = XnBlob {
+        name: core::ptr::null(),
+        name_len: 0,
+        bytes: bytes.as_ptr(),
+        len: bytes.len(),
+    };
+    assert_eq!(
+        unsafe { xn_open(&null_name, 1, opts.as_ptr(), &mut handle) },
+        XN_E_INVALID_ARG
+    );
+    // Non-UTF-8 attachment name (name is (ptr,len), not NUL-terminated).
+    let bad_name = [0xFFu8, 0xFE];
+    let bad_name_blob = document_blob(&bad_name, &bytes);
+    assert_eq!(
+        unsafe { xn_open(&bad_name_blob, 1, opts.as_ptr(), &mut handle) },
+        XN_E_INVALID_ARG
+    );
+    // Non-UTF-8 opts_json (NUL-terminated, but not valid UTF-8).
+    let bad_opts = [0xFFu8, 0xFE, 0x00];
+    assert_eq!(
+        unsafe {
+            xn_open(
+                &blob,
+                1,
+                bad_opts.as_ptr().cast::<core::ffi::c_char>(),
+                &mut handle,
+            )
+        },
+        XN_E_INVALID_ARG
+    );
+
+    assert_eq!(handle, 0, "no rejected call may have written a handle out");
+}
+
+/// `xn_model_view`'s own null checks, and the handle check that guards
+/// them: an invented handle must be reported, never dereferenced.
+#[test]
+fn c_abi_model_view_rejects_null_arguments_and_invented_handles() {
+    let (_bytes, handle) = open_fixture("minimal.pptx");
+    let query = CString::new(r#"{"kind":"meta"}"#).unwrap();
+    let mut out = poisoned_out_buf();
+
+    assert_eq!(
+        unsafe { xn_model_view(handle, query.as_ptr(), core::ptr::null_mut()) },
+        XN_E_INVALID_ARG
+    );
+    assert_eq!(
+        unsafe { xn_model_view(handle, core::ptr::null(), &mut out) },
+        XN_E_INVALID_ARG
+    );
+    assert!(
+        out.ptr.is_null(),
+        "the null-query path still zeroes out_json"
+    );
+
+    // An invented handle with a slot index far past the table.
+    let mut out2 = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_model_view(0xFFFF_FFFF_0000_0001, query.as_ptr(), &mut out2) },
+        XN_E_INVALID_HANDLE
+    );
+    assert!(out2.ptr.is_null());
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+/// The header's "`{0}` buf is a no-op" rule, on the exact struct C callers
+/// zero-initialize (`XnBuf out = {0};`). Freeing it must not touch memory.
+#[test]
+fn c_abi_free_buf_on_a_zeroed_buffer_is_a_no_op() {
+    let zeroed = XnBuf {
+        ptr: core::ptr::null_mut(),
+        len: 0,
+        cap: 0,
+    };
+    unsafe { xn_free_buf(zeroed) };
+}
