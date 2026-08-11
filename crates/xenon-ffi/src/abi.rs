@@ -42,7 +42,7 @@
 use core::ffi::c_char;
 use std::ffi::CStr;
 
-use xenon_core::engine::{Blob, Engine};
+use xenon_core::engine::Blob;
 use xenon_core::error::XnCode;
 
 use crate::buf;
@@ -238,7 +238,11 @@ pub unsafe extern "C" fn xn_open(
         owned.push(Blob { name, bytes });
     }
 
-    let engine = match call_guarded("open", || Engine::open(&owned, opts)) {
+    // `open_guarded`, not a second `call_guarded("open", ...)` written out
+    // here: that helper predates this symbol and is the crate's stated
+    // panic-contained open, so routing through it keeps one containment
+    // path rather than two that can drift.
+    let engine = match crate::open_guarded(&owned, opts) {
         Ok(engine) => engine,
         Err(err) => return err.code(),
     };

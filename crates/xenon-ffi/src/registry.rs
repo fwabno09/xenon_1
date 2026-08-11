@@ -23,8 +23,13 @@
 //! slot has ever been used, and because the bump happens on release —
 //! before the slot is marked reusable — every handle value issued for a
 //! slot is already retired by the time that slot can be handed to a new
-//! `xn_open`. App L C.3's ABA concern therefore needs 2^32 open/close pairs
-//! on one slot, not a lucky interleaving.
+//! `xn_open`. App L C.3's ABA concern therefore needs the counter to wrap,
+//! not a lucky interleaving: two bumps per open/close cycle against a `u32`
+//! means 2^31 cycles on ONE slot before a retired handle value could come
+//! back around. That is a real bound, not an impossible one, and this slice
+//! does not detect the wrap — App L C.6.8 names an "ABA regression
+//! (open x 2^32 simulation via generation-forcing test hook)" for exactly
+//! this, and neither the hook nor that test exists here.
 //!
 //! **Scope limits of this slice, stated plainly.** App L C.3's state
 //! machine names five states (`IDLE`, `BUSY`, `CANCEL_REQUESTED`,

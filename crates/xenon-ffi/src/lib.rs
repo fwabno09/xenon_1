@@ -49,11 +49,16 @@ pub use xenon_core::engine::{Blob, Engine};
 pub use xenon_core::error::{map_container_error, map_package_error, XnCode, XnError};
 
 /// [`Engine::open`], run through [`call_guarded`] (stage `"open"`). This is
-/// the panic-contained entry point a future `xn_open` C symbol calls
-/// through rather than `Engine::open` directly --- identical behavior on
-/// every path `Engine::open` itself already covers (validation errors,
-/// container errors, success), plus ARCH-REQ-12's containment for a panic
-/// this crate does not control (e.g. one from a transitive dependency).
+/// the panic-contained entry point [`abi::xn_open`] calls through rather
+/// than `Engine::open` directly --- identical behavior on every path
+/// `Engine::open` itself already covers (validation errors, container
+/// errors, success), plus ARCH-REQ-12's containment for a panic this crate
+/// does not control (e.g. one from a transitive dependency). It predates
+/// the C symbol and stays `pub` because it is also the Rust-level
+/// entry point a `xenon-core` consumer that wants containment without a
+/// handle can use; `xn_open` calling it (rather than re-wrapping
+/// `Engine::open` in a second, parallel `call_guarded`) is what keeps the
+/// two from drifting.
 pub fn open_guarded(blobs: &[Blob<'_>], opts_json: &str) -> Result<Engine, XnError> {
     call_guarded("open", || Engine::open(blobs, opts_json))
 }
