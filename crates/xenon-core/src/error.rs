@@ -16,23 +16,27 @@
 //! only ever receive an already-mapped [`XnError`] from an [`crate::
 //! engine::Engine`] method.
 //!
-//! **Not yet mapped here** (an honest scope note, not an oversight this
-//! run missed): `xenon_model::lift::LiftError`, `xenon_model::edit::
-//! EditError`, `xenon_opc::writer::WriteError`. None of them are
-//! reachable from [`crate::engine::Engine::open`]/[`crate::engine::Engine::
-//! slide_count`] yet (this run's own slice covers only `open`'s fatal
-//! class), and `EditError`'s own doc comment already states it
-//! deliberately sits outside this catalog until a real `apply_transaction`
-//! lands ("a first-slice standalone function is not the API boundary
-//! those codes describe"). Extend this module's `map_*` functions, not a
-//! second file, when that day comes.
+//! **Newly mapped, the SPEC-07 `last_changeset` slice:**
+//! `xenon_model::edit::EditError`
+//! ([`map_edit_error`]) — `EditError`'s own doc comment said it
+//! deliberately sat outside this catalog until "the API boundary those
+//! codes describe" existed, and [`crate::engine::Engine`]'s three
+//! recording mutation methods are that boundary. `xenon_model::lift::
+//! LiftError` and `xenon_opc::writer::WriteError` are reached only as
+//! `EditError::Lift`/`EditError::Write` and classified there; neither has
+//! a standalone `map_*` because neither is reachable standalone from any
+//! `Engine` method. See [`map_edit_error`]'s own doc comment for the
+//! explicit-arms-vs-documented-default split it takes over that enum's 61
+//! variants. Extend this module's `map_*` functions, not a second file.
 //!
-//! **Now mapped, this slice:** `xenon_opc::package_loss::
-//! DetectPackageLossesError` ([`map_detect_package_losses_error`]) — the
+//! **Mapped by the preceding container-loss slice:** `xenon_opc::
+//! package_loss::DetectPackageLossesError`
+//! ([`map_detect_package_losses_error`]) — the
 //! first real (non-test) caller of `xenon_opc::changeset::ChangeSet`/
 //! `xenon_opc::package_loss::detect_package_losses` anywhere in this
 //! workspace, `crate::container_loss::verify_no_silent_loss`.
 
+use xenon_model::edit::EditError;
 use xenon_model::package::PackageError;
 use xenon_opc::container::ContainerError;
 use xenon_opc::package_loss::DetectPackageLossesError;
@@ -297,6 +301,82 @@ pub fn map_package_error(stage: &str, e: &PackageError) -> XnError {
             XnCode::MalformedRequired,
             stage,
             format!("E_MALFORMED_REQUIRED: {detail}"),
+        ),
+    }
+}
+
+/// The `EditError` -> `XnError` mapping (SPEC-07 Appendix D registry),
+/// the site `xenon_model::edit::EditError`'s own doc comment anticipated
+/// ("a first-slice standalone function is not the API boundary those codes
+/// describe") now that `crate::engine::Engine` really does reach those
+/// primitives from the API boundary.
+///
+/// **Explicit arms cover exactly the failure modes reachable through
+/// `Engine`'s three mutation methods today** — `Engine::set_run_text`,
+/// `Engine::set_shape_transform`, `Engine::add_slide`. The remaining ~40
+/// `EditError` variants belong to `xenon_model::edit` entry points that
+/// `Engine` does not expose at all (shape fill/line/shadow, group/ungroup,
+/// bullets, hyperlinks, …); rather than write forty arms that no call site
+/// can currently reach — each one an untested guess at a catalog code that
+/// would age badly while that enum keeps growing under active development —
+/// they fall to one documented default, `E_MUTATION_REJECTED`. That is the
+/// right default for them: every one is a *semantic refusal of a requested
+/// edit* (an unsupported existing fill, an out-of-range shadow angle, an
+/// invalid colour string), which is precisely what
+/// `E_MUTATION_REJECTED`'s catalog entry describes. When a future slice
+/// exposes one of those primitives on `Engine`, it should promote the
+/// variants it can actually produce into their own arms here, with tests.
+///
+/// The classification of the arms that ARE explicit:
+/// * `Container` delegates to [`map_container_error`] — one classification
+///   of a `ContainerError`, never a second, re-derived one.
+/// * `Xml` is `E_MALFORMED_REQUIRED`: a part the caller named, that the
+///   package really contains, whose bytes do not parse as XML at all.
+/// * `Lift` is `E_INTERNAL` because `xenon_model::lift::LiftError`'s own
+///   doc comment already fixes that mapping ("the detected-impossible
+///   class (`E_INTERNAL` at the API boundary)").
+/// * The three "no such thing" identity failures are `E_UNKNOWN_OBJECT`;
+///   the two index failures are `E_RANGE` — the catalog's own split
+///   between "that object does not exist" and "that ordinal is outside the
+///   collection".
+/// * `Write` is `E_SERIALIZE`: the ZIP assembly itself failed.
+#[must_use]
+pub fn map_edit_error(stage: &str, e: &EditError) -> XnError {
+    match e {
+        EditError::Container(inner) => map_container_error(stage, inner),
+        EditError::Xml(inner) => XnError::new(
+            XnCode::MalformedRequired,
+            stage,
+            format!("E_MALFORMED_REQUIRED: {inner}"),
+        ),
+        EditError::Lift(inner) => {
+            XnError::new(XnCode::Internal, stage, format!("E_INTERNAL: {inner}"))
+        }
+        EditError::PartNotFound { .. }
+        | EditError::PartNotShapeBearing { .. }
+        | EditError::ShapeNotFound { .. } => XnError::new(
+            XnCode::UnknownObject,
+            stage,
+            format!("E_UNKNOWN_OBJECT: {e}"),
+        ),
+        EditError::ParagraphIndexOutOfRange { .. } | EditError::RunIndexOutOfRange { .. } => {
+            XnError::new(XnCode::Range, stage, format!("E_RANGE: {e}"))
+        }
+        EditError::Internal { .. } => {
+            XnError::new(XnCode::Internal, stage, format!("E_INTERNAL: {e}"))
+        }
+        EditError::Write(_) => XnError::new(XnCode::Serialize, stage, format!("E_SERIALIZE: {e}")),
+        // Reachable through `Engine` today: ShapeHasNoTextBody,
+        // ShapeHasNoSpPr, InvalidExtent, NoTransformChangeRequested,
+        // InvalidRunText, PresentationHasNoSldIdLst,
+        // PresentationMissingNamespaceDeclaration,
+        // Slide1HasNoLayoutRelationship, NewPartNameCollision — plus every
+        // variant belonging to a primitive `Engine` does not expose. See
+        // this function's own doc comment for why they share one arm.
+        _ => XnError::new(
+            XnCode::MutationRejected,
+            stage,
+            format!("E_MUTATION_REJECTED: {e}"),
         ),
     }
 }

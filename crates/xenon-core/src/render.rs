@@ -986,15 +986,14 @@ fn resolve_slide_render_inputs(
         .into_iter()
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
-    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
-        build_glyph_runs(
-            text_runs,
-            &run_styles,
-            &paragraph_aligns,
-            &text_insets,
-            &paragraph_spacing,
-            &scene,
-        );
+    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> = build_glyph_runs(
+        text_runs,
+        &run_styles,
+        &paragraph_aligns,
+        &text_insets,
+        &paragraph_spacing,
+        &scene,
+    );
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -1094,7 +1093,12 @@ fn resolve_run_style(
 /// `host_face` returns `None` unless `XENON_HOST_FONTS` is set (see
 /// [`crate::fonts::host_fonts_enabled`] for exactly why that tier is
 /// opt-in and what it trades away).
-fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
+fn run_font_bytes(
+    typeface: Option<&str>,
+    family: FontFamily,
+    bold: bool,
+    italic: bool,
+) -> &'static [u8] {
     typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
         .unwrap_or_else(|| resolve_face(family, bold, italic))
@@ -1292,7 +1296,13 @@ fn build_glyph_runs(
                         .iter()
                         .map(|run| text_run_to_glyph_run(run.clone(), run_styles))
                         .collect();
-                    apply_paragraph_alignment(&mut line_entries, align, shape_width_emu, true, insets);
+                    apply_paragraph_alignment(
+                        &mut line_entries,
+                        align,
+                        shape_width_emu,
+                        true,
+                        insets,
+                    );
                     for (id, mut glyph_run) in line_entries {
                         glyph_run.line_index = line_index;
                         out.push((id, glyph_run));
@@ -1398,7 +1408,10 @@ fn build_glyph_runs(
 /// column for the two-pointer walk in [`build_glyph_runs`]'s own second
 /// pass. A plain filter, not a `HashMap`, same small-N-clarity posture
 /// every other lookup in this module already takes.
-fn paragraph_index_gaps_for(shape_id: ObjectId, para_gaps: &[(ObjectId, u32, i64)]) -> Vec<(u32, i64)> {
+fn paragraph_index_gaps_for(
+    shape_id: ObjectId,
+    para_gaps: &[(ObjectId, u32, i64)],
+) -> Vec<(u32, i64)> {
     para_gaps
         .iter()
         .filter(|(id, _, _)| *id == shape_id)
@@ -1503,8 +1516,7 @@ fn apply_paragraph_alignment(
         .sum();
     match align {
         AlignKind::Center => {
-            let offset =
-                insets.l + round_emu(i128::from(content_width_emu - line_width_emu), 2);
+            let offset = insets.l + round_emu(i128::from(content_width_emu - line_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
@@ -2999,7 +3011,8 @@ mod build_glyph_runs_wrapping_tests {
         let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run1.glyphs_emu);
         let scene = scene_with_shape_width(shape_id, combined_width_emu + 1_000_000);
 
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &scene);
+        let glyph_runs =
+            build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -3030,7 +3043,8 @@ mod build_glyph_runs_wrapping_tests {
         let narrow_width_emu = combined_width_emu / 8;
 
         let scene = scene_with_shape_width(shape_id, narrow_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &scene);
+        let glyph_runs =
+            build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -3060,7 +3074,14 @@ mod build_glyph_runs_wrapping_tests {
             shapes: vec![],
             notes: vec![],
         };
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &empty_scene);
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), run1.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &empty_scene,
+        );
         assert_eq!(
             glyph_runs.len(),
             2,
@@ -3264,8 +3285,14 @@ mod build_glyph_runs_wrapping_tests {
         let following_run = run_with_text(shape_id, 1, 0, "Next paragraph", sz_centipt);
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs =
-            build_glyph_runs(vec![wrapping_run, following_run.clone()], &[], &[], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(
+            vec![wrapping_run, following_run.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
 
         assert_eq!(
             glyph_runs.len(),

@@ -92,7 +92,7 @@ use xenon_layout::math::round_emu;
 use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
-    AlignKind, Autofit, AutofitKind, ColorSpec, ColorValue, PctOrPts, Paragraph, Shape, ShapeNode,
+    AlignKind, Autofit, AutofitKind, ColorSpec, ColorValue, Paragraph, PctOrPts, Shape, ShapeNode,
     ShapeTree, StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
@@ -680,7 +680,10 @@ fn win_ascent_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
         return None;
     }
     let win_ascent = i64::from(font.os2().ok()?.us_win_ascent());
-    Some(round_emu(i128::from(win_ascent) * 100_000, i128::from(upem)))
+    Some(round_emu(
+        i128::from(win_ascent) * 100_000,
+        i128::from(upem),
+    ))
 }
 
 /// `(shape id, resolved [`TextInsets`])` for every text-bearing shape on
@@ -883,8 +886,16 @@ fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacin
         .enumerate()
         .filter_map(|(pi, para)| {
             let paragraph_index = u32::try_from(pi).ok()?;
-            let space_before = para.props.as_ref().and_then(|p| p.space_before).map(|s| s.value);
-            let space_after = para.props.as_ref().and_then(|p| p.space_after).map(|s| s.value);
+            let space_before = para
+                .props
+                .as_ref()
+                .and_then(|p| p.space_before)
+                .map(|s| s.value);
+            let space_after = para
+                .props
+                .as_ref()
+                .and_then(|p| p.space_after)
+                .map(|s| s.value);
             Some(ResolvedParagraphSpacing {
                 shape_id: shape.id,
                 paragraph_index,
