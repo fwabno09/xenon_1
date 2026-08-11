@@ -111,8 +111,40 @@ fn xenon_log_unrecognized_value_behaves_like_unset() {
     );
 }
 
+/// Asserts one line's own OBS-REQ-3 schema shape (SPEC-19 v1.9 EXPANSION
+/// worked example: key order and presence, not just "the substring is
+/// somewhere") and returns its `trace` field value, so callers can check
+/// OBS-REQ-4's id shape / cross-line consistency themselves.
+fn assert_schema_shape_and_trace<'a>(line: &'a str, op: &str, stage: &str) -> &'a str {
+    assert!(line.starts_with("{\"ts\":\""), "{line}");
+    assert!(line.contains("\"level\":\"info\""), "{line}");
+    assert!(line.contains(&format!("\"op\":\"{op}\"")), "{line}");
+    assert!(line.contains(&format!("\"stage\":\"{stage}\"")), "{line}");
+    assert!(line.contains("\"dur_us\":"), "{line}");
+    assert!(line.trim_end().ends_with('}'), "{line}");
+
+    let marker = "\"trace\":\"";
+    let start = line.find(marker).expect("trace field present") + marker.len();
+    let trace_field = &line[start..];
+    let end = trace_field.find('"').expect("closing quote");
+    let trace_value = &trace_field[..end];
+    assert!(trace_value.starts_with("tr_"), "{trace_value}");
+    assert_eq!(trace_value.len(), 11, "{trace_value}"); // "tr_" + 8 hex chars
+    trace_value
+}
+
 #[test]
-fn xenon_log_info_emits_exactly_one_content_free_json_line_on_stderr() {
+fn xenon_log_info_emits_one_content_free_json_line_per_real_stage_on_stderr() {
+    // A single-slide default-format (PNG) `xenon render` now reaches three
+    // real OBS-REQ-3 call sites, in this real execution order (see
+    // `xenon_core::render::resolve_slide_render_inputs`/
+    // `render_slide_png_with_theme`'s own doc comments for the two
+    // pipeline-phase sites, and `run_render`'s own doc comment for the
+    // pre-existing top-level one): `scene.build` (the resolved-scene
+    // "drawable tree" finishes), `raster.encode` (the PNG backend-paint
+    // call finishes), then `api.dispatch` (the whole CLI-dispatched
+    // operation finishes). Round 1 of this test only ever had the last of
+    // these three to check.
     let dir = scratch_dir("info");
     let out = dir.join("out.png");
     let fixture = corpus_fixture("ascii-text.pptx");
@@ -135,41 +167,40 @@ fn xenon_log_info_emits_exactly_one_content_free_json_line_on_stderr() {
         .collect();
     assert_eq!(
         log_lines.len(),
-        1,
-        "expected exactly one structured log line, got stderr: {stderr:?}"
+        3,
+        "expected exactly three structured log lines, got stderr: {stderr:?}"
     );
-    let line = log_lines[0];
 
-    // Schema shape (SPEC-19 v1.9 EXPANSION worked example): key order and
-    // presence, not just "the substring is somewhere".
-    assert!(line.starts_with("{\"ts\":\""), "{line}");
-    assert!(line.contains("\"level\":\"info\""), "{line}");
-    assert!(line.contains("\"op\":\"render\""), "{line}");
-    assert!(line.contains("\"stage\":\"api.dispatch\""), "{line}");
-    assert!(line.contains("\"dur_us\":"), "{line}");
-    assert!(line.contains("\"code\":0"), "{line}");
-    assert!(line.trim_end().ends_with('}'), "{line}");
+    assert_schema_shape_and_trace(log_lines[0], "render", "scene.build");
+    assert!(log_lines[0].contains("\"shapes\":"), "{}", log_lines[0]);
 
-    // OBS-REQ-4: a trace id shaped "tr_" + 8 lowercase hex chars.
-    let marker = "\"trace\":\"";
-    let start = line.find(marker).expect("trace field present") + marker.len();
-    let trace_field = &line[start..];
-    let end = trace_field.find('"').expect("closing quote");
-    let trace_value = &trace_field[..end];
-    assert!(trace_value.starts_with("tr_"), "{trace_value}");
-    assert_eq!(trace_value.len(), 11, "{trace_value}"); // "tr_" + 8 hex chars
+    assert_schema_shape_and_trace(log_lines[1], "render", "raster.encode");
+    assert!(log_lines[1].contains("\"bytes\":"), "{}", log_lines[1]);
 
-    // OBS-REQ-2: the log line must not appear on stdout, and the PNG file
-    // itself must not contain it either (content-free discipline holding
+    let dispatch_trace = assert_schema_shape_and_trace(log_lines[2], "render", "api.dispatch");
+    assert!(log_lines[2].contains("\"code\":0"), "{}", log_lines[2]);
+    // `run_render`'s own top-level `TraceId` is real and OBS-REQ-4-shaped
+    // (checked above); this crate does not thread it into the two deeper
+    // pipeline-phase call sites (each mints its own, see their own doc
+    // comments' disclosed limitation), so the three lines are not required
+    // to share one trace id yet -- only asserting `dispatch_trace`'s own
+    // shape here, not equality with the other two lines' own trace values.
+    let _ = dispatch_trace;
+
+    // OBS-REQ-2: no log line may appear on stdout, and the PNG file itself
+    // must not contain any of them either (content-free discipline holding
     // even in the crude "did it leak into the wrong stream/file" sense).
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("\"stage\""), "stdout: {stdout:?}");
     let png_bytes = fs::read(&out).expect("read rendered png");
     let png_as_lossy = String::from_utf8_lossy(&png_bytes);
-    assert!(
-        !png_as_lossy.contains("api.dispatch"),
-        "the log line must never land inside the rendered PNG bytes"
-    );
+    for stage in ["scene.build", "raster.encode", "api.dispatch"] {
+        assert!(
+            !png_as_lossy.contains(stage),
+            "the log line for stage {stage:?} must never land inside the \
+             rendered PNG bytes"
+        );
+    }
 }
 
 #[test]

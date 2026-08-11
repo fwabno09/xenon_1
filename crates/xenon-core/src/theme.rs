@@ -5372,6 +5372,7 @@ mod tests {
             ph: None,
             image_rel: None,
             image_link: None,
+            src_rect: xenon_model::tree::SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -5589,6 +5590,7 @@ mod tests {
             ph: None,
             image_rel: None,
             image_link: None,
+            src_rect: xenon_model::tree::SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -6015,6 +6017,7 @@ mod tests {
             }),
             image_rel: None,
             image_link: None,
+            src_rect: xenon_model::tree::SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],

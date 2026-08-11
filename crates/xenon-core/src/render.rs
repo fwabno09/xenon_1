@@ -28,8 +28,11 @@ use xenon_xml::guard::XmlLimits;
 
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
+use std::time::Instant;
+
 use crate::fonts::{resolve_face, FontFamily, CARLITO_REGULAR};
 use crate::image::resolve_slide_images;
+use crate::obs::{Level, TraceId};
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{slide_ole_object_ids, slide_path_kinds, slide_unpaintable_ids};
 use crate::text::{
@@ -832,13 +835,31 @@ fn read_clr_map_for(
 /// option (thumbnailing, a retina-display request, …), so "extend in
 /// place" here means the signature itself grows, same as every other
 /// caller-supplied knob would.
+///
+/// **OBS-REQ-3, this run**: this function's own final call, into
+/// `xenon_raster::render`'s PNG backend, is the real call site for SPEC-19's
+/// `raster.encode` Stage tree row ("backend painting; PNG" — this is the
+/// literal PNG case the row names, not an extended reading). One
+/// `raster.encode` `log_event!` line fires after a successful encode,
+/// timing just that backend call (not [`resolve_slide_render_inputs`]'s own
+/// already-separately-logged `scene.build` work above it), `bytes` the
+/// real encoded PNG length — never fired on the `Err` branch (Section
+/// OBS-REQ-2: this line's whole point is "backend painting finished",
+/// which did not happen). JPEG output (below) and PDF export (`crate::pdf`,
+/// which calls this exact function) are not separately tagged this run —
+/// the Stage tree row's own text names PNG specifically, and widening it to
+/// a second concrete format is left an honest, undone next step rather
+/// than silently assumed to already be covered.
 pub fn render_slide_png_with_theme(
     pptx_bytes: &[u8],
     part_name: &str,
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+
+    let trace = TraceId::new_random();
+    let started = Instant::now();
+    let result = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
@@ -853,7 +874,21 @@ pub fn render_slide_png_with_theme(
         &inputs.images,
         &inputs.ole_objects,
     )
-    .map_err(|e| RenderSlideError::Raster(e.to_string()))
+    .map_err(|e| RenderSlideError::Raster(e.to_string()));
+
+    if let Ok(png_bytes) = &result {
+        let dur_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let byte_count = u64::try_from(png_bytes.len()).unwrap_or(u64::MAX);
+        crate::log_event!(
+            Level::INFO,
+            &trace,
+            "render",
+            "raster.encode",
+            dur_us = dur_us,
+            bytes = byte_count,
+        );
+    }
+    result
 }
 
 /// The direct JPEG sibling of [`render_slide_png_with_theme`] — same
@@ -914,6 +949,22 @@ pub fn render_slide_jpeg_with_theme(
 /// finalized (`scale_fx` is deliberately *not* resolved here, since it is
 /// each caller's own, non-shared final-encode-call parameter, not
 /// something the XML resolves).
+///
+/// **OBS-REQ-3, this run**: this is the one real call site (used by both
+/// PNG and JPEG, and transitively by PDF export, which reuses
+/// [`render_slide_png_with_theme`] wholesale — see `crate::pdf`'s own
+/// module doc comment) where [`resolve_scene_with_chain`] actually runs and
+/// this slide's [`ResolvedScene`] — SPEC-19's own Stage tree row calls it
+/// "the drawable tree" — is finished. `resolve_slide_render_inputs` emits
+/// one `scene.build` `log_event!` line right before returning `Ok`, timing
+/// the whole function body (scene + fill/stroke/gradient resolution, the
+/// `unpaintable`-shape filter, and glyph-run building — every step this
+/// doc comment's own first paragraph lists, not just the final struct
+/// literal), `shapes` the real, already-filtered `scene.shapes.len()`. Only
+/// the success path logs (an early `?` return means no drawable tree was
+/// ever finished, so "scene.build" would not honestly describe what
+/// happened) — the same posture [`crate::verify::verify_document`]'s own
+/// `verify.assemble` call site takes for its own early-return case.
 struct SlideRenderInputs {
     scene: ResolvedScene,
     fills: Vec<(ObjectId, Rgba8)>,
@@ -938,6 +989,9 @@ fn resolve_slide_render_inputs(
     pptx_bytes: &[u8],
     part_name: &str,
 ) -> Result<SlideRenderInputs, RenderSlideError> {
+    let started = Instant::now();
+    let trace = TraceId::new_random();
+
     let SlideSceneWithFills {
         mut scene,
         fills,
@@ -995,6 +1049,18 @@ fn resolve_slide_render_inputs(
             &paragraph_spacing,
             &scene,
         );
+
+    let shape_count = u64::try_from(scene.shapes.len()).unwrap_or(u64::MAX);
+    let dur_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    crate::log_event!(
+        Level::INFO,
+        &trace,
+        "render",
+        "scene.build",
+        dur_us = dur_us,
+        shapes = shape_count,
+    );
+
     Ok(SlideRenderInputs {
         scene,
         fills,

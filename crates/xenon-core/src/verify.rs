@@ -59,6 +59,7 @@
 //! unproven-by-a-real-file code, not a claim this run tested it.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use xenon_layout::geometry::resolve_shape_rects;
 use xenon_model::diag::Diagnostic as ModelDiagnostic;
@@ -72,6 +73,7 @@ use xenon_verify::report::{DeterminismEnvelope, DocumentInfo, OracleSection, Ora
 use xenon_xml::guard::XmlLimits;
 
 use crate::error::{map_package_error, XnError};
+use crate::obs::{Level, TraceId};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
 
@@ -201,7 +203,30 @@ fn map_broken_reference(
 /// blank out every other slide's real findings). A slide with no
 /// `cSld/spTree` spine at all ([`lift_part`] returning `Ok(None)`) is not
 /// an error: there is nothing geometry-shaped on it to check.
+///
+/// **OBS-REQ-3, this run**: emits one `verify.assemble` `log_event!` line
+/// right before returning `Ok(report)` (`specs/spec19.tex`'s own Stage tree
+/// row: "report construction", the exact moment below where [`Report::new`]
+/// and [`Report::set_diagnostics`] actually run) -- never on the early
+/// `Err(XnError)` return above (`Package::open` failing means no report was
+/// ever constructed, so there is nothing this stage's own name would
+/// honestly describe). `dur_us` covers the whole function body up to that
+/// point (every slide's geometry resolution + detector run, not just the
+/// final assembly call), the same "one stage line timing the whole
+/// operation that culminates in it" convention this crate's own
+/// `"api.dispatch"` call sites already established (`crate::bundle::
+/// build_render_debug_bundle`'s own doc comment on why `dur_us` covers the
+/// full captured closure, not just its last statement). `count` is the
+/// real `diagnostics.len()`, captured before the `Vec` moves into
+/// [`Report::set_diagnostics`] -- an allowlisted (`FIELD_KEY_ALLOWLIST`),
+/// content-free size, not any diagnostic's own message/detail text. This
+/// function's own `trace` id is minted locally (no caller context threads
+/// one in yet), the same documented limitation [`crate::engine::Engine::
+/// open`]'s own `open.container` call site states.
 pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
+    let started = Instant::now();
+    let trace = TraceId::new_random();
+
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
     let package = Package::open(pptx_bytes, &opc_limits, &xml_limits)
@@ -283,7 +308,19 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
         },
     );
     report.skipped_detectors = skipped_detectors;
+    let diagnostic_count = u64::try_from(diagnostics.len()).unwrap_or(u64::MAX);
     report.set_diagnostics(diagnostics);
+
+    let dur_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    crate::log_event!(
+        Level::INFO,
+        &trace,
+        "verify",
+        "verify.assemble",
+        dur_us = dur_us,
+        count = diagnostic_count,
+    );
+
     Ok(report)
 }
 

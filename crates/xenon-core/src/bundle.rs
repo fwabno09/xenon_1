@@ -14,9 +14,21 @@
 //! manifest.json      # bundle-0.1: versions, platform, trace, op, options
 //!                    # (paths never appear -- only a content-free
 //!                    # SHA-256 fingerprint of the input), the outcome
-//! log.ndjson         # this operation's own structured log (one real
-//!                    # OBS-REQ-3 line, captured via a scoped subscriber
-//!                    # independent of the ambient XENON_LOG setting)
+//! log.ndjson         # this operation's own structured log, captured via
+//!                    # a scoped subscriber independent of the ambient
+//!                    # XENON_LOG setting -- one line per real OBS-REQ-3
+//!                    # stage this captured call actually reached, not
+//!                    # just one fixed line: a render captures
+//!                    # `scene.build`/`raster.encode` (`crate::render`'s
+//!                    # own call sites) then this module's own
+//!                    # `api.dispatch` line; a verify captures
+//!                    # `verify.assemble` (`crate::verify::
+//!                    # verify_document`'s own call site) then
+//!                    # `api.dispatch` -- see `build_render_debug_bundle_
+//!                    # log_ndjson_has_one_content_free_line_per_real_
+//!                    # stage`/`build_verify_debug_bundle_...`'s own test
+//!                    # bodies for the exact, pinned per-op line counts
+//!                    # and order
 //! repro.sh           # exact CLI invocation to replay ($INPUT/$OUT
 //!                    # templated -- OBS-REQ-2: no real filesystem paths
 //!                    # ever land in a bundle)
@@ -1535,21 +1547,41 @@ mod tests {
     }
 
     #[test]
-    fn build_render_debug_bundle_log_ndjson_has_exactly_one_content_free_line() {
+    fn build_render_debug_bundle_log_ndjson_has_one_content_free_line_per_real_stage() {
+        // Round 2 captured exactly one line ("api.dispatch"). This run adds
+        // two real pipeline-phase call sites reachable from inside the same
+        // captured render (`crate::render::resolve_slide_render_inputs`'s
+        // own `scene.build` line and `crate::render::
+        // render_slide_png_with_theme`'s own `raster.encode` line -- see
+        // each function's own doc comment) -- a single-slide default-format
+        // (PNG) render now genuinely produces three lines, in the real
+        // order those phases actually run: the scene gets built, the PNG
+        // gets encoded, then the whole dispatched operation completes.
         let deck = read_corpus("ascii-text.pptx");
         let zip = build_render_debug_bundle(&deck, &RenderBundleOptions::default(), "0.1.0", false)
             .expect("bundle assembles");
         let log = String::from_utf8(read_member(&zip, "log.ndjson")).expect("utf8 log");
         let lines: Vec<&str> = log.lines().collect();
-        assert_eq!(lines.len(), 1, "{log:?}");
+        assert_eq!(lines.len(), 3, "{log:?}");
+
         assert!(lines[0].contains("\"op\":\"render\""));
-        assert!(lines[0].contains("\"stage\":\"api.dispatch\""));
+        assert!(lines[0].contains("\"stage\":\"scene.build\""));
         assert!(lines[0].contains("\"dur_us\":"));
-        assert!(lines[0].contains("\"code\":0"));
+        assert!(lines[0].contains("\"shapes\":"));
+
+        assert!(lines[1].contains("\"op\":\"render\""));
+        assert!(lines[1].contains("\"stage\":\"raster.encode\""));
+        assert!(lines[1].contains("\"dur_us\":"));
+        assert!(lines[1].contains("\"bytes\":"));
+
+        assert!(lines[2].contains("\"op\":\"render\""));
+        assert!(lines[2].contains("\"stage\":\"api.dispatch\""));
+        assert!(lines[2].contains("\"dur_us\":"));
+        assert!(lines[2].contains("\"code\":0"));
         // This bundle's own log is independent of the process's ambient
         // XENON_LOG-installed subscriber -- proven here by the simple fact
         // that no such subscriber is installed anywhere in this test
-        // process at all, yet a line was still captured.
+        // process at all, yet these lines were still captured.
     }
 
     #[test]
@@ -1974,16 +2006,27 @@ mod tests {
     }
 
     #[test]
-    fn build_verify_debug_bundle_log_ndjson_has_exactly_one_content_free_verify_line() {
+    fn build_verify_debug_bundle_log_ndjson_has_one_content_free_line_per_real_stage() {
+        // Round 3 captured exactly one line ("api.dispatch"). This run adds
+        // `crate::verify::verify_document`'s own `verify.assemble` call
+        // site (see that function's own doc comment) -- a successful
+        // verify now genuinely produces two lines: the report gets
+        // assembled, then the whole dispatched operation completes.
         let deck = read_corpus("ascii-text.pptx");
         let zip = build_verify_debug_bundle(&deck, "0.1.0", false).expect("bundle assembles");
         let log = String::from_utf8(read_member(&zip, "log.ndjson")).expect("utf8 log");
         let lines: Vec<&str> = log.lines().collect();
-        assert_eq!(lines.len(), 1, "{log:?}");
+        assert_eq!(lines.len(), 2, "{log:?}");
+
         assert!(lines[0].contains("\"op\":\"verify\""));
-        assert!(lines[0].contains("\"stage\":\"api.dispatch\""));
+        assert!(lines[0].contains("\"stage\":\"verify.assemble\""));
         assert!(lines[0].contains("\"dur_us\":"));
-        assert!(lines[0].contains("\"code\":0"));
+        assert!(lines[0].contains("\"count\":0"), "{}", lines[0]);
+
+        assert!(lines[1].contains("\"op\":\"verify\""));
+        assert!(lines[1].contains("\"stage\":\"api.dispatch\""));
+        assert!(lines[1].contains("\"dur_us\":"));
+        assert!(lines[1].contains("\"code\":0"));
     }
 
     #[test]
