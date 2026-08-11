@@ -4,6 +4,55 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-sixth run**: same PowerPoint-fidelity thread — user-confirmed
+  observation ("the background still messed up a bit... blurry and maybe
+  zoomed") led directly to a real, root-caused fix. Checked the real XML
+  (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1): `p:bg/p:bgPr/a:blipFill`
+  authors `<a:tile tx="0" ty="0" sx="100000" sy="100000" .../>` (repeat at
+  native scale from the top-left), but the background-image-fill work
+  from run 104 only ever did `a:stretch` (one `fill_quad_image` across the
+  whole canvas) — already self-disclosed in that code's own doc comment,
+  now closed. `BgTileInfo` (theme.rs, `bg_blip_fill_tile`) resolves
+  `CT_TileInfoProperties`'s `tx`/`ty`/`sx`/`sy`; `xenon-raster::render`
+  tiles a grid of `fill_quad_image` calls at the image's own natural
+  pixel size (scaled by `sx`/`sy`, then `scale_fx`) instead of one
+  full-canvas stretch. Scope disclosed: `algn="tl"` only, `@flip`
+  ignored. Verified against the real PowerPoint export: texture repeat
+  period now visibly matches (fine grain, not blown up). Landed as two
+  commits (`d2207db` the xenon-raster paint half, authored directly; the
+  xenon-core resolution half swept into a concurrent session's own
+  `c55a130`/`ad77e83` — this repo's own documented git-attribution
+  pattern, disclosed in `d2207db`'s own message rather than re-claimed).
+  `cargo test -p xenon-core -p xenon-raster --lib` green (525 + 141).
+  **Also, at the user's own explicit request**: built and ran a genuine
+  incremental-content comparison harness — 5 real (not reconstructed)
+  prefixes of `poi_pptx2svg.pptx` slide1's own actual shape tree (title
+  only; +content placeholder; +right arrow; +oval; +left arrow == full
+  slide), each exported via real PowerPoint (COM automation) and
+  rendered via Xenon at the identical 960x720 scale, side by side. Useful
+  methodology note for future runs: building this required a temporary
+  isolated worktree (the live tree was mid-merge/mid-refactor from
+  concurrent sessions for an extended stretch this run — an in-flight
+  `Picture::src_rect`/`ImageCrop` refactor left `images` parameter types
+  inconsistent across ~9 call sites in `xenon-raster::render` at points
+  during this run) — patched locally in the isolated worktree only,
+  never pushed back to the shared tree from there, so as not to race the
+  refactor's own owner; the shared tree's own copies of the same
+  mismatches were separately, narrowly unblocked in the live tree once
+  editing there was safe again (already covered by this and prior runs'
+  own "unblock shared build" commits).
+  **Arrows still render as rectangles, investigated and re-confirmed
+  correctly blocked, not just repeated from memory**: `rightArrow`/
+  `leftArrow` (unlike `rect`/`ellipse`/`diamond`/`triangle`, all of which
+  have zero adjustable `avLst` guides) carry adjustable guides (`adj1`/
+  `adj2`) with Microsoft-chosen default values — hand-deriving those from
+  general knowledge would cross this project's own already-established
+  anti-fabrication line (PROGRESS.md's own eighteenth-run entry: "any
+  further preset... is formally defined by that vendored file... deferred,
+  not attempted, until the vendoring lands"). Confirmed this reasoning
+  applies specifically to arrows (adjustable-guide presets), not
+  re-litigated for the zero-guide presets already safely added earlier.
+  Still blocked on the same human network/licence sanction as before.
 - **Hundred-fifth run**: closed the gap the last several concurrent commits
   (`b0d5193`, `6ee3679`, `da64891`, `8142a72`) built scaffolding for but
   never actually connected: `p:blipFill/a:srcRect` image cropping. Every

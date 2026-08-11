@@ -492,6 +492,10 @@ use crate::emit::{
 // above: hyperlink cluster's own single new import, own line.
 use crate::emit::HlinkEdit;
 use xenon_opc::container::{MemberEntry, PartInventory};
+// Same posture again (own cluster, own line): the IO-REQ-22
+// ChangeSet-recording cluster's own single new import. See this module's
+// own "ChangeSet recording (IO-REQ-22)" section below for what uses it.
+use xenon_opc::changeset::ChangeSet;
 
 /// Failures from [`set_run_style_and_reserialize`]/
 /// [`set_run_color_and_reserialize`]. Distinct from every
@@ -2052,6 +2056,93 @@ pub fn set_run_color_and_reserialize(
     )
 }
 
+// ------------------------------------------- ChangeSet recording (IO-REQ-22)
+
+//
+// SPEC-03 IO-REQ-22 / SPEC-07 API-REQ-17. `xenon_opc::changeset::ChangeSet`
+// is "the model choke point's declaration of what it added, removed,
+// renamed, or touched" (that type's own doc comment), and SPEC-03 §5 names
+// this crate as its producer ("Consumes: ... ChangeSet from the model
+// choke point" — the container layer's line, read from the other side).
+// Until this section landed, `ChangeSet` had no producer anywhere in the
+// workspace: `xenon_core::container_loss::verify_no_silent_loss` consumed
+// one, but every caller hand-built it in a test.
+//
+// **Which write primitives record, and which do not.** THREE of this
+// module's entry points record, deliberately chosen to cover all three
+// record shapes IO-REQ-22 names rather than to maximize count:
+//
+//   * [`set_run_text_and_reserialize_recording`] — one content touch,
+//     run-level node path. The op SPEC-07's own frozen transaction set
+//     names first (`set_run_text`, App E's `transaction.schema.json`).
+//   * [`set_shape_transform_and_reserialize_recording`] — one touch PER
+//     APPLIED FIELD, shape-level node paths, so the log distinguishes a
+//     move from a rotate from a resize. The frozen set's second op.
+//   * [`add_slide_and_reserialize_recording`] — the only entry point in
+//     this module that adds parts at all, and therefore the only one that
+//     can exercise `PartAdded`/`RelAdded`/`ContentTypeChanged`. Its
+//     records are genuinely computed at mutation time (the minted slide
+//     number, `p:sldId@id`, and `r:id` are none of them knowable from the
+//     call's arguments — it takes only `pptx_bytes`).
+//
+// Every OTHER entry point in this module (the run-style/color, add-shape,
+// paragraph insert/delete/alignment/bullet, z-order, background,
+// group/ungroup, run insert/delete, shape delete/duplicate/fill/line/
+// shadow, title-placeholder, and hyperlink paths) does NOT record: calling
+// them still returns correct bytes and no `ChangeSet` at all. That is a
+// stated scope limit of this slice, not an oversight — a caller must not
+// read "no records" as "nothing changed" for those paths. `Engine`'s own
+// mutation surface (`xenon_core::engine`) therefore exposes only the three
+// recording primitives, so nothing reachable through it can produce
+// undeclared bytes.
+//
+// **Shape of the split.** Each recording primitive holds the real
+// implementation and returns `(bytes, ChangeSet)`; the long-standing
+// byte-only entry point of the same name delegates to it and drops the
+// log. That direction matters: the log is built from facts observed
+// DURING the mutation, at the point they are resolved, so it cannot drift
+// from what the bytes actually did the way an after-the-fact reconstructor
+// built from the call's arguments could. The `ChangeSet` is returned only
+// on `Ok`, so a mutation that fails part-way never hands a caller a
+// partial declaration (see `ChangeSet::append`'s own doc comment for how
+// the session layer relies on that).
+
+/// The `node_path` an IO-REQ-22 touch carries for a run-level content edit
+/// — the same `(shape_id, paragraph_index, run_index)` identity space
+/// [`find_run_mut`] resolves, rendered as a `/`-joined breadcrumb in
+/// `xenon_opc::changeset`'s own prefix-free example style (that module's
+/// doc comment shows `p[0]/r[0]/t`).
+///
+/// The shape segment names the shape by its [`ObjectId`] hex rather than
+/// by an element tag, because [`find_shape_mut`] resolves `p:sp` and
+/// `p:cxnSp` alike (and at any `p:grpSp` nesting depth) — writing `p:sp`
+/// here would be a lie for a connector, and writing the group ancestry
+/// would require a second tree walk this function deliberately does not do.
+///
+/// **Deliberately NOT `crate::loss`'s `tag#k` breadcrumb.** That module's
+/// scheme (`p:sp#0/p:txBody#0/a:p#1/...`) is resolved by walking the raw
+/// tree, and its resolver is private to that module; this one is derived
+/// from the already-resolved edit identity with no extra walk. The two are
+/// not interchangeable and no code compares them: `xenon_opc::package_loss`
+/// matches coverage on the touch's `part` ONLY and never reads
+/// `node_path`, which is an audit/report locator here. Stated plainly so a
+/// future reader does not assume the two path vocabularies must agree.
+fn run_text_node_path(shape_id: ObjectId, paragraph_index: u32, run_index: u32) -> String {
+    format!(
+        "shape({})/txBody/p[{paragraph_index}]/r[{run_index}]/t",
+        shape_id.to_hex()
+    )
+}
+
+/// The `node_path` for one shape-transform field's touch — `leaf` is the
+/// `a:xfrm`-relative tail (`off`, `ext`, `@rot`, `@flipH`, `@flipV`), so a
+/// child-element touch reads `.../xfrm/off` and an attribute touch reads
+/// `.../xfrm@rot`. Same shape-identity segment and same "not `crate::loss`'s
+/// scheme" caveat as [`run_text_node_path`]'s own doc comment.
+fn shape_xfrm_node_path(shape_id: ObjectId, leaf: &str) -> String {
+    format!("shape({})/spPr/xfrm{leaf}", shape_id.to_hex())
+}
+
 // ------------------------------------------------------- run-text edit path
 
 /// XML 1.0's own `Char` production (<https://www.w3.org/TR/xml/#charsets>)
@@ -2129,6 +2220,47 @@ pub fn set_run_text_and_reserialize(
     run_index: u32,
     new_text: impl Into<String>,
 ) -> Result<Vec<u8>, EditError> {
+    set_run_text_and_reserialize_recording(
+        pptx_bytes,
+        part_name,
+        shape_id,
+        paragraph_index,
+        run_index,
+        new_text,
+    )
+    .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`set_run_text_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it touched — see
+/// this module's "ChangeSet recording (IO-REQ-22)" section for the full
+/// scope statement (which primitives record and which do not, and why the
+/// recording function holds the implementation rather than wrapping it).
+///
+/// Exactly ONE record, always: a content touch on `part_name` at
+/// [`run_text_node_path`]'s own breadcrumb. No structural record — this op
+/// adds, removes, and renames nothing (`reassemble_with_edited_part`
+/// rewrites one already-present member's bytes and copies every other
+/// member through verbatim), and inventing one would make
+/// `xenon_opc::package_loss::detect_package_losses` explain deltas that
+/// never happened.
+///
+/// The touch is recorded only after [`reassemble_with_edited_part`] has
+/// actually produced bytes, so a package that fails to reassemble yields
+/// no declaration at all rather than a claim about bytes no caller
+/// received.
+///
+/// # Errors
+/// Identical to [`set_run_text_and_reserialize`]'s own — this is that
+/// function's body.
+pub fn set_run_text_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+    new_text: impl Into<String>,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let new_text = new_text.into();
     if contains_illegal_xml_char(&new_text) {
         return Err(EditError::InvalidRunText {
@@ -2188,13 +2320,20 @@ pub fn set_run_text_and_reserialize(
         ),
     })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(run_text_node_path(shape_id, paragraph_index, run_index)),
+    );
+    Ok((final_bytes, changeset))
 }
 
 // ------------------------------------------------ shape-transform edit path
@@ -2296,6 +2435,43 @@ pub fn set_shape_transform_and_reserialize(
     shape_id: ObjectId,
     edit: ShapeTransformEdit,
 ) -> Result<Vec<u8>, EditError> {
+    set_shape_transform_and_reserialize_recording(pptx_bytes, part_name, shape_id, edit)
+        .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`set_shape_transform_and_reserialize`]'s own implementation,
+/// additionally returning the IO-REQ-22 [`ChangeSet`] declaring what it
+/// touched — see this module's "ChangeSet recording (IO-REQ-22)" section
+/// for the full scope statement.
+///
+/// **One touch per APPLIED field, not one per call**, in the fixed order
+/// `off`, `ext`, `rot`, `flipH`, `flipV` — the same order this function's
+/// own body applies them in, and the same order [`ShapeTransformEdit`]
+/// declares its fields in. A caller that moved a shape and a caller that
+/// rotated it both changed exactly one part's bytes, and a single
+/// whole-part touch could not tell those two apart in an audit trail;
+/// [`crate::loss::EditOpKind`] already splits the same five fields into
+/// five separate ops for the identical reason (see
+/// [`crate::loss::EditOpKind::ShapeOffsetSet`]'s own doc comment). Fields
+/// left `None` produce no record at all, so the log never claims a field
+/// was written that was not.
+///
+/// Still no structural record, for [`set_run_text_and_reserialize_recording`]'s
+/// own reason: this op rewrites one existing member and copies every other
+/// through verbatim.
+///
+/// # Errors
+/// Identical to [`set_shape_transform_and_reserialize`]'s own — this is
+/// that function's body. In particular `edit.is_empty()` is still
+/// [`EditError::NoTransformChangeRequested`], so the "no fields applied,
+/// therefore an empty `ChangeSet`" case is unreachable rather than
+/// silently successful.
+pub fn set_shape_transform_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    edit: ShapeTransformEdit,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     if edit.is_empty() {
         return Err(EditError::NoTransformChangeRequested { shape_id });
     }
@@ -2411,13 +2587,41 @@ pub fn set_shape_transform_and_reserialize(
         ),
     })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    // Built from `xfrm_edit` -- the record this function's own mutation
+    // block produced while applying the edit -- NOT from the caller's
+    // `edit` argument. The two agree today, but only one of them is
+    // evidence of what was actually written: `XfrmChildEdit::Untouched` is
+    // set by the same `match` arm that decides not to call
+    // `Xfrm::set_off`/`set_ext` at all, and `XfrmAttrsEdit`'s three flags
+    // by the same `if let Some(..)` blocks that call the attribute
+    // setters. A future field whose application became conditional on
+    // something beyond "the caller passed Some" would keep this log honest
+    // for free; re-reading `edit` here would not.
+    let mut changeset = ChangeSet::new();
+    if !matches!(xfrm_edit.off, XfrmChildEdit::Untouched) {
+        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "/off")));
+    }
+    if !matches!(xfrm_edit.ext, XfrmChildEdit::Untouched) {
+        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "/ext")));
+    }
+    if xfrm_edit.attrs.rot {
+        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "@rot")));
+    }
+    if xfrm_edit.attrs.flip_h {
+        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "@flipH")));
+    }
+    if xfrm_edit.attrs.flip_v {
+        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "@flipV")));
+    }
+    Ok((final_bytes, changeset))
 }
 
 // ----------------------------------------------------------- add-shape path
@@ -5749,8 +5953,58 @@ const SLIDE_CONTENT_TYPE: &str =
 /// believed-unreachable freshly-minted-name-collision guard (see that
 /// variant's own doc comment).
 pub fn add_slide_and_reserialize(pptx_bytes: &[u8]) -> Result<(Vec<u8>, String), EditError> {
+    add_slide_and_reserialize_recording(pptx_bytes)
+        .map(|(bytes, part_name, _changeset)| (bytes, part_name))
+}
+
+/// [`add_slide_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it added and
+/// touched — see this module's "ChangeSet recording (IO-REQ-22)" section
+/// for the full scope statement.
+///
+/// This is the only entry point in this module that changes the package's
+/// PART SET at all, so it is the only one whose declaration exercises the
+/// structural half of [`ChangeSet`]. Seven records, in the order the
+/// function's own numbered steps produce the facts they name:
+///
+/// 1. `PartAdded` — the new `/ppt/slides/slideN.xml` (step 1's minted name)
+/// 2. `PartAdded` — its own `/ppt/slides/_rels/slideN.xml.rels`
+/// 3. `Touch` on `/ppt/presentation.xml` naming the minted `p:sldId@id`
+///    (step 2)
+/// 4. `RelAdded` on `/ppt/_rels/presentation.xml.rels` naming the minted
+///    `r:id` (step 3)
+/// 5. `Touch` on that same `.rels` part (step 3)
+/// 6. `ContentTypeChanged` naming the new slide's own override key (step 4)
+/// 7. `Touch` on `/[Content_Types].xml` (step 4)
+///
+/// **Why both a structural record and a touch for the rels part and for
+/// `[Content_Types].xml`.** `ChangeSet::covers_part_content_change`
+/// deliberately does NOT let a `RelAdded`/`ContentTypeChanged` record
+/// explain a raw content delta on any part (see that method's own
+/// exhaustive `match`, and `xenon_opc::changeset`'s own test
+/// `rel_and_content_type_records_do_not_cover_unrelated_part_content_changes`):
+/// those two variants name a semantic edge/key, not the bytes of whatever
+/// part happens to store it. Both parts really do change bytes here, so
+/// both need their own touch as well — omitting either one leaves a
+/// genuine unexplained delta at the container layer, which is exactly the
+/// zero-silent-loss failure IO-A4 step 6 exists to catch. The pair is not
+/// redundancy: the structural record says *what edge/key changed*, the
+/// touch says *whose bytes moved*.
+///
+/// Every value in records 1-6 is minted during this call from the input
+/// package's own current state (`mint_next_slide_number`, `max_sldid`,
+/// `max_numeric_rid`) — none of them is knowable from the arguments, which
+/// are only `pptx_bytes`.
+///
+/// # Errors
+/// Identical to [`add_slide_and_reserialize`]'s own — this is that
+/// function's body.
+pub fn add_slide_and_reserialize_recording(
+    pptx_bytes: &[u8],
+) -> Result<(Vec<u8>, String, ChangeSet), EditError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
+    let mut changeset = ChangeSet::new();
 
     let inventory = read_inventory(pptx_bytes, &opc_limits)?;
 
@@ -5766,6 +6020,16 @@ pub fn add_slide_and_reserialize(pptx_bytes: &[u8]) -> Result<(Vec<u8>, String),
             name: new_slide_part,
         });
     }
+    // IO-REQ-22 records 1-2 (this function's own doc comment): the two
+    // freshly minted part names, recorded here rather than at the end so
+    // the declaration is built from each fact at the point this function
+    // decides it. Both are written in OPC part-name lookup form
+    // (leading `/`), the form `MemberEntry::part_name` produces and
+    // therefore the only form `xenon_opc::package_loss` can match against
+    // -- NOT the bare ZIP member name these two locals otherwise carry.
+    let new_slide_rels_part = format!("/{new_slide_rels_member}");
+    changeset.record_part_added(new_slide_part.clone());
+    changeset.record_part_added(new_slide_rels_part);
 
     // ---- 2. presentation.xml: locate p:sldIdLst, mint the new p:sldId,
     // resolve this file's own namespace-prefix convention.
@@ -5791,6 +6055,12 @@ pub fn add_slide_and_reserialize(pptx_bytes: &[u8]) -> Result<(Vec<u8>, String),
             part_name: "/ppt/presentation.xml".to_string(),
         }
     })?;
+    // IO-REQ-22 record 3: the one node under presentation.xml that gains a
+    // child, named with the `p:sldId@id` value actually minted above.
+    changeset.record_touch(
+        "/ppt/presentation.xml",
+        Some(format!("sldIdLst/sldId({new_sldid})")),
+    );
 
     // ---- 3. presentation.xml.rels: mint the new rId (this part's own
     // independent id space).
@@ -5805,6 +6075,18 @@ pub fn add_slide_and_reserialize(pptx_bytes: &[u8]) -> Result<(Vec<u8>, String),
         rels::parse_rels_tree(&pres_rels_tree, "/ppt/presentation.xml", &mut diags);
     let new_pres_rid = max_numeric_rid(&pres_rels_rows).map_or(1, |m| m.saturating_add(1));
     let new_pres_rid_str = format!("rId{new_pres_rid}");
+    // IO-REQ-22 records 4-5: the semantic edge (which `r:id` appeared, on
+    // which part's rel set) AND the byte-level touch on the `.rels` part
+    // that stores it -- see this function's own doc comment for why a
+    // `RelAdded` alone cannot explain that part's content delta.
+    changeset.record_rel_added(
+        "/ppt/_rels/presentation.xml.rels",
+        new_pres_rid_str.as_str(),
+    );
+    changeset.record_touch(
+        "/ppt/_rels/presentation.xml.rels",
+        Some(format!("Relationships/Relationship({new_pres_rid_str})")),
+    );
 
     // ---- 4. [Content_Types].xml.
     let ct_entry = find_part_entry(&inventory, "/[Content_Types].xml").ok_or_else(|| {
@@ -5814,6 +6096,14 @@ pub fn add_slide_and_reserialize(pptx_bytes: &[u8]) -> Result<(Vec<u8>, String),
     })?;
     let ct_member = read_member_bytes(pptx_bytes, ct_entry, &opc_limits)?;
     let ct_tree = RawTree::parse(&ct_member.bytes, &xml_limits)?;
+    // IO-REQ-22 records 6-7: the content-type key that changed, and the
+    // touch on the part that stores it (same pairing reasoning as records
+    // 4-5 above).
+    changeset.record_content_type_changed(new_slide_part.as_str());
+    changeset.record_touch(
+        "/[Content_Types].xml",
+        Some(format!("Types/Override({new_slide_part})")),
+    );
 
     // ---- 5. slide1.xml.rels: reuse slide 1's own slideLayout relationship
     // verbatim (v1 boundary: always slide 1 -- this module's own doc
@@ -5892,7 +6182,7 @@ pub fn add_slide_and_reserialize(pptx_bytes: &[u8]) -> Result<(Vec<u8>, String),
         ],
     )?;
 
-    Ok((final_bytes, new_slide_part))
+    Ok((final_bytes, new_slide_part, changeset))
 }
 
 /// The next unused `/ppt/slides/slideN.xml` part-name number: `max(N) + 1`

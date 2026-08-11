@@ -150,6 +150,34 @@ impl ChangeSet {
             .push(StructureChange::ContentTypeChanged { key: key.into() });
     }
 
+    /// Concatenate `other`'s records onto this log, preserving both logs'
+    /// own internal order and putting every one of `other`'s records after
+    /// every one of this log's — the append-only discipline this type's
+    /// own module doc comment states, extended from "one record at a time"
+    /// to "one whole sub-log at a time".
+    ///
+    /// **Why this exists** (SPEC-07 API-REQ-17, amended v1.7:
+    /// `last_changeset` "returns *all* transactions since open (or since
+    /// `reset_mutations`) in order"): a session-level log is the
+    /// concatenation of each individual mutation's own log. Each write
+    /// primitive in `xenon_model::edit` that records
+    /// (`*_and_reserialize_recording`) builds a fresh, self-contained
+    /// `ChangeSet` describing only its own call and returns it *only* on
+    /// success, so a failed mutation can never leave half its records
+    /// behind in a session log; the session (`xenon_core::engine::Engine`)
+    /// then appends that whole unit here. Taking `other` by value rather
+    /// than by reference is what makes that all-or-nothing handoff
+    /// type-level rather than conventional — the caller cannot keep using
+    /// a sub-log it has already merged.
+    ///
+    /// Nothing is deduplicated or collapsed: two mutations touching the
+    /// same part keep both touches, for the same coverage-evidence reason
+    /// [`ChangeSet::record_touch`] never collapses two touches on one part.
+    pub fn append(&mut self, mut other: ChangeSet) {
+        self.touches.append(&mut other.touches);
+        self.structure.append(&mut other.structure);
+    }
+
     /// All touches, in the order they were recorded.
     pub fn touches(&self) -> &[Touch] {
         &self.touches
@@ -274,6 +302,70 @@ mod tests {
         // call had replaced the first (e.g. a single `Option<StructureChange>`
         // field instead of a `Vec`), this first record would be gone by now.
         assert!(!cs.records_rename("/ppt/media/image1.png", "/ppt/media/image10.png"));
+    }
+
+    /// ORDER across an [`ChangeSet::append`] boundary: the receiver's own
+    /// records stay first and keep their relative order, `other`'s follow
+    /// and keep theirs — i.e. `append` concatenates, it does not merge,
+    /// interleave, or sort. Both halves deliberately touch the SAME part
+    /// with DIFFERENT node paths, so an implementation that keyed by part
+    /// (or that reversed either half) fails visibly here.
+    #[test]
+    fn append_concatenates_both_logs_in_order() {
+        let mut session = ChangeSet::new();
+        session.record_touch("/ppt/slides/slide1.xml", Some("first".into()));
+        session.record_touch("/ppt/presentation.xml", Some("second".into()));
+
+        let mut unit = ChangeSet::new();
+        unit.record_touch("/ppt/slides/slide1.xml", Some("third".into()));
+        unit.record_part_added("/ppt/slides/slide2.xml");
+
+        session.append(unit);
+
+        let paths: Vec<Option<&str>> = session
+            .touches()
+            .iter()
+            .map(|t| t.node_path.as_deref())
+            .collect();
+        assert_eq!(paths, vec![Some("first"), Some("second"), Some("third")]);
+        assert_eq!(
+            session.structure(),
+            &[StructureChange::PartAdded {
+                part: "/ppt/slides/slide2.xml".to_string()
+            }]
+        );
+    }
+
+    /// Appending onto a log that already carries structure records must not
+    /// drop either side's structural half (the overwriting bug class, one
+    /// level up from [`multiple_structure_records_all_survive`]: here it is
+    /// a whole sub-log, not a single record, that could be clobbered).
+    #[test]
+    fn append_preserves_structure_records_from_both_sides() {
+        let mut session = ChangeSet::new();
+        session.record_part_added("/ppt/slides/slide2.xml");
+
+        let mut unit = ChangeSet::new();
+        unit.record_part_added("/ppt/slides/slide3.xml");
+        unit.record_content_type_changed("/ppt/slides/slide3.xml");
+
+        session.append(unit);
+
+        assert_eq!(session.structure().len(), 3);
+        assert!(session.covers_part_added("/ppt/slides/slide2.xml"));
+        assert!(session.covers_part_added("/ppt/slides/slide3.xml"));
+    }
+
+    /// Appending an empty log is a genuine no-op (neither a panic nor a
+    /// spurious record) — the `Engine::reset_mutations`-adjacent case where
+    /// a session log is merged with nothing.
+    #[test]
+    fn appending_an_empty_changeset_changes_nothing() {
+        let mut session = ChangeSet::new();
+        session.record_touch("/ppt/slides/slide1.xml", None);
+        let before = session.clone();
+        session.append(ChangeSet::new());
+        assert_eq!(session, before);
     }
 
     #[test]
