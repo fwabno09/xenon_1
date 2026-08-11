@@ -92,8 +92,8 @@ use xenon_layout::math::round_emu;
 use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
-    AlignKind, Autofit, AutofitKind, ColorSpec, ColorValue, PctOrPts, Paragraph, Shape, ShapeNode,
-    ShapeTree, StrikeKind, UnderlineKind,
+    AlignKind, Autofit, AutofitKind, BulletKind, ColorSpec, ColorValue, PctOrPts, Paragraph, Shape,
+    ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
@@ -649,8 +649,6 @@ pub fn shape_line_top_offset_emu(
     sz_centipt: i32,
     font_bytes: Option<&[u8]>,
 ) -> i64 {
-    return 0; // TEMP isolation probe
-    #[allow(unreachable_code)]
     let sz_emu = i64::from(sz_centipt) * 127;
     let ascent_minus_em = font_bytes
         .and_then(win_ascent_ratio_pct1000)
@@ -817,10 +815,10 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
         .collect()
 }
 
-/// One paragraph's own resolved `a:pPr/a:spcBef`/`a:spcAft` — raw
-/// [`PctOrPts`], unconverted, since converting `Pct` to EMU needs a line-
-/// height reference (this paragraph's own resolved run size) that only
-/// [`crate::render::build_glyph_runs`] has in hand at the point it
+/// One paragraph's own resolved `a:pPr/a:lnSpc`/`a:spcBef`/`a:spcAft` —
+/// raw [`PctOrPts`], unconverted, since converting `Pct` to EMU needs a
+/// line-height reference (this paragraph's own resolved run size) that
+/// only [`crate::render::build_glyph_runs`] has in hand at the point it
 /// actually lays out lines; this resolver's own job is purely "what does
 /// the paragraph itself author", the same division of labor
 /// [`resolve_slide_paragraph_aligns`] already has (`AlignKind` resolved
@@ -834,7 +832,13 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
 /// pptx` slide1), that error compounds down the shape: by the third
 /// paragraph, Xenon's own unspaced text visibly overlapped the next
 /// paragraph's own first line, a much larger error than any single-line
-/// metric mismatch.
+/// metric mismatch. `line_spacing` (`a:lnSpc`, added alongside) closes
+/// the sibling gap *within* one paragraph's own wrapped lines — the same
+/// fixture's "Being the highest level of formatting..." paragraph (which
+/// wraps across three lines) authors an explicit `a:lnSpc/a:spcPts
+/// val="3000"` (an exact 30pt line height) that, before this field was
+/// read, was silently ignored in favor of the flat one-em-per-line
+/// default, visibly tighter than the real PowerPoint export.
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedParagraphSpacing {
     /// The owning shape's identity.
@@ -842,6 +846,14 @@ pub struct ResolvedParagraphSpacing {
     /// Same "real document index, every paragraph gets an entry" posture
     /// as [`ResolvedParagraphAlign::paragraph_index`].
     pub paragraph_index: u32,
+    /// `a:lnSpc`'s own resolved value — governs the spacing *between this
+    /// paragraph's own wrapped lines*, distinct from
+    /// [`Self::space_before`]/[`Self::space_after`] (spacing *between*
+    /// paragraphs). `None` when authored nowhere, meaning today's
+    /// existing flat one-em-per-line default applies unchanged (ECMA's
+    /// own single-line-spacing default is 100%, i.e. no scaling — never
+    /// fabricated, same absence posture as every other field here).
+    pub line_spacing: Option<PctOrPts>,
     /// `a:spcBef`'s own resolved value, `None` when authored nowhere
     /// (never fabricated — a genuinely absent `a:spcBef` contributes no
     /// gap, not ECMA's own unrelated line-spacing default).
@@ -851,10 +863,10 @@ pub struct ResolvedParagraphSpacing {
     pub space_after: Option<PctOrPts>,
 }
 
-/// Resolve every shape's own every-paragraph `a:pPr/a:spcBef`/`a:spcAft`
-/// — see [`ResolvedParagraphSpacing`]'s own doc comment for the exact
-/// scope. Same shape traversal and one-entry-per-paragraph-including-
-/// empty-ones posture as [`resolve_slide_paragraph_aligns`].
+/// Resolve every shape's own every-paragraph `a:pPr/a:lnSpc`/`a:spcBef`/
+/// `a:spcAft` — see [`ResolvedParagraphSpacing`]'s own doc comment for
+/// the exact scope. Same shape traversal and one-entry-per-paragraph-
+/// including-empty-ones posture as [`resolve_slide_paragraph_aligns`].
 #[must_use]
 pub fn resolve_slide_paragraph_spacing(tree: &ShapeTree) -> Vec<ResolvedParagraphSpacing> {
     let mut out = Vec::new();
@@ -883,11 +895,13 @@ fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacin
         .enumerate()
         .filter_map(|(pi, para)| {
             let paragraph_index = u32::try_from(pi).ok()?;
+            let line_spacing = para.props.as_ref().and_then(|p| p.line_spacing).map(|s| s.value);
             let space_before = para.props.as_ref().and_then(|p| p.space_before).map(|s| s.value);
             let space_after = para.props.as_ref().and_then(|p| p.space_after).map(|s| s.value);
             Some(ResolvedParagraphSpacing {
                 shape_id: shape.id,
                 paragraph_index,
+                line_spacing,
                 space_before,
                 space_after,
             })
@@ -895,8 +909,104 @@ fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacin
         .collect()
 }
 
-/// Convert one `a:spcBef`/`a:spcAft` [`PctOrPts`] value to EMU, given the
-/// paragraph's own reference size (its first run's resolved
+/// One paragraph's own resolved `a:pPr` bullet triple —
+/// [`xenon_model::tree::ParaProps::bullet`]/`bullet_size`/`bullet_font`,
+/// resolved together since painting a [`BulletKind::Char`] bullet needs
+/// all three in hand at once (kind decides *whether*/*what* glyph to
+/// paint; size/font decide *how*).
+///
+/// **Direct `a:pPr` attribute only, no chain** — same narrow-first-slice
+/// posture [`ResolvedParagraphAlign`]/[`ResolvedParagraphSpacing`] both
+/// already take: no `p:lstStyle`/placeholder/master `a:buChar`/`a:buSzPct`/
+/// `a:buFont` chain is walked here, direct-on-this-paragraph authoring
+/// only. [`Self::kind`] being `None` covers **both** "nothing authored on
+/// this paragraph" and an authored `a:buNone` alike — both mean "paint no
+/// bullet for this paragraph", the one distinction this narrower type
+/// does not preserve (a caller that needs to tell them apart still has
+/// [`xenon_model::tree::ParaProps::bullet`] itself, one level up).
+///
+/// **`BulletKind::AutoNum` is resolved here but not painted** — see
+/// [`crate::render::build_glyph_runs`]'s own doc comment for exactly
+/// where that documented, narrower-scope gap is drawn (auto-numbered
+/// bullets need list-level counter state across sibling paragraphs this
+/// resolver, scoped to one paragraph at a time, has no way to track).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedParagraphBullet {
+    /// The owning shape's identity — same identity space as
+    /// [`ResolvedParagraphAlign::shape_id`].
+    pub shape_id: ObjectId,
+    /// Same "real document index, every paragraph gets an entry" posture
+    /// as [`ResolvedParagraphAlign::paragraph_index`].
+    pub paragraph_index: u32,
+    /// `a:buNone`/`a:buChar`/`a:buAutoNum`'s own resolved kind, or `None`
+    /// when nothing authored here resolves one (see this type's own doc
+    /// comment for why an authored `a:buNone` is not distinguished from
+    /// absence at this type's own granularity).
+    pub kind: Option<BulletKind>,
+    /// `a:buSzPct`/`a:buSzPts`, unconverted (same "raw `PctOrPts`, caller
+    /// converts against its own reference size" posture
+    /// [`ResolvedParagraphSpacing::space_before`]'s own doc comment
+    /// documents) — `None` when absent, meaning "100% of this paragraph's
+    /// own reference run size", not a fabricated value.
+    pub size: Option<PctOrPts>,
+    /// `a:buFont@typeface`, verbatim — `None` when absent, meaning "this
+    /// paragraph's own first run's own resolved font", the same
+    /// ECMA-inheritance rule [`Self::size`]'s own "100% of the reference
+    /// run" default follows.
+    pub font_typeface: Option<String>,
+}
+
+/// Resolve every shape's own every-paragraph `a:pPr` bullet triple — see
+/// [`ResolvedParagraphBullet`]'s own doc comment for the exact scope. Same
+/// shape traversal and one-entry-per-paragraph-including-empty-ones
+/// posture as [`resolve_slide_paragraph_aligns`].
+#[must_use]
+pub fn resolve_slide_paragraph_bullets(tree: &ShapeTree) -> Vec<ResolvedParagraphBullet> {
+    let mut out = Vec::new();
+    collect_paragraph_bullets(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_paragraph_bullets(nodes: &[ShapeNode], out: &mut Vec<ResolvedParagraphBullet>) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                out.extend(resolve_shape_paragraph_bullets(s));
+            }
+            ShapeNode::Group(g) => collect_paragraph_bullets(&g.children, out),
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+fn resolve_shape_paragraph_bullets(shape: &Shape) -> Vec<ResolvedParagraphBullet> {
+    let Some(body) = shape.body.as_ref() else {
+        return Vec::new();
+    };
+    body.paragraphs
+        .iter()
+        .enumerate()
+        .filter_map(|(pi, para)| {
+            let paragraph_index = u32::try_from(pi).ok()?;
+            let props = para.props.as_ref();
+            let kind = props.and_then(|p| p.bullet.as_ref()).map(|b| b.kind.clone());
+            let size = props.and_then(|p| p.bullet_size).map(|s| s.value);
+            let font_typeface = props
+                .and_then(|p| p.bullet_font.as_ref())
+                .map(|f| f.typeface.clone());
+            Some(ResolvedParagraphBullet {
+                shape_id: shape.id,
+                paragraph_index,
+                kind,
+                size,
+                font_typeface,
+            })
+        })
+        .collect()
+}
+
+/// Convert one `a:lnSpc`/`a:spcBef`/`a:spcAft` [`PctOrPts`] value to EMU,
+/// given the paragraph's own reference size (its first run's resolved
 /// `sz_centipt`) — `Pts` is already absolute (centipoints, the same unit
 /// `sz_centipt` uses, so `* 127` to EMU exactly matches how font size
 /// converts); `Pct` (Pct1000) is a percentage of the same one-line-height
@@ -909,6 +1019,17 @@ fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacin
 /// match). Negative results (a pathological negative `Pts`) clamp to
 /// zero -- REL-REQ-5: spacing must never push a line *upward* past its
 /// predecessor.
+///
+/// Two distinct callers reuse this same conversion for two distinct
+/// purposes, since ECMA gives `a:lnSpc`'s `spcPct`/`spcPts` children the
+/// identical `Pct`/`Pts` shape and semantics as `a:spcBef`/`a:spcAft`'s:
+/// `crate::render::build_glyph_runs`'s `para_gaps` accumulation treats
+/// this function's return as an inter-paragraph *gap* (`a:spcBef`/
+/// `a:spcAft`); that same function's own per-line stacking instead
+/// treats it as an *absolute single-line height* (`a:lnSpc`) and
+/// subtracts the paragraph's own flat default (`reference_sz_centipt *
+/// 127`) to get the extra-per-line delta — this function itself has no
+/// opinion on which; it only ever converts the raw spec to EMU.
 #[must_use]
 pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
     let emu = match spec {
@@ -1301,7 +1422,8 @@ fn resolve_paragraph_text_runs(
 mod tests {
     use super::*;
     use xenon_model::tree::{
-        BodyPr, ChildRef, FontFace, ParaProps, PhRef, Run, RunKind, RunProps, SpPr, TextBody,
+        BodyPr, Bullet, BulletFont, BulletSize, ChildRef, FontFace, ParaProps, PhRef, Run, RunKind,
+        RunProps, SpPr, TextBody,
     };
     use xenon_xml::emit::UnknownBag;
 
@@ -2701,6 +2823,165 @@ mod tests {
             at: at(),
         };
         assert!(resolve_slide_paragraph_aligns(&tree).is_empty());
+    }
+
+    // -- ResolvedParagraphBullet (Char-bullet resolution, AutoNum/None left
+    // unpainted -- see that type's own doc comment for the exact scope) --
+
+    fn para_props_with_bullet(
+        bullet: Option<Bullet>,
+        bullet_size: Option<BulletSize>,
+        bullet_font: Option<BulletFont>,
+    ) -> ParaProps {
+        ParaProps {
+            bullet,
+            bullet_size,
+            bullet_font,
+            ..para_props_with_align(None)
+        }
+    }
+
+    fn char_bullet(glyph: &str) -> Bullet {
+        Bullet {
+            kind: BulletKind::Char(glyph.to_string()),
+            unknown_attrs: vec![],
+            at: at(),
+        }
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_bullets_resolves_a_char_bullet_verbatim() {
+        let props = para_props_with_bullet(Some(char_bullet("\u{2726}")), None, None);
+        let body = text_body(vec![Paragraph {
+            props: Some(props),
+            runs: vec![run_with("Starred", None)],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let bullets = resolve_slide_paragraph_bullets(&tree);
+        assert_eq!(bullets.len(), 1);
+        assert_eq!(bullets[0].shape_id, ObjectId::from_key("a#1"));
+        assert_eq!(bullets[0].paragraph_index, 0);
+        assert_eq!(
+            bullets[0].kind,
+            Some(BulletKind::Char("\u{2726}".to_string()))
+        );
+        assert_eq!(bullets[0].size, None);
+        assert_eq!(bullets[0].font_typeface, None);
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_bullets_resolves_bullet_size_and_font_when_authored() {
+        let props = para_props_with_bullet(
+            Some(char_bullet("*")),
+            Some(BulletSize {
+                value: PctOrPts::Pct(75_000),
+                at: at(),
+            }),
+            Some(BulletFont {
+                typeface: "Wingdings".to_string(),
+                unknown_attrs: vec![],
+                at: at(),
+            }),
+        );
+        let body = text_body(vec![Paragraph {
+            props: Some(props),
+            runs: vec![run_with("Item", None)],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let bullets = resolve_slide_paragraph_bullets(&tree);
+        assert_eq!(bullets.len(), 1);
+        assert_eq!(bullets[0].size, Some(PctOrPts::Pct(75_000)));
+        assert_eq!(bullets[0].font_typeface, Some("Wingdings".to_string()));
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_bullets_resolves_none_for_an_authored_a_bu_none() {
+        let props = para_props_with_bullet(
+            Some(Bullet {
+                kind: BulletKind::None,
+                unknown_attrs: vec![],
+                at: at(),
+            }),
+            None,
+            None,
+        );
+        let body = text_body(vec![Paragraph {
+            props: Some(props),
+            runs: vec![run_with("Unbulleted", None)],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let bullets = resolve_slide_paragraph_bullets(&tree);
+        assert_eq!(bullets.len(), 1);
+        assert_eq!(bullets[0].kind, Some(BulletKind::None));
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_bullets_resolves_kind_none_when_no_ppr_at_all() {
+        let body = text_body(vec![para_with_runs(vec![run_with("Plain", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let bullets = resolve_slide_paragraph_bullets(&tree);
+        assert_eq!(bullets.len(), 1);
+        assert_eq!(bullets[0].kind, None);
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_bullets_gives_every_paragraph_an_entry_even_one_with_no_runs_at_all(
+    ) {
+        let body = text_body(vec![
+            Paragraph {
+                props: Some(para_props_with_bullet(Some(char_bullet("*")), None, None)),
+                runs: vec![],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            },
+            para_with_runs(vec![run_with("Second", None)]),
+        ]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let bullets = resolve_slide_paragraph_bullets(&tree);
+        assert_eq!(
+            bullets.len(),
+            2,
+            "a run-less paragraph must still contribute its own entry: {bullets:?}"
+        );
+        assert_eq!(bullets[0].paragraph_index, 0);
+        assert_eq!(bullets[0].kind, Some(BulletKind::Char("*".to_string())));
+        assert_eq!(bullets[1].paragraph_index, 1);
+        assert_eq!(bullets[1].kind, None);
     }
 
     // -- ResolvedRunStyle::family (font-intake-003 wired to a real caller) --
