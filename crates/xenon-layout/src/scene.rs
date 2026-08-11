@@ -46,7 +46,7 @@ use sha2::{Digest, Sha256};
 // xenon-model, which the ARCH-REQ-1 edge set (layer_check.rs) does not
 // permit for xenon-raster (xenon-raster -> xenon-layout only).
 pub use xenon_model::object_id::ObjectId;
-use xenon_model::tree::{ShapeNode, ShapeTree, SpPr, Xfrm};
+use xenon_model::tree::{ShapeNode, ShapeTree, SpPr, SrcRect, Xfrm};
 
 /// One shape's fully resolved geometry: identity, the composed transform
 /// from its own local frame to slide-absolute EMU space, its own local
@@ -598,6 +598,7 @@ mod tests {
             }),
             image_rel: None,
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: sp_xfrm.map(|xfrm| SpPr {
                 xfrm: Some(xfrm),
                 unknown_attrs: vec![],
