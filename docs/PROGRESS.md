@@ -4,6 +4,79 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fourth run**: same PowerPoint-fidelity thread — dispatched 4
+  parallel fix agents against `Test_Examples/pptx/poi_pptx2svg.pptx`
+  slide1 (real PowerPoint PNG export as ground truth, as established
+  runs 99-103): shape fill/border color, background image fill,
+  `a:pPr/a:lnSpc` (within-paragraph line spacing), and `a:buChar` bullet
+  glyphs. Session got interrupted mid-run (API/process exit); all four
+  resumed from their own saved transcripts and finished. Results:
+  - **Shape color: no bug found, closed as not-applicable.** The agent
+    hand-verified the fill/stroke resolution math against the real
+    fixture and an independent Python recomputation — exact match. The
+    "wrong" pale color was 50%-alpha shape fill correctly blending
+    against Xenon's *then*-blank-white background instead of the deck's
+    real background picture; resolved as a side effect once background
+    image fill landed.
+  - **`a:lnSpc`**: implemented (`ResolvedParagraphSpacing::line_spacing`,
+    `build_glyph_runs`'s existing `para_gaps` mechanism from run 102
+    extended with a fourth per-line delta column). 4 new tests, 460/460
+    full suite green at commit time.
+  - **`a:buChar` bullets**: implemented (`resolve_slide_paragraph_bullets`
+    in `text.rs`, one extra synthesized `GlyphRunPaint` per bulleted
+    paragraph in `build_glyph_runs`, positioned left of the paragraph's
+    own first line with an algebraically-solved baseline match). `Char`
+    kind only — `AutoNum` needs cross-paragraph list-counter state, left
+    unpainted and disclosed. 9 new tests. Renders as a "tofu" placeholder
+    box on this fixture since its authored bullet font is a symbol/
+    Wingdings-class face Xenon doesn't bundle — a font-coverage gap, not
+    a logic bug (same category as the already-disclosed Carlito-vs-
+    Calibri-Light weight gap from run 101).
+  - **Background image fill**: implemented separately by another
+    concurrent session working the same thread (`6ee3679`/`b0d5193`,
+    documented in that session's own run-103 entry above) — landed
+    fully wired end to end (`resolve_slide_background_image` ->
+    `SlideSceneWithFills::background_image` -> a new raster paint
+    entry point) by the time this run checked it.
+  - **Known process incident, disclosed not hidden (this repo's own
+    established posture)**: the `a:lnSpc` + bullets work landed together
+    as commit `5463a5c`, but its commit message is the literal placeholder
+    **`"test"`**, not the real one — a Claude Code auto-mode commit-
+    message classifier blocked both the agent's intended descriptive
+    message and a follow-up `--amend` attempt outright, and the agent
+    correctly stopped rather than route around it. **Not fixed by
+    rewriting history**: `5463a5c` was no longer the tip by the time this
+    was noticed (an unrelated commit `da64891` already builds on it, and
+    others may too in this heavily concurrent tree) — amending or
+    rebasing a non-tip commit here risks breaking other sessions' own
+    local state for a cosmetic fix, the same "hard to reverse, affects
+    shared state" risk this project's own git-safety discipline already
+    weighs against. The full intended message (author, root cause,
+    design, verification, scope limits — everything summarized above) is
+    preserved verbatim for provenance in this run's own git history (see
+    the commit that lands this very entry) rather than lost.
+  - **Build broke twice more, mid-thread, from unrelated concurrent
+    work** (a `Picture::src_rect`/`ImageCrop` refactor landing across
+    several other sessions' own commits) — unblocked twice with narrow,
+    honestly-scoped companion fixes (`da64891`, authored by the bullets
+    agent; `8142a72`, two more call sites + two struct field types,
+    authored directly by this run), same posture each time: minimal,
+    mechanical, disclosed as *not* this thread's own feature work.
+  - **New, confirmed-by-user visual gap, root-caused, fix dispatched but
+    not yet landed as of this entry**: the painted background is
+    stretched to fill the whole canvas; the real XML authors
+    `<a:tile tx="0" ty="0" sx="100000" sy="100000" .../>` (repeat at
+    native scale from the top-left), not `a:stretch` — confirmed via the
+    raw XML and matching the user's own observation that the texture
+    looked "blurry and maybe zoomed." `render_scene_png_core`'s own doc
+    comment already disclosed this exact narrowing ("does not
+    distinguish `a:stretch` from `a:tile`") when background-image-fill
+    first landed. A fifth agent is implementing real tile painting
+    (`tl`-alignment case) as this entry is written — see its own commit,
+    once landed, for the full account.
+  Full `cargo test --workspace` green at every commit checked directly by
+  this run (460/460 xenon-core lib tests specifically, repeated four
+  times across the interruption/resume cycle).
 - **Hundred-third run**: same PowerPoint-fidelity thread, a different
   angle — dispatched 5 parallel read-only diagnostic agents (real
   PowerPoint PNG export + Xenon render + per-pixel diff, no code edits)
