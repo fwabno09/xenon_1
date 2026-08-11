@@ -4,6 +4,87 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fourth run**: a dedicated, isolated-worktree fix for one of
+  the hundred-third run's own named-but-not-fixed gaps on
+  `python-pptx_test_slides.pptx` slide1 ("one image fill missing"):
+  the `descr="python-logo.gif"` `p:pic` rendered as an empty rectangle
+  (border only) while real PowerPoint shows the actual logo. Root cause
+  confirmed against the real bytes first (this codebase's own "verify,
+  don't assume" discipline): `ppt/media/image1.gif` inside that
+  `.pptx`'s own ZIP begins `GIF89a` — a real, single-frame, non-
+  interlaced GIF with a 256-entry Global Color Table and a Graphic
+  Control Extension (transparent index 129) — and `xenon-raster::image`
+  had `decode_png`/`decode_jpeg` only, so the paint dispatch's
+  `decode_png(...).or_else(decode_jpeg).or_else(sniff_metafile)` chain
+  failed every arm and painted nothing.
+  **Built a real, from-scratch GIF87a/89a decoder**, not a placeholder:
+  `crate::image::decode_gif` (`crates/xenon-raster/src/image.rs`) —
+  own header/Logical-Screen-Descriptor/color-table parsing, a from-
+  scratch variable-width LZW decompressor (`lzw_decode`, GIF89a
+  Appendix F), first-frame-only (v1 scope: animation, interlacing, and
+  sub-region/composited frames all explicitly rejected with `None`,
+  not guessed at), transparency honored via the Graphic Control
+  Extension's own transparent-color index. No new crate dependency —
+  `docs/decisions/media-intake-004-gif-raster-decode.md` records the
+  full MEDIA-REQ-4 promotion (why a from-scratch decoder was preferred
+  over a `dep-intake` round here specifically: GIF's LZW is small,
+  patent-expired-since-2003, exhaustively documented, and tractable,
+  unlike PNG's DEFLATE or JPEG's DCT). Wired into
+  `xenon_raster::render`'s paint dispatch: `decode_png(...)
+  .or_else(decode_jpeg).or_else(decode_gif).or_else(sniff_metafile)`.
+  10 new `decode_gif` unit tests (hand-encoded round trip mirroring
+  `decode_png`'s own 2x2 red/green/blue/transparent test shape,
+  transparency on/off, unparseable bytes, pixel-budget rejection,
+  interlace rejection, sub-screen-frame rejection, no-color-table
+  rejection, a real extracted fixture's exact dimensions + 3
+  independently-Pillow-cross-checked pixel values, determinism,
+  64-iteration mutation soak reusing `decode_jpeg`'s own `Rng`) plus one
+  new `render.rs` dispatch test proving the real fixture reaches the
+  backend through the three-decoder chain and paints genuinely varied
+  content, not a flat placeholder.
+  **Two more pre-existing, unrelated compile breaks found and fixed
+  along the way** (same "another concurrent session's own work was one
+  call site short of compiling" pattern `b0d5193` already named this
+  thread): `ImagePaint::crop` (added by concurrent work, per that same
+  commit) was missing from 4 more construction sites `b0d5193`'s own
+  fix missed — `decode_png`/`decode_jpeg` (`image.rs`) and
+  `metafile_placeholder`/`ole_object_placeholder` (`placeholder.rs`),
+  plus 4 more inside `backend.rs`'s own `#[cfg(test)]` module (only
+  surfaced under `cargo test`, not `cargo check --lib`) — all given
+  `crop: ImageCrop::NONE`. Separately, `Picture::src_rect` (same
+  concurrent addition) was missing from 5 test-only `Picture{}`
+  literals across `xenon-core/src/image.rs`, `xenon-core/src/theme.rs`
+  (x3), and `xenon-layout/src/scene.rs` — all given
+  `src_rect: SrcRect::default()`. Neither fix changes any production
+  behavior; both were required just to get `cargo test --workspace` to
+  compile at all.
+  **Verified against real Microsoft PowerPoint (16.0, COM-automated PNG
+  export, 960x720)**: whole-slide mean|pixel diff| 0.01574 -> 0.01401,
+  ink-mask IoU 0.3728 -> 0.4409; isolated to the GIF picture's own
+  bounding box specifically (585,208)-(868,304px) — the metric that
+  actually matters for this fix — mean|pixel diff| 0.04994 -> 0.00593
+  (-88%), ink-mask IoU 0.1193 -> 0.8306. Side-by-side crop confirms a
+  genuine, correct python-logo decode (blue/yellow snake icon, gray
+  "python" wordmark, TM mark, drop shadow), not garbage pixels. "Before"
+  measured from an isolated single-line-disabled rebuild (same binary,
+  `.or_else(decode_gif)` temporarily commented out), not a guess.
+  **Full `cargo test --workspace` run**: every crate green except 3
+  pre-existing failures in `xenon-core`'s own `render_e2e.rs`
+  (`real_world_lo_sd_tdf114848_slide1_bold_wordart_...`,
+  `real_world_poi_alterman_security_slide1_subtitle_italic_...`,
+  `real_world_poi_pptx2svg_slide1_underline_and_strike_...`) —
+  confirmed unrelated: this run's own diff touches zero files in either
+  test's dependency chain (`text.rs`, `render_e2e.rs` are untouched),
+  and `docs/PROGRESS.md`'s own history already documents this exact
+  "hand-mirroring test breaks when production text-wrapping/spacing
+  changes, needs updating not reverting" pattern recurring multiple
+  times for these same three tests specifically — most recently the
+  hundred-second run's own three dispatched-but-unfinished-as-of-that-
+  entry background agents (one of which was `a:lnSpc` spacing), whose
+  landing is the likely trigger, not this run's own work. Not fixed
+  here: out of scope (text-run wrapping logic, a different subsystem),
+  and not this thread's own regression.
+  Commit `<fill in after commit>`.
 - **Hundred-third run**: same PowerPoint-fidelity thread, a different
   angle — dispatched 5 parallel read-only diagnostic agents (real
   PowerPoint PNG export + Xenon render + per-pixel diff, no code edits)

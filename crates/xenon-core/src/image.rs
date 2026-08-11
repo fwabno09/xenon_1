@@ -202,7 +202,7 @@ pub fn resolve_slide_background_image(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use xenon_model::tree::{ChildRef, GroupShape, SpPr};
+    use xenon_model::tree::{ChildRef, GroupShape, SpPr, SrcRect};
     use xenon_xml::emit::UnknownBag;
 
     fn at() -> ChildRef {
@@ -220,6 +220,11 @@ mod tests {
             ph: None,
             image_rel: image_rel.map(str::to_string),
             image_link: None,
+            // No `a:srcRect` authored in this test helper's own synthetic
+            // fixtures -- `SrcRect::default()` is the same "absent = 0,
+            // no crop" value `xenon_model::tree::SrcRect`'s own doc
+            // comment states as ECMA's default.
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],

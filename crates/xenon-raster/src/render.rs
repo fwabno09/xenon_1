@@ -439,9 +439,10 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
 /// but shapes whose `ObjectId` appears in `images` additionally paint
 /// their own resolved raster image (`p:pic`'s own `a:blipFill`/
 /// `a:blip@r:embed` — SPEC-17 MEDIA-REQ-1's raster-image row, promoted
-/// from "not decoded" to "decoded" for **PNG**, then **JPEG**,
-/// `docs/decisions/media-intake-001-png-raster-decode.md` and
-/// `docs/decisions/media-intake-002-jpeg-raster-decode.md`) painted
+/// from "not decoded" to "decoded" for **PNG**, then **JPEG**, then
+/// **GIF**, `docs/decisions/media-intake-001-png-raster-decode.md`,
+/// `docs/decisions/media-intake-002-jpeg-raster-decode.md`, and
+/// `docs/decisions/media-intake-004-gif-raster-decode.md`) painted
 /// **before** that shape's own fill/stroke/text (RN-REQ-17: a picture's
 /// own image content sits where a shape's `fill` would, with its own
 /// stroke — a border — painted on top, same relative order fill-then-
@@ -449,31 +450,31 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
 /// `gradients` entry of its own, so this ordering choice rarely has
 /// anything to actually layer against). `images` entries are each shape's
 /// own **raw, still-encoded** bytes; this function tries
-/// `crate::image::decode_png` first and, only if that returns `None`,
-/// falls back to `crate::image::decode_jpeg` on the same raw bytes
-/// (decoded here, at paint time, per shape — the same "resolve bytes
-/// upstream, decode/paint at this layer" split `glyph_runs`/
-/// `font_bytes` already establish for glyph outlines) — no format
-/// sniffing/magic-byte detection for the PNG/JPEG attempts themselves,
-/// just "try PNG, then try JPEG," the exact dispatch shape
-/// `media-intake-002-jpeg-raster-decode.md`'s own "Not yet wired"
-/// section named as that round's concrete choice.
+/// `crate::image::decode_png` first, then, only if that returns `None`,
+/// `crate::image::decode_jpeg`, then, only if that also returns `None`,
+/// `crate::image::decode_gif`, all on the same raw bytes (decoded here, at
+/// paint time, per shape — the same "resolve bytes upstream, decode/paint
+/// at this layer" split `glyph_runs`/`font_bytes` already establish for
+/// glyph outlines) — no format sniffing/magic-byte detection for any of
+/// the three attempts themselves, just "try PNG, then JPEG, then GIF," the
+/// dispatch shape `media-intake-002-jpeg-raster-decode.md`'s own "Not yet
+/// wired" section originally named, extended by one more link per
+/// `media-intake-004-gif-raster-decode.md`'s own "Wire it in" section.
 ///
-/// **SPEC-17 MEDIA-REQ-3 (added this round)**: if *both* PNG and JPEG
-/// decode fail, the same raw bytes are checked against
-/// [`crate::placeholder::sniff_metafile`] — a small, fixed, bounded
-/// header read (never a decode attempt) recognizing the EMF/WMF
-/// container signatures. When recognized, [`crate::placeholder::
-/// metafile_placeholder`]'s deterministic hatch paints instead of
-/// nothing, closing the "poster honesty" gap MEDIA-REQ-3 names: before
-/// this addition, an EMF/WMF-backed `p:pic` was byte-for-byte
-/// indistinguishable, in the rendered output, from a `p:pic` with no
+/// **SPEC-17 MEDIA-REQ-3**: if *all three* raster decoders fail, the same
+/// raw bytes are checked against [`crate::placeholder::sniff_metafile`] —
+/// a small, fixed, bounded header read (never a decode attempt)
+/// recognizing the EMF/WMF container signatures. When recognized,
+/// [`crate::placeholder::metafile_placeholder`]'s deterministic hatch
+/// paints instead of nothing, closing the "poster honesty" gap MEDIA-REQ-3
+/// names: before that addition, an EMF/WMF-backed `p:pic` was byte-for-
+/// byte indistinguishable, in the rendered output, from a `p:pic` with no
 /// resolvable image at all — both painted a fully blank interior. Any
-/// other still-genuinely-unrecognized bytes (a truncated file, a GIF/
-/// BMP/TIFF/WebP raster sub-format not yet promoted past MEDIA-REQ-1's
-/// "not decoded" posture, or anything else) fall through exactly as
-/// before: nothing painted, never a panic, never a fabricated
-/// placeholder for a format this function does not actually recognize.
+/// other still-genuinely-unrecognized bytes (a truncated file, a BMP/TIFF/
+/// WebP raster sub-format not yet promoted past MEDIA-REQ-1's "not
+/// decoded" posture, or anything else) fall through exactly as before:
+/// nothing painted, never a panic, never a fabricated placeholder for a
+/// format this function does not actually recognize.
 /// Always the resulting image's own full rectangular source rect mapped
 /// onto the shape's own resolved quad, regardless of `PathKind`/any
 /// `a:srcRect` crop — see [`RasterBackend::fill_quad_image`]'s own doc
@@ -626,8 +627,8 @@ fn paint_scene(
     // account of why this is a deliberately narrow first slice that
     // does not distinguish `a:stretch` from `a:tile`.
     if let Some(bg_bytes) = background_image {
-        if let Some(image) = crate::image::decode_png(bg_bytes)
-            .or_else(|| crate::image::decode_jpeg(bg_bytes))
+        if let Some(image) =
+            crate::image::decode_png(bg_bytes).or_else(|| crate::image::decode_jpeg(bg_bytes))
         {
             #[allow(clippy::cast_precision_loss)]
             let (w_f32, h_f32) = (w as f32, h as f32);
@@ -705,17 +706,20 @@ fn paint_scene(
         // decoded here, per shape, from the shape's own raw bytes (see
         // this function's own sibling entry point's doc comment for why
         // decode happens at this layer, not upstream). Tries PNG first,
-        // then, only on PNG failure, JPEG on the same raw bytes — no
-        // format sniffing/magic-byte detection for either of those two,
-        // just the two decoders in sequence (`media-intake-002-jpeg-
-        // raster-decode.md`'s own named dispatch choice). Only if *both*
-        // fail does a third, distinct check run: SPEC-17 MEDIA-REQ-3's
-        // metafile placeholder (see this function's own sibling entry
-        // point's doc comment for the full account) — a recognized EMF/
-        // WMF signature paints the fixed deterministic hatch instead of
-        // leaving the shape blank; anything still unrecognized falls
-        // through to `None`, painting nothing, exactly as before this
-        // addition. `image` then gates `fill`/`gradient` below out
+        // then, only on PNG failure, JPEG, then, only if both of those
+        // fail, GIF (`media-intake-004-gif-raster-decode.md`'s own named
+        // dispatch choice, extending `media-intake-002-jpeg-raster-
+        // decode.md`'s original "try PNG, then JPEG" shape by one more
+        // link) on the same raw bytes — no format sniffing/magic-byte
+        // detection for any of those three, just the decoders in
+        // sequence. Only if *all three* fail does a fourth, distinct
+        // check run: SPEC-17 MEDIA-REQ-3's metafile placeholder (see this
+        // function's own sibling entry point's doc comment for the full
+        // account) — a recognized EMF/WMF signature paints the fixed
+        // deterministic hatch instead of leaving the shape blank; anything
+        // still unrecognized falls through to `None`, painting nothing,
+        // exactly as before this addition. `image` then gates `fill`/
+        // `gradient` below out
         // entirely wherever it is `Some`: today a shape's `images`/
         // `fills`/`gradients` entries never actually coexist in practice
         // (`xenon-core::theme`'s own fill/gradient collectors explicitly
@@ -738,6 +742,7 @@ fn paint_scene(
             .and_then(|(_, raw_bytes)| {
                 crate::image::decode_png(raw_bytes)
                     .or_else(|| crate::image::decode_jpeg(raw_bytes))
+                    .or_else(|| crate::image::decode_gif(raw_bytes))
                     .or_else(|| {
                         crate::placeholder::sniff_metafile(raw_bytes)
                             .map(|_kind| crate::placeholder::metafile_placeholder())
@@ -4749,6 +4754,83 @@ mod tests {
         );
     }
 
+    /// The GIF sibling of the JPEG dispatch test above — proves
+    /// `crate::image::decode_gif` is actually reached through this
+    /// function's own "PNG, then JPEG, then GIF" fallback chain
+    /// (`docs/decisions/media-intake-004-gif-raster-decode.md`'s own
+    /// named wiring choice), using the real `python-logo.gif` fixture
+    /// this whole fix targets (`crates/xenon-raster/tests/fixtures/
+    /// python_pptx_test_slides_image1.gif`, extracted from
+    /// `Test_Examples/pptx/python-pptx_test_slides.pptx`'s own
+    /// `ppt/media/image1.gif` — the exact media part that rendered as an
+    /// empty rectangle before `decode_gif` existed). Sanity assertions
+    /// confirm neither `decode_png` nor `decode_jpeg` can decode these
+    /// bytes, so any painted content can only have come from the GIF
+    /// fallback actually running. Unlike the JPEG sibling test's single
+    /// sampled center pixel (a real photograph with no one known-in-
+    /// advance value), this fixture's own logo artwork is not guaranteed
+    /// to place a fully opaque pixel at any one specific scaled
+    /// coordinate (the real GIF carries a transparent background), so
+    /// this test instead reuses [`distinct_interior_colors`]/[`round16`]
+    /// (the same structure-not-just-presence check the EMF placeholder
+    /// tests below already establish) to prove the shape's own interior
+    /// genuinely varies once the real GIF is resolved, rather than
+    /// staying the flat white background.
+    #[test]
+    fn gif_backed_image_reaches_the_backend_through_the_png_then_jpeg_then_gif_fallback() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 381_000, // 40px
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let gif_bytes: &[u8] =
+            include_bytes!("../tests/fixtures/python_pptx_test_slides_image1.gif");
+        assert!(
+            crate::image::decode_png(gif_bytes).is_none()
+                && crate::image::decode_jpeg(gif_bytes).is_none(),
+            "sanity: a real GIF must not also decode as PNG or JPEG -- \
+             otherwise this test could not tell the GIF fallback apart \
+             from an accidental decode by an earlier link in the chain"
+        );
+        let without =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[], &[],
+            )
+            .expect("renders with no images");
+        let with =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[(id, gif_bytes.to_vec())],
+            )
+            .expect("renders with a resolved, real-encoded GIF image");
+        let decode = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let (w, h) = (reader.info().width, reader.info().height);
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            (w, h, buf)
+        };
+        let (w, h, without_buf) = decode(&without);
+        let (_, _, with_buf) = decode(&with);
+        let without_colors = distinct_interior_colors(w, h, &without_buf, 4);
+        let with_colors = distinct_interior_colors(w, h, &with_buf, 4);
+        assert_eq!(
+            without_colors.len(),
+            1,
+            "sanity: with no image resolved, the shape's own interior stays \
+             the white background: {without_colors:?}"
+        );
+        assert!(
+            with_colors.len() >= 2,
+            "a real, resolved GIF image must paint genuinely varied image \
+             content through the PNG-then-JPEG-then-GIF fallback, not a \
+             flat color and not nothing: {with_colors:?}"
+        );
+    }
+
     /// A real, structurally self-consistent minimal EMF (`ENHMETAHEADER`
     /// plus `EMR_EOF`, nothing else) — the exact same construction
     /// `crate::placeholder`'s own unit tests use, duplicated here per
@@ -4933,7 +5015,7 @@ mod tests {
     /// placeholder" catch-all, only the two container formats SPEC-17
     /// names. Proven by the strongest available equality, not a coarse
     /// color sample: a shape whose `images` entry fails every recognized
-    /// path (PNG, JPEG, and now the metafile sniff) must render
+    /// path (PNG, JPEG, GIF, and the metafile sniff) must render
     /// **byte-for-byte identical** PNG output to the exact same scene
     /// with no `images` entry at all — anything else would mean some
     /// code path treated the unrecognized bytes as meaningfully
@@ -4954,6 +5036,7 @@ mod tests {
         let bmp_like: Vec<u8> = b"BM".iter().chain([0u8; 32].iter()).copied().collect();
         assert!(crate::image::decode_png(&bmp_like).is_none());
         assert!(crate::image::decode_jpeg(&bmp_like).is_none());
+        assert!(crate::image::decode_gif(&bmp_like).is_none());
         assert!(crate::placeholder::sniff_metafile(&bmp_like).is_none());
         let without =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(

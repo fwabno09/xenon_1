@@ -2026,6 +2026,7 @@ mod tests {
                 0, 0, 255, 255, //
                 255, 255, 0, 255, //
             ],
+            crop: ImageCrop::NONE,
         };
         let quad = QuadPath {
             corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
@@ -2098,6 +2099,7 @@ mod tests {
                 0, 0, 255, 255, //
                 255, 255, 0, 255, //
             ],
+            crop: ImageCrop::NONE,
         };
         // A diamond: corners in [top-vertex, right-vertex, bottom-vertex,
         // left-vertex] order -- the same [TL, TR, BR, BL] perimeter-order
@@ -2161,6 +2163,7 @@ mod tests {
             width: 0,
             height: 0,
             premultiplied_rgba: vec![],
+            crop: ImageCrop::NONE,
         };
         let quad = QuadPath {
             corners: [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)],
@@ -2459,6 +2462,7 @@ mod tests {
                 255, 0, 0, 255, //
                 255, 0, 0, 255, //
             ],
+            crop: ImageCrop::NONE,
         };
         let mut backend = TinySkiaBackend::default();
         backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
