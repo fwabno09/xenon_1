@@ -17,7 +17,9 @@ use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
 use xenon_model::tree::{AlignKind, BulletKind, PctOrPts};
 use xenon_opc::container::OpcLimits;
-use xenon_raster::backend::{GlyphRunPaint, GradientStop, LinearGradient, Rgba8, StrokeStyle};
+use xenon_raster::backend::{
+    GlyphRunPaint, GradientStop, ImageCrop, LinearGradient, Rgba8, StrokeStyle,
+};
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image,
     render_scene_png_with_fills_kinds_and_strokes,
@@ -522,7 +524,7 @@ pub struct SlideSceneWithFills {
     /// bytes; a shape whose bytes fail to decode as PNG at the raster
     /// layer (e.g. a real JPEG — not yet supported, see the intake note)
     /// simply paints nothing for that shape.
-    pub images: Vec<(ObjectId, Vec<u8>)>,
+    pub images: Vec<(ObjectId, Vec<u8>, ImageCrop)>,
     /// Every shape's own resolved every-**run** bold/italic authoring
     /// ([`crate::text::resolve_slide_run_styles`], `a:rPr@b`/`@i`, SPEC-01
     /// §16, SPEC-16 FONT-REQ-1/2) — one entry per `(shape_id,
@@ -971,7 +973,7 @@ struct SlideRenderInputs {
     background: Rgba8,
     gradients: Vec<(ObjectId, LinearGradient)>,
     glyph_runs: Vec<(ObjectId, GlyphRunPaint)>,
-    images: Vec<(ObjectId, Vec<u8>)>,
+    images: Vec<(ObjectId, Vec<u8>, ImageCrop)>,
     /// SPEC-17 OLE/embedded-object "framed placeholder" ids
     /// ([`SlideSceneWithFills::ole_objects`]) — the one `GraphicFrame`
     /// sub-kind [`resolve_slide_render_inputs`] deliberately keeps in

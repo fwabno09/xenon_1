@@ -214,6 +214,7 @@ pub fn metafile_placeholder() -> ImagePaint {
         width: side,
         height: side,
         premultiplied_rgba: crate::image::premultiply(&straight),
+        crop: crate::backend::ImageCrop::NONE,
     }
 }
 
@@ -295,6 +296,7 @@ pub fn ole_object_placeholder() -> ImagePaint {
         width: side,
         height: side,
         premultiplied_rgba: crate::image::premultiply(&straight),
+        crop: crate::backend::ImageCrop::NONE,
     }
 }
 
