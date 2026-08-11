@@ -236,11 +236,21 @@ fn thumbnail_png_is_deterministic_across_calls_and_across_engine_instances() {
         "two thumbnail_png calls with identical arguments must be byte-identical"
     );
 
-    // Interleave a different request between two identical ones: a cached
-    // or otherwise order-dependent implementation would show up here.
-    let _other = engine
+    // Interleave a *different* request between two identical ones. The
+    // `assert_ne!` below is not decoration: without it the interleaved call
+    // could itself be serving a stale result, which makes the call-order
+    // assertion after it vacuously true. Established by sabotage, not by
+    // reasoning --- a one-entry result cache keyed on the slide index alone
+    // (ignoring `opts_json`) passed this whole test until this line existed,
+    // because the interleaved call was handed the same stale entry.
+    let other = engine
         .thumbnail_png(1, r#"{"max_edge":64}"#)
         .expect("other");
+    assert_ne!(
+        other, first,
+        "the interleaved call must genuinely be a different render, or the call-order \
+         assertion below proves nothing"
+    );
     let third = engine
         .thumbnail_png(1, r#"{"max_edge":128}"#)
         .expect("third");
