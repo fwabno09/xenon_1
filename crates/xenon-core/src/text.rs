@@ -3277,4 +3277,74 @@ mod tests {
              either sibling's resolved family"
         );
     }
+
+    /// Regression pin for [`shape_line_top_offset_emu`]'s real, winAscent-
+    /// based computation -- added after a debugging `return 0;` isolation
+    /// probe (temporarily inserted as this function's first statement
+    /// while diagnosing an unrelated paragraph-spacing change, never
+    /// removed before commit) silently collapsed every shape's vertical
+    /// text origin back to the flat `insets.t`-only model with nothing in
+    /// the suite catching it: every other call site
+    /// (`render_e2e.rs`'s own manual reconstructions included) calls this
+    /// same function, so a regression here reproduces identically on both
+    /// sides of any pixel-diff comparison instead of tripping one. Expected
+    /// values are golden -- captured by actually running this function
+    /// against real `CARLITO_REGULAR` bytes once the winAscent-based
+    /// calculation below was confirmed reachable again, not hand-derived --
+    /// so this test only pins "the real calculation runs and returns what
+    /// it currently returns," not a specific font-metric belief.
+    #[test]
+    fn shape_line_top_offset_emu_uses_the_real_win_ascent_calculation_not_zero() {
+        // Carlito's own OS/2.usWinAscent / unitsPerEm ratio, exactly what
+        // `win_ascent_ratio_pct1000` resolves from the real bundled font --
+        // pinned so a change to either the font asset or that resolver's
+        // own math is visible here too, not just in the offset below.
+        assert_eq!(
+            win_ascent_ratio_pct1000(CARLITO_REGULAR),
+            Some(95_215),
+            "Carlito's own winAscent ratio must stay stable; if this moves, \
+             the font asset or the resolver changed, not just this test"
+        );
+
+        // Zero insets, 100% line spacing, an 18pt run -- the simplest case
+        // that still exercises the real ascent math (any non-zero result
+        // proves `insets.t + ascent_minus_em` ran, not a hardcoded 0).
+        let offset = shape_line_top_offset_emu(TextInsets::ZERO, 1800, Some(CARLITO_REGULAR));
+        assert_ne!(
+            offset, 0,
+            "must not silently collapse to 0 -- Carlito's winAscent (95.215% \
+             of 1em) is not exactly 1em, so a real font must always move the \
+             first baseline off insets.t alone"
+        );
+        assert_eq!(offset, -10_939);
+
+        // A title-like case (non-zero top inset, PowerPoint's own 85% title
+        // line spacing, a larger 24pt run) -- confirms `insets.t` and
+        // `line_spacing_pct1000` both still participate, not just the size.
+        let title_insets = TextInsets {
+            l: 0,
+            t: 45_720,
+            r: 0,
+            b: 0,
+            line_spacing_pct1000: TITLE_LINE_SPACING_PCT1000,
+        };
+        assert_eq!(
+            shape_line_top_offset_emu(title_insets, 2400, Some(CARLITO_REGULAR)),
+            -12_396
+        );
+
+        // `font_bytes: None` (REL-REQ-5's should-never-happen path) must
+        // still degrade to the historical zero-insets model exactly, the
+        // one case where 0 genuinely is correct -- distinguishes "the
+        // None-degrade branch returns 0 as documented" from "the whole
+        // function was short-circuited before reaching either branch."
+        assert_eq!(
+            shape_line_top_offset_emu(TextInsets::ZERO, 1800, None),
+            0,
+            "the None-font degrade path is the one legitimate all-zero case; \
+             it must still go through insets.t + ascent_minus_em, not bypass \
+             the function body entirely"
+        );
+    }
 }
+
