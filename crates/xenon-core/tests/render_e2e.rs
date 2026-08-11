@@ -4985,6 +4985,89 @@ fn real_world_poi_pptx2svg_slide1_pangram_detects_underline_strike_and_baseline_
     assert_eq!(plain_style.baseline_shift_pct1000, 0);
 }
 
+/// `xenon_core::text::resolve_run_color_full`'s two real, pixel-verified
+/// rendering-fidelity bugs, both against `poi_pptx2svg.pptx` slide1
+/// through the full production entry point
+/// (`resolve_slide_scene_with_theme`, the exact call
+/// `render_slide_png_with_theme` itself makes) — proof the real deck's
+/// own raw XML resolves correctly end to end, not just a synthetic
+/// snippet modeled after it (`xenon_core::text`'s own unit tests already
+/// cover that half, against a hand-authored fixture built from these same
+/// real snippets).
+///
+/// **BUG 1**: "Content Placeholder 4"'s pangram paragraph's "brown" run
+/// (`paragraph_index` 3, `run_index` 4 — the same real run-index
+/// numbering `real_world_poi_pptx2svg_slide1_pangram_detects_underline_
+/// strike_and_baseline_shift` above already established) authors
+/// `<a:schemeClr val="accent2"><a:lumMod val="50000"/></a:schemeClr>` —
+/// must resolve to the lumMod-50%-darkened color, not the theme's raw,
+/// untransformed accent2 (`C0504D`/rgb(192,80,77)) `resolve_run_color`'s
+/// narrower scope used to leave it at.
+///
+/// **BUG 2**: "Oval 5"'s own "POI" run (`paragraph_index` 0, `run_index`
+/// 0) carries no color of its own at all; "Oval 5"'s own
+/// `p:style/a:fontRef` names `<a:schemeClr val="lt1"/>` (this deck's
+/// "light 1" slot, white) — must resolve to that, not the hardcoded
+/// opaque-black terminal default every colorless run used to fall
+/// straight to.
+#[test]
+fn real_world_poi_pptx2svg_slide1_run_color_applies_transform_chain_and_style_ref_fallback() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_pptx2svg.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+
+    let content_id = ObjectId::derive_shape(slide1, 5); // "Content Placeholder 4"
+    let brown = scene
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == content_id && r.paragraph_index == 3 && r.run_index == 4)
+        .expect("the brown run resolves");
+    assert_eq!(brown.text, "brown", "sanity: run_index 4 must be \"brown\"");
+    assert_ne!(
+        (brown.color.r, brown.color.g, brown.color.b),
+        (0xC0, 0x50, 0x4D),
+        "BUG 1: \"brown\"'s own lumMod 50% transform chain must be applied, \
+         not left at the theme's raw, untransformed accent2"
+    );
+    // Independently recomputed via the exact same pipeline
+    // (`xenon_layout::color::apply_color_transforms`) this fix wires in
+    // (accent2 = C0504D per this deck's own `ppt/theme/theme1.xml`) — not
+    // a hand-derived approximation, so this can never drift from the
+    // pipeline's own math.
+    let expected_brown = xenon_layout::color::apply_color_transforms(
+        (0xC0, 0x50, 0x4D),
+        &[xenon_layout::color::ColorTransformOp::LumMod(50_000)],
+    );
+    assert_eq!(brown.color, expected_brown);
+
+    let oval_id = ObjectId::derive_shape(slide1, 6); // "Oval 5"
+    let poi = scene
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == oval_id && r.paragraph_index == 0 && r.run_index == 0)
+        .expect("the POI run resolves");
+    assert_eq!(poi.text, "POI", "sanity: run_index 0 must be \"POI\"");
+    assert_ne!(
+        (poi.color.r, poi.color.g, poi.color.b),
+        (0, 0, 0),
+        "BUG 2: a colorless run must fall back to its owning shape's own \
+         p:style/a:fontRef color, not the hardcoded opaque-black default"
+    );
+    assert_eq!(
+        (poi.color.r, poi.color.g, poi.color.b),
+        (0xFF, 0xFF, 0xFF),
+        "\"Oval 5\"'s own p:style/a:fontRef names lt1 (white) in this deck's theme"
+    );
+}
+
 /// Gap #2's real-file **painting** proof for underline/strikethrough,
 /// against the same `poi_pptx2svg.pptx` pangram the detection test above
 /// verified — the identical "as-authored vs. forced-off, more ink, and

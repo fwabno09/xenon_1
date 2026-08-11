@@ -20,14 +20,7 @@
 //! Still no bullets, no justification, and still no paragraph/list-style/
 //! placeholder `a:pPr/a:defRPr`/`p:lstStyle` chain resolution — direct run
 //! properties only, the same narrow-first-slice posture every other
-//! resolver in this crate takes. (**One exception, text *color*
-//! specifically**: [`ResolvedTextRun::color`] now also falls back to the
-//! owning shape's `p:style/a:fontRef` color when the run has no direct
-//! color of its own — a different, shape-level mechanism from the
-//! paragraph/list-style/placeholder chain named above, `CT_ShapeStyle`'s
-//! fourth style-matrix reference, the same one `crate::theme` already
-//! reads for fill/line color; see [`ResolvedTextRun::color`]'s own doc
-//! comment.) Line breaking/wrapping *within* a
+//! resolver in this crate takes. Line breaking/wrapping *within* a
 //! paragraph now happens, but not here: this module still resolves each
 //! run's own full, unwrapped text/glyphs exactly as before (it has no
 //! access to a shape's own resolved layout width — that lives in
@@ -94,22 +87,23 @@
 //! job, which also owns the pen-continuation-across-runs logic at the
 //! raster layer).
 
-use xenon_layout::color::ResolvedColor;
+use xenon_layout::color::{apply_color_transforms, ColorTransformOp, ResolvedColor};
 use xenon_layout::math::round_emu;
 use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
-    AlignKind, Autofit, AutofitKind, BulletKind, ColorSpec, ColorValue, Paragraph, PctOrPts,
-    Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
+    AlignKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue, Paragraph,
+    PctOrPts, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
+use xenon_xml::emit::UnknownBag;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
-    parse_hex_rgb, preset_color_rgb, resolve_scheme_color_name, resolve_shape_font_ref_color,
-    ClrMap, ColorScheme, FontScheme,
+    color_transform_ops_from_children, parse_hex_rgb, preset_color_rgb, resolve_scheme_color_name,
+    resolve_shape_font_ref_color, ClrMap, ColorScheme, FontScheme,
 };
 
 /// ECMA's own `a:rPr@sz` terminal default (`spec01.tex`'s `a:rPr` table:
@@ -244,24 +238,10 @@ pub struct ResolvedTextRun {
     /// "resolve once, hand the caller the resolved value" posture
     /// [`Self::color`] already takes.
     pub sz_centipt: i32,
-    /// This run's own resolved color: its own direct `a:rPr/a:solidFill`
-    /// first ([`resolve_run_color`]'s own doc comment names exactly which
-    /// `ColorValue` variants this module reaches), else the owning shape's
-    /// `p:style/a:fontRef` color
-    /// ([`crate::theme::resolve_shape_font_ref_color`] — the same "style
-    /// reference is the shape-level fallback for a run/shape property"
-    /// pattern `crate::theme::resolve_shape_fill_full` already establishes
-    /// for fills, applied to text color: a run with no color of its own
-    /// routinely has one via its shape's `p:style`, real PowerPoint-
-    /// authored decks lean on this constantly), else [`DEFAULT_TEXT_COLOR`]
-    /// — resolved **per run** now, not hoisted from the paragraph's first
-    /// run (the `p:style/a:fontRef` fallback itself is shape-level, so it
-    /// is identical across every run in one shape, but is still applied
-    /// per run here since only the run's own direct color varies).
-    /// **Not** resolved through the paragraph/list-style/placeholder
-    /// `a:pPr/a:defRPr`/`p:lstStyle` chain — that remains a separate, still
-    /// -open gap, same narrow-first-slice posture every other resolver in
-    /// this crate takes for that specific chain.
+    /// This run's own resolved color, or [`DEFAULT_TEXT_COLOR`] when
+    /// unresolvable ([`resolve_run_color`]'s own doc comment names exactly
+    /// which `ColorValue` variants this module reaches) — resolved **per
+    /// run** now, not hoisted from the paragraph's first run.
     pub color: ResolvedColor,
     /// This run's own glyphs, shaped independently against
     /// [`CARLITO_REGULAR`] at this run's own [`Self::sz_centipt`]
@@ -886,6 +866,24 @@ pub struct ResolvedParagraphSpacing {
     /// `a:spcAft`'s own resolved value, same absence posture as
     /// [`Self::space_before`].
     pub space_after: Option<PctOrPts>,
+    /// The owning shape's own cached `a:bodyPr/a:normAutofit/
+    /// @lnSpcReduction` (Pct1000), when present -- unlike
+    /// [`Self::line_spacing`]/`space_before`/`space_after` (each authored
+    /// per-paragraph on `a:pPr`), this is a single SHAPE-level value,
+    /// broadcast identically onto every paragraph entry this shape
+    /// produces (the same one-value-per-shape scope
+    /// [`shape_normal_autofit_pct1000`]'s own doc comment describes for
+    /// its sibling `fontScale` half). `None` for the same four-way
+    /// "absent `a:bodyPr`, no autofit child, `a:noAutofit`, `a:spAutoFit`"
+    /// collapse that field's own doc comment states -- meaning "no
+    /// reduction", not a fabricated `0`. Per ECMA-376, this reduces
+    /// whatever effective single-line height [`Self::line_spacing`] (or,
+    /// absent that, the flat one-em-per-line default) already produces,
+    /// applied multiplicatively on top of it, never in place of it --
+    /// [`crate::render::build_glyph_runs`] is where that combination
+    /// actually happens, this field only carries the raw authored value
+    /// through.
+    pub ln_spc_reduction_pct1000: Option<i32>,
 }
 
 /// Resolve every shape's own every-paragraph `a:pPr/a:lnSpc`/`a:spcBef`/
@@ -915,20 +913,39 @@ fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacin
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
     };
+    // Shape-level, resolved once and broadcast onto every paragraph entry
+    // below -- see `ResolvedParagraphSpacing::ln_spc_reduction_pct1000`'s
+    // own doc comment for why this one value is duplicated per-paragraph
+    // rather than threaded as a separate shape-keyed slice.
+    let ln_spc_reduction_pct1000 =
+        shape_normal_autofit_pct1000(body.body_pr.as_deref()).map(|(_, reduction)| reduction);
     body.paragraphs
         .iter()
         .enumerate()
         .filter_map(|(pi, para)| {
             let paragraph_index = u32::try_from(pi).ok()?;
-            let line_spacing = para.props.as_ref().and_then(|p| p.line_spacing).map(|s| s.value);
-            let space_before = para.props.as_ref().and_then(|p| p.space_before).map(|s| s.value);
-            let space_after = para.props.as_ref().and_then(|p| p.space_after).map(|s| s.value);
+            let line_spacing = para
+                .props
+                .as_ref()
+                .and_then(|p| p.line_spacing)
+                .map(|s| s.value);
+            let space_before = para
+                .props
+                .as_ref()
+                .and_then(|p| p.space_before)
+                .map(|s| s.value);
+            let space_after = para
+                .props
+                .as_ref()
+                .and_then(|p| p.space_after)
+                .map(|s| s.value);
             Some(ResolvedParagraphSpacing {
                 shape_id: shape.id,
                 paragraph_index,
                 line_spacing,
                 space_before,
                 space_after,
+                ln_spc_reduction_pct1000,
             })
         })
         .collect()
@@ -1014,7 +1031,9 @@ fn resolve_shape_paragraph_bullets(shape: &Shape) -> Vec<ResolvedParagraphBullet
         .filter_map(|(pi, para)| {
             let paragraph_index = u32::try_from(pi).ok()?;
             let props = para.props.as_ref();
-            let kind = props.and_then(|p| p.bullet.as_ref()).map(|b| b.kind.clone());
+            let kind = props
+                .and_then(|p| p.bullet.as_ref())
+                .map(|b| b.kind.clone());
             let size = props.and_then(|p| p.bullet_size).map(|s| s.value);
             let font_typeface = props
                 .and_then(|p| p.bullet_font.as_ref())
@@ -1067,39 +1086,150 @@ pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
     emu.max(0)
 }
 
-/// Resolve a run's own `a:rPr/a:solidFill`'s base color. Covers
-/// [`ColorValue::Srgb`] (direct hex), [`ColorValue::Scheme`] (via
-/// `clr_map`/`scheme`, the same [`resolve_scheme_color_name`] the
-/// shape-fill resolvers already use), [`ColorValue::Preset`], and
-/// [`ColorValue::Sys`] (its own `last_clr` hex fallback — no live
-/// system-color source, same posture every other `sysClr` reader in
-/// this crate already takes). [`ColorValue::Hsl`]/[`ColorValue::ScRgb`]
-/// are **not** reached (`None`) — a documented, narrow-first-slice gap,
-/// not a parse failure; no LR-A2 transform-op chain is applied even
-/// when the base resolves (`ColorSpec` itself carries no transform-op
-/// children in the typed model — see that type's own doc comment for
-/// why). `None` on no `a:rPr`/no `a:solidFill`/an unresolvable base;
-/// callers substitute [`DEFAULT_TEXT_COLOR`] themselves — never
-/// fabricated here.
+/// [`ColorValue`]'s base-color match, shared by [`resolve_run_color`] and
+/// [`resolve_run_color_full`] so the two functions can't drift on which
+/// variants they each recognize. Covers [`ColorValue::Srgb`] (direct hex),
+/// [`ColorValue::Scheme`] (via `clr_map`/`scheme`, the same
+/// [`resolve_scheme_color_name`] the shape-fill resolvers already use),
+/// [`ColorValue::Preset`], and [`ColorValue::Sys`] (its own `last_clr` hex
+/// fallback — no live system-color source, same posture every other
+/// `sysClr` reader in this crate already takes). [`ColorValue::Hsl`]/
+/// [`ColorValue::ScRgb`] are **not** reached (`None`) — a documented,
+/// narrow-first-slice gap, not a parse failure.
+fn color_value_rgb(
+    value: &ColorValue,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<crate::theme::Rgb> {
+    match value {
+        ColorValue::Srgb(hex) => parse_hex_rgb(hex),
+        ColorValue::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme),
+        ColorValue::Preset(name) => preset_color_rgb(name),
+        ColorValue::Sys { last_clr, .. } => last_clr.as_deref().and_then(parse_hex_rgb),
+        ColorValue::Hsl { .. } | ColorValue::ScRgb { .. } => None,
+    }
+}
+
+/// Resolve a run's own `a:rPr/a:solidFill`'s base color ([`color_value_rgb`]
+/// for exactly which [`ColorValue`] variants this reaches). No LR-A2
+/// transform-op chain is applied even when the base resolves (`ColorSpec`
+/// itself carries no transform-op children in the typed model — see that
+/// type's own doc comment for why), and a bare, colorless run falls
+/// straight to `None` here, never consulting the owning shape's own
+/// `p:style/a:fontRef` — **see [`resolve_run_color_full`] for the
+/// transform-chain- and style-ref-aware superset that closes both of those
+/// gaps**; this function is kept, unchanged, as the narrower building
+/// block every existing caller/test already depends on. `None` on no
+/// `a:rPr`/no `a:solidFill`/an unresolvable base; callers substitute
+/// [`DEFAULT_TEXT_COLOR`] themselves — never fabricated here.
 #[must_use]
 pub fn resolve_run_color(
     color_spec: Option<&ColorSpec>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedColor> {
-    let rgb = match &color_spec?.value {
-        ColorValue::Srgb(hex) => parse_hex_rgb(hex),
-        ColorValue::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme),
-        ColorValue::Preset(name) => preset_color_rgb(name),
-        ColorValue::Sys { last_clr, .. } => last_clr.as_deref().and_then(parse_hex_rgb),
-        ColorValue::Hsl { .. } | ColorValue::ScRgb { .. } => None,
-    }?;
+    let rgb = color_value_rgb(&color_spec?.value, clr_map, scheme)?;
     Some(ResolvedColor {
         r: rgb.r,
         g: rgb.g,
         b: rgb.b,
         a: 255,
     })
+}
+
+/// [`crate::theme::color_transform_ops_from_children`]'s caller for a
+/// run's own lifted [`ColorSpec`]: `spec.at.node` is the arena index, in
+/// `slide_tree`, of the `a:solidFill` element itself (the color WRAPPER —
+/// [`ColorSpec`]'s own doc comment: "provenance among its own parent's
+/// typed children", not the color-choice child's own index), so this
+/// first finds that wrapper's one recognized color-choice child
+/// (`a:schemeClr`/`a:srgbClr`/`a:sysClr`/`a:prstClr`/`a:hslClr`/
+/// `a:scrgbClr` — the same six `EG_ColorChoice` alternatives
+/// [`xenon_model::lift::color_choice_fields`] already matched at lift
+/// time, so exactly one is always present when `spec` itself resolved to
+/// `Some`) and reads *that* child's own transform-op children. Empty
+/// (never a hard failure) whenever `spec.at.node` is out of range for
+/// `slide_tree` — a real possibility, not just defensive paranoia: a
+/// hand-built [`ColorSpec`] in a test carries a fake `at` (`node: 0`),
+/// and even a real one is only valid against the *exact* `RawTree`
+/// instance it was lifted from ([`xenon_model::tree::ChildRef::node`]'s
+/// own doc comment) — degrading to "no transform chain found" rather than
+/// panicking or fabricating ops either way, the same graceful-degrade
+/// posture every other best-effort lookup in this crate takes.
+fn run_color_transform_ops(slide_tree: &RawTree, spec: &ColorSpec) -> Vec<ColorTransformOp> {
+    if spec.at.node >= slide_tree.len() {
+        return Vec::new();
+    }
+    let RawKind::Element { children, .. } = &slide_tree.node(spec.at.node).kind else {
+        return Vec::new();
+    };
+    for &child in children {
+        let RawKind::Element { name, .. } = &slide_tree.node(child).kind else {
+            continue;
+        };
+        if matches!(
+            local_tag(name),
+            b"schemeClr" | b"srgbClr" | b"sysClr" | b"prstClr" | b"hslClr" | b"scrgbClr"
+        ) {
+            return color_transform_ops_from_children(slide_tree, child);
+        }
+    }
+    Vec::new()
+}
+
+/// [`resolve_run_color`], extended to close BOTH real, pixel-verified
+/// `poi_pptx2svg.pptx` slide1 rendering-fidelity bugs that function's own
+/// narrower scope left open — the run-color analog of
+/// [`crate::theme::resolve_shape_fill_full`]/[`crate::theme::
+/// resolve_shape_line_color_full`], now covering all three LR-A1 color
+/// property categories (fill, line, text) on the same "direct wins, then
+/// style-ref, then nothing" precedence with the same transform-chain
+/// treatment:
+///
+/// 1. **The run's own direct `a:rPr/a:solidFill`, full LR-A2 transform
+///    chain applied** ([`run_color_transform_ops`], `slide_tree`) — closes
+///    the "brown" pangram-run bug: `<a:schemeClr val="accent2"><a:lumMod
+///    val="50000"/></a:schemeClr>` previously resolved to the theme's raw,
+///    untransformed accent2 (`C0504D`/rgb(192,80,77)); with the transform
+///    chain applied it now resolves to the real, lumMod-50%-darkened
+///    rgb(99,37,35) real PowerPoint itself renders.
+/// 2. **Absent that, the owning shape's own `p:style/a:fontRef` color**
+///    (`shape_bag`, [`crate::theme::resolve_shape_font_ref_color`]) —
+///    closes the "POI" run bug: the oval shape's bare `<a:rPr lang="en-US"
+///    dirty="0" smtClean="0"/>` run carries no color of its own at all,
+///    but its owning shape's `p:style/a:fontRef` names `<a:schemeClr
+///    val="lt1"/>` (this deck's "light 1" slot, white) — real
+///    PowerPoint's own observed default for a colorless run, previously
+///    never consulted at all.
+/// 3. **`None`** — genuinely nothing resolves anywhere in the chain (a
+///    shape with no `p:style` at all, plus a run with no color of its
+///    own); callers substitute [`DEFAULT_TEXT_COLOR`] themselves, same
+///    posture [`resolve_run_color`] already documents. Rare in practice —
+///    every real `p:sp` PowerPoint itself authors carries a `p:style`
+///    block.
+///
+/// `slide_tree: None` degrades tier 1 to base-color-only (exactly
+/// [`resolve_run_color`]'s own behavior) — a caller with no raw tree at
+/// hand loses only the transform-chain refinement, never the base color.
+/// `shape_bag` with no `p:style/a:fontRef` (or no `p:style` at all)
+/// degrades tier 2 to `None`, same as today.
+#[must_use]
+pub fn resolve_run_color_full(
+    color_spec: Option<&ColorSpec>,
+    slide_tree: Option<&RawTree>,
+    shape_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    if let Some(spec) = color_spec {
+        if let Some(rgb) = color_value_rgb(&spec.value, clr_map, scheme) {
+            let ops = slide_tree
+                .map(|t| run_color_transform_ops(t, spec))
+                .unwrap_or_default();
+            return Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops));
+        }
+    }
+    resolve_shape_font_ref_color(shape_bag, clr_map, scheme)
 }
 
 /// Resolve every shape's own every-run text/size/color (recurses into
@@ -1119,7 +1249,7 @@ pub fn resolve_slide_text_runs(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<ResolvedTextRun> {
-    resolve_slide_text_runs_inner(tree, None, clr_map, scheme)
+    resolve_slide_text_runs_inner(tree, None, None, clr_map, scheme)
 }
 
 /// [`resolve_slide_text_runs`], but with **placeholder text-size
@@ -1147,19 +1277,29 @@ pub fn resolve_slide_text_runs(
 /// default, skipping the layout tier entirely. This covers the one real,
 /// evidenced bug (a master-level `defRPr@sz` silently ignored) without
 /// inventing an untested second tier.
+///
+/// **Also threads `slide_tree`** (this slide part's own already-parsed
+/// [`RawTree`] — the same tree [`xenon_model::lift::lift_part`] lifted
+/// `tree` from, still alive at the one production call site,
+/// `crate::render::resolve_slide_scene_with_theme`) down to
+/// [`resolve_run_color_full`]'s own tier-1 transform-chain lookup — see
+/// that function's own doc comment. `None` degrades tier 1 to base-color-
+/// only, same as [`resolve_slide_text_runs`].
 #[must_use]
 pub fn resolve_slide_text_runs_with_chain(
     tree: &ShapeTree,
     master_tree: Option<&RawTree>,
+    slide_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<ResolvedTextRun> {
-    resolve_slide_text_runs_inner(tree, master_tree, clr_map, scheme)
+    resolve_slide_text_runs_inner(tree, master_tree, slide_tree, clr_map, scheme)
 }
 
 fn resolve_slide_text_runs_inner(
     tree: &ShapeTree,
     master_tree: Option<&RawTree>,
+    slide_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<ResolvedTextRun> {
@@ -1168,13 +1308,22 @@ fn resolve_slide_text_runs_inner(
     // up-front rather than once per run.
     let (upem, _glyph_count) = font_summary(CARLITO_REGULAR).unwrap_or((0, 0));
     let mut out = Vec::new();
-    collect_text_runs(&tree.shapes, master_tree, clr_map, scheme, upem, &mut out);
+    collect_text_runs(
+        &tree.shapes,
+        master_tree,
+        slide_tree,
+        clr_map,
+        scheme,
+        upem,
+        &mut out,
+    );
     out
 }
 
 fn collect_text_runs(
     nodes: &[ShapeNode],
     master_tree: Option<&RawTree>,
+    slide_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     upem: u16,
@@ -1186,22 +1335,60 @@ fn collect_text_runs(
                 out.extend(resolve_shape_text_runs(
                     s,
                     master_tree,
+                    slide_tree,
                     clr_map,
                     scheme,
                     upem,
                 ));
             }
             ShapeNode::Group(g) => {
-                collect_text_runs(&g.children, master_tree, clr_map, scheme, upem, out);
+                collect_text_runs(
+                    &g.children,
+                    master_tree,
+                    slide_tree,
+                    clr_map,
+                    scheme,
+                    upem,
+                    out,
+                );
             }
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
 
+/// The shape's own cached `a:bodyPr/a:normAutofit`'s `@fontScale`/
+/// `@lnSpcReduction` pair (both Pct1000) -- PowerPoint bakes its own
+/// last-computed shrink factors back into the authored XML, so these are
+/// real, usable values, not ones this module computes from overflow
+/// (which needs paragraph line-wrapping, not yet implemented). `None` for
+/// no `a:bodyPr`, no autofit child, `a:noAutofit`, and `a:spAutoFit`
+/// alike -- all four mean "don't scale/reduce", deliberately kept
+/// indistinguishable in effect here (see [`ResolvedTextRun::sz_centipt`]'s
+/// own doc comment). Shared by [`resolve_shape_text_runs`] (which reads
+/// only the `fontScale` half, to shrink every run's own `sz_centipt`) and
+/// [`resolve_shape_paragraph_spacing`] (which reads only the
+/// `lnSpcReduction` half, to shrink every line's own effective height) so
+/// the two call sites can't drift on which of `a:normAutofit`'s own four
+/// sibling non-scaling cases collapses to `None`.
+fn shape_normal_autofit_pct1000(body_pr: Option<&BodyPr>) -> Option<(i32, i32)> {
+    body_pr.and_then(|b| match b.autofit {
+        Some(Autofit {
+            kind:
+                AutofitKind::Normal {
+                    font_scale_pct1000,
+                    ln_spc_reduction_pct1000,
+                },
+            ..
+        }) => Some((font_scale_pct1000, ln_spc_reduction_pct1000)),
+        _ => None,
+    })
+}
+
 fn resolve_shape_text_runs(
     shape: &Shape,
     master_tree: Option<&RawTree>,
+    slide_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     upem: u16,
@@ -1209,37 +1396,13 @@ fn resolve_shape_text_runs(
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
     };
-    // The shape's own cached `a:normAutofit/@fontScale` (Pct1000), when
-    // present -- PowerPoint bakes its own last-computed shrink factor
-    // back into the authored XML, so this is a real, usable value, not
-    // one this module computes from overflow (which needs paragraph
-    // line-wrapping, not yet implemented). `None` for no `a:bodyPr`, no
-    // autofit child, `a:noAutofit`, and `a:spAutoFit` alike -- all four
-    // mean "don't scale", deliberately kept indistinguishable in effect
-    // here (see `ResolvedTextRun::sz_centipt`'s own doc comment).
-    let font_scale_pct1000 = body.body_pr.as_ref().and_then(|b| match b.autofit {
-        Some(Autofit {
-            kind: AutofitKind::Normal {
-                font_scale_pct1000, ..
-            },
-            ..
-        }) => Some(font_scale_pct1000),
-        _ => None,
-    });
+    let font_scale_pct1000 =
+        shape_normal_autofit_pct1000(body.body_pr.as_deref()).map(|(font_scale, _)| font_scale);
     let default_sz_centipt = if is_title_placeholder(shape) {
         TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT
     } else {
         DEFAULT_SZ_CENTIPT
     };
-    // The shape's own `p:style/a:fontRef` color, if any -- a run-color
-    // fallback for when that run has no direct `a:rPr` color of its own
-    // (see `ResolvedTextRun::color`'s own doc comment). Shape-level, not
-    // per-run/per-paragraph (`p:style` is a sibling of `p:spPr`/`p:txBody`
-    // on `p:sp` itself, one per shape), so it is resolved once here and
-    // threaded down, same "resolve once per shape, not once per run"
-    // posture `default_sz_centipt`/`font_scale_pct1000` above already
-    // take.
-    let style_font_color = resolve_shape_font_ref_color(&shape.unknown, clr_map, scheme);
     body.paragraphs
         .iter()
         .enumerate()
@@ -1262,7 +1425,8 @@ fn resolve_shape_text_runs(
                     master_tx_style_sz_centipt(mt, ph.ph_type.as_deref(), level)
                 });
             resolve_paragraph_text_runs(
-                shape.id,
+                shape,
+                slide_tree,
                 paragraph_index,
                 para,
                 clr_map,
@@ -1271,7 +1435,6 @@ fn resolve_shape_text_runs(
                 font_scale_pct1000,
                 default_sz_centipt,
                 placeholder_sz_centipt,
-                style_font_color,
             )
         })
         .collect()
@@ -1370,9 +1533,10 @@ fn master_tx_style_sz_centipt(
         .and_then(|s| s.parse().ok())
 }
 
-#[allow(clippy::too_many_arguments)] // three more than the base 6 (title-aware terminal default + FIX-PLAN-001 §3.3's placeholder_sz_centipt + style_font_color)
+#[allow(clippy::too_many_arguments)] // three more than the base 6 (title-aware terminal default + FIX-PLAN-001 §3.3's placeholder_sz_centipt + resolve_run_color_full's slide_tree, folded in alongside the shape reference that replaced the bare shape_id)
 fn resolve_paragraph_text_runs(
-    shape_id: ObjectId,
+    shape: &Shape,
+    slide_tree: Option<&RawTree>,
     paragraph_index: u32,
     para: &Paragraph,
     clr_map: &ClrMap,
@@ -1381,7 +1545,6 @@ fn resolve_paragraph_text_runs(
     font_scale_pct1000: Option<i32>,
     default_sz_centipt: i32,
     placeholder_sz_centipt: Option<i32>,
-    style_font_color: Option<ResolvedColor>,
 ) -> Vec<ResolvedTextRun> {
     para.runs
         .iter()
@@ -1421,21 +1584,10 @@ fn resolve_paragraph_text_runs(
                 .unwrap_or(sz_centipt),
                 None => sz_centipt,
             };
-            // Color precedence, closest-wins (same posture as `sz_centipt`
-            // above, mirroring `crate::theme::resolve_shape_fill_full`'s
-            // own "direct > style-ref > engine default" chain for fills):
-            // (1) the run's own direct `a:rPr/a:solidFill`; (2) the owning
-            // shape's `p:style/a:fontRef` color (`style_font_color`,
-            // already resolved once per shape by the caller -- `None` for
-            // every shape with no `p:style/a:fontRef` of its own, which is
-            // most non-autoshape text boxes); (3) `DEFAULT_TEXT_COLOR`, the
-            // engine's own terminal fallback.
-            let color = run
-                .r_pr
-                .as_ref()
-                .and_then(|p| resolve_run_color(p.color.as_ref(), clr_map, scheme))
-                .or(style_font_color)
-                .unwrap_or(DEFAULT_TEXT_COLOR);
+            let color_spec = run.r_pr.as_ref().and_then(|p| p.color.as_ref());
+            let color =
+                resolve_run_color_full(color_spec, slide_tree, &shape.unknown, clr_map, scheme)
+                    .unwrap_or(DEFAULT_TEXT_COLOR);
             // Real, bundled font bytes always parse (proven by
             // `crate::fonts`'s own tests) -- `?` here is REL-REQ-5
             // discipline, not an expected path, the same posture
@@ -1451,7 +1603,7 @@ fn resolve_paragraph_text_runs(
                 .map(|g| g.to_emu(i64::from(sz_centipt), upem))
                 .collect();
             Some(ResolvedTextRun {
-                shape_id,
+                shape_id: shape.id,
                 paragraph_index,
                 run_index,
                 text: run.text.clone(),
@@ -1547,36 +1699,6 @@ mod tests {
             body,
             unknown_attrs: vec![],
             unknown: UnknownBag::default(),
-            at: at(),
-        })
-    }
-
-    /// [`shape_with_body`]'s own sibling with a real `p:style` element in
-    /// the shape's `unknown` bag -- used only by the tests that
-    /// specifically need `p:style/a:fontRef` present (the fontRef-color-
-    /// fallback tests), same "don't touch the 40+ existing `shape_with_
-    /// body` call sites" rationale as [`shape_with_body_and_ph_type`].
-    fn shape_with_body_and_style(
-        id_key: &str,
-        style_xml: &[u8],
-        body: Option<TextBody>,
-    ) -> ShapeNode {
-        let mut unknown = UnknownBag::default();
-        unknown.push(xenon_xml::emit::Anchor::AtStart, style_xml.to_vec());
-        ShapeNode::Shape(Shape {
-            id: ObjectId::from_key(id_key),
-            cnvpr_id: 1,
-            name: String::new(),
-            ph: None,
-            sp_pr: Some(SpPr {
-                xfrm: None,
-                unknown_attrs: vec![],
-                unknown: UnknownBag::default(),
-                at: at(),
-            }),
-            body,
-            unknown_attrs: vec![],
-            unknown,
             at: at(),
         })
     }
@@ -1971,6 +2093,97 @@ mod tests {
         );
     }
 
+    /// The `lnSpcReduction` sibling of the `fontScale` tests just above --
+    /// same `a:normAutofit` element, same shape-level broadcast posture,
+    /// but resolved by [`resolve_slide_paragraph_spacing`] instead of
+    /// [`resolve_slide_text_runs`] (see
+    /// [`ResolvedParagraphSpacing::ln_spc_reduction_pct1000`]'s own doc
+    /// comment for why it lives there, not on [`ResolvedTextRun`]). The
+    /// real fixture this mirrors (`Test_Examples/pptx/poi_pptx2svg.pptx`
+    /// slide1's "Content Placeholder 4") authors `fontScale="85000"`
+    /// alongside `lnSpcReduction="10000"` on the identical
+    /// `a:normAutofit` element -- this test's own two paragraphs stand in
+    /// for that shape's mix of paragraphs with and without their own
+    /// `a:lnSpc`, both of which must see the identical broadcast
+    /// `ln_spc_reduction_pct1000`.
+    #[test]
+    fn resolve_slide_paragraph_spacing_carries_the_shapes_own_normautofit_ln_spc_reduction_onto_every_paragraph(
+    ) {
+        let body_pr = body_pr_with_autofit(Some(autofit(AutofitKind::Normal {
+            font_scale_pct1000: 85_000,
+            ln_spc_reduction_pct1000: 10_000,
+        })));
+        let body = text_body_with_body_pr(
+            vec![
+                para_with_runs(vec![run_with("First", None)]),
+                para_with_runs(vec![run_with("Second", None)]),
+            ],
+            Some(body_pr),
+        );
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let spacing = resolve_slide_paragraph_spacing(&tree);
+        assert_eq!(spacing.len(), 2, "one entry per paragraph: {spacing:?}");
+        for s in &spacing {
+            assert_eq!(
+                s.ln_spc_reduction_pct1000,
+                Some(10_000),
+                "the shape's own single lnSpcReduction=10% must broadcast \
+                 identically onto every paragraph, whether or not that \
+                 paragraph authors its own a:lnSpc: {spacing:?}"
+            );
+        }
+    }
+
+    /// Regression-safety companion, mirroring
+    /// `resolve_slide_text_runs_leaves_sz_centipt_unscaled_for_every_non_normautofit_case`
+    /// exactly: the same four "don't apply" cases (no `a:bodyPr`, `BodyPr::
+    /// autofit == None`, an authored `a:noAutofit`, an authored
+    /// `a:spAutoFit`) must all resolve `ln_spc_reduction_pct1000` to
+    /// `None`, never a fabricated `Some(0)`.
+    #[test]
+    fn resolve_slide_paragraph_spacing_leaves_ln_spc_reduction_none_for_every_non_normautofit_case()
+    {
+        let no_body_pr = text_body(vec![para_with_runs(vec![run_with("A", None)])]);
+        let autofit_field_none = text_body_with_body_pr(
+            vec![para_with_runs(vec![run_with("B", None)])],
+            Some(body_pr_with_autofit(None)),
+        );
+        let no_autofit_kind = text_body_with_body_pr(
+            vec![para_with_runs(vec![run_with("C", None)])],
+            Some(body_pr_with_autofit(Some(autofit(AutofitKind::None)))),
+        );
+        let shape_autofit_kind = text_body_with_body_pr(
+            vec![para_with_runs(vec![run_with("D", None)])],
+            Some(body_pr_with_autofit(Some(autofit(AutofitKind::Shape)))),
+        );
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_with_body("a#1", Some(no_body_pr)),
+                shape_with_body("a#2", Some(autofit_field_none)),
+                shape_with_body("a#3", Some(no_autofit_kind)),
+                shape_with_body("a#4", Some(shape_autofit_kind)),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let spacing = resolve_slide_paragraph_spacing(&tree);
+        assert_eq!(spacing.len(), 4);
+        for s in &spacing {
+            assert_eq!(
+                s.ln_spc_reduction_pct1000, None,
+                "no BodyPr, BodyPr::autofit == None, a:noAutofit, and \
+                 a:spAutoFit must all leave ln_spc_reduction_pct1000 \
+                 unset, got {s:?}"
+            );
+        }
+    }
+
     #[test]
     fn resolve_slide_text_runs_descends_into_groups() {
         let (clr_map, scheme) = empty_clr_map_and_scheme();
@@ -2333,107 +2546,176 @@ mod tests {
         assert_eq!(resolve_run_color(None, &clr_map, &scheme), None);
     }
 
-    /// The real bug this run fixes:
-    /// `Test_Examples/pptx/python-pptx_test_slides.pptx` slide1's "Box 1"/
-    /// "Box 2" shapes carry `<p:style><a:fontRef idx="minor"><a:schemeClr
-    /// val="lt1"/></a:fontRef></p:style>` and a bare `<a:rPr lang="en-US"
-    /// .../>` run with no color child at all -- their text is white in
-    /// real PowerPoint but rendered black before this fix (the shape-level
-    /// style reference was never consulted for run color). `a:srgbClr`
-    /// stands in for `a:schemeClr` here since the scheme-color-resolution
-    /// half is already covered by `crate::theme`'s own
-    /// `resolve_shape_font_ref_color_resolves_the_real_box1_case` unit
-    /// test; this integration test's own job is proving the wiring -- a
-    /// run with no direct color really does pick up its shape's style.
+    /// A hand-authored two-shape slide part matching the exact real
+    /// `Test_Examples/pptx/poi_pptx2svg.pptx` slide1 snippets both
+    /// `resolve_run_color_full` regression tests below exercise: shape
+    /// id 5 ("Content Placeholder 4"'s real "brown" run, direct
+    /// `a:solidFill` + `a:lumMod` transform chain, BUG 1) and shape id 6
+    /// ("Oval 5"'s real "POI" run, no color of its own at all but its
+    /// owning shape's own real `p:style/a:fontRef`, BUG 2). Returns both
+    /// the raw parsed tree (needed as `resolve_run_color_full`'s own
+    /// `slide_tree` -- `ColorSpec::at.node` is only ever meaningful
+    /// against the exact tree it was lifted from) and the lifted
+    /// `ShapeTree`.
+    fn lift_fixture_slide() -> (RawTree, ShapeTree) {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="5" name="Content Placeholder 4"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="2800" b="1" dirty="0" smtClean="0"><a:solidFill><a:schemeClr val="accent2"><a:lumMod val="50000"/></a:schemeClr></a:solidFill></a:rPr><a:t>brown</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="Oval 5"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom></p:spPr><p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style><p:txBody><a:bodyPr rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" dirty="0" smtClean="0"/><a:t>POI</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let raw_tree =
+            RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let mut diags = Vec::new();
+        let lifted = xenon_model::lift::lift_part(&raw_tree, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts without an internal-invariant error")
+            .expect("shape-bearing part");
+        (raw_tree, lifted.tree)
+    }
+
+    /// The real `poi_pptx2svg.pptx` deck's own `ppt/theme/theme1.xml`
+    /// `a:clrScheme` values verbatim (accent2 = `C0504D`, lt1 = `sysClr
+    /// window lastClr FFFFFF`) -- the exact base colors [`lift_fixture_slide`]'s
+    /// two regression runs resolve against.
+    fn fixture_theme_scheme() -> ColorScheme {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="1F497D"/></a:dk2><a:lt2><a:srgbClr val="EEECE1"/></a:lt2><a:accent1><a:srgbClr val="4F81BD"/></a:accent1><a:accent2><a:srgbClr val="C0504D"/></a:accent2><a:accent3><a:srgbClr val="9BBB59"/></a:accent3><a:accent4><a:srgbClr val="8064A2"/></a:accent4><a:accent5><a:srgbClr val="4BACC6"/></a:accent5><a:accent6><a:srgbClr val="F79646"/></a:accent6><a:hlink><a:srgbClr val="0000FF"/></a:hlink><a:folHlink><a:srgbClr val="800080"/></a:folHlink></a:clrScheme></a:themeElements></a:theme>"#;
+        let tree = RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        crate::theme::read_color_scheme(&tree).expect("clrScheme present")
+    }
+
+    /// A real, un-remapped `p:clrMap` -- every mapped position
+    /// (`CLR_MAP_POSITIONS`) pointed at its own same-named
+    /// [`ColorScheme`] slot (e.g. `accent2="accent2"`), the shape every
+    /// real, unmodified `p:sldMaster`'s own `p:clrMap` takes.
+    /// [`ClrMap::default`]'s all-absent slots instead model "no `p:clrMap`
+    /// found at all" (an unresolvable slide->layout->master chain,
+    /// [`crate::render::resolve_slide_scene_with_theme`]'s own
+    /// `.unwrap_or_default()` gate) -- **not** what a real slide's own
+    /// `clr_map` ever looks like, and using it here would fail these
+    /// tests for a reason that has nothing to do with
+    /// `resolve_run_color_full` itself: [`resolve_scheme_color_name`]'s
+    /// own `CLR_MAP_POSITIONS`-vs-`SCHEME_SLOTS` dual membership (`"accent2"`
+    /// is a name in *both* lists) means an absent-everywhere `ClrMap`
+    /// makes a mapped-position name resolve to `None` even though the
+    /// identically-named direct scheme slot the second `if` branch would
+    /// have found does exist -- `"lt1"` (only ever a direct `SCHEME_SLOTS`
+    /// name, never a `CLR_MAP_POSITIONS` one) has no such trap, which is
+    /// exactly why the "POI"/lt1 regression test above didn't need this
+    /// helper but the "brown"/accent2 one below does.
+    fn fixture_clr_map() -> ClrMap {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:sldMaster>"#;
+        let tree = RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        crate::theme::read_clr_map(&tree).expect("clrMap present")
+    }
+
     #[test]
-    fn resolve_slide_text_runs_falls_back_to_style_font_ref_when_run_has_no_direct_color() {
-        let (clr_map, scheme) = empty_clr_map_and_scheme();
-        let body = text_body(vec![para_with_runs(vec![run_with("Box 1", None)])]);
-        let tree = ShapeTree {
-            shapes: vec![shape_with_body_and_style(
-                "a#1",
-                br#"<p:style><a:fontRef idx="minor"><a:srgbClr val="FFFFFF"/></a:fontRef></p:style>"#,
-                Some(body),
-            )],
-            unknown_attrs: vec![],
-            unknown: UnknownBag::default(),
-            at: at(),
-        };
-        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
-        assert_eq!(runs.len(), 1);
+    fn resolve_run_color_full_applies_the_direct_runs_own_transform_chain() {
+        // BUG 1 (`poi_pptx2svg.pptx` slide1's "brown" run): a direct
+        // `a:rPr/a:solidFill`'s own `a:lumMod` transform-op child must be
+        // applied, not silently dropped the way `resolve_run_color`'s own
+        // narrower scope always did.
+        let (raw_tree, tree) = lift_fixture_slide();
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let runs =
+            resolve_slide_text_runs_with_chain(&tree, None, Some(&raw_tree), &clr_map, &scheme);
+        let brown = runs
+            .iter()
+            .find(|r| r.text == "brown")
+            .expect("the brown run resolves");
+
+        // The exact engine-computed answer, via the identical
+        // `apply_color_transforms` call `resolve_run_color_full` itself
+        // now wires in -- never a hand-derived approximation, so this
+        // assertion can never drift from the pipeline's own math.
+        let expected =
+            apply_color_transforms((0xC0, 0x50, 0x4D), &[ColorTransformOp::LumMod(50_000)]);
         assert_eq!(
-            runs[0].color,
+            brown.color, expected,
+            "brown's own direct lumMod 50% transform chain must be applied"
+        );
+        assert_ne!(
+            (brown.color.r, brown.color.g, brown.color.b),
+            (0xC0, 0x50, 0x4D),
+            "must not still be the untransformed raw accent2 base -- the bug this closes"
+        );
+    }
+
+    #[test]
+    fn resolve_run_color_full_falls_back_to_the_shapes_own_style_font_ref_color() {
+        // BUG 2 (`poi_pptx2svg.pptx` slide1's "POI" run, inside "Oval 5"):
+        // a colorless run (`<a:rPr lang="en-US" dirty="0" smtClean="0"/>`,
+        // no `a:solidFill` at all) must fall back to its owning shape's
+        // own `p:style/a:fontRef` color (`<a:schemeClr val="lt1"/>`, white
+        // in this theme) rather than the hardcoded opaque-black terminal
+        // default.
+        let (raw_tree, tree) = lift_fixture_slide();
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let runs =
+            resolve_slide_text_runs_with_chain(&tree, None, Some(&raw_tree), &clr_map, &scheme);
+        let poi = runs
+            .iter()
+            .find(|r| r.text == "POI")
+            .expect("the POI run resolves");
+
+        assert_eq!(
+            poi.color,
             ResolvedColor {
                 r: 0xFF,
                 g: 0xFF,
                 b: 0xFF,
-                a: 255
+                a: 255,
             },
-            "a run with no own color must fall back to its shape's p:style/a:fontRef color"
+            "a colorless run must fall back to its owning shape's own \
+             p:style/a:fontRef color (lt1 = white here)"
+        );
+        assert_ne!(
+            poi.color, DEFAULT_TEXT_COLOR,
+            "must not fall all the way to the hardcoded opaque-black terminal \
+             default when the owning shape's own style-ref resolves a color"
         );
     }
 
-    /// A run's own direct `a:rPr` color must still win over the shape's
-    /// `p:style/a:fontRef` color -- ECMA's own "direct properties win over
-    /// style references" precedence, the same rule
-    /// `crate::theme::resolve_shape_fill_full` already enforces for fills.
     #[test]
-    fn resolve_slide_text_runs_prefers_direct_run_color_over_style_font_ref() {
-        let (clr_map, scheme) = empty_clr_map_and_scheme();
-        let r_pr = r_pr_with_sz_and_color(
-            None,
-            Some(ColorSpec {
-                value: ColorValue::Srgb("000000".to_string()),
-                at: at(),
-            }),
-        );
-        let body = text_body(vec![para_with_runs(vec![run_with("Box 1", Some(r_pr))])]);
-        let tree = ShapeTree {
-            shapes: vec![shape_with_body_and_style(
-                "a#1",
-                br#"<p:style><a:fontRef idx="minor"><a:srgbClr val="FFFFFF"/></a:fontRef></p:style>"#,
-                Some(body),
-            )],
-            unknown_attrs: vec![],
-            unknown: UnknownBag::default(),
+    fn resolve_run_color_full_degrades_to_base_color_only_when_slide_tree_is_none() {
+        // A caller with no raw tree at hand (e.g. `resolve_slide_text_runs`,
+        // the non-chain entry point) must still get the base color --
+        // losing only the transform-chain refinement, never the color
+        // itself. Same base-color scheme slot `resolve_run_color`'s own
+        // tests already cover, reused here for the `_full` superset.
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let spec = ColorSpec {
+            value: ColorValue::Scheme("accent2".to_string()),
             at: at(),
         };
-        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
-        assert_eq!(runs.len(), 1);
+        let bag = UnknownBag::default();
+        let resolved =
+            resolve_run_color_full(Some(&spec), None, &bag, &clr_map, &scheme).expect("resolves");
         assert_eq!(
-            runs[0].color,
+            resolved,
             ResolvedColor {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 255
+                r: 0xC0,
+                g: 0x50,
+                b: 0x4D,
+                a: 255,
             },
-            "the run's own direct black must win over the shape's white fontRef style"
+            "with no slide_tree, tier 1 must still resolve the untransformed base color"
         );
     }
 
-    /// A `p:style` with no `a:fontRef` child at all (e.g. only
-    /// `a:fillRef`/`a:lnRef`, a real shape shape that has *some* style
-    /// refs but not a font one) must not fabricate a color -- falls
-    /// through to [`DEFAULT_TEXT_COLOR`] exactly as a shape with no
-    /// `p:style` at all does.
     #[test]
-    fn resolve_slide_text_runs_default_color_when_style_has_no_font_ref() {
+    fn resolve_run_color_full_none_when_nothing_resolves_anywhere() {
+        // Tier 3: no run color at all, AND the owning shape has no
+        // `p:style` at all (empty bag) -- genuinely nothing to resolve;
+        // callers substitute `DEFAULT_TEXT_COLOR` themselves, same
+        // posture `resolve_run_color`'s own `_none_when_absent` test
+        // already documents for the narrower function.
         let (clr_map, scheme) = empty_clr_map_and_scheme();
-        let body = text_body(vec![para_with_runs(vec![run_with("Box 1", None)])]);
-        let tree = ShapeTree {
-            shapes: vec![shape_with_body_and_style(
-                "a#1",
-                br#"<p:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
-                Some(body),
-            )],
-            unknown_attrs: vec![],
-            unknown: UnknownBag::default(),
-            at: at(),
-        };
-        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].color, DEFAULT_TEXT_COLOR);
+        let bag = UnknownBag::default();
+        assert_eq!(
+            resolve_run_color_full(None, None, &bag, &clr_map, &scheme),
+            None
+        );
     }
 
     #[test]
@@ -3133,8 +3415,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_slide_paragraph_bullets_gives_every_paragraph_an_entry_even_one_with_no_runs_at_all(
-    ) {
+    fn resolve_slide_paragraph_bullets_gives_every_paragraph_an_entry_even_one_with_no_runs_at_all()
+    {
         let body = text_body(vec![
             Paragraph {
                 props: Some(para_props_with_bullet(Some(char_bullet("*")), None, None)),

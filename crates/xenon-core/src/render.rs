@@ -860,8 +860,18 @@ pub fn resolve_slide_scene_with_theme(
     // best-effort posture. `master_raw` (already computed for
     // `background`'s own resolution) doubles as the placeholder
     // text-size chain's master `p:txStyles` source (FIX-PLAN-001 §3.3) --
-    // no new part lookup needed.
-    let text_runs = resolve_slide_text_runs_with_chain(&lifted.tree, master_raw, &clr_map, &scheme);
+    // no new part lookup needed. `Some(tree)` -- this slide part's own
+    // already-parsed tree, still alive here (`lift_part` borrows it, never
+    // consumes it) -- is `resolve_run_color_full`'s own tier-1 transform-
+    // chain lookup source (`ColorSpec::at.node` is only ever meaningful
+    // against the exact tree it was lifted from; this is that tree).
+    let text_runs = resolve_slide_text_runs_with_chain(
+        &lifted.tree,
+        master_raw,
+        Some(tree),
+        &clr_map,
+        &scheme,
+    );
     // LR-A1 step 6's theme font slots (`+mj-lt`/`+mn-lt`) -- reuses the
     // same already-parsed `theme_raw` every other theme-backed resolver
     // above uses. An unresolvable theme degrades to `FontScheme::default`
@@ -1531,20 +1541,23 @@ fn build_glyph_runs(
     // shape down past its own resolved `tIns`).
     //
     // The fourth column, `extra_per_line_emu`, is this same paragraph's
-    // own `a:lnSpc` -- but unlike the first three columns (an inter-
-    // paragraph gap, applied once at a paragraph's own first line and
-    // carried flat across every line after), `a:lnSpc` governs the gap
-    // *within* this paragraph's own wrapped lines, so the second pass
-    // below multiplies it by however many of this same paragraph's own
-    // lines have already elapsed before re-adding it -- see that pass's
-    // own comment for the exact multiply. `spacing_to_emu` converts the
-    // raw `a:lnSpc` spec to an *absolute* single-line height (not a
-    // gap); subtracting this paragraph's own flat default (`reference_sz
-    // * 127`, the same one-em-per-line basis `xenon-raster`'s own
-    // `paint_glyph_run` already stacks lines at) turns that into the
-    // *delta* every line after the first should additionally carry.
-    // `None` (no authored `a:lnSpc`) leaves this zero -- today's existing
-    // flat per-line stacking, unchanged.
+    // own `a:lnSpc` (further reduced by the owning shape's own
+    // `a:normAutofit/@lnSpcReduction`, when authored -- see the per-line
+    // computation below for the exact combination) -- but unlike the
+    // first three columns (an inter-paragraph gap, applied once at a
+    // paragraph's own first line and carried flat across every line
+    // after), `a:lnSpc` governs the gap *within* this paragraph's own
+    // wrapped lines, so the second pass below multiplies it by however
+    // many of this same paragraph's own lines have already elapsed before
+    // re-adding it -- see that pass's own comment for the exact multiply.
+    // `spacing_to_emu` converts the raw `a:lnSpc` spec to an *absolute*
+    // single-line height (not a gap); subtracting this paragraph's own
+    // flat default (`reference_sz * 127`, the same one-em-per-line basis
+    // `xenon-raster`'s own `paint_glyph_run` already stacks lines at)
+    // turns that into the *delta* every line after the first should
+    // additionally carry. `None` for both `a:lnSpc` and `lnSpcReduction`
+    // leaves this zero -- today's existing flat per-line stacking,
+    // unchanged.
     let mut para_gaps: Vec<(ObjectId, u32, i64, i64)> = Vec::new();
     let mut cumulative_gap_emu: i64 = 0;
     let mut prev_space_after_emu: i64 = 0;
@@ -1599,16 +1612,54 @@ fn build_glyph_runs(
         cumulative_gap_emu = cumulative_gap_emu
             .saturating_add(prev_space_after_emu)
             .saturating_add(space_before_emu);
-        // This paragraph's own `a:lnSpc`, as a per-line delta beyond the
-        // flat one-em default (see this function's own `para_gaps` doc
-        // comment above for the exact derivation) -- `spacing_to_emu`
-        // itself has no opinion on gap-vs-absolute-height; the subtraction
-        // here is what turns its return into a delta specifically for the
-        // second pass's own per-line multiply.
+        // This paragraph's own `a:lnSpc`-or-default single-line height, in
+        // EMU -- an authored `a:lnSpc` overrides the flat one-em default
+        // outright (`spacing_to_emu` reads it as an absolute height, not
+        // a gap, per this function's own `para_gaps` doc comment above);
+        // absence leaves the flat default (`sz_emu`) as the base.
         let sz_emu = i64::from(reference_sz) * 127;
-        let extra_per_line_emu = spacing
+        let base_line_height_emu = spacing
             .and_then(|s| s.line_spacing)
-            .map_or(0, |v| spacing_to_emu(v, reference_sz).saturating_sub(sz_emu));
+            .map_or(sz_emu, |v| spacing_to_emu(v, reference_sz));
+        // The owning shape's own `a:bodyPr/a:normAutofit/@lnSpcReduction`
+        // (Pct1000, one shape-level value broadcast identically onto
+        // every paragraph of this shape -- see
+        // `ResolvedParagraphSpacing::ln_spc_reduction_pct1000`'s own doc
+        // comment), applied as an ADDITIONAL multiplicative reduction on
+        // top of `base_line_height_emu` above: per ECMA-376,
+        // `lnSpcReduction` reduces whatever effective line height
+        // `a:lnSpc` (or its own absence) already produces, it does not
+        // replace it -- both an explicit `a:lnSpc` and the flat default
+        // are affected identically. Clamped to `[0, 100_000]` -- REL-
+        // REQ-5: a pathological >100% authored value must never flip the
+        // per-line step negative (a later line stacking upward past its
+        // own predecessor), the same "never push a line upward" REL-REQ-5
+        // discipline `spacing_to_emu`'s own doc comment already states for
+        // a negative `Pts`; the floor this clamp produces (factor `0`)
+        // instead fully collapses the per-line step to zero, never past
+        // it.
+        let effective_line_height_emu = match spacing.and_then(|s| s.ln_spc_reduction_pct1000) {
+            Some(reduction) => {
+                // `saturating_sub`, not bare `-` -- REL-REQ-5: `reduction`
+                // is preserved-as-authored at lift (not range-validated,
+                // the same posture `lvl_ppr_tag`'s own doc comment states
+                // for an out-of-range `a:pPr@lvl`), so a schema-valid but
+                // pathological `lnSpcReduction` near `i32::MIN` must not
+                // overflow-panic here; the immediate `.clamp` below would
+                // narrow the result right back to `[0, 100_000]` regardless,
+                // so saturating instead of checked loses nothing real.
+                let factor = 100_000i32.saturating_sub(reduction).clamp(0, 100_000);
+                round_emu(i128::from(base_line_height_emu) * i128::from(factor), 100_000)
+            }
+            None => base_line_height_emu,
+        };
+        // `a:lnSpc`-or-default (now `lnSpcReduction`-adjusted above), as a
+        // per-line delta beyond the flat one-em default (see this
+        // function's own `para_gaps` doc comment above for the exact
+        // derivation) -- the subtraction here is what turns an absolute
+        // height into a delta specifically for the second pass's own
+        // per-line multiply.
+        let extra_per_line_emu = effective_line_height_emu.saturating_sub(sz_emu);
         para_gaps.push((shape_id, next_line_index, cumulative_gap_emu, extra_per_line_emu));
         para_first_line.push((shape_id, paragraph_index, next_line_index));
         prev_space_after_emu = spacing
@@ -4344,6 +4395,7 @@ mod build_glyph_runs_wrapping_tests {
             line_spacing: Some(xenon_model::tree::PctOrPts::Pts(3000)),
             space_before: None,
             space_after: None,
+            ln_spc_reduction_pct1000: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
 
@@ -4398,6 +4450,7 @@ mod build_glyph_runs_wrapping_tests {
             line_spacing: Some(xenon_model::tree::PctOrPts::Pct(150_000)), // 150%
             space_before: None,
             space_after: None,
+            ln_spc_reduction_pct1000: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
 
@@ -4481,6 +4534,7 @@ mod build_glyph_runs_wrapping_tests {
             line_spacing: Some(xenon_model::tree::PctOrPts::Pts(3000)),
             space_before: None,
             space_after: None,
+            ln_spc_reduction_pct1000: None,
         }];
         let glyph_runs = build_glyph_runs(
             vec![wrapping_run, following_run],
@@ -4506,6 +4560,112 @@ mod build_glyph_runs_wrapping_tests {
              either paragraph, it must land at exactly the same offset as \
              paragraph 0's own first line, not one (or more) extra a:lnSpc \
              deltas further down: {glyph_runs:?}"
+        );
+    }
+
+    /// `a:bodyPr/a:normAutofit/@lnSpcReduction`'s own effect on the flat
+    /// one-em-per-line default -- the real gap `Test_Examples/pptx/
+    /// poi_pptx2svg.pptx` slide1's "Content Placeholder 4" authors
+    /// (`fontScale="85000" lnSpcReduction="10000"` on the same
+    /// `a:normAutofit` element): a paragraph with no `a:lnSpc` of its own
+    /// still tightens under a shape-level `lnSpcReduction`, since ECMA
+    /// reduces whatever effective line height already applies -- the flat
+    /// default when nothing else overrides it -- not only an explicit
+    /// `a:lnSpc`.
+    #[test]
+    fn build_glyph_runs_tightens_the_flat_per_line_default_by_an_authored_normautofit_ln_spc_reduction(
+    ) {
+        let shape_id = ObjectId::from_key("lnspcreduction_flat#1");
+        let sz_centipt = 1600;
+        let run = run_with_text(
+            shape_id,
+            0,
+            0,
+            "Supercalifragilisticexpialidocious short",
+            sz_centipt,
+        );
+        let first_word_emu = total_advance(&shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let shape_width_emu = first_word_emu + 10;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let spacing = [ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index: 0,
+            line_spacing: None,
+            space_before: None,
+            space_after: None,
+            ln_spc_reduction_pct1000: Some(10_000), // 10%, the real fixture's own value
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
+
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two lines: {glyph_runs:?}"
+        );
+        let sz_emu = i64::from(sz_centipt) * 127;
+        let expected_extra_per_line_emu = -(sz_emu / 10); // -10% of one flat line
+        let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
+        assert_eq!(
+            delta, expected_extra_per_line_emu,
+            "a shape-level lnSpcReduction=10% with no a:lnSpc of its own \
+             must tighten the second wrapped line by exactly 10% of one \
+             flat line's own height, negative (lines sitting closer, not \
+             further apart): {glyph_runs:?}"
+        );
+    }
+
+    /// `lnSpcReduction` combines multiplicatively with an explicit
+    /// `a:lnSpc` on the same paragraph, rather than being ignored in its
+    /// presence -- both attributes are authored on the real fixture's own
+    /// shape simultaneously (some of its paragraphs have their own
+    /// `a:lnSpc`, some don't; both kinds sit under the one shape-level
+    /// `a:normAutofit`).
+    #[test]
+    fn build_glyph_runs_reduces_an_explicit_a_ln_spc_by_an_authored_normautofit_ln_spc_reduction(
+    ) {
+        let shape_id = ObjectId::from_key("lnspcreduction_combo#1");
+        let sz_centipt = 1600;
+        let run = run_with_text(
+            shape_id,
+            0,
+            0,
+            "Supercalifragilisticexpialidocious short",
+            sz_centipt,
+        );
+        let first_word_emu = total_advance(&shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let shape_width_emu = first_word_emu + 10;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let spacing = [ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index: 0,
+            line_spacing: Some(xenon_model::tree::PctOrPts::Pct(150_000)), // 150%
+            space_before: None,
+            space_after: None,
+            ln_spc_reduction_pct1000: Some(10_000), // 10%
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
+
+        assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
+        let sz_emu = i64::from(sz_centipt) * 127;
+        // base_line_height = 150% of one flat line; lnSpcReduction=10%
+        // knocks that down to 90% of the 150% base -- i.e. 135% of one
+        // flat line overall -- so the per-line delta beyond the flat
+        // default is 35%, not the un-reduced 50%.
+        let expected_extra_per_line_emu = (sz_emu * 35) / 100;
+        let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
+        assert_eq!(
+            delta, expected_extra_per_line_emu,
+            "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% down \
+             to 135% of one flat line (90% of the 150% base), not leave \
+             the un-reduced 150%/+50%-delta untouched: {glyph_runs:?}"
         );
     }
 

@@ -14,7 +14,8 @@ use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
     BgTileInfo, GlyphRunPaint, ImageCrop, ImagePaint, LineEndArrows, LinearGradient, QuadPath,
-    RasterBackend, RectPath, Rgba8, RgbaBuf, StrokeStyle, TextDecoration, TinySkiaBackend,
+    RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, StrokeStyle, TextDecoration,
+    TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -586,6 +587,19 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// independent new capability — same `None`-by-default posture, same two
 /// real callers, see [`paint_tiled_background`]'s own doc comment for the
 /// full account of the grid this builds when it is `Some`.
+///
+/// **`shadows`** (`a:outerShdw`, resolved by `xenon_core::theme::
+/// resolve_slide_shadows` — direct `p:spPr/a:effectLst` or the theme's
+/// `a:effectStyleLst` via `p:style/a:effectRef`): a shape whose id has an
+/// entry paints [`paint_outer_shadow`]'s onion-skin ring stack immediately
+/// *before* its own image/fill/stroke, so the opaque shape covers the
+/// rings' inner half — PowerPoint-equivalent occlusion for free (an outer
+/// shadow never tints the shape's own interior). Painted per shape, in
+/// z-order, exactly where that shape itself paints — a later shape's own
+/// fill correctly covers an earlier shape's shadow, matching real
+/// PowerPoint's per-shape compositing. Every pre-existing entry point
+/// passes `&[]` (behavior-identical); only the two dedicated
+/// `..._and_shadows` entry points below pass a real list.
 #[allow(clippy::too_many_arguments)]
 fn paint_scene(
     resolved: &ResolvedScene,
@@ -604,6 +618,7 @@ fn paint_scene(
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
     line_ends: &[(ObjectId, LineEndArrows)],
+    shadows: &[(ObjectId, ShadowPaint)],
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -773,6 +788,21 @@ fn paint_scene(
                             .map(|_kind| crate::placeholder::metafile_placeholder())
                     })
             });
+        // Outer drop shadow (`a:outerShdw`): painted immediately BEFORE
+        // this shape's own image/fill/stroke, so the opaque shape covers
+        // the ring stack's inner half — PowerPoint-equivalent occlusion
+        // for free (an outer shadow never shows through the shape's own
+        // interior). Gated on the shape actually painting some interior
+        // of its own (image/gradient/fill): an unfilled outline-only
+        // shape would otherwise show the rings' inner half through its
+        // own transparent interior, which real PowerPoint never does
+        // (its outline-only shadow silhouette is a deliberately narrower
+        // case this v1 slice does not paint at all).
+        if let Some((_, shadow)) = shadows.iter().find(|(id, _)| *id == src.id) {
+            if image.is_some() || gradient.is_some() || fill.is_some() {
+                paint_outer_shadow(&mut backend, &quad, *kind, shadow, scale_fx);
+            }
+        }
         match kind {
             PathKind::Rect => {
                 // The true (possibly rotated/flipped) quad, not the AABB
@@ -947,6 +977,166 @@ fn paint_scene(
         }
     }
     backend.end()
+}
+
+/// [`paint_outer_shadow`]'s ring count: enough bands that the stepped
+/// approximation stays within ~0.013 alpha of a true gaussian falloff at
+/// the blur radii real Office themes author (see that function's own doc
+/// comment for the measured account), few enough that a slide of shadowed
+/// shapes costs a handful of extra quad fills each, not a per-pixel blur
+/// pass.
+const SHADOW_RING_COUNT: usize = 8;
+
+/// [`paint_outer_shadow`]'s per-ring cumulative coverage table: entry `k`
+/// is the *fraction of the shadow's own peak alpha* that must have
+/// accumulated once rings `0..=k` have painted — the gaussian CDF
+/// `Phi(-s/sigma)` evaluated at each ring band's midpoint, normalized. A
+/// compile-time table (no `erf` at runtime, which `std` does not provide
+/// anyway): with ring inflations `e_k = 2*sigma*(1 - 2k/7)` (k = 0..=7,
+/// spanning +2σ..−2σ around the offset silhouette edge), band `k`'s
+/// midpoint sits at `s/σ = 2 − (2k+1)*2/7`, i.e. Φ evaluated at
+/// −1.714σ, −1.143σ, −0.571σ, 0σ, +0.571σ, +1.143σ, +1.714σ, then the
+/// terminal Φ(2σ) = 0.9772 for the innermost ring.
+const SHADOW_RING_CUMULATIVE: [f32; SHADOW_RING_COUNT] = [
+    0.0431, 0.1265, 0.2837, 0.5000, 0.7163, 0.8735, 0.9569, 0.9772,
+];
+
+/// EMU -> device px as *subpixel* `f32` — deliberately NOT
+/// [`emu_to_px_scaled`] (integer rounding): a shadow's own `dist` is
+/// routinely a fraction of a pixel (the real Office default theme's
+/// `dist="23000"` is 2.415px at scale 1.0), and rounding it to 2 would
+/// visibly mis-seat the whole falloff ramp against a reference render.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn emu_to_px_subpixel(emu: i64, scale_fx: i64) -> f32 {
+    ((emu as f64) * (scale_fx as f64) / ((EMU_PER_PX_AT_SCALE_1 as f64) * (SCALE_FX_ONE as f64)))
+        as f32
+}
+
+/// Paint one shape's resolved outer drop shadow ([`ShadowPaint`]) as a
+/// stack of [`SHADOW_RING_COUNT`] concentric "onion-skin" quads — a
+/// closed-form approximation of the gaussian blur real PowerPoint
+/// applies, with **no blur pass, no per-pixel work, and no new backend
+/// primitive**: each ring is one plain [`RasterBackend::fill_quad`] (or
+/// [`RasterBackend::fill_quad_ellipse`] for `PathKind::Ellipse`) of the
+/// shape's own quad, translated by the shadow's offset and inflated by
+/// `e_k = 2σ(1 − 2k/7)` (+2σ down to −2σ), painted outermost-first.
+/// Because every ring shares one RGB and rings nest, tiny-skia's
+/// source-over compositing accumulates exactly `c_k = peak · Φ(−s/σ)` at
+/// a point covered by rings `0..=k` (each ring's own paint alpha is the
+/// chained increment `a_k = (c_k − c_{k−1})/(1 − c_{k−1})`,
+/// [`SHADOW_RING_CUMULATIVE`]).
+///
+/// **σ = blur_px / 2.5 is a measured relation, not a guess**: PowerPoint's
+/// own 960x720 export of `Test_Examples/pptx/poi_54542_cropped_bitmap.pptx`
+/// (theme `a:outerShdw blurRad="40000" dist="23000" dir="5400000"`, 35%
+/// black) shows an edge falloff fitting `A(s) = 0.35·Φ(−s/σ)` with
+/// σ ≈ 1.6–1.68px at blurRad = 4.199px — within 0.02 alpha at all nine
+/// sampled edge offsets; this ring reconstruction reproduces that
+/// measured profile to within 0.013 alpha (~3 gray levels on white).
+///
+/// **Disclosed v1 scope**: axis-aligned quads only (a rotated shape
+/// paints no shadow at all rather than a wrong one — the inflate below is
+/// an axis-aligned AABB operation); every polygon [`PathKind`] paints
+/// rectangular rings (its AABB's shadow), only `Ellipse` gets true
+/// elliptical rings; corner falloff is L∞ (square-cornered) rather than a
+/// true 2D gaussian's rounded isolines — invisible at real themes' ~4px
+/// blur radii. `blurRad = 0` degrades to the exact hard-edged offset
+/// silhouette at full peak alpha (one quad, no rings).
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn paint_outer_shadow(
+    backend: &mut TinySkiaBackend,
+    quad: &QuadPath,
+    kind: PathKind,
+    shadow: &ShadowPaint,
+    scale_fx: i64,
+) {
+    if shadow.color.a == 0 {
+        return; // fully transparent: nothing could ever paint
+    }
+    let xs = [
+        quad.corners[0].0,
+        quad.corners[1].0,
+        quad.corners[2].0,
+        quad.corners[3].0,
+    ];
+    let ys = [
+        quad.corners[0].1,
+        quad.corners[1].1,
+        quad.corners[2].1,
+        quad.corners[3].1,
+    ];
+    let (min_x, max_x) = (
+        xs.iter().copied().fold(f32::INFINITY, f32::min),
+        xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+    );
+    let (min_y, max_y) = (
+        ys.iter().copied().fold(f32::INFINITY, f32::min),
+        ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+    );
+    // Axis-aligned check (every corner sits on the AABB's own corners,
+    // any winding/flip): the disclosed v1 scope — a rotated quad skips
+    // the shadow entirely rather than painting its AABB's shadow, which
+    // would hang visibly off the true silhouette.
+    let on_aabb = |&(x, y): &(f32, f32)| (x == min_x || x == max_x) && (y == min_y || y == max_y);
+    if !quad.corners.iter().all(on_aabb) || !(min_x < max_x && min_y < max_y) {
+        return;
+    }
+    let dx = emu_to_px_subpixel(shadow.dx_emu, scale_fx);
+    let dy = emu_to_px_subpixel(shadow.dy_emu, scale_fx);
+    let blur_px = emu_to_px_subpixel(shadow.blur_emu, scale_fx);
+    let ring = |inflate: f32| QuadPath {
+        corners: [
+            (min_x + dx - inflate, min_y + dy - inflate),
+            (max_x + dx + inflate, min_y + dy - inflate),
+            (max_x + dx + inflate, max_y + dy + inflate),
+            (min_x + dx - inflate, max_y + dy + inflate),
+        ],
+    };
+    let fill_ring = |backend: &mut TinySkiaBackend, ring_quad: &QuadPath, paint: Rgba8| {
+        // Rect rings for every polygon kind (v1 scope, see the doc
+        // comment); only a true ellipse gets elliptical rings.
+        if kind == PathKind::Ellipse {
+            backend.fill_quad_ellipse(ring_quad, paint);
+        } else {
+            backend.fill_quad(ring_quad, paint);
+        }
+    };
+    if blur_px <= 0.0 {
+        // No blur: the shadow is the exact offset silhouette at peak
+        // alpha — one hard-edged fill, no ring stack.
+        fill_ring(backend, &ring(0.0), shadow.color);
+        return;
+    }
+    let sigma = blur_px / 2.5;
+    let peak = f32::from(shadow.color.a) / 255.0;
+    let mut prev_cum = 0.0f32;
+    for (k, &cum_weight) in SHADOW_RING_CUMULATIVE.iter().enumerate() {
+        let inflate = 2.0 * sigma * (1.0 - 2.0 * (k as f32) / 7.0);
+        let cum = peak * cum_weight;
+        let alpha = (cum - prev_cum) / (1.0 - prev_cum);
+        prev_cum = cum;
+        // A ring deflated past the shape's own size on either axis would
+        // self-intersect — skip painting it (its area is entirely under
+        // the opaque shape anyway) but keep the cumulative chain honest
+        // for the rings after it.
+        if max_x - min_x + 2.0 * inflate <= 0.0 || max_y - min_y + 2.0 * inflate <= 0.0 {
+            continue;
+        }
+        let a_byte = (alpha * 255.0).round() as u8;
+        if a_byte == 0 {
+            continue;
+        }
+        fill_ring(
+            backend,
+            &ring(inflate),
+            Rgba8 {
+                r: shadow.color.r,
+                g: shadow.color.g,
+                b: shadow.color.b,
+                a: a_byte,
+            },
+        );
+    }
 }
 
 /// A pathological `a:tile@sx`/`@sy` (far below 100%, adversarial or
@@ -1124,6 +1314,7 @@ fn render_scene_png_core(
         None,
         None,
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1163,6 +1354,7 @@ fn render_scene_jpeg_core(
         &[],
         None,
         None,
+        &[],
         &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
@@ -1228,6 +1420,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         None,
         None,
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1270,6 +1463,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         None,
         None,
+        &[],
         &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
@@ -1362,6 +1556,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_image,
         background_tile,
         line_ends,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1407,6 +1602,110 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_image,
         background_tile,
         line_ends,
+        &[],
+    )?;
+    encode_jpeg(buf.width, buf.height, &buf.pixels)
+}
+
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image`]'s
+/// sibling with one further capability layered on top: **`shadows`**
+/// (`a:outerShdw` — direct `p:spPr/a:effectLst`, or the theme's
+/// `a:effectStyleLst` entry a shape's `p:style/a:effectRef` points at,
+/// resolved by `xenon_core::theme::resolve_slide_shadows`): a shape whose
+/// `ObjectId` has an entry paints a soft outer drop shadow behind itself
+/// ([`paint_outer_shadow`]'s onion-skin ring approximation of the
+/// gaussian falloff — see that function's own doc comment for the
+/// measured-against-PowerPoint accuracy account and the disclosed v1
+/// scope: axis-aligned quads only, rect rings for every polygon kind,
+/// true ellipse rings for `PathKind::Ellipse`). `shadows = &[]` is
+/// behavior-identical to
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image`],
+/// which is kept unchanged alongside this pair for its own existing
+/// callers — same coexistence every previous richest-entry-point
+/// extension in this module followed.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
+    ole_placeholders: &[ObjectId],
+    background_image: Option<&[u8]>,
+    background_tile: Option<&BgTileInfo>,
+    shadows: &[(ObjectId, ShadowPaint)],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        background_image,
+        background_tile,
+        &[],
+        shadows,
+    )?;
+    encode_png(buf.width, buf.height, &buf.pixels)
+}
+
+/// The direct JPEG sibling of
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows`]
+/// — identical parameters and paint pipeline, diverging only at the final
+/// [`encode_jpeg`] call, same relationship every other PNG/JPEG pair in
+/// this module already has.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
+    ole_placeholders: &[ObjectId],
+    background_image: Option<&[u8]>,
+    background_tile: Option<&BgTileInfo>,
+    shadows: &[(ObjectId, ShadowPaint)],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        background_image,
+        background_tile,
+        &[],
+        shadows,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -4874,6 +5173,156 @@ mod tests {
             "a resolved, real-encoded PNG image must actually decode and paint \
              its own real red pixels, not just be accepted and ignored"
         );
+    }
+
+    /// The outer-drop-shadow paint op ([`paint_outer_shadow`], reached
+    /// through the new richest `..._background_image_and_shadows` entry
+    /// point): a filled 20x20px shape at (10,10) on a 40x40 white canvas,
+    /// with the real Office default theme's own shadow parameters
+    /// (`dist` 23000 EMU = 2.415px straight down, `blurRad` 40000 EMU =
+    /// 4.199px) at 50% black, must paint a soft neutral-gray ramp *below*
+    /// the shape — real non-canvas pixels strictly outside the shape's
+    /// own quad, in the offset direction — that (a) does not exist at all
+    /// through the pre-existing shadowless entry point (the red half of
+    /// this test's own red-then-green obligation, kept as a permanent
+    /// regression guard), (b) fades monotonically to pure white within
+    /// `dist + 2σ` (~5.8px), (c) never leaks above the shape's own top
+    /// edge beyond the ring stack's `2σ − dist` (~0.9px) overhang, and
+    /// (d) never tints the shape's own interior fill.
+    #[test]
+    fn outer_shadow_paints_a_soft_offset_ramp_below_the_shape_and_never_tints_it() {
+        let id = ObjectId::from_key("shadowed#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 381_000, // 40px
+            shapes: vec![shape("shadowed#1", (95_250, 95_250), (190_500, 190_500))], // (10,10) 20x20px
+            notes: vec![],
+        };
+        let fill = Rgba8 {
+            r: 51,
+            g: 51,
+            b: 204,
+            a: 255,
+        };
+        let shadow = ShadowPaint {
+            color: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 128,
+            },
+            dx_emu: 0,
+            dy_emu: 23_000,
+            blur_emu: 40_000,
+        };
+        let without_shadow_png =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+                &resolved,
+                &[(id, fill)],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+            )
+            .expect("renders without shadows");
+        let with_shadow_png =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
+                &resolved,
+                &[(id, fill)],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                &[(id, shadow)],
+            )
+            .expect("renders with a shadow");
+        let decode = |bytes: &[u8]| -> Vec<u8> {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf
+        };
+        let without = decode(&without_shadow_png);
+        let with = decode(&with_shadow_png);
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 40 + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+
+        // (a) Red half: below the shape's bottom edge (y=30), the
+        // shadowless render stays pure canvas white — the ramp asserted
+        // below is genuinely the new paint op's own work.
+        assert_eq!(
+            px(&without, 20, 33),
+            [255, 255, 255, 255],
+            "no shadows passed: nothing may paint below the shape"
+        );
+
+        // The ramp: a real, neutral-gray, non-canvas pixel strictly
+        // outside the shape's own quad, in the offset direction.
+        let ramp = px(&with, 20, 33);
+        assert_eq!(
+            (ramp[0], ramp[3]),
+            (ramp[1], 255),
+            "shadow pixels are opaque neutral gray (r==g==b) over white"
+        );
+        assert_eq!(ramp[1], ramp[2], "neutral gray: g==b too");
+        assert!(
+            ramp[0] > 100 && ramp[0] < 250,
+            "row 33 sits inside the falloff: got {ramp:?}"
+        );
+
+        // (b) Monotone fade to pure white within dist + 2σ: gray value
+        // never decreases going down away from the edge, and rows past
+        // ~30 + 2.415 + 2*1.68 = 35.8 are untouched canvas again.
+        let mut prev = 0u8;
+        for y in 30..=38u32 {
+            let v = px(&with, 20, y)[0];
+            assert!(
+                v >= prev,
+                "shadow must only fade with distance: row {y} gray {v} < row {} gray {prev}",
+                y - 1
+            );
+            prev = v;
+        }
+        assert_eq!(
+            px(&with, 20, 37),
+            [255, 255, 255, 255],
+            "beyond dist + 2σ (+1px margin) the canvas is untouched"
+        );
+
+        // (c) The straight-down offset never casts above the shape: the
+        // outermost ring overhangs the top edge by at most 2σ − dist
+        // (~0.9px), so 2px above the edge is already untouched canvas.
+        assert_eq!(
+            px(&with, 20, 8),
+            [255, 255, 255, 255],
+            "a dir=90° shadow must not paint 2px above the shape's top edge"
+        );
+
+        // (d) The shape's own interior fill is byte-identical with and
+        // without the shadow — an outer shadow never tints the shape.
+        assert_eq!(px(&with, 20, 20), [51, 51, 204, 255]);
+        assert_eq!(px(&without, 20, 20), [51, 51, 204, 255]);
     }
 
     /// A real, small, encoded 2x2 PNG whose own top-left pixel is opaque

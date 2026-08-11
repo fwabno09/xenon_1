@@ -682,7 +682,21 @@ fn color_transform_ops(text: &str, tag_start: usize, tag_end: usize) -> Vec<Colo
 /// child-walks) â€” unlike shape-side `p:spPr`/`p:style` reads, which only
 /// ever have the raw `UnknownBag` byte span available, never a parsed
 /// tree, hence [`color_transform_ops`]'s text-scanning approach there.
-fn color_transform_ops_from_children(tree: &RawTree, color_node: usize) -> Vec<ColorTransformOp> {
+///
+/// `pub(crate)`, not private: `xenon_core::text::resolve_run_color_full`
+/// reuses this exact function for a **third** already-parsed-tree case --
+/// a run's own direct `a:rPr/a:solidFill` transform chain, read via the
+/// lifted [`xenon_model::tree::ColorSpec`]'s own `at.node` provenance
+/// (the *only* place those transform-op children still live: unlike
+/// `p:spPr`, whose fill choices are all untyped and so keep their full raw
+/// byte span in `SpPr::unknown`, `RunProps` types `a:solidFill` into
+/// `ColorSpec`, so there is no raw span left in `RunProps::unknown` to
+/// rescan the [`color_transform_ops`] way -- see that function's own
+/// caller in `text.rs` for the full rationale).
+pub(crate) fn color_transform_ops_from_children(
+    tree: &RawTree,
+    color_node: usize,
+) -> Vec<ColorTransformOp> {
     let RawKind::Element { children, .. } = &tree.node(color_node).kind else {
         return Vec::new();
     };

@@ -431,6 +431,35 @@ pub struct BgTileInfo {
     pub ty_emu: i64,
 }
 
+/// One shape's resolved outer drop shadow (`a:outerShdw`, whether authored
+/// directly in `p:spPr/a:effectLst` or reached through `p:style/
+/// a:effectRef` into the theme's `a:effectStyleLst` — resolved by
+/// `xenon_core::theme::resolve_shape_effect_shadow_full`; this is the
+/// "backend-agnostic local type, converted field-by-field at the caller
+/// boundary" copy [`BgTileInfo`]'s own doc comment establishes the posture
+/// for, since this crate sits below `xenon-core` in the locked layering,
+/// ARCH-REQ-1). Offsets/blur stay in EMU (not device px) so the render
+/// scale `k` applies at paint time via the same `scale_fx` every other
+/// resolved quantity uses — but as *subpixel* f32 px, never through the
+/// integer `emu_to_px_scaled` rounding (a 2.4px offset must not become 2).
+/// Consumed only by `crate::render::paint_outer_shadow`, not part of the
+/// [`RasterBackend`] trait's own vocabulary: the shadow is painted as a
+/// stack of plain [`RasterBackend::fill_quad`]/[`RasterBackend::
+/// fill_quad_ellipse`] rings one layer up, no new backend primitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowPaint {
+    /// The resolved shadow color — alpha carries the authored `a:alpha`
+    /// (e.g. 35% -> `a = 89`), the peak coverage deep inside the shadow.
+    pub color: Rgba8,
+    /// Horizontal offset, EMU (already `dist * cos(dir)` — the trig lives
+    /// at the resolver, this crate only scales).
+    pub dx_emu: i64,
+    /// Vertical offset, EMU (already `dist * sin(dir)`; positive = down).
+    pub dy_emu: i64,
+    /// `a:outerShdw@blurRad`, EMU.
+    pub blur_emu: i64,
+}
+
 /// `a:ln@cap` (App K B.10/`spec05.tex`'s own data table row: `"flat,
 /// round, sq" -> "butt / round / square caps"`). Backend-agnostic (same
 /// posture as [`Rgba8`] not leaking a raw `tiny_skia::Color`) — this
