@@ -533,6 +533,35 @@ pub struct StrokeStyle {
     pub dash: DashPattern,
 }
 
+/// `a:ln`'s `a:headEnd`/`a:tailEnd` (`CT_LineEndProperties`, ECMA-376
+/// §20.1.8.32/.33): whether each end of a line should paint a filled
+/// arrowhead decoration. **v1 scope, deliberately narrow**: ECMA's real
+/// `type` vocabulary is five values (`none`/`triangle`/`stealth`/
+/// `diamond`/`oval`) crossed with `w`/`len` each in `sm`/`med`/`lg` (a
+/// 5x3x3 combination space); this type collapses all of that down to one
+/// bit per end -- `true` only for `type="triangle"` or `type="arrow"`
+/// (ECMA-376's schema names the enum value `triangle`, but real-world
+/// authoring tools, and the fixture this feature was built against,
+/// commonly emit the non-schema alias `arrow` for the identical filled-
+/// triangle appearance -- both map here, everything else (including
+/// absent/`none`) is `false`). `stealth`/`diamond`/`oval` end shapes and
+/// the `w`/`len` size variants are not implemented -- see `docs/
+/// PROGRESS.md`'s "Known gaps" for the disclosed follow-up. A `true` end
+/// always paints at one fixed size, proportional to the line's own
+/// resolved stroke width ([`crate::render`]'s `ARROWHEAD_LENGTH_STROKE_
+/// MULTIPLE`/`ARROWHEAD_WIDTH_STROKE_MULTIPLE`), never the authored `w`/
+/// `len` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LineEndArrows {
+    /// Paint a triangle arrowhead at the line's own start point
+    /// (`a:headEnd`, the local `(0, 0)` end of a `straightConnector1`-
+    /// style preset).
+    pub head: bool,
+    /// Paint a triangle arrowhead at the line's own end point
+    /// (`a:tailEnd`, the local `(w, h)` end).
+    pub tail: bool,
+}
+
 /// One linear-gradient color stop, backend-agnostic (mirrors [`Rgba8`]'s
 /// own posture, not `tiny_skia::GradientStop` directly): position
 /// (`ST_Percentage`, Pct1000, `0..=100_000`) plus straight (non-
@@ -750,6 +779,20 @@ pub trait RasterBackend {
     /// "picture shape marked `prstGeom=\"ellipse\"` paints as a full
     /// rectangle" gap [`Self::fill_quad_image`]'s own doc comment names.
     fn fill_quad_ellipse_image(&mut self, quad: &QuadPath, image: &ImagePaint);
+    /// Fill an arbitrary triangle given in already-resolved device-pixel
+    /// space (nonzero winding, same rule every other `fill_*` method
+    /// here uses) — the new primitive this connector-arrowhead slice
+    /// adds: [`crate::render`]'s own `arrowhead_triangle_points` computes
+    /// `points` (a tip at the line's own resolved endpoint plus two base
+    /// corners, oriented along the line's own true device-space
+    /// direction) before calling this method, so this trait method itself
+    /// carries no orientation/sizing knowledge of its own — same "backend
+    /// paints already-resolved geometry, orchestration lives one layer up"
+    /// split every other `fill_quad*`/`stroke_quad*` method already keeps.
+    /// A degenerate (collinear/zero-area) `points` paints nothing rather
+    /// than panicking, the same posture [`Self::fill_quad_polygon`]'s own
+    /// "fewer than 3 vertices" case already has.
+    fn fill_triangle(&mut self, points: [(f32, f32); 3], paint: Rgba8);
     /// RN-REQ-19 glyph compositing — no-op (no `GlyphRun` nodes exist).
     fn blit_glyphs(&mut self);
     /// RN-REQ-20 clip-stack push (`true`) / pop (`false`) — no-op (no
@@ -866,6 +909,21 @@ fn quad_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
     pb.line_to(x1, y1);
     pb.line_to(x2, y2);
     pb.line_to(x3, y3);
+    pb.close();
+    pb.finish()
+}
+
+/// Build a closed path visiting `points`' three vertices in order —
+/// [`quad_path`]'s three-corner sibling, backing
+/// [`RasterBackend::fill_triangle`]. `PathBuilder::finish` itself
+/// returns `None` for a degenerate zero-length path (e.g. all three
+/// points coincident) — no separate degeneracy check needed here.
+fn triangle_path(points: [(f32, f32); 3]) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    let [(x0, y0), (x1, y1), (x2, y2)] = points;
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    pb.line_to(x2, y2);
     pb.close();
     pb.finish()
 }
@@ -1684,6 +1742,22 @@ impl RasterBackend for TinySkiaBackend {
             pixmap.fill_path(
                 &sk_path,
                 &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_triangle(&mut self, points: [(f32, f32); 3], paint: Rgba8) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        if let Some(sk_path) = triangle_path(points) {
+            pixmap.fill_path(
+                &sk_path,
+                &sk_paint,
                 FillRule::Winding,
                 Transform::identity(),
                 None,
@@ -2980,6 +3054,57 @@ mod tests {
             px(&buf, 10, 18),
             [0, 0, 0, 255],
             "the base's own center (near the bottom edge) must be painted"
+        );
+    }
+
+    /// [`RasterBackend::fill_triangle`]'s own discriminating property,
+    /// proven directly against the new primitive (not via a quad-mapped
+    /// local-point list the way [`fill_quad_polygon_triangle_leaves_
+    /// both_top_corners_unpainted`] one layer up already does) -- an
+    /// upward-pointing triangle whose only contact with the bounding
+    /// box's own top edge is its single tip, so both top corners must
+    /// stay unpainted while the base's own center fills.
+    #[test]
+    fn fill_triangle_paints_only_inside_the_triangle_not_its_bounding_box() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_triangle([(10.0, 0.0), (0.0, 19.0), (19.0, 19.0)], Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        assert_eq!(
+            px(&buf, 0, 0),
+            [255, 255, 255, 255],
+            "the bounding box's top-left corner is outside the triangle -- \
+             only the tip touches the top edge"
+        );
+        assert_eq!(
+            px(&buf, 19, 0),
+            [255, 255, 255, 255],
+            "the bounding box's top-right corner is outside the triangle"
+        );
+        assert_eq!(
+            px(&buf, 10, 15),
+            [0, 0, 0, 255],
+            "near the base's own center (well inside the triangle) must be \
+             painted"
+        );
+    }
+
+    /// REL-REQ-5 "never fabricate a plausible-but-wrong answer": three
+    /// collinear points enclose zero area, so this must paint nothing
+    /// rather than panic or paint some arbitrary fallback shape --
+    /// [`triangle_path`]'s own doc comment for why `PathBuilder::finish`
+    /// already degrades this correctly with no extra check needed.
+    #[test]
+    fn fill_triangle_with_collinear_points_paints_nothing() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_triangle([(0.0, 10.0), (10.0, 10.0), (19.0, 10.0)], Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        assert!(
+            buf.pixels
+                .chunks_exact(4)
+                .all(|p| p == [255, 255, 255, 255]),
+            "three collinear points enclose zero area -- nothing should paint"
         );
     }
 

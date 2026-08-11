@@ -13,8 +13,8 @@ use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    BgTileInfo, GlyphRunPaint, ImageCrop, ImagePaint, LinearGradient, QuadPath, RasterBackend,
-    RectPath, Rgba8, RgbaBuf, StrokeStyle, TextDecoration, TinySkiaBackend,
+    BgTileInfo, GlyphRunPaint, ImageCrop, ImagePaint, LineEndArrows, LinearGradient, QuadPath,
+    RasterBackend, RectPath, Rgba8, RgbaBuf, StrokeStyle, TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -603,6 +603,7 @@ fn paint_scene(
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -788,6 +789,40 @@ fn paint_scene(
                 }
                 if let Some(stroke) = stroke {
                     backend.stroke_quad(&quad, stroke, width_px, style);
+                    // Connector arrowheads (`a:ln/a:headEnd`/`a:tailEnd`,
+                    // [`LineEndArrows`]'s own v1 scope) -- only reachable
+                    // here, `PathKind::Rect`, since that is the only kind
+                    // a connector ever resolves to (no dedicated `PathKind`
+                    // exists for a line/connector preset). `quad.corners[0]`
+                    // (`TL`) and `quad.corners[2]` (`BR`) are exactly the
+                    // `straightConnector1` preset's own local `(0,0)`/
+                    // `(w,h)` line endpoints mapped through this shape's
+                    // full resolved transform (RN-REQ-16: correct under
+                    // rotation, not just the axis-aligned case), same
+                    // "already-baked-in ancestor transform" posture every
+                    // other `quad`-based paint step in this match already
+                    // relies on -- painted in the shape's own `stroke`
+                    // color (never a fabricated default), same "absent =
+                    // no paint" posture the color/gradient/image lookups
+                    // above already have.
+                    if let Some(&(_, ends)) = line_ends.iter().find(|(id, _)| *id == src.id) {
+                        let head_tip = quad.corners[0];
+                        let tail_tip = quad.corners[2];
+                        if ends.head {
+                            if let Some(tri) =
+                                arrowhead_triangle_points(head_tip, tail_tip, width_px)
+                            {
+                                backend.fill_triangle(tri, stroke);
+                            }
+                        }
+                        if ends.tail {
+                            if let Some(tri) =
+                                arrowhead_triangle_points(tail_tip, head_tip, width_px)
+                            {
+                                backend.fill_triangle(tri, stroke);
+                            }
+                        }
+                    }
                 }
             }
             PathKind::Ellipse => {
@@ -1088,6 +1123,7 @@ fn render_scene_png_core(
         &[],
         None,
         None,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1127,6 +1163,7 @@ fn render_scene_jpeg_core(
         &[],
         None,
         None,
+        &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -1190,6 +1227,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         ole_placeholders,
         None,
         None,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1232,6 +1270,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         None,
         None,
+        &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -1267,6 +1306,26 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// `xenon_core::render::render_slide_png_with_theme` and its JPEG
 /// sibling — so extending it in place, the same posture that function's
 /// own doc comment mandates for itself, costs nothing here either.
+///
+/// **`line_ends`**: the same "extend in place" posture, one more
+/// parameter later — shapes whose `ObjectId` appears here paint a
+/// filled-triangle arrowhead decoration at whichever end(s)
+/// [`LineEndArrows`] marks (`a:ln/a:headEnd`/`a:tailEnd@type="triangle"`/
+/// `"arrow"`, connector (`p:cxnSp`) line-end decorations that were
+/// previously authored and silently never painted). Only reaches
+/// [`PathKind::Rect`] nodes (the `kind` every connector still resolves
+/// to — no dedicated `PathKind` exists for a line/connector preset,
+/// [`crate::scene`]'s own honesty note); a shape absent from
+/// `line_ends`, or one painted as any other `PathKind`, renders exactly
+/// as before this parameter existed, so this is behavior-identical
+/// whenever `line_ends` is empty. Each triangle paints in the shape's
+/// own resolved `strokes` color (no entry there ⇒ no arrowhead either,
+/// the same "absent = no paint, never a fabricated default" posture
+/// every other paint parameter in this module already has) and is sized
+/// proportional to the shape's own resolved `width_px` — see
+/// [`arrowhead_triangle_points`]'s own doc comment for the exact
+/// geometry and this feature's disclosed v1 scope (`triangle`/`arrow`
+/// end types only, one fixed size).
 #[allow(clippy::too_many_arguments)]
 pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
     resolved: &ResolvedScene,
@@ -1284,6 +1343,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -1301,6 +1361,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         ole_placeholders,
         background_image,
         background_tile,
+        line_ends,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1327,6 +1388,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -1344,6 +1406,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         background_image,
         background_tile,
+        line_ends,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -1781,6 +1844,69 @@ fn quad_f32(quad_px: &[(i64, i64); 4]) -> Option<[(f32, f32); 4]> {
     Some(out)
 }
 
+/// [`arrowhead_triangle_points`]'s own arrowhead length, in multiples of
+/// the line's own resolved stroke width — v1's single fixed size (`a:ln/
+/// a:headEnd`/`a:tailEnd@w`/`@len`, ECMA's own three-value-each size
+/// vocabulary, are not read; see [`LineEndArrows`]'s own doc comment).
+/// `5.0` was tuned by eye against a real PowerPoint (16.0) PNG export of
+/// `Test_Examples/pptx/python-pptx_test_slides.pptx` slide 1's own
+/// `tailEnd type="arrow"` connector — not derived from any ECMA-376
+/// formula (the spec gives named `sm`/`med`/`lg` buckets, not a stroke-
+/// width multiple).
+const ARROWHEAD_LENGTH_STROKE_MULTIPLE: f32 = 5.0;
+/// [`arrowhead_triangle_points`]'s own arrowhead base width (tip-to-tip
+/// across the triangle's own base), in the same stroke-width multiples
+/// and tuned the same way as [`ARROWHEAD_LENGTH_STROKE_MULTIPLE`].
+const ARROWHEAD_WIDTH_STROKE_MULTIPLE: f32 = 4.5;
+
+/// The three device-pixel vertices of a filled-triangle arrowhead: `tip`
+/// sits exactly at the line's own resolved endpoint (so the arrow's
+/// point coincides with where [`RasterBackend::stroke_quad`] already
+/// draws the line's own end, no gap or overlap), oriented along the true
+/// device-space direction from `other_end` (the line's opposite
+/// endpoint) to `tip` — this is what makes a rotated connector's
+/// arrowhead follow the line's own real angle rather than assuming a
+/// horizontal line, since both `tip`/`other_end` are already-resolved
+/// `quad.corners` values with every ancestor transform baked in (RN-REQ-
+/// 16), not re-derived from `rot_60kdeg` here. Sized proportional to
+/// `width_px` ([`ARROWHEAD_LENGTH_STROKE_MULTIPLE`]/
+/// [`ARROWHEAD_WIDTH_STROKE_MULTIPLE`]), so a thicker line gets a
+/// proportionally bigger arrowhead, matching real PowerPoint's own
+/// visual scaling rather than a fixed device-pixel size. `None` when
+/// `tip == other_end` (a zero-length line has no direction to orient
+/// along) or `width_px <= 0.0` — the same "nothing to paint" posture
+/// [`quad_image_transform`]-style degenerate cases use throughout this
+/// crate, never a fabricated fallback orientation.
+#[must_use]
+fn arrowhead_triangle_points(
+    tip: (f32, f32),
+    other_end: (f32, f32),
+    width_px: f32,
+) -> Option<[(f32, f32); 3]> {
+    if width_px <= 0.0 {
+        return None;
+    }
+    let (dx, dy) = (tip.0 - other_end.0, tip.1 - other_end.1);
+    let len = dx.hypot(dy);
+    if len <= 0.0 {
+        return None;
+    }
+    // Unit vector from other_end toward tip (the direction the
+    // arrowhead points), and its own perpendicular (rotate 90 degrees)
+    // for the base's own half-width offset.
+    let (ux, uy) = (dx / len, dy / len);
+    let (perp_x, perp_y) = (-uy, ux);
+    let arrow_len = width_px * ARROWHEAD_LENGTH_STROKE_MULTIPLE;
+    let half_w = width_px * ARROWHEAD_WIDTH_STROKE_MULTIPLE * 0.5;
+    let base_x = tip.0 - ux * arrow_len;
+    let base_y = tip.1 - uy * arrow_len;
+    Some([
+        tip,
+        (base_x + perp_x * half_w, base_y + perp_y * half_w),
+        (base_x - perp_x * half_w, base_y - perp_y * half_w),
+    ])
+}
+
 /// The pinned PNG encoder call site (App K B.10 / dep-intake-003): RGBA8,
 /// bit depth 8, filter `NoFilter`, `DeflateCompression::Level(6)`, no
 /// pixel-dimension/gamma/sRGB/text setters called, so `png` never emits
@@ -2132,6 +2258,97 @@ mod tests {
         let reader = decoder.read_info().expect("valid PNG");
         assert_eq!(reader.info().width, 1920);
         assert_eq!(reader.info().height, 1080);
+    }
+
+    /// [`LineEndArrows`] reaches the backend through [`paint_scene`]'s new
+    /// `line_ends` parameter and paints a real filled-triangle arrowhead,
+    /// not just "the PNG bytes differ somewhere" -- a horizontal
+    /// `straightConnector1`-style connector (`cy = 0`, so the shape's own
+    /// degenerate quad is already just the line itself, `xenon-layout::
+    /// scene`'s own doc comment) with `tail: true`/`head: false` must
+    /// paint extra black pixels near its own tail end, well outside the
+    /// plain 4px-wide stroke band, while the head end (no arrow marked)
+    /// and the line's own interior stay exactly as a plain stroke would
+    /// have left them.
+    #[test]
+    fn line_ends_paints_a_triangle_arrowhead_only_at_the_marked_endpoint() {
+        use crate::backend::LineEndArrows;
+        use crate::image::decode_png;
+
+        // A 200px-long horizontal connector from (100, 100) to (300, 100)
+        // at scale 1.0 (9525 EMU/px), 4px resolved stroke width.
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![shape("cxn#1", (952_500, 952_500), (1_905_000, 0))],
+            notes: vec![],
+        };
+        let strokes = [(ObjectId::from_key("cxn#1"), Rgba8::BLACK)];
+        let widths = [(ObjectId::from_key("cxn#1"), 38_100)]; // 4px
+        let line_ends = [(
+            ObjectId::from_key("cxn#1"),
+            LineEndArrows {
+                head: false,
+                tail: true,
+            },
+        )];
+
+        let render = |line_ends: &[(ObjectId, LineEndArrows)]| {
+            let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+                &resolved, &[], &[], &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
+                &[], &[], &[], None, None, line_ends,
+            )
+            .expect("render succeeds");
+            decode_png(&bytes).expect("valid PNG")
+        };
+        let plain = render(&[]);
+        let arrowed = render(&line_ends);
+        assert_ne!(
+            plain.premultiplied_rgba, arrowed.premultiplied_rgba,
+            "a marked line_ends entry must change the painted pixels"
+        );
+
+        let px = |img: &crate::backend::ImagePaint, x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * img.width + x) * 4) as usize;
+            [
+                img.premultiplied_rgba[i],
+                img.premultiplied_rgba[i + 1],
+                img.premultiplied_rgba[i + 2],
+                img.premultiplied_rgba[i + 3],
+            ]
+        };
+        // Well inside the tail arrowhead's own triangle (base near x=286,
+        // half-width 6px around y=100) but outside the plain stroke's own
+        // ~[98,102] band -- painted only because of the arrowhead.
+        assert_eq!(
+            px(&plain, 288, 96),
+            [255, 255, 255, 255],
+            "a plain stroke alone must not reach 6px off the centerline"
+        );
+        assert_eq!(
+            px(&arrowed, 288, 96),
+            [0, 0, 0, 255],
+            "the tail arrowhead's own triangle must paint here"
+        );
+        // The mirrored position at the *head* end (no arrow marked) must
+        // stay unpainted in both renders -- proves the arrowhead is
+        // scoped to the one marked end, not both.
+        assert_eq!(
+            px(&plain, 112, 96),
+            [255, 255, 255, 255],
+            "sanity: unpainted without any arrowhead"
+        );
+        assert_eq!(
+            px(&arrowed, 112, 96),
+            [255, 255, 255, 255],
+            "head end has no arrow marked -- must stay unpainted"
+        );
+        // The line's own interior, far from either end, is unaffected.
+        assert_eq!(
+            px(&plain, 200, 100),
+            px(&arrowed, 200, 100),
+            "the line's own interior must render identically either way"
+        );
     }
 
     #[test]
