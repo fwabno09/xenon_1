@@ -422,26 +422,33 @@ pub(crate) fn extract_top_level_kind(query_json: &str) -> Result<Option<String>,
 /// produce that specific catalog error, rather than being flattened into a
 /// generic parse failure here).
 ///
-/// Only the integer subset of JSON numbers is accepted: an optional `-`
-/// then ASCII digits, nothing else. `1.0`, `1e3`, `"256"`, `true` and
-/// `null` are all rejected, even though [`skip_value`] happily walks past
-/// every one of them structurally — a pixel count is a count, and silently
-/// truncating `1.9` to `1` (or coercing a stringly-typed `"256"`) is
-/// exactly the sort of quiet reinterpretation API-REQ-28's "every argument
-/// validated pre-dispatch" rule exists to prevent. Values outside `i64` are
-/// rejected too, so no caller-supplied digit string can reach the scale
+/// Only the integer subset of JSON numbers is accepted. `1.9`, `1e3`,
+/// `"256"`, `true`, `null`, `[256]` and `{"px":256}` are all rejected, even
+/// though [`skip_value`] happily walks past every one of them structurally
+/// — a pixel count is a count, and silently truncating `1.9` to `1` (or
+/// coercing a stringly-typed `"256"`) is exactly the sort of quiet
+/// reinterpretation API-REQ-28's "every argument validated pre-dispatch"
+/// rule exists to prevent. Out-of-`i64` values are rejected by the same
+/// step, so no caller-supplied digit string can reach the render-scale
 /// arithmetic as a wrapped or saturated number.
+///
+/// **One check, not two.** An earlier draft validated the sign-and-digits
+/// shape by hand *before* calling [`str::parse`]. Sabotaging that check
+/// away left every test in this module green, which is the definition of
+/// dead code: `str::parse::<i64>` already rejects every non-integer form
+/// [`skip_value`] can hand us. (`parse` additionally accepts a leading `+`,
+/// which `skip_value` itself rejects one step earlier — RFC 8259 has no
+/// `+` in its number grammar — so the laxer parser cannot widen what
+/// reaches here.) The one deliberate leniency: `skip_value`'s number
+/// scanner does not enforce JSON's no-leading-zero rule, so `0256` parses
+/// as `256`.
 pub(crate) fn extract_top_level_integer(json: &str, key: &str) -> Result<Option<i64>, String> {
     let Some(raw) = extract_top_level_raw(json, key)? else {
         return Ok(None);
     };
-    let digits = raw.strip_prefix('-').unwrap_or(&raw);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("field {key:?} must be a JSON integer, got {raw}"));
-    }
     raw.parse::<i64>()
         .map(Some)
-        .map_err(|_| format!("field {key:?} value {raw} does not fit in a 64-bit signed integer"))
+        .map_err(|_| format!("field {key:?} must be a JSON integer within i64, got {raw}"))
 }
 
 /// [`extract_top_level_kind`], mapped to the [`XnError`] the caller-facing
