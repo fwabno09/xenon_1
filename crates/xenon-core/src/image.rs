@@ -28,10 +28,24 @@
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree, SrcRect};
-use xenon_raster::backend::ImageCrop;
+use xenon_raster::backend::{BgTileInfo, ImageCrop};
 use xenon_xml::rawtree::RawTree;
 
-use crate::theme::{bg_blip_fill, shape_blip_fill_rid};
+use crate::theme::{bg_blip_fill, bg_blip_fill_tile, shape_blip_fill_rid};
+
+/// [`crate::theme::BgTileInfo`] (ECMA attrs, as mined) ->
+/// [`xenon_raster::backend::BgTileInfo`] (this crate's own backend-
+/// agnostic paint-parameter shape), field-by-field — the same "convert
+/// once, at the caller boundary" posture [`to_image_crop`] already
+/// establishes for [`SrcRect`] -> [`ImageCrop`].
+fn to_bg_tile_info(tile: crate::theme::BgTileInfo) -> BgTileInfo {
+    BgTileInfo {
+        sx_pct1000: tile.sx_pct1000,
+        sy_pct1000: tile.sy_pct1000,
+        tx_emu: tile.tx_emu,
+        ty_emu: tile.ty_emu,
+    }
+}
 
 /// [`SrcRect`] (`xenon-model`'s own mined `p:blipFill/a:srcRect`) ->
 /// [`ImageCrop`] (`xenon-raster`'s own backend-agnostic paint-parameter
@@ -175,18 +189,17 @@ fn resolve_embed_bytes(package: &Package, part_name: &str, rid: &str) -> Option<
 /// codebase's resolver recognizes that fill kind) is a pre-existing,
 /// separate gap this addition does not take on.
 ///
-/// **Stretch-to-fill only, first slice**: the returned bytes, once
-/// decoded and painted (`xenon_raster::render`'s own paint step), are
-/// scaled to exactly the slide's own pixel dimensions — real ECMA-376
-/// `a:blipFill` background semantics also include `a:tile` (repeat the
-/// image at its own native size, the child this function's own real-
-/// file target, `Test_Examples/pptx/poi_pptx2svg.pptx` slide1, actually
-/// authors) and rotation-aware placement; neither is read or honored
-/// here — `a:stretch` and `a:tile` are not even distinguished, both
-/// simply stretch. A documented, narrower scope than a full `a:tile`
-/// implementation, consistent with this crate's other "narrow first
-/// slice" gaps (e.g. [`crate::image`]'s own module doc comment on
-/// `p:pic`'s `a:srcRect` crop).
+/// **`a:stretch` vs `a:tile` both resolve bytes identically; `a:tile`'s
+/// own repeat parameters ride alongside as [`BgTileInfo`]**: the returned
+/// bytes are always the raw media bytes regardless of which fill mode is
+/// authored (decoding/paint-mode dispatch is entirely
+/// `xenon_raster::render`'s own job); the second tuple element is
+/// `Some` only when the winning level's own `p:bgPr/a:blipFill` authors
+/// `a:tile` ([`bg_blip_fill_tile`], converted via [`to_bg_tile_info`]),
+/// `None` for `a:stretch`/neither (ECMA's own stretch default, unchanged
+/// from this function's original stretch-only behavior). Still narrower
+/// than full `CT_TileInfoProperties` — [`crate::theme::BgTileInfo`]'s own
+/// doc comment discloses the `algn`/`flip` gap unchanged by this.
 #[must_use]
 pub fn resolve_slide_background_image(
     slide_tree: &RawTree,
@@ -196,7 +209,7 @@ pub fn resolve_slide_background_image(
     master_tree: Option<&RawTree>,
     master_part_name: Option<&str>,
     package: &Package,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Option<BgTileInfo>)> {
     let levels: [(Option<&RawTree>, Option<&str>); 3] = [
         (Some(slide_tree), Some(slide_part_name)),
         (layout_tree, layout_part_name),
@@ -210,7 +223,9 @@ pub fn resolve_slide_background_image(
         // own `None` only skips this one level too.
         let resolved = (|| {
             let rid = bg_blip_fill(tree?)?;
-            resolve_embed_bytes(package, part_name?, &rid)
+            let bytes = resolve_embed_bytes(package, part_name?, &rid)?;
+            let tile = tree.and_then(bg_blip_fill_tile).map(to_bg_tile_info);
+            Some((bytes, tile))
         })();
         if resolved.is_some() {
             return resolved;
