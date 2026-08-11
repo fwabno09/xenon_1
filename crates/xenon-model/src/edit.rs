@@ -1084,6 +1084,27 @@ pub enum EditError {
     NewPartNameCollision {
         name: String,
     },
+    /// [`duplicate_slide_and_reserialize`]'s own `part_name` argument does
+    /// not resolve to any `p:sldId` currently listed in `/ppt/presentation.xml`'s
+    /// own `p:sldIdLst` -- either because no package member with that name
+    /// exists at all, or (the more important case this variant exists to
+    /// catch) because it names a REAL, existing part that simply isn't a
+    /// slide the presentation currently shows (a `slideLayout`, a
+    /// `slideMaster`, an orphaned former slide part left behind by some
+    /// other primitive, ...). Duplicating a non-slide part would still
+    /// mechanically succeed at the byte level (clone its XML, clone its
+    /// `.rels`, mint a fresh `p:sldId`) but produce a nonsensical result --
+    /// a `p:sldIdLst` entry whose target has the wrong content type and
+    /// schema shape entirely -- so this primitive verifies the identity
+    /// FIRST, via the same `p:sldId@r:id` -> `presentation.xml.rels` row ->
+    /// resolved-target walk [`find_sldid_for_slide_part`] performs, before
+    /// touching anything. Deliberately a *different*, stricter error than
+    /// [`EditError::PartNotFound`] (which only asks "does a package member
+    /// with this name exist at all" -- true for a layout/master part, which
+    /// is exactly the case this variant exists to still reject).
+    SlideNotFound {
+        part_name: String,
+    },
     /// [`set_paragraph_alignment_and_reserialize`]'s target paragraph has a
     /// real `a:pPr` element in the source XML, but [`crate::lift::lift_part`]'s
     /// own attribute trial failed on it (an unrecognized `@algn`, or a
@@ -1569,6 +1590,11 @@ impl core::fmt::Display for EditError {
             EditError::NewPartNameCollision { name } => {
                 write!(f, "{name}: a package member with this name already exists")
             }
+            EditError::SlideNotFound { part_name } => write!(
+                f,
+                "{part_name}: does not resolve to any p:sldId currently listed in \
+                 p:presentation/p:sldIdLst"
+            ),
             EditError::ParagraphHasUnparseableProperties {
                 shape_id,
                 paragraph_index,
@@ -6841,4 +6867,313 @@ pub fn set_run_hyperlink_and_reserialize(
         edits.push((rels_name.as_str(), bytes.as_slice()));
     }
     reassemble_with_edited_parts(pptx_bytes, &inventory, &opc_limits, &edits)
+}
+
+// ----------------------------------------------------- duplicate-slide path
+
+/// Locate the one `p:sldId` among `sldidlst_node`'s own children whose
+/// `@r:id` (matched by this file's OWN resolved relationships-namespace
+/// attribute name, `rid_attr_name` — [`root_ns_prefix`], never hardcoded
+/// `"r:id"`, the same posture [`add_slide_and_reserialize`]'s own step 2
+/// already takes) resolves, through `pres_rels_rows` (already parsed from
+/// `/ppt/_rels/presentation.xml.rels` via [`rels::parse_rels_tree`]), to
+/// `part_name` — [`duplicate_slide_and_reserialize`]'s own identity gate
+/// ([`EditError::SlideNotFound`]'s own doc comment explains why this is a
+/// materially stricter check than "does a package member with this name
+/// exist", [`find_part_entry`]). `None` when no `p:sldId` child resolves to
+/// `part_name` at all — covers a `part_name` naming a real but non-slide
+/// part, a `p:sldId` whose own `r:id` fails to resolve to any relationship
+/// row (dangling), and a `p:sldId` missing the attribute entirely alike,
+/// the same "collapse defensive sub-cases a caller cannot usefully act on
+/// differently" posture [`EditError::PartNotShapeBearing`]'s own doc
+/// comment already takes.
+fn find_sldid_for_slide_part(
+    pres_tree: &RawTree,
+    sldidlst_node: usize,
+    rid_attr_name: &[u8],
+    pres_rels_rows: &[rels::RawRel],
+    part_name: &str,
+) -> Option<usize> {
+    let RawKind::Element { children, .. } = &pres_tree.node(sldidlst_node).kind else {
+        return None;
+    };
+    for &child in children {
+        let RawKind::Element { name, attrs, .. } = &pres_tree.node(child).kind else {
+            continue;
+        };
+        if local_name(name) != b"sldId" {
+            continue;
+        }
+        let Some(rid) = attrs
+            .iter()
+            .find(|a| a.name == rid_attr_name)
+            .and_then(|a| core::str::from_utf8(&a.value_raw).ok())
+        else {
+            continue;
+        };
+        let Some(row) = pres_rels_rows.iter().find(|r| r.id == rid) else {
+            continue;
+        };
+        if rels::resolve_target("/ppt/presentation.xml", &row.target_raw).as_deref()
+            == Some(part_name)
+        {
+            return Some(child);
+        }
+    }
+    None
+}
+
+/// **Fixes GAPS.md §5.4's "produces structurally broken packages for
+/// realistic content" finding, by construction, in this primitive's first
+/// version** — see step 5 below for exactly what that means and why.
+///
+/// Clone an existing slide: mint a fresh `/ppt/slides/slideN.xml` part
+/// whose own bytes are a byte-for-byte copy of `part_name`'s current XML,
+/// give it its own freshly-minted `.rels` sibling, and register a new
+/// `p:sldId`/`Relationship`/`Override` for it — the same three-existing-
+/// parts-rewritten, two-new-parts-appended shape
+/// [`add_slide_and_reserialize`]'s own doc comment already establishes,
+/// reusing [`reassemble_with_new_slide`] directly rather than inventing a
+/// second copy of that machinery.
+///
+/// Algorithm, in order:
+///
+/// 1. **Identity gate**: [`find_sldid_for_slide_part`] confirms `part_name`
+///    actually resolves through `p:presentation/p:sldIdLst` → `r:id` →
+///    `presentation.xml.rels` → target, the same walk
+///    [`EditError::SlideNotFound`]'s own doc comment describes —
+///    duplicating a `slideLayout`/`slideMaster`/orphaned part is rejected
+///    here, before anything else is read or written.
+/// 2. **Source parts**: the target slide's own XML AND its own `.rels`
+///    (via [`rels_part_name`]) are both read in full — [`EditError::PartNotFound`]
+///    if either is missing (every real, schema-valid slide has a `.rels`
+///    part at minimum for its required `slideLayout` relationship, so a
+///    missing one is treated as a defensive-guard case, not an expected
+///    real-world one, the same posture [`EditError::Slide1HasNoLayoutRelationship`]'s
+///    own doc comment already takes for its own analogous v1 assumption).
+/// 3. **New part-name allocation**: [`mint_next_slide_number`] (unchanged
+///    from [`add_slide_and_reserialize`] — the two primitives share the
+///    identical `/ppt/slides/slideN.xml` numbering space).
+/// 4. **presentation.xml / presentation.xml.rels / `[Content_Types].xml`**:
+///    a fresh `p:sldId` is appended as `p:sldIdLst`'s own LAST child (this
+///    primitive always appends at the end, the same placement
+///    [`add_slide_and_reserialize`] already chose for a freshly-created
+///    slide — inserting the clone immediately after its own source is a
+///    real, plausible alternative but not implemented here, v1 scope,
+///    stated plainly rather than silently assumed), and a fresh
+///    `Relationship`/`Override` mint exactly the same way that primitive's
+///    own steps 3/4 already do.
+/// 5. **THE FIX (GAPS.md §5.4)**: the clone's own `.rels` is the SOURCE
+///    slide's own `.rels` bytes, COPIED VERBATIM — not a fresh, layout-
+///    only reconstruction the way [`add_slide_and_reserialize`]'s own
+///    bootstrap-rels (deliberately, correctly, for a BLANK new slide with
+///    nothing else to reference) builds one from scratch. Since the
+///    cloned slide XML (step 2) is ALSO a byte-for-byte copy of the
+///    source's own XML, every `r:id` the source's XML references is
+///    referenced identically by the clone's XML too — so copying the
+///    source's ENTIRE `.rels` file verbatim is correct BY CONSTRUCTION,
+///    with no per-relationship enumeration, filtering, or `r:id`
+///    remapping needed at all: whatever `r:id` space the source's own
+///    `.rels` already satisfies for that XML, the clone's identical copy
+///    satisfies too — image/hyperlink/chart/... relationships included,
+///    not merely the one `slideLayout` relationship every
+///    `corpus/00_smoke` fixture's own slide happens to have (the exact
+///    blind spot GAPS.md §5.4 names, and the reason its own test,
+///    `edit_duplicate_slide.rs`, used to assert the clone's `.rels` has
+///    "exactly one relationship" as a PASSING spec). Relationship TARGETS
+///    never need adjusting either: `/ppt/slides/_rels/` is a fixed
+///    directory every `slideN.xml.rels` lives in alike, so a relative
+///    target such as `../media/image1.png` resolves identically
+///    regardless of which slide number owns the copy.
+/// 6. **Reassemble**: [`reassemble_with_new_slide`], unchanged from
+///    [`add_slide_and_reserialize`]'s own call.
+///
+/// # Scope, precisely (v1 boundaries, stated plainly, matching every other
+/// module in this crate's own "narrower than the full addressable surface"
+/// posture)
+///
+/// - **Always appends at the end of `p:sldIdLst`** — see step 4 above; a
+///   clone landing immediately after its own source is real and plausible
+///   but not implemented here.
+/// - **`notesSlideN.xml` is never cloned or even inspected.** If the
+///   source slide has a real notes page (a `notesSlide` relationship in
+///   its own `.rels`, now copied into the clone's `.rels` verbatim per
+///   step 5 above), the clone's own `.rels` ends up carrying a
+///   relationship that points at the SAME notes part the source slide
+///   already owns — two slides sharing one notes part is a real, if
+///   unusual, structural shape this primitive does not attempt to fix by
+///   cloning or dropping. Named plainly here rather than left as an
+///   unstated gap — the same posture [`delete_shape_and_reserialize`]'s
+///   own "No cascading reference cleanup" scope paragraph already takes
+///   one primitive over, applied here to the analogous notes-page case.
+/// - **No cascading reference cleanup beyond what step 5 already
+///   guarantees.** A `p:custShowLst`/`p:sectionLst` naming the SOURCE
+///   slide's own `p:sldId@id` does not gain a matching entry for the
+///   clone's fresh one; out of scope, and untestable against this crate's
+///   own checked-in corpus besides (no `corpus/00_smoke` fixture authors
+///   either).
+///
+/// # Errors
+///
+/// [`EditError::PartNotFound`] if `part_name` (or its own `.rels`
+/// sibling), `/ppt/presentation.xml`, `/ppt/_rels/presentation.xml.rels`,
+/// or `/[Content_Types].xml` is missing; [`EditError::PresentationHasNoSldIdLst`]/
+/// [`EditError::PresentationMissingNamespaceDeclaration`] for the same two
+/// v1-boundary checks [`add_slide_and_reserialize`]'s own doc comment
+/// already states; [`EditError::SlideNotFound`] per the identity gate
+/// above (step 1); [`EditError::NewPartNameCollision`] for the same
+/// defensive, believed-unreachable freshly-minted-name-collision guard
+/// [`add_slide_and_reserialize`]'s own doc comment already describes.
+pub fn duplicate_slide_and_reserialize(
+    pptx_bytes: &[u8],
+    part_name: &str,
+) -> Result<(Vec<u8>, String), EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+
+    // ---- 1. presentation.xml: locate p:sldIdLst + resolve this file's own
+    // r:id/p: namespace-prefix convention; presentation.xml.rels: parsed
+    // rows -- needed both to author fresh rows (step 4) and to run the
+    // identity gate right below.
+    let pres_entry = find_part_entry(&inventory, "/ppt/presentation.xml").ok_or_else(|| {
+        EditError::PartNotFound {
+            name: "/ppt/presentation.xml".to_string(),
+        }
+    })?;
+    let pres_member = read_member_bytes(pptx_bytes, pres_entry, &opc_limits)?;
+    let pres_tree = RawTree::parse(&pres_member.bytes, &xml_limits)?;
+    let sldidlst_node = find_child_by_local_name(&pres_tree, pres_tree.root_index(), b"sldIdLst")
+        .ok_or_else(|| EditError::PresentationHasNoSldIdLst {
+        part_name: "/ppt/presentation.xml".to_string(),
+    })?;
+    let p_prefix = root_ns_prefix(&pres_tree, NS_PML).ok_or_else(|| {
+        EditError::PresentationMissingNamespaceDeclaration {
+            part_name: "/ppt/presentation.xml".to_string(),
+        }
+    })?;
+    let r_prefix = root_ns_prefix(&pres_tree, NS_REL).ok_or_else(|| {
+        EditError::PresentationMissingNamespaceDeclaration {
+            part_name: "/ppt/presentation.xml".to_string(),
+        }
+    })?;
+    let rid_attr = if r_prefix.is_empty() {
+        "id".to_string()
+    } else {
+        format!("{r_prefix}:id")
+    };
+
+    let pres_rels_entry = find_part_entry(&inventory, "/ppt/_rels/presentation.xml.rels")
+        .ok_or_else(|| EditError::PartNotFound {
+            name: "/ppt/_rels/presentation.xml.rels".to_string(),
+        })?;
+    let pres_rels_member = read_member_bytes(pptx_bytes, pres_rels_entry, &opc_limits)?;
+    let pres_rels_tree = RawTree::parse(&pres_rels_member.bytes, &xml_limits)?;
+    let mut diags = Vec::new();
+    let pres_rels_rows =
+        rels::parse_rels_tree(&pres_rels_tree, "/ppt/presentation.xml", &mut diags);
+
+    // ---- 2. Identity gate: part_name must be a REAL, currently-linked
+    // slide (step 1 of this function's own doc comment).
+    find_sldid_for_slide_part(
+        &pres_tree,
+        sldidlst_node,
+        rid_attr.as_bytes(),
+        &pres_rels_rows,
+        part_name,
+    )
+    .ok_or_else(|| EditError::SlideNotFound {
+        part_name: part_name.to_string(),
+    })?;
+
+    // ---- 3. Source slide XML + its own .rels -- the two parts being
+    // cloned (step 2 of this function's own doc comment).
+    let src_entry =
+        find_part_entry(&inventory, part_name).ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let src_member = read_member_bytes(pptx_bytes, src_entry, &opc_limits)?;
+
+    let src_rels_part = rels_part_name(part_name);
+    let src_rels_entry =
+        find_part_entry(&inventory, &src_rels_part).ok_or_else(|| EditError::PartNotFound {
+            name: src_rels_part.clone(),
+        })?;
+    let src_rels_member = read_member_bytes(pptx_bytes, src_rels_entry, &opc_limits)?;
+
+    // ---- 4. New part-name allocation (step 3).
+    let slide_num = mint_next_slide_number(&inventory);
+    let new_slide_part = format!("/ppt/slides/slide{slide_num}.xml");
+    let new_slide_member = format!("ppt/slides/slide{slide_num}.xml");
+    let new_slide_rels_member = format!("ppt/slides/_rels/slide{slide_num}.xml.rels");
+    if inventory.contains_member(&new_slide_member)
+        || inventory.contains_member(&new_slide_rels_member)
+    {
+        return Err(EditError::NewPartNameCollision {
+            name: new_slide_part,
+        });
+    }
+
+    // ---- 5. [Content_Types].xml.
+    let ct_entry = find_part_entry(&inventory, "/[Content_Types].xml").ok_or_else(|| {
+        EditError::PartNotFound {
+            name: "/[Content_Types].xml".to_string(),
+        }
+    })?;
+    let ct_member = read_member_bytes(pptx_bytes, ct_entry, &opc_limits)?;
+    let ct_tree = RawTree::parse(&ct_member.bytes, &xml_limits)?;
+
+    // ---- 6. Build every new/changed part's bytes (step 4 + THE FIX, step
+    // 5, of this function's own doc comment).
+    let new_sldid = max_sldid(&pres_tree, sldidlst_node).map_or(256, |m| m.saturating_add(1));
+    let new_pres_rid = max_numeric_rid(&pres_rels_rows).map_or(1, |m| m.saturating_add(1));
+    let new_pres_rid_str = format!("rId{new_pres_rid}");
+
+    let sldid_tag = if p_prefix.is_empty() {
+        "sldId".to_string()
+    } else {
+        format!("{p_prefix}:sldId")
+    };
+    let sldid_elem =
+        format!("\n    <{sldid_tag} id=\"{new_sldid}\" {rid_attr}=\"{new_pres_rid_str}\"/>");
+    let new_pres_xml = append_last_child(&pres_tree, sldidlst_node, sldid_elem.as_bytes());
+
+    let new_pres_rels_xml = rels::append_relationship(
+        &pres_rels_tree,
+        &new_pres_rid_str,
+        rels::SLIDE_RELATIONSHIP_TYPE,
+        &format!("slides/slide{slide_num}.xml"),
+    );
+
+    let new_ct_xml = content_types::append_override(&ct_tree, &new_slide_part, SLIDE_CONTENT_TYPE);
+
+    // THE FIX (GAPS.md §5.4): copy the SOURCE's own .rels verbatim -- see
+    // step 5 of this function's own doc comment for why this is correct
+    // by construction, not merely "more relationships than before".
+    let new_slide_rels_xml = src_rels_member.bytes.clone();
+
+    // ---- 7. Reassemble (step 6).
+    let final_bytes = reassemble_with_new_slide(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        [
+            ("/ppt/presentation.xml", new_pres_xml.as_slice()),
+            (
+                "/ppt/_rels/presentation.xml.rels",
+                new_pres_rels_xml.as_slice(),
+            ),
+            ("/[Content_Types].xml", new_ct_xml.as_slice()),
+        ],
+        [
+            (
+                new_slide_rels_member.as_str(),
+                new_slide_rels_xml.as_slice(),
+            ),
+            (new_slide_member.as_str(), src_member.bytes.as_slice()),
+        ],
+    )?;
+
+    Ok((final_bytes, new_slide_part))
 }
