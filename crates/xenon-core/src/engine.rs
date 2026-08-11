@@ -2,17 +2,21 @@
 //! listing": the first real slice of the `Engine` facade.
 //!
 //! [`Engine::open`], [`Engine::slide_count`], [`Engine::slide_size_emu`],
-//! [`Engine::render_png`], and [`Engine::model_view`] exist so far —
-//! `model_view` only answers the `"meta"` query kind for now (API-REQ-4/5's
-//! other five named kinds parse but return a documented "recognized, not
-//! yet implemented"
-//! `E_QUERY`; see `crate::model_view`'s own module doc comment). Every
-//! other method the spec's "Rust surface listing" section names (`verify`,
-//! `version_json`, `thumbnail_png`, `compile_timeline`,
-//! `apply_transaction`, `last_changeset`, `reset_mutations`, `serialize`,
-//! `cancel_handle`) is still unimplemented. Handle lifecycle (API-REQ-24:
-//! the FFI slot registry, generations, busy/poisoned/closed states) is out
-//! of scope here too — this `Engine` is a bare Rust value with no interior
+//! [`Engine::render_png`], [`Engine::verify`], and [`Engine::model_view`]
+//! exist so far. `model_view` only answers the `"meta"` query kind for now
+//! (API-REQ-4/5's other five named kinds parse but return a documented
+//! "recognized, not yet implemented" `E_QUERY`; see `crate::model_view`'s
+//! own module doc comment). `verify` runs the real detector set
+//! `crate::verify` ships — one of SPEC-06's nine diagnostic classes, with
+//! all three oracles `not_run`; see [`Engine::verify`]'s own doc comment
+//! for the exact scope line, including what a clean report from it does
+//! and does not entitle a consumer to conclude. Every other method the
+//! spec's "Rust surface listing" section names (`thumbnail_png`,
+//! `compile_timeline`, `apply_transaction`, `last_changeset`,
+//! `reset_mutations`, `serialize`, `cancel_handle`) is still
+//! unimplemented. Handle lifecycle (API-REQ-24: the FFI slot registry,
+//! generations, busy/poisoned/closed states) is out of scope here too —
+//! this `Engine` is a bare Rust value with no interior
 //! mutability; the spec's own text scopes the registry to "handle
 //! validation" at the FFI boundary, not to this crate. Cancellation
 //! (API-REQ-24's epoch model) is likewise absent: `render_png` runs to
@@ -305,6 +309,88 @@ impl Engine {
             }
             other => Err(crate::model_view::unknown_kind_error(other)),
         }
+    }
+
+    /// App. L C.2's frozen `verify(opts_json) -> report_json`: run this
+    /// crate's real detector set over the document this `Engine` already
+    /// holds open and return SPEC-06's Report as canonical JSON
+    /// ([`xenon_verify::report::Report::to_json_string`]). The work itself
+    /// is [`crate::verify::verify_package`] — the same code
+    /// [`crate::verify::verify_document`] has run since its own round, on
+    /// the same `Package`, in the same presentation order. Nothing is
+    /// re-opened and nothing is mutated (App. L C.6.4: "Never mutates").
+    ///
+    /// **What this actually checks, stated plainly.** SPEC-06's diagnostic
+    /// class registry is nine classes wide (`overflow`, `collision`,
+    /// `off-slide`, `contrast`, `reading-order`, `broken-reference`,
+    /// `font-substitution`, `unsupported-script`, `unsupported-feature`).
+    /// `verify_package` implements exactly one of them, `off-slide`, and
+    /// all three oracle sections report `not_run` rather than any
+    /// fabricated `ran` result. Exposing `verify` here does not change
+    /// that and does not claim otherwise: this method makes the existing
+    /// subset *reachable*, it does not widen it. Worse — and worth saying
+    /// out loud, because App. L C.6.4's own note demands the distinction
+    /// ("absence-of-finding vs absence-of-looking must be distinguishable
+    /// downstream") — the report's `skipped_detectors[]` today lists only
+    /// per-slide degradations (a part that would not parse or lift), not
+    /// the eight unimplemented classes, so a consumer reading a clean
+    /// report from this method cannot yet tell "eight detectors looked and
+    /// found nothing" from "eight detectors do not exist". That gap is
+    /// SPEC-06's to close in `crate::verify`/`xenon-verify`, not something
+    /// this wiring can honestly paper over from the `Engine` side.
+    ///
+    /// **`opts_json` is validated but not honored.** App. L C.6.4's
+    /// `VerifyOptions` are `{raster?, reference?, tolerances_version?,
+    /// checks?}`; none of the four is read here. `raster` cannot be: no
+    /// perceptual oracle exists to switch on, and the report's perceptual
+    /// section is already the unconditional `not_run`/`"raster:false"`
+    /// pair that C.6.4's own partial-report rule prescribes for exactly
+    /// that case — so this engine behaves as `{"raster":false}` whatever a
+    /// caller asks for, which is honest about capability rather than
+    /// silently reporting a comparison it never ran. `checks` cannot be
+    /// either: filtering a one-detector set is meaningless, and C.6.4
+    /// requires a filtered-out detector to be *named* in
+    /// `skipped_detectors[]`, which is the same accounting the paragraph
+    /// above says does not exist yet. Every field is therefore skipped
+    /// under API-REQ-28's "Unknown JSON option fields are ignored" rule —
+    /// but the envelope's *shape* is still checked pre-dispatch (SPEC-07
+    /// Security: "every argument validated pre-dispatch"), so a caller who
+    /// passes something that is not an options object at all learns that
+    /// immediately instead of having it silently swallowed. This is
+    /// deliberately stricter than [`Engine::open`], which ignores its own
+    /// `opts_json` without even a shape check; that asymmetry is `open`'s
+    /// gap, and tightening `open` is not this method's ticket.
+    ///
+    /// `&mut self` matches the Rust surface listing's frozen signature
+    /// exactly even though nothing here mutates — App. L C.6.4's
+    /// implementation note has `verify` share `render`'s per-slide layout
+    /// cache, and no such cache exists in this `Engine` yet, so today the
+    /// method only ever reads. Same posture as
+    /// [`Engine::model_view`]'s own `&mut self`.
+    ///
+    /// # Errors
+    /// `E_INVALID_ARG` when `opts_json` is not exactly one well-formed
+    /// JSON object. That is the only reachable error: every fatal class
+    /// verify could otherwise hit (`E_NOT_OPC`, `E_ENCRYPTED`,
+    /// `E_MALFORMED_REQUIRED`) was already discharged by [`Engine::open`]
+    /// before this `Engine` existed, and problems found *in* the document
+    /// are diagnostics rather than errors by construction (API-REQ-16,
+    /// restated by C.6.4: "content problems are never errors here").
+    /// C.6.4 also names `E_RESOURCE` and `E_CANCELLED`; neither is
+    /// reachable here because this `Engine` has no cancellation epoch and
+    /// no per-operation resource accounting yet (API-REQ-24's handle
+    /// lifecycle is out of scope for this crate, per the module doc
+    /// comment above).
+    pub fn verify(&mut self, opts_json: &str) -> Result<String, XnError> {
+        crate::model_view::validate_options_object(opts_json).map_err(|reason| {
+            XnError::new(
+                XnCode::InvalidArg,
+                "verify",
+                format!("malformed verify opts_json: {reason}"),
+            )
+        })?;
+        let xml_limits = XmlLimits::default();
+        Ok(crate::verify::verify_package(&self.package, &xml_limits).to_json_string())
     }
 
     /// The `"meta"` query kind's response body: `modelview_version` (every
@@ -815,5 +901,127 @@ mod tests {
                 r#"{{"modelview_version":"0.1","kind":"meta","slide_count":3,"slide_size_emu":{{"cx":{cx},"cy":{cy}}}}}"#
             )
         );
+    }
+
+    /// Real end-to-end proof of `Engine::verify` on a real, clean
+    /// single-slide `.pptx`: the whole SPEC-06 report, pinned as an exact
+    /// string. Exact, not `.contains`, because the report's *field order*
+    /// is itself the contract ("Report assembly order (normative)":
+    /// envelope, document, summary, oracles in fixed order; oracle
+    /// sections appended semantic->geometry->perceptual) and no JSON
+    /// library exists in this workspace to guarantee that order for us —
+    /// the same posture `model_view_meta_reports_exact_json_for_three_
+    /// slide_fixture` above and `crate::error::XnError::record`'s own
+    /// field-order tests already take.
+    ///
+    /// This report is also the honest scope line in machine-readable
+    /// form: all three oracle sections `not_run` with a real reason, never
+    /// a fabricated `ran`; `fontset_fp`/`sha256` still `"unset"`. See
+    /// [`Engine::verify`]'s doc comment for the eight unimplemented
+    /// diagnostic classes this clean report does *not* speak for.
+    #[test]
+    fn engine_verify_reports_the_exact_spec06_report_json_for_a_real_clean_fixture() {
+        let mut engine = open_real_fixture("ascii-text.pptx");
+        let json = engine
+            .verify("{}")
+            .expect("verify a real, well-formed deck");
+        assert_eq!(
+            json,
+            concat!(
+                r#"{"report_version":"0.1","engine":"0.1.0","#,
+                r#""determinism_envelope":{"engine":"0.1.0","fontset_fp":"unset","#,
+                r#""coverage_version":"0.1","tolerances_version":"unset"},"#,
+                r#""document":{"slide_count":1,"kind":"pptx","sha256":"unset"},"#,
+                r#""summary":{"errors":0,"warnings":0,"infos":0,"abstentions":0,"truncated":false},"#,
+                r#""oracles":{"semantic":{"status":"not_run","reason":"not_implemented"},"#,
+                r#""geometry":{"status":"not_run","reason":"not_implemented"},"#,
+                r#""perceptual":{"status":"not_run","reason":"raster:false"}},"#,
+                r#""skipped_detectors":[],"diagnostics":[],"risk_notes":[]}"#
+            )
+        );
+    }
+
+    /// A second, differently-shaped real fixture (3 slides, not 1) —
+    /// guards against `document.slide_count` inside the report being a
+    /// constant rather than the real presentation-order count
+    /// `Engine::slide_count` independently reports. The trailing
+    /// `slide_count` re-read is App. L C.6.4's "Never mutates" in its one
+    /// currently-checkable form: the `Engine` is still a usable, readable
+    /// document after `verify` has run over it.
+    #[test]
+    fn engine_verify_reports_the_real_slide_count_for_a_real_three_slide_fixture() {
+        let mut engine = open_real_fixture("three-slides.pptx");
+        assert_eq!(engine.slide_count(), 3);
+        let json = engine
+            .verify("{}")
+            .expect("verify a real, well-formed deck");
+        assert!(
+            json.contains(r#""document":{"slide_count":3,"#),
+            "report must carry the real slide count: {json}"
+        );
+        assert_eq!(engine.slide_count(), 3);
+    }
+
+    /// `Engine::verify` must be the *same* run as the free function, not a
+    /// parallel re-implementation that could drift: byte-for-byte equal
+    /// report JSON from both entry points on the same real document. This
+    /// is what makes `crate::verify`'s own existing tests transitively
+    /// load-bearing for the `Engine` method too.
+    #[test]
+    fn engine_verify_matches_verify_document_byte_for_byte_on_the_same_real_document() {
+        let bytes = fs::read(corpus_path("three-slides.pptx")).expect("read fixture");
+        let blobs = [Blob {
+            name: "document",
+            bytes: &bytes,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("open real fixture");
+        let via_engine = engine.verify("{}").expect("verify through the Engine");
+        let via_free_fn = crate::verify::verify_document(&bytes)
+            .expect("verify through the bytes-in entry point")
+            .to_json_string();
+        assert_eq!(via_engine, via_free_fn);
+    }
+
+    /// API-REQ-28's "Unknown JSON option fields are ignored": a caller
+    /// spelling out every App. L C.6.4 `VerifyOptions` field must get the
+    /// exact same report as `{}` — this slice honors none of them, and
+    /// says so rather than pretending (see `Engine::verify`'s doc
+    /// comment).
+    #[test]
+    fn engine_verify_ignores_every_not_yet_honored_option_field() {
+        let mut engine = open_real_fixture("three-slides.pptx");
+        let baseline = engine.verify("{}").expect("baseline verify");
+        let with_opts = engine
+            .verify(r#"{"raster":true,"checks":["off-slide"],"tolerances_version":"0.1"}"#)
+            .expect("options this slice ignores must not fail the call");
+        assert_eq!(baseline, with_opts);
+    }
+
+    /// SPEC-07 Security ("every argument validated pre-dispatch") and
+    /// App. L C.6.4's `E_INVALID_ARG` row: an `opts_json` that is not one
+    /// well-formed JSON object is rejected before any detector runs.
+    #[test]
+    fn engine_verify_rejects_a_malformed_opts_envelope() {
+        let mut engine = open_real_fixture("minimal.pptx");
+        for bad in [
+            "",
+            "not json at all",
+            "null",
+            r#""raster""#,
+            r#"[{"raster":false}]"#,
+            r#"{"raster":false"#,
+            r#"{"raster":false} {"raster":true}"#,
+        ] {
+            let Err(err) = engine.verify(bad) else {
+                panic!("{bad:?} is not an options object and must be rejected");
+            };
+            assert_eq!(err.code(), 1, "opts_json {bad:?}");
+            assert_eq!(err.name(), "E_INVALID_ARG", "opts_json {bad:?}");
+            assert_eq!(err.stage(), "verify", "opts_json {bad:?}");
+        }
+        // ...and the engine is still perfectly usable afterwards: a
+        // rejected argument must not have poisoned or half-consumed
+        // anything (nothing ran, so nothing could have).
+        assert!(engine.verify("{}").is_ok());
     }
 }
