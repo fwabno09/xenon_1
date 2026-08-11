@@ -1,7 +1,7 @@
 //! App K B.9's 187-preset table, this slice's still-tiny opening corner:
 //! which `p:spPr/a:prstGeom@prst` a shape declares, mapped to the
 //! [`xenon_raster::scene::PathKind`] the raster backend can actually
-//! paint distinctly (currently fourteen distinct geometries, twenty-one
+//! paint distinctly (currently fifteen distinct geometries, twenty-two
 //! recognized `@prst` strings once aliases are counted — see that type's
 //! own doc comment for the full scope statement and, in particular, why
 //! `flowChartConnector`/`flowChartOr`/`flowChartSummingJunction` map onto
@@ -11,9 +11,20 @@
 //! their own `PathKind` variant each: ECMA-376 defines each of those
 //! flowchart presets' own *filled* region as literally the same path its
 //! target geometry already uses).
-//! Everything else (`custGeom`, any of the other ~166 presets, or no
+//! Everything else (`custGeom`, any of the other ~165 presets, or no
 //! `prstGeom` at all) resolves to `PathKind::Rect` — the bounding box, an
 //! honest under-approximation, never a fabricated outline.
+//!
+//! `roundRect` (below) is this module's first preset whose own `avLst`
+//! guide is actually read rather than only recognized-and-defaulted: its
+//! `adj` guide (ECMA-376 20.1.9.20, `ST_AdjCoordinate` Pct1000 units,
+//! default 16667) is extracted from the raw `<a:prstGeom>` span by
+//! [`extract_adj_guide_value`], the identical "scan the already-captured
+//! `UnknownBag` entry's raw bytes for one fixed sub-string, no general
+//! XML parser" technique this module's own [`extract_own_attr`] already
+//! uses for `@prst` itself — just reaching one level deeper, into
+//! `<a:avLst><a:gd name="adj" fmla="val N"/></a:avLst>`, rather than an
+//! attribute on the root tag.
 //!
 //! Same posture as [`crate::theme`]: `a:prstGeom` is not in
 //! `xenon-model`'s P0 typed subset (it stays in `p:spPr`'s
@@ -102,8 +113,73 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
         // comment) — both alias the same variant.
         "flowChartMerge" | "flowChartOfflineStorage" => PathKind::FlowChartMerge,
         "flowChartCollate" => PathKind::FlowChartCollate,
+        // Round 4: `roundRect`'s own `adj` guide (corner radius, ECMA-376
+        // 20.1.9.20) is the first `avLst` value this module actually
+        // reads rather than only recognizing-and-defaulting (contrast
+        // `triangle`'s own apex `adj`, above, still unresolved anywhere
+        // in this engine) — `extract_adj_guide_value` returns the raw
+        // authored value when `<a:avLst>` supplies one, `None` (the same
+        // "absent = legal, use the spec default" state `prst_geom_kind`'s
+        // own caller-facing `None` return already models for a wholly
+        // absent `<a:prstGeom>`) when it doesn't, defaulted here to
+        // ECMA's own documented 16667 (~1/6).
+        "roundRect" => PathKind::RoundRect {
+            radius_pct1000: extract_adj_guide_value(text).unwrap_or(ROUND_RECT_DEFAULT_ADJ),
+        },
         _ => PathKind::Rect,
     })
+}
+
+/// ECMA-376's own documented default `adj` guide value for `roundRect`
+/// (`<a:avLst><a:gd name="adj" fmla="val 16667"/></a:avLst>` in the
+/// preset's own `presetShapeDefinitions.xml` entry) — used whenever a
+/// shape's own `<a:avLst>` omits the guide entirely, the ordinary case
+/// for a corner radius PowerPoint's own UI leaves at its default (real
+/// authored files typically omit `avLst`/`gd` altogether rather than
+/// re-stating the default explicitly).
+const ROUND_RECT_DEFAULT_ADJ: i32 = 16_667;
+
+/// The raw `fmla="val N"` integer of the single `<a:gd name="adj" .../>`
+/// guide inside `text`'s own `<a:avLst>` (`text` is the *whole* captured
+/// `<a:prstGeom>...</a:prstGeom>` span, avLst children included — see
+/// `prst_geom_kind`'s own `prst_geom_bytes` local variable for why the
+/// full span, not just the opening tag, is what this module's
+/// `UnknownBag` entries actually hold).
+/// `None` if there is no `<a:gd name="adj"` substring at all (a shape
+/// resting at the preset's own default — legal, not malformed) or the
+/// `fmla` value found is not `val N` for some parseable integer `N`.
+///
+/// Only the `val N` formula operator (`ST_GeomGuideFormula`'s plain-
+/// literal case) is recognized — ECMA-376's own preset shape definition
+/// for `roundRect` declares its single `adj` guide's *default* this way
+/// (`fmla="val 16667"`), and an authored override is expected to follow
+/// the identical grammar (a plain literal, not a formula deriving `adj`
+/// from some other guide — there is no other guide in this preset's own
+/// tiny `avLst` for it to derive *from*). This ticket's own real-file
+/// check (`Test_Examples/pptx/python-pptx_test_slides.pptx`'s two
+/// `roundRect` shapes) only exercises the empty-`<a:avLst/>`, default-
+/// value path — no real file with an explicit non-default `adj` override
+/// was found to confirm the override grammar against, so that half rests
+/// on ECMA-376's own spec text, not an observed file, an honest weaker
+/// evidence tier than this module's `@prst`-string mappings above (each
+/// of which *was* checked against a real `presetShapeDefinitions.xml`
+/// copy). The other `ST_GeomGuideFormula` operators (`*/ `, `+-`, `pin`,
+/// and the rest) exist to let one guide *derive* from another (e.g.
+/// `xenon_raster::scene::PathKind::Dodecagon`'s own fixed `gdLst` guides,
+/// on the raster-geometry side of this crate boundary) — parsing them
+/// here would be speculative generality with no known real input to
+/// exercise it, the same "no fabricated generality beyond what a real
+/// file needs" discipline [`extract_own_attr`]'s own single-fixed-
+/// attribute scope already follows.
+fn extract_adj_guide_value(text: &str) -> Option<i32> {
+    let gd_start = text.find(r#"<a:gd name="adj""#)?;
+    let tag_end = text[gd_start..].find('>')? + gd_start;
+    let tag_text = &text[gd_start..tag_end];
+    let needle = "fmla=\"val ";
+    let fmla_start = tag_text.find(needle)? + needle.len();
+    let rest = &tag_text[fmla_start..];
+    let value_end = rest.find('"')?;
+    rest[..value_end].trim().parse::<i32>().ok()
 }
 
 /// [`prst_geom_kind`], defaulted to [`PathKind::Rect`] when absent or
@@ -431,6 +507,76 @@ mod tests {
         assert_eq!(prst_geom_kind(&collate), Some(PathKind::FlowChartCollate));
     }
 
+    /// Round-4 addition: `roundRect` with no `<a:gd name="adj">` override
+    /// at all -- must resolve to ECMA-376's own documented default
+    /// (16667, ~1/6), not zero or some other fallback.
+    #[test]
+    fn prst_geom_kind_reads_round_rect_with_no_avlst_override_as_the_ecma_default() {
+        let no_avlst = bag_with(br#"<a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&no_avlst),
+            Some(PathKind::RoundRect {
+                radius_pct1000: 16_667
+            })
+        );
+        let no_avlst_element = bag_with(br#"<a:prstGeom prst="roundRect"/>"#);
+        assert_eq!(
+            prst_geom_kind(&no_avlst_element),
+            Some(PathKind::RoundRect {
+                radius_pct1000: 16_667
+            }),
+            "an entirely absent <a:avLst> element (not just an empty one) \
+             must also fall back to the ECMA default"
+        );
+    }
+
+    /// Round-4 addition: `roundRect` with a real, non-default `adj`
+    /// override -- proves the guide value is genuinely *read*, not just
+    /// recognized-and-defaulted the way `triangle`'s own `adj` still is.
+    #[test]
+    fn prst_geom_kind_reads_round_rect_with_an_explicit_adj_override() {
+        let custom = bag_with(
+            br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&custom),
+            Some(PathKind::RoundRect {
+                radius_pct1000: 25_000
+            })
+        );
+        // A second, distinct value -- proves this isn't just always
+        // returning the first test's own literal.
+        let near_max = bag_with(
+            br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 50000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&near_max),
+            Some(PathKind::RoundRect {
+                radius_pct1000: 50_000
+            })
+        );
+    }
+
+    #[test]
+    fn extract_adj_guide_value_reads_the_raw_fmla_integer_or_none() {
+        assert_eq!(
+            extract_adj_guide_value(
+                r#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 12345"/></a:avLst></a:prstGeom>"#
+            ),
+            Some(12_345)
+        );
+        assert_eq!(
+            extract_adj_guide_value(r#"<a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>"#),
+            None,
+            "no <a:gd name=\"adj\"> element at all"
+        );
+        assert_eq!(
+            extract_adj_guide_value(r#"<a:prstGeom prst="triangle"/>"#),
+            None,
+            "no <a:avLst> element at all"
+        );
+    }
+
     #[test]
     fn prst_geom_kind_none_without_a_prst_geom_element() {
         let bag = bag_with(br#"<a:custGeom><a:avLst/></a:custGeom>"#);
@@ -571,6 +717,50 @@ mod tests {
             "every round-3 shape (five new kinds plus two new aliases) must \
              keep its own document position and its own correct kind -- \
              rect/no-prstGeom shapes excluded"
+        );
+    }
+
+    /// `slide_path_kinds` end to end for `roundRect`: two shapes, two
+    /// distinct `adj` values, each keeping its own -- same overwrite-bar
+    /// as the round-1/round-3 structure tests above, but for a kind that
+    /// (unlike every other one they cover) actually carries a per-shape
+    /// payload.
+    #[test]
+    fn slide_path_kinds_carries_each_round_rect_shapes_own_adj_value() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("c#1", Some(br#"<a:prstGeom prst="roundRect"/>"#)),
+                shape_node(
+                    "c#2",
+                    Some(
+                        br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 8000"/></a:avLst></a:prstGeom>"#,
+                    ),
+                ),
+                shape_node("c#3", Some(br#"<a:prstGeom prst="rect"/>"#)),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let kinds = slide_path_kinds(&tree);
+        assert_eq!(
+            kinds,
+            vec![
+                (
+                    ObjectId::from_key("c#1"),
+                    PathKind::RoundRect {
+                        radius_pct1000: 16_667
+                    }
+                ),
+                (
+                    ObjectId::from_key("c#2"),
+                    PathKind::RoundRect {
+                        radius_pct1000: 8_000
+                    }
+                ),
+            ],
+            "each roundRect shape must keep its own distinct adj value \
+             (default vs explicit), and the plain rect shape stays excluded"
         );
     }
 

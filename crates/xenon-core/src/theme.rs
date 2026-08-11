@@ -5427,6 +5427,7 @@ mod tests {
             ph: None,
             image_rel: None,
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -5644,6 +5645,7 @@ mod tests {
             ph: None,
             image_rel: None,
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -6049,7 +6051,7 @@ mod tests {
     // ---- resolve_slide_fills_with_chain: placeholder fill inheritance --
 
     use xenon_model::object_id::ObjectId;
-    use xenon_model::tree::{ChildRef, GroupShape, PhRef, Picture, Shape, SpPr};
+    use xenon_model::tree::{ChildRef, GroupShape, PhRef, Picture, Shape, SpPr, SrcRect};
 
     fn cr() -> ChildRef {
         ChildRef {
@@ -6106,6 +6108,7 @@ mod tests {
             }),
             image_rel: None,
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],

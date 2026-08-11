@@ -793,10 +793,10 @@ fn paint_scene(
                 // The straight-edge polygon inscribed in `quad`'s true
                 // parallelogram (RN-REQ-16 extended to these presets the
                 // same way it already covers `Ellipse`) — `polygon_points`
-                // is `None` only for `Rect`/`Ellipse`, both handled by
-                // their own arms above, so this is always `Some` here; an
-                // empty slice degrades to painting nothing rather than
-                // panicking.
+                // is `None` only for `Rect`/`Ellipse`/`RoundRect`, none of
+                // which ever reach this arm (each has its own arm above/
+                // below), so this is always `Some` here; an empty slice
+                // degrades to painting nothing rather than panicking.
                 let points = kind.polygon_points().unwrap_or(&[]);
                 if let Some(image) = &image {
                     // Full rectangular quad, not clipped to the polygon —
@@ -810,6 +810,41 @@ fn paint_scene(
                 }
                 if let Some(stroke) = stroke {
                     backend.stroke_quad_polygon(&quad, points, stroke, width_px, style);
+                }
+            }
+            PathKind::RoundRect { radius_pct1000 } => {
+                // The rounded rectangle inscribed in `quad`'s true
+                // parallelogram (RN-REQ-16 extended to this preset, same
+                // as `Ellipse` above — see `crate::backend::
+                // quad_round_rect_path`'s own doc comment for the full
+                // rotation-correctness argument). `radius_pct1000` is the
+                // shape's own resolved `adj` guide, ECMA's raw
+                // `0..=100000` Pct1000 units (`xenon_core::shape_kind::
+                // prst_geom_kind`'s own extraction) — converted to a
+                // plain `adj/100000` fraction here, the one place in this
+                // codebase OOXML Pct1000 units get resolved into a bare
+                // float for a geometry parameter (mirrors `crate::
+                // backend`'s own `let pct = |v: i32| v as f32 /
+                // 100_000.0;` gradient-stop conversion), before crossing
+                // into `RasterBackend`, which never sees raw OOXML units
+                // for any other kind either (`local_points` above is
+                // already resolved the same way).
+                #[allow(clippy::cast_precision_loss)]
+                let radius_pct = *radius_pct1000 as f32 / 100_000.0;
+                if let Some(image) = &image {
+                    // Full rectangular quad, not clipped to the rounded
+                    // corners — same documented scope limit as the
+                    // polygon-kind arm above and `fill_quad_image`'s own
+                    // doc comment; only `Ellipse` gets a real image clip
+                    // so far.
+                    backend.fill_quad_image(&quad, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_round_rect_gradient(&quad, radius_pct, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_round_rect(&quad, radius_pct, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_round_rect(&quad, radius_pct, stroke, width_px, style);
                 }
             }
         }

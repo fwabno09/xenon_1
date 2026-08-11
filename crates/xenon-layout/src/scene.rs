@@ -484,7 +484,9 @@ fn sp_pr_xfrm(sp_pr: &Option<SpPr>) -> Option<&xenon_model::tree::Xfrm> {
 mod tests {
     use super::*;
     use xenon_model::object_id::ObjectId;
-    use xenon_model::tree::{ChildRef, PhRef, Picture, PointEl, Shape, SizeEl, UnknownBag, Xfrm};
+    use xenon_model::tree::{
+        ChildRef, PhRef, Picture, PointEl, Shape, SizeEl, SrcRect, UnknownBag, Xfrm,
+    };
 
     fn at() -> ChildRef {
         ChildRef {
@@ -598,6 +600,7 @@ mod tests {
             }),
             image_rel: None,
             image_link: None,
+            src_rect: SrcRect::default(),
             sp_pr: sp_xfrm.map(|xfrm| SpPr {
                 xfrm: Some(xfrm),
                 unknown_attrs: vec![],

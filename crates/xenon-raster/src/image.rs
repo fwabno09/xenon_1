@@ -33,7 +33,7 @@
 //! scan-count DoS vector, rather than disabling it (see [`decode_jpeg`]'s
 //! own doc comment for the full account).
 
-use crate::backend::ImagePaint;
+use crate::backend::{ImageCrop, ImagePaint};
 
 /// MEDIA-REQ-4(e)'s own stated default pixel-count budget.
 pub const MAX_DECODED_PIXELS: u64 = 100_000_000;
@@ -90,6 +90,11 @@ pub fn decode_png(png_bytes: &[u8]) -> Option<ImagePaint> {
         width,
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
+        // No `a:srcRect` crop applied here -- this decoder has no crop
+        // input at all yet, the same disclosed "not yet read" scope limit
+        // `ImagePaint::crop`'s own doc comment and `RasterBackend::
+        // fill_quad_image`'s own doc comment both already state.
+        crop: ImageCrop::NONE,
     })
 }
 
@@ -182,6 +187,11 @@ pub fn decode_jpeg(jpeg_bytes: &[u8]) -> Option<ImagePaint> {
         width,
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
+        // No `a:srcRect` crop applied here -- this decoder has no crop
+        // input at all yet, the same disclosed "not yet read" scope limit
+        // `ImagePaint::crop`'s own doc comment and `RasterBackend::
+        // fill_quad_image`'s own doc comment both already state.
+        crop: ImageCrop::NONE,
     })
 }
 

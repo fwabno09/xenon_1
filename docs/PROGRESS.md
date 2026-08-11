@@ -4,6 +4,72 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fourth run**: `prstGeom prst="roundRect"` — the exact gap
+  the hundred-third run's own diagnostic sweep logged against
+  `python-pptx_test_slides.pptx` ("`roundRect` falls back to `rect`")
+  but did not fix that round. This is this engine's *first* curved-
+  corner preset: every prior `PathKind` addition (rounds 1-3) was a
+  straight-edge polygon reusing `polygon_points`/`fill_quad_polygon`;
+  `roundRect` needed a genuinely new raster primitive.
+  `PathKind::RoundRect { radius_pct1000: i32 }` (`xenon_raster::scene`)
+  carries the shape's own resolved `adj` guide —
+  `xenon_core::shape_kind::prst_geom_kind`'s new
+  `extract_adj_guide_value` (ECMA-376 20.1.9.20, default 16667 when
+  `<a:avLst>` supplies no override) — through to three new
+  `RasterBackend` primitives (`fill_quad_round_rect`/
+  `stroke_quad_round_rect`/`fill_quad_round_rect_gradient`,
+  `xenon_raster::backend`) and their shared `quad_round_rect_path`
+  helper. This is the first preset whose own `avLst` value is actually
+  *read* per shape rather than only recognized-and-defaulted (contrast
+  `Triangle`'s own still-unresolved `adj`, round 1).
+  Rotation correctness (RN-REQ-16): **full, not narrowed** — the same
+  affine-mapped-local-path technique `quad_ellipse_path` already
+  established for `Ellipse`, extended with an *anisotropic* per-axis
+  local radius (`rx = r_device / len_x`, `ry = r_device / len_y`) so a
+  non-square shape's corners stay genuinely circular in device space
+  (ECMA's own `radius = adj/100000 * min(w,h)`), not squished into
+  ellipses the way a naive fixed local radius would produce. Six new
+  `backend.rs` unit tests, including a rotated-quad-vs-AABB divergence
+  test (mirroring `fill_quad_ellipse`'s own) and a swapped-wide/tall-
+  orientation test built specifically to catch an anisotropic-radius
+  mishandling bug (both orientations must paint the identical `min(w,h)`
+  radius). `scene.rs`/`shape_kind.rs` gain 8 more tests (per-shape
+  `adj`-value threading, default-vs-explicit `avLst`, `polygon_points`
+  staying `None`).
+  Verified against the real PowerPoint (16.0) COM-exported PNG of this
+  same fixture's own two `roundRect` shapes ("Box 1"/"Box 2"): a corner-
+  focused 20x20px crop (top-left corner, Box 1) shows mean |pixel diff|
+  20.39 -> 5.35 (-74%), ink-mask IoU 0.875 -> 0.972; visually the
+  rendered corner arc now closely matches PowerPoint's own. The whole-
+  slide numbers barely move (5.35 -> 5.30 mean diff over the full
+  960x720 canvas) — this fixture's own larger, separately-tracked gaps
+  (missing table, one image fill, text color/weight, connector
+  arrowheads, all already logged by the hundred-third run's own entry)
+  dominate that metric; none of those were touched here.
+  **Found and fixed along the way, blocking `cargo test --workspace`
+  entirely at this branch's own HEAD, unrelated to `roundRect` itself**:
+  two more "field added, not every call site updated" gaps in the same
+  category the hundred-third run's own entry already disclosed one of
+  (`Picture::src_rect`, `b0d5193`) — `6ee3679`'s own `ImagePaint::crop`
+  field addition left 8 struct-literal sites uninitialized (4 in
+  `xenon-raster/src/{image,placeholder}.rs`'s production code, 4 more in
+  `backend.rs`'s own test module); `b0d5193`'s own `Picture::src_rect`
+  addition left 4 *more* sites than it fixed (`xenon-core::image`/
+  `theme` test helpers, `xenon-layout::scene` test helper). All defaulted
+  to `ImageCrop::NONE`/`SrcRect::default()` — the same disclosed "crop
+  not yet read" scope every one of those fields' own doc comments
+  already states, not a new gap. Separately, this worktree's own git
+  index was found empty/corrupted on start (a `tools/sbom-gen`,
+  `tools/xenon-corpus`, and a handful of other paths were missing from
+  disk entirely) — restored from `HEAD` via scoped `git checkout HEAD --
+  <path>` before any of the above could even build; unrelated to this
+  ticket's own code, not touched further.
+  `round2SameRect`/`round2DiagRect` (this ticket's own stated "if time
+  allows" stretch goal) were **not attempted** — both need a second
+  adjustable radius and per-corner-pair logic beyond this round's
+  single-`adj` `RoundRect`, left for a follow-up. `cargo test
+  --workspace` green throughout (every crate, before and after every
+  change this run made).
 - **Hundred-third run**: same PowerPoint-fidelity thread, a different
   angle — dispatched 5 parallel read-only diagnostic agents (real
   PowerPoint PNG export + Xenon render + per-pixel diff, no code edits)
