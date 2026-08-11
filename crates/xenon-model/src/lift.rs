@@ -2768,6 +2768,22 @@ pub fn lift_part(
     ctx.note_bag(&st_cap);
     let mut shapes = Vec::with_capacity(st_cap.typed.len());
     for ct in &st_cap.typed {
+        // DM-REQ-19: "Breach ⇒ stop lifting that part" is an early-exit
+        // requirement, not just an eventual-discard one. `ctx.breach` can
+        // flip mid-walk (`note_bag` fires from deep inside a single
+        // shape's own build, e.g. an oversized `UnknownBag` on its first
+        // paragraph), and once it has, every remaining top-level shape in
+        // `shapes` is dead work: the whole part is discarded below
+        // regardless of what else gets built. Checking here, before
+        // sinking cost into the next candidate, is what turns that
+        // eventual discard into an actual short-circuit; the outcome for
+        // both a clean part (this check never trips) and a breaching part
+        // (still whole-part-opaque, still exactly one `ResourceLimit`
+        // diagnostic below) is unchanged -- only how much work happens
+        // first.
+        if ctx.breach {
+            break;
+        }
         if let Some(node) = build_shape_node(tree, &mut ctx, child_ref(ct), 1) {
             shapes.push(node);
         }

@@ -18,7 +18,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use xenon_model::diag::Diagnostic;
-use xenon_model::lift::{lift_part, MAX_GROUP_DEPTH, MAX_SHAPES_PER_SLIDE};
+use xenon_model::lift::{
+    lift_part, MAX_BAG_ENTRIES_PER_OBJECT, MAX_GROUP_DEPTH, MAX_SHAPES_PER_SLIDE,
+};
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{
@@ -1838,6 +1840,83 @@ fn bag_ceiling_aborts_part_lift() {
             .iter()
             .any(|d| matches!(d, Diagnostic::ResourceLimit { .. })),
         "resource-limit diagnostic: {diags:?}"
+    );
+}
+
+/// DM-REQ-19's own phrase is "Breach ⇒ **stop** lifting that part" — an
+/// early-exit requirement, not just an eventual-discard one. Unlike
+/// [`bag_ceiling_aborts_part_lift`] above (whose breach comes from 70,000
+/// unclaimed children sitting directly under `p:spTree`, so nothing about
+/// timing is exercised), this crafts the breach into the part's very
+/// FIRST top-level shape and then appends many more legitimate shapes
+/// behind it. Those trailing shapes all share one authored `cNvPr@id`, so
+/// *if the walk ever reaches any of them past the first*, `alloc_id`
+/// leaves a `DuplicateId` diagnostic behind (SPEC-01 B.4) — and
+/// diagnostics accumulate into the caller's `Vec` even for a part whose
+/// lift ultimately fails and gets discarded (`lift_part`'s own doc
+/// comment: "Diagnostics accumulate into `diags` in processing order").
+/// Their *absence* here is therefore a direct, non-timing proof that the
+/// short-circuit fired immediately after shape 0 and never touched any of
+/// the shapes behind it, rather than merely "still discarding correctly"
+/// after paying to build all of them (which `bag_ceiling_aborts_part_lift`
+/// already covers and does not distinguish).
+#[test]
+fn bag_ceiling_breach_on_first_shape_short_circuits_the_rest() {
+    const DUP_ID: u32 = 999;
+    const TRAILING: usize = 2_000;
+
+    // Shape 0: one legitimate shape whose OWN unknown-child bag alone
+    // exceeds the per-object ceiling -- breach fires from inside
+    // `build_sp`'s own `note_bag` call, partway through building this
+    // very first shape, before any shape behind it is ever looked at.
+    let mut breaching_shape = String::from(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"1\" name=\"breach\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+    );
+    for _ in 0..=MAX_BAG_ENTRIES_PER_OBJECT {
+        breaching_shape.push_str("<z/>");
+    }
+    breaching_shape.push_str("</p:sp>");
+
+    // TRAILING more top-level shapes, all sharing one authored id so any
+    // one of them reached past the first leaves a telltale `DuplicateId`
+    // diagnostic.
+    let mut trailing_shapes = String::with_capacity(TRAILING * 80);
+    for i in 0..TRAILING {
+        trailing_shapes.push_str(&format!(
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"{DUP_ID}\" name=\"t{i}\"/><p:cNvSpPr/><p:nvPr/>\
+             </p:nvSpPr></p:sp>"
+        ));
+    }
+
+    let xml = slide_xml(&format!("{breaching_shape}{trailing_shapes}"));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lifted = lift_part(&tree, "/ppt/slides/slideX.xml", &mut diags).expect("no internal error");
+
+    // Outcome is unchanged from the last-shape-breach case: whole part
+    // discarded, bytes stay authoritative, one resource-limit diagnostic.
+    assert!(
+        lifted.is_none(),
+        "part lift still aborts, bytes stay authoritative -- outcome unchanged by the fix"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| matches!(d, Diagnostic::ResourceLimit { .. })),
+        "resource-limit diagnostic still emitted: {diags:?}"
+    );
+
+    // The proof: how much work happened is NOT unchanged. Zero of the
+    // TRAILING shapes should ever have been built.
+    let dup_diags = diags
+        .iter()
+        .filter(|d| matches!(d, Diagnostic::DuplicateId { cnvpr_id, .. } if *cnvpr_id == DUP_ID))
+        .count();
+    assert_eq!(
+        dup_diags, 0,
+        "expected none of the {TRAILING} trailing shapes to be built after the breach fired \
+         on shape 0 (near-immediate short-circuit), but {dup_diags} duplicate-id diagnostics \
+         leaked through -- the walk kept processing shapes past the one that breached: {diags:?}"
     );
 }
 
