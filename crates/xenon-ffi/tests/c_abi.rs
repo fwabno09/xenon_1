@@ -315,6 +315,62 @@ fn c_abi_open_rejects_every_null_and_out_of_range_argument() {
     assert_eq!(handle, 0, "no rejected call may have written a handle out");
 }
 
+/// `xn_open` rejects a `name_len` outside API-REQ-28's 256-byte grammar
+/// ceiling end to end, with a real, non-null `name` pointer backed by
+/// genuinely valid memory (so this is a distinct case from
+/// `c_abi_open_rejects_every_null_and_out_of_range_argument`'s own
+/// `null_name`, whose `name_len: 0` is moot — that case is rejected by
+/// the earlier null-pointer check before `name_len` is ever consulted).
+///
+/// **What this does NOT isolate, stated honestly.** `xn_open`'s own
+/// `MAX_ATTACHMENT_NAME_LEN` check is a documented *pre-dereference safety
+/// guard* — its job is to bound `name_len` before `from_raw_parts` reads
+/// it, preventing an out-of-bounds read on a caller that lies about the
+/// length. `xenon_core::engine::Engine::open` re-validates the same
+/// ceiling *authoritatively* one layer down. For a `name_len` this test
+/// can safely construct (backed by real, fully-readable memory, as it
+/// must be — this is not a fuzzer), both layers reject it with the
+/// identical `E_INVALID_ARG`, so this test cannot distinguish "the FFI
+/// guard fired" from "the FFI guard was skipped but the core's own
+/// redundant check still caught it" — confirmed directly: disabling the
+/// FFI-layer check locally left this exact test still passing. The FFI
+/// guard's real value (stopping an oversized-`name_len` read *before* any
+/// deeper code runs) is a memory-safety property this test cannot safely
+/// exercise without constructing genuine undefined behavior — proving
+/// grammar-ceiling rejection end-to-end is what a safe test can honestly
+/// claim, and is what this test does.
+#[test]
+fn c_abi_open_rejects_name_len_out_of_the_grammar_ceiling() {
+    let bytes = fs::read(corpus_path("minimal.pptx")).expect("read fixture");
+    let opts = CString::new("{}").unwrap();
+    let mut handle: XnHandle = 0;
+
+    // Zero-length name: `name` is a real, non-null (Rust's own dangling-
+    // but-non-null sentinel for an empty slice), but `name_len` is 0.
+    let empty_name: [u8; 0] = [];
+    let zero_len_blob = document_blob(&empty_name, &bytes);
+    assert_eq!(
+        unsafe { xn_open(&zero_len_blob, 1, opts.as_ptr(), &mut handle) },
+        XN_E_INVALID_ARG,
+        "name_len: 0 with a non-null name pointer must still be rejected"
+    );
+    assert_eq!(handle, 0);
+
+    // Over-ceiling name: 300 real, valid, readable bytes -- deliberately
+    // more than MAX_ATTACHMENT_NAME_LEN (256) but not so large that an
+    // absent check would read out of this allocation's own real bounds
+    // (the point is to prove the *ceiling* rejects it, not to prove a
+    // missing check would segfault).
+    let too_long_name = vec![b'a'; 300];
+    let too_long_blob = document_blob(&too_long_name, &bytes);
+    assert_eq!(
+        unsafe { xn_open(&too_long_blob, 1, opts.as_ptr(), &mut handle) },
+        XN_E_INVALID_ARG,
+        "a 300-byte name_len must be rejected by the 256-byte grammar ceiling"
+    );
+    assert_eq!(handle, 0);
+}
+
 /// `xn_model_view`'s own null checks, and the handle check that guards
 /// them: an invented handle must be reported, never dereferenced.
 #[test]

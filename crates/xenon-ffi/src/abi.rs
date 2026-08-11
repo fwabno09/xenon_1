@@ -64,6 +64,14 @@ const XN_OK: i32 = 0;
 /// this crate can enforce from here since the core's copy is private.
 const MAX_ATTACHMENTS: usize = 64;
 
+/// The same *pre-dereference* guard as [`MAX_ATTACHMENTS`], for a single
+/// blob's own `name_len` field: [`xn_open`] must bound it before calling
+/// `from_raw_parts` on it, because forming that slice unbounded is itself
+/// the dangerous act, independent of whatever `xenon_core::engine::
+/// Engine::open`'s own re-validation later decides about the name's
+/// content. API-REQ-28's own 256-byte name ceiling does double duty here.
+const MAX_ATTACHMENT_NAME_LEN: usize = 256;
+
 /// App L C.7:
 /// ```c
 /// typedef struct XnBlob {
@@ -225,15 +233,29 @@ pub unsafe extern "C" fn xn_open(
         if blob.name.is_null() || blob.bytes.is_null() {
             return XnCode::InvalidArg.as_i32();
         }
+        // Same ordering rule as `n_blobs` above: bound each per-blob length
+        // *before* forming a slice over it, rather than trusting the
+        // caller's contract alone once inside the unsafe block.
+        // `MAX_ATTACHMENT_NAME_LEN` does that job for `name_len`; `len` (the
+        // byte payload) has no such grammar ceiling, so it gets the
+        // `isize::MAX` bound `from_raw_parts` itself requires.
+        if blob.name_len == 0 || blob.name_len > MAX_ATTACHMENT_NAME_LEN {
+            return XnCode::InvalidArg.as_i32();
+        }
+        if blob.len > isize::MAX as usize {
+            return XnCode::InvalidArg.as_i32();
+        }
         // SAFETY: `name` is non-null and, by contract, points to
-        // `name_len` readable bytes for the duration of this call.
+        // `name_len` readable bytes for the duration of this call;
+        // `name_len` is bounded above.
         let name_bytes =
             unsafe { core::slice::from_raw_parts(blob.name.cast::<u8>(), blob.name_len) };
         let Ok(name) = core::str::from_utf8(name_bytes) else {
             return XnCode::InvalidArg.as_i32();
         };
         // SAFETY: `bytes` is non-null and, by contract, points to `len`
-        // readable bytes for the duration of this call.
+        // readable bytes for the duration of this call; `len` is bounded
+        // above by `isize::MAX`.
         let bytes = unsafe { core::slice::from_raw_parts(blob.bytes, blob.len) };
         owned.push(Blob { name, bytes });
     }
