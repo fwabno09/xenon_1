@@ -25,6 +25,8 @@ use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_raster::scene::PathKind;
 use xenon_xml::emit::UnknownBag;
 
+use crate::table::{table_in_graphic_frame_bag, RawTable};
+
 /// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:prstGeom` child and
 /// map its `@prst` to a [`PathKind`]. `None` if there is no `a:prstGeom`
 /// at all (a legal, if unusual, state — e.g. a shape relying entirely on
@@ -233,6 +235,103 @@ fn collect_ole_objects(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
                 }
             }
             ShapeNode::Group(g) => collect_ole_objects(&g.children, out),
+            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
+/// Recognized `a:graphicData@uri` for `a:tbl`-bearing table graphic
+/// frames (ECMA-376's own registered graphic-type URI for a DrawingML
+/// table) — the *second* [`GraphicFrame`] "unpaintable" sub-kind (see
+/// [`slide_unpaintable_ids`]'s own doc comment), mirroring
+/// [`OLE_OBJECT_GRAPHIC_DATA_URI`]'s exact precedent one section up. Real
+/// value confirmed against this project's own `Test_Examples/pptx/
+/// python-pptx_test_slides.pptx` slide1 "Table 15" shape's raw XML (see
+/// `crate::table`'s own module doc comment for the full fixture excerpt).
+///
+/// [`GraphicFrame`]: xenon_model::tree::GraphicFrame
+pub const TABLE_GRAPHIC_DATA_URI: &str =
+    "http://schemas.openxmlformats.org/drawingml/2006/table";
+
+/// Every [`ShapeNode::GraphicFrame`] id in `tree` (descending into groups)
+/// whose own `graphic_ref.uri` is exactly [`TABLE_GRAPHIC_DATA_URI`] —
+/// same "strict subset of [`slide_unpaintable_ids`]" relationship, same
+/// group-descending walk, same URI-only classification (never re-parses
+/// `a:tbl` itself to decide membership) as [`slide_ole_object_ids`]. Used
+/// by [`crate::render::resolve_slide_render_inputs`] to keep a table
+/// frame's own resolved geometry in the scene it hands to the raster
+/// backend, the same "carve this sub-kind out of the blanket unpaintable
+/// filter" mechanism [`slide_ole_object_ids`] already established —
+/// **unlike** OLE frames, a table frame carved out this way still never
+/// receives its own fill/stroke/glyph runs (nothing keys off `gf.id`
+/// itself for paint purposes): this list exists purely so the frame's own
+/// bounding box stays inspectable in [`xenon_layout::scene::
+/// ResolvedScene`] for [`slide_tables`]'s own caller to anchor a table's
+/// synthesized per-cell shapes against ([`crate::render`]'s own table
+/// paint code does the actual cell synthesis + painting, keyed by
+/// brand-new per-cell ids, never `gf.id`).
+#[must_use]
+pub fn slide_table_frame_ids(tree: &ShapeTree) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    collect_table_frames(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_table_frames(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) => {
+                if gf
+                    .graphic_ref
+                    .as_ref()
+                    .is_some_and(|r| r.uri == TABLE_GRAPHIC_DATA_URI)
+                {
+                    out.push(gf.id);
+                }
+            }
+            ShapeNode::Group(g) => collect_table_frames(&g.children, out),
+            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
+/// Every real, parseable table on `tree` (descending into groups): the
+/// [`slide_table_frame_ids`] classification, joined against
+/// [`crate::table::table_in_graphic_frame_bag`]'s own scan of each
+/// matching frame's `unknown` bag — a strict *subset* of
+/// [`slide_table_frame_ids`]'s own return value (a table-URI frame whose
+/// `a:tbl` itself fails to parse, e.g. a `tblGrid` with zero `gridCol`
+/// entries, is classified but contributes nothing here — see
+/// [`crate::table::table_in_graphic_frame_bag`]'s own doc comment for
+/// exactly when that happens). This is the one function [`crate::render`]
+/// actually needs real table *content* from, not just an id list —
+/// [`slide_table_frame_ids`] stays a separate, narrower function anyway
+/// (mirroring [`slide_ole_object_ids`]'s own id-only shape) since the
+/// render path's unpaintable-filter carve-out only ever needs ids, and
+/// keeping the two walks separate means a future caller that only needs
+/// classification never pays for content extraction it does not want.
+#[must_use]
+pub fn slide_tables(tree: &ShapeTree) -> Vec<(ObjectId, RawTable)> {
+    let mut out = Vec::new();
+    collect_tables(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_tables(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, RawTable)>) {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) => {
+                let is_table = gf
+                    .graphic_ref
+                    .as_ref()
+                    .is_some_and(|r| r.uri == TABLE_GRAPHIC_DATA_URI);
+                if is_table {
+                    if let Some(table) = table_in_graphic_frame_bag(&gf.unknown) {
+                        out.push((gf.id, table));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_tables(&g.children, out),
             ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
         }
     }
@@ -703,6 +802,207 @@ mod tests {
             assert!(
                 unpaintable_ids.contains(id),
                 "{id:?} is classified OLE but missing from slide_unpaintable_ids"
+            );
+        }
+    }
+
+    // -------------------------------------------------- table graphic frames
+
+    fn graphic_frame_node_with_bag(id_key: &str, uri: &str, unknown: UnknownBag) -> ShapeNode {
+        ShapeNode::GraphicFrame(xenon_model::tree::GraphicFrame {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            xfrm: None,
+            graphic_ref: Some(xenon_model::tree::GraphicRef {
+                uri: uri.to_string(),
+            }),
+            unknown_attrs: vec![],
+            unknown,
+            at: at(),
+        })
+    }
+
+    /// A minimal but fully parseable one-cell table, bagged the same way
+    /// `xenon_model::lift::build_graphic_frame` bags a real `a:graphic`
+    /// child (one whole-element `UnknownChild` entry).
+    fn table_graphic_bag() -> UnknownBag {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let mut bag = UnknownBag::new();
+        bag.push(Anchor::AtStart, xml.to_vec());
+        bag
+    }
+
+    /// A table-URI frame whose own `a:tbl` fails to parse (zero
+    /// `a:gridCol` entries -- `table_in_graphic_frame_bag`'s own
+    /// documented `None` case) -- classified by
+    /// [`slide_table_frame_ids`], but must contribute nothing to
+    /// [`slide_tables`].
+    fn unparseable_table_graphic_bag() -> UnknownBag {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid/></a:tbl></a:graphicData></a:graphic>"#;
+        let mut bag = UnknownBag::new();
+        bag.push(Anchor::AtStart, xml.to_vec());
+        bag
+    }
+
+    /// STRUCTURE, not just presence -- same bar as
+    /// `slide_ole_object_ids_recognizes_only_the_ole_graphic_data_uri_including_nested_in_groups`:
+    /// one real table, one chart, one absent `graphic_ref`, one table
+    /// nested inside a group, one near-miss URI (same string plus a
+    /// trailing character), interleaved with an ordinary shape. Only the
+    /// two genuinely-table-URI ids may come back, group descent included.
+    #[test]
+    fn slide_table_frame_ids_recognizes_only_the_table_graphic_data_uri_including_nested_in_groups()
+    {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("a#1", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                graphic_frame_node_with_bag("a#2", TABLE_GRAPHIC_DATA_URI, table_graphic_bag()),
+                graphic_frame_node_with_uri(
+                    "a#3",
+                    Some("http://schemas.openxmlformats.org/drawingml/2006/chart"),
+                ),
+                graphic_frame_node_with_uri("a#4", None),
+                group_node(
+                    "a#5",
+                    vec![graphic_frame_node_with_bag(
+                        "a#6",
+                        TABLE_GRAPHIC_DATA_URI,
+                        table_graphic_bag(),
+                    )],
+                ),
+                graphic_frame_node_with_uri("a#7", Some(&format!("{TABLE_GRAPHIC_DATA_URI}x"))),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let mut ids = slide_table_frame_ids(&tree);
+        ids.sort();
+        let mut expected = vec![ObjectId::from_key("a#2"), ObjectId::from_key("a#6")];
+        expected.sort();
+        assert_eq!(
+            ids, expected,
+            "only the two exact-URI table graphic frames (one top-level, one \
+             nested in a group) may be classified as tables -- the chart URI, \
+             the absent graphic_ref, and the near-miss URI must all be \
+             excluded"
+        );
+    }
+
+    /// Every id [`slide_table_frame_ids`] returns must also appear in
+    /// [`slide_unpaintable_ids`]'s own return value -- same subset
+    /// property [`slide_ole_object_ids_is_always_a_subset_of_slide_unpaintable_ids`]
+    /// already proves for the OLE sub-kind.
+    #[test]
+    fn slide_table_frame_ids_is_always_a_subset_of_slide_unpaintable_ids() {
+        let tree = ShapeTree {
+            shapes: vec![
+                graphic_frame_node_with_bag("a#1", TABLE_GRAPHIC_DATA_URI, table_graphic_bag()),
+                graphic_frame_node_with_uri(
+                    "a#2",
+                    Some("http://schemas.openxmlformats.org/drawingml/2006/chart"),
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let table_ids = slide_table_frame_ids(&tree);
+        let unpaintable_ids = slide_unpaintable_ids(&tree);
+        assert!(
+            !table_ids.is_empty(),
+            "sanity: this fixture has a real table frame"
+        );
+        for id in &table_ids {
+            assert!(
+                unpaintable_ids.contains(id),
+                "{id:?} is classified table but missing from slide_unpaintable_ids"
+            );
+        }
+    }
+
+    /// [`slide_tables`] joins the URI classification against real content
+    /// extraction: a genuinely parseable table (top-level and nested in a
+    /// group) contributes its real `RawTable`; a table-URI frame whose
+    /// own `a:tbl` fails to parse and a chart-URI frame both contribute
+    /// nothing, even though the former is still `slide_table_frame_ids`-
+    /// classified.
+    #[test]
+    fn slide_tables_extracts_real_content_and_skips_unparseable_or_non_table_frames() {
+        let tree = ShapeTree {
+            shapes: vec![
+                graphic_frame_node_with_bag("a#1", TABLE_GRAPHIC_DATA_URI, table_graphic_bag()),
+                graphic_frame_node_with_bag(
+                    "a#2",
+                    TABLE_GRAPHIC_DATA_URI,
+                    unparseable_table_graphic_bag(),
+                ),
+                graphic_frame_node_with_uri(
+                    "a#3",
+                    Some("http://schemas.openxmlformats.org/drawingml/2006/chart"),
+                ),
+                group_node(
+                    "a#4",
+                    vec![graphic_frame_node_with_bag(
+                        "a#5",
+                        TABLE_GRAPHIC_DATA_URI,
+                        table_graphic_bag(),
+                    )],
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let mut tables = slide_tables(&tree);
+        tables.sort_by_key(|(id, _)| *id);
+        let ids: Vec<ObjectId> = tables.iter().map(|(id, _)| *id).collect();
+        let mut expected = vec![ObjectId::from_key("a#1"), ObjectId::from_key("a#5")];
+        expected.sort();
+        assert_eq!(
+            ids, expected,
+            "only the two genuinely-parseable table frames (one top-level, \
+             one nested in a group) may contribute -- the unparseable table \
+             and the chart frame must both be excluded"
+        );
+        for (_, table) in &tables {
+            assert_eq!(table.col_widths_emu, vec![100]);
+            assert_eq!(table.rows[0].cells[0].paragraphs[0][0].text, "Hi");
+        }
+    }
+
+    /// Every id [`slide_tables`] returns must also appear in
+    /// [`slide_table_frame_ids`]'s own return value -- the subset
+    /// relationship both functions' own doc comments claim.
+    #[test]
+    fn slide_tables_ids_are_a_subset_of_slide_table_frame_ids() {
+        let tree = ShapeTree {
+            shapes: vec![
+                graphic_frame_node_with_bag("a#1", TABLE_GRAPHIC_DATA_URI, table_graphic_bag()),
+                graphic_frame_node_with_bag(
+                    "a#2",
+                    TABLE_GRAPHIC_DATA_URI,
+                    unparseable_table_graphic_bag(),
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let table_ids: Vec<ObjectId> = slide_tables(&tree).into_iter().map(|(id, _)| id).collect();
+        let frame_ids = slide_table_frame_ids(&tree);
+        assert!(!table_ids.is_empty(), "sanity: one real table here");
+        assert!(
+            frame_ids.len() > table_ids.len(),
+            "sanity: the unparseable table frame must still classify as a \
+             table frame even though it contributes no slide_tables entry"
+        );
+        for id in &table_ids {
+            assert!(
+                frame_ids.contains(id),
+                "{id:?} is in slide_tables but missing from slide_table_frame_ids"
             );
         }
     }

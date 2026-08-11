@@ -6,11 +6,12 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
+use xenon_layout::affine::Affine2Fx;
 use xenon_layout::fill::{
     greedy_fill_lines, justify_deltas, measure_segmentation, visual_line_token_runs,
 };
 use xenon_layout::math::round_emu;
-use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene};
+use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene, ResolvedShape};
 use xenon_layout::segment::segment_text;
 use xenon_layout::shape::Shaper as _;
 use xenon_model::lift::lift_part;
@@ -33,12 +34,16 @@ use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 use crate::fonts::{family_for_typeface, resolve_face, FontFamily, CARLITO_REGULAR};
 use crate::image::{resolve_slide_background_image, resolve_slide_images};
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
-use crate::shape_kind::{slide_ole_object_ids, slide_path_kinds, slide_unpaintable_ids};
+use crate::shape_kind::{
+    slide_ole_object_ids, slide_path_kinds, slide_tables, slide_unpaintable_ids,
+};
+use crate::table::RawTable;
 use crate::text::{
     resolve_slide_paragraph_aligns, resolve_slide_paragraph_bullets, resolve_slide_paragraph_spacing,
     resolve_slide_run_styles, resolve_slide_text_insets, resolve_slide_text_runs_with_chain,
-    spacing_to_emu, ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing,
-    ResolvedRunStyle, ResolvedTextRun, TextInsets,
+    shape_line_top_offset_emu, spacing_to_emu, ResolvedParagraphAlign, ResolvedParagraphBullet,
+    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
+    DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
@@ -600,6 +605,25 @@ pub struct SlideSceneWithFills {
     /// "solid fill first, then this image on top, only if present" — see
     /// that function's own doc comment.
     pub background_image: Option<Vec<u8>>,
+    /// Every real, parseable `a:tbl` table on this slide
+    /// ([`crate::shape_kind::slide_tables`], `(graphic-frame id,
+    /// RawTable)` pairs) — [`resolve_slide_render_inputs`] is what
+    /// actually turns each one into paint parameters: brand-new
+    /// synthetic per-cell [`ResolvedShape`]s (positioned by summing
+    /// preceding column widths/row heights, offset by this frame's own
+    /// resolved [`ResolvedShape::device_aabb`] top-left corner — see that
+    /// function's own doc comment), a plain black hairline stroke per
+    /// cell (no fill, no `a:tableStyleId` banding), and one
+    /// [`GlyphRunPaint`] per cell run (plain black text, top-left,
+    /// `crate::table::RawTable`'s own doc comment has the complete scope
+    /// statement — no merged cells, no vertical alignment, no cell-level
+    /// styling beyond a directly-authored `a:rPr@sz`). A table whose
+    /// frame never resolves a `p:xfrm` (so it never appears in
+    /// [`Self::scene`] at all) contributes nothing — same "framed but
+    /// unresolvable, skipped rather than fabricated" posture
+    /// [`xenon_layout::scene::LayoutNote::MissingTransform`] already has
+    /// for every other shape kind.
+    pub tables: Vec<(ObjectId, RawTable)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -793,6 +817,7 @@ pub fn resolve_slide_scene_with_theme(
 
     let unpaintable = slide_unpaintable_ids(&lifted.tree);
     let ole_objects = slide_ole_object_ids(&lifted.tree);
+    let tables = slide_tables(&lifted.tree);
 
     // Reuses the same already-computed total-with-defaults `clr_map`/
     // `scheme` as `background` above -- an empty ClrMap/ColorScheme
@@ -835,6 +860,7 @@ pub fn resolve_slide_scene_with_theme(
         paragraph_spacing,
         paragraph_bullets,
         background_image,
+        tables,
     })
 }
 
@@ -1013,6 +1039,7 @@ fn resolve_slide_render_inputs(
         paragraph_spacing,
         paragraph_bullets,
         background_image,
+        tables,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -1030,21 +1057,33 @@ fn resolve_slide_render_inputs(
     // own `ole_placeholders` parameter (passed separately below) instead
     // of its default per-shape fill/stroke/glyph-run logic, which
     // `xenon_raster::render::paint_scene`'s own doc comment confirms never
-    // runs for an id in that list.
+    // runs for an id in that list. **`tables`' own frame ids are the
+    // second deliberate exception (this round)**: same subset-of-
+    // `unpaintable` relationship (`crate::shape_kind::
+    // slide_table_frame_ids`'s own doc comment), kept in `scene` purely so
+    // each frame's own resolved bounding box stays available for
+    // `table_cell_paint_additions` below to anchor that table's synthetic
+    // per-cell shapes against -- unlike `ole_objects`, a table frame's own
+    // id never itself gains a fill/stroke/glyph-run entry (nothing keys
+    // off `gf.id` for paint purposes), so keeping it in `scene` is a
+    // structural no-op for the raster backend's own per-shape paint loop
+    // (no `fills`/`strokes`/`glyph_runs` entry ever matches it either).
     if !unpaintable.is_empty() {
-        scene
-            .shapes
-            .retain(|s| !unpaintable.contains(&s.id) || ole_objects.contains(&s.id));
+        scene.shapes.retain(|s| {
+            !unpaintable.contains(&s.id)
+                || ole_objects.contains(&s.id)
+                || tables.iter().any(|(id, _)| *id == s.id)
+        });
     }
     let fills: Vec<(ObjectId, Rgba8)> = fills
         .into_iter()
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
-    let strokes: Vec<(ObjectId, Rgba8)> = strokes
+    let mut strokes: Vec<(ObjectId, Rgba8)> = strokes
         .into_iter()
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
-    let glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
+    let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
         build_glyph_runs(
             text_runs,
             &run_styles,
@@ -1054,6 +1093,16 @@ fn resolve_slide_render_inputs(
             &paragraph_bullets,
             &scene,
         );
+    // Table cells: brand-new synthetic shapes/strokes/glyph runs, appended
+    // (never replacing anything already resolved above) -- see
+    // `table_cell_paint_additions`'s own doc comment for the exact v1
+    // scope (grid + plain hairline border + plain black top-left text,
+    // no banding/merge/per-cell fill/vertical alignment).
+    let (cell_shapes, cell_strokes, cell_glyph_runs) =
+        table_cell_paint_additions(&tables, &scene);
+    scene.shapes.extend(cell_shapes);
+    strokes.extend(cell_strokes);
+    glyph_runs.extend(cell_glyph_runs);
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -1068,6 +1117,163 @@ fn resolve_slide_render_inputs(
         ole_objects,
         background_image,
     })
+}
+
+/// Turn every real, parseable table on this slide ([`SlideSceneWithFills::
+/// tables`]) into paint parameters the *existing* raster pipeline already
+/// understands, with **zero new `xenon_raster` API surface**: brand-new
+/// synthetic per-cell [`ResolvedShape`]s, a plain stroke color per cell,
+/// and one [`GlyphRunPaint`] per cell run, all keyed by brand-new
+/// synthetic ids that never collide with any real shape/paragraph/run id
+/// ([`ObjectId::child_key`] off the table's own graphic-frame id — the
+/// same parent-relative id scheme SPEC-01 §5.1 already uses for
+/// paragraphs/runs, applied here to `:tr{row}:tc{col}`). The caller
+/// (`resolve_slide_render_inputs`) simply `Vec::extend`s these into the
+/// same `scene.shapes`/`strokes`/`glyph_runs` vectors every ordinary
+/// shape already populates — `xenon_raster::render::paint_scene`'s own
+/// per-shape fill/stroke/glyph-run loop then paints a cell exactly like
+/// it would paint any other borderless, black-stroked, black-text
+/// rectangle. Nothing about the raster crate needed to learn "table" as a
+/// concept at all.
+///
+/// **Geometry** (task scope item 1): a cell's box is the frame's own
+/// resolved top-left corner ([`ResolvedShape::device_aabb`] of the
+/// `scene.shapes` entry matching the table's own graphic-frame id —
+/// `resolve_slide_render_inputs`'s own retain-filter keeps that entry in
+/// `scene` for exactly this lookup, see its own inline comment) plus the
+/// running sum of preceding `col_widths_emu`/row `height_emu` values, in
+/// authored EMU, never reconciled against the frame's own `ext` and never
+/// recomputed from content — deliberately axis-aligned (no rotation
+/// composition), matching the task's own "offset by the p:graphicFrame's
+/// own p:xfrm (its resolved rect)" instruction. A row whose own cell
+/// count differs from `col_widths_emu.len()` (malformed/unusual decks)
+/// contributes only `min(columns, cells)` cells, never panics. A table
+/// whose frame never resolved a `p:xfrm` at all (absent from `scene`)
+/// contributes nothing.
+///
+/// **Border** (task scope item 2): a plain black stroke, **no `widths`/
+/// `styles` entry at all** — every cell id is deliberately left absent
+/// from both vectors so `xenon_raster::render::paint_scene`'s own
+/// existing default-hairline-width (`EMU_PER_PX_AT_SCALE_1`, "1px at
+/// scale 1.0") and default `StrokeStyle` apply completely unchanged, the
+/// exact "1px hairline, matching this engine's own existing default-
+/// stroke conventions" the task asks for. No `a:tableStyleId`/banding —
+/// every cell gets the identical plain black border regardless of
+/// `firstRow`/`bandRow`; wiring the real `tblStyleLst` part (a separate
+/// part lookup, SPEC-17-shaped work of its own) is a disclosed follow-up.
+///
+/// **Text** (task scope item 3): plain black, top-left, one line per
+/// paragraph (never wrapped — no cell is measured against its own column
+/// width), shaped against [`CARLITO_REGULAR`] via the same [`reshape_glyphs`]
+/// helper [`text_run_to_glyph_run`] itself uses. `sz_centipt` is the
+/// run's own directly-authored `a:rPr@sz` when present, else
+/// [`DEFAULT_SZ_CENTIPT`] — no chain resolution (`p:lstStyle`/theme/
+/// placeholder), matching [`crate::table::RawTableRun::sz_centipt`]'s own
+/// documented scope. `line_start_offset_emu`/`line_top_offset_emu` reuse
+/// [`DEFAULT_INSET_L_EMU`]/[`TextInsets::default`]'s own ECMA left/top
+/// inset constants as a **fixed cell margin** (`a:tcPr@marL/marT`'s own
+/// ECMA defaults are numerically identical to `a:bodyPr@lIns/tIns`'s —
+/// same 91440/45720 EMU — so reusing the already-defined constants is
+/// exact, not merely convenient) rather than the zero-margin "flush
+/// against the border" a bare `0` would give; no `a:tcPr` margin
+/// override is ever read (out of scope, undocumented per-cell styling).
+/// Each cell's own paragraphs stack via `line_index` (0-based within the
+/// cell), the identical mechanism [`build_glyph_runs`]'s own per-shape
+/// running counter already uses one level up.
+///
+/// **Explicitly not done here** (task scope items 4 + the module's own
+/// stated limits): no merged cells (`crate::table::RawTable` never
+/// represents a span at all), no per-cell fill (no `fills`/`gradients`
+/// entry for any cell id), no vertical alignment (baseline is always
+/// computed from the cell's own top edge, never centered/bottom-anchored
+/// against the row height).
+fn table_cell_paint_additions(
+    tables: &[(ObjectId, RawTable)],
+    scene: &ResolvedScene,
+) -> (
+    Vec<ResolvedShape>,
+    Vec<(ObjectId, Rgba8)>,
+    Vec<(ObjectId, GlyphRunPaint)>,
+) {
+    let mut shapes = Vec::new();
+    let mut strokes = Vec::new();
+    let mut glyph_runs = Vec::new();
+
+    for (frame_id, table) in tables {
+        let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
+            continue; // frame never resolved a p:xfrm -- nothing to anchor cells to
+        };
+        let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
+
+        let mut col_x = Vec::with_capacity(table.col_widths_emu.len() + 1);
+        col_x.push(origin_x);
+        for w in &table.col_widths_emu {
+            let prev = *col_x.last().unwrap_or(&origin_x);
+            col_x.push(prev.saturating_add(*w));
+        }
+
+        let mut row_y = Vec::with_capacity(table.rows.len() + 1);
+        row_y.push(origin_y);
+        for row in &table.rows {
+            let prev = *row_y.last().unwrap_or(&origin_y);
+            row_y.push(prev.saturating_add(row.height_emu));
+        }
+
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            let col_count = table.col_widths_emu.len().min(row.cells.len());
+            for (col_idx, cell) in row.cells.iter().take(col_count).enumerate() {
+                let x0 = col_x[col_idx];
+                let x1 = col_x[col_idx + 1];
+                let y0 = row_y[row_idx];
+                let y1 = row_y[row_idx + 1];
+                let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
+
+                shapes.push(ResolvedShape {
+                    id: cell_id,
+                    transform: Affine2Fx::IDENTITY,
+                    local_off: (x0, y0),
+                    local_ext: (x1 - x0, y1 - y0),
+                    rot_60kdeg: 0,
+                    flip_h: false,
+                    flip_v: false,
+                });
+                strokes.push((cell_id, Rgba8::BLACK));
+
+                for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
+                    let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
+                    for run in paragraph {
+                        let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+                        let glyphs = reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR)
+                            .unwrap_or_default();
+                        let line_top_offset_emu = shape_line_top_offset_emu(
+                            TextInsets::default(),
+                            sz_centipt,
+                            Some(CARLITO_REGULAR),
+                        );
+                        glyph_runs.push((
+                            cell_id,
+                            GlyphRunPaint {
+                                line_index,
+                                sz_centipt,
+                                color: Rgba8::BLACK,
+                                bold: false,
+                                italic: false,
+                                font_bytes: None,
+                                underline: xenon_raster::backend::TextDecoration::None,
+                                strike: xenon_raster::backend::TextDecoration::None,
+                                baseline_shift_pct1000: 0,
+                                line_start_offset_emu: DEFAULT_INSET_L_EMU,
+                                line_top_offset_emu,
+                                glyphs,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    (shapes, strokes, glyph_runs)
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color
