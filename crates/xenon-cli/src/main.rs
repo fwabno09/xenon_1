@@ -52,13 +52,11 @@
 //!   "Streaming commands" paragraph, is `--json`-gated and so is out of
 //!   scope along with the rest of that surface -- this module's `--all`
 //!   is human-output-only).
-//! - **No `verify`/`inspect`/`edit`/`serialize`/`timeline`/`schema`
-//!   commands** -- only `render`, `open`, and `version` (CLI-REQ-6) exist;
-//!   the engine itself has no verify/model-view/IR/changeset surface for
-//!   those commands to wrap yet (SPEC-07's real public API -- handles,
-//!   transactions, the frozen error catalog -- is still a future ticket,
-//!   same posture `xenon-core::render`'s own module doc has stated since
-//!   the first rendering slice).
+//! - **No `verify`/`edit`/`timeline`/`schema` commands.** (This bullet
+//!   named `inspect` and `serialize` too until those landed -- see their
+//!   own paragraphs below; `thumbnails` landed alongside `serialize`.)
+//!   The dispatcher in `main` below is the authoritative list of what
+//!   exists.
 //!
 //! **`xenon open FILE [--json]` landed this run** (SPEC-11's own command
 //! reference: `xenon open <file>` -- "validates; summary line or JSON
@@ -136,6 +134,83 @@
 //! `serde_json` dependency: ARCH-REQ-9/18 intake, same posture `open`'s own
 //! JSON already established).
 //!
+//! **`xenon thumbnails FILE [--slide N] [--px PX] -o OUT.png` landed this
+//! run** (SPEC-11's own command-reference row: `xenon thumbnails <file>`
+//! / `--px <n>` (default 256) / `--out <dir>`). It is the first command in
+//! this file to drive [`xenon_core::engine::Engine`] itself rather than one
+//! of `xenon-core`'s pre-composed `Cli*`-error helper functions, because
+//! `Engine::thumbnail_png` is where SPEC-05 RN-REQ-8/9-12's thumbnail rule
+//! actually lives.
+//!
+//! **This command deliberately re-derives none of that rule.** RN-REQ-8's
+//! "scale chosen so the longest edge equals `max_edge_px` (default 256), no
+//! upscaling, never post-downsampled" is implemented once, inside
+//! `xenon_core::engine`'s own `thumbnail_scale_fx`/`parse_thumbnail_max_edge`
+//! (read `Engine::thumbnail_png`'s doc comment for the arithmetic and the
+//! three guards). This file therefore does exactly two things with `--px`:
+//! it parses the value as an `i64`, and it spells it into the engine's
+//! `opts_json` as `{"max_edge":N}`. In particular **`--px`'s own default
+//! is not written down here**: when the flag is absent the CLI passes the
+//! empty options object `{}` and the engine applies its own
+//! `DEFAULT_THUMBNAIL_MAX_EDGE_PX`, so the CLI can never drift from the
+//! engine's default (a second `256` literal in this file is precisely the
+//! drift CLI-INV-1 forbids). Likewise RN-REQ-8's "`max_edge` <= 0 is
+//! `E_INVALID_ARG`" is *not* checked here: `--px 0` is passed through and
+//! the engine's own typed refusal is what reaches the user's stderr.
+//!
+//! Narrower than SPEC-11's `thumbnails` row in two documented ways: `-o`
+//! names a single output **file** (one slide's PNG), not the row's `--out
+//! <dir>` whole-deck directory, and there is no "+ metadata" sidecar --
+//! the row names one but no schema for it is published anywhere in this
+//! workspace (CLI-REQ-10 forbids inventing a CLI-private JSON shape, the
+//! same reason `render`'s own `frames.json` is still absent). `--json` is
+//! not accepted by this command at all for the same reason.
+//!
+//! **`xenon serialize FILE [-o OUT.pptx] [--check] [--json]` landed this
+//! run** (SPEC-11's own row: `--out <file>` / `--check` "round-trip + loss
+//! report, write nothing"; "LossReport JSON in `--json`; exit 1 if
+//! unexplained > 0"). It wraps [`xenon_core::engine::Engine::serialize`],
+//! which returns `(bytes, loss_summary_json)`, and emits **both**: the
+//! bytes to `-o` (unless `--check`), the loss summary to stdout.
+//!
+//! **The honesty this command is required to carry.** `Engine::serialize`
+//! is a zero-edit *verbatim* round trip, and its loss summary is a fixed
+//! constant labelled `"detector":"not-run","mode":"unedited-verbatim"` --
+//! no detector executes, so the empty `explained`/`unexplained` arrays are
+//! a structural consequence of copying every ZIP member through unchanged,
+//! not a verified-clean finding (read that method's own doc comment, and
+//! the `UNEDITED_LOSS_SUMMARY` constant's, for the full statement). A CLI
+//! that printed that payload and exited 0 with no further comment would be
+//! laundering "we made no edits" into "we verified no loss". So:
+//!
+//! - The engine's summary is printed **verbatim**, `"detector":"not-run"`
+//!   field included and never stripped (CLI-REQ-3's "engine JSON verbatim
+//!   on stdout"). That field is the machine-readable half of the caveat:
+//!   a script that wants to know whether anything was actually detected
+//!   tests `.detector == "run"`, not `.unexplained | length == 0`.
+//! - [`SERIALIZE_LOSS_CAVEAT`] goes to **stderr on every successful run**,
+//!   in `--json` mode too (stderr is where CLI-REQ-8 puts human text, so
+//!   this costs stdout's one-JSON-document rule nothing). It says in
+//!   words that the report is not a verified-clean result, and names the
+//!   two specific false conclusions available to a reader who ignores it.
+//! - SPEC-11's `exit 1 if unexplained > 0` gate is **not implemented**,
+//!   and this is a deliberate refusal rather than an oversight: the
+//!   predicate is evaluated against a compile-time constant whose
+//!   `unexplained` array is `[]` by construction, so a gate on it would be
+//!   theater that reports "clean" without ever having looked. It lands
+//!   for real when a real detector does.
+//!
+//! What the command *can* honestly report it does report: whether the
+//! round trip reproduced the input file byte for byte. That is this
+//! crate's own `Vec<u8>` comparison of two byte strings it is already
+//! holding -- a real, computed observation, explicitly labelled as not
+//! being a loss-detector result. It deliberately does **not** drive the
+//! exit code: `reserialize_unedited`'s byte identity is documented (in
+//! `xenon-opc`'s own `roundtrip_write.rs`) as a property of how the
+//! `corpus/00_smoke` fixtures were built, so a differing byte stream on
+//! some other deck is not by itself evidence of loss, and gating on it
+//! would trade this command's false-clean risk for a false-alarm one.
+//!
 //! **SPEC-19 OBS-REQ-3/4 structured logging (new)**: `main` installs a
 //! `xenon_core::obs` JSON-line subscriber for the process (stderr) iff
 //! `XENON_LOG` names a recognized level (CLI-REQ-9's one env var; see
@@ -177,6 +252,8 @@ use xenon_core::bundle::{
     build_render_debug_bundle, build_verify_debug_bundle, reproduce_debug_bundle,
     RenderBundleOptions, ReproOutcome, ReproResult, VerifyReproOutcome,
 };
+use xenon_core::engine::{Blob, Engine};
+use xenon_core::error::{XnCode, XnError};
 use xenon_core::inspect::inspect_view;
 use xenon_core::obs::{self, Level, TraceId};
 use xenon_core::open::open_summary;
@@ -187,6 +264,8 @@ const USAGE: &str = "\
 usage:
     xenon render FILE [--slide N] [--scale S] [--format png|jpeg|pdf] -o OUT
     xenon render FILE --all [--fail-fast] [--scale S] [--format png|jpeg|pdf] -o OUTDIR|OUT.pdf
+    xenon thumbnails FILE [--slide N] [--px PX] -o OUT.png
+    xenon serialize FILE [-o OUT.pptx] [--check] [--json]
     xenon open FILE [--json]
     xenon inspect FILE [--json]
     xenon debug-bundle FILE [--op render|verify] [--slide N] [--scale S] [--format F] [--include-input] -o OUT.zip
@@ -213,8 +292,19 @@ usage:
                    --format controls the actual bytes written, not this
                    path) or output directory (--all mode without
                    --format pdf, created if missing); required
-    --json         (open/inspect only) print the summary/model-view as one
-                   JSON object on stdout instead of human-readable lines
+    --px PX        (thumbnails only) longest-edge target in device pixels;
+                   passed straight through to Engine::thumbnail_png as
+                   {\"max_edge\":PX} (SPEC-05 RN-REQ-8: never upscales,
+                   never post-downsamples). OMITTED means the ENGINE's own
+                   default applies -- this CLI does not carry a second copy
+                   of that number, nor of RN-REQ-8's \"PX <= 0 is
+                   E_INVALID_ARG\" rule (the engine refuses, the CLI
+                   reports)
+    --check        (serialize only) round-trip and report, write nothing;
+                   mutually exclusive with -o
+    --json         (open/inspect/serialize only) print the summary /
+                   model-view / loss report as one JSON document on stdout
+                   instead of human-readable lines
     --op OP        (debug-bundle only) which operation to capture, 'render'
                    (default) or 'verify' -- 'verify' runs
                    xenon_core::verify::verify_document instead of a render
@@ -238,16 +328,23 @@ producer yet, see crates/xenon-core/src/bundle.rs's own doc comment).
 `xenon repro` reproduces either op automatically from the bundle's own
 recorded manifest.json 'op' field -- no --op flag needed on repro itself.
 
-Only `render` (single-slide or --all batch), `open`, `inspect`,
-`debug-bundle`, `repro`, and `version` exist so far -- see
-crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11 subset this
-covers.";
+`serialize`'s loss report is NOT a verified-clean result: no loss detector
+runs, the report is a fixed constant labelled \"detector\":\"not-run\", and
+SPEC-11's \"exit 1 if unexplained > 0\" gate consequently cannot fire. The
+full statement is printed to stderr on every successful `serialize` run.
+
+Only `render` (single-slide or --all batch), `thumbnails`, `serialize`,
+`open`, `inspect`, `debug-bundle`, `repro`, and `version` exist so far --
+see crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11 subset
+this covers.";
 
 fn main() -> ExitCode {
     let _obs_guard = obs::install_from_env(env!("CARGO_PKG_VERSION"));
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("render") => run_render(&args[1..]),
+        Some("thumbnails") => run_thumbnails(&args[1..]),
+        Some("serialize") => run_serialize(&args[1..]),
         Some("open") => run_open(&args[1..]),
         Some("inspect") => run_inspect(&args[1..]),
         Some("debug-bundle") => run_debug_bundle(&args[1..]),
@@ -869,6 +966,464 @@ fn run_render_all_pdf(parsed: &RenderArgs, bytes: &[u8]) -> u8 {
             4
         }
     }
+}
+
+/// A frozen-catalog [`XnError`] -> v1.9 exit-code-matrix slot, for the two
+/// commands that drive [`Engine`] directly (`thumbnails`, `serialize`).
+/// The pre-existing [`cli_render_error_exit_code`] does the same job for
+/// `render`'s own richer-but-CLI-private `CliRenderError`; this is the
+/// same policy expressed against the frozen error catalog instead.
+///
+/// One split, one reason. `E_INVALID_ARG` means two genuinely different
+/// things depending on *where* it was raised:
+///
+/// - Raised at an operation's own stage (`"thumbnail_png"`), it is the
+///   engine rejecting a value **the user typed on the command line** --
+///   here, `--px` failing SPEC-05 RN-REQ-8's "`max_edge` <= 0 is
+///   `E_INVALID_ARG`". That is the matrix's slot 3, "usage error (bad
+///   flags)", and it is the exact same call this file already makes for
+///   `render`'s `--scale`/`--format` (`CliRenderError::InvalidScale |
+///   InvalidFormat => 3`).
+/// - Raised at `open*` stages, it is API-REQ-28's blob-grammar check
+///   looking at the **document** (a zero-length file is the reachable
+///   case from this CLI, which always names `blobs[0]` `"document"` and
+///   always passes `"{}"` as `opts_json`). That is the engine looking at
+///   real input and saying no -- slot 2, exactly like every other
+///   package-open refusal (`E_NOT_OPC`, `E_MALFORMED_REQUIRED`, ...).
+///
+/// Every other catalog code maps to 2. `E_RANGE` in particular: an
+/// in-grammar `--slide N` that simply exceeds this deck's slide count is a
+/// fact about the deck, not about the invocation, so it is 2 -- the same
+/// slot `CliRenderError::SlideIndexOutOfRange` already gets. Slots 3 and 4
+/// are reached without this function at all (arg parsing, and `fs`
+/// failures, respectively).
+fn xn_error_exit_code(e: &XnError) -> u8 {
+    if e.code() == XnCode::InvalidArg.as_i32() && !e.stage().starts_with("open") {
+        3
+    } else {
+        2
+    }
+}
+
+/// Open one `.pptx` byte blob as an [`Engine`], with the API-REQ-28
+/// attachment grammar spelled the one way this CLI ever spells it
+/// (`blobs[0].name == "document"`, no further attachments, no open
+/// options). Shared by `thumbnails` and `serialize` so the two cannot
+/// drift apart on the envelope. `command` is only used to prefix the
+/// stderr line.
+fn open_engine_for(command: &str, bytes: &[u8]) -> Result<Engine, u8> {
+    let blobs = [Blob {
+        name: "document",
+        bytes,
+    }];
+    Engine::open(&blobs, "{}").map_err(|e| {
+        // CLI-REQ-2: an exit-2 failure names its `E_*` code on stderr --
+        // `XnError`'s own `Display` is `"{name} ({stage}): {message}"`, so
+        // the catalog symbol is already in the text.
+        let code = xn_error_exit_code(&e);
+        eprintln!("xenon {command}: {e}");
+        code
+    })
+}
+
+struct ThumbnailArgs {
+    file: String,
+    /// SPEC-11 surface units: 1-based, as every `--slide` flag in this
+    /// file is. Converted to the engine's 0-based index exactly once, in
+    /// [`run_thumbnails`].
+    slide_1based: u32,
+    /// `--px`, verbatim as typed (parsed only far enough to be an `i64`).
+    /// `None` means "the flag was absent" and is passed to the engine as
+    /// the empty options object, NOT as a default this file knows -- see
+    /// this module's own doc comment for why that distinction matters.
+    max_edge_px: Option<i64>,
+    out: String,
+}
+
+/// Hand-rolled flag parsing, same posture as [`parse_render_args`]'s own
+/// doc comment (no `clap` without its own dependency intake first).
+///
+/// `--slide 0` is rejected **here**, as a usage error, rather than passed
+/// on: SPEC-11's `--slide` is 1-based and the engine's index space is
+/// 0-based (API-REQ-4/5, frozen), so [`run_thumbnails`]'s conversion is
+/// `N - 1` and `0` would underflow before any engine call could form an
+/// opinion. This diverges deliberately from `render`, where `--slide 0`
+/// reaches `xenon_core::render::render_slide_by_index` and comes back as
+/// an exit-2 `SlideIndexOutOfRange`: that function takes the 1-based index
+/// itself and so *can* range-check it, while `Engine::thumbnail_png`
+/// cannot be handed a 1-based 0 at all. Slot 3 ("argument parsing only")
+/// is the honest home for an index that names no slide in any deck.
+fn parse_thumbnails_args(args: &[String]) -> Result<ThumbnailArgs, String> {
+    let mut file: Option<String> = None;
+    let mut slide: Option<u32> = None;
+    let mut px: Option<i64> = None;
+    let mut out: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--slide" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--slide requires a value".to_string())?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("--slide value {v:?} is not a non-negative integer"))?;
+                slide = Some(n);
+            }
+            "--px" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--px requires a value".to_string())?;
+                // Parsed only far enough to be an integer the engine's
+                // `opts_json` grammar can carry. Range/sign is the
+                // ENGINE's rule (RN-REQ-8) and is not duplicated here:
+                // `--px 0` and `--px -1` both parse fine and are refused
+                // downstream, by name, with the engine's own message.
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| format!("--px value {v:?} is not an integer"))?;
+                px = Some(n);
+            }
+            "-o" | "--out" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "-o/--out requires a value".to_string())?;
+                out = Some(v.clone());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            positional if file.is_none() => {
+                file = Some(positional.to_string());
+            }
+            extra => {
+                return Err(format!("unexpected extra argument {extra:?}"));
+            }
+        }
+        i += 1;
+    }
+
+    let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
+    let out = out.ok_or_else(|| "missing required -o/--out OUT.png".to_string())?;
+    let slide_1based = slide.unwrap_or(1);
+    if slide_1based == 0 {
+        return Err(
+            "--slide is 1-based (SPEC-11); 0 names no slide -- the first slide is --slide 1"
+                .to_string(),
+        );
+    }
+    Ok(ThumbnailArgs {
+        file,
+        slide_1based,
+        max_edge_px: px,
+        out,
+    })
+}
+
+/// `xenon thumbnails FILE [--slide N] [--px PX] -o OUT.png` (SPEC-11's own
+/// command-reference row) -- a pass-through over
+/// [`Engine::thumbnail_png`], which owns SPEC-05 RN-REQ-8/9-12's whole
+/// thumbnail rule. See this module's top-of-file doc comment for what this
+/// command deliberately does *not* re-derive (the 256 default, the
+/// no-upscale clamp, the `max_edge <= 0` refusal) and for the two ways it
+/// is narrower than the spec row (single output file, no metadata
+/// sidecar).
+///
+/// Exit codes: 0 wrote the PNG; 2 the engine said no about the *document*
+/// (a package that will not open, `E_RANGE` for a `--slide N` past the end
+/// of this deck); 3 usage (bad/extra flags, `--slide 0`, and `--px` values
+/// the engine refuses per RN-REQ-8 -- see [`xn_error_exit_code`]); 4 the
+/// input could not be read or the output could not be written.
+fn run_thumbnails(args: &[String]) -> ExitCode {
+    let parsed = match parse_thumbnails_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon thumbnails: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let bytes = match fs::read(&parsed.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xenon thumbnails: cannot read {:?}: {e}", parsed.file);
+            return ExitCode::from(4);
+        }
+    };
+
+    let mut engine = match open_engine_for("thumbnails", &bytes) {
+        Ok(e) => e,
+        Err(code) => return ExitCode::from(code),
+    };
+
+    // The ONE index conversion in this command. SPEC-11's CLI surface is
+    // 1-based (`--slide N`, every row that has the flag); API-REQ-4/5
+    // freezes the Engine at "indexes are 0-based everywhere". `--slide 0`
+    // was already rejected during parsing, so this cannot underflow.
+    // `thumbnails_slide_n_selects_the_same_slide_as_engine_index_n_minus_1`
+    // in `crates/xenon-cli/tests/thumbnails_cli.rs` pins the
+    // correspondence against real `Engine::thumbnail_png` output rather
+    // than asserting it in prose here.
+    let slide_0based = parsed.slide_1based - 1;
+
+    // CLI-INV-1 in one line: the only thing this file knows about
+    // `max_edge` is how to spell it as JSON. Absent flag => `{}` => the
+    // engine's own default, never a second copy of 256 living here.
+    let opts_json = match parsed.max_edge_px {
+        Some(px) => format!("{{\"max_edge\":{px}}}"),
+        None => "{}".to_string(),
+    };
+
+    let png = match engine.thumbnail_png(slide_0based, &opts_json) {
+        Ok(b) => b,
+        Err(e) => {
+            let code = xn_error_exit_code(&e);
+            eprintln!("xenon thumbnails: {e}");
+            // `E_RANGE`'s message is written in the ENGINE's index space
+            // ("slide index 98 ... indexes are 0-based") because that is
+            // the space the engine was asked about, and rewriting an
+            // engine-authored message would be worse than annotating it.
+            // A user who typed `--slide 99` needs the mapping spelled out
+            // rather than being left to guess why the number moved -- so
+            // the boundary conversion is stated, once, exactly where it
+            // becomes visible.
+            if e.code() == XnCode::Range.as_i32() {
+                eprintln!(
+                    "xenon thumbnails: (--slide {} is 1-based per SPEC-11; the engine's index \
+                     space is 0-based per API-REQ-4/5, so it was passed as index {slide_0based})",
+                    parsed.slide_1based
+                );
+            }
+            return ExitCode::from(code);
+        }
+    };
+
+    match fs::write(&parsed.out, &png) {
+        Ok(()) => {
+            println!(
+                "thumbnailed {} slide {} -> {} ({} bytes)",
+                parsed.file,
+                parsed.slide_1based,
+                parsed.out,
+                png.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("xenon thumbnails: cannot write {:?}: {e}", parsed.out);
+            ExitCode::from(4)
+        }
+    }
+}
+
+/// The statement `xenon serialize` prints to stderr after **every**
+/// successful run, `--json` or not. See this module's own top-of-file doc
+/// comment for why it is unconditional and why it lives on stderr.
+///
+/// It is a `const` rather than an inline `eprintln!` so a test can assert
+/// the user-facing text is the same string the code intends to print,
+/// and so this file has exactly one place where the caveat's wording can
+/// be weakened.
+const SERIALIZE_LOSS_CAVEAT: &str = "\
+xenon serialize: WARNING -- the loss report is NOT a verified-clean result.
+  No loss detector ran. The report is a fixed constant that labels itself
+  \"detector\":\"not-run\",\"mode\":\"unedited-verbatim\", and its empty
+  \"explained\"/\"unexplained\" arrays are a structural consequence of a
+  zero-edit verbatim round trip (every container member copied through
+  unchanged), not the output of a detector -- xenon_core::engine::Engine::
+  serialize never calls one. Two conclusions are therefore NOT available:
+    * SPEC-11's \"exit 1 if unexplained > 0\" gate cannot fire here, so
+      exit 0 means \"the round trip completed\", never \"this deck is
+      cleanly preservable\";
+    * SPEC-11's own CI example, `xenon serialize FILE --check --json |
+      jq -e '.unexplained | length == 0'`, passes without anything having
+      been checked.
+  The machine-readable form of this warning is the report's own field:
+  test `.detector == \"run\"` before trusting the arrays.";
+
+struct SerializeArgs {
+    file: String,
+    /// `Some` iff bytes are to be written. There is deliberately no
+    /// separate `check: bool` field: [`parse_serialize_args`] enforces
+    /// that `--check` and `-o` are mutually exclusive AND that exactly one
+    /// of them is present, so `out.is_none()` **is** `--check` mode, as a
+    /// parser postcondition rather than as two fields that could drift out
+    /// of agreement.
+    out: Option<String>,
+    json: bool,
+}
+
+/// Hand-rolled flag parsing, same posture as [`parse_render_args`]'s own
+/// doc comment.
+///
+/// `--check` and `-o` are mutually exclusive because SPEC-11's own row
+/// defines `--check` as "round-trip + loss report, **write nothing**".
+/// (The v1.9 expansion's one-line `serialize --check` subsection says "no
+/// output file unless `-o`", i.e. that the two compose; this file follows
+/// the normative row's stricter reading and rejects the combination rather
+/// than silently picking one of two documented behaviors. Noted here
+/// because it is another instance of the normative-table-vs-v1.9-text
+/// disagreement `docs/Gaps.md` §3 already catalogues for this same spec.)
+fn parse_serialize_args(args: &[String]) -> Result<SerializeArgs, String> {
+    let mut file: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut check = false;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check" => check = true,
+            "--json" => json = true,
+            "-o" | "--out" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "-o/--out requires a value".to_string())?;
+                out = Some(v.clone());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            positional if file.is_none() => {
+                file = Some(positional.to_string());
+            }
+            extra => {
+                return Err(format!("unexpected extra argument {extra:?}"));
+            }
+        }
+        i += 1;
+    }
+
+    let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
+    if check && out.is_some() {
+        return Err("--check writes nothing; it cannot be combined with -o/--out".to_string());
+    }
+    if !check && out.is_none() {
+        return Err("missing required -o/--out OUT.pptx (or pass --check to write nothing)"
+            .to_string());
+    }
+    Ok(SerializeArgs { file, out, json })
+}
+
+/// `xenon serialize FILE [-o OUT.pptx] [--check] [--json]` (SPEC-11's own
+/// command-reference row) over [`Engine::serialize`]. Emits **both** halves
+/// of that method's `(bytes, loss_summary_json)` return: the bytes to `-o`
+/// (skipped under `--check`), the summary to stdout.
+///
+/// Read this module's top-of-file doc comment before changing anything
+/// that prints: the loss summary is a fixed `"detector":"not-run"`
+/// constant, and this command's contract with the user is that it never
+/// presents it as a detection result. [`SERIALIZE_LOSS_CAVEAT`] on stderr
+/// is load-bearing, not decoration.
+///
+/// Exit codes: 0 the round trip completed (**not** "the deck is clean" --
+/// see the caveat); 2 the engine said no (package will not open; an
+/// `E_SERIALIZE`/`E_RESOURCE`/`E_NOT_OPC` from the writer); 3 usage; 4 the
+/// input could not be read or `-o` could not be written. Exit 1 is
+/// unreachable from this command today, deliberately -- the spec's own
+/// exit-1 trigger is `unexplained > 0`, and no detector produces findings
+/// to count.
+fn run_serialize(args: &[String]) -> ExitCode {
+    let parsed = match parse_serialize_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon serialize: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let bytes = match fs::read(&parsed.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xenon serialize: cannot read {:?}: {e}", parsed.file);
+            return ExitCode::from(4);
+        }
+    };
+
+    let mut engine = match open_engine_for("serialize", &bytes) {
+        Ok(e) => e,
+        Err(code) => return ExitCode::from(code),
+    };
+
+    let (out_bytes, loss_json) = match engine.serialize() {
+        Ok(pair) => pair,
+        Err(e) => {
+            let code = xn_error_exit_code(&e);
+            eprintln!("xenon serialize: {e}");
+            return ExitCode::from(code);
+        }
+    };
+
+    // This crate's own comparison of two byte strings it is already
+    // holding -- a real computed fact, unlike the loss summary. It is
+    // reported and deliberately NOT gated on; see this module's doc
+    // comment for why a differing byte stream is not by itself loss.
+    let byte_identical = out_bytes == bytes;
+
+    if let Some(out_path) = &parsed.out {
+        if let Err(e) = fs::write(out_path, &out_bytes) {
+            eprintln!("xenon serialize: cannot write {out_path:?}: {e}");
+            return ExitCode::from(4);
+        }
+    }
+
+    let round_trip = if byte_identical {
+        format!(
+            "round trip reproduced the input byte-for-byte ({} bytes); this is a byte comparison \
+             performed by the CLI, not a loss-detector result",
+            out_bytes.len()
+        )
+    } else {
+        format!(
+            "round trip produced {} bytes from a {} byte input (not byte-identical); this is a \
+             byte comparison performed by the CLI, not a loss-detector result",
+            out_bytes.len(),
+            bytes.len()
+        )
+    };
+
+    if parsed.json {
+        // CLI-REQ-3/8: stdout carries exactly one JSON document and
+        // nothing else -- the engine's loss summary VERBATIM, including
+        // its own `"detector":"not-run"` field, which is the machine-
+        // readable half of the caveat and must never be stripped here.
+        println!("{loss_json}");
+        eprintln!("xenon serialize: {round_trip}");
+        if let Some(out_path) = &parsed.out {
+            eprintln!(
+                "xenon serialize: wrote {} ({} bytes)",
+                out_path,
+                out_bytes.len()
+            );
+        }
+    } else {
+        match &parsed.out {
+            Some(out_path) => println!(
+                "serialized {} -> {} ({} bytes)",
+                parsed.file,
+                out_path,
+                out_bytes.len()
+            ),
+            None => println!(
+                "checked {} ({} bytes round-tripped, nothing written: --check)",
+                parsed.file,
+                out_bytes.len()
+            ),
+        }
+        println!("{round_trip}");
+        println!("loss report: {loss_json}");
+    }
+
+    // Unconditional, both modes, always stderr. A successful serialize
+    // that printed no caveat would be the exact dishonesty this command
+    // exists to avoid.
+    eprintln!("{SERIALIZE_LOSS_CAVEAT}");
+    ExitCode::SUCCESS
 }
 
 struct DebugBundleArgs {
