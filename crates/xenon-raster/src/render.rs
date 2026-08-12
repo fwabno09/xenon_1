@@ -1706,7 +1706,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// callers — same coexistence every previous richest-entry-point
 /// extension in this module followed.
 #[allow(clippy::too_many_arguments)]
-pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
@@ -1722,6 +1722,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -1740,19 +1741,19 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         ole_placeholders,
         background_image,
         background_tile,
-        &[],
+        line_ends,
         shadows,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
 
 /// The direct JPEG sibling of
-/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows`]
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows`]
 /// — identical parameters and paint pipeline, diverging only at the final
 /// [`encode_jpeg`] call, same relationship every other PNG/JPEG pair in
 /// this module already has.
 #[allow(clippy::too_many_arguments)]
-pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
+pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
@@ -1768,6 +1769,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -1786,7 +1788,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         background_image,
         background_tile,
-        &[],
+        line_ends,
         shadows,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
@@ -5258,7 +5260,7 @@ mod tests {
     }
 
     /// The outer-drop-shadow paint op ([`paint_outer_shadow`], reached
-    /// through the new richest `..._background_image_and_shadows` entry
+    /// through the new richest `..._background_image_line_ends_and_shadows` entry
     /// point): a filled 20x20px shape at (10,10) on a 40x40 white canvas,
     /// with the real Office default theme's own shadow parameters
     /// (`dist` 23000 EMU = 2.415px straight down, `blurRad` 40000 EMU =
@@ -5318,7 +5320,7 @@ mod tests {
             )
             .expect("renders without shadows");
         let with_shadow_png =
-            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
                 &resolved,
                 &[(id, fill)],
                 &[],
@@ -5334,6 +5336,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                &[],
                 &[(id, shadow)],
             )
             .expect("renders with a shadow");
@@ -5465,7 +5468,7 @@ mod tests {
         };
         let render = |shadows: &[(ObjectId, ShadowPaint)]| -> Vec<u8> {
             let png_bytes =
-                render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
+                render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
                     &resolved,
                     &[(id, fill)],
                     &[],
@@ -5481,6 +5484,7 @@ mod tests {
                     &[],
                     None,
                     None,
+                    &[],
                     shadows,
                 )
                 .expect("renders");
