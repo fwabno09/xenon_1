@@ -317,7 +317,14 @@ fn push_clock_value(v: &ClockValue, out: &mut String) {
 
 /// v1.9 mapping table: `cTn@repeatCount` -> `repeat{count_x1000}`,
 /// thousandths of a repeat (a different unit from every millisecond field
-/// around it, hence the explicit key name rather than a bare number).
+/// around it, hence the explicit key name rather than a bare number). Also
+/// AC-REQ-11's fourth clause (`RepeatCount::UntilNextClick` — see
+/// `xenon_anim::time::resolve_repeat`'s own doc comment): the "IR full
+/// schema (normative)" table's own `Node(kind=effect)` row names this exact
+/// shape, `repeat?{count|until_next_click}` (`specs/spec08.tex:19`), so
+/// `{"until_next_click":true}` follows the same object-with-one-key
+/// convention as `{"indefinite":true}` right below it, not a schema this
+/// emitter had to invent.
 fn push_repeat(v: &RepeatCount, out: &mut String) {
     match v {
         RepeatCount::CountX1000(n) => {
@@ -331,6 +338,7 @@ fn push_repeat(v: &RepeatCount, out: &mut String) {
             out.push_str(&json_string(raw));
             out.push('}');
         }
+        RepeatCount::UntilNextClick => out.push_str("{\"until_next_click\":true}"),
     }
 }
 
@@ -480,6 +488,18 @@ mod tests {
                 r#"]}"#
             )
         );
+    }
+
+    /// AC-REQ-11's fourth clause, at the serializer boundary: `push_repeat`
+    /// emits `RepeatCount::UntilNextClick` under the exact key name
+    /// spec08.tex's own IR schema table gives it (`repeat?{count|
+    /// until_next_click}`), in the same one-key-object shape as its
+    /// `RepeatCount::Indefinite` sibling right above it in the match.
+    #[test]
+    fn push_repeat_emits_until_next_click_as_a_one_key_object() {
+        let mut out = String::new();
+        push_repeat(&RepeatCount::UntilNextClick, &mut out);
+        assert_eq!(out, r#"{"until_next_click":true}"#);
     }
 
     /// The diagnostics array preserves the compiler's own emission order
