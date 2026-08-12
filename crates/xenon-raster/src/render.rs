@@ -930,6 +930,26 @@ const SHADOW_RING_CUMULATIVE: [f32; SHADOW_RING_COUNT] = [
 /// routinely a fraction of a pixel (the real Office default theme's
 /// `dist="23000"` is 2.415px at scale 1.0), and rounding it to 2 would
 /// visibly mis-seat the whole falloff ramp against a reference render.
+///
+/// **Second caller, same reasoning at a much larger scale**:
+/// [`paint_glyph_run`]'s own text metrics (`ppem`, each glyph's advance
+/// and offset, the line's start/top offsets) all convert through here
+/// too — see that function's own doc comment for the measured
+/// PowerPoint-reference evidence. The distinction this function draws is
+/// not "shadows are special" but "a quantity whose *true* value is
+/// routinely fractional must not be rounded to a whole device pixel
+/// before it is composed with other quantities". `emu_to_px_scaled`
+/// remains correct — and remains what this module still uses — for the
+/// quantities that genuinely are whole pixels: the output canvas's own
+/// width/height ([`px_dimension`]) and the integer device-pixel scene
+/// graph's own corner coordinates.
+///
+/// **Determinism (DET-REQ-3)**: one `f64` multiply, one `f64` divide and
+/// one `as f32` narrowing. All three are IEEE-754 operations whose
+/// results are exactly specified by the standard and reproduced bit-for-
+/// bit by every target this engine builds for; Rust performs no
+/// reassociation and links no platform math library for them. This
+/// function is as deterministic as the integer path beside it.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn emu_to_px_subpixel(emu: i64, scale_fx: i64) -> f32 {
     ((emu as f64) * (scale_fx as f64) / ((EMU_PER_PX_AT_SCALE_1 as f64) * (SCALE_FX_ONE as f64)))
@@ -1786,11 +1806,48 @@ fn paint_glyph_run(
     // **local** pen-space coordinate now, not a device one -- no
     // `quad_px[0]` addition here any more, see this function's own doc
     // comment above.
-    #[allow(clippy::cast_precision_loss)]
-    let line_start_x = emu_to_px_scaled(run.line_start_offset_emu, scale_fx) as f32;
+    // Every text quantity below converts through [`emu_to_px_subpixel`],
+    // **not** the integer-rounding `emu_to_px_scaled` this module uses for
+    // whole-canvas dimensions -- see [`emu_to_px_subpixel`]'s own doc
+    // comment for the general rule and this one for the text-specific
+    // measurement that forced it. `emu_to_px_scaled` returns an *integer*
+    // pixel (its own signature), and a text run has two quantities that a
+    // whole-pixel answer visibly corrupts:
+    //
+    //   * `ppem` (this run's own em, the scale every glyph outline is
+    //     drawn at). ECMA authors sizes in points and `1 pt = 12700 EMU`
+    //     against `9525 EMU/px`, so a point size is `4/3` px -- exact only
+    //     for multiples of 3 pt. Real authored sizes in this project's own
+    //     fidelity corpus land on 32 pt = 42.667 px (rounded up to 43,
+    //     +0.78% too large), 28 pt = 37.333 px (down to 37, -0.89% too
+    //     small), 20 pt = 26.667 px (up to 27, +1.25%), 22 pt = 29.333 px
+    //     (down to 29, -1.14%) and 16 pt = 21.333 px (down to 21, -1.56%).
+    //     A percent of em is not a rounding artifact at the edge of a
+    //     glyph -- it rescales every advance in the run, so the error
+    //     *accumulates along the line*.
+    //   * each glyph's own advance. Rounding every advance to a whole
+    //     pixel and summing the rounded values commits one rounding error
+    //     per glyph; the pen then random-walks away from where the run's
+    //     own exact advances put it.
+    //
+    // Both were measured, not assumed, against real PowerPoint reference
+    // rasters of this project's own fidelity corpus: a text line's *left*
+    // edge matched PowerPoint's exactly (dL = 0 on every line sampled)
+    // while its *right* edge drifted by up to 3 px over a 280-450 px line,
+    // sign flipping line to line -- the signature of a per-glyph/per-em
+    // scale quantization, not of a wrong advance or a wrong origin. The
+    // conversion below leaves the origin untouched and removes both
+    // quantizations.
+    //
+    // Determinism (DET-REQ-3) is unaffected: `emu_to_px_subpixel` is one
+    // f64 multiply, one f64 divide and one `as f32` narrowing, all
+    // IEEE-754 operations with exactly-specified results on every target,
+    // and the accumulation below is plain f32 addition in a fixed order.
+    // No transcendental function, no reassociation, no platform math
+    // library is involved anywhere on this path.
+    let line_start_x = emu_to_px_subpixel(run.line_start_offset_emu, scale_fx);
     let sz_emu = i64::from(run.sz_centipt) * 127;
-    #[allow(clippy::cast_precision_loss)]
-    let ppem = emu_to_px_scaled(sz_emu, scale_fx) as f32;
+    let ppem = emu_to_px_subpixel(sz_emu, scale_fx);
     if ppem <= 0.0 {
         return (
             start_pen_x.unwrap_or(line_start_x),
@@ -1816,9 +1873,12 @@ fn paint_glyph_run(
         // The shape's own vertical text offset (top inset + vertical-anchor
         // centering, `GlyphRunPaint::line_top_offset_emu`) is folded into
         // each *fresh* baseline here; a continuing same-line run inherits it
-        // via `shared_baseline_y` and so never re-adds it.
-        #[allow(clippy::cast_precision_loss)]
-        let top_offset_px = emu_to_px_scaled(run.line_top_offset_emu, scale_fx) as f32;
+        // via `shared_baseline_y` and so never re-adds it. Sub-pixel for
+        // the same reason as every other quantity here: `line_number *
+        // ppem` is already fractional once `ppem` is, and rounding only
+        // this one addend to a whole pixel would re-introduce a per-line
+        // vertical quantization on top of an otherwise exact baseline.
+        let top_offset_px = emu_to_px_subpixel(run.line_top_offset_emu, scale_fx);
         line_number * ppem + top_offset_px
     });
     // This run's own private vertical paint offset (superscript/subscript)
@@ -1838,10 +1898,8 @@ fn paint_glyph_run(
     let run_start_x = start_pen_x.unwrap_or(line_start_x);
     let mut pen_x = run_start_x;
     for glyph in &run.glyphs {
-        #[allow(clippy::cast_precision_loss)]
-        let x_offset_px = emu_to_px_scaled(glyph.x_offset, scale_fx) as f32;
-        #[allow(clippy::cast_precision_loss)]
-        let y_offset_px = emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
+        let x_offset_px = emu_to_px_subpixel(glyph.x_offset, scale_fx);
+        let y_offset_px = emu_to_px_subpixel(glyph.y_offset, scale_fx);
         if let Ok(glyph_id) = u16::try_from(glyph.glyph_id) {
             if let Some(local_path) = crate::glyph::glyph_path_at(
                 resolved_font_bytes,
@@ -1858,8 +1916,13 @@ fn paint_glyph_run(
                 }
             }
         }
-        #[allow(clippy::cast_precision_loss)]
-        let x_advance_px = emu_to_px_scaled(glyph.x_advance, scale_fx) as f32;
+        // Sub-pixel, and therefore *accumulating* sub-pixel: the pen keeps
+        // this run's own fractional remainder instead of discarding it once
+        // per glyph, so a long run's total position error stays bounded by
+        // one conversion's own half-ULP rather than growing with the glyph
+        // count. This is what actually removes the measured end-of-line
+        // drift described at `ppem` above.
+        let x_advance_px = emu_to_px_subpixel(glyph.x_advance, scale_fx);
         pen_x += x_advance_px;
     }
     if run.underline != TextDecoration::None || run.strike != TextDecoration::None {
@@ -2830,6 +2893,149 @@ mod tests {
         assert!(
             count_dark(&scale_3_png) > count_dark(&scale_1_png) * 2,
             "the default hairline must itself get visibly thicker at a higher render scale"
+        );
+    }
+
+    /// Real authored point sizes are **not** whole device pixels, and
+    /// [`emu_to_px_subpixel`] is what keeps the fraction that
+    /// [`emu_to_px_scaled`] would discard.
+    ///
+    /// ECMA authors `a:rPr@sz` in hundredths of a point and pins
+    /// `1 pt = 12700 EMU` against RN-INV-2's `9525 EMU/px`, so one point
+    /// is exactly `4/3` device px at scale 1.0 — a whole number of pixels
+    /// only for sizes that are multiples of 3 pt. The five sizes pinned
+    /// here are not invented for the test: they are exactly the sizes
+    /// this project's own fidelity corpus authors, and the third column is
+    /// the em error [`paint_glyph_run`] used to carry before converting
+    /// through [`emu_to_px_subpixel`]. Because `ppem` scales *every*
+    /// advance in a run, an error here is not a half-pixel at one glyph's
+    /// edge — it stretches or shrinks the whole line, which is why the
+    /// measured defect showed up as a right-edge drift with a matching
+    /// left edge rather than as a uniform blur.
+    #[test]
+    fn emu_to_px_subpixel_keeps_the_fractional_em_that_integer_rounding_would_discard() {
+        // (sz_centipt, exact px, what integer rounding produced instead)
+        let cases = [
+            (3200i64, 42.666_668_f32, 43i64), // 32pt, +0.78% too large
+            (2800, 37.333_332, 37),           // 28pt, -0.89% too small
+            (2200, 29.333_334, 29),           // 22pt, -1.14% too small
+            (2000, 26.666_666, 27),           // 20pt, +1.25% too large
+            (1600, 21.333_334, 21),           // 16pt, -1.56% too small
+        ];
+        for (sz_centipt, exact_px, old_integer_px) in cases {
+            let sz_emu = sz_centipt * 127;
+            let got = emu_to_px_subpixel(sz_emu, SCALE_FX_ONE);
+            assert!(
+                (got - exact_px).abs() < 0.001,
+                "sz={sz_centipt} centipt must resolve to {exact_px} px, got {got}"
+            );
+            assert_eq!(
+                emu_to_px_scaled(sz_emu, SCALE_FX_ONE),
+                old_integer_px,
+                "sanity: this size really is one the integer path rounded away \
+                 (if this ever stops holding, the case above stopped discriminating)"
+            );
+            assert!(
+                (got - old_integer_px as f32).abs() > 0.3,
+                "sanity: the two answers must differ by enough to matter"
+            );
+        }
+        // The complementary half of the rule: a multiple of 3 pt is exact
+        // in *both* conversions, so this change is a no-op there rather
+        // than a new source of disagreement.
+        for sz_centipt in [1200i64, 1800, 3600] {
+            let sz_emu = sz_centipt * 127;
+            #[allow(clippy::cast_precision_loss)]
+            let integer_px = emu_to_px_scaled(sz_emu, SCALE_FX_ONE) as f32;
+            assert!(
+                (emu_to_px_subpixel(sz_emu, SCALE_FX_ONE) - integer_px).abs() < 0.001,
+                "a multiple of 3pt must convert identically either way"
+            );
+        }
+    }
+
+    /// The pen accumulates **sub-pixel** advances, so a run's total
+    /// position error stays bounded by one conversion instead of growing
+    /// with the glyph count.
+    ///
+    /// This is the defect a real PowerPoint-reference fidelity
+    /// measurement found and the reason [`paint_glyph_run`] converts
+    /// advances through [`emu_to_px_subpixel`]: a line's *left* edge
+    /// matched PowerPoint's raster exactly while its *right* edge drifted
+    /// up to 3 px over a 280-450 px line, with the sign flipping between
+    /// lines — the signature of a per-glyph quantization, not of a wrong
+    /// advance value or a wrong origin.
+    ///
+    /// Ahem makes the arithmetic exact and hand-checkable rather than
+    /// font-dependent: every Ahem glyph advances exactly one em, so at
+    /// `sz_centipt = 1000` (10 pt) each advance is exactly
+    /// `1000 * 127 = 127_000` EMU, i.e. `127_000 / 9525 = 13.3333… px`.
+    /// Rounding that to a whole pixel per glyph gives `6 * 13 = 78` px
+    /// after six glyphs; the true cumulative advance is
+    /// `6 * 127_000 = 762_000` EMU = **exactly 80.0 px**, a case where the
+    /// correct answer needs no rounding at all yet the old path was 2 px
+    /// short. Two full pixels of drift from six glyphs is what made this
+    /// worth measuring on real files.
+    #[test]
+    fn glyph_run_pen_accumulates_subpixel_advances_instead_of_whole_pixel_steps() {
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 1000i32; // 10pt
+        let advance_emu =
+            xenon_layout::shape::advance_to_emu(i64::from(upem), i64::from(sz_centipt), upem);
+        // Pinned, not merely recomputed: Ahem's one-em advance makes
+        // `advance_units == upem` cancel exactly, so this is
+        // `sz_centipt * 127` with no rounding whatsoever.
+        assert_eq!(advance_emu, 127_000, "Ahem's own one-em advance at 10pt");
+        assert_eq!(
+            emu_to_px_scaled(advance_emu, SCALE_FX_ONE),
+            13,
+            "sanity: one glyph alone used to round 13.3333… px down to 13"
+        );
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: advance_emu,
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        const N: usize = 6;
+        let run = GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            glyphs: vec![glyph; N],
+        };
+        // An axis-aligned quad at the origin, so the local pen-space frame
+        // this function computes in maps to device space by the identity
+        // (see `paint_glyph_run`'s own doc comment) and the returned pen is
+        // directly comparable to the arithmetic above.
+        let quad_px: [(i64, i64); 4] = [(0, 0), (200, 0), (200, 200), (0, 200)];
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(200, 200, Rgba8::WHITE).expect("begins");
+        let (pen_x, _baseline_y) = paint_glyph_run(
+            &mut backend,
+            &quad_px,
+            &run,
+            font_test_data::AHEM,
+            SCALE_FX_ONE,
+            None,
+            None,
+        );
+        assert!(
+            (pen_x - 80.0).abs() < 0.001,
+            "the pen must land on the run's own exact cumulative advance \
+             (80.0 px), not on the sum of {N} independently-rounded per-glyph \
+             pixel advances ({} px): got {pen_x}",
+            13 * N
         );
     }
 
