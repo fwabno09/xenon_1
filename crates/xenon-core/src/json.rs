@@ -254,6 +254,128 @@ pub(crate) fn skip_value(chars: &[char], i: usize) -> Result<usize, String> {
     }
 }
 
+/// Split one JSON **array** into the raw source text of each element, in
+/// document order. `json` must be exactly one array, optionally surrounded
+/// by insignificant whitespace, and nothing else.
+///
+/// **Why this joined the module** (the growth this module's own doc comment
+/// says to do "deliberately"): [`crate::transaction`]'s `apply_transaction`
+/// envelope is `{"ops":[Op, ...]}` (DM-REQ-17), and an *array of objects* is
+/// the first API argument shape in this crate whose elements a caller
+/// actually has to get at — every previous caller
+/// ([`crate::model_view`]'s `kind`, [`crate::open_options`]'s ceilings,
+/// [`crate::render_opts`]'s `scale`) reads scalar fields out of one flat
+/// object and skips everything else. The alternative was a second private
+/// array walker in `transaction.rs`, which is exactly the duplicate this
+/// module exists to prevent.
+///
+/// Elements come back as their own **source text** (`{"reset_all":{}}`,
+/// `"a string"`, `5`), not as any materialized value — the same posture
+/// [`crate::model_view::extract_top_level_raw`] already takes for object
+/// field values, so a caller types each element itself (here, by handing it
+/// straight back to [`object_fields`]). The re-`chars()`-collect that costs
+/// at each nesting level is deliberate and bounded: these are
+/// caller-supplied API envelopes measured in kilobytes, not documents.
+pub(crate) fn array_elements(json: &str) -> Result<Vec<String>, String> {
+    let chars: Vec<char> = json.chars().collect();
+    let start = skip_ws(&chars, 0);
+    if chars.get(start) != Some(&'[') {
+        return Err("expected a top-level JSON array".to_string());
+    }
+    let (items, next) = scan_container_items(&chars, start, '[', ']')?;
+    if skip_ws(&chars, next) != chars.len() {
+        return Err("trailing content after the top-level array".to_string());
+    }
+    Ok(items.into_iter().map(|(_, value)| value).collect())
+}
+
+/// Split one JSON **object** into its `(key, raw value source)` pairs, in
+/// document order, **duplicates included and in order** — resolving a
+/// repeated key is the caller's job, and every caller in this crate applies
+/// the same last-wins rule
+/// [`crate::model_view::extract_top_level_raw`]'s own doc comment already
+/// fixed for the single-key case. `json` must be exactly one object,
+/// optionally surrounded by insignificant whitespace, and nothing else.
+///
+/// The general form of the walk `extract_top_level_raw` does for one key.
+/// That function is deliberately **not** re-expressed on top of this one in
+/// this slice: it is on the hot path of three shipped option/query parsers
+/// whose error strings and last-wins behavior are pinned by their own
+/// tests, and swapping their scanner out is a refactor with no behavior
+/// gain rather than part of the transaction grammar. What this slice does
+/// guarantee is that no *second* scanner was written — both live here, over
+/// the same [`parse_string`]/[`skip_value`] primitives, so the
+/// string-escape and nesting traps are fixed in one place.
+pub(crate) fn object_fields(json: &str) -> Result<Vec<(String, String)>, String> {
+    let chars: Vec<char> = json.chars().collect();
+    let start = skip_ws(&chars, 0);
+    if chars.get(start) != Some(&'{') {
+        return Err("expected a top-level JSON object".to_string());
+    }
+    let (items, next) = scan_container_items(&chars, start, '{', '}')?;
+    if skip_ws(&chars, next) != chars.len() {
+        return Err("trailing content after the top-level object".to_string());
+    }
+    // `key` is `Some` for every item of a `'{'` container by construction
+    // (see [`scan_container_items`]); `unwrap_or_default` states that
+    // without reaching for `unwrap`, which this crate's lint config denies.
+    Ok(items
+        .into_iter()
+        .map(|(key, value)| (key.unwrap_or_default(), value))
+        .collect())
+}
+
+/// One container's items as [`scan_container_items`] returns them: the
+/// key (`Some` only for `'{'` containers) and the item's raw value source.
+type ContainerItems = Vec<(Option<String>, String)>;
+
+/// The shared item walk behind [`array_elements`] and [`object_fields`]:
+/// one pass over a `{...}`/`[...]` container starting at `chars[i] == open`,
+/// returning each item's `(key, raw value source)` and the index just past
+/// the closing delimiter. Keys are `Some` exactly when `open == '{'`.
+///
+/// Deliberately shaped like [`skip_container`]'s own loop (same `open ==
+/// '{'` branch, same `,`/close dispatch) because it is that loop with the
+/// values *kept* instead of discarded — the two must agree about what a
+/// well-formed container is, and the cheapest way to guarantee that is for
+/// them to read as the same code.
+fn scan_container_items(
+    chars: &[char],
+    i: usize,
+    open: char,
+    close: char,
+) -> Result<(ContainerItems, usize), String> {
+    debug_assert_eq!(chars.get(i), Some(&open));
+    let mut items: ContainerItems = Vec::new();
+    let mut j = skip_ws(chars, i + 1);
+    if chars.get(j) == Some(&close) {
+        return Ok((items, j + 1));
+    }
+    loop {
+        let key = if open == '{' {
+            j = skip_ws(chars, j);
+            let (key, next) = parse_string(chars, j)?;
+            j = skip_ws(chars, next);
+            if chars.get(j) != Some(&':') {
+                return Err("expected ':' after an object key".to_string());
+            }
+            j += 1;
+            Some(key)
+        } else {
+            None
+        };
+        let value_start = skip_ws(chars, j);
+        let value_end = skip_value(chars, value_start)?;
+        items.push((key, chars[value_start..value_end].iter().collect()));
+        j = skip_ws(chars, value_end);
+        match chars.get(j) {
+            Some(',') => j += 1,
+            Some(c) if *c == close => return Ok((items, j + 1)),
+            _ => return Err(format!("expected ',' or {close:?} in a JSON container")),
+        }
+    }
+}
+
 /// Skip a `{...}` or `[...]` container starting at `chars[i] == open`.
 /// Object keys are validated as JSON strings but not otherwise inspected —
 /// this is a structural skip, not a search (a caller looking for one specific
@@ -400,6 +522,85 @@ mod tests {
         assert!(parse_string(&cs(r#""\uZZZZ""#), 0).is_err());
         // Lone surrogate: a valid hex escape that is not a scalar value.
         assert!(parse_string(&cs(r#""\ud800""#), 0).is_err());
+    }
+
+    /// Elements come back as their own source text, in order, with nested
+    /// containers kept whole — the property [`crate::transaction`] relies
+    /// on to hand each `ops[]` entry straight back to [`object_fields`].
+    #[test]
+    fn array_elements_returns_each_element_source_in_order() {
+        assert_eq!(
+            array_elements(r#"[{"reset_all":{}},"two",3]"#).unwrap(),
+            vec![
+                r#"{"reset_all":{}}"#.to_string(),
+                r#""two""#.to_string(),
+                "3".to_string()
+            ]
+        );
+        assert_eq!(array_elements("[]").unwrap(), Vec::<String>::new());
+        assert_eq!(array_elements("  [ 1 , 2 ]  ").unwrap(), vec!["1", "2"]);
+    }
+
+    /// A `]` or `,` inside string content, and a nested array inside an
+    /// element, must not end the element early — the trap a naive split
+    /// falls into.
+    #[test]
+    fn array_elements_is_string_and_nesting_aware_not_a_comma_split() {
+        let elements = array_elements(r#"["a ] bracket, a \" quote",[1,2],{"k":"}"}]"#).unwrap();
+        assert_eq!(
+            elements,
+            vec![
+                r#""a ] bracket, a \" quote""#.to_string(),
+                "[1,2]".to_string(),
+                r#"{"k":"}"}"#.to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn array_elements_rejects_non_arrays_truncation_and_trailing_content() {
+        assert!(array_elements(r#"{"ops":[]}"#).is_err());
+        assert!(array_elements("[1,2").is_err());
+        assert!(array_elements("[1,]").is_err());
+        assert!(array_elements("[1] [2]").is_err());
+        assert!(array_elements("").is_err());
+    }
+
+    /// Document order AND duplicates preserved: resolving a repeated key is
+    /// the caller's job (every caller in this crate takes the last one).
+    #[test]
+    fn object_fields_preserves_document_order_and_duplicate_keys() {
+        assert_eq!(
+            object_fields(r#"{"target":"abc","text":"hi","target":"def"}"#).unwrap(),
+            vec![
+                ("target".to_string(), r#""abc""#.to_string()),
+                ("text".to_string(), r#""hi""#.to_string()),
+                ("target".to_string(), r#""def""#.to_string()),
+            ]
+        );
+        assert_eq!(object_fields("{}").unwrap(), Vec::new());
+    }
+
+    /// Nested object/array values come back whole, so a caller can recurse
+    /// into them (`off_emu:{x,y}` is exactly this case).
+    #[test]
+    fn object_fields_keeps_nested_container_values_whole() {
+        assert_eq!(
+            object_fields(r#"{"off_emu":{"x":1,"y":2},"list":[1,{"a":"}"}]}"#).unwrap(),
+            vec![
+                ("off_emu".to_string(), r#"{"x":1,"y":2}"#.to_string()),
+                ("list".to_string(), r#"[1,{"a":"}"}]"#.to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn object_fields_rejects_non_objects_truncation_and_trailing_content() {
+        assert!(object_fields("[1,2]").is_err());
+        assert!(object_fields(r#"{"a":1"#).is_err());
+        assert!(object_fields(r#"{"a":1,}"#).is_err());
+        assert!(object_fields(r#"{a:1}"#).is_err());
+        assert!(object_fields(r#"{"a":1} {"b":2}"#).is_err());
     }
 
     #[test]
