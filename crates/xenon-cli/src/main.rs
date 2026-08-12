@@ -52,13 +52,10 @@
 //!   "Streaming commands" paragraph, is `--json`-gated and so is out of
 //!   scope along with the rest of that surface -- this module's `--all`
 //!   is human-output-only).
-//! - **No `edit`/`timeline`/`schema` commands yet.** (This bullet named
-//!   `inspect`, `verify`, `serialize` and `thumbnails` too until those
-//!   landed -- see their own paragraphs below.) `edit` in particular waits
-//!   on a mutation surface reaching the CLI: `Engine::apply_transaction`
-//!   now exists, but only three of `xenon-model`'s 36 write primitives are
-//!   reachable through it. The dispatcher in `main` below is the
-//!   authoritative list of what exists.
+//! - **No `timeline`/`schema` commands yet.** (This bullet named
+//!   `inspect`, `verify`, `serialize`, `thumbnails` and `edit` too until
+//!   those landed -- see their own paragraphs below.) The dispatcher in
+//!   `main` below is the authoritative list of what exists.
 //!
 //! **`xenon open FILE [--json]` landed this run** (SPEC-11's own command
 //! reference: `xenon open <file>` -- "validates; summary line or JSON
@@ -340,6 +337,89 @@
 //! recorded `manifest.json` `"op"` field
 //! ([`xenon_core::bundle::reproduce_debug_bundle`]) and reproduces
 //! whichever operation the bundle actually captured.
+//!
+//! **`xenon edit FILE --txn TXN.json -o OUT.pptx [--dry-run] [--json]`
+//! landed this run** (SPEC-11 v1.9 expansion's own row: `xenon edit FILE
+//! --txn TXN.json -o OUT.pptx [--changeset-out CS.json] [--dry-run]`). It
+//! is the CLI wiring for [`xenon_core::engine::Engine::apply_transaction`]
+//! (DM-REQ-17/18) -- reads `FILE` and the JSON transaction named by
+//! `--txn` (a file **path**, per the spec citation above; there is no
+//! literal-JSON flag value, unlike `render`/`thumbnails`' inline numeric
+//! flags), calls `apply_transaction` exactly once, and on success writes
+//! [`Engine::document_bytes`] to `-o` (mirroring `serialize`'s own
+//! bytes-to-`-o` convention) while printing the engine's own result JSON
+//! (`{"result_version":"0.1","applied":[...],"dirty_parts":[...]}`)
+//! verbatim (CLI-REQ-3/CLI-REQ-10 -- no CLI-private reshaping, same
+//! posture `verify`'s report and `serialize`'s loss summary already have).
+//!
+//! **What this adds is reach, not capability (CLI-INV-1), and the reach is
+//! narrow.** `xenon_core::transaction`'s own module doc comment (that
+//! module is `pub(crate)`, not reachable from here, hence plain text
+//! rather than an intra-doc link -- see
+//! `crates/xenon-core/src/transaction.rs`) is explicit that DM-REQ-17's
+//! frozen v0.1 op grammar covers exactly **three of `xenon_model::edit`'s
+//! 36 write primitives** -- `set_run_text`, `set_shape_transform`,
+//! `reset_all` -- and that `add_slide` (a fourth working `Engine` mutation
+//! method) is deliberately not wired into the op set because it is not in
+//! that whitelist. This command inherits that same three-op grammar
+//! exactly and cannot widen it: a `--txn` file naming any other op comes
+//! back as the engine's own `E_INVALID_ARG`, unedited, exactly as it would
+//! from any other caller of `apply_transaction`. This is DM-REQ-17's own
+//! frozen v0.1 whitelist, not an arbitrary limit this CLI layer invented.
+//!
+//! **`--dry-run`**: SPEC-11's own sentence is "validates and prints the
+//! would-be result JSON without serializing (agent preflight); rejection
+//! prints the per-op table (C.6.6) and exits 1." This command reads
+//! "without serializing" as "the same real `apply_transaction` call, just
+//! skip the `-o` write" -- there is no separate validate-only entry point
+//! anywhere in `xenon-core` to call instead, and inventing one that
+//! re-derives DM-REQ-17's rules a second time would be exactly the
+//! CLI-INV-1 violation this file's own doc comment warns against
+//! everywhere else. Concretely: `--dry-run` opens a private, process-local
+//! `Engine` (the same one every invocation of this binary opens fresh),
+//! calls `apply_transaction` for real so validation is the engine's own
+//! and not reimplemented, prints the result JSON, and returns without
+//! ever calling `fs::write` -- nothing persists past process exit either
+//! way, since this CLI keeps no session across invocations. On a
+//! REJECTED transaction under `--dry-run` specifically, this command
+//! exits **1**, matching that one sentence's literal exit code -- narrower
+//! than the general v1.9 exit-code-matrix mapping every other command
+//! here uses ([`xn_error_exit_code`]'s 2-or-3 split), and deliberately so:
+//! this is the one place SPEC-11 names a different exit code for the
+//! identical engine failure depending on a flag. A non-`--dry-run` run
+//! that gets the identical rejection uses the general mapping instead (2
+//! or 3), because outside `--dry-run` this sentence does not apply.
+//!
+//! **The "per-op table (C.6.6)" is not implemented, and cannot be
+//! honestly faked.** No Appendix L exists anywhere as an actual document
+//! in `specs/`: `specs/spec01.tex`, `spec09.tex` and this file's own
+//! `spec11.tex` all cite section numbers inside it -- including this very
+//! C.6.6 -- but the appendix itself is not a file this workspace ships
+//! (checked by `grep`, not assumed). A rejected `--dry-run` therefore
+//! prints the engine's own `XnError` display (the same
+//! `"{name} ({stage}): {message}"` line every other command's stderr
+//! already uses) rather than a table format nothing here defines.
+//!
+//! **`--changeset-out CS.json` is not implemented and is rejected as an
+//! unrecognized flag** (exit 3) -- the same posture `verify`'s own
+//! `--no-raster`/`--reference`/... flags already have; see that command's
+//! own paragraph above for why an accepted-but-inert flag is worse than an
+//! absent one. Two independent reasons, both real: (1) App. E's `{txn_id,
+//! seq, op, target, old, new}` ChangeSet projection does not exist --
+//! `Engine::apply_transaction`'s own doc comment already records that no
+//! `txn_id` generation counter or `seq` field exists anywhere in this
+//! workspace; and (2) even the untyped `Engine::last_changeset` this
+//! session already tracks is not nameable from this crate at all under
+//! ARCH-REQ-1 -- its `ChangeSet` return type lives in
+//! `xenon_opc::changeset`, which `xenon-core` imports privately and never
+//! re-exports (grepped: no `pub use` of it anywhere in
+//! `crates/xenon-core/src/`), and `xenon-cli`'s own `Cargo.toml` depends
+//! on `xenon-core` only (ARCH-REQ-1's edge set, enforced by
+//! `crates/xenon-core/tests/layer_check.rs` against dev-dependencies too).
+//!
+//! Narrower than SPEC-11's full `edit` citation in one more documented
+//! way: no stdin (`-` for `FILE` or `--txn`), the same CLI-REQ-9 omission
+//! every other command here already has.
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -372,6 +452,7 @@ usage:
     xenon verify FILE [--json] [--fail-on error|warning|info|never]
     xenon debug-bundle FILE [--op render|verify] [--slide N] [--scale S] [--format F] [--include-input] -o OUT.zip
     xenon repro BUNDLE.zip [--input FILE] [--force]
+    xenon edit FILE --txn TXN.json [-o OUT.pptx | --dry-run] [--json]
     xenon version
 
     FILE           path to a .pptx package
@@ -413,9 +494,10 @@ usage:
                    reports)
     --check        (serialize only) round-trip and report, write nothing;
                    mutually exclusive with -o
-    --json         (open/inspect/serialize only) print the summary /
-                   model-view / loss report as one JSON document on stdout
-                   instead of human-readable lines
+    --json         (open/inspect/serialize/edit only) print the summary /
+                   model-view / loss report / apply_transaction result as
+                   one JSON document on stdout instead of human-readable
+                   lines
     --op OP        (debug-bundle only) which operation to capture, 'render'
                    (default) or 'verify' -- 'verify' runs
                    xenon_core::verify::verify_document instead of a render
@@ -431,6 +513,18 @@ usage:
                    recorded input SHA-256, never trusted blindly
     --force        (repro only) proceed despite an engine-version mismatch
                    between the bundle and this binary (SPEC-19 Edge cases)
+    --txn TXN.json (edit only) path to a JSON file holding the transaction
+                   ({\"ops\":[...]}) passed verbatim to
+                   Engine::apply_transaction; NOT a literal JSON value on
+                   the command line (SPEC-11's own --txn TXN.json citation
+                   names a file)
+    --dry-run      (edit only) apply_transaction runs for real against a
+                   private, process-local Engine and its result JSON
+                   prints, but nothing is written to -o; mutually
+                   exclusive with -o. A REJECTED transaction under
+                   --dry-run exits 1 (SPEC-11's own edit citation),
+                   narrower than every other command's usual 2-or-3 split
+                   -- see crates/xenon-cli/src/main.rs's own doc comment
 
 `debug-bundle --op verify` covers SPEC-19 OBS-REQ-7's `report.json` member
 (a real xenon_core::verify::verify_document run); `stage_trace.json` still
@@ -451,10 +545,17 @@ runs, the report is a fixed constant labelled \"detector\":\"not-run\", and
 SPEC-11's \"exit 1 if unexplained > 0\" gate consequently cannot fire. The
 full statement is printed to stderr on every successful `serialize` run.
 
+`edit` reaches Engine::apply_transaction, whose frozen v0.1 op grammar
+covers only 3 of xenon_model::edit's 36 write primitives (set_run_text,
+set_shape_transform, reset_all -- DM-REQ-17's own whitelist, not a limit
+this CLI invented); --changeset-out is not implemented and is rejected as
+an unrecognized flag (exit 3) -- see crates/xenon-cli/src/main.rs's own
+doc comment for why.
+
 Only `render` (single-slide or --all batch), `thumbnails`, `serialize`,
-`open`, `inspect`, `verify`, `debug-bundle`, `repro`, and `version` exist
-so far -- see crates/xenon-cli/src/main.rs's own doc comment for the
-SPEC-11 subset this covers.";
+`open`, `inspect`, `verify`, `debug-bundle`, `repro`, `edit`, and
+`version` exist so far -- see crates/xenon-cli/src/main.rs's own doc
+comment for the SPEC-11 subset this covers.";
 
 fn main() -> ExitCode {
     let _obs_guard = obs::install_from_env(env!("CARGO_PKG_VERSION"));
@@ -468,6 +569,7 @@ fn main() -> ExitCode {
         Some("verify") => run_verify(&args[1..]),
         Some("debug-bundle") => run_debug_bundle(&args[1..]),
         Some("repro") => run_repro(&args[1..]),
+        Some("edit") => run_edit(&args[1..]),
         Some("version") => run_version(),
         Some("--help") | Some("-h") => {
             eprintln!("{USAGE}");
@@ -1774,6 +1876,211 @@ fn run_serialize(args: &[String]) -> ExitCode {
     // that printed no caveat would be the exact dishonesty this command
     // exists to avoid.
     eprintln!("{SERIALIZE_LOSS_CAVEAT}");
+    ExitCode::SUCCESS
+}
+
+struct EditArgs {
+    file: String,
+    /// `--txn TXN.json`: a file **path** (SPEC-11's own citation names a
+    /// file, not an inline value), read whole and passed to
+    /// `Engine::apply_transaction` byte-for-byte -- this crate parses none
+    /// of it (CLI-INV-1; `xenon_core::transaction`'s grammar, not
+    /// nameable from here since that module is `pub(crate)`, is the only
+    /// parser).
+    txn_path: String,
+    /// `Some` iff the post-apply bytes are to be written. There is
+    /// deliberately no separate `dry_run: bool` field: [`parse_edit_args`]
+    /// enforces that `--dry-run` and `-o` are mutually exclusive AND that
+    /// exactly one of them is present, so `out.is_none()` **is**
+    /// `--dry-run` mode, as a parser postcondition rather than as two
+    /// fields that could drift out of agreement (same pattern
+    /// `SerializeArgs`'s own `out` field already uses for `--check`).
+    out: Option<String>,
+    json: bool,
+}
+
+/// Hand-rolled flag parsing, same posture as [`parse_render_args`]'s own
+/// doc comment. `--changeset-out CS.json` is a SPEC-11-named flag that
+/// falls through to the `unrecognized flag` arm (exit 3) rather than being
+/// accepted and silently ignored -- see this module's own top-of-file doc
+/// comment for the two independent reasons it is not implemented.
+fn parse_edit_args(args: &[String]) -> Result<EditArgs, String> {
+    let mut file: Option<String> = None;
+    let mut txn_path: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut dry_run = false;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--txn" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--txn requires a value".to_string())?;
+                txn_path = Some(v.clone());
+            }
+            "-o" | "--out" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "-o/--out requires a value".to_string())?;
+                out = Some(v.clone());
+            }
+            "--dry-run" => dry_run = true,
+            "--json" => json = true,
+            "--changeset-out" => {
+                return Err(
+                    "--changeset-out is not implemented: SPEC-11's own App. L C.6.6 ChangeSet \
+                     result-projection schema (txn_id/seq) is not published anywhere in this \
+                     workspace, and even the untyped ChangeSet this session already tracks is \
+                     not nameable from xenon-cli under ARCH-REQ-1 -- see \
+                     crates/xenon-cli/src/main.rs's own doc comment"
+                        .to_string(),
+                );
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            positional if file.is_none() => {
+                file = Some(positional.to_string());
+            }
+            extra => {
+                return Err(format!("unexpected extra argument {extra:?}"));
+            }
+        }
+        i += 1;
+    }
+
+    let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
+    let txn_path = txn_path.ok_or_else(|| "missing required --txn TXN.json".to_string())?;
+    if dry_run && out.is_some() {
+        return Err("--dry-run writes nothing; it cannot be combined with -o/--out".to_string());
+    }
+    if !dry_run && out.is_none() {
+        return Err(
+            "missing required -o/--out OUT.pptx (or pass --dry-run to write nothing)".to_string(),
+        );
+    }
+    Ok(EditArgs {
+        file,
+        txn_path,
+        out,
+        json,
+    })
+}
+
+/// `xenon edit FILE --txn TXN.json [-o OUT.pptx | --dry-run] [--json]`
+/// (SPEC-11 v1.9 expansion's own row) over [`Engine::apply_transaction`].
+/// See this module's own top-of-file doc comment for: the exact 3-of-36
+/// write-primitive scope this inherits from DM-REQ-17's frozen v0.1 op
+/// grammar (not a limit invented here), why `--dry-run`'s rejection exit
+/// code (1) differs from every other command's usual 2-or-3 split, and why
+/// `--changeset-out` is rejected rather than silently ignored.
+///
+/// Exit codes: 0 applied (and, absent `--dry-run`, written to `-o`); 1
+/// ONLY for a `--dry-run` run whose transaction was rejected (SPEC-11's
+/// own edit-citation sentence); 2 the engine said no -- `Package::open`
+/// failed on `FILE`, or (outside `--dry-run`) `apply_transaction` rejected
+/// the transaction with a non-`E_INVALID_ARG` code, or an `-o` write's own
+/// `E_*` (there is none today: `fs::write` failures are reported as exit 4
+/// instead, per the same input/output-vs-engine split every other command
+/// here uses); 3 usage (bad/missing/extra flags, `--changeset-out`, or
+/// (outside `--dry-run`) `apply_transaction` rejecting with
+/// `E_INVALID_ARG` at its own `apply_transaction` stage -- a malformed
+/// `--txn` file is the caller's mistake, not the document's, the same
+/// `render`-established precedent [`xn_error_exit_code`] already encodes);
+/// 4 `FILE`/`--txn` could not be read, or `-o` could not be written.
+fn run_edit(args: &[String]) -> ExitCode {
+    let parsed = match parse_edit_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon edit: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let bytes = match fs::read(&parsed.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xenon edit: cannot read {:?}: {e}", parsed.file);
+            return ExitCode::from(4);
+        }
+    };
+
+    let txn_json = match fs::read_to_string(&parsed.txn_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("xenon edit: cannot read {:?}: {e}", parsed.txn_path);
+            return ExitCode::from(4);
+        }
+    };
+
+    let mut engine = match open_engine_for("edit", &bytes) {
+        Ok(e) => e,
+        Err(code) => return ExitCode::from(code),
+    };
+
+    let result_json = match engine.apply_transaction(&txn_json) {
+        Ok(json) => json,
+        Err(e) => {
+            // CLI-REQ-2: exit-2/3 failures name their E_* code on stderr,
+            // same convention as every other command in this file. No
+            // "per-op table (C.6.6)" exists to print instead -- see this
+            // module's own top-of-file doc comment for why that citation
+            // cannot be honestly implemented.
+            eprintln!("xenon edit: {e}");
+            if parsed.out.is_none() {
+                // SPEC-11's own edit-citation sentence: "rejection ...
+                // exits 1" is written specifically for --dry-run, and
+                // applies to ANY apply_transaction rejection under it
+                // (E_INVALID_ARG or E_MUTATION_REJECTED alike) -- this is
+                // the one command/flag combination where that sentence
+                // overrides the general v1.9 matrix mapping.
+                return ExitCode::from(1);
+            }
+            return ExitCode::from(xn_error_exit_code(&e));
+        }
+    };
+
+    match &parsed.out {
+        None => {
+            // --dry-run: apply_transaction already ran for real against
+            // this process-local Engine (validation is the engine's own,
+            // never reimplemented here per CLI-INV-1) -- only the -o write
+            // is skipped, and nothing survives this process's exit either
+            // way.
+            if parsed.json {
+                println!("{result_json}");
+            } else {
+                println!("xenon edit: dry run OK for {}: {result_json}", parsed.file);
+            }
+        }
+        Some(out_path) => {
+            // Engine::document_bytes's own doc comment: "exactly what the
+            // last successful mutation produced", not a re-serialize with
+            // serialize's zero-silent-loss check -- apply_transaction's
+            // own adopt_mutation step is what already produced these
+            // bytes.
+            let out_bytes = engine.document_bytes();
+            if let Err(e) = fs::write(out_path, out_bytes) {
+                eprintln!("xenon edit: cannot write {out_path:?}: {e}");
+                return ExitCode::from(4);
+            }
+            if parsed.json {
+                println!("{result_json}");
+                eprintln!("xenon edit: wrote {out_path} ({} bytes)", out_bytes.len());
+            } else {
+                println!(
+                    "edited {} -> {out_path} ({} bytes)",
+                    parsed.file,
+                    out_bytes.len()
+                );
+                println!("{result_json}");
+            }
+        }
+    }
     ExitCode::SUCCESS
 }
 
