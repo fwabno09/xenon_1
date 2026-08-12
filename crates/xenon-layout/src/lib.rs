@@ -47,11 +47,23 @@
 //! [`fill::measure_segmentation`]'s own flattening of a
 //! [`segment::TextSegmentation`] into measured tokens — vertical stacking
 //! (`lnSpc`, needs real font metrics), BiDi reorder-per-line, and step 7
-//! (tabs) remain open. Still entirely unimplemented: theme color/font
-//! resolution, autofit, the preset-geometry evaluator.
+//! (tabs) remain open. [`autofit::recompute_font_scale`] lands LR-A5's
+//! *recomputation* clause — the integer bisection of `fontScale` over
+//! `[25000, 100000]`, its two termination bounds and its round-down to a
+//! multiple of 250 — as a pure function over a caller-supplied fit probe.
+//! Narrower than "autofit is done", and that module's own doc comment says
+//! exactly how: the *measurement* half cannot be supplied from this crate
+//! yet (no vertical stacking, hence no stacked height), LR-A5's fidelity
+//! *precondition* ("the body's text was not mutated this session") has no
+//! signal anywhere in the workspace to test against, `@lnSpcReduction` is
+//! out of scope by LR-A5's own "v0.1 adjusts `fontScale` only", `spAutoFit`
+//! is untouched, and nothing calls the bisection from a render entry point.
+//! Still entirely unimplemented: theme color/font resolution, the
+//! preset-geometry evaluator.
 #![forbid(unsafe_code)]
 
 pub mod affine;
+pub mod autofit;
 pub mod bidi;
 pub mod color;
 pub mod fill;
