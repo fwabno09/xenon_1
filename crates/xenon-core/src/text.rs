@@ -17,10 +17,29 @@
 //! the first run's own (plain) style; every run's own authoring now
 //! resolves and paints independently.
 //!
-//! Still no bullets, no justification, and still no paragraph/list-style/
-//! placeholder `a:pPr/a:defRPr`/`p:lstStyle` chain resolution — direct run
-//! properties only, the same narrow-first-slice posture every other
-//! resolver in this crate takes. Line breaking/wrapping *within* a
+//! Still no bullets, no justification, and (with one narrow exception)
+//! still no paragraph/list-style/placeholder `a:pPr/a:defRPr`/`p:lstStyle`
+//! chain resolution — direct run properties only, the same narrow-first-
+//! slice posture every other resolver in this crate takes. **The one
+//! exception**: a placeholder run's own **text color**, when neither the
+//! run itself nor its owning shape's `p:style/a:fontRef` resolves one
+//! ([`resolve_run_color_full`]'s own two tiers), now falls through one
+//! further tier — the matching **layout**, then **master**, placeholder
+//! shape's own `p:txBody/a:lstStyle/a:lvlNpPr` entry at the run's own
+//! paragraph level ([`placeholder_lst_style_color`],
+//! [`crate::theme::resolve_lst_style_level_color`]) — closing a real,
+//! pixel-verified `Test_Examples/pptx/poi_themes.pptx` slide1 bug (the
+//! "Subtitle 2" `subTitle` placeholder's own muted-gray color, authored
+//! only on its slideLayout's own matching placeholder, previously
+//! resolving to opaque black). Font **size** does not yet have this
+//! layout tier (only the master `p:txStyles` tier, [`resolve_shape_text_
+//! runs`]'s own doc comment); paragraph **alignment**
+//! ([`resolve_slide_paragraph_aligns`]) and the text-frame's own
+//! **vertical anchor** (`a:bodyPr@anchor`, not read anywhere in this
+//! crate at all) still have no placeholder-chain resolution whatsoever —
+//! see `docs/PROGRESS.md`'s own entry for this run for why those two were
+//! investigated and deliberately left for a follow-up, not folded into
+//! this same change. Line breaking/wrapping *within* a
 //! paragraph now happens, but not here: this module still resolves each
 //! run's own full, unwrapped text/glyphs exactly as before (it has no
 //! access to a shape's own resolved layout width — that lives in
@@ -93,7 +112,7 @@ use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
     AlignKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue, Paragraph,
-    PctOrPts, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
+    PctOrPts, PhRef, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
@@ -102,8 +121,8 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
-    color_transform_ops_from_children, parse_hex_rgb, preset_color_rgb, resolve_scheme_color_name,
-    resolve_shape_font_ref_color, ClrMap, ColorScheme, FontScheme,
+    color_transform_ops_from_children, parse_hex_rgb, preset_color_rgb, resolve_lst_style_level_color,
+    resolve_scheme_color_name, resolve_shape_font_ref_color, ClrMap, ColorScheme, FontScheme,
 };
 
 /// ECMA's own `a:rPr@sz` terminal default (`spec01.tex`'s `a:rPr` table:
@@ -1249,7 +1268,7 @@ pub fn resolve_slide_text_runs(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<ResolvedTextRun> {
-    resolve_slide_text_runs_inner(tree, None, None, clr_map, scheme)
+    resolve_slide_text_runs_inner(tree, None, None, None, None, clr_map, scheme)
 }
 
 /// [`resolve_slide_text_runs`], but with **placeholder text-size
@@ -1285,19 +1304,51 @@ pub fn resolve_slide_text_runs(
 /// [`resolve_run_color_full`]'s own tier-1 transform-chain lookup — see
 /// that function's own doc comment. `None` degrades tier 1 to base-color-
 /// only, same as [`resolve_slide_text_runs`].
+///
+/// **`layout_tree`/`master_shape_tree`** (the already-lifted, *typed*
+/// [`ShapeTree`]s for the slide's own slideLayout and that layout's own
+/// slideMaster — the identical pair [`crate::render::
+/// resolve_slide_scene_with_theme`] already computes and passes to
+/// [`xenon_layout::scene::resolve_scene_with_chain`] for geometry, and to
+/// `crate::theme::resolve_slide_fills_with_chain`/
+/// `resolve_slide_strokes_with_chain` for fill/line color): a run whose
+/// color resolves nothing from either of [`resolve_run_color_full`]'s own
+/// two tiers, and whose shape has a `p:ph` link, now falls through one
+/// further tier — [`placeholder_lst_style_color`], the *matching*
+/// placeholder shape's own `p:txBody/a:lstStyle` entry at this run's own
+/// paragraph level, tried on `layout_tree` first, then `master_shape_tree`
+/// (LR-A1 step 3's usual "first explicit value along slide→layout→master
+/// wins" walk, via the identical [`xenon_layout::placeholder::
+/// resolve_placeholder_property`] engine the geometry/fill/line
+/// categories already share). Either argument `None` simply skips that
+/// level's lookup (graceful degrade, same posture `master_tree: None`
+/// already has for the size tier) — never a panic or a fabricated color.
 #[must_use]
 pub fn resolve_slide_text_runs_with_chain(
     tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
     slide_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<ResolvedTextRun> {
-    resolve_slide_text_runs_inner(tree, master_tree, slide_tree, clr_map, scheme)
+    resolve_slide_text_runs_inner(
+        tree,
+        layout_tree,
+        master_shape_tree,
+        master_tree,
+        slide_tree,
+        clr_map,
+        scheme,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_slide_text_runs_inner(
     tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
     slide_tree: Option<&RawTree>,
     clr_map: &ClrMap,
@@ -1310,6 +1361,8 @@ fn resolve_slide_text_runs_inner(
     let mut out = Vec::new();
     collect_text_runs(
         &tree.shapes,
+        layout_tree,
+        master_shape_tree,
         master_tree,
         slide_tree,
         clr_map,
@@ -1320,8 +1373,11 @@ fn resolve_slide_text_runs_inner(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_text_runs(
     nodes: &[ShapeNode],
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
     slide_tree: Option<&RawTree>,
     clr_map: &ClrMap,
@@ -1334,6 +1390,8 @@ fn collect_text_runs(
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 out.extend(resolve_shape_text_runs(
                     s,
+                    layout_tree,
+                    master_shape_tree,
                     master_tree,
                     slide_tree,
                     clr_map,
@@ -1344,6 +1402,8 @@ fn collect_text_runs(
             ShapeNode::Group(g) => {
                 collect_text_runs(
                     &g.children,
+                    layout_tree,
+                    master_shape_tree,
                     master_tree,
                     slide_tree,
                     clr_map,
@@ -1385,8 +1445,11 @@ fn shape_normal_autofit_pct1000(body_pr: Option<&BodyPr>) -> Option<(i32, i32)> 
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_shape_text_runs(
     shape: &Shape,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
     slide_tree: Option<&RawTree>,
     clr_map: &ClrMap,
@@ -1424,6 +1487,23 @@ fn resolve_shape_text_runs(
                 shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
                     master_tx_style_sz_centipt(mt, ph.ph_type.as_deref(), level)
                 });
+            // This run's own placeholder-chain text-color tier -- see
+            // [`placeholder_lst_style_color`]'s own doc comment. Computed
+            // once per paragraph (same "level can differ paragraph-to-
+            // paragraph" reasoning as `placeholder_sz_centipt` just
+            // above), consulted only as a fallback *after*
+            // [`resolve_run_color_full`]'s own two tiers both resolve
+            // nothing (see [`resolve_paragraph_text_runs`]).
+            let placeholder_color = shape.ph.as_ref().and_then(|ph| {
+                placeholder_lst_style_color(
+                    ph,
+                    level,
+                    layout_tree,
+                    master_shape_tree,
+                    clr_map,
+                    scheme,
+                )
+            });
             resolve_paragraph_text_runs(
                 shape,
                 slide_tree,
@@ -1435,9 +1515,46 @@ fn resolve_shape_text_runs(
                 font_scale_pct1000,
                 default_sz_centipt,
                 placeholder_sz_centipt,
+                placeholder_color,
             )
         })
         .collect()
+}
+
+/// **The placeholder text-color chain's one new tier**: `ph`'s matching
+/// placeholder shape in `layout_tree`, then (if that level has no value)
+/// `master_shape_tree` — the exact LR-A1 step 3 "first explicit value
+/// along slide→layout→master wins" walk
+/// [`xenon_layout::placeholder::resolve_placeholder_property`] already
+/// implements once, generically, for the geometry/fill/line categories
+/// (`xenon_layout::placeholder`'s own module doc: "Any future property
+/// category ... should ... drive it through this one matching/level-walk
+/// function") — reused here, unmodified, for a fourth: text color's own
+/// `a:lstStyle` tier. The per-shape extraction closure is
+/// [`crate::theme::resolve_lst_style_level_color`], applied to the
+/// matched candidate's own `p:txBody`'s `UnknownBag`
+/// (`candidate.body.as_ref()?.unknown` — a candidate with no `p:txBody`
+/// at all, e.g. a placeholder authored with an empty run-less shape,
+/// simply has nothing to extract, same "skip this level" treatment as a
+/// matched shape with no `a:lstStyle` child).
+fn placeholder_lst_style_color(
+    ph: &PhRef,
+    level: u8,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    xenon_layout::placeholder::resolve_placeholder_property(
+        ph,
+        layout_tree,
+        master_shape_tree,
+        |candidate| {
+            let body = candidate.body.as_ref()?;
+            resolve_lst_style_level_color(&body.unknown, level, clr_map, scheme)
+        },
+    )
+    .map(|(color, _level)| color)
 }
 
 /// **FIX-PLAN-001 §3.3**: which of `p:txStyles`' three lists a
@@ -1533,7 +1650,7 @@ fn master_tx_style_sz_centipt(
         .and_then(|s| s.parse().ok())
 }
 
-#[allow(clippy::too_many_arguments)] // three more than the base 6 (title-aware terminal default + FIX-PLAN-001 §3.3's placeholder_sz_centipt + resolve_run_color_full's slide_tree, folded in alongside the shape reference that replaced the bare shape_id)
+#[allow(clippy::too_many_arguments)] // four more than the base 6 (title-aware terminal default + FIX-PLAN-001 §3.3's placeholder_sz_centipt + resolve_run_color_full's slide_tree + this run's own placeholder_color, folded in alongside the shape reference that replaced the bare shape_id)
 fn resolve_paragraph_text_runs(
     shape: &Shape,
     slide_tree: Option<&RawTree>,
@@ -1545,6 +1662,7 @@ fn resolve_paragraph_text_runs(
     font_scale_pct1000: Option<i32>,
     default_sz_centipt: i32,
     placeholder_sz_centipt: Option<i32>,
+    placeholder_color: Option<ResolvedColor>,
 ) -> Vec<ResolvedTextRun> {
     para.runs
         .iter()
@@ -1584,9 +1702,18 @@ fn resolve_paragraph_text_runs(
                 .unwrap_or(sz_centipt),
                 None => sz_centipt,
             };
+            // The same closest-wins chain as size, one tier further:
+            // (1) the run's own direct color, or its owning shape's own
+            // `p:style/a:fontRef` ([`resolve_run_color_full`]'s own two
+            // tiers); (2) absent both, this paragraph's own placeholder-
+            // chain `a:lstStyle` color (`placeholder_color`, computed once
+            // per paragraph by the caller -- see
+            // [`placeholder_lst_style_color`]); (3) the hardcoded terminal
+            // default, unchanged.
             let color_spec = run.r_pr.as_ref().and_then(|p| p.color.as_ref());
             let color =
                 resolve_run_color_full(color_spec, slide_tree, &shape.unknown, clr_map, scheme)
+                    .or(placeholder_color)
                     .unwrap_or(DEFAULT_TEXT_COLOR);
             // Real, bundled font bytes always parse (proven by
             // `crate::fonts`'s own tests) -- `?` here is REL-REQ-5
@@ -1619,6 +1746,7 @@ fn resolve_paragraph_text_runs(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use xenon_xml::emit::Anchor;
     use xenon_model::tree::{
         BodyPr, Bullet, BulletFont, BulletSize, ChildRef, FontFace, ParaProps, PhRef, Run, RunKind,
         RunProps, SpPr, TextBody,
@@ -1709,6 +1837,25 @@ mod tests {
             paragraphs,
             unknown_attrs: vec![],
             unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    /// [`text_body`]'s sibling for the placeholder-chain text-color tests
+    /// below: a `p:txBody` whose own `UnknownBag` carries one raw
+    /// `<a:lstStyle>...</a:lstStyle>` entry, the same shape a real
+    /// slideLayout/slideMaster placeholder's own captured bag has
+    /// (`xenon_model::tree::TextBody`'s own doc comment: `a:lstStyle`
+    /// stays unmodeled). Mirrors `crate::theme::tests::bag_with`'s own
+    /// "one entry, `Anchor::AtStart`" construction.
+    fn text_body_with_lst_style(paragraphs: Vec<Paragraph>, lst_style_xml: &[u8]) -> TextBody {
+        let mut bag = UnknownBag::new();
+        bag.push(Anchor::AtStart, lst_style_xml.to_vec());
+        TextBody {
+            body_pr: None,
+            paragraphs,
+            unknown_attrs: vec![],
+            unknown: bag,
             at: at(),
         }
     }
@@ -2616,7 +2763,7 @@ mod tests {
         let scheme = fixture_theme_scheme();
         let clr_map = fixture_clr_map();
         let runs =
-            resolve_slide_text_runs_with_chain(&tree, None, Some(&raw_tree), &clr_map, &scheme);
+            resolve_slide_text_runs_with_chain(&tree, None, None, None, Some(&raw_tree), &clr_map, &scheme);
         let brown = runs
             .iter()
             .find(|r| r.text == "brown")
@@ -2651,7 +2798,7 @@ mod tests {
         let scheme = fixture_theme_scheme();
         let clr_map = fixture_clr_map();
         let runs =
-            resolve_slide_text_runs_with_chain(&tree, None, Some(&raw_tree), &clr_map, &scheme);
+            resolve_slide_text_runs_with_chain(&tree, None, None, None, Some(&raw_tree), &clr_map, &scheme);
         let poi = runs
             .iter()
             .find(|r| r.text == "POI")
@@ -2716,6 +2863,198 @@ mod tests {
             resolve_run_color_full(None, None, &bag, &clr_map, &scheme),
             None
         );
+    }
+
+    // -- placeholder text-COLOR chain (resolve_slide_text_runs_with_chain's
+    // -- new layout/master `a:lstStyle` tier, `placeholder_lst_style_color`) --
+
+    fn shape_tree_of(shapes: Vec<ShapeNode>) -> ShapeTree {
+        ShapeTree {
+            shapes,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    /// The real `poi_themes.pptx` slide1 bug, reproduced as a minimal
+    /// synthetic fixture: a `subTitle` placeholder run with no color of
+    /// its own, and no `p:style` on its owning shape either, must
+    /// inherit its matching **layout** placeholder's own `a:lstStyle`
+    /// level-0 color -- the exact tier this run adds.
+    #[test]
+    fn resolve_slide_text_runs_with_chain_inherits_a_placeholder_color_from_the_layouts_own_lst_style(
+    ) {
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "s#1",
+            "subTitle",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "No subtitle",
+                None,
+            )])])),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "l#1",
+            "subTitle",
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr algn="ctr"><a:defRPr><a:solidFill><a:schemeClr val="tx1"><a:tint val="75000"/></a:schemeClr></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            None,
+            None,
+            &clr_map,
+            &scheme,
+        );
+        let expected =
+            apply_color_transforms((0, 0, 0), &[ColorTransformOp::Tint(75_000)]);
+        assert_eq!(runs[0].color, expected);
+        assert_ne!(
+            runs[0].color, DEFAULT_TEXT_COLOR,
+            "must not fall all the way to opaque black when the layout's own \
+             lstStyle resolves a color"
+        );
+    }
+
+    /// The layout's own matching placeholder has an `a:lstStyle` with no
+    /// entry at this run's own level (self-closing) -- "skip this level",
+    /// falling through to the **master's** own matching placeholder
+    /// instead, the identical "first explicit value along slide→layout→
+    /// master wins" walk the geometry/fill/line categories already have.
+    #[test]
+    fn resolve_slide_text_runs_with_chain_falls_through_to_master_when_the_layout_placeholder_has_no_lst_style_entry(
+    ) {
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "s#1",
+            "subTitle",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "l#1",
+            "subTitle",
+            Some(text_body_with_lst_style(vec![], br#"<a:lstStyle/>"#)),
+        )]);
+        // "body" is type-equivalent to "subTitle" per LR-REQ-23 rule 3
+        // (both idx-less here) -- the same equivalence class a real
+        // subTitle-in-a-title-layout deck's own master placeholder is
+        // typically authored under.
+        let master_tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "m#1",
+            "body",
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="445566"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            Some(&layout_tree),
+            Some(&master_tree),
+            None,
+            None,
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0x44,
+                g: 0x55,
+                b: 0x66,
+                a: 255,
+            },
+            "an empty layout-level lstStyle entry must fall through to the master's own"
+        );
+    }
+
+    /// A run with its own direct color must never be overridden by the
+    /// placeholder chain, even when the matching layout placeholder also
+    /// has an `a:lstStyle` color of its own -- direct properties always
+    /// win, unchanged precedence.
+    #[test]
+    fn resolve_slide_text_runs_with_chain_prefers_the_runs_own_direct_color_over_the_placeholder_chain(
+    ) {
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let own_color = ColorSpec {
+            value: ColorValue::Scheme("accent2".to_string()),
+            at: at(),
+        };
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "s#1",
+            "subTitle",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "X",
+                Some(r_pr_with_sz_and_color(None, Some(own_color))),
+            )])])),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "l#1",
+            "subTitle",
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:schemeClr val="tx1"><a:tint val="75000"/></a:schemeClr></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            None,
+            None,
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0xC0,
+                g: 0x50,
+                b: 0x4D,
+                a: 255,
+            },
+            "the run's own direct accent2 color must win over the placeholder chain"
+        );
+    }
+
+    /// A non-placeholder shape (`shape.ph == None`) must never consult the
+    /// placeholder chain at all, even when a same-shaped layout/master
+    /// entry happens to exist -- falls straight to the hardcoded terminal
+    /// default, same as before this tier existed.
+    #[test]
+    fn resolve_slide_text_runs_with_chain_does_not_fabricate_a_color_for_a_non_placeholder_shape()
+    {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let tree = shape_tree_of(vec![shape_with_body(
+            "s#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "l#1",
+            "subTitle",
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="445566"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            None,
+            None,
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(runs[0].color, DEFAULT_TEXT_COLOR);
     }
 
     #[test]

@@ -2533,23 +2533,30 @@ fn placeholder_with_no_own_line_color_inherits_its_layout_placeholders_line_colo
     let idx = ((top_row * w + mid_col) * 4) as usize;
     let got = &pixels[idx..idx + 4];
 
-    // Same 50/50 top-edge hairline-stroke-over-fill reasoning as the
-    // twentieth run's real-world direct/style-ref stroke tests: the
-    // shape's top edge sits exactly on an integer device-pixel boundary,
-    // so the 1px hairline stroke centered on it blends ~50/50 with the
-    // fill immediately below it.
-    let expected: [u8; 3] = [
-        ((u16::from(fill.r) + u16::from(stroke.r)) / 2) as u8,
-        ((u16::from(fill.g) + u16::from(stroke.g)) / 2) as u8,
-        ((u16::from(fill.b) + u16::from(stroke.b)) / 2) as u8,
-    ];
-    for (ch, (&g, &e)) in got[..3].iter().zip(expected.iter()).enumerate() {
-        assert!(
-            (i16::from(g) - i16::from(e)).abs() <= 4,
-            "channel {ch}: got {g}, expected ~{e} (fill/inherited-stroke \
-             50/50 AA blend, +-4 tolerance) -- pixels: {got:?}"
-        );
-    }
+    // This was a 50/50 fill/stroke AA blend before `xenon-raster`'s own
+    // `5723e1a` ("pixel-snap hairline strokes to fix boundary-AA
+    // dilution"): the shape's top edge sits exactly on an integer
+    // device-pixel boundary, and that commit's whole point was to stop a
+    // boundary-aligned hairline stroke's coverage from diluting 50/50
+    // across the two neighboring rows the way `tinyskia`'s analytic AA
+    // used to spread it — `snap_hairline_axis`/`snap_hairline_quad` now
+    // snap the stroke geometry so it paints one crisp, fully opaque row
+    // instead (see that commit's own `xenon-raster::backend` doc
+    // comments). This test predates that fix (it lives in a different
+    // crate than the one that commit touched, so it was never updated
+    // alongside it) and was asserting the *old*, now-superseded diluted-
+    // blend expectation — a real, if narrow, cross-crate gap the fix
+    // itself left behind, caught here by a full `cargo test --workspace`
+    // run rather than `cargo test -p xenon-raster` alone. The sampled
+    // pixel is now the inherited stroke's own pure color, unblended.
+    let got_rgb: [u8; 3] = [got[0], got[1], got[2]];
+    assert_eq!(
+        got_rgb,
+        [stroke.r, stroke.g, stroke.b],
+        "the snapped hairline stroke must paint this boundary row as its \
+         own full, unblended color (inherited from the layout placeholder's \
+         a:ln/accent2), not a diluted 50/50 blend with the fill"
+    );
 }
 
 /// The simple/chain-only paths must still be unaffected -- they resolve
@@ -5286,6 +5293,84 @@ fn real_world_poi_pptx2svg_slide1_run_color_applies_transform_chain_and_style_re
         (poi.color.r, poi.color.g, poi.color.b),
         (0xFF, 0xFF, 0xFF),
         "\"Oval 5\"'s own p:style/a:fontRef names lt1 (white) in this deck's theme"
+    );
+}
+
+/// The real, pixel-verified `Test_Examples/pptx/poi_themes.pptx` slide1
+/// bug this run closes: "Subtitle 2" (`p:ph type="subTitle" idx="1"`,
+/// `cNvPr id="3"`) has a completely empty `<p:spPr/>` (no `a:xfrm`) and an
+/// equally empty `<a:lstStyle/>` of its own, with no `p:style` on the
+/// shape and no color on its one run either -- so its real, muted-gray
+/// color (real PowerPoint 16.0 COM export: RGB(137,137,137), confirmed
+/// by direct pixel sampling) is authored *only* on this slide's own
+/// `ppt/slideLayouts/slideLayout1.xml`'s matching `subTitle idx="1"`
+/// placeholder's own `p:txBody/a:lstStyle/a:lvl1pPr/a:defRPr/a:solidFill`
+/// (`<a:schemeClr val="tx1"><a:tint val="75000"/></a:schemeClr>`) --
+/// previously unreachable by any resolver in this crate, always
+/// resolving to opaque black instead. "Title 1" (`ctrTitle`, `cNvPr
+/// id="2"`) is this fixture's own honest **negative** case: its own
+/// layout/master placeholders both have empty `<a:lstStyle/>` too, so it
+/// legitimately falls all the way to the hardcoded opaque-black terminal
+/// default either way -- proving this change is additive (the subtitle
+/// gains a real inherited color; the title's own, already-correct, black
+/// is untouched) rather than a blanket recolor.
+#[test]
+fn real_world_poi_themes_slide1_subtitle_inherits_its_gray_color_from_the_layouts_own_lst_style() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_themes.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+
+    let subtitle_id = ObjectId::derive_shape(slide1, 3); // "Subtitle 2"
+    let subtitle_run = scene
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == subtitle_id && r.paragraph_index == 0 && r.run_index == 0)
+        .expect("the subtitle run resolves");
+    assert_eq!(subtitle_run.text, "No subtitle", "sanity: the subtitle's own run text");
+    assert_ne!(
+        (subtitle_run.color.r, subtitle_run.color.g, subtitle_run.color.b),
+        (0, 0, 0),
+        "the subtitle placeholder must inherit its layout's own a:lstStyle \
+         color, not fall all the way to opaque black"
+    );
+    // Independently recomputed via the exact same pipeline
+    // (`xenon_layout::color::apply_color_transforms`) this fix wires in --
+    // tx1 -> dk1 -> sysClr windowText lastClr 000000 (this theme's own
+    // clrScheme) tinted 75%, not a hand-derived approximation.
+    let expected = xenon_layout::color::apply_color_transforms(
+        (0, 0, 0),
+        &[xenon_layout::color::ColorTransformOp::Tint(75_000)],
+    );
+    assert_eq!(
+        (subtitle_run.color.r, subtitle_run.color.g, subtitle_run.color.b),
+        (expected.r, expected.g, expected.b),
+    );
+    assert_eq!(
+        (subtitle_run.color.r, subtitle_run.color.g, subtitle_run.color.b),
+        (137, 137, 137),
+        "must match real PowerPoint 16.0's own COM-exported pixel color for this run"
+    );
+
+    let title_id = ObjectId::derive_shape(slide1, 2); // "Title 1"
+    let title_run = scene
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == title_id && r.paragraph_index == 0 && r.run_index == 0)
+        .expect("the title run resolves");
+    assert_eq!(title_run.text, "Standard Office theme");
+    assert_eq!(
+        (title_run.color.r, title_run.color.g, title_run.color.b),
+        (0, 0, 0),
+        "negative case: the title's own layout/master placeholders both have \
+         empty a:lstStyle, so it legitimately still resolves opaque black"
     );
 }
 

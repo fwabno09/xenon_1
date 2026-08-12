@@ -1725,6 +1725,107 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
 
+/// The true richest pair: both
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image`]'s
+/// `line_ends` and
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows`]'s
+/// `shadows` layered on together, rather than each other's `&[]`
+/// placeholder for the capability it doesn't carry — this is the
+/// function `xenon_core::render::render_slide_png_with_theme` (the
+/// pinned "current richest render entry point") actually calls, so both
+/// arrowhead decorations and outer drop shadows reach the same render.
+/// `line_ends = &[]` and/or `shadows = &[]` is behavior-identical to
+/// whichever of the two narrower siblings above is missing that
+/// capability, so this doesn't change any existing caller's output.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
+    ole_placeholders: &[ObjectId],
+    background_image: Option<&[u8]>,
+    background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
+    shadows: &[(ObjectId, ShadowPaint)],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        background_image,
+        background_tile,
+        line_ends,
+        shadows,
+    )?;
+    encode_png(buf.width, buf.height, &buf.pixels)
+}
+
+/// The direct JPEG sibling of
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows`]
+/// — identical parameters and paint pipeline, diverging only at the final
+/// [`encode_jpeg`] call, same relationship every other PNG/JPEG pair in
+/// this module already has.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
+    ole_placeholders: &[ObjectId],
+    background_image: Option<&[u8]>,
+    background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
+    shadows: &[(ObjectId, ShadowPaint)],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        background_image,
+        background_tile,
+        line_ends,
+        shadows,
+    )?;
+    encode_jpeg(buf.width, buf.height, &buf.pixels)
+}
+
 /// Paint one shape's own resolved [`GlyphRunPaint`] — see
 /// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs`]'s
 /// own doc comment for the documented pen-origin/baseline
