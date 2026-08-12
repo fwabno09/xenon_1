@@ -3,20 +3,32 @@
 //! every unsafe block carries the safety-comment template (App H PR checklist).
 #![deny(unsafe_code)] // per-site `#[allow(unsafe_code)]` + SAFETY comments (see Cargo.toml)
 
-//! **Current status: four of the fourteen `extern "C"` symbols exist** —
-//! [`abi::xn_open`], [`abi::xn_close`], [`abi::xn_model_view`], and
-//! [`buf::xn_free_buf`]. They are deliberately a spine rather than a
+//! **Current status: seven `extern "C"` symbols exist** —
+//! [`abi::xn_open`], [`abi::xn_close`], [`abi::xn_model_view`],
+//! [`buf::xn_free_buf`], and, added by the run that wrote this paragraph,
+//! [`lasterr::xn_take_last_error`], [`lasterr::xn_version`], and
+//! [`info::xn_get_library_info`]. The first four are a spine rather than a
 //! sample: between them they stand up the App L C.3 slot registry and its
 //! generation-checked handle validation ([`registry`]), the `XnBuf`
 //! allocate/hand-off/free ownership cycle ([`buf`]), C.3's fixed
 //! precondition order, and ARCH-REQ-12 panic containment ([`guard`]). The
-//! remaining ten symbols are inventoried by name in [`abi`]'s own module
-//! doc comment, along with the most user-visible consequence of their
-//! absence (`xn_take_last_error` is not among the four, so a C caller
-//! receives a catalog `int32_t` but cannot yet retrieve the API-REQ-27
-//! record behind it). There is no `include/xenon.h` and no `cbindgen`
-//! golden either — see [`abi`] for why that is an ARCH-REQ-18 intake
-//! question, not something this slice could settle.
+//! three new ones make that spine *diagnosable* rather than merely
+//! callable: a caller can now negotiate versions before it opens anything
+//! (C.13) and can retrieve the API-REQ-27 record behind any failing
+//! `int32_t` (C.6.8) instead of being told only which error class
+//! occurred.
+//!
+//! **`xn_cancel` is still absent, and that is a dependency rather than a
+//! decision.** App L C.3 defines it as "increments the slot's cancel
+//! epoch". No such epoch exists in `xenon-core` on this branch's base
+//! commit — `crates/xenon-core/src/cancel.rs` does not exist there and
+//! `Engine::cancel_handle` is described by `engine.rs`'s own doc comment
+//! as "still unimplemented". An FFI-local epoch invented here would be a
+//! second mechanism that no operation polls: a symbol returning `XN_OK`
+//! while cancelling nothing. The remaining symbols are inventoried by name
+//! in [`abi`]'s own module doc comment. There is no `include/xenon.h` and
+//! no `cbindgen` golden either — see [`abi`] for why that is an
+//! ARCH-REQ-18 intake question, not something this slice could settle.
 //!
 //! **The lint flip this required.** SPEC-02 ARCH-REQ-13 forbids `unsafe` in
 //! engine crates and App L C.3 names this crate as the single sanctioned
@@ -39,11 +51,15 @@
 pub mod abi;
 pub mod buf;
 pub mod guard;
+pub mod info;
+pub mod lasterr;
 pub mod registry;
 
 pub use abi::{xn_close, xn_model_view, xn_open, XnBlob, XnBuf};
 pub use buf::xn_free_buf;
 pub use guard::call_guarded;
+pub use info::{xn_get_library_info, XN_API_MAJOR, XN_API_MINOR};
+pub use lasterr::{xn_take_last_error, xn_version};
 pub use registry::XnHandle;
 pub use xenon_core::engine::{Blob, Engine};
 pub use xenon_core::error::{map_container_error, map_package_error, XnCode, XnError};

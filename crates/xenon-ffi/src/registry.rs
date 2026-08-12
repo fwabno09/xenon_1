@@ -93,6 +93,17 @@ struct Slot {
     /// lives and a registry bug here would be the worst possible place for
     /// one. It costs an uncontended lock per call.
     inner: Mutex<Option<Engine>>,
+    /// This handle's own API-REQ-27 error record, waiting to be drained by
+    /// `xn_take_last_error(h, ...)` — see [`crate::lasterr`] for why the
+    /// storage is per-handle rather than one process-wide `static`.
+    ///
+    /// **A separate `Mutex` from `inner`, on purpose.** App L C.3 exempts
+    /// `xn_take_last_error` from the `IDLE` to `BUSY` transition, so it
+    /// must be callable while an operation owns the slot. Parking the
+    /// record behind `inner`'s lock would make the drain block until a
+    /// long render finished — turning the one call a caller reaches for
+    /// *because* something went wrong into the call most likely to hang.
+    last_error: Mutex<Option<String>>,
 }
 
 fn registry() -> &'static [Slot] {
@@ -104,6 +115,7 @@ fn registry() -> &'static [Slot] {
                 generation: AtomicU32::new(0),
                 state: AtomicU8::new(FREE),
                 inner: Mutex::new(None),
+                last_error: Mutex::new(None),
             });
         }
         slots
@@ -120,6 +132,16 @@ fn registry() -> &'static [Slot] {
 /// `POISONED` slot state is the honest future fix.
 fn lock_slot(slot: &'static Slot) -> MutexGuard<'static, Option<Engine>> {
     slot.inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// [`lock_slot`]'s counterpart for the error channel, poison-tolerant for
+/// the same reason and with more force: the whole point of this storage is
+/// to be readable *after* something went wrong, so a panic that poisoned it
+/// must not be the thing that makes the diagnostic unreachable.
+fn lock_last_error(slot: &'static Slot) -> MutexGuard<'static, Option<String>> {
+    slot.last_error
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -217,6 +239,57 @@ where
     result
 }
 
+/// Park `record` (an API-REQ-27 JSON error record) as `handle`'s last
+/// error, replacing whatever was there.
+///
+/// Silently does nothing if `handle` no longer resolves. That is not
+/// laziness: the only way to get here with a dead handle is for another
+/// thread to have closed it between the operation failing and this call,
+/// and a record parked into a slot that has since been handed to a
+/// *different* document would be a diagnostic that lies. Dropping it is
+/// the conservative outcome, and the caller still receives the catalog
+/// code as the return value of its own call.
+///
+/// Returns nothing for the same reason: there is no useful action a caller
+/// could take on "your error record could not be filed".
+pub fn park_error(handle: XnHandle, record: String) {
+    if let Ok(slot) = resolve(handle) {
+        *lock_last_error(slot) = Some(record);
+    }
+}
+
+/// Drain `handle`'s last error record, leaving the slot's channel empty.
+///
+/// `Ok(None)` is the "no error waiting" case App L C.6.8 reports as an
+/// empty record, and is distinct from `Err(E_INVALID_HANDLE)`, which means
+/// the handle itself is not live. Deliberately does NOT take the slot
+/// `BUSY` (App L C.3 exempts `xn_take_last_error` from that transition),
+/// so this is callable while an operation is in flight on the same handle.
+pub fn take_error(handle: XnHandle) -> Result<Option<String>, i32> {
+    let slot = resolve(handle)?;
+    Ok(lock_last_error(slot).take())
+}
+
+/// How many slots currently hold a live engine — the `open_handles` field
+/// SPEC-07's `version()` field reference calls "the one mutable field, the
+/// handle-leak observable" (`specs/spec07.tex:138`), surfaced through
+/// [`crate::info::xn_get_library_info`].
+///
+/// A snapshot, not a synchronization point: with other threads opening and
+/// closing concurrently the number is already historical by the time it is
+/// returned. It is a leak *observable* — a number that should come back
+/// down — not a value to branch on.
+pub fn open_handle_count() -> u32 {
+    let live = registry()
+        .iter()
+        .filter(|slot| slot.state.load(Ordering::SeqCst) != FREE)
+        .count();
+    // `SLOT_COUNT` is 256, so this cannot truncate; written as a saturating
+    // conversion anyway because a silent wrap in a diagnostic field would
+    // be exactly the kind of lie this whole module is trying to avoid.
+    u32::try_from(live).unwrap_or(u32::MAX)
+}
+
 /// App L C.3's `xn_close` core: retire every outstanding handle for this
 /// slot, drop the engine, and mark the slot reusable.
 ///
@@ -228,6 +301,16 @@ where
 /// `E_INVALID_HANDLE` on the second call — App L C.6.8's "returns `XN_OK`
 /// on first close, `E_INVALID_HANDLE` after — teardown code may call it
 /// unconditionally".
+///
+/// **The error channel is cleared here, and that clear is load-bearing.**
+/// A slot outlives the engines that pass through it, so a record left
+/// behind by document A would still be sitting there when a later
+/// `xn_open` claims the same slot for document B — and B's caller,
+/// draining after some unrelated failure, would read A's `stage` and
+/// `message` and debug the wrong document. Clearing on release (while the
+/// slot is still held exclusively, before it is published as [`FREE`]) is
+/// what keeps a reused slot from leaking one document's diagnostics into
+/// the next one's.
 pub fn release(handle: XnHandle) -> Result<(), i32> {
     let slot = resolve(handle)?;
     slot.state
@@ -235,6 +318,7 @@ pub fn release(handle: XnHandle) -> Result<(), i32> {
         .map_err(|_| XnCode::Busy.as_i32())?;
     let engine = lock_slot(slot).take();
     drop(engine);
+    *lock_last_error(slot) = None;
     slot.generation.fetch_add(1, Ordering::SeqCst);
     slot.state.store(FREE, Ordering::SeqCst);
     Ok(())

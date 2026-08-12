@@ -1,33 +1,49 @@
-//! The `extern "C"` surface itself: App L C.7's POD structs and the first
-//! four of its fourteen callable symbols.
+//! The `extern "C"` surface itself: App L C.7's POD structs and the
+//! callable symbols built on them.
 //!
-//! **Which four, and why these.** App L C.7 freezes fourteen symbols for
-//! 0.1. This module implements [`xn_open`], [`xn_close`],
-//! [`xn_model_view`], and (in [`crate::buf`]) `xn_free_buf` — a spine
-//! rather than a sample. Together they exercise every mechanism the other
-//! ten need and none of them can be written without: the App L C.3 slot
-//! registry and its generation-checked handle validation
-//! ([`crate::registry`]), the `XnBuf` allocate/hand-off/free ownership
-//! cycle nine of the fourteen symbols share ([`crate::buf`]), the
-//! precondition order C.3 fixes ("pointer null checks, handle validation,
-//! UTF-8 validation of `const char*` arguments ..., zeroing of
-//! out-buffers, *then* `catch_unwind`"), and ARCH-REQ-12 panic containment
-//! ([`crate::guard::call_guarded`]). Adding `xn_verify` or `xn_render_png`
-//! next is then a matter of one engine call each, not new boundary
-//! machinery.
+//! **The spine, and what this run added to it.** App L C.7 freezes
+//! fourteen symbols for 0.1. This module implements [`xn_open`],
+//! [`xn_close`], [`xn_model_view`]; [`crate::buf`] implements
+//! `xn_free_buf`; and as of this run [`crate::lasterr`] implements
+//! `xn_take_last_error` (plus C.7's `xn_version`) and [`crate::info`]
+//! implements `xn_get_library_info`. The first four were a spine rather
+//! than a sample: together they stand up the App L C.3 slot registry and
+//! its generation-checked handle validation ([`crate::registry`]), the
+//! `XnBuf` allocate/hand-off/free ownership cycle nine of the fourteen
+//! symbols share ([`crate::buf`]), the precondition order C.3 fixes
+//! ("pointer null checks, handle validation, UTF-8 validation of `const
+//! char*` arguments ..., zeroing of out-buffers, *then* `catch_unwind`"),
+//! and ARCH-REQ-12 panic containment ([`crate::guard::call_guarded`]).
+//! The three added since make that spine *diagnosable*: a caller can now
+//! ask what version it is talking to before opening anything, and can
+//! retrieve the API-REQ-27 record behind any `int32_t` it gets back.
 //!
-//! **Which ten are NOT here** (an honest inventory, not an omission):
-//! `xn_get_library_info`, `xn_take_last_error`, `xn_cancel`,
-//! `xn_slide_count`, `xn_render_png`, `xn_verify`, `xn_compile_timeline`,
-//! `xn_apply_transaction`, `xn_last_changeset`, `xn_serialize`, plus the
-//! `xn_version` accessor C.7 counts separately. The most user-visible
-//! consequence is `xn_take_last_error`'s absence: every function below
-//! returns a catalog `int32_t` that says *which* error class occurred, but
-//! the rich API-REQ-27 record behind it (`stage`, `message`, `details` —
-//! already built by [`xenon_core::error::XnError`] and already carried
-//! through [`crate::guard::call_guarded`]) is dropped on the floor at this
-//! boundary because there is no thread-local error channel to park it in
-//! yet. A C caller today learns `E_NOT_OPC`, not *why*.
+//! **What the error channel changed in this file.** Every `return
+//! XnCode::InvalidArg.as_i32()` below used to be a dead end — the caller
+//! learned `1` and nothing more. Each one now goes through
+//! [`crate::lasterr::invalid_arg`], which builds a real
+//! [`xenon_core::error::XnError`] naming the stage and the offending
+//! argument and parks it where `xn_take_last_error` can find it. The
+//! engine's own errors (the interesting ones: `E_NOT_OPC`, `E_ENCRYPTED`,
+//! `E_QUERY`) were already full records; they were simply being dropped,
+//! and now they are parked instead — per-handle when they came through a
+//! live handle, in the calling thread's channel otherwise. See
+//! [`crate::lasterr`]'s module doc for why those are two storages and not
+//! one global.
+//!
+//! **Which symbols are still NOT here** (an honest inventory, not an
+//! omission): `xn_cancel`, `xn_slide_count`, `xn_capabilities`,
+//! `xn_render_png`, `xn_verify`, `xn_compile_timeline`,
+//! `xn_apply_transaction`, `xn_last_changeset`, `xn_serialize`.
+//! `xn_cancel` is the notable one and its absence is a dependency, not a
+//! choice: App L C.3 defines it as "increments the slot's cancel epoch",
+//! and no cancellation epoch exists in `xenon-core` on this branch's base
+//! commit (`git ls-tree master -- crates/xenon-core/src/cancel.rs` is
+//! empty; `git grep cancel_handle master -- crates/` matches only a doc
+//! comment in `engine.rs` saying it "is still unimplemented"). Adding a
+//! second, FFI-local epoch that no operation polls would be a symbol that
+//! reports success while cancelling nothing — strictly worse than its
+//! absence, and it would collide with the real epoch when that lands.
 //!
 //! **No `cbindgen` header yet.** ARCH-REQ-16 requires the C header to be
 //! generated with a checked-in golden diffed in CI; `cbindgen` is not an
@@ -43,10 +59,11 @@ use core::ffi::c_char;
 use std::ffi::CStr;
 
 use xenon_core::engine::Blob;
-use xenon_core::error::XnCode;
+use xenon_core::error::{XnCode, XnError};
 
 use crate::buf;
 use crate::guard::call_guarded;
+use crate::lasterr;
 use crate::registry::{self, XnHandle};
 
 /// App L C.7's `XN_OK`. Spelled out rather than reached through
@@ -135,12 +152,14 @@ pub struct XnBuf {
 /// that string (including its terminator) must remain valid and unmodified
 /// for the returned `&str`'s lifetime.
 #[allow(unsafe_code)] // App L C.3: this crate is the workspace's only `unsafe`; contract above.
-unsafe fn c_str_arg<'a>(ptr: *const c_char) -> Result<&'a str, i32> {
+unsafe fn c_str_arg<'a>(stage: &str, arg: &str, ptr: *const c_char) -> Result<&'a str, i32> {
     // SAFETY: delegated to this function's own contract, which every call
     // site below discharges by null-checking `ptr` first and by the ABI
     // contract that the caller's string outlives the call.
     let cstr = unsafe { CStr::from_ptr(ptr) };
-    cstr.to_str().map_err(|_| XnCode::InvalidArg.as_i32())
+    cstr.to_str().map_err(|_| {
+        lasterr::invalid_arg(stage, &format!("E_INVALID_ARG: `{arg}` is not valid UTF-8"))
+    })
 }
 
 /// App L C.7:
@@ -205,21 +224,30 @@ pub unsafe extern "C" fn xn_open(
     out: *mut XnHandle,
 ) -> i32 {
     if out.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return lasterr::invalid_arg("open", "E_INVALID_ARG: `out` handle pointer is NULL");
     }
     // SAFETY: `out` is non-null by the check above and, by this function's
     // contract, points to writable, aligned storage for one `XnHandle`.
     unsafe { out.write(0) };
 
-    if blobs.is_null() || n_blobs == 0 || n_blobs > MAX_ATTACHMENTS {
-        return XnCode::InvalidArg.as_i32();
+    if blobs.is_null() {
+        return lasterr::invalid_arg("open", "E_INVALID_ARG: `blobs` pointer is NULL");
+    }
+    if n_blobs == 0 || n_blobs > MAX_ATTACHMENTS {
+        return lasterr::invalid_arg(
+            "open",
+            &format!(
+                "E_INVALID_ARG: `n_blobs` is {n_blobs}, outside 1..={MAX_ATTACHMENTS} \
+                 (API-REQ-28 attachment ceiling)"
+            ),
+        );
     }
     if opts_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return lasterr::invalid_arg("open", "E_INVALID_ARG: `opts_json` pointer is NULL");
     }
     // SAFETY: `opts_json` is non-null by the check above; the rest is this
     // function's documented contract on the caller.
-    let opts = match unsafe { c_str_arg(opts_json) } {
+    let opts = match unsafe { c_str_arg("open", "opts_json", opts_json) } {
         Ok(s) => s,
         Err(code) => return code,
     };
@@ -231,7 +259,10 @@ pub unsafe extern "C" fn xn_open(
         // `add(index)` stays inside that allocation.
         let blob = unsafe { *blobs.add(index) };
         if blob.name.is_null() || blob.bytes.is_null() {
-            return XnCode::InvalidArg.as_i32();
+            return lasterr::invalid_arg(
+                "open",
+                &format!("E_INVALID_ARG: blobs[{index}] has a NULL `name` or `bytes` pointer"),
+            );
         }
         // Same ordering rule as `n_blobs` above: bound each per-blob length
         // *before* forming a slice over it, rather than trusting the
@@ -240,10 +271,20 @@ pub unsafe extern "C" fn xn_open(
         // byte payload) has no such grammar ceiling, so it gets the
         // `isize::MAX` bound `from_raw_parts` itself requires.
         if blob.name_len == 0 || blob.name_len > MAX_ATTACHMENT_NAME_LEN {
-            return XnCode::InvalidArg.as_i32();
+            return lasterr::invalid_arg(
+                "open",
+                &format!(
+                    "E_INVALID_ARG: blobs[{index}].name_len is {}, outside \
+                     1..={MAX_ATTACHMENT_NAME_LEN} (API-REQ-28 name ceiling)",
+                    blob.name_len
+                ),
+            );
         }
         if blob.len > isize::MAX as usize {
-            return XnCode::InvalidArg.as_i32();
+            return lasterr::invalid_arg(
+                "open",
+                &format!("E_INVALID_ARG: blobs[{index}].len exceeds isize::MAX"),
+            );
         }
         // SAFETY: `name` is non-null and, by contract, points to
         // `name_len` readable bytes for the duration of this call;
@@ -251,7 +292,10 @@ pub unsafe extern "C" fn xn_open(
         let name_bytes =
             unsafe { core::slice::from_raw_parts(blob.name.cast::<u8>(), blob.name_len) };
         let Ok(name) = core::str::from_utf8(name_bytes) else {
-            return XnCode::InvalidArg.as_i32();
+            return lasterr::invalid_arg(
+                "open",
+                &format!("E_INVALID_ARG: blobs[{index}].name is not valid UTF-8"),
+            );
         };
         // SAFETY: `bytes` is non-null and, by contract, points to `len`
         // readable bytes for the duration of this call; `len` is bounded
@@ -266,11 +310,30 @@ pub unsafe extern "C" fn xn_open(
     // path rather than two that can drift.
     let engine = match crate::open_guarded(&owned, opts) {
         Ok(engine) => engine,
-        Err(err) => return err.code(),
+        Err(err) => {
+            // THE case that forced the thread-local channel: this call
+            // failed, so there is no handle, so there is nowhere
+            // per-handle to park the record. App L C.6.8's "with handle 0
+            // drains the thread-local channel" exists for exactly this.
+            lasterr::park_handleless(&err);
+            return err.code();
+        }
     };
     let handle = match registry::allocate(engine) {
         Ok(handle) => handle,
-        Err(code) => return code,
+        Err(code) => {
+            // `registry::allocate`'s only failure is slot-table
+            // exhaustion. The record is parked for its `stage`/`message`;
+            // the value returned is the registry's own `code`, not one
+            // re-derived here, so the two can never disagree.
+            lasterr::park_boundary_code(
+                XnCode::Resource,
+                "open",
+                "E_RESOURCE: the handle registry is full; every slot holds a live \
+                 engine (a caller that never calls xn_close reaches this)",
+            );
+            return code;
+        }
     };
     // SAFETY: same justification as the zeroing write above; `out` has not
     // been invalidated in between (nothing here can free caller memory).
@@ -363,35 +426,67 @@ pub unsafe extern "C" fn xn_model_view(
     out_json: *mut XnBuf,
 ) -> i32 {
     if out_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return lasterr::invalid_arg("model_view", "E_INVALID_ARG: `out_json` pointer is NULL");
     }
     // SAFETY: `out_json` is non-null by the check above and, by this
     // function's contract, points to writable, aligned `XnBuf` storage.
     unsafe { out_json.write(buf::empty()) };
 
     if query_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return lasterr::invalid_arg("model_view", "E_INVALID_ARG: `query_json` pointer is NULL");
     }
     // SAFETY: `query_json` is non-null by the check above; the rest is this
     // function's documented contract on the caller.
-    let query = match unsafe { c_str_arg(query_json) } {
+    let query = match unsafe { c_str_arg("model_view", "query_json", query_json) } {
         Ok(s) => s,
         Err(code) => return code,
     };
 
     // The response is built while the slot is held BUSY and only handed to
     // the allocator afterwards, so no engine borrow escapes the closure.
+    // `failure` is captured out of the closure for the same reason
+    // `response` is: the API-REQ-27 record has to outlive the `BUSY`
+    // window so it can be parked in the slot's error channel *after* the
+    // slot is back to IDLE, without holding two locks at once.
     let mut response: Option<String> = None;
+    let mut failure: Option<XnError> = None;
     let outcome = registry::with_engine(h, |engine| {
         match call_guarded("model_view", || engine.model_view(query)) {
             Ok(json) => {
                 response = Some(json);
                 Ok(())
             }
-            Err(err) => Err(err.code()),
+            Err(err) => {
+                let code = err.code();
+                failure = Some(err);
+                Err(code)
+            }
         }
     });
     if let Err(code) = outcome {
+        match failure {
+            // The engine (or a panic contained by `call_guarded`) produced
+            // a real record, and it reached that engine through a live
+            // handle — so it parks in THAT handle's slot, where a
+            // concurrent failure on a different handle cannot touch it.
+            Some(err) => registry::park_error(h, err.record().to_string()),
+            // No record means the code came from `with_engine` itself:
+            // `E_INVALID_HANDLE` (nothing to park into) or `E_BUSY`
+            // (another thread owns the slot, and its record is the one
+            // that belongs there). Both go to the thread channel.
+            None => {
+                lasterr::park_boundary_code(
+                    if code == XnCode::Busy.as_i32() {
+                        XnCode::Busy
+                    } else {
+                        XnCode::InvalidHandle
+                    },
+                    "model_view",
+                    "the handle did not admit an operation: it is stale, closed, \
+                     invented, or already busy with another call",
+                );
+            }
+        }
         return code;
     }
     let Some(json) = response else {
@@ -399,7 +494,11 @@ pub unsafe extern "C" fn xn_model_view(
         // is not reachable today; degrade to a catalog code rather than
         // reporting success with an empty buffer, which a caller would read
         // as a legitimately empty response.
-        return XnCode::Internal.as_i32();
+        return lasterr::park_boundary_code(
+            XnCode::Internal,
+            "model_view",
+            "E_INTERNAL: the registry reported success without producing a response",
+        );
     };
     // SAFETY: same justification as the zeroing write above.
     unsafe { out_json.write(buf::alloc(json.into_bytes())) };
