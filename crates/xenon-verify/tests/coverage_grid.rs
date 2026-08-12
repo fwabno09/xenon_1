@@ -8,7 +8,9 @@
 
 use std::path::PathBuf;
 
-use xenon_verify::coverage::{check_fixtures_exist, check_handlers_exist, parse_grid, validate_schema};
+use xenon_verify::coverage::{
+    check_fixtures_exist, check_handlers_exist, parse_grid, validate_schema,
+};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -18,8 +20,8 @@ fn workspace_root() -> PathBuf {
 
 fn load_grid() -> xenon_verify::coverage::Grid {
     let path = workspace_root().join("tools").join("coverage-grid.json");
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     parse_grid(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
 }
 
