@@ -10,7 +10,7 @@
 //! established).
 
 use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
-use xenon_layout::scene::{ObjectId, ResolvedScene};
+use xenon_layout::scene::{ObjectId, ResolvedScene, ResolvedShape};
 
 use crate::backend::{
     BgTileInfo, GlyphRunPaint, ImageCrop, ImagePaint, LinearGradient, QuadPath, RasterBackend,
@@ -674,7 +674,11 @@ fn paint_scene(
         else {
             continue; // no other node kind is ever built in this slice
         };
-        let Some(corners) = quad_f32(quad_px) else {
+        // `device_quad_f32`, not the bare `quad_f32`: identical integer
+        // corners for every ordinary shape, sub-pixel placement only for a
+        // shape at most one device pixel thin on an axis (a table grid
+        // rule) — see that function's own measured account.
+        let Some(corners) = device_quad_f32(quad_px, src, scale_fx) else {
             continue; // degenerate/out-of-range coordinates
         };
         let quad = QuadPath { corners };
@@ -2235,6 +2239,152 @@ fn quad_f32(quad_px: &[(i64, i64); 4]) -> Option<[(f32, f32); 4]> {
         out[i] = (i64_to_f32(x)?, i64_to_f32(y)?);
     }
     Some(out)
+}
+
+/// [`device_quad_f32`]'s "sub-pixel thin" threshold: an axis whose device
+/// extent (in device px, at whatever `scale_fx` the node was built with)
+/// is at most this keeps its true sub-pixel edges instead of the snapped
+/// integer ones.
+///
+/// Exactly one device pixel — the extent a hairline table grid rule
+/// resolves to (9525 EMU, [`EMU_PER_PX_AT_SCALE_1`]) — and not a hair
+/// more. At 1.0 px an axis spans at most two pixel columns, so where its
+/// two edges fall *within* those two columns is the whole of its
+/// appearance; from 2 px up the interior columns are solid either way and
+/// only the two boundary columns are ever in question, which is the
+/// ordinary edge case [`device_quad_f32`] deliberately leaves snapped
+/// because PowerPoint snaps it too.
+const SUB_PIXEL_THIN_MAX_PX: f32 = 1.0;
+
+/// Root cause + fix, in one place, for a shape thin enough that whole-pixel
+/// snapping *moves* it rather than merely trimming its edges.
+///
+/// **The default is unchanged, and that is a measured choice, not
+/// timidity.** Real PowerPoint snaps an ordinary axis-aligned shape's
+/// device edges to whole pixels exactly the way this crate already does.
+/// Measured against PowerPoint's own 1280x720 PNG export of this project's
+/// fidelity corpus (`gslides_005_nested_groups_4sl.pptx` slide 1's plain
+/// `rect`, whose true device edges are `x = 533.9423 .. 628.4304`,
+/// `y = 125.9843 .. 220.4724`): PowerPoint paints columns 534..=627 and
+/// rows 126..=219 at **full** opacity with column 628 and row 220 left
+/// pure white, i.e. the integer-rounded box `[534, 628] x [126, 220]`,
+/// with no anti-aliased edge anywhere. Sub-pixel placement would instead
+/// have painted column 628 at 43% and row 220 at 47% coverage — a
+/// regression, not a fix. `gslides_009_colorful_theme_8sl.pptx` slide 1's
+/// `roundRect` (`x = 52.4934 .. 304.4619`, `y = 73.4908 .. 325.4593`)
+/// independently confirms the same rule on all four of its own edges. So
+/// this function returns [`quad_f32`]'s integer corners untouched for
+/// every ordinary shape.
+///
+/// **The exception this function exists for**: a *table grid rule*.
+/// `xenon_core::table` lowers each `a:tbl` border into an ordinary
+/// one-device-pixel-thin filled rect, and PowerPoint does **not** snap
+/// those — it paints them with real coverage anti-aliasing. Same corpus,
+/// `gslides_004_table_heavy_3sl.pptx` slide 1: the vertical rules resolve
+/// to `x = 71.5001 .. 72.5001` (and `479.5001 .. 480.5001`,
+/// `887.5001 .. 888.5001`), and PowerPoint paints **both** columns 71 and
+/// 72 at `(127, 127, 127)` — a 50/50 split of one black pixel's worth of
+/// ink across the pixel boundary the rule straddles. Rounding both edges
+/// through `emu_to_px` instead yields `[72, 73]`: one solid black column,
+/// shifted half a pixel off, and the neighbouring column left white —
+/// wrong on two columns per rule, per row (~2,700 differing pixels on
+/// that one slide).
+///
+/// The discriminator is *thinness*, and it is a real one rather than a
+/// table-shaped special case: rounding both edges of a `1.0 px` extent to
+/// the same grid displaces the whole shape by up to half its own width —
+/// a 50% relative error — whereas the identical half-pixel edge motion on
+/// the 94.5 px rect above is a 0.5% relative error that PowerPoint itself
+/// prefers to a soft edge. Only an axis whose extent is strictly positive
+/// and at most [`SUB_PIXEL_THIN_MAX_PX`] is un-snapped; the other axis of
+/// the same shape (a rule is thin on one axis and long on the other) keeps
+/// its integer corners.
+///
+/// **Three deliberate scope limits**, each pinned by its own test:
+/// - A **zero**-extent axis is excluded (`extent > 0`, not `>= 0`). A
+///   `p:cxnSp` line connector collapses to zero height/width, and its
+///   paint is entirely its *stroke*, which
+///   [`crate::backend`]'s own `snap_hairline_quad` already places to match
+///   PowerPoint — measured on `gslides_010_connector_lines_4sl.pptx`
+///   slide 1, whose connector's true centerline `y = 141.7323` rounds to
+///   142 and which PowerPoint paints as one fully-opaque row 142, exactly
+///   what the existing snap produces. Un-snapping it would move that row
+///   to a 77/23 split across rows 141/142 and regress it.
+/// - A **rotated/skewed** quad is excluded (the axis-alignment gate). Its
+///   corners are not separable per axis, so substituting one axis's
+///   sub-pixel extremes would shear the quad rather than place it.
+/// - The substitution is **per corner, by identity with the axis extreme**
+///   (`x == min_x`), never by proximity, so it cannot reorder or collapse
+///   a quad whose corners are already exactly the two extremes.
+///
+/// **Determinism (DET-REQ-3)**: integer `min`/`max` and equality on `i64`,
+/// then [`emu_to_px_subpixel`] — whose own doc comment records why its
+/// three IEEE-754 operations are bit-reproducible on every target this
+/// engine builds for. No ordering-dependent accumulation, no platform math
+/// library, so a node either takes the sub-pixel branch on every platform
+/// or on none.
+fn device_quad_f32(
+    quad_px: &[(i64, i64); 4],
+    src: &ResolvedShape,
+    scale_fx: i64,
+) -> Option<[(f32, f32); 4]> {
+    let mut out = quad_f32(quad_px)?;
+    // The exact unrounded originals of `quad_px`, index for index --
+    // `crate::scene::perimeter_quad_emu` is the single definition of that
+    // ordering, called by the scene builder to produce `quad_px` in the
+    // first place.
+    let quad_emu = crate::scene::perimeter_quad_emu(src);
+    let (min_x, max_x) = extremes(quad_emu.map(|(x, _)| x));
+    let (min_y, max_y) = extremes(quad_emu.map(|(_, y)| y));
+    // Same axis-alignment definition `crate::backend`'s own
+    // `snap_hairline_quad` uses, but exact here: these are the untouched
+    // integer EMU originals, so there is no float round-trip noise to
+    // absorb and no epsilon to justify.
+    let axis_aligned = quad_emu
+        .iter()
+        .all(|&(x, y)| (x == min_x || x == max_x) && (y == min_y || y == max_y));
+    if !axis_aligned {
+        return Some(out);
+    }
+    let thin = |min: i64, max: i64| {
+        max > min && emu_to_px_subpixel(max - min, scale_fx) <= SUB_PIXEL_THIN_MAX_PX
+    };
+    // Both substitutions stay inside `i64_to_f32`'s own exactness bound
+    // without re-checking it: `quad_f32` already rejected any corner whose
+    // *rounded* pixel coordinate is out of range, and the unrounded value
+    // differs from it by less than one pixel.
+    if thin(min_x, max_x) {
+        let (lo, hi) = (
+            emu_to_px_subpixel(min_x, scale_fx),
+            emu_to_px_subpixel(max_x, scale_fx),
+        );
+        for (corner, &(x, _)) in out.iter_mut().zip(quad_emu.iter()) {
+            corner.0 = if x == min_x { lo } else { hi };
+        }
+    }
+    if thin(min_y, max_y) {
+        let (lo, hi) = (
+            emu_to_px_subpixel(min_y, scale_fx),
+            emu_to_px_subpixel(max_y, scale_fx),
+        );
+        for (corner, &(_, y)) in out.iter_mut().zip(quad_emu.iter()) {
+            corner.1 = if y == min_y { lo } else { hi };
+        }
+    }
+    Some(out)
+}
+
+/// `(min, max)` of one axis's four EMU coordinates — a plain fold rather
+/// than `Iterator::min`/`max` twice, so the array is walked once and the
+/// two results provably come from the same pass.
+fn extremes(vals: [i64; 4]) -> (i64, i64) {
+    let mut lo = vals[0];
+    let mut hi = vals[0];
+    for v in vals {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    (lo, hi)
 }
 
 /// The pinned PNG encoder call site (App K B.10 / dep-intake-003): RGBA8,
@@ -6338,6 +6488,184 @@ mod tests {
             colors.len() >= 2,
             "the overwriting placeholder must still be the genuine \
              structured hatch, not a flat color: {colors:?}"
+        );
+    }
+
+    /// [`device_quad_f32`]'s test helper: the integer device-px quad
+    /// `crate::scene::build_scene_with_kinds_and_scale` itself builds from
+    /// one [`ResolvedShape`], via that module's own shared perimeter
+    /// ordering — reached directly rather than through `build_scene` so
+    /// these tests exercise the geometry function with no scene-graph
+    /// plumbing in between.
+    fn quad_px_of(s: &ResolvedShape) -> [(i64, i64); 4] {
+        crate::scene::perimeter_quad_emu(s).map(|(cx, cy)| {
+            (
+                emu_to_px_scaled(cx, SCALE_FX_ONE),
+                emu_to_px_scaled(cy, SCALE_FX_ONE),
+            )
+        })
+    }
+
+    /// Root-cause regression pin for [`device_quad_f32`], half 1 of 2: the
+    /// **default must not change**. Real PowerPoint snaps an ordinary
+    /// axis-aligned shape's device edges to whole pixels, so every corner
+    /// of an ordinary shape's quad must still be exactly the integer one
+    /// `emu_to_px_scaled` produced, bit for bit, however far from a pixel
+    /// boundary its true EMU position sits.
+    ///
+    /// The two shapes below are not invented: they are the real device
+    /// geometry of `gslides_005_nested_groups_4sl.pptx` slide 1's plain
+    /// `rect` and `gslides_009_colorful_theme_8sl.pptx` slide 1's
+    /// `roundRect` — the two fidelity-corpus shapes whose PowerPoint
+    /// export [`device_quad_f32`]'s own doc comment cites as the measured
+    /// evidence that the snap is what PowerPoint itself does.
+    #[test]
+    fn device_quad_f32_leaves_an_ordinary_shapes_corners_where_integer_rounding_put_them() {
+        // (off, ext, snapped device box) -- the true fractional edges each
+        // case is really testing are in its own comment.
+        let cases: [((i64, i64), (i64, i64), (i64, i64, i64, i64)); 2] = [
+            // nested_groups slide 1 rect: x 533.9423..628.4304, y 125.9843..220.4724
+            ((5_085_800, 1_200_000), (900_000, 900_000), (534, 628, 126, 220)),
+            // colorful_theme slide 1 roundRect: x 52.4934..304.4619, y 73.4908..325.4593
+            ((500_000, 700_000), (2_400_000, 2_400_000), (52, 304, 73, 325)),
+        ];
+        for (off, ext, (x0, x1, y0, y1)) in cases {
+            let s = shape("a#1", off, ext);
+            let quad_px = quad_px_of(&s);
+            assert_eq!(
+                (quad_px[0], quad_px[2]),
+                ((x0, y0), (x1, y1)),
+                "sanity: {off:?}/{ext:?} really is the corpus shape whose \
+                 integer box is [{x0}, {x1}] x [{y0}, {y1}]"
+            );
+            assert_eq!(
+                device_quad_f32(&quad_px, &s, SCALE_FX_ONE),
+                quad_f32(&quad_px),
+                "an ordinary shape's quad must come back byte-identical to \
+                 the plain integer conversion: {off:?}/{ext:?}"
+            );
+        }
+    }
+
+    /// Root-cause regression pin for [`device_quad_f32`], half 2 of 2: a
+    /// **one-device-pixel-thin** axis keeps its true sub-pixel edges, and
+    /// the *other* axis of the same shape stays snapped.
+    ///
+    /// The geometry is the real vertical grid rule `xenon_core::table`
+    /// lowers for `gslides_004_table_heavy_3sl.pptx` slide 1:
+    /// `x = 71.5001 .. 72.5001` (exactly one device pixel wide, straddling
+    /// the pixel boundary at 72) and `y = 93.9882 .. 248.9690`. Rounding
+    /// the x edges gives `[72, 73]` — one solid column, half a pixel off
+    /// the two half-covered columns PowerPoint's own export paints.
+    #[test]
+    fn device_quad_f32_keeps_the_subpixel_edges_of_a_one_pixel_thin_axis() {
+        let s = shape("rule#1", (681_038, 895_238), (9_525, 1_476_192));
+        let quad_px = quad_px_of(&s);
+        assert_eq!(
+            (quad_px[0].0, quad_px[1].0),
+            (72, 73),
+            "sanity: integer rounding really does move this rule to [72, 73]"
+        );
+        let got = device_quad_f32(&quad_px, &s, SCALE_FX_ONE).expect("in range");
+        for (i, corner) in got.iter().enumerate() {
+            let want_x = if i == 0 || i == 3 { 71.5 } else { 72.5 };
+            assert!(
+                (corner.0 - want_x).abs() < 0.01,
+                "corner {i}'s x must be the true sub-pixel edge {want_x}, got {}",
+                corner.0
+            );
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let (want_top, want_bottom) = (quad_px[0].1 as f32, quad_px[2].1 as f32);
+        assert_eq!(
+            (got[0].1, got[1].1, got[2].1, got[3].1),
+            (want_top, want_top, want_bottom, want_bottom),
+            "the long axis of a thin shape must stay snapped — only the \
+             thin axis is un-snapped"
+        );
+    }
+
+    /// [`device_quad_f32`]'s first scope limit: a **zero**-extent axis is
+    /// not "thin", it is a `p:cxnSp` line connector, whose paint is
+    /// entirely its stroke and whose placement `crate::backend`'s own
+    /// `snap_hairline_quad` already matches against PowerPoint. Geometry
+    /// from `gslides_010_connector_lines_4sl.pptx` slide 1: true
+    /// centerline `y = 141.7323`, which PowerPoint paints as one fully
+    /// opaque row 142 — the rounded 142, not the fraction.
+    #[test]
+    fn device_quad_f32_leaves_a_zero_extent_connector_axis_snapped() {
+        let s = shape("cxn#1", (1_700_000, 1_350_000), (3_800_000, 0));
+        let quad_px = quad_px_of(&s);
+        let got = device_quad_f32(&quad_px, &s, SCALE_FX_ONE).expect("in range");
+        assert!(
+            got.iter().all(|c| (c.1 - 142.0).abs() < f32::EPSILON),
+            "a zero-height connector must keep the rounded centerline row \
+             142 the hairline snap is built around, got {got:?}"
+        );
+    }
+
+    /// [`device_quad_f32`]'s second scope limit: a rotated quad's corners
+    /// are not separable per axis, so a rotated shape — however thin its
+    /// own bounding box happens to be — comes back completely untouched.
+    #[test]
+    fn device_quad_f32_leaves_a_rotated_quad_completely_untouched() {
+        let (off, ext) = ((681_038i64, 895_238i64), (9_525i64, 1_476_192i64));
+        let rotated = ResolvedShape {
+            id: ObjectId::from_key("rot#1"),
+            transform: shape_local_transform(off.0, off.1, ext.0, ext.1, 2_700_000, false, false),
+            local_off: off,
+            local_ext: ext,
+            rot_60kdeg: 2_700_000,
+            flip_h: false,
+            flip_v: false,
+        };
+        let quad_px = quad_px_of(&rotated);
+        assert_eq!(
+            device_quad_f32(&quad_px, &rotated, SCALE_FX_ONE),
+            quad_f32(&quad_px),
+            "a rotated quad must come back byte-identical to the plain \
+             integer conversion"
+        );
+    }
+
+    /// End-to-end proof that the geometry change actually reaches pixels:
+    /// the same one-device-pixel-wide grid rule, rendered, must paint
+    /// **two** half-covered columns rather than one solid one — the
+    /// `(127, 127, 127)` pair PowerPoint's own export shows at columns 71
+    /// and 72 of `gslides_004_table_heavy_3sl.pptx` slide 1.
+    #[test]
+    fn a_one_pixel_thin_rule_paints_two_half_covered_columns_not_one_solid_one() {
+        let id = ObjectId::from_key("rule#1");
+        let (w_px, h_px) = (100i64, 10i64);
+        let resolved = ResolvedScene {
+            slide_w_emu: w_px * EMU_PER_PX_AT_SCALE_1,
+            slide_h_emu: h_px * EMU_PER_PX_AT_SCALE_1,
+            // x 71.5001..72.5001 px, full canvas height.
+            shapes: vec![shape(
+                "rule#1",
+                (681_038, 0),
+                (9_525, h_px * EMU_PER_PX_AT_SCALE_1),
+            )],
+            notes: vec![],
+        };
+        let png_bytes =
+            render_scene_png_with_fills(&resolved, &[(id, Rgba8::BLACK)]).expect("renders");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        let px = |col: i64| buf[((5 * w_px + col) * 4) as usize];
+        assert!(
+            (100..=155).contains(&px(71)) && (100..=155).contains(&px(72)),
+            "columns 71 and 72 must each carry about half the rule's ink \
+             (PowerPoint's own export paints 127/127), got {} and {}",
+            px(71),
+            px(72)
+        );
+        assert_eq!(
+            (px(70), px(73)),
+            (255, 255),
+            "the rule must not bleed past the two columns it straddles"
         );
     }
 }

@@ -113,7 +113,7 @@
 //!    unmapped rather than being faked alongside it.
 
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
-use xenon_layout::scene::{ObjectId, ResolvedScene};
+use xenon_layout::scene::{ObjectId, ResolvedScene, ResolvedShape};
 
 /// Which `prstGeom` this slice can tell apart and paint distinctly (App
 /// K B.9's 187-preset table, this slice's still-tiny opening corner —
@@ -492,9 +492,18 @@ pub enum SceneNode {
         /// through `emu_to_px` per coordinate. Equal to `rect_px`'s four
         /// corners when the shape (and every ancestor group) carries no
         /// rotation/flip; the true rotated quad otherwise.
+        ///
+        /// The *unrounded* originals these are the rounding of are not
+        /// stored beside them — [`perimeter_quad_emu`] recovers them from
+        /// `src` on demand, for the one consumer
+        /// (`crate::render::device_quad_f32`) that needs the fraction
+        /// `emu_to_px` discards. Deliberately not a second field: that
+        /// would double this variant's corner storage and leave two corner
+        /// lists free to drift out of order.
         quad_px: [(i64, i64); 4],
         /// The originating shape's identity (RN-REQ-3 diagnostics
-        /// correlation).
+        /// correlation) — and, via [`perimeter_quad_emu`], the exact
+        /// unrounded device-EMU geometry `quad_px` was rounded from.
         src: xenon_layout::scene::ResolvedShape,
         /// Which geometry to paint (see [`PathKind`]).
         kind: PathKind,
@@ -550,29 +559,12 @@ pub fn build_scene_with_kinds_and_scale(
             let y = emu_to_px_scaled(min_y, scale_fx);
             let w = emu_to_px_scaled(max_x, scale_fx) - x;
             let h = emu_to_px_scaled(max_y, scale_fx) - y;
-            // device_corners() is [TL, TR, BL, BR] (the input-box corner
-            // order); reorder to perimeter order [TL, TR, BR, BL] so a
-            // path built by visiting these in order never self-
-            // intersects (a "bowtie" would result from the raw order).
-            let raw = shape.device_corners();
-            let quad_px = [
+            let quad_px = perimeter_quad_emu(shape).map(|(cx, cy)| {
                 (
-                    emu_to_px_scaled(raw[0].0, scale_fx),
-                    emu_to_px_scaled(raw[0].1, scale_fx),
-                ),
-                (
-                    emu_to_px_scaled(raw[1].0, scale_fx),
-                    emu_to_px_scaled(raw[1].1, scale_fx),
-                ),
-                (
-                    emu_to_px_scaled(raw[3].0, scale_fx),
-                    emu_to_px_scaled(raw[3].1, scale_fx),
-                ),
-                (
-                    emu_to_px_scaled(raw[2].0, scale_fx),
-                    emu_to_px_scaled(raw[2].1, scale_fx),
-                ),
-            ];
+                    emu_to_px_scaled(cx, scale_fx),
+                    emu_to_px_scaled(cy, scale_fx),
+                )
+            });
             let kind = kinds
                 .iter()
                 .find(|(id, _)| *id == shape.id)
@@ -586,6 +578,27 @@ pub fn build_scene_with_kinds_and_scale(
         })
         .collect();
     SceneNode::Group { children }
+}
+
+/// One shape's four device-**EMU** corners in the perimeter order
+/// [`SceneNode::Path`]'s own `quad_px` uses: `device_corners()` returns
+/// `[TL, TR, BL, BR]` (the input-box corner order), which this reorders to
+/// `[TL, TR, BR, BL]` so a path built by visiting them in order never
+/// self-intersects (a "bowtie" would result from the raw order).
+///
+/// The single definition of that ordering, called from both sides of the
+/// rounding boundary: [`build_scene_with_kinds_and_scale`] maps its result
+/// through `emu_to_px_scaled` to build `quad_px`, and
+/// `crate::render::device_quad_f32` calls it again on the node's own `src`
+/// to recover the exact unrounded original of any corner it needs at
+/// sub-pixel precision. Recomputing (four fixed-point affine applies)
+/// rather than storing a second corner array beside `quad_px` keeps
+/// `SceneNode`'s variants from diverging in size and makes "the two lists
+/// agree index-for-index" true by construction rather than by discipline.
+#[must_use]
+pub fn perimeter_quad_emu(shape: &ResolvedShape) -> [(i64, i64); 4] {
+    let raw = shape.device_corners();
+    [raw[0], raw[1], raw[3], raw[2]]
 }
 
 /// Flatten the scene graph into paint order (RN-REQ-17: strict z-order,
@@ -1086,6 +1099,59 @@ mod tests {
             quad_px.iter().any(|c| !aabb_corners.contains(c)),
             "a rotated shape's true quad must diverge from its bounding box's own \
              corners: quad_px = {quad_px:?}, aabb corners = {aabb_corners:?}"
+        );
+    }
+
+    /// The invariant `crate::render::device_quad_f32` rests on:
+    /// [`perimeter_quad_emu`] is the exact *unrounded* original of a
+    /// node's own `quad_px`, index for index. That function is the only
+    /// definition of the perimeter ordering, so a future edit that
+    /// reorders one side and not the other would silently pair each
+    /// sub-pixel edge with the wrong corner — this pins the pairing rather
+    /// than trusting the shared call.
+    ///
+    /// Checked on a *rotated* shape (where all four corners are distinct
+    /// and no two share a coordinate) and at a *non-unit* render scale, so
+    /// neither a transposition nor a dropped `scale_fx` could pass.
+    #[test]
+    fn perimeter_quad_emu_is_the_exact_unrounded_original_of_quad_px_index_for_index() {
+        let shape = rotated_shape(
+            "a#1",
+            (1_905_000, 1_905_000),
+            (1_905_000, 952_500),
+            1_800_000, // 30 degrees, in 1/60000ths
+        );
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![shape],
+            notes: vec![],
+        };
+        let scale_fx = SCALE_FX_ONE * 2;
+        let scene = build_scene_with_kinds_and_scale(&resolved, &[], scale_fx);
+        let order = paint_order(&scene);
+        let (quad_px, src) = match order[0] {
+            SceneNode::Path { quad_px, src, .. } => (*quad_px, *src),
+            SceneNode::Group { .. } => unreachable!(),
+        };
+        let quad_emu = perimeter_quad_emu(&src);
+        let rounded = quad_emu.map(|(cx, cy)| {
+            (
+                emu_to_px_scaled(cx, scale_fx),
+                emu_to_px_scaled(cy, scale_fx),
+            )
+        });
+        assert_eq!(
+            rounded, quad_px,
+            "perimeter_quad_emu, rounded with the same scale_fx the node was \
+             built with, must reproduce quad_px exactly: emu = {quad_emu:?}"
+        );
+        let distinct: std::collections::BTreeSet<_> = quad_emu.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            4,
+            "sanity: this fixture's four corners really are all distinct, so a \
+             transposed ordering could not have passed above: {quad_emu:?}"
         );
     }
 }
