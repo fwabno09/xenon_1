@@ -10,14 +10,25 @@
 //! containment is independent of the symbols themselves and it would have
 //! been the worst possible thing to bolt on afterwards.
 //!
-//! **Status update (this run).** The "no `extern "C"` symbol is declared
-//! anywhere in this crate today" this comment used to carry is now false:
-//! [`crate::abi`] declares `xn_open`, `xn_close`, `xn_model_view` and
-//! [`crate::buf`] declares `xn_free_buf`. Every one of them that can run
-//! engine code does so through [`call_guarded`] — `xn_open` by way of
-//! [`crate::open_guarded`], `xn_model_view` directly — so the seam this
-//! module promised to be is the seam they actually use. The ten symbols
-//! still missing must keep that property.
+//! **Status update.** The "no `extern "C"` symbol is declared anywhere in
+//! this crate today" this comment used to carry is now false:
+//! [`crate::abi`] declares `xn_open`, `xn_close`, `xn_model_view`,
+//! `xn_slide_count`, `xn_render_png` and `xn_verify`, and [`crate::buf`]
+//! declares `xn_free_buf`. Every one of them that can run engine code does
+//! so through [`call_guarded`] — `xn_open` by way of
+//! [`crate::open_guarded`], `xn_slide_count` directly, and the three
+//! buffer-returning symbols by way of `abi`'s own `engine_bytes` helper,
+//! which exists precisely so that seam cannot be forgotten in one of three
+//! near-identical function bodies. The seven symbols still missing must
+//! keep that property.
+//!
+//! Note what containment does *not* buy at this boundary yet: a contained
+//! panic returns `E_INTERNAL` and [`crate::registry`] puts the slot back
+//! to `IDLE`, because App L C.3's `POISONED` state is not implemented. A
+//! caller can therefore keep using a handle whose engine panicked
+//! mid-operation. That is recorded in `registry`'s own module doc comment
+//! as well; it is stated here too because this is the module a reader
+//! comes to when asking what happens after a panic.
 //!
 //! [`call_guarded`] never changes the *result* of a call that returns
 //! normally (`Ok`/`Err(XnError)` both pass through byte-for-byte) --- it
