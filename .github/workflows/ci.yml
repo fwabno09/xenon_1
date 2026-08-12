@@ -32,6 +32,19 @@
 #                                     count as a citation, and for the
 #                                     honest "Suite column not populated"
 #                                     scope note.
+#   corpus manifests (CO-REQ-8)     — tools/xenon-corpus, added SPEC-13
+#                                     slice: fmt/clippy/test for that crate
+#                                     PLUS `xenon-corpus-check corpus`,
+#                                     which validates the real checked-in
+#                                     corpus/ tree (schema + sha256 match +
+#                                     no orphans + no duplicate ids). Its
+#                                     own job needs to exist because
+#                                     tools/xenon-corpus is deliberately
+#                                     outside the root workspace, so the
+#                                     `rust` job's `--workspace` commands
+#                                     cannot see it — see that job's own
+#                                     comment below for why `members` is
+#                                     not the fix.
 #   DCO sign-off (DEV-REQ-9)        — tools/check_dco.py, added SPEC-21 slice;
 #                                     see that job's own comment below
 #   PR requirement-id (DEV-REQ-2)   — tools/check_pr_requirement_id.py,
@@ -71,11 +84,12 @@
 #
 # STATUS: UNVERIFIED on GitHub itself — no CI runner on the dev machine; this
 # file has not executed on GitHub's own runners yet. The `rust`,
-# `registry-freshness`, and `test-matrix-freshness` jobs' own commands, and
-# the `dco-check` and `pr-requirement-id` jobs' own `tools/check_dco.py` /
-# `tools/check_pr_requirement_id.py`, are each independently exercised
-# locally (`cargo test --workspace`, the registry and test-matrix
-# generators' byte-diffs, and each script's own `tools/test_*.py`
+# `registry-freshness`, `test-matrix-freshness`, and `corpus-manifest-check`
+# jobs' own commands, and the `dco-check` and `pr-requirement-id` jobs' own
+# `tools/check_dco.py` / `tools/check_pr_requirement_id.py`, are each
+# independently exercised locally (`cargo test --workspace`, the registry
+# and test-matrix generators' byte-diffs, `xenon-corpus-check corpus`
+# against the real corpus tree, and each script's own `tools/test_*.py`
 # respectively — see docs/PROGRESS.md for exact counts) — this file's own
 # YAML/trigger wiring around them is what remains unverified end-to-end.
 # `pr-requirement-id`
@@ -191,6 +205,56 @@ jobs:
         run: |
           python3 tools/gen_test_matrix.py > /tmp/test-matrix-candidate.csv
           cmp tools/test-matrix.csv /tmp/test-matrix-candidate.csv
+
+  corpus-manifest-check:
+    name: corpus manifests valid (SPEC-13 CO-REQ-8)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml at the repo root governs this job too: every
+      # cargo invocation below runs with the repo root as its working
+      # directory (only the manifest is redirected), so rustup resolves the
+      # same pinned 1.97.1 the `rust` job uses.
+      - name: install pinned toolchain
+        run: rustup toolchain install
+      # WHY this job exists at all, rather than more steps in `rust` above:
+      # tools/xenon-corpus is deliberately NOT a member of the root Cargo
+      # workspace -- it pins itself as its own workspace root (see that
+      # crate's Cargo.toml comment and spec13.tex "Harness-vs-engine
+      # separation": a clean-room engine build must never touch oracle
+      # tooling). `--workspace` resolves exactly the root Cargo.toml's
+      # `members` list, so no amount of `cargo <cmd> --workspace` can ever
+      # reach this crate; adding it to `members` is not an option either,
+      # since a member crate may not declare its own `[workspace]` table.
+      # An explicit `--manifest-path` is therefore the only route, and this
+      # job is this crate's entire quality gate -- hence it repeats fmt,
+      # clippy and test, which the `rust` job runs only for workspace
+      # members.
+      - name: fmt check
+        run: cargo fmt --manifest-path tools/xenon-corpus/Cargo.toml --check
+      - name: clippy (deny warnings)
+        run: cargo clippy --manifest-path tools/xenon-corpus/Cargo.toml --all-targets -- -D warnings
+      - name: test (CO-REQ-8 validator + CO-REQ-9 generator suites)
+        run: cargo test --manifest-path tools/xenon-corpus/Cargo.toml --locked
+      # The load-bearing step. The suite above proves the validator behaves
+      # correctly on synthetic temp directories; it says nothing about the
+      # fixtures actually checked into this repository. CO-REQ-8's claim is
+      # about the real corpus -- "The manifest set is the corpus; a fixture
+      # without a valid manifest is not in the corpus (CI-enforced)" -- so
+      # the gate has to point at corpus/ itself. `xenon-corpus-check` exits
+      # non-zero and prints every problem it found (not just the first) when
+      # any fixture is unmanifested, any manifest is schema-invalid, any
+      # sha256 disagrees with the real bytes on disk, or any id collides.
+      #
+      # This is the step that makes the "(CI-enforced)" parenthetical in
+      # tools/xenon-corpus/src/corpus.rs true. It was false before this job
+      # existed, and not harmlessly so: the first run of this command
+      # against the real corpus failed, reporting three fixtures in
+      # corpus/07_i18n as unmanifested orphans (their .expect.json
+      # expectation sidecars were being misfiled as fixtures). Nothing had
+      # ever run the validator against real data, so nobody knew.
+      - name: every fixture in corpus/ has a valid manifest (CO-REQ-8)
+        run: cargo run --manifest-path tools/xenon-corpus/Cargo.toml --locked --bin xenon-corpus-check -- corpus
 
   dco-check:
     name: DCO sign-off enforced (DEV-REQ-9)
