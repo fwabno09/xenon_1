@@ -1,9 +1,12 @@
 //! App K B.9's 187-preset table, this slice's still-tiny opening corner:
 //! which `p:spPr/a:prstGeom@prst` a shape declares, mapped to the
 //! [`xenon_raster::scene::PathKind`] the raster backend can actually
-//! paint distinctly (currently seventeen distinct geometries, twenty-four
-//! recognized `@prst` strings once aliases are counted — see that type's
-//! own doc comment for the full scope statement and, in particular, why
+//! paint distinctly (currently twenty-one distinct geometries, twenty-
+//! eight recognized `@prst` strings once aliases are counted — round 6
+//! added the four `curvedConnector2`/`curvedConnector3`/
+//! `curvedConnector4`/`curvedConnector5` names, no new aliases — see that
+//! type's own doc comment for the full scope statement and, in
+//! particular, why
 //! `flowChartConnector`/`flowChartOr`/`flowChartSummingJunction` map onto
 //! the identical `Ellipse` geometry, `flowChartDecision`/`flowChartSort`
 //! onto `Diamond`, `flowChartExtract` onto `Triangle`, and
@@ -137,9 +140,55 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
         // evaluates from it.
         "rightArrow" => PathKind::RightArrow,
         "leftArrow" => PathKind::LeftArrow,
+        // Round 6: the `curvedConnector*` family (App K B.9's confirmed
+        // `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` bug -- both of
+        // its `p:cxnSp` shapes, `curvedConnector5`/`curvedConnector3`,
+        // previously fell through to this same `_ => PathKind::Rect` arm,
+        // the identical "unrecognized preset, silent bounding-box
+        // fallback" failure mode `rightArrow`/`leftArrow` had before round
+        // 5). Every one of these four presets' own real `<a:avLst>`
+        // (verified against the same fetched `presetShapeDefinitions.xml`
+        // copy the round-5 note cites) declares `adj1`/`adj2`/`adj3` guides
+        // -- as many as the preset number implies one fewer than -- each
+        // defaulting to `50000`, extracted the same
+        // `extract_named_adj_guide_value` way `roundRect`'s own single
+        // `adj` already is, just parameterized by name (`curvedConnector2`
+        // alone has no `avLst` at all, like `diamond`). See
+        // `xenon_raster::scene::PathKind::CurvedConnector2`'s own doc
+        // comment for the full fetched-formula account and exactly why
+        // these guides are never clamped to `0..=100000` the way
+        // `roundRect`'s own `adj` is.
+        "curvedConnector2" => PathKind::CurvedConnector2,
+        "curvedConnector3" => PathKind::CurvedConnector3 {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+        },
+        "curvedConnector4" => PathKind::CurvedConnector4 {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+        },
+        "curvedConnector5" => PathKind::CurvedConnector5 {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+            adj3: extract_named_adj_guide_value(text, "adj3")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+        },
         _ => PathKind::Rect,
     })
 }
+
+/// ECMA-376's own documented default guide value shared by every one of
+/// `curvedConnector3`/`curvedConnector4`/`curvedConnector5`'s own `adj1`/
+/// `adj2`/`adj3` guides (`<a:gd name="adj1" fmla="val 50000"/>`, etc., in
+/// each preset's own `presetShapeDefinitions.xml` entry -- all three
+/// numbered guides across all three presets share this identical literal,
+/// confirmed by inspection, not assumed from `roundRect`'s own unrelated
+/// `16667` default).
+const CURVED_CONNECTOR_DEFAULT_ADJ: i32 = 50_000;
 
 /// ECMA-376's own documented default `adj` guide value for `roundRect`
 /// (`<a:avLst><a:gd name="adj" fmla="val 16667"/></a:avLst>` in the
@@ -183,7 +232,34 @@ const ROUND_RECT_DEFAULT_ADJ: i32 = 16_667;
 /// file needs" discipline [`extract_own_attr`]'s own single-fixed-
 /// attribute scope already follows.
 fn extract_adj_guide_value(text: &str) -> Option<i32> {
-    let gd_start = text.find(r#"<a:gd name="adj""#)?;
+    extract_named_adj_guide_value(text, "adj")
+}
+
+/// [`extract_adj_guide_value`], generalized to any named `<a:gd name="…">`
+/// guide rather than only the literal `"adj"` -- round 6's own
+/// `curvedConnector3`/`curvedConnector4`/`curvedConnector5` each carry
+/// `adj1`/`adj2`/`adj3` guides (as many as the preset number implies one
+/// fewer than) instead of `roundRect`'s single unnumbered `adj`, so this
+/// module needs to look each one up by its own distinct name rather than
+/// the one fixed string the original (now this function's own thin
+/// `"adj"` wrapper) hardcoded. `name` is inserted into the search needle
+/// verbatim (`format!(r#"<a:gd name="{name}""#)`) -- exact-match by
+/// construction: `"adj"`'s own needle (`<a:gd name="adj"`) cannot
+/// accidentally match `<a:gd name="adj1"` because the literal closing
+/// quote right after `name`'s own characters would have to align with
+/// `adj1`'s own `1` instead, which it does not.
+///
+/// Same evidence-tier caveat [`extract_adj_guide_value`]'s own original
+/// doc comment already states for `roundRect`'s `adj`: only the plain
+/// `val N` formula operator is recognized (an authored override using any
+/// other `ST_GeomGuideFormula` operator is not parsed here), and `N` may
+/// be negative (`rest[..value_end].trim().parse::<i32>()` accepts a
+/// leading `-` the same way it always has) -- `curvedConnector3`/`5`'s own
+/// real fixture (`Test_Examples/pptx/lo_oox_curvedConnectors.pptx`) is
+/// exactly this: one of its two shapes authors a negative `adj1`.
+fn extract_named_adj_guide_value(text: &str, name: &str) -> Option<i32> {
+    let needle_start = format!(r#"<a:gd name="{name}""#);
+    let gd_start = text.find(&needle_start)?;
     let tag_end = text[gd_start..].find('>')? + gd_start;
     let tag_text = &text[gd_start..tag_end];
     let needle = "fmla=\"val ";
@@ -722,6 +798,86 @@ mod tests {
         assert_eq!(prst_geom_kind(&right), Some(PathKind::RightArrow));
         let left = bag_with(br#"<a:prstGeom prst="leftArrow"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&left), Some(PathKind::LeftArrow));
+    }
+
+    /// Round-6 addition: `curvedConnector2` has no `avLst` at all (like
+    /// `diamond`), so an empty/absent `<a:avLst>` must still resolve --
+    /// no `adj`-guide field to default on this variant.
+    #[test]
+    fn prst_geom_kind_reads_curved_connector2_with_no_avlst() {
+        let bag = bag_with(br#"<a:prstGeom prst="curvedConnector2"/>"#);
+        assert_eq!(prst_geom_kind(&bag), Some(PathKind::CurvedConnector2));
+    }
+
+    /// Round-6 addition: `curvedConnector3`'s single `adj1` guide, no
+    /// override present -- must resolve to ECMA-376's own documented
+    /// default (50000), the same "absent = the spec default" posture
+    /// `roundRect`'s own `adj` test already established.
+    #[test]
+    fn prst_geom_kind_reads_curved_connector3_with_no_avlst_override_as_the_ecma_default() {
+        let no_avlst = bag_with(br#"<a:prstGeom prst="curvedConnector3"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&no_avlst),
+            Some(PathKind::CurvedConnector3 { adj1: 50_000 })
+        );
+    }
+
+    /// Round-6 addition: `curvedConnector3` with a real, non-default
+    /// (negative, ECMA's `ahXY` guide is effectively unbounded) `adj1`
+    /// override -- proves the value is genuinely read, matching the real
+    /// fixture (`Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1
+    /// shape id=8, "Connector: Curved 7") this round's own confirmed bug
+    /// report cites.
+    #[test]
+    fn prst_geom_kind_reads_curved_connector3_with_an_explicit_adj1_override() {
+        let bag = bag_with(
+            br#"<a:prstGeom prst="curvedConnector3"><a:avLst><a:gd name="adj1" fmla="val 274621"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::CurvedConnector3 { adj1: 274_621 })
+        );
+    }
+
+    /// Round-6 addition: `curvedConnector4`'s two guides (`adj1`, `adj2`)
+    /// each keep their own distinct resolved value, one defaulted and one
+    /// overridden -- proves this preset does not conflate the two guides
+    /// or always default both together.
+    #[test]
+    fn prst_geom_kind_reads_curved_connector4_with_one_guide_defaulted_and_one_overridden() {
+        let bag = bag_with(
+            br#"<a:prstGeom prst="curvedConnector4"><a:avLst><a:gd name="adj2" fmla="val 12345"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::CurvedConnector4 {
+                adj1: 50_000,
+                adj2: 12_345
+            })
+        );
+    }
+
+    /// Round-6 addition: `curvedConnector5`'s three guides, all three
+    /// explicitly overridden with distinct values, matching the real
+    /// fixture's own authored shape (`Test_Examples/pptx/
+    /// lo_oox_curvedConnectors.pptx` slide1 shape id=7, "Connector: Curved
+    /// 6": `adj1=-31551` (negative), `adj2=326191`, `adj3=127356`, all
+    /// outside the `0..=100000` range `roundRect`'s own `adj` is
+    /// constrained to -- proving this preset's own guides are read as
+    /// plain signed integers, never clamped).
+    #[test]
+    fn prst_geom_kind_reads_curved_connector5_with_all_three_guides_overridden() {
+        let bag = bag_with(
+            br#"<a:prstGeom prst="curvedConnector5"><a:avLst><a:gd name="adj1" fmla="val -31551"/><a:gd name="adj2" fmla="val 326191"/><a:gd name="adj3" fmla="val 127356"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::CurvedConnector5 {
+                adj1: -31_551,
+                adj2: 326_191,
+                adj3: 127_356,
+            })
+        );
     }
 
     #[test]

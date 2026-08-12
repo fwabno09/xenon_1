@@ -4,6 +4,93 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-seventeenth run**: implements real geometry for the
+  `curvedConnector2`/`curvedConnector3`/`curvedConnector4`/
+  `curvedConnector5` preset family (App K B.9) — the confirmed bug: a
+  prior read-only diagnostic agent cross-checked `Test_Examples/pptx/
+  lo_oox_curvedConnectors.pptx` slide1's two `p:cxnSp` connector shapes
+  (id=7 "Connector: Curved 6", `curvedConnector5`, `adj1=-31551,
+  adj2=326191, adj3=127356`, rotated+flipped; id=8 "Connector: Curved 7",
+  `curvedConnector3`, `adj1=274621`) against each shape's own authored
+  `a:xfrm` and found Xenon painting an axis-aligned-then-rotated
+  bounding-box rectangle where real PowerPoint renders a smooth curved
+  path with a triangle tail arrowhead — neither preset name was in
+  `xenon_core::shape_kind::prst_geom_kind`'s match arms, the same "falls
+  through to `PathKind::Rect`" failure mode `rightArrow`/`leftArrow`
+  (435f0c8) already closed for that pair.
+  **Verified from the real fetched `presetShapeDefinitions.xml`** (Apache
+  POI, `poi/src/main/resources/org/apache/poi/sl/draw/geom/
+  presetShapeDefinitions.xml`, `trunk`, `curl` directly, lines 5206–5370):
+  all four variants share a clean, directly-generalizable shape — preset
+  `curvedConnectorN` has `N-1` cubic Bezier segments and `N-2` numbered
+  `adj` guides (`curvedConnector2`: 1 segment, no guides;
+  `curvedConnector5`: 4 segments, `adj1`/`adj2`/`adj3`, all defaulting to
+  `50000`) — so this run implements the full family, not just the two
+  variants the confirmed-bug fixture authors. Every one of the four
+  preset's own real `<a:pathLst><a:path fill="none">` explicitly declares
+  no fill sub-path — never filled regardless of the shape's own authored
+  fill, unlike every other `PathKind` this engine paints. Guides are
+  never clamped to `0..=100000` the way `roundRect`'s own `adj` is (each
+  preset's own fetched `<a:ahLst>` gives its adjustment handle an
+  effectively unbounded range) — confirmed directly against the real
+  fixture's own authored values, one of which (`adj1=-31551`) is
+  negative.
+  **Fix**: `crates/xenon-core/src/shape_kind.rs` gains four new
+  `prst_geom_kind` match arms plus `extract_named_adj_guide_value` (a
+  `extract_adj_guide_value` generalization parameterized by guide name,
+  since these presets carry `adj1`/`adj2`/`adj3` rather than `roundRect`'s
+  single unnumbered `adj`). `crates/xenon-raster/src/scene.rs` gains
+  `PathKind::CurvedConnector2/3/4/5` and `PathKind::curve_points`, which
+  evaluates each preset's own fetched `<a:gdLst>` guide chain at the
+  shape's real `w`/`h`/`adj*` into an open `[moveTo, (control1, control2,
+  end)*]` cubic-Bezier point list in the shared centered `[-1,1]^2` local
+  frame every other kind here already uses. `crates/xenon-raster/src/
+  backend.rs` gains `quad_curve_path` (an **open**, never-closed sibling
+  of `quad_polygon_path` — reuses the existing `PathBuilder::cubic_to`
+  primitive `quad_round_rect_path`'s corner arcs already exercise, no new
+  curve primitive needed) and `RasterBackend::stroke_quad_curve` (no
+  `fill_quad_curve*` sibling exists at all, matching the preset's own
+  `fill="none"`). `crates/xenon-raster/src/render.rs`'s new match arm
+  routes all four kinds through `stroke_quad_curve` only (fill/gradient/
+  image are never reached), reusing the `PathKind::Rect` arm's own
+  existing `line_ends`/`arrowhead_triangle_points` tail/head-arrow
+  mechanism (a disclosed narrower scope: the straight corner-to-corner
+  direction approximation, not the curve's own true end tangent — not a
+  regression versus this shape's pre-fix `Rect` rendering, which used the
+  identical approximation).
+  **Verification**: `crates/xenon-raster/src/scene.rs` unit tests assert
+  `curve_points`'s exact control points against independently
+  hand-computed values for both real fixture shapes' own `w`/`h`/`adj*`
+  (`curve_points_curved_connector3_matches_the_real_fixtures_own_authored_adj1`,
+  `curve_points_curved_connector5_matches_the_real_fixtures_own_authored_adjustments`),
+  plus `curvedConnector2`/`4` at hand-picked round values. New
+  `crates/xenon-core/tests/preset_geometry_shapes_round5.rs` (real
+  `.pptx` bytes through `render_slide_png_with_theme`, `curvedConnector2`)
+  proves the real pipeline paints a genuine curve, not a rectangle: the
+  curve's own exact `t=0.5` Bezier point is stroke-colored, and three
+  points on the shape's bounding rectangle's own edges (which the pre-fix
+  `Rect` fallback would have stroked) are plain white. Real end-to-end:
+  `xenon render Test_Examples/pptx/lo_oox_curvedConnectors.pptx` before
+  this fix shows both connectors as plain rotated rectangles (screenshot-
+  verified); after, both trace smooth curves with a visible tail
+  arrowhead into the target shape, matching the bug report's own
+  description of real PowerPoint's rendering.
+  **Shared-tree note**: this run's own `backend.rs`/`render.rs` edits
+  were, through this repo's own shared (non-worktree) working directory,
+  already swept into 819e5e4 ("fix: clip a picture's image fill to its
+  own roundRect preset outline", an unrelated concurrent session's
+  commit) before this run could commit them separately — confirmed
+  byte-identical to this run's own intended diff by direct `git show
+  HEAD:<path>` inspection and a before/after fixture re-render (byte-
+  identical PNG output). This run's own commit therefore only adds
+  `shape_kind.rs`/`scene.rs` (never independently committed) and the new
+  test file; `backend.rs`/`render.rs` already carry this fix on `master`
+  as of 819e5e4, verified working correctly alongside that commit's own
+  unrelated `fill_quad_round_rect_image` feature (both features' own
+  tests pass together).
+  `bentConnector*` (straight-segment elbow routing) remains unimplemented
+  — a disclosed follow-up, deliberately not rushed alongside
+  `curvedConnector*`.
 - **Hundred-fifteenth run** (isolated worktree off `4887a07`, `wt-fix-
   roundrect-picture-clip-verify`): closes the disclosed `PathKind::
   RoundRect` picture-image-clip gap `0a02d75`'s own doc comments named as

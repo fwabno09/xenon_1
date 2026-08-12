@@ -172,6 +172,63 @@
 //! unmerged branch specifically so that review can happen before it
 //! reaches `master`, see this round's own `docs/PROGRESS.md` entry for
 //! the branch name.
+//!
+//! **Round 6 addition — [`PathKind::CurvedConnector2`]/[`PathKind::
+//! CurvedConnector3`]/[`PathKind::CurvedConnector4`]/[`PathKind::
+//! CurvedConnector5`], this module's first *open, never-filled* path
+//! kind.** The confirmed bug this round fixes:
+//! `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's two
+//! `p:cxnSp` connectors (`curvedConnector5`/`curvedConnector3`) rendered
+//! as a plain axis-aligned-then-rotated bounding-box rectangle — neither
+//! name was in `xenon_core::shape_kind`'s match arms, the identical
+//! "unrecognized preset, silent `Rect` fallback" failure mode round 5's
+//! own `rightArrow`/`leftArrow` fix already closed for that pair. Fetched
+//! the same upstream file rounds 2/3/5 cite (`poi/src/main/resources/org/
+//! apache/poi/sl/draw/geom/presetShapeDefinitions.xml`, `trunk`, `curl`
+//! directly) and located all four `curvedConnector2`–`curvedConnector5`
+//! elements by exact line number (5206–5370 of the fetched copy). Every
+//! one of the four's real `<a:pathLst><a:path fill="none">` declares
+//! `fill="none"` on its own single sub-path explicitly — never filled
+//! regardless of the shape's own authored fill/gradient/image, unlike
+//! every other kind in this enum — so this round adds no
+//! `fill_quad_curve*`/`fill_quad_curve*_gradient`/`fill_quad_curve*_image`
+//! sibling at all, only [`crate::backend::RasterBackend::
+//! stroke_quad_curve`] (see [`Self::curve_points`]'s own doc comment for
+//! the full fetched-formula derivation of all four variants' control
+//! points, and `crate::render`'s own paint dispatch for where the
+//! never-filled rule is actually enforced).
+//!
+//! All four variants generalize cleanly from the identical fetched
+//! `<a:gdLst>` guide-chain *shape* (an `N`-numbered preset's own path has
+//! `N - 1` cubic Bezier segments, `N - 2` numbered `adjN` guides — so
+//! `curvedConnector2` has one segment and zero guides,
+//! `curvedConnector5` has four segments and three guides), so this round
+//! implements the full family rather than stopping at the two variants
+//! (`curvedConnector3`/`curvedConnector5`) the confirmed-bug fixture
+//! itself authors — not a forced generalization, each variant's own
+//! control-point formula below is still a direct, un-simplified
+//! restatement of that variant's own fetched guides, just four match
+//! arms sharing one method rather than a single derived closed form.
+//! `bentConnector*` (straight-segment elbow routing, no curves) is a
+//! distinct preset family — same general shape (`N`-numbered,
+//! `stCxn`/`endCxn`-driven routing) but no Bezier segments at all —
+//! deliberately left unimplemented this round, a disclosed follow-up,
+//! not attempted here alongside `curvedConnector*` to avoid rushing
+//! either family.
+//!
+//! **Guides never clamped to `0..=100000` (unlike `roundRect`'s own
+//! `adj`):** every `curvedConnectorN`'s own fetched `<a:ahLst>` gives its
+//! adjustment handle(s) an effectively unbounded range
+//! (`minX="-2147483647" maxX="2147483647"`, and the `Y` sibling for
+//! `curvedConnector4`/`5`'s own `adj2`) — confirmed against the real
+//! fixture itself: `curvedConnector5`'s own authored `adj1=-31551` is
+//! negative, `adj2=326191`/`adj3=127356` both exceed `100000`. `[`Self::
+//! CurvedConnector3`]`/`[`Self::CurvedConnector4`]`/`[`Self::
+//! CurvedConnector5`]``'s `adj1`/`adj2`/`adj3` fields are therefore plain
+//! `i32`, not a clamped/unsigned range, and [`Self::curve_points`]
+//! performs no clamp either — an authored curve is free to route its own
+//! control points outside the shape's own nominal box, exactly as real
+//! PowerPoint renders it.
 
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
@@ -352,6 +409,67 @@ pub enum PathKind {
     /// right `w - ss/2`, full-height arrowhead over the leftmost `ss/2`,
     /// tapering to a point at the box's left-center edge.
     LeftArrow,
+    /// `prstGeom prst="curvedConnector2"` — round 6's addition, and this
+    /// module's first *open, never-filled* path kind: every
+    /// `curvedConnector*` preset's own real `<a:pathLst><a:path
+    /// fill="none">` (verified against the same fetched
+    /// `presetShapeDefinitions.xml` copy the round-5 note cites —
+    /// `poi/src/main/resources/org/apache/poi/sl/draw/geom/
+    /// presetShapeDefinitions.xml`, `trunk`, fetched via `curl` directly)
+    /// explicitly declares `fill="none"` on its own single sub-path —
+    /// never filled regardless of the shape's own authored fill, unlike
+    /// every other kind in this enum. No `avLst` guide at all (like
+    /// [`Self::Diamond`]), so this preset's own single cubic Bezier
+    /// segment from the box's top-left to bottom-right corner is a fixed
+    /// formula, not a per-shape adjustment. See [`Self::curve_points`]
+    /// for the exact fetched control-point formula.
+    CurvedConnector2,
+    /// `prstGeom prst="curvedConnector3"` — one `avLst` guide (`adj1`,
+    /// default `50000`, ECMA's `*/ w adj1 100000` fraction of the box's
+    /// own width — *not* clamped to `0..=100000` the way `roundRect`'s
+    /// own `adj` is: this preset's own fetched `<a:ahLst>` gives its
+    /// adjustment handle an effectively unbounded `minX="-2147483647"
+    /// maxX="2147483647"` range, letting an authored curve route its own
+    /// midpoint control point outside the shape's nominal box entirely —
+    /// confirmed against a real fixture (`Test_Examples/pptx/
+    /// lo_oox_curvedConnectors.pptx` slide1's own `curvedConnector5`/
+    /// `curvedConnector3` shapes both carry an authored `adj1` outside
+    /// `0..=100000`, one of them negative — see the module docs'
+    /// round-6 note). `adj1` is the shape's own resolved raw guide value
+    /// (`xenon_core::shape_kind::prst_geom_kind`'s own
+    /// `extract_named_adj_guide_value`), ECMA's `ST_AdjCoordinate`
+    /// Pct1000-ish units — deliberately an `i32`, not a `u32`/clamped
+    /// range, for exactly this reason.
+    CurvedConnector3 {
+        /// The shape's own resolved `adj1` guide (default `50000` —
+        /// ECMA's own documented default, `<a:gd name="adj1" fmla="val
+        /// 50000"/>` in the fetched preset's own `<a:avLst>`).
+        adj1: i32,
+    },
+    /// `prstGeom prst="curvedConnector4"` — two `avLst` guides (`adj1`,
+    /// `adj2`, both default `50000`), same unbounded-range posture as
+    /// [`Self::CurvedConnector3`]'s own `adj1`.
+    CurvedConnector4 {
+        /// The shape's own resolved `adj1` guide (default `50000`).
+        adj1: i32,
+        /// The shape's own resolved `adj2` guide (default `50000`).
+        adj2: i32,
+    },
+    /// `prstGeom prst="curvedConnector5"` — three `avLst` guides (`adj1`,
+    /// `adj2`, `adj3`, all default `50000`), same unbounded-range posture
+    /// as [`Self::CurvedConnector3`]'s own `adj1` — the actual preset
+    /// this ticket's own confirmed-bug fixture (`Test_Examples/pptx/
+    /// lo_oox_curvedConnectors.pptx` slide1 shape id=7, "Connector:
+    /// Curved 6") authors, alongside `curvedConnector3` (shape id=8,
+    /// "Connector: Curved 7").
+    CurvedConnector5 {
+        /// The shape's own resolved `adj1` guide (default `50000`).
+        adj1: i32,
+        /// The shape's own resolved `adj2` guide (default `50000`).
+        adj2: i32,
+        /// The shape's own resolved `adj3` guide (default `50000`).
+        adj3: i32,
+    },
 }
 
 impl PathKind {
@@ -361,8 +479,12 @@ impl PathKind {
     /// which paint via their own dedicated (non-polygon) backend methods
     /// instead, *and* for [`Self::RightArrow`]/[`Self::LeftArrow`], whose
     /// vertices are not a fixed point list at all — see
-    /// [`Self::arrow_points`]. Each returned slice traces a simple (non-
-    /// self-intersecting) polygon in one consistent winding order —
+    /// [`Self::arrow_points`] — *and* for [`Self::CurvedConnector2`]/
+    /// [`Self::CurvedConnector3`]/[`Self::CurvedConnector4`]/
+    /// [`Self::CurvedConnector5`], whose path is an open curve, not a
+    /// closed polygon at all — see [`Self::curve_points`]. Each returned
+    /// slice traces a simple (non-self-intersecting) polygon in one
+    /// consistent winding order —
     /// required for `crate::backend`'s nonzero-winding fill rule to paint
     /// the polygon's true interior rather than a self-overlapping
     /// "bowtie".
@@ -373,7 +495,11 @@ impl PathKind {
             | PathKind::Ellipse
             | PathKind::RoundRect { .. }
             | PathKind::RightArrow
-            | PathKind::LeftArrow => None,
+            | PathKind::LeftArrow
+            | PathKind::CurvedConnector2
+            | PathKind::CurvedConnector3 { .. }
+            | PathKind::CurvedConnector4 { .. }
+            | PathKind::CurvedConnector5 { .. } => None,
             // Top, right, bottom, left edge midpoints, in that order.
             PathKind::Diamond => Some(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
             // Top-left, bottom-left, bottom-right — right angle at
@@ -536,6 +662,155 @@ impl PathKind {
                 (k - 1.0, 0.5),
                 (k - 1.0, 1.0),
             ]),
+            _ => None,
+        }
+    }
+
+    /// [`Self::CurvedConnector2`]/[`Self::CurvedConnector3`]/[`Self::
+    /// CurvedConnector4`]/[`Self::CurvedConnector5`]'s own open (never
+    /// closed, never filled — see each variant's own doc comment) cubic-
+    /// Bezier path, in the same centered `[-1,1]^2` local frame
+    /// [`Self::polygon_points`]/[`Self::arrow_points`] already share:
+    /// `Some(points)` where `points[0]` is the path's own `moveTo` start
+    /// and every subsequent run of three entries is one `cubicTo`'s own
+    /// `(control1, control2, end)` — `points.len() == 1 + 3 *
+    /// segment_count` (`segment_count` = 1/2/3/4 for
+    /// `CurvedConnector2`/`3`/`4`/`5` respectively, matching each
+    /// preset's own fetched `<a:pathLst>` sub-path). `None` for `w <= 0
+    /// || h <= 0` (a degenerate box, same posture as [`Self::
+    /// arrow_points`]) or for every other kind.
+    ///
+    /// Every control point below is a direct, un-simplified restatement
+    /// of this preset's own fetched `<a:gdLst>` guide chain
+    /// (`presetShapeDefinitions.xml`, `curvedConnector2`/`3`/`4`/`5`
+    /// elements, lines 5206–5370 of the fetched copy — see the module
+    /// docs' round-6 note for the exact fetched source), evaluated at the
+    /// shape's own real `w`/`h` and resolved `adj1`/`adj2`/`adj3`, then
+    /// converted from the fetched path's own `[0,w]x[0,h]` local box
+    /// (`l=0,t=0,r=w,b=h`, `<a:path>` attribute-free on every one of
+    /// these four presets, confirmed, not assumed) into this module's
+    /// shared `[-1,1]^2` frame via `lf_x = 2x/w - 1`, `lf_y = 2y/h - 1`
+    /// — the identical conversion [`Self::arrow_points`]'s own doc
+    /// comment already establishes. Built-in guides shared by every
+    /// variant below (ECMA-376's own preset-geometry constants, never
+    /// declared in any preset's own `<a:gdLst>`): `l=0`, `t=0`, `r=w`,
+    /// `b=h`, `wd2=w/2`, `hd2=h/2`, `hd4=h/4`, `vc=h/2`.
+    ///
+    /// `curvedConnector2` (no `avLst`): one segment, `moveTo (l,t)`,
+    /// `cubicTo (wd2,t) (r,hd2) (r,b)` — the fetched preset's own
+    /// unmodified guide chain, no guide variable substitution needed at
+    /// all.
+    ///
+    /// `curvedConnector3` (`adj1`): `x2 = w*adj1/100000`, `x1 = x2/2`
+    /// (`= (l+x2)/2`, `l=0`), `x3 = (w+x2)/2` (`= (r+x2)/2`, `r=w`), two
+    /// segments — `moveTo (l,t)`, `cubicTo (x1,t) (x2,hd4) (x2,vc)`,
+    /// `cubicTo (x2,3h/4) (x3,b) (r,b)` (the fetched preset's own `y3 =
+    /// h*3/4` guide).
+    ///
+    /// `curvedConnector4` (`adj1`,`adj2`): `x2 = w*adj1/100000`, `x1 =
+    /// x2/2`, `x3 = (w+x2)/2`, `x4 = (x2+x3)/2`, `x5 = (x3+w)/2`; `y4 =
+    /// h*adj2/100000`, `y1 = y4/2`, `y2 = y1/2`, `y3 = (y1+y4)/2`, `y5 =
+    /// (h+y4)/2`; three segments — `moveTo (l,t)`, `cubicTo (x1,t)
+    /// (x2,y2) (x2,y1)`, `cubicTo (x2,y3) (x4,y4) (x3,y4)`, `cubicTo
+    /// (x5,y4) (r,y5) (r,b)`.
+    ///
+    /// `curvedConnector5` (`adj1`,`adj2`,`adj3`): `x3 = w*adj1/100000`,
+    /// `x6 = w*adj3/100000`, `x1 = (x3+x6)/2`, `x2 = x3/2`, `x4 =
+    /// (x3+x1)/2`, `x5 = (x6+x1)/2`, `x7 = (x6+w)/2`; `y4 =
+    /// h*adj2/100000`, `y1 = y4/2`, `y2 = y1/2`, `y3 = (y1+y4)/2`, `y5 =
+    /// (h+y4)/2`, `y6 = (y5+y4)/2`, `y7 = (y5+h)/2`; four segments —
+    /// `moveTo (l,t)`, `cubicTo (x2,t) (x3,y2) (x3,y1)`, `cubicTo (x3,y3)
+    /// (x4,y4) (x1,y4)`, `cubicTo (x5,y4) (x6,y6) (x6,y5)`, `cubicTo
+    /// (x6,y7) (x7,b) (r,b)` — the actual preset (`adj1=-31551`,
+    /// `adj2=326191`, `adj3=127356`) this ticket's own confirmed-bug
+    /// fixture authors.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss, clippy::many_single_char_names)]
+    pub fn curve_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined local frame.
+        }
+        let (w, h) = (w as f64, h as f64);
+        // Converts one fetched-formula point (in the path's own
+        // `[0,w]x[0,h]` local box) into this module's shared centered
+        // `[-1,1]^2` frame -- see this method's own doc comment.
+        let lf = |x: f64, y: f64| ((2.0 * x / w - 1.0) as f32, (2.0 * y / h - 1.0) as f32);
+        match self {
+            PathKind::CurvedConnector2 => Some(vec![
+                lf(0.0, 0.0),
+                lf(w / 2.0, 0.0),
+                lf(w, h / 2.0),
+                lf(w, h),
+            ]),
+            PathKind::CurvedConnector3 { adj1 } => {
+                let x2 = w * f64::from(adj1) / 100_000.0;
+                let x1 = x2 / 2.0;
+                let x3 = (w + x2) / 2.0;
+                Some(vec![
+                    lf(0.0, 0.0),
+                    lf(x1, 0.0),
+                    lf(x2, h / 4.0),
+                    lf(x2, h / 2.0),
+                    lf(x2, h * 3.0 / 4.0),
+                    lf(x3, h),
+                    lf(w, h),
+                ])
+            }
+            PathKind::CurvedConnector4 { adj1, adj2 } => {
+                let x2 = w * f64::from(adj1) / 100_000.0;
+                let x1 = x2 / 2.0;
+                let x3 = (w + x2) / 2.0;
+                let x4 = (x2 + x3) / 2.0;
+                let x5 = (x3 + w) / 2.0;
+                let y4 = h * f64::from(adj2) / 100_000.0;
+                let y1 = y4 / 2.0;
+                let y2 = y1 / 2.0;
+                let y3 = (y1 + y4) / 2.0;
+                let y5 = (h + y4) / 2.0;
+                Some(vec![
+                    lf(0.0, 0.0),
+                    lf(x1, 0.0),
+                    lf(x2, y2),
+                    lf(x2, y1),
+                    lf(x2, y3),
+                    lf(x4, y4),
+                    lf(x3, y4),
+                    lf(x5, y4),
+                    lf(w, y5),
+                    lf(w, h),
+                ])
+            }
+            PathKind::CurvedConnector5 { adj1, adj2, adj3 } => {
+                let x3 = w * f64::from(adj1) / 100_000.0;
+                let x6 = w * f64::from(adj3) / 100_000.0;
+                let x1 = (x3 + x6) / 2.0;
+                let x2 = x3 / 2.0;
+                let x4 = (x3 + x1) / 2.0;
+                let x5 = (x6 + x1) / 2.0;
+                let x7 = (x6 + w) / 2.0;
+                let y4 = h * f64::from(adj2) / 100_000.0;
+                let y1 = y4 / 2.0;
+                let y2 = y1 / 2.0;
+                let y3 = (y1 + y4) / 2.0;
+                let y5 = (h + y4) / 2.0;
+                let y6 = (y5 + y4) / 2.0;
+                let y7 = (y5 + h) / 2.0;
+                Some(vec![
+                    lf(0.0, 0.0),
+                    lf(x2, 0.0),
+                    lf(x3, y2),
+                    lf(x3, y1),
+                    lf(x3, y3),
+                    lf(x4, y4),
+                    lf(x1, y4),
+                    lf(x5, y4),
+                    lf(x6, y6),
+                    lf(x6, y5),
+                    lf(x6, y7),
+                    lf(x7, h),
+                    lf(w, h),
+                ])
+            }
             _ => None,
         }
     }
@@ -1098,6 +1373,190 @@ mod tests {
             "the hourglass's own repeated center vertex must survive \
              verbatim, not get deduplicated"
         );
+    }
+
+    /// `curve_points` degenerate-input contract: `None` for a non-positive
+    /// `w`/`h` on a real curve kind, and `None` for every kind that is not
+    /// one of the four `CurvedConnector*` variants (mirrors
+    /// `polygon_points`'s own `Rect`/`Ellipse`/`RoundRect` split).
+    #[test]
+    fn curve_points_returns_none_for_degenerate_input() {
+        assert_eq!(PathKind::CurvedConnector2.curve_points(0, 100), None);
+        assert_eq!(PathKind::CurvedConnector2.curve_points(100, 0), None);
+        assert_eq!(PathKind::CurvedConnector2.curve_points(-5, 100), None);
+        assert_eq!(
+            PathKind::Rect.curve_points(100, 100),
+            None,
+            "a non-curve kind has no curve_points representation"
+        );
+        assert_eq!(PathKind::RightArrow.curve_points(100, 100), None);
+    }
+
+    /// `curvedConnector2` STRUCTURE, not just "returns `Some`": its own
+    /// fetched formula (no `avLst`, this method's own doc comment) is a
+    /// single cubic segment, `moveTo (l,t)`, `cubicTo (wd2,t) (r,hd2)
+    /// (r,b)` -- checked at a plain, hand-verifiable `w=100,h=50` box,
+    /// independent of this implementation's own internal arithmetic.
+    #[test]
+    fn curve_points_curved_connector2_matches_the_fetched_fixed_formula() {
+        let got = PathKind::CurvedConnector2
+            .curve_points(100, 50)
+            .expect("CurvedConnector2 has curve points");
+        // l=0,t=0 -> local (-1,-1); wd2=50,t=0 -> local (0,-1);
+        // r=100,hd2=25 -> local (1,0); r=100,b=50 -> local (1,1).
+        assert_eq!(
+            got,
+            vec![(-1.0, -1.0), (0.0, -1.0), (1.0, 0.0), (1.0, 1.0)],
+            "one moveTo start plus exactly one cubicTo's own \
+             (control1, control2, end) triple"
+        );
+    }
+
+    /// `curvedConnector3` at ECMA's own documented default `adj1=50000`
+    /// (i.e. `x2 = w/2`, the box's own horizontal center) -- a
+    /// hand-verifiable `w=100,h=40` box: `x2=50,x1=25,x3=75`.
+    #[test]
+    fn curve_points_curved_connector3_matches_the_fetched_formula_at_the_default_adj1() {
+        let got = PathKind::CurvedConnector3 { adj1: 50_000 }
+            .curve_points(100, 40)
+            .expect("CurvedConnector3 has curve points");
+        assert_eq!(got.len(), 7, "moveTo + two cubicTo triples");
+        // moveTo (l,t)=(0,0) -> (-1,-1).
+        assert_eq!(got[0], (-1.0, -1.0));
+        // Seg1: C1=(x1,t)=(25,0) -> (-0.5,-1); C2=(x2,hd4)=(50,10) ->
+        // (0.0,-0.5); End=(x2,vc)=(50,20) -> (0.0,0.0).
+        assert_eq!(got[1], (-0.5, -1.0));
+        assert_eq!(got[2], (0.0, -0.5));
+        assert_eq!(got[3], (0.0, 0.0));
+        // Seg2: C1=(x2,3h/4)=(50,30) -> (0.0,0.5); C2=(x3,b)=(75,40) ->
+        // (0.5,1.0); End=(r,b)=(100,40) -> (1.0,1.0).
+        assert_eq!(got[4], (0.0, 0.5));
+        assert_eq!(got[5], (0.5, 1.0));
+        assert_eq!(got[6], (1.0, 1.0));
+    }
+
+    /// `curvedConnector3` with the real fixture's own authored `adj1`
+    /// (`Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1 shape
+    /// id=8, "Connector: Curved 7": `w=622169,h=2107709,adj1=274621`,
+    /// this ticket's own confirmed-bug case) -- every expected point below
+    /// independently recomputed from the same fetched `<a:gdLst>` formula
+    /// this method's own doc comment states, not re-derived from the
+    /// implementation under test. Epsilon comparison (not bit-exact `==`)
+    /// for the same "legitimate rounding difference" reason the
+    /// `Dodecagon` polygon test above uses one.
+    #[test]
+    fn curve_points_curved_connector3_matches_the_real_fixtures_own_authored_adj1() {
+        let got = PathKind::CurvedConnector3 { adj1: 274_621 }
+            .curve_points(622_169, 2_107_709)
+            .expect("CurvedConnector3 has curve points");
+        let expected: [(f64, f64); 7] = [
+            (-1.0, -1.0),
+            (1.746_210, -1.0),
+            (4.492_420, -0.5),
+            (4.492_420, 0.0),
+            (4.492_420, 0.5),
+            (2.746_210, 1.0),
+            (1.0, 1.0),
+        ];
+        assert_eq!(got.len(), expected.len());
+        for (i, (&(gx, gy), &(ex, ey))) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (f64::from(gx) - ex).abs() < 1e-4 && (f64::from(gy) - ey).abs() < 1e-4,
+                "point {i}: got ({gx}, {gy}), expected approximately ({ex}, {ey})"
+            );
+        }
+    }
+
+    /// `curvedConnector4` STRUCTURE: two guides, one defaulted, one
+    /// overridden, each kept distinct (mirrors
+    /// `xenon_core::shape_kind`'s own analogous unit test) -- a plain
+    /// `w=100,h=100` square box, `adj1=50000` (default, `x2=50`),
+    /// `adj2=25000` (`y4=25`).
+    #[test]
+    fn curve_points_curved_connector4_matches_the_fetched_formula() {
+        let got = PathKind::CurvedConnector4 {
+            adj1: 50_000,
+            adj2: 25_000,
+        }
+        .curve_points(100, 100)
+        .expect("CurvedConnector4 has curve points");
+        assert_eq!(got.len(), 10, "moveTo + three cubicTo triples");
+        // x2=50,x1=25,x3=75,x4=62.5,x5=87.5; y4=25,y1=12.5,y2=6.25,
+        // y3=18.75,y5=62.5.
+        let expected: [(f64, f64); 10] = [
+            (-1.0, -1.0),
+            (-0.5, -1.0),
+            (0.0, -0.875),
+            (0.0, -0.75),
+            (0.0, -0.625),
+            (0.25, -0.5),
+            (0.5, -0.5),
+            (0.75, -0.5),
+            (1.0, 0.25),
+            (1.0, 1.0),
+        ];
+        for (i, (&(gx, gy), &(ex, ey))) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (f64::from(gx) - ex).abs() < 1e-4 && (f64::from(gy) - ey).abs() < 1e-4,
+                "point {i}: got ({gx}, {gy}), expected approximately ({ex}, {ey})"
+            );
+        }
+    }
+
+    /// `curvedConnector5` with the real fixture's own authored adjustments
+    /// (`Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1 shape
+    /// id=7, "Connector: Curved 6": `w=2696476,h=933254,adj1=-31551,
+    /// adj2=326191,adj3=127356`, this ticket's own confirmed-bug case,
+    /// the actual root-cause shape) -- same independent-recomputation and
+    /// epsilon-comparison discipline as the `curvedConnector3` real-fixture
+    /// test above. `adj1` negative and `adj2`/`adj3` both exceeding
+    /// `100000` means several expected points below fall outside the
+    /// `[-1,1]^2` box entirely (this method's own doc comment: these
+    /// guides are never clamped) -- checked as a real property here, not
+    /// just asserted in prose.
+    #[test]
+    fn curve_points_curved_connector5_matches_the_real_fixtures_own_authored_adjustments() {
+        let got = PathKind::CurvedConnector5 {
+            adj1: -31_551,
+            adj2: 326_191,
+            adj3: 127_356,
+        }
+        .curve_points(2_696_476, 933_254)
+        .expect("CurvedConnector5 has curve points");
+        let expected: [(f64, f64); 13] = [
+            (-1.0, -1.0),
+            (-1.315_510, -1.0),
+            (-1.631_020, 0.630_955),
+            (-1.631_020, 2.261_910),
+            (-1.631_020, 3.892_865),
+            (-0.836_485, 5.523_820),
+            (-0.041_950, 5.523_820),
+            (0.752_585, 5.523_820),
+            (1.547_120, 4.392_865),
+            (1.547_120, 3.261_910),
+            (1.547_120, 2.130_955),
+            (1.273_560, 1.0),
+            (1.0, 1.0),
+        ];
+        assert_eq!(
+            got.len(),
+            expected.len(),
+            "moveTo + four cubicTo triples (curvedConnector5's own three \
+             guides drive four segments)"
+        );
+        assert!(
+            got.iter()
+                .any(|&(x, y)| x < -1.0 || x > 1.0 || y < -1.0 || y > 1.0),
+            "at least one control point must genuinely fall outside the \
+             [-1,1]^2 box -- proving adj1/adj2/adj3 are not silently \
+             clamped: got {got:?}"
+        );
+        for (i, (&(gx, gy), &(ex, ey))) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (f64::from(gx) - ex).abs() < 1e-4 && (f64::from(gy) - ey).abs() < 1e-4,
+                "point {i}: got ({gx}, {gy}), expected approximately ({ex}, {ey})"
+            );
+        }
     }
 
     /// RN-REQ-16: a rotated shape's `quad_px` must be the true (slanted)
