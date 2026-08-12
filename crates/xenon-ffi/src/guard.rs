@@ -13,14 +13,17 @@
 //! **Status update.** The "no `extern "C"` symbol is declared anywhere in
 //! this crate today" this comment used to carry is now false:
 //! [`crate::abi`] declares `xn_open`, `xn_close`, `xn_model_view`,
-//! `xn_slide_count`, `xn_render_png` and `xn_verify`, and [`crate::buf`]
-//! declares `xn_free_buf`. Every one of them that can run engine code does
-//! so through [`call_guarded`] — `xn_open` by way of
-//! [`crate::open_guarded`], `xn_slide_count` directly, and the three
+//! `xn_slide_count`, `xn_render_png`, `xn_verify`, `xn_compile_timeline`,
+//! `xn_apply_transaction`, `xn_last_changeset`, and `xn_serialize`, and
+//! [`crate::buf`] declares `xn_free_buf`. Every one of them that can run
+//! engine code does so through [`call_guarded`] — `xn_open` by way of
+//! [`crate::open_guarded`], `xn_slide_count` directly, six of the
 //! buffer-returning symbols by way of `abi`'s own `engine_bytes` helper,
-//! which exists precisely so that seam cannot be forgotten in one of three
-//! near-identical function bodies. The seven symbols still missing must
-//! keep that property.
+//! and `xn_serialize` (the one two-buffer symbol) by way of its sibling
+//! `engine_two_outputs` — which exist precisely so that seam cannot be
+//! forgotten in one of several near-identical function bodies. The three
+//! symbols still missing (`xn_cancel`, `xn_capabilities`,
+//! `xn_take_last_error`) must keep that property.
 //!
 //! Note what containment does *not* buy at this boundary yet: a contained
 //! panic returns `E_INTERNAL` and [`crate::registry`] puts the slot back

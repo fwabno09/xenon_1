@@ -3,24 +3,31 @@
 //! every unsafe block carries the safety-comment template (App H PR checklist).
 #![deny(unsafe_code)] // per-site `#[allow(unsafe_code)]` + SAFETY comments (see Cargo.toml)
 
-//! **Current status: seven of the fourteen `extern "C"` symbols exist** —
+//! **Current status: eleven of the fourteen `extern "C"` symbols exist** —
 //! [`abi::xn_open`], [`abi::xn_close`], [`abi::xn_model_view`],
 //! [`abi::xn_slide_count`], [`abi::xn_render_png`], [`abi::xn_verify`],
-//! and [`buf::xn_free_buf`]. The first four were deliberately a spine
-//! rather than a sample: between them they stand up the App L C.3 slot
-//! registry and its generation-checked handle validation ([`registry`]),
-//! the `XnBuf` allocate/hand-off/free ownership cycle ([`buf`]), C.3's
-//! fixed precondition order, and ARCH-REQ-12 panic containment
-//! ([`guard`]). The three added since are each one `Engine` call behind
-//! that same machinery. The remaining seven symbols are inventoried by
-//! name in [`abi`]'s own module doc comment, along with the user-visible
-//! consequences of the two absences that have them: `xn_take_last_error`
-//! (a C caller receives a catalog `int32_t` but cannot yet retrieve the
-//! API-REQ-27 record behind it) and `xn_cancel` (so `E_CANCELLED` is
-//! unreachable from `xn_render_png`/`xn_verify` despite App L C.6.3/C.6.4
-//! listing it). There is no `include/xenon.h` and no `cbindgen` golden
-//! either — see [`abi`] for why that is an ARCH-REQ-18 intake question,
-//! not something this slice could settle.
+//! [`abi::xn_compile_timeline`], [`abi::xn_apply_transaction`],
+//! [`abi::xn_last_changeset`], [`abi::xn_serialize`], and
+//! [`buf::xn_free_buf`]. The first four were deliberately a spine rather
+//! than a sample: between them they stand up the App L C.3 slot registry
+//! and its generation-checked handle validation ([`registry`]), the
+//! `XnBuf` allocate/hand-off/free ownership cycle ([`buf`]), C.3's fixed
+//! precondition order, and ARCH-REQ-12 panic containment ([`guard`]). Every
+//! symbol added since is one more `Engine` call behind that same machinery
+//! — [`abi::xn_serialize`]'s two-`XnBuf*` out-parameter pair and
+//! [`abi::xn_last_changeset`]'s new `Engine::last_changeset_json`
+//! projection are the two genuinely new shapes this run adds; see
+//! [`abi`]'s own module doc comment for both. The remaining three symbols
+//! are inventoried by name in [`abi`]'s own module doc comment, along with
+//! the user-visible consequences of the two absences that have them:
+//! `xn_take_last_error` (a C caller receives a catalog `int32_t` but cannot
+//! yet retrieve the API-REQ-27 record behind it — including
+//! `E_MUTATION_REJECTED`'s per-op reasons behind `xn_apply_transaction`)
+//! and `xn_cancel` (so `E_CANCELLED` is unreachable from
+//! `xn_render_png`/`xn_verify`/`xn_serialize` despite App L C.6.3/C.6.4/
+//! C.6.7 listing it). There is no `include/xenon.h` and no `cbindgen`
+//! golden either — see [`abi`] for why that is an ARCH-REQ-18 intake
+//! question, not something this slice could settle.
 //!
 //! **The lint flip this required.** SPEC-02 ARCH-REQ-13 forbids `unsafe` in
 //! engine crates and App L C.3 names this crate as the single sanctioned
@@ -46,7 +53,8 @@ pub mod guard;
 pub mod registry;
 
 pub use abi::{
-    xn_close, xn_model_view, xn_open, xn_render_png, xn_slide_count, xn_verify, XnBlob, XnBuf,
+    xn_apply_transaction, xn_close, xn_compile_timeline, xn_last_changeset, xn_model_view, xn_open,
+    xn_render_png, xn_serialize, xn_slide_count, xn_verify, XnBlob, XnBuf,
 };
 pub use buf::xn_free_buf;
 pub use guard::call_guarded;

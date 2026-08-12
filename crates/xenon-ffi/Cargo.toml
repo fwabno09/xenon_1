@@ -7,7 +7,7 @@ publish.workspace = true
 
 [lib]
 # The TODO this replaces read "crate-type = [\"staticlib\", \"cdylib\"] once
-# symbols exist". Seven of App L C.7's fourteen symbols now exist
+# symbols exist". Eleven of App L C.7's fourteen symbols now exist
 # (`src/abi.rs` and `src/buf.rs`), so the dynamic/static C library artifacts
 # a `dlopen`/link client actually needs are produced. `rlib` is listed
 # FIRST and explicitly:
@@ -15,15 +15,21 @@ publish.workspace = true
 # consumer), because naming a `crate-type` list replaces the default `lib`
 # entry rather than adding to it.
 #
-# That the seven really are EXPORTED (not merely compiled) was checked by
-# hand this run against `target/debug/xenon_ffi.dll`, by `LoadLibrary` +
-# `GetProcAddress` on each name: all seven resolve to distinct addresses and
-# `xn_cancel` — a C.7 symbol this crate does not implement — correctly does
-# not resolve. That check is a manual one, not a test: asserting it in CI
-# needs a way to open the built cdylib from a test process, and no dynamic
-# loader is an ARCH-REQ-18-approved dependency (`libloading` is absent from
-# `specs/dependencies-v0.1.toml`). Worth knowing: string-scanning the DLL
-# for the names is NOT a substitute — it reports false negatives here.
+# That the eleven really are EXPORTED (not merely compiled) was checked by
+# hand again this run against `target/debug/xenon_ffi.dll`, by `LoadLibrary`
+# + `GetProcAddress` (PowerShell `Add-Type` P/Invoke) on each of the
+# fourteen C.7 names plus `xn_version`: `xn_open`, `xn_close`,
+# `xn_model_view`, `xn_slide_count`, `xn_render_png`, `xn_verify`,
+# `xn_compile_timeline`, `xn_apply_transaction`, `xn_last_changeset`,
+# `xn_serialize`, and `xn_free_buf` all resolved to distinct non-null
+# addresses; `xn_cancel`, `xn_capabilities`, `xn_take_last_error`, and
+# `xn_version` — the four this crate does not implement — all resolved to
+# a null address. That check is a manual one, not a test: asserting it in
+# CI needs a way to open the built cdylib from a test process, and no
+# dynamic loader is an ARCH-REQ-18-approved dependency (`libloading` is
+# absent from `specs/dependencies-v0.1.toml`). Worth knowing:
+# string-scanning the DLL for the names is NOT a substitute — it reports
+# false negatives here.
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
