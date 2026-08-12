@@ -33,6 +33,8 @@ use xenon_xml::rawtree::RawTree;
 
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
+use crate::cancel::CancelToken;
+use crate::error::XnError;
 use crate::fonts::{family_for_typeface, resolve_face, FontFamily, CARLITO_REGULAR};
 use crate::image::{resolve_slide_background_image, resolve_slide_images};
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
@@ -5806,40 +5808,193 @@ pub struct SlideRenderOutcome {
 /// [`render_slide_by_index`]'s own identical addition — `format: None` at
 /// any existing call site is byte-identical to this parameter's own
 /// absence before this run (every slide renders PNG, as it always did).
+///
+/// **Implemented on top of [`render_all_slides_cancellable`]** (SPEC-07
+/// API-REQ-24's landing run), with [`CancelToken::never`] and a sink that
+/// collects into the `Vec` this function has always returned — one loop,
+/// not two. This function's own behavior is unchanged: with a token
+/// nothing in the process can cancel, the poll point added there is a
+/// load-and-compare that always says "keep going", so the same slides
+/// render in the same order and produce the same bytes (pinned by
+/// `tests/cancel_e2e.rs`'s own equivalence test against the streaming
+/// path).
 pub fn render_all_slides(
     pptx_bytes: &[u8],
     scale: Option<&str>,
     format: Option<&str>,
     fail_fast: bool,
 ) -> Result<Vec<SlideRenderOutcome>, CliRenderError> {
+    let mut outcomes: Vec<SlideRenderOutcome> = Vec::new();
+    let outcome = render_all_slides_cancellable(
+        pptx_bytes,
+        scale,
+        format,
+        fail_fast,
+        &CancelToken::never(),
+        &mut |o| outcomes.push(o),
+    );
+    match outcome {
+        Ok(()) => Ok(outcomes),
+        Err(BatchRenderError::Setup(e)) => Err(e),
+        // Unreachable with `CancelToken::never()`: that token's counter is
+        // allocated inside the call above and no `CancelHandle` to it ever
+        // exists, so nothing in the process can increment it. Folded into
+        // the success arm rather than panicked on, because the outcomes
+        // already delivered to the sink are exactly the ones this function
+        // would have returned anyway — a `panic!`/`unreachable!` here would
+        // be a new abort path in a library (API-REQ-20's own posture) for a
+        // state the type system merely fails to exclude.
+        Err(BatchRenderError::Cancelled { .. }) => Ok(outcomes),
+    }
+}
+
+/// [`render_all_slides_cancellable`]'s failure classes. Deliberately a
+/// separate type from [`CliRenderError`] rather than a new variant on it:
+/// `CliRenderError` is matched exhaustively by
+/// [`crate::bundle::cli_render_error_kind`] (OBS-REQ-2's closed,
+/// content-free tag set) and by `xenon-cli`'s own exit-code mapping
+/// (SPEC-11's exit matrix), and cancellation is not a *render* failure in
+/// either of those senses — it is the caller's own decision arriving
+/// mid-flight, with its own catalog code.
+#[derive(Debug)]
+pub enum BatchRenderError {
+    /// A pre-flight failure: nothing was attempted and the sink was never
+    /// called. Exactly the failures [`render_all_slides`] itself reports
+    /// (invalid scale, invalid format, package open, no slide-typed
+    /// parts), carried verbatim so the wrapper can return them unchanged.
+    Setup(CliRenderError),
+    /// A poll point observed the cancel epoch move (API-REQ-24). The
+    /// operation stopped at a slide boundary.
+    Cancelled {
+        /// How many slides were fully rendered and handed to the sink
+        /// before the cancel was observed — including any whose own
+        /// render failed (their [`SlideRenderOutcome::result`] reached
+        /// the caller; the slide was attempted). `0` means the cancel was
+        /// observed before the first slide was attempted at all.
+        completed_slides: u32,
+        /// The catalog error itself: `E_CANCELLED` (code 5), with
+        /// API-REQ-27's structured record naming both epochs.
+        error: XnError,
+    },
+}
+
+impl core::fmt::Display for BatchRenderError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            BatchRenderError::Setup(e) => write!(f, "{e}"),
+            BatchRenderError::Cancelled {
+                completed_slides,
+                error,
+            } => write!(
+                f,
+                "{error} (cancelled after {completed_slides} slide(s) were rendered)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BatchRenderError {}
+
+/// [`render_all_slides`]'s cancellable, streaming form — SPEC-07
+/// API-REQ-24's cancellation epoch wired into this workspace's one
+/// genuinely long-running operation (a whole-deck render: open, then per
+/// slide lift + layout + shape/text resolution + rasterization + encode).
+///
+/// Two differences from [`render_all_slides`], both of which exist for
+/// cancellation's sake:
+///
+/// 1. **A poll point at every slide boundary.** Before each slide is
+///    attempted, `cancel.check(..)` compares the operation's entry epoch
+///    snapshot against the live counter; on a mismatch the render stops
+///    there and returns [`BatchRenderError::Cancelled`] carrying the
+///    catalog's `E_CANCELLED` and the number of slides already delivered.
+///    Slide granularity is the honest bound of this slice: a single
+///    slide's render is one uninterruptible unit, so the spec's own
+///    "no stage may run >50 ms between polls" is *not* met for decks whose
+///    individual slides are heavy (see [`crate::cancel`]'s module doc
+///    comment for exactly what finer-grained polling would require).
+/// 2. **Results stream to a sink instead of accumulating in a `Vec`.**
+///    A cancelled batch must not have to throw away the slides it already
+///    finished (SPEC-11's `--all` writes `slideNNN.png` as it goes; a UI
+///    shows each page as it arrives), and a caller that cancels needs the
+///    partial work it paid for. Each `SlideRenderOutcome` handed to the
+///    sink is complete — SPEC-07's "never partial buffers" rule holds at
+///    slide granularity: the operation as a whole reports `E_CANCELLED`,
+///    and every *slide* the caller received is a whole slide's real
+///    bytes, never a half-encoded one.
+///
+/// The sink is called exactly once per attempted slide, in
+/// [`ordered_slide_part_names`] order, before the next slide starts —
+/// which also makes cancellation observable synchronously in tests
+/// without threads or sleeps: a sink may itself call
+/// [`crate::cancel::CancelHandle::cancel`], and the very next poll point
+/// sees it.
+///
+/// This is the batch render path that backs SPEC-11's `xenon render
+/// --all`; `xenon-cli` itself still calls the non-cancellable
+/// [`render_all_slides`] today (it has no interactive cancellation source
+/// of its own — a single-shot batch process), so this function's real
+/// caller so far is `crate::engine::Engine::cancel_handle`'s own doc
+/// comment and `tests/cancel_e2e.rs`, which drive it directly with a
+/// token taken from a real `Engine`.
+///
+/// # Errors
+/// [`BatchRenderError::Setup`] for the pre-flight failures
+/// [`render_all_slides`] already reported (invalid scale/format, package
+/// open, zero slide-typed parts — none of which attempt any slide);
+/// [`BatchRenderError::Cancelled`] when a poll point observes the cancel
+/// epoch move. A failure of one *slide* is not an error of this function
+/// at all — it reaches the sink as that slide's own
+/// `Err(RenderSlideError)`, exactly as [`render_all_slides`] has always
+/// recorded it, and `fail_fast` decides whether the batch continues.
+pub fn render_all_slides_cancellable(
+    pptx_bytes: &[u8],
+    scale: Option<&str>,
+    format: Option<&str>,
+    fail_fast: bool,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(SlideRenderOutcome),
+) -> Result<(), BatchRenderError> {
     let scale_fx = match scale {
         Some(s) => xenon_layout::math::parse_scale_fx(s)
-            .ok_or_else(|| CliRenderError::InvalidScale(s.to_string()))?,
+            .ok_or_else(|| BatchRenderError::Setup(CliRenderError::InvalidScale(s.to_string())))?,
         None => xenon_layout::math::SCALE_FX_ONE,
     };
-    let format = parse_render_format(format)?;
+    let format = parse_render_format(format).map_err(BatchRenderError::Setup)?;
 
     let xml_limits = XmlLimits::default();
     let package = Package::open(pptx_bytes, &OpcLimits::default(), &xml_limits)
-        .map_err(CliRenderError::Package)?;
+        .map_err(|e| BatchRenderError::Setup(CliRenderError::Package(e)))?;
 
     let names = ordered_slide_part_names(&package, &xml_limits);
     if names.is_empty() {
-        return Err(CliRenderError::NoSlideParts);
+        return Err(BatchRenderError::Setup(CliRenderError::NoSlideParts));
     }
 
-    let mut outcomes = Vec::with_capacity(names.len());
+    let mut completed_slides: u32 = 0;
     for (i, part_name) in names.iter().enumerate() {
+        // API-REQ-24's poll point. Placed *before* the slide's own work
+        // rather than after it so a cancel observed here costs nothing
+        // more: the slide it would have rendered is not started, and the
+        // count reported back is the number of whole slides the sink
+        // actually received.
+        if let Err(error) = cancel.check("render_all_slides.slide_boundary") {
+            return Err(BatchRenderError::Cancelled {
+                completed_slides,
+                error,
+            });
+        }
         let index_1based = u32::try_from(i + 1).unwrap_or(u32::MAX);
         let result = render_slide_bytes(pptx_bytes, part_name, scale_fx, format);
         let failed = result.is_err();
-        outcomes.push(SlideRenderOutcome {
+        sink(SlideRenderOutcome {
             index_1based,
             result,
         });
+        completed_slides = completed_slides.saturating_add(1);
         if failed && fail_fast {
             break;
         }
     }
-    Ok(outcomes)
+    Ok(())
 }
