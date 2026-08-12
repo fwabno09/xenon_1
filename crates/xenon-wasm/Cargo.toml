@@ -5,5 +5,34 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# ARCH-REQ-1 edge set (crates/xenon-core/tests/layer_check.rs): xenon-wasm
+# may depend on xenon-core only, never on xenon-model/xenon-opc/xenon-xml
+# directly -- the same edge xenon-ffi/xenon-cli have. See
+# `crates/xenon-wasm/src/lib.rs`'s own doc comment for why the real
+# `Engine::open`/`Engine::model_view` calls have to live in xenon-core
+# rather than here.
+[dependencies]
+xenon-core = { path = "../xenon-core" }
+
+# No `wasm-bindgen` dependency: it is not in `specs/dependencies-v0.1.toml`'s
+# ARCH-REQ-18 locked manifest (verified by grep this round: the only "wasm"
+# hit in that file is an unrelated `rustybuzz` feature-flag comment), and
+# App L C.4 names it as the normative WASM binding shape ("wasm-bindgen
+# class with capability parity to C.2"). Adding it is an intake-scored
+# change request (`docs/dependency-intake.md`), not a side effect of a
+# single implementation slice -- see `src/lib.rs`'s own doc comment for the
+# honest consequence (no JS-callable export exists yet) and for why a
+# hand-rolled `unsafe` wasm32 ABI is not a substitute (ARCH-REQ-13 names
+# xenon-ffi as the workspace's *one* sanctioned `unsafe` exception; this
+# crate keeps `#![forbid(unsafe_code)]`, unweakened).
+#
+# No `[lib] crate-type` override either: `cdylib` only matters once this
+# crate actually exports wasm-callable symbols (`#[no_mangle] extern "C"`
+# or `wasm-bindgen`-generated glue); adding the artifact type ahead of any
+# export would be exactly the "speculative abstraction" this project's
+# working agreement rules out. The default `rlib` is what every test in
+# this crate (native) and the `--target wasm32-unknown-unknown` build
+# probe (cross-compile-only, no exports) both use today.
+
 [lints]
 workspace = true
