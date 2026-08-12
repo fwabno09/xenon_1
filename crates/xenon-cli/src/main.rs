@@ -52,13 +52,14 @@
 //!   "Streaming commands" paragraph, is `--json`-gated and so is out of
 //!   scope along with the rest of that surface -- this module's `--all`
 //!   is human-output-only).
-//! - **No `verify`/`inspect`/`edit`/`serialize`/`timeline`/`schema`
-//!   commands** -- only `render`, `open`, and `version` (CLI-REQ-6) exist;
-//!   the engine itself has no verify/model-view/IR/changeset surface for
-//!   those commands to wrap yet (SPEC-07's real public API -- handles,
+//! - **No `edit`/`serialize`/`timeline`/`schema` commands** -- the engine
+//!   has no changeset/round-trip/schema-publication surface for those
+//!   commands to wrap yet (SPEC-07's real public API -- handles,
 //!   transactions, the frozen error catalog -- is still a future ticket,
 //!   same posture `xenon-core::render`'s own module doc has stated since
-//!   the first rendering slice).
+//!   the first rendering slice). `render`, `open`, `inspect`, `verify`,
+//!   `debug-bundle`, `repro` and `version` (CLI-REQ-6) are the commands
+//!   that do exist.
 //!
 //! **`xenon open FILE [--json]` landed this run** (SPEC-11's own command
 //! reference: `xenon open <file>` -- "validates; summary line or JSON
@@ -136,6 +137,105 @@
 //! `serde_json` dependency: ARCH-REQ-9/18 intake, same posture `open`'s own
 //! JSON already established).
 //!
+//! **`xenon verify FILE [--json] [--fail-on error|warning|info|never]`
+//! landed this run.** SPEC-11 has named this command since v1.5 (its
+//! "Command reference (normative)" row: "`xenon verify <file>` ... report
+//! JSON (`--json`) or human summary; exit per `--fail-on`") and it did not
+//! exist -- the capability was reachable only from inside the engine
+//! (`xenon_core::verify::verify_document`, `xenon_core::engine::Engine::
+//! verify`) or, indirectly, through `debug-bundle --op verify`, whose own
+//! landing commit said outright that no standalone `xenon verify`
+//! subcommand existed. This is that wiring; it adds no verification logic
+//! of its own (CLI-INV-1). Under `--json` stdout carries exactly one
+//! document, the engine's own SPEC-06 report JSON emitted verbatim
+//! (CLI-REQ-3/CLI-REQ-10: a published engine schema, not a CLI-private
+//! shape -- `xenon_verify::report::Report::to_json_string`'s canonical
+//! bytes, unmodified); human mode prints a summary line plus one line per
+//! diagnostic on stdout.
+//!
+//! **Why [`xenon_core::verify::verify_document`] and not
+//! [`xenon_core::engine::Engine::verify`]** -- both produce the same
+//! bytes, so this is a return-type choice, not a behavior one:
+//! `Engine::verify` is `crate::verify::verify_package(&self.package,
+//! &XmlLimits::default()).to_json_string()` and `verify_document` is
+//! `Package::open(...)` then `verify_package(&package,
+//! &XmlLimits::default())`, i.e. the same detector pass over the same
+//! package with the same limits (see both functions in
+//! `crates/xenon-core/src/{engine,verify}.rs`). `Engine::verify` returns
+//! only the serialized `String`, so gating `--fail-on` on it would mean
+//! *re-parsing the report schema inside the CLI* -- precisely the
+//! CLI-private JSON handling CLI-INV-1/CLI-REQ-10 forbid.
+//! `verify_document` returns the typed report, whose own
+//! `summary.{errors,warnings,infos}` counts (computed by
+//! `Report::set_diagnostics`, post-truncation) are what the threshold
+//! compares against. The CLI never counts diagnostics itself.
+//!
+//! **`--fail-on` is real, not decorative.** SPEC-11's own exit contract
+//! for this command is quoted rather than paraphrased, because it is the
+//! part most easily gotten wrong -- the generated `xenon-verify(1)`
+//! excerpt in spec11.tex's "Man-page excerpt" section spells the whole
+//! matrix: "0 operation succeeded; no findings at or above `--fail-on` /
+//! 1 operation succeeded; findings at or above `--fail-on` / 2 operation
+//! failed; an error record was emitted / 3 usage error 4 I/O error
+//! outside the engine". The v1.9 per-command section says the same thing
+//! ("Exit: 0 clean (per `--fail-on`), 1 findings at/above the bar, 2
+//! operation error"). Note what that means concretely and is easy to
+//! invert: a report that *contains findings* is still a **successful**
+//! verify run -- a deck with three off-slide errors exits 1, not 2, and
+//! exit 2 is reserved for the run that could not be performed at all (a
+//! malformed/non-OPC/encrypted input, which fails in `Package::open`
+//! before any detector runs). "Findings at or above" is severity-ordered
+//! against `xenon_verify::diagnostic::Severity`'s own
+//! `Error < Warning < Info` scale, so
+//! `--fail-on warning` fires on errors too, never only on warnings.
+//!
+//! `--fail-on`'s accepted value set is the **union** of SPEC-11's own two
+//! non-identical lists (a registry-discipline note, same posture flags
+//! (a)-(k) already record): the v1.5-retained "Global flags" line says
+//! `--fail-on error|warning|info` and the v1.9 per-command section says
+//! `--fail-on error|warning|never`. Both agree the default is `error`
+//! (the TOML reference's `fail_on = "error"` agrees a third time), and
+//! each of the four spellings has an unambiguous meaning on one severity
+//! ladder, so all four are accepted rather than making a value the spec
+//! itself documents into a usage error. `never` disables gating
+//! entirely (always exit 0 on a successful run); `info` gates on any
+//! diagnostic at all.
+//!
+//! Narrower than SPEC-11's full `verify` citation in five documented
+//! ways, none of them silent:
+//!
+//! - **No `--no-raster`** -- and deliberately not accepted as a no-op.
+//!   The engine has no perceptual oracle to switch off: every report this
+//!   command can produce already carries `perceptual: not_run,
+//!   reason:"raster:false"` unconditionally (see
+//!   `xenon_core::verify::verify_package`). A flag whose only effect
+//!   would be to be ignored is worse than an absent one, so passing
+//!   `--no-raster` is a usage error (exit 3) until there is a raster
+//!   oracle for it to mean something against.
+//! - **No `--reference DIR`/`--checks LIST`/`--tolerances V`/
+//!   `--limits-profile P`/`--bundle`/`--suppressions FILE`**, same
+//!   reasoning: no geometry oracle, no detector-selection surface, no
+//!   tolerances or limits-profile registry, and `--bundle`'s job is
+//!   already done by the separate `xenon debug-bundle --op verify`
+//!   command that landed earlier.
+//! - **No `error-0.1` record on stdout for exit 2** -- the identical,
+//!   already-documented gap `open` and `inspect` have (no such schema is
+//!   published anywhere in this workspace); a failed run prints a
+//!   human-readable, `E_*`-leading line on stderr in both modes.
+//! - **Seven of SPEC-06's nine diagnostic classes do not exist**
+//!   (`xenon_core::verify`'s own module doc comment: "7 of the 9 v0.1
+//!   detector classes ... `broken-reference` and `off-slide` are the two
+//!   landed so far"), so a clean report from this command means "the two
+//!   detectors that exist found nothing", not "this deck is clean". The
+//!   report cannot say so itself either: `Engine::verify`'s own doc
+//!   comment records that `skipped_detectors[]` lists only per-slide
+//!   degradations, never the unimplemented classes, so
+//!   absence-of-finding and absence-of-looking are not yet
+//!   distinguishable downstream. That is SPEC-06's gap to close, not
+//!   something this wiring can paper over.
+//! - **No stdin (`-` for `FILE`)**, the same CLI-REQ-9 omission every
+//!   other command here already has.
+//!
 //! **SPEC-19 OBS-REQ-3/4 structured logging (new)**: `main` installs a
 //! `xenon_core::obs` JSON-line subscriber for the process (stderr) iff
 //! `XENON_LOG` names a recognized level (CLI-REQ-9's one env var; see
@@ -182,6 +282,7 @@ use xenon_core::obs::{self, Level, TraceId};
 use xenon_core::open::open_summary;
 use xenon_core::pdf::render_all_slides_pdf;
 use xenon_core::render::{render_all_slides, render_slide_by_index, CliRenderError};
+use xenon_core::verify::verify_document;
 
 const USAGE: &str = "\
 usage:
@@ -189,6 +290,7 @@ usage:
     xenon render FILE --all [--fail-fast] [--scale S] [--format png|jpeg|pdf] -o OUTDIR|OUT.pdf
     xenon open FILE [--json]
     xenon inspect FILE [--json]
+    xenon verify FILE [--json] [--fail-on error|warning|info|never]
     xenon debug-bundle FILE [--op render|verify] [--slide N] [--scale S] [--format F] [--include-input] -o OUT.zip
     xenon repro BUNDLE.zip [--input FILE] [--force]
     xenon version
@@ -213,8 +315,15 @@ usage:
                    --format controls the actual bytes written, not this
                    path) or output directory (--all mode without
                    --format pdf, created if missing); required
-    --json         (open/inspect only) print the summary/model-view as one
-                   JSON object on stdout instead of human-readable lines
+    --json         (open/inspect/verify only) print the summary/model-view/
+                   SPEC-06 report as one JSON document on stdout instead of
+                   human-readable lines
+    --fail-on L    (verify only) lowest diagnostic severity that makes the
+                   process exit 1, one of \"error\" (default), \"warning\",
+                   \"info\", or \"never\" (never gate). A verify run that
+                   finds diagnostics is still a SUCCESSFUL run: it exits
+                   0 or 1 per this threshold, never 2 (SPEC-11's
+                   xenon-verify(1) EXIT STATUS block)
     --op OP        (debug-bundle only) which operation to capture, 'render'
                    (default) or 'verify' -- 'verify' runs
                    xenon_core::verify::verify_document instead of a render
@@ -238,7 +347,14 @@ producer yet, see crates/xenon-core/src/bundle.rs's own doc comment).
 `xenon repro` reproduces either op automatically from the bundle's own
 recorded manifest.json 'op' field -- no --op flag needed on repro itself.
 
-Only `render` (single-slide or --all batch), `open`, `inspect`,
+`verify` reports only the diagnostic classes this engine actually
+implements (`off-slide`, `broken-reference`); a clean report is not a
+clean bill of health for the seven classes that do not exist yet, and
+SPEC-11's own --no-raster/--reference/--checks/--tolerances/
+--limits-profile/--bundle flags are rejected rather than accepted as
+no-ops -- see crates/xenon-cli/src/main.rs's own doc comment.
+
+Only `render` (single-slide or --all batch), `open`, `inspect`, `verify`,
 `debug-bundle`, `repro`, and `version` exist so far -- see
 crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11 subset this
 covers.";
@@ -250,6 +366,7 @@ fn main() -> ExitCode {
         Some("render") => run_render(&args[1..]),
         Some("open") => run_open(&args[1..]),
         Some("inspect") => run_inspect(&args[1..]),
+        Some("verify") => run_verify(&args[1..]),
         Some("debug-bundle") => run_debug_bundle(&args[1..]),
         Some("repro") => run_repro(&args[1..]),
         Some("version") => run_version(),
@@ -534,6 +651,237 @@ fn run_inspect(args: &[String]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// SPEC-11's `--fail-on` threshold: the lowest diagnostic severity that
+/// turns an otherwise-successful `verify` run into exit 1. See this
+/// module's own top-of-file doc comment for why all four spellings are
+/// accepted (SPEC-11 documents two different, non-identical value lists
+/// for this one flag) and why `never` exists at all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailOn {
+    Error,
+    Warning,
+    Info,
+    Never,
+}
+
+fn parse_fail_on(value: &str) -> Result<FailOn, String> {
+    match value {
+        "error" => Ok(FailOn::Error),
+        "warning" => Ok(FailOn::Warning),
+        "info" => Ok(FailOn::Info),
+        "never" => Ok(FailOn::Never),
+        other => Err(format!(
+            "--fail-on value {other:?} is not \"error\", \"warning\", \"info\", or \"never\""
+        )),
+    }
+}
+
+/// How many of the report's own diagnostics sit **at or above** the
+/// `--fail-on` bar -- SPEC-11's exact phrase, and the reason this is a
+/// cumulative sum rather than an equality test: the severity scale is
+/// ordered (`xenon_verify::diagnostic::Severity`: `Error < Warning <
+/// Info`), so `--fail-on warning` gates on errors as well as warnings,
+/// and `--fail-on info` gates on any diagnostic at all. Reading
+/// "at or above" as "of exactly this severity" is the natural misreading
+/// and would let a deck full of errors pass `--fail-on warning`.
+///
+/// The counts are the report's own `summary` fields, not something this
+/// CLI recomputes by walking `diagnostics[]` (CLI-INV-1) -- which also
+/// means the gate uses the same post-truncation counts a consumer reading
+/// the JSON sees (`xenon_verify::report::Summary`'s own doc comment:
+/// "post-truncation counts", so `errors + warnings + infos ==
+/// diagnostics.len()`).
+fn findings_at_or_above(errors: u32, warnings: u32, infos: u32, fail_on: FailOn) -> u32 {
+    match fail_on {
+        FailOn::Never => 0,
+        FailOn::Error => errors,
+        FailOn::Warning => errors.saturating_add(warnings),
+        FailOn::Info => errors.saturating_add(warnings).saturating_add(infos),
+    }
+}
+
+struct VerifyArgs {
+    file: String,
+    json: bool,
+    fail_on: FailOn,
+}
+
+/// Hand-rolled flag parsing, same posture as [`parse_open_args`]'s own
+/// doc comment. Note what is deliberately *not* here: SPEC-11 also names
+/// `--no-raster`, `--reference`, `--checks`, `--tolerances`,
+/// `--limits-profile`, `--suppressions` and `--bundle` for this command,
+/// and every one of them falls through to the `unrecognized flag` arm
+/// (exit 3) rather than being accepted and ignored. See this module's own
+/// top-of-file doc comment for why an accepted-but-inert flag is the
+/// worse of the two honest options here.
+fn parse_verify_args(args: &[String]) -> Result<VerifyArgs, String> {
+    let mut file: Option<String> = None;
+    let mut json = false;
+    let mut fail_on: Option<FailOn> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--fail-on" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--fail-on requires a value".to_string())?;
+                fail_on = Some(parse_fail_on(v)?);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            positional if file.is_none() => file = Some(positional.to_string()),
+            extra => return Err(format!("unexpected extra argument {extra:?}")),
+        }
+        i += 1;
+    }
+
+    let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
+    // SPEC-11 states the default three independent times and agrees with
+    // itself every time: the "Global flags" line ("default error"), the
+    // CI usage example (`--fail-on error` spelled out), and the TOML
+    // configuration reference (`fail_on = "error"`).
+    Ok(VerifyArgs {
+        file,
+        json,
+        fail_on: fail_on.unwrap_or(FailOn::Error),
+    })
+}
+
+/// `xenon verify FILE [--json] [--fail-on LEVEL]` (SPEC-11's own command
+/// reference row: "report JSON (`--json`) or human summary; exit per
+/// `--fail-on`"). Thin wrapper over
+/// [`xenon_core::verify::verify_document`] -- no detection, counting, or
+/// report-shaping happens here (CLI-INV-1); see this module's own
+/// top-of-file doc comment for why this entry point and not
+/// [`xenon_core::engine::Engine::verify`], and for the five documented
+/// ways this is narrower than SPEC-11's full `verify` citation.
+///
+/// **Exit codes, quoted from spec11.tex's generated `xenon-verify(1)`
+/// EXIT STATUS block** (the one place the whole matrix is spelled for
+/// this specific command): "0 operation succeeded; no findings at or
+/// above `--fail-on` / 1 operation succeeded; findings at or above
+/// `--fail-on` / 2 operation failed; an error record was emitted / 3
+/// usage error 4 I/O error outside the engine". The v1.9 per-command
+/// section agrees ("Exit: 0 clean (per `--fail-on`), 1 findings at/above
+/// the bar, 2 operation error"), as does the "Exit-code matrix
+/// (normative)" and the pipeline worked example's own case arms ("1
+/// gates, 2 triages the *deck*, 3/4 triage the *pipeline*").
+///
+/// The distinction that matrix turns on, restated because inverting it is
+/// the likely bug: **findings are not failures**. A deck whose report
+/// carries three off-slide errors verified *successfully* -- the engine
+/// did exactly what it was asked -- so it exits 1 (or 0 under `--fail-on
+/// never`), and the full report still goes to stdout. Exit 2 is only for
+/// a run that could not be performed at all, which for this command means
+/// `Package::open` rejecting the input (`E_NOT_OPC`, `E_ENCRYPTED`,
+/// `E_MALFORMED_REQUIRED`, `E_RESOURCE`) before any detector ran; there
+/// is deliberately no path from a *finding* to exit 2, and none from a
+/// malformed deck to exit 1. Exit 4 covers the file this process could
+/// not even read, which the engine never saw -- the same
+/// v1.9-matrix-over-"Edge cases" reading `run_open`'s own doc comment
+/// already applies, and for the same reason.
+fn run_verify(args: &[String]) -> ExitCode {
+    let parsed = match parse_verify_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon verify: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let bytes = match fs::read(&parsed.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xenon verify: cannot read {:?}: {e}", parsed.file);
+            return ExitCode::from(4);
+        }
+    };
+
+    let report = match verify_document(&bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            // CLI-REQ-2: exit-2 failures name an E_* code on stderr.
+            // `XnError`'s own `Display` is `{name} ({stage}): {message}`,
+            // so this line leads with the catalog symbol without this
+            // crate naming the type (which is why the grep-claim in
+            // `xenon_core::error`'s own test doc comment -- "xenon-cli
+            // never names XnError" -- stays true after this command
+            // landed).
+            eprintln!("xenon verify: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let gating = findings_at_or_above(
+        report.summary.errors,
+        report.summary.warnings,
+        report.summary.infos,
+        parsed.fail_on,
+    );
+
+    if parsed.json {
+        // CLI-REQ-3/8: stdout is exactly this one document and nothing
+        // else, and CLI-REQ-10's "no CLI-private JSON shapes" is honored
+        // by emitting the engine's own canonical report bytes verbatim
+        // rather than reformatting them. CLI-INV-2 follows from
+        // `to_json_string` being canonical: same input, same flags, same
+        // bytes.
+        println!("{}", report.to_json_string());
+    } else {
+        println!(
+            "verified {}: {} slide(s), {} error(s), {} warning(s), {} info(s)",
+            parsed.file,
+            report.document.slide_count,
+            report.summary.errors,
+            report.summary.warnings,
+            report.summary.infos,
+        );
+        for d in &report.diagnostics {
+            // Appendix E's own convention: slide 0 means the finding is
+            // document-level (a broken relationship on presentation.xml,
+            // say), not "slide zero".
+            if d.slide == 0 {
+                println!(
+                    "  document: {} {}: {}",
+                    d.severity.as_str(),
+                    d.class.as_str(),
+                    d.message
+                );
+            } else {
+                println!(
+                    "  slide {}: {} {}: {}",
+                    d.slide,
+                    d.severity.as_str(),
+                    d.class.as_str(),
+                    d.message
+                );
+            }
+        }
+        // DX-INV-5: a detector whose input turned out unusable is listed,
+        // never silently absent -- so the human surface has to show these
+        // too, or it would read as a clean run.
+        for skipped in &report.skipped_detectors {
+            println!("  skipped detector: {skipped}");
+        }
+        if report.summary.truncated {
+            println!(
+                "  (A16 ceilings truncated this report: {} diagnostic(s) dropped)",
+                report.summary.dropped_total()
+            );
+        }
+    }
+
+    if gating > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 struct RenderArgs {
