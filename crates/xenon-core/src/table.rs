@@ -23,10 +23,11 @@
 //! already-long entry-point signatures), this module **expands each table
 //! into synthetic per-cell rectangles** expressed entirely in the paint
 //! vocabulary the pipeline already has: one [`ResolvedShape`] per cell,
-//! plus that cell's own `strokes`/`fills`/`widths`/`text_runs`/
-//! `run_styles`/`text_insets` entries, keyed by a derived per-cell
-//! [`ObjectId`]. `crate::render::resolve_slide_scene_with_theme` appends
-//! them to the vectors it already builds, so **every** downstream step —
+//! plus that cell's own `fills`/`text_runs`/`run_styles`/`text_insets`
+//! entries, keyed by a derived per-cell [`ObjectId`], and one further
+//! filled-rectangle shape per painted grid rule.
+//! `crate::render::resolve_slide_scene_with_theme` appends them to the
+//! vectors it already builds, so **every** downstream step —
 //! `build_glyph_runs`' wrapping/inset/alignment pass, the raster layer's
 //! `paint_scene` fill/stroke/glyph loop, the PDF path, all of it — paints
 //! table cells with zero changes of its own. The frame itself stays
@@ -41,50 +42,88 @@
 //! child geometry instead, because a table's paint is genuinely per-cell,
 //! not per-frame.
 //!
-//! # Scope — what this module does NOT do
+//! # Table semantics this module now resolves
+//!
+//! The first slice of this module rendered every cell with the built-in
+//! "No Style, Table Grid" look and one collapsed border. This pass closes
+//! the five semantic gaps that slice disclosed:
+//!
+//! 1. **Table styles.** `a:tblPr@tableStyleId` is dereferenced through
+//!    [`crate::table_style`] (a real reader for the `a:tblStyleLst` part,
+//!    `ppt/tableStyles.xml`): whole-table fill/border/text, `@firstRow`/
+//!    `@lastRow`/`@firstCol`/`@lastCol` emphasis, `@bandRow`/`@bandCol`
+//!    banding, and the four corner-cell parts. A table naming **no** style
+//!    keeps the built-in table-grid default byte-for-byte
+//!    ([`table_default_border`]), which is what a real PowerPoint export
+//!    of this repo's own `gslides_004_table_heavy_3sl.pptx` shows.
+//! 2. **Per-side borders.** `a:lnL`/`a:lnR`/`a:lnT`/`a:lnB` each resolve
+//!    independently ([`cell_borders`]) — a cell authoring only a bottom
+//!    rule gets a rule only along its bottom.
+//! 3. **Vertical anchor.** `a:tcPr@anchor` (`ctr`/`b`) shifts the cell's
+//!    own resolved top inset by the measured leftover height
+//!    ([`anchor_extra_top_emu`]), validated against a real PowerPoint
+//!    export to the pixel.
+//! 4. **Row growth.** `a:tr@h` is honored as PowerPoint honors it — a
+//!    *minimum*. A row whose tallest cell needs more than its authored
+//!    height grows, pushing every later row down ([`grown_row_heights`]).
+//! 5. **Colour transforms.** Every colour this module resolves (cell fill,
+//!    border, run colour, and every colour a table style supplies) runs
+//!    through the engine's own LR-A2 transform chain, so `a:tint`/
+//!    `a:shade`/`a:lumMod`/`a:alpha` all apply.
+//!
+//! # Scope — what this module still does NOT do
 //!
 //! Deliberately narrow, and each of these is a real, visible gap, not a
 //! rounding error:
 //!
-//! - **No table styles.** `a:tblPr@tableStyleId` is not dereferenced (this
-//!   engine has no `tableStyles.xml` reader at all), so banding
-//!   (`@bandRow`/`@bandCol`), first/last row/column emphasis
-//!   (`@firstRow`/`@lastRow`/`@firstCol`/`@lastCol`), and every
-//!   style-supplied fill/border/text-property is absent. What every cell
-//!   gets instead is the built-in **"No Style, Table Grid"** default —
-//!   a hairline border in the `tx1` scheme slot on all four sides — which
-//!   is exactly correct for a table that names no style (the common case
-//!   for tool-generated decks, and what a real PowerPoint PNG export of
-//!   this repo's own `gslides_004_table_heavy_3sl.pptx` fixture shows:
-//!   1px black rules, no fill), and a documented approximation for one
-//!   that does.
-//! - **No row growth to fit content.** Row heights come straight from
-//!   `a:tr@h`; real PowerPoint treats that as a *minimum* and grows a row
-//!   whose text overflows. A cell with more text than its authored height
-//!   holds will therefore overlap the row below rather than pushing it
-//!   down.
-//! - **No vertical anchor.** `a:tcPr@anchor` (`ctr`/`b`) is not read;
-//!   every cell's text starts at its own top inset, ECMA's own `t`
-//!   default.
-//! - **Per-side border properties collapse to one.** A cell paints as a
-//!   single stroked rectangle, so `a:lnL`/`a:lnR`/`a:lnT`/`a:lnB` cannot
-//!   be honored independently — see [`cell_border`] for the exact,
-//!   deliberately conservative collapse rule. `a:lnTlToBr`/`a:lnBlToTr`
-//!   (the diagonals) are not read at all.
-//! - **Cell fill is direct-`a:solidFill` only.** `a:gradFill`/`a:blipFill`/
-//!   `a:pattFill` inside `a:tcPr`, and `a:tcPr@noFill`, all resolve to "no
-//!   fill" — the same "absent = no paint, never a fabricated default"
-//!   posture [`crate::render::SlideSceneWithFills::fills`] already takes.
+//! - **Cell fill is `a:solidFill`/`a:noFill` only.** `a:gradFill`,
+//!   `a:blipFill` and `a:pattFill` inside `a:tcPr` (or inside a table
+//!   style's own `a:tcStyle/a:fill`) all resolve to "no fill" — the same
+//!   "absent = no paint, never a fabricated default" posture
+//!   [`crate::render::SlideSceneWithFills::fills`] already takes. A
+//!   gradient-filled cell therefore renders as its background rather than
+//!   as an averaged-out solid.
+//! - **Diagonals are not read.** `a:lnTlToBr`/`a:lnBlToTr` (`a:tcPr`) and
+//!   `a:tl2br`/`a:tr2bl` (a table style's own `a:tcBdr`) contribute
+//!   nothing: this module's whole paint vocabulary is axis-aligned filled
+//!   rectangles, and a diagonal rule is the one table rule that cannot be
+//!   expressed as one.
+//! - **Row growth measures the cell text this engine will paint, with the
+//!   font it will paint it in** (bundled Carlito, one line advance per
+//!   wrapped line — [`line_advance_emu`]), at PowerPoint's own wrap width
+//!   (the cell box minus its left/right margins). Two disclosed
+//!   consequences: a deck whose real font is metrically different from
+//!   Carlito grows by Carlito's metric (measured against a real PowerPoint
+//!   export of this project's own styled fixture: 0.4px on a one-line row,
+//!   1.8px on a four-line one); and the engine's own paint-time wrap
+//!   (`crate::render::wrap_single_run_paragraph`) currently measures
+//!   against the **full** shape width, not the inset-reduced one, so a
+//!   cell near its wrap boundary can paint fewer lines than the row was
+//!   grown for. That wrap-width question is engine-wide, not table-
+//!   specific, and is deliberately not changed from here.
+//! - **Multi-size paragraphs measure at their first run's size**, the same
+//!   "reference size" simplification `crate::render::build_glyph_runs`
+//!   already makes for `a:spcBef`/`a:spcAft`/`a:lnSpc`.
 //! - **Cell text is `a:r` only.** `a:fld` (slide-number/date fields) and
 //!   `a:br` contribute nothing; `a:pPr@algn` and every list/bullet
 //!   property are not read (cell text is always left-aligned, unbulleted).
-//!   Run properties are read directly off `a:rPr` (`@sz`/`@b`/`@i` and a
-//!   direct `a:solidFill` color) with no style-chain resolution.
+//!   Run properties come from `a:rPr` (`@sz`/`@b`/`@i` and a direct
+//!   `a:solidFill`) first and the table style's own `a:tcTxStyle` second;
+//!   there is no `a:lstStyle`/`a:tblPr` defRPr chain, and no typeface
+//!   resolution at all.
 //! - **Merged cells are skipped, not spanned-over.** `@gridSpan`/`@rowSpan`
 //!   *are* honored (the spanning cell gets the full merged box), and the
 //!   continuation cells `@hMerge`/`@vMerge` mark are correctly not painted
 //!   — but a malformed span that runs off the end of the grid is clamped,
-//!   never trusted (REL-REQ-5).
+//!   never trusted (REL-REQ-5), and a `@rowSpan > 1` cell's own text never
+//!   contributes to row growth (its content is not any one row's to grow
+//!   for).
+//! - **Adjacent cells each paint the rule along their shared edge**, so an
+//!   interior rule is painted twice, later cell last. With opaque colours
+//!   that is a no-op; where two cells disagree about a shared edge (a
+//!   style's 3pt header underline against the next row's own 1pt inside
+//!   rule) the later, lower-right cell wins. PowerPoint's own tie-break
+//!   there is not documented in ECMA and was not reverse-engineered here.
 //!
 //! # Reading strategy
 //!
@@ -97,7 +136,10 @@
 //! same "a future typed read path retires this half" scope note.
 
 use xenon_layout::color::ResolvedColor;
+use xenon_layout::fill::{greedy_fill_lines, measure_segmentation};
+use xenon_layout::math::round_emu;
 use xenon_layout::scene::{ResolvedScene, ResolvedShape};
+use xenon_layout::segment::segment_text;
 use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{GraphicFrame, ShapeNode, ShapeTree};
@@ -107,6 +149,10 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 use xenon_xml::text::{attr_value, element_text};
 
 use crate::fonts::{FontFamily, CARLITO_REGULAR};
+use crate::table_style::{
+    direct_color_child, read_fill_choice, read_line, CellBorder, TableCellPos, TableCellStyle,
+    TableStyle, TableStyleList,
+};
 use crate::text::{
     ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_SZ_CENTIPT, DEFAULT_TEXT_COLOR,
 };
@@ -146,7 +192,7 @@ const DEFAULT_CELL_MAR_B_EMU: i64 = 45_720;
 /// exactly 50%-coverage pixel pairs either side of each authored
 /// column boundary — a 1.0px stroke, not the 1.333px a literal 1pt
 /// (12700 EMU) border would produce.
-const TABLE_GRID_HAIRLINE_EMU: i64 = 9_525;
+pub(crate) const TABLE_GRID_HAIRLINE_EMU: i64 = 9_525;
 
 /// The scheme slot the built-in table-grid border resolves through
 /// (`a:schemeClr val="tx1"`), falling back to
@@ -163,6 +209,14 @@ const TABLE_GRID_BORDER_SLOT: &str = "tx1";
 /// panic and never attempt the allocation. Real decks are orders of
 /// magnitude under this — a 20x10 table is 200 cells, 1200 shapes.
 const MAX_TABLE_SHAPES_PER_SLIDE: usize = 20_000;
+
+/// A ceiling on how far one row may grow past its authored `a:tr@h`
+/// (100 inches — over ten slide-heights). REL-REQ-5: a cell holding a
+/// megabyte of text in a one-EMU-wide column would otherwise compute a
+/// row height that overflows every downstream EMU multiply; clamping the
+/// *growth* deterministically keeps a pathological deck rendering (badly,
+/// visibly truncated) rather than failing or hanging.
+const MAX_ROW_GROWTH_EMU: i64 = 91_440_000;
 
 /// Everything one slide's tables contribute to the render inputs, in the
 /// exact per-vector shapes [`crate::render::SlideSceneWithFills`] already
@@ -185,7 +239,7 @@ pub struct SlideTablePaint {
     /// the same order PowerPoint paints a table in (fills, then borders).
     pub shapes: Vec<ResolvedShape>,
     /// `(shape id, resolved fill)` for every entry of [`Self::shapes`]
-    /// that paints anything: a cell whose own `a:tcPr/a:solidFill`
+    /// that paints anything: a cell whose own `a:tcPr` fill or table style
     /// resolved a concrete color, and **every** grid rule (a rule *is* a
     /// solid-filled one-pixel-thick rectangle — see [`push_cell_rules`]
     /// for why a fill, not a stroke, is the right primitive here).
@@ -202,8 +256,31 @@ pub struct SlideTablePaint {
     pub run_styles: Vec<ResolvedRunStyle>,
     /// `(cell id, resolved cell margins as [`TextInsets`])` for every
     /// painted cell — `a:tcPr@marL`/`@marR`/`@marT`/`@marB`, each already
-    /// defaulted to its ECMA value.
+    /// defaulted to its ECMA value, and with `a:tcPr@anchor`'s own
+    /// vertical-centering offset already folded into `t`
+    /// ([`anchor_extra_top_emu`]).
     pub text_insets: Vec<(ObjectId, TextInsets)>,
+}
+
+/// The bundled font's own metrics, read once per
+/// [`resolve_slide_tables`] call rather than once per run/measure: its
+/// `unitsPerEm` (for [`xenon_layout::shape::ShapedGlyph::to_emu`]) and its
+/// line advance as Pct1000 of the em (for row growth and vertical
+/// anchoring).
+#[derive(Debug, Clone, Copy)]
+struct CellFontMetrics {
+    /// `head.unitsPerEm`; `0` for bytes that fail to parse, which
+    /// [`ShapedGlyph::to_emu`] itself already handles without panicking.
+    upem: u16,
+    /// `(OS/2.usWinAscent + OS/2.usWinDescent) / unitsPerEm` as Pct1000
+    /// (100_000 = exactly one em). The Windows-rasterizer metric family —
+    /// the same one [`crate::text::shape_line_top_offset_emu`] already
+    /// picked, by measurement, for the *first baseline* — and for the
+    /// bundled Carlito it is `122_070`, i.e. the familiar 1.22em Calibri-
+    /// metric line advance. Falls back to exactly one em (`100_000`) for
+    /// unparseable bytes, which reproduces the raster layer's own flat
+    /// one-em line stacking.
+    line_pct1000: i64,
 }
 
 /// Expand every DrawingML table on this slide into paintable per-cell
@@ -215,7 +292,10 @@ pub struct SlideTablePaint {
 /// live — see the module doc comment); `scene` supplies each frame's own
 /// already-resolved transform and box; `part_name` seeds the B.4-shaped
 /// per-cell identity derivation; `clr_map`/`scheme` resolve
-/// `a:schemeClr` references in cell fills, borders and run colors.
+/// `a:schemeClr` references in cell fills, borders and run colors;
+/// `styles` is the deck's own already-parsed table-style part
+/// ([`crate::table_style::resolve_table_styles`]), `None` for the very
+/// common case of a deck that has none.
 ///
 /// Returns an empty [`SlideTablePaint`] — never an error — when the slide
 /// has no tables, when a table's `a:tblGrid` is missing or empty, or when
@@ -231,36 +311,46 @@ pub fn resolve_slide_tables(
     part_name: &str,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    styles: Option<&TableStyleList>,
 ) -> SlideTablePaint {
     let mut out = SlideTablePaint::default();
     // The bundled font never varies within a call (Carlito, this crate's
     // own narrow-slice posture -- same as `resolve_slide_text_runs_inner`),
-    // so its upem is read once up front rather than once per run.
+    // so its metrics are read once up front rather than once per run.
     let (upem, _glyph_count) = font_summary(CARLITO_REGULAR).unwrap_or((0, 0));
-    collect_tables(
-        &tree.shapes,
+    let metrics = CellFontMetrics {
+        upem,
+        line_pct1000: line_advance_ratio_pct1000(CARLITO_REGULAR).unwrap_or(100_000),
+    };
+    let ctx = TableCtx {
         raw,
         scene,
         part_name,
         clr_map,
         scheme,
-        upem,
-        &mut out,
-    );
+        styles,
+        metrics,
+    };
+    collect_tables(&tree.shapes, &ctx, &mut out);
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_tables(
-    nodes: &[ShapeNode],
-    raw: &RawTree,
-    scene: &ResolvedScene,
-    part_name: &str,
-    clr_map: &ClrMap,
-    scheme: &ColorScheme,
-    upem: u16,
-    out: &mut SlideTablePaint,
-) {
+/// The invariant half of one [`resolve_slide_tables`] call, bundled so the
+/// recursive walk and the per-frame expansion below each take one context
+/// argument instead of seven — the same "one context struct, not a
+/// too-many-arguments lint suppression" shape `crate::render`'s own
+/// resolution helpers use.
+struct TableCtx<'a> {
+    raw: &'a RawTree,
+    scene: &'a ResolvedScene,
+    part_name: &'a str,
+    clr_map: &'a ClrMap,
+    scheme: &'a ColorScheme,
+    styles: Option<&'a TableStyleList>,
+    metrics: CellFontMetrics,
+}
+
+fn collect_tables(nodes: &[ShapeNode], ctx: &TableCtx<'_>, out: &mut SlideTablePaint) {
     for node in nodes {
         match node {
             ShapeNode::GraphicFrame(gf) => {
@@ -269,43 +359,38 @@ fn collect_tables(
                     .as_ref()
                     .is_some_and(|r| r.uri == TABLE_GRAPHIC_DATA_URI)
                 {
-                    expand_table_frame(gf, raw, scene, part_name, clr_map, scheme, upem, out);
+                    expand_table_frame(gf, ctx, out);
                 }
             }
-            ShapeNode::Group(g) => collect_tables(
-                &g.children,
-                raw,
-                scene,
-                part_name,
-                clr_map,
-                scheme,
-                upem,
-                out,
-            ),
+            ShapeNode::Group(g) => collect_tables(&g.children, ctx, out),
             ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
         }
     }
 }
 
+/// `a:tblPr`'s own six emphasis/banding switches, read as ECMA
+/// `xsd:boolean` with an all-`false` default (`a:tblPr` absent entirely, or
+/// present with none of them).
+#[derive(Debug, Clone, Copy, Default)]
+struct TableFlags {
+    first_row: bool,
+    last_row: bool,
+    first_col: bool,
+    last_col: bool,
+    band_row: bool,
+    band_col: bool,
+}
+
 /// One frame's expansion. Every early return here is a "this table
 /// contributes nothing" degrade, never an error the caller has to handle.
-#[allow(clippy::too_many_arguments)]
-fn expand_table_frame(
-    gf: &GraphicFrame,
-    raw: &RawTree,
-    scene: &ResolvedScene,
-    part_name: &str,
-    clr_map: &ClrMap,
-    scheme: &ColorScheme,
-    upem: u16,
-    out: &mut SlideTablePaint,
-) {
+fn expand_table_frame(gf: &GraphicFrame, ctx: &TableCtx<'_>, out: &mut SlideTablePaint) {
+    let raw = ctx.raw;
     // The frame's own already-resolved geometry: its composed transform
     // (every ancestor group's remap/rotation already folded in) and the
     // local-frame box that transform expects as input. Reusing the scene
     // entry rather than re-reading `gf.xfrm` is what makes a table inside
     // a rotated/nested group land correctly for free.
-    let Some(frame) = scene.shapes.iter().find(|s| s.id == gf.id) else {
+    let Some(frame) = ctx.scene.shapes.iter().find(|s| s.id == gf.id) else {
         return;
     };
     let Some(tbl) = find_table_node(raw, gf.at.node) else {
@@ -320,13 +405,29 @@ fn expand_table_frame(
     if rows.is_empty() {
         return;
     }
-    // Running top edge of each row, relative to the frame's own local
-    // origin -- prefix sums, integer EMU throughout (no floats: ARCH's
-    // integer-EMU rule; `round_emu` is the one rounding site and no
-    // rounding happens here at all).
+
+    let tbl_pr = first_child_named(raw, tbl, b"tblPr");
+    let flags = table_flags(raw, tbl_pr);
+    // `a:tblPr/a:tableStyleId`'s own text content, dereferenced against
+    // the deck's table-style part. A table naming no style, a deck with no
+    // such part, or an id no style in it declares all resolve `None` --
+    // and `None` is exactly the pre-table-styles behavior: the built-in
+    // "No Style, Table Grid" default below.
+    let style: Option<&TableStyle> = tbl_pr
+        .and_then(|n| first_child_named(raw, n, b"tableStyleId"))
+        .and_then(|n| element_text(raw, n).ok())
+        .and_then(|id| ctx.styles.and_then(|list| list.style(id.trim())));
+
+    // Row heights *after* growth (PowerPoint reads `a:tr@h` as a minimum,
+    // this module's own scope note has the full account), then the running
+    // top edge of each row relative to the frame's own local origin --
+    // prefix sums, integer EMU throughout (ARCH's integer-EMU rule;
+    // `round_emu` is the one rounding site and the only rounding in this
+    // whole function happens inside `line_advance_emu`).
+    let row_h = grown_row_heights(raw, &rows, &col_w, ctx.metrics);
     let mut row_top = Vec::with_capacity(rows.len() + 1);
     let mut acc: i64 = 0;
-    for &(h, _) in &rows {
+    for &h in &row_h {
         row_top.push(acc);
         acc = acc.saturating_add(h);
     }
@@ -339,8 +440,11 @@ fn expand_table_frame(
     }
     col_left.push(acc);
 
-    let frame_key = ObjectId::shape_key(part_name, gf.cnvpr_id);
-    let border = table_default_border(clr_map, scheme);
+    let frame_key = ObjectId::shape_key(ctx.part_name, gf.cnvpr_id);
+    let default_border = CellBorder {
+        color: table_default_border(ctx.clr_map, ctx.scheme),
+        width_emu: TABLE_GRID_HAIRLINE_EMU,
+    };
     // Rules are accumulated separately and appended after every cell of
     // *this* table, so a later cell's own fill can never cover an earlier
     // cell's rule (see `SlideTablePaint::shapes`' own doc comment).
@@ -380,40 +484,315 @@ fn expand_table_frame(
             let y = row_top[r];
             let w = col_left[col_end].saturating_sub(x);
             let h = row_top[row_end].saturating_sub(y);
+            let pos = TableCellPos {
+                row: r,
+                col,
+                row_end,
+                col_end,
+                rows: rows.len(),
+                cols: col_w.len(),
+                first_row: flags.first_row,
+                last_row: flags.last_row,
+                first_col: flags.first_col,
+                last_col: flags.last_col,
+                band_row: flags.band_row,
+                band_col: flags.band_col,
+            };
             col = col_end.max(col + 1);
             if w <= 0 || h <= 0 {
                 continue;
             }
 
+            let cell_style = style.map(|s| s.cell_style(&pos)).unwrap_or_default();
             let id = cell_object_id(&frame_key, r, col_end.saturating_sub(1));
             out.shapes.push(cell_shape(id, frame, x, y, w, h));
 
             let tc_pr = first_child_named(raw, tc, b"tcPr");
-            out.text_insets.push((id, cell_insets(raw, tc_pr)));
-            if let Some(fill) = tc_pr.and_then(|n| cell_fill(raw, n, clr_map, scheme)) {
+            let mut insets = cell_insets(raw, tc_pr);
+            insets.t = insets.t.saturating_add(anchor_extra_top_emu(
+                anchor_of(raw, tc_pr),
+                h,
+                insets,
+                cell_text_height_emu(raw, tc, w, insets, ctx.metrics),
+            ));
+            out.text_insets.push((id, insets));
+
+            if let Some(fill) = cell_fill(raw, tc_pr, &cell_style, ctx) {
                 out.fills.push((id, fill));
             }
-            if let Some((color, width)) = cell_border(raw, tc_pr, clr_map, scheme, border) {
-                push_cell_rules(
-                    &frame_key,
-                    frame,
-                    (r, col_end.saturating_sub(1)),
-                    (x, y, w, h),
-                    color,
-                    width,
-                    &mut rules,
-                    &mut rule_fills,
-                );
-            }
-            collect_cell_text(raw, tc, id, clr_map, scheme, upem, out);
+            push_cell_rules(
+                &frame_key,
+                frame,
+                (r, col_end.saturating_sub(1)),
+                (x, y, w, h),
+                cell_borders(raw, tc_pr, &cell_style, style.is_some(), default_border, ctx),
+                &mut rules,
+                &mut rule_fills,
+            );
+            collect_cell_text(raw, tc, id, &cell_style, ctx, out);
         }
     }
     out.shapes.append(&mut rules);
     out.fills.append(&mut rule_fills);
 }
 
-/// Emit one cell's four grid rules as **solid-filled, one-border-width-
-/// thick rectangles** centered on the cell's own four edges.
+/// `a:tblPr`'s own six switches.
+fn table_flags(raw: &RawTree, tbl_pr: Option<usize>) -> TableFlags {
+    let read = |name: &[u8]| tbl_pr.is_some_and(|n| attr_bool(raw, n, name));
+    TableFlags {
+        first_row: read(b"firstRow"),
+        last_row: read(b"lastRow"),
+        first_col: read(b"firstCol"),
+        last_col: read(b"lastCol"),
+        band_row: read(b"bandRow"),
+        band_col: read(b"bandCol"),
+    }
+}
+
+/// Every row's own painted height: `max(a:tr@h, what its tallest cell's
+/// own text actually needs)`.
+///
+/// PowerPoint treats `a:tr@h` as a **minimum**, not a size — a row whose
+/// text overflows grows and pushes every later row down, which is why the
+/// first slice's "use `@h` verbatim" produced text overlapping the row
+/// below. Measured against a real PowerPoint export of this project's own
+/// styled fixture (three rows authored at 24pt each, one holding four
+/// wrapped lines): PowerPoint rendered 28.9pt / 93.8pt / 28.5pt.
+///
+/// Only cells that occupy exactly one row (`@rowSpan` absent or `1`, and
+/// not a `@vMerge` continuation) contribute: a cell spanning three rows
+/// has no single row whose height its content should force, and
+/// distributing its overflow across the spanned rows is a genuinely
+/// different (and much larger) algorithm than this slice implements.
+///
+/// The growth per row is clamped to [`MAX_ROW_GROWTH_EMU`] (REL-REQ-5).
+fn grown_row_heights(
+    raw: &RawTree,
+    rows: &[(i64, usize)],
+    col_w: &[i64],
+    metrics: CellFontMetrics,
+) -> Vec<i64> {
+    let mut out = Vec::with_capacity(rows.len());
+    for &(authored, tr) in rows {
+        let mut needed = 0i64;
+        let mut col = 0usize;
+        for tc in children_named(raw, tr, b"tc") {
+            if col >= col_w.len() {
+                break;
+            }
+            let grid_span = usize::try_from(attr_u32(raw, tc, b"gridSpan").unwrap_or(1))
+                .unwrap_or(1)
+                .max(1);
+            let col_end = (col + grid_span).min(col_w.len());
+            let spans_rows = attr_u32(raw, tc, b"rowSpan").unwrap_or(1) > 1;
+            let merged = attr_bool(raw, tc, b"hMerge") || attr_bool(raw, tc, b"vMerge");
+            let w: i64 = col_w[col..col_end].iter().copied().sum();
+            col = col_end.max(col + 1);
+            if spans_rows || merged || w <= 0 {
+                continue;
+            }
+            let tc_pr = first_child_named(raw, tc, b"tcPr");
+            let insets = cell_insets(raw, tc_pr);
+            let text = cell_text_height_emu(raw, tc, w, insets, metrics);
+            if text <= 0 {
+                continue;
+            }
+            needed = needed.max(
+                insets
+                    .t
+                    .saturating_add(insets.b)
+                    .saturating_add(text)
+                    .min(authored.saturating_add(MAX_ROW_GROWTH_EMU)),
+            );
+        }
+        out.push(authored.max(needed));
+    }
+    out
+}
+
+/// How tall one cell's own text is, in EMU: for each `a:p`, its wrapped
+/// line count times that paragraph's own line advance.
+///
+/// The wrap width is PowerPoint's — the cell box minus its left and right
+/// margins — and the line advance is the bundled font's own
+/// ([`CellFontMetrics::line_pct1000`]); see this module's own scope note
+/// for both disclosed consequences. A cell with no `a:txBody`, or one
+/// whose every paragraph is empty, measures `0` (there is nothing to make
+/// room for), never a fabricated one-line minimum.
+fn cell_text_height_emu(
+    raw: &RawTree,
+    tc: usize,
+    cell_w_emu: i64,
+    insets: TextInsets,
+    metrics: CellFontMetrics,
+) -> i64 {
+    let Some(tx_body) = first_child_named(raw, tc, b"txBody") else {
+        return 0;
+    };
+    // A degenerate (zero or negative) content width would make every token
+    // its own overflowing line; clamp to one EMU so the count stays the
+    // token count rather than becoming meaningless.
+    let wrap_w = cell_w_emu
+        .saturating_sub(insets.l)
+        .saturating_sub(insets.r)
+        .max(1);
+    let mut total = 0i64;
+    for p in children_named(raw, tx_body, b"p") {
+        let mut text = String::new();
+        let mut sz_centipt = None;
+        for r in children_named(raw, p, b"r") {
+            if sz_centipt.is_none() {
+                sz_centipt = run_sz_centipt(raw, r);
+            }
+            if let Some(t) = first_child_named(raw, r, b"t") {
+                if let Ok(s) = element_text(raw, t) {
+                    text.push_str(&s);
+                }
+            }
+        }
+        if text.is_empty() {
+            continue;
+        }
+        let sz = sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+        let lines = i64::try_from(wrapped_line_count(&text, sz, wrap_w, metrics)).unwrap_or(1);
+        total = total.saturating_add(lines.saturating_mul(line_advance_emu(sz, metrics)));
+    }
+    total
+}
+
+/// How many lines one paragraph's text occupies at `wrap_width_emu`,
+/// using the **same** three-step itemize/measure/greedy-fill pipeline
+/// `crate::render::wrap_single_run_paragraph` uses at paint time
+/// ([`segment_text`] -> [`measure_segmentation`] -> [`greedy_fill_lines`]),
+/// so a paragraph this counts as N lines is a paragraph the engine really
+/// does break into N lines at that width. At least `1` for any non-empty
+/// text.
+fn wrapped_line_count(
+    text: &str,
+    sz_centipt: i32,
+    wrap_width_emu: i64,
+    metrics: CellFontMetrics,
+) -> usize {
+    let segmentation = segment_text(text, None);
+    let tokens = measure_segmentation(text, &segmentation, |s| {
+        measure_substring_emu(s, sz_centipt, metrics)
+    });
+    if tokens.is_empty() {
+        return 1;
+    }
+    greedy_fill_lines(&tokens, wrap_width_emu).len().max(1)
+}
+
+/// One substring's own shaped advance, in EMU — the measure closure
+/// [`wrapped_line_count`] hands [`measure_segmentation`]. `0` for text the
+/// shaper rejects (REL-REQ-5: an unshapeable token contributes no width
+/// rather than aborting the measure).
+fn measure_substring_emu(s: &str, sz_centipt: i32, metrics: CellFontMetrics) -> i64 {
+    RustybuzzShaper
+        .shape(CARLITO_REGULAR, s)
+        .map_or(0, |shaped| {
+            shaped
+                .glyphs
+                .iter()
+                .map(|g| {
+                    g.to_emu(i64::from(sz_centipt), metrics.upem)
+                        .x_advance
+                })
+                .fold(0i64, i64::saturating_add)
+        })
+}
+
+/// One line's own vertical advance in EMU at `sz_centipt`
+/// ([`CellFontMetrics::line_pct1000`] of the em).
+fn line_advance_emu(sz_centipt: i32, metrics: CellFontMetrics) -> i64 {
+    let sz_emu = i64::from(sz_centipt) * 127;
+    round_emu(
+        i128::from(sz_emu) * i128::from(metrics.line_pct1000),
+        100_000,
+    )
+}
+
+/// `(OS/2.usWinAscent + OS/2.usWinDescent) / head.unitsPerEm` as Pct1000 —
+/// see [`CellFontMetrics::line_pct1000`]. `None` for bytes that fail to
+/// parse or carry no `OS/2`/`head` table; callers fall back to exactly one
+/// em, never panic (REL-REQ-5). The sibling of
+/// `crate::text::win_ascent_ratio_pct1000`, deliberately reading the same
+/// Windows-rasterizer metric family that function's own doc comment
+/// records as the measured match for PowerPoint's first baseline.
+fn line_advance_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
+    use skrifa::raw::TableProvider;
+    let font = skrifa::FontRef::new(font_bytes).ok()?;
+    let upem = i64::from(font.head().ok()?.units_per_em());
+    if upem <= 0 {
+        return None;
+    }
+    let os2 = font.os2().ok()?;
+    let advance = i64::from(os2.us_win_ascent()) + i64::from(os2.us_win_descent());
+    Some(round_emu(i128::from(advance) * 100_000, i128::from(upem)))
+}
+
+/// `a:tcPr@anchor`, narrowed to the three values that change where text
+/// sits vertically. `just`/`dist` (which justify *between* lines rather
+/// than move the block) and every unrecognized value read as
+/// [`CellAnchor::Top`], ECMA's own `t` default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellAnchor {
+    Top,
+    Center,
+    Bottom,
+}
+
+fn anchor_of(raw: &RawTree, tc_pr: Option<usize>) -> CellAnchor {
+    match tc_pr
+        .and_then(|n| attr_str(raw, n, b"anchor"))
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("ctr") => CellAnchor::Center,
+        Some("b") => CellAnchor::Bottom,
+        _ => CellAnchor::Top,
+    }
+}
+
+/// How much further down a cell's own top inset must start to honor
+/// `a:tcPr@anchor`: nothing for `t`, half the leftover height for `ctr`,
+/// all of it for `b`.
+///
+/// **Measured, not assumed.** A real PowerPoint export of this project's
+/// own styled-table fixture (a 160px-tall row, 4.8px cell margins, one
+/// line of 18pt text, the three cells anchored `t`/`ctr`/`b`) puts the
+/// centered cell's ink exactly 61px below the top-anchored one and the
+/// bottom-anchored cell's exactly 121px below it. This formula, with the
+/// bundled font's own 1.2207em line advance, predicts 60.5px and 121.1px.
+///
+/// Never negative: a cell whose text is taller than the box it sits in
+/// stays top-anchored (PowerPoint overflows downward from the top too),
+/// rather than being pushed *up* out of its own cell.
+fn anchor_extra_top_emu(
+    anchor: CellAnchor,
+    cell_h_emu: i64,
+    insets: TextInsets,
+    text_h_emu: i64,
+) -> i64 {
+    if matches!(anchor, CellAnchor::Top) || text_h_emu <= 0 {
+        return 0;
+    }
+    let leftover = cell_h_emu
+        .saturating_sub(insets.t)
+        .saturating_sub(insets.b)
+        .saturating_sub(text_h_emu)
+        .max(0);
+    match anchor {
+        CellAnchor::Top => 0,
+        CellAnchor::Center => round_emu(i128::from(leftover), 2),
+        CellAnchor::Bottom => leftover,
+    }
+}
+
+/// Emit a cell's grid rules — up to four **solid-filled, one-border-width-
+/// thick rectangles** centered on its four edges, each side independently
+/// resolved ([`cell_borders`]) and each side independently omitted when it
+/// resolves to "no rule".
 ///
 /// # Why a filled rect and not a stroke on the cell rectangle
 ///
@@ -456,50 +835,151 @@ fn expand_table_frame(
 /// over-darken the interior rules — the second measured bug this design
 /// removes). A *translucent* authored border colour would double up; that
 /// is a real, disclosed edge case, not an oversight.
-#[allow(clippy::too_many_arguments)]
 fn push_cell_rules(
     frame_key: &str,
     frame: &ResolvedShape,
     (row, col): (usize, usize),
     (x, y, w, h): (i64, i64, i64, i64),
-    color: ResolvedColor,
-    border_w: i64,
+    borders: CellBorders,
     rules: &mut Vec<ResolvedShape>,
     fills: &mut Vec<(ObjectId, ResolvedColor)>,
 ) {
-    // Integer-floored halving on purpose -- see this function's own doc
-    // comment for why the low edge must land a hair above `edge - 0.5px`
-    // rather than exactly on it.
-    let half = border_w / 2;
-    let sides: [(&str, i64, i64, i64, i64); 4] = [
-        // (side tag, x, y, w, h) -- each rule is extended by half a border
-        // width past both ends of its own edge, which is what a mitred
-        // rectangle stroke would have covered, so the four corners come
-        // out solid rather than notched.
-        ("t", x - half, y - half, w.saturating_add(border_w), border_w),
-        (
-            "b",
-            x - half,
-            y.saturating_add(h) - half,
-            w.saturating_add(border_w),
-            border_w,
-        ),
-        ("l", x - half, y - half, border_w, h.saturating_add(border_w)),
-        (
-            "r",
-            x.saturating_add(w) - half,
-            y - half,
-            border_w,
-            h.saturating_add(border_w),
-        ),
-    ];
-    for (tag, rx, ry, rw, rh) in sides {
+    for (tag, border) in [
+        ("t", borders.top),
+        ("b", borders.bottom),
+        ("l", borders.left),
+        ("r", borders.right),
+    ] {
+        let Some(border) = border else {
+            continue;
+        };
+        let bw = border.width_emu;
+        // Integer-floored halving on purpose -- see this function's own doc
+        // comment for why the low edge must land a hair above `edge - 0.5px`
+        // rather than exactly on it.
+        let half = bw / 2;
+        // Each rule is extended by half a border width past both ends of
+        // its own edge, which is what a mitred rectangle stroke would have
+        // covered, so the four corners come out solid rather than notched.
+        let (rx, ry, rw, rh) = match tag {
+            "t" => (x - half, y - half, w.saturating_add(bw), bw),
+            "b" => (
+                x - half,
+                y.saturating_add(h) - half,
+                w.saturating_add(bw),
+                bw,
+            ),
+            "l" => (x - half, y - half, bw, h.saturating_add(bw)),
+            _ => (
+                x.saturating_add(w) - half,
+                y - half,
+                bw,
+                h.saturating_add(bw),
+            ),
+        };
         if rw <= 0 || rh <= 0 {
             continue;
         }
         let id = rule_object_id(frame_key, row, col, tag);
         rules.push(cell_shape(id, frame, rx, ry, rw, rh));
-        fills.push((id, color));
+        fills.push((id, border.color));
+    }
+}
+
+/// One cell's four resolved rules. A `None` side paints nothing at all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CellBorders {
+    left: Option<CellBorder>,
+    right: Option<CellBorder>,
+    top: Option<CellBorder>,
+    bottom: Option<CellBorder>,
+}
+
+/// One cell's four border rules, **each side resolved independently**.
+///
+/// Three tiers, highest first:
+///
+/// 1. the cell's own `a:tcPr/a:lnL`|`a:lnR`|`a:lnT`|`a:lnB` — a resolvable
+///    `a:solidFill` gives that side its colour and its own `a:ln@w`; an
+///    explicit `a:noFill` switches that side off; an `a:ln` that is
+///    neither (a gradient/pattern line, or an `a:lnRef` this module does
+///    not follow) is *not* evidence the author wanted no border, so it
+///    falls through;
+/// 2. the table style's own effective rule for that side
+///    ([`crate::table_style::TableStyle::cell_style`], which has already
+///    made the outer-side-vs-`a:insideH`/`a:insideV` pick for this cell's
+///    grid position);
+/// 3. only when the table names **no** style at all: the built-in
+///    "No Style, Table Grid" hairline. A table that *does* name a style
+///    which says nothing about a side gets no rule there — that is what
+///    "No Style, No Grid" means, and fabricating a grid over it would be
+///    the same bug the first slice's own collapse rule had.
+///
+/// This replaces that first slice's "first authored side wins for all
+/// four" collapse, whose own doc comment called it visibly wrong for a
+/// cell authoring only a bottom rule.
+fn cell_borders(
+    raw: &RawTree,
+    tc_pr: Option<usize>,
+    style: &TableCellStyle,
+    has_style: bool,
+    default_border: CellBorder,
+    ctx: &TableCtx<'_>,
+) -> CellBorders {
+    let fallback = |styled: Option<Option<CellBorder>>| -> Option<CellBorder> {
+        match styled {
+            Some(v) => v,
+            None if has_style => None,
+            None => Some(default_border),
+        }
+    };
+    let side = |tag: &[u8], styled: Option<Option<CellBorder>>| -> Option<CellBorder> {
+        match direct_side_line(raw, tc_pr, tag, ctx) {
+            Some(v) => v,
+            None => fallback(styled),
+        }
+    };
+    CellBorders {
+        left: side(b"lnL", style.left),
+        right: side(b"lnR", style.right),
+        top: side(b"lnT", style.top),
+        bottom: side(b"lnB", style.bottom),
+    }
+}
+
+/// One directly-authored `a:tcPr/a:ln{L,R,T,B}`: `Some(Some(b))` for a
+/// resolvable solid line, `Some(None)` for an explicit `a:noFill`, and
+/// `None` both for "absent" and for "present but unresolvable" — the two
+/// cases that must fall through to the style/default tier (see
+/// [`cell_borders`]).
+fn direct_side_line(
+    raw: &RawTree,
+    tc_pr: Option<usize>,
+    tag: &[u8],
+    ctx: &TableCtx<'_>,
+) -> Option<Option<CellBorder>> {
+    let ln = first_child_named(raw, tc_pr?, tag)?;
+    if let Some(border) = read_line(raw, ln, ctx.clr_map, ctx.scheme) {
+        return Some(Some(border));
+    }
+    first_child_named(raw, ln, b"noFill").map(|_| None)
+}
+
+/// One cell's own fill: its direct `a:tcPr` fill choice if it authors one
+/// (`a:solidFill` with its full transform chain, or an explicit
+/// `a:noFill`), otherwise the table style's own. `None` means "paint
+/// nothing", which covers a genuinely absent fill, an authored `a:noFill`
+/// at either tier, and every fill choice this slice does not resolve
+/// (`a:gradFill`/`a:blipFill`/`a:pattFill` — module scope note).
+fn cell_fill(
+    raw: &RawTree,
+    tc_pr: Option<usize>,
+    style: &TableCellStyle,
+    ctx: &TableCtx<'_>,
+) -> Option<ResolvedColor> {
+    match tc_pr.and_then(|n| read_fill_choice(raw, n, ctx.clr_map, ctx.scheme)) {
+        Some(v) => v,
+        None => style.fill.flatten(),
     }
 }
 
@@ -529,14 +1009,7 @@ fn rule_object_id(frame_key: &str, row: usize, col: usize, side: &str) -> Object
 /// rotation is already folded into `transform`, see [`ResolvedShape`]'s
 /// own doc comment), so copying them keeps a cell's recorded provenance
 /// honest rather than claiming an unrotated cell inside a rotated table.
-fn cell_shape(
-    id: ObjectId,
-    frame: &ResolvedShape,
-    x: i64,
-    y: i64,
-    w: i64,
-    h: i64,
-) -> ResolvedShape {
+fn cell_shape(id: ObjectId, frame: &ResolvedShape, x: i64, y: i64, w: i64, h: i64) -> ResolvedShape {
     ResolvedShape {
         id,
         transform: frame.transform,
@@ -575,22 +1048,25 @@ fn grid_col_widths(raw: &RawTree, tbl: usize) -> Vec<i64> {
         .collect()
 }
 
-/// `(row height EMU, `a:tr` node index)` for each row, in document order.
-/// A row with an absent/unparseable/non-positive `@h` is kept with height
-/// `0`: ECMA makes `@h` required, but a zero-height row is a legal (if
-/// degenerate) authoring, and dropping the row outright would silently
-/// shift every later row upward — a content-losing "fix" this project's
-/// own standing rules forbid.
+/// `(authored row height EMU, `a:tr` node index)` for each row, in
+/// document order — the *minimum* each row will be laid out at
+/// ([`grown_row_heights`] turns these into painted heights). A row with an
+/// absent/unparseable/non-positive `@h` is kept with height `0`: ECMA
+/// makes `@h` required, but a zero-height row is a legal (if degenerate)
+/// authoring, and dropping the row outright would silently shift every
+/// later row upward — a content-losing "fix" this project's own standing
+/// rules forbid.
 fn table_rows(raw: &RawTree, tbl: usize) -> Vec<(i64, usize)> {
     children_named(raw, tbl, b"tr")
         .map(|n| (attr_i64(raw, n, b"h").unwrap_or(0).max(0), n))
         .collect()
 }
 
-/// The built-in "No Style, Table Grid" border every cell falls back to:
-/// the `tx1` scheme slot through this deck's own clrMap/theme, or opaque
-/// black when neither resolves. See this module's own doc comment for why
-/// this is a *resolved default* rather than a fabricated one.
+/// The built-in "No Style, Table Grid" border every cell of a **style-less**
+/// table falls back to: the `tx1` scheme slot through this deck's own
+/// clrMap/theme, or opaque black when neither resolves. See this module's
+/// own doc comment for why this is a *resolved default* rather than a
+/// fabricated one, and [`cell_borders`] for the exact tier it sits in.
 fn table_default_border(clr_map: &ClrMap, scheme: &ColorScheme) -> ResolvedColor {
     resolve_scheme_color_name(TABLE_GRID_BORDER_SLOT, clr_map, scheme).map_or(
         DEFAULT_TEXT_COLOR,
@@ -601,127 +1077,6 @@ fn table_default_border(clr_map: &ClrMap, scheme: &ColorScheme) -> ResolvedColor
             a: 255,
         },
     )
-}
-
-/// One cell's `(border color, border width EMU)`, or `None` for "paint no
-/// border at all".
-///
-/// **The collapse rule, stated exactly** (this module's own doc comment
-/// names it as a real gap): a cell paints as a single stroked rectangle,
-/// so ECMA's four independent side lines have to become one. The rule is
-/// deliberately conservative in both directions:
-///
-/// - if **every** authored side line is an explicit `a:noFill`, and at
-///   least one side is authored at all, the cell paints no border (an
-///   author who switched all four borders off gets no border — never a
-///   fabricated grid over their intent);
-/// - otherwise, if any side authors a resolvable `a:solidFill`, the
-///   **first** such side (document order `lnL`, `lnR`, `lnT`, `lnB`) wins
-///   for all four, together with that side's own `a:ln@w` when present;
-/// - otherwise (the overwhelmingly common case — an empty or absent
-///   `a:tcPr`) the table-grid `default` at [`TABLE_GRID_HAIRLINE_EMU`].
-///
-/// A cell that authors, say, only a bottom rule therefore gets that rule
-/// on all four sides. That is visibly wrong for such a cell and is exactly
-/// why it is written down here rather than glossed as "borders supported".
-fn cell_border(
-    raw: &RawTree,
-    tc_pr: Option<usize>,
-    clr_map: &ClrMap,
-    scheme: &ColorScheme,
-    default: ResolvedColor,
-) -> Option<(ResolvedColor, i64)> {
-    let Some(tc_pr) = tc_pr else {
-        return Some((default, TABLE_GRID_HAIRLINE_EMU));
-    };
-    let sides: [&[u8]; 4] = [b"lnL", b"lnR", b"lnT", b"lnB"];
-    let mut authored = 0usize;
-    let mut all_no_fill = true;
-    let mut first_solid: Option<(ResolvedColor, i64)> = None;
-    for side in sides {
-        let Some(ln) = first_child_named(raw, tc_pr, side) else {
-            continue;
-        };
-        authored += 1;
-        if let Some(color) = solid_fill_color(raw, ln, clr_map, scheme) {
-            all_no_fill = false;
-            if first_solid.is_none() {
-                let w = attr_i64(raw, ln, b"w")
-                    .filter(|&w| w > 0)
-                    .unwrap_or(TABLE_GRID_HAIRLINE_EMU);
-                first_solid = Some((color, w));
-            }
-        } else if first_child_named(raw, ln, b"noFill").is_none() {
-            // Authored, but neither a resolvable solid fill nor an
-            // explicit noFill (e.g. a gradient or pattern line, or a
-            // `a:lnRef`-style reference this module does not follow) --
-            // not evidence the author wanted *no* border.
-            all_no_fill = false;
-        }
-    }
-    if authored > 0 && all_no_fill {
-        return None;
-    }
-    Some(first_solid.unwrap_or((default, TABLE_GRID_HAIRLINE_EMU)))
-}
-
-/// One cell's own direct `a:tcPr/a:solidFill` color, or `None`. Every
-/// other `EG_FillProperties` choice (`a:gradFill`, `a:blipFill`,
-/// `a:pattFill`, `a:grpFill`) and an explicit `a:noFill` all resolve to
-/// `None` — "paint no fill", the same absent-means-absent posture the
-/// shape fill resolver already takes.
-fn cell_fill(
-    raw: &RawTree,
-    tc_pr: usize,
-    clr_map: &ClrMap,
-    scheme: &ColorScheme,
-) -> Option<ResolvedColor> {
-    solid_fill_color(raw, tc_pr, clr_map, scheme)
-}
-
-/// `<parent>/a:solidFill/{a:srgbClr@val | a:schemeClr@val}` -> a concrete
-/// color. Deliberately does **not** apply `a:solidFill`'s own child color
-/// transforms (`a:lumMod`, `a:alpha`, …): this module's first slice reads
-/// the base color only, so a transformed cell color renders at its
-/// untransformed base rather than not at all.
-fn solid_fill_color(
-    raw: &RawTree,
-    parent: usize,
-    clr_map: &ClrMap,
-    scheme: &ColorScheme,
-) -> Option<ResolvedColor> {
-    let solid = first_child_named(raw, parent, b"solidFill")?;
-    if let Some(srgb) = first_child_named(raw, solid, b"srgbClr") {
-        if let Some(hex) = attr_str(raw, srgb, b"val") {
-            if let Some(c) = parse_srgb_hex(&hex) {
-                return Some(c);
-            }
-        }
-    }
-    let sch = first_child_named(raw, solid, b"schemeClr")?;
-    let name = attr_str(raw, sch, b"val")?;
-    let rgb = resolve_scheme_color_name(&name, clr_map, scheme)?;
-    Some(ResolvedColor {
-        r: rgb.r,
-        g: rgb.g,
-        b: rgb.b,
-        a: 255,
-    })
-}
-
-/// `"RRGGBB"` -> [`ResolvedColor`]. `None` for any other length or a
-/// non-hex digit — never a partially-parsed color.
-fn parse_srgb_hex(hex: &str) -> Option<ResolvedColor> {
-    if hex.len() != 6 {
-        return None;
-    }
-    let v = u32::from_str_radix(hex, 16).ok()?;
-    Some(ResolvedColor {
-        r: u8::try_from((v >> 16) & 0xFF).ok()?,
-        g: u8::try_from((v >> 8) & 0xFF).ok()?,
-        b: u8::try_from(v & 0xFF).ok()?,
-        a: 255,
-    })
 }
 
 /// `a:tcPr@marL`/`@marR`/`@marT`/`@marB`, each defaulted to its ECMA
@@ -749,6 +1104,14 @@ fn cell_insets(raw: &RawTree, tc_pr: Option<usize>) -> TextInsets {
     }
 }
 
+/// One `a:r`'s own directly-authored `a:rPr@sz`, or `None`.
+fn run_sz_centipt(raw: &RawTree, r: usize) -> Option<i32> {
+    first_child_named(raw, r, b"rPr")
+        .and_then(|n| attr_i64(raw, n, b"sz"))
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|&v| v > 0)
+}
+
 /// One cell's `a:txBody/a:p/a:r` text, shaped and pushed onto `out` as
 /// [`ResolvedTextRun`]/[`ResolvedRunStyle`] pairs keyed by this cell's own
 /// synthetic id — deliberately the *same* two vectors ordinary shapes
@@ -762,13 +1125,18 @@ fn cell_insets(raw: &RawTree, tc_pr: Option<usize>) -> TextInsets {
 /// closely as this narrower reader can (it skips `a:fld`/`a:br`, which is
 /// this module's own disclosed scope note, not a difference in the
 /// indexing rule).
+///
+/// Colour and weight resolve in two tiers: the run's own `a:rPr` first,
+/// then the table style's own `a:tcTxStyle` for whatever the run does not
+/// author. That order is why `a:rPr@b` is read as an `Option<bool>`
+/// ([`attr_on_off`]) rather than a bare `bool` — an absent `@b` has to
+/// mean "inherit the style's", not "not bold".
 fn collect_cell_text(
     raw: &RawTree,
     tc: usize,
     id: ObjectId,
-    clr_map: &ClrMap,
-    scheme: &ColorScheme,
-    upem: u16,
+    style: &TableCellStyle,
+    ctx: &TableCtx<'_>,
     out: &mut SlideTablePaint,
 ) {
     let Some(tx_body) = first_child_named(raw, tc, b"txBody") else {
@@ -789,16 +1157,19 @@ fn collect_cell_text(
                 continue;
             };
             let r_pr = first_child_named(raw, r, b"rPr");
-            let sz_centipt = r_pr
-                .and_then(|n| attr_i64(raw, n, b"sz"))
-                .and_then(|v| i32::try_from(v).ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(DEFAULT_SZ_CENTIPT);
+            let sz_centipt = run_sz_centipt(raw, r).unwrap_or(DEFAULT_SZ_CENTIPT);
             let color = r_pr
-                .and_then(|n| solid_fill_color(raw, n, clr_map, scheme))
+                .and_then(|n| solid_fill_color(raw, n, ctx))
+                .or(style.text_color)
                 .unwrap_or(DEFAULT_TEXT_COLOR);
-            let bold = r_pr.is_some_and(|n| attr_bool(raw, n, b"b"));
-            let italic = r_pr.is_some_and(|n| attr_bool(raw, n, b"i"));
+            let bold = r_pr
+                .and_then(|n| attr_on_off(raw, n, b"b"))
+                .or(style.bold)
+                .unwrap_or(false);
+            let italic = r_pr
+                .and_then(|n| attr_on_off(raw, n, b"i"))
+                .or(style.italic)
+                .unwrap_or(false);
             // Real, bundled font bytes always parse; `else { continue }`
             // here is REL-REQ-5 discipline, not an expected path -- the
             // same posture `resolve_shape_text_runs` takes at its own
@@ -809,7 +1180,7 @@ fn collect_cell_text(
             let glyphs_emu: Vec<ShapedGlyphEmu> = shaped
                 .glyphs
                 .iter()
-                .map(|g| g.to_emu(i64::from(sz_centipt), upem))
+                .map(|g| g.to_emu(i64::from(sz_centipt), ctx.metrics.upem))
                 .collect();
             out.text_runs.push(ResolvedTextRun {
                 shape_id: id,
@@ -840,6 +1211,17 @@ fn collect_cell_text(
             });
         }
     }
+}
+
+/// `<parent>/a:solidFill/{a:srgbClr | a:schemeClr | a:sysClr | a:prstClr}`
+/// -> a concrete color, **with** its LR-A2 transform chain applied
+/// ([`crate::table_style::direct_color_child`], the same
+/// `apply_color_transforms` path every other colour in this engine takes).
+/// `None` for an explicit `a:noFill` and for every other
+/// `EG_FillProperties` choice.
+fn solid_fill_color(raw: &RawTree, parent: usize, ctx: &TableCtx<'_>) -> Option<ResolvedColor> {
+    let solid = first_child_named(raw, parent, b"solidFill")?;
+    direct_color_child(raw, solid, ctx.clr_map, ctx.scheme)
 }
 
 // ---------------------------------------------------------------------
@@ -924,10 +1306,23 @@ fn attr_bool(raw: &RawTree, node: usize, local: &[u8]) -> bool {
     )
 }
 
+/// [`attr_bool`]'s three-state sibling: `None` for an absent (or
+/// unrecognized) value, so a caller can tell "the author said nothing" —
+/// and should inherit — from "the author said off". Needed the moment
+/// table styles can supply a weight a run does not author.
+fn attr_on_off(raw: &RawTree, node: usize, local: &[u8]) -> Option<bool> {
+    match attr_str(raw, node, local).as_deref().map(str::trim) {
+        Some("1" | "true" | "on") => Some(true),
+        Some("0" | "false" | "off") => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::table_style::read_table_style_list;
     use xenon_model::lift::lift_part;
     use xenon_xml::guard::XmlLimits;
 
@@ -946,21 +1341,32 @@ mod tests {
         let lifted = lift_part(&raw, PART, &mut diags)
             .expect("lifts")
             .expect("shape-bearing");
-        let scene =
-            xenon_layout::scene::resolve_scene(&lifted.tree, 12_192_000, 6_858_000);
+        let scene = xenon_layout::scene::resolve_scene(&lifted.tree, 12_192_000, 6_858_000);
         (lifted.tree, raw, scene)
     }
 
-    /// A 2x2 table at a known offset with known column/row sizes.
+    /// A 2x2 table at a known offset with known column/row sizes. Rows are
+    /// authored **tall** (100k/300k EMU against a single 18pt line's own
+    /// ~279k EMU) so `grown_row_heights` leaves them exactly as authored —
+    /// every geometry assertion below is about layout, not about growth,
+    /// which has its own tests.
     fn two_by_two(tc_pr: &str) -> String {
+        two_by_two_with("", tc_pr)
+    }
+
+    fn two_by_two_with(tbl_pr: &str, tc_pr: &str) -> String {
         format!(
-            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="Table 2"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="100000" y="200000"/><a:ext cx="900000" cy="400000"/></p:xfrm><a:graphic><a:graphicData uri="{TABLE_GRAPHIC_DATA_URI}"><a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="400000"/><a:gridCol w="500000"/></a:tblGrid>
-<a:tr h="100000"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>A</a:t></a:r></a:p></a:txBody>{tc_pr}</a:tc><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>B</a:t></a:r></a:p></a:txBody>{tc_pr}</a:tc></a:tr>
-<a:tr h="300000"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>C</a:t></a:r></a:p></a:txBody>{tc_pr}</a:tc><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>D</a:t></a:r></a:p></a:txBody>{tc_pr}</a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="Table 2"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="100000" y="200000"/><a:ext cx="900000" cy="400000"/></p:xfrm><a:graphic><a:graphicData uri="{TABLE_GRAPHIC_DATA_URI}"><a:tbl>{tbl_pr}<a:tblGrid><a:gridCol w="400000"/><a:gridCol w="500000"/></a:tblGrid>
+<a:tr h="400000"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>A</a:t></a:r></a:p></a:txBody>{tc_pr}</a:tc><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>B</a:t></a:r></a:p></a:txBody>{tc_pr}</a:tc></a:tr>
+<a:tr h="600000"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>C</a:t></a:r></a:p></a:txBody>{tc_pr}</a:tc><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>D</a:t></a:r></a:p></a:txBody>{tc_pr}</a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
         )
     }
 
     fn resolve(body: &str) -> SlideTablePaint {
+        resolve_with_styles(body, None)
+    }
+
+    fn resolve_with_styles(body: &str, styles: Option<&TableStyleList>) -> SlideTablePaint {
         let (tree, raw, scene) = fixture(body);
         resolve_slide_tables(
             &tree,
@@ -969,6 +1375,7 @@ mod tests {
             PART,
             &ClrMap::default(),
             &ColorScheme::default(),
+            styles,
         )
     }
 
@@ -980,10 +1387,36 @@ mod tests {
     }
 
     /// [`cells_of`]'s complement: every grid rule, in emission order
-    /// (per cell: top, bottom, left, right).
+    /// (per cell: top, bottom, left, right — minus any side that resolved
+    /// to no rule at all).
     fn rules_of(paint: &SlideTablePaint) -> &[ResolvedShape] {
         &paint.shapes[paint.text_insets.len()..]
     }
+
+    fn fill_of(paint: &SlideTablePaint, id: ObjectId) -> Option<ResolvedColor> {
+        paint
+            .fills
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|&(_, c)| c)
+    }
+
+    /// Every rule whose id ends in `:{side}` — the side tag
+    /// [`rule_object_id`] stamps, recovered by rebuilding the id.
+    fn rule_for(
+        paint: &SlideTablePaint,
+        row: usize,
+        col: usize,
+        side: &str,
+    ) -> Option<ResolvedShape> {
+        let key = ObjectId::shape_key(PART, 2);
+        let id = rule_object_id(&key, row, col, side);
+        rules_of(paint).iter().copied().find(|s| s.id == id)
+    }
+
+    // -----------------------------------------------------------------
+    // Layout / identity (unchanged behavior this pass must not regress)
+    // -----------------------------------------------------------------
 
     /// STRUCTURE, not just presence: every one of the four cells must get
     /// its own distinct box at its own distinct grid position, with the
@@ -1001,10 +1434,10 @@ mod tests {
         assert_eq!(
             boxes,
             vec![
-                ((100_000, 200_000), (400_000, 100_000)),
-                ((500_000, 200_000), (500_000, 100_000)),
-                ((100_000, 300_000), (400_000, 300_000)),
-                ((500_000, 300_000), (500_000, 300_000)),
+                ((100_000, 200_000), (400_000, 400_000)),
+                ((500_000, 200_000), (500_000, 400_000)),
+                ((100_000, 600_000), (400_000, 600_000)),
+                ((500_000, 600_000), (500_000, 600_000)),
             ],
             "row-major document order, each cell at frame_off + \
              (sum of preceding col widths, sum of preceding row heights)"
@@ -1020,16 +1453,14 @@ mod tests {
         );
     }
 
-    /// The built-in table-grid default: a cell with an empty `a:tcPr` gets
-    /// four hairline rules of its own, and no fill.
+    /// The built-in table-grid default: a cell with an empty `a:tcPr` in a
+    /// table naming no style gets four hairline rules of its own, and no
+    /// fill.
     #[test]
     fn an_unstyled_cell_gets_the_table_grid_hairline_rules_and_no_fill() {
         let paint = resolve(&two_by_two("<a:tcPr/>"));
         let rules = rules_of(&paint);
         assert_eq!(rules.len(), 16, "four cells x four rules each");
-        // Every rule is exactly one border width thick on its own axis,
-        // and carries the resolved border color as a *fill* (see
-        // `push_cell_rules` for why a fill and not a stroke).
         for rule in rules {
             let (w, h) = rule.local_ext;
             assert!(
@@ -1037,11 +1468,7 @@ mod tests {
                 "a rule must be one border width thick: {rule:?}"
             );
             assert_eq!(
-                paint
-                    .fills
-                    .iter()
-                    .find(|(id, _)| *id == rule.id)
-                    .map(|&(_, c)| c),
+                fill_of(&paint, rule.id),
                 Some(DEFAULT_TEXT_COLOR),
                 "no clrMap/theme -> the tx1 fallback, opaque black"
             );
@@ -1062,17 +1489,17 @@ mod tests {
     fn a_rule_is_centered_on_its_own_cell_edge_and_mitred_at_both_ends() {
         let paint = resolve(&two_by_two("<a:tcPr/>"));
         let half = TABLE_GRID_HAIRLINE_EMU / 2;
-        let top = rules_of(&paint)[0];
+        let top = rule_for(&paint, 0, 0, "t").expect("top rule");
         assert_eq!(top.local_off, (100_000 - half, 200_000 - half));
         assert_eq!(
             top.local_ext,
             (400_000 + TABLE_GRID_HAIRLINE_EMU, TABLE_GRID_HAIRLINE_EMU)
         );
-        let left = rules_of(&paint)[2];
+        let left = rule_for(&paint, 0, 0, "l").expect("left rule");
         assert_eq!(left.local_off, (100_000 - half, 200_000 - half));
         assert_eq!(
             left.local_ext,
-            (TABLE_GRID_HAIRLINE_EMU, 100_000 + TABLE_GRID_HAIRLINE_EMU)
+            (TABLE_GRID_HAIRLINE_EMU, 400_000 + TABLE_GRID_HAIRLINE_EMU)
         );
     }
 
@@ -1090,14 +1517,7 @@ mod tests {
             a: 255,
         };
         for cell in cells_of(&paint) {
-            assert_eq!(
-                paint
-                    .fills
-                    .iter()
-                    .find(|(id, _)| *id == cell.id)
-                    .map(|&(_, c)| c),
-                Some(expected)
-            );
+            assert_eq!(fill_of(&paint, cell.id), Some(expected));
         }
         assert_eq!(rules_of(&paint).len(), 16, "rules still painted");
     }
@@ -1115,19 +1535,23 @@ mod tests {
             rules_of(&paint).is_empty() && paint.fills.is_empty(),
             "no cell may paint a border when every authored side is noFill"
         );
-        assert_eq!(
-            cells_of(&paint).len(),
-            4,
-            "the cells themselves still exist"
-        );
+        assert_eq!(cells_of(&paint).len(), 4, "the cells themselves still exist");
     }
 
-    /// An authored side line's own color and width win over the grid
-    /// default (collapsed onto all four sides -- see [`cell_border`]).
+    // -----------------------------------------------------------------
+    // Gap 2: per-side borders
+    // -----------------------------------------------------------------
+
+    /// THE per-side regression this pass exists to fix: a cell authoring
+    /// **only** `a:lnB` must paint that rule on its bottom edge and the
+    /// plain grid hairline on its other three. The previous slice's
+    /// documented collapse rule ("the first authored side wins for all
+    /// four") painted the authored 3pt red on every side — which is what
+    /// the width/colour assertions below would catch.
     #[test]
-    fn an_authored_side_lines_color_and_width_win_over_the_grid_default() {
+    fn a_cell_authoring_only_a_bottom_rule_gets_it_only_on_its_bottom() {
         let paint = resolve(&two_by_two(
-            r#"<a:tcPr><a:lnL w="38100"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:lnL></a:tcPr>"#,
+            r#"<a:tcPr><a:lnB w="38100"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:lnB></a:tcPr>"#,
         ));
         let red = ResolvedColor {
             r: 255,
@@ -1135,24 +1559,341 @@ mod tests {
             b: 0,
             a: 255,
         };
-        let rules = rules_of(&paint);
-        assert_eq!(rules.len(), 16);
-        for rule in rules {
-            let (w, h) = rule.local_ext;
-            assert!(
-                w == 38_100 || h == 38_100,
-                "the authored 3pt width must be the rule thickness: {rule:?}"
+        let bottom = rule_for(&paint, 0, 0, "b").expect("bottom rule");
+        assert_eq!(bottom.local_ext.1, 38_100, "the authored 3pt width");
+        assert_eq!(fill_of(&paint, bottom.id), Some(red));
+        for side in ["t", "l", "r"] {
+            let rule = rule_for(&paint, 0, 0, side).expect("side rule");
+            let thickness = if side == "t" {
+                rule.local_ext.1
+            } else {
+                rule.local_ext.0
+            };
+            assert_eq!(
+                thickness, TABLE_GRID_HAIRLINE_EMU,
+                "{side} must stay the grid hairline, not inherit lnB's 3pt"
             );
             assert_eq!(
-                paint
-                    .fills
-                    .iter()
-                    .find(|(id, _)| *id == rule.id)
-                    .map(|&(_, c)| c),
-                Some(red)
+                fill_of(&paint, rule.id),
+                Some(DEFAULT_TEXT_COLOR),
+                "{side} must stay black, not inherit lnB's red"
             );
         }
     }
+
+    /// The four sides are genuinely independent, not "one authored side
+    /// plus three defaults": a cell authoring three *different* sides gets
+    /// three different colours, and its `a:noFill` side gets no rule.
+    #[test]
+    fn each_authored_side_keeps_its_own_colour_and_a_no_fill_side_paints_nothing() {
+        let paint = resolve(&two_by_two(
+            r#"<a:tcPr><a:lnL><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:lnL><a:lnT><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:lnT><a:lnR><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:lnR><a:lnB><a:noFill/></a:lnB></a:tcPr>"#,
+        ));
+        let c = |r, g, b| Some(ResolvedColor { r, g, b, a: 255 });
+        let side_fill = |side| rule_for(&paint, 0, 0, side).and_then(|s| fill_of(&paint, s.id));
+        assert_eq!(side_fill("l"), c(255, 0, 0));
+        assert_eq!(side_fill("t"), c(0, 255, 0));
+        assert_eq!(side_fill("r"), c(0, 0, 255));
+        assert_eq!(
+            rule_for(&paint, 0, 0, "b"),
+            None,
+            "the noFill side must emit no rule shape at all"
+        );
+        assert_eq!(
+            rules_of(&paint).len(),
+            12,
+            "four cells x three painted sides"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Gap 3: vertical anchor
+    // -----------------------------------------------------------------
+
+    /// `a:tcPr@anchor` shifts the cell's own top inset by the leftover
+    /// height — half for `ctr`, all of it for `b`, nothing for the default
+    /// `t`. Pinned against the exact arithmetic (`leftover = h - tIns -
+    /// bIns - one line advance`) rather than "ctr is bigger than t", so a
+    /// sign error or an off-by-a-whole-line cannot pass.
+    #[test]
+    fn anchor_ctr_and_b_shift_the_cells_own_top_inset_by_the_measured_leftover() {
+        let top_of = |tc_pr: &str| -> i64 {
+            let paint = resolve(&two_by_two(tc_pr));
+            paint.text_insets[0].1.t
+        };
+        let plain = top_of("<a:tcPr/>");
+        assert_eq!(plain, DEFAULT_CELL_MAR_T_EMU, "t is ECMA's own default");
+
+        // Row 0 is 400_000 EMU tall; one 18pt line advances 1.2207em =
+        // round(1800 * 127 * 122_070 / 100_000) = 279_052 EMU, where
+        // 122_070 is Carlito's own (usWinAscent + usWinDescent) /
+        // unitsPerEm = 2500/2048 as Pct1000.
+        let leftover = 400_000 - DEFAULT_CELL_MAR_T_EMU - DEFAULT_CELL_MAR_B_EMU - 279_052;
+        assert!(leftover > 0, "the fixture row must have room to centre in");
+        assert_eq!(
+            top_of(r#"<a:tcPr anchor="ctr"/>"#),
+            DEFAULT_CELL_MAR_T_EMU + leftover / 2
+        );
+        assert_eq!(
+            top_of(r#"<a:tcPr anchor="b"/>"#),
+            DEFAULT_CELL_MAR_T_EMU + leftover
+        );
+        assert_eq!(
+            top_of(r#"<a:tcPr anchor="just"/>"#),
+            plain,
+            "an anchor value this slice does not implement must degrade to \
+             ECMA's own `t`, never to a partial shift"
+        );
+    }
+
+    /// A cell whose text is taller than its own box stays top-anchored
+    /// rather than being pushed upward out of the cell (REL-REQ-5's
+    /// "never fabricate an out-of-range result", and what PowerPoint
+    /// itself does).
+    #[test]
+    fn a_cell_too_short_for_its_own_text_never_anchors_upward() {
+        let body = format!(
+            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="T"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="400000" cy="10000"/></p:xfrm><a:graphic><a:graphicData uri="{TABLE_GRAPHIC_DATA_URI}"><a:tbl><a:tblGrid><a:gridCol w="400000"/></a:tblGrid><a:tr h="10000"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>tall</a:t></a:r></a:p></a:txBody><a:tcPr anchor="ctr"/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+        );
+        let paint = resolve(&body);
+        assert_eq!(paint.text_insets[0].1.t, DEFAULT_CELL_MAR_T_EMU);
+    }
+
+    // -----------------------------------------------------------------
+    // Gap 4: row growth
+    // -----------------------------------------------------------------
+
+    /// `a:tr@h` is a MINIMUM: a row whose cell text wraps to four lines is
+    /// laid out four lines tall, and every later row moves down by exactly
+    /// that growth. The previous slice used `@h` verbatim, so this row's
+    /// own text overlapped the row below it.
+    #[test]
+    fn an_overflowing_row_grows_past_its_authored_height_and_pushes_later_rows_down() {
+        let long = "this cell holds far more text than its authored row height can possibly contain and must grow";
+        let body = format!(
+            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="T"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="3175000" cy="914400"/></p:xfrm><a:graphic><a:graphicData uri="{TABLE_GRAPHIC_DATA_URI}"><a:tbl><a:tblGrid><a:gridCol w="3175000"/></a:tblGrid>
+<a:tr h="304800"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>short</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr>
+<a:tr h="304800"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>{long}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr>
+<a:tr h="304800"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>after</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+        );
+        let paint = resolve(&body);
+        let cells = cells_of(&paint);
+        assert_eq!(cells.len(), 3);
+        let line = 279_052i64; // one 18pt line advance, see the anchor test
+        let margins = DEFAULT_CELL_MAR_T_EMU + DEFAULT_CELL_MAR_B_EMU;
+        // Row 0 holds one line, which already needs more than the authored
+        // 304800 EMU (one line + margins = 370491), so it grows a little;
+        // row 1 holds four and grows a lot.
+        assert_eq!(cells[0].local_ext.1, margins + line);
+        assert_eq!(
+            cells[1].local_ext.1,
+            margins + 4 * line,
+            "the overflowing row must be exactly four line advances tall"
+        );
+        assert_eq!(cells[2].local_ext.1, margins + line);
+        assert_eq!(
+            cells[1].local_off.1,
+            margins + line,
+            "row 1 starts where row 0 now ends"
+        );
+        assert_eq!(
+            cells[2].local_off.1,
+            2 * margins + 5 * line,
+            "row 2 is pushed down by the whole of row 1's growth"
+        );
+    }
+
+    /// A row whose authored `@h` already exceeds what its text needs keeps
+    /// that authored height exactly — growth is one-directional, and this
+    /// is what keeps the unstyled `gslides_004_table_heavy_3sl.pptx`
+    /// fixture (three 1466667-EMU rows of one short line each) rendering
+    /// byte-for-byte as it did before this pass.
+    #[test]
+    fn a_row_taller_than_its_own_text_is_never_shrunk() {
+        let paint = resolve(&two_by_two("<a:tcPr/>"));
+        assert_eq!(cells_of(&paint)[0].local_ext.1, 400_000);
+        assert_eq!(cells_of(&paint)[2].local_ext.1, 600_000);
+    }
+
+    // -----------------------------------------------------------------
+    // Gap 1: table styles
+    // -----------------------------------------------------------------
+
+    /// A byte-for-byte excerpt of a real PowerPoint-written
+    /// `ppt/tableStyles.xml` (see `crate::table_style`'s own tests) —
+    /// enough of "Medium Style 2 - Accent 1" to drive a header row, a
+    /// banded body row and the white grid.
+    const STYLES_XML: &str = r#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"><a:tblStyle styleId="{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}" styleName="Medium Style 2 - Accent 1"><a:wholeTbl><a:tcTxStyle><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:srgbClr val="000000"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:left><a:ln w="12700"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></a:left><a:right><a:ln w="12700"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></a:right><a:top><a:ln w="12700"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></a:top><a:bottom><a:ln w="12700"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></a:bottom><a:insideH><a:ln w="12700"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></a:insideH><a:insideV><a:ln w="12700"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></a:insideV></a:tcBdr><a:fill><a:solidFill><a:srgbClr val="E7EAED"/></a:solidFill></a:fill></a:tcStyle></a:wholeTbl><a:band1H><a:tcStyle><a:tcBdr/><a:fill><a:solidFill><a:srgbClr val="CCD2D8"/></a:solidFill></a:fill></a:tcStyle></a:band1H><a:firstRow><a:tcTxStyle b="on"><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:srgbClr val="FFFFFF"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:bottom><a:ln w="38100"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></a:bottom></a:tcBdr><a:fill><a:solidFill><a:srgbClr val="156082"/></a:solidFill></a:fill></a:tcStyle></a:firstRow></a:tblStyle></a:tblStyleLst>"#;
+
+    const MEDIUM_2_ID: &str = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}";
+
+    fn styles() -> TableStyleList {
+        let tree = RawTree::parse(STYLES_XML.as_bytes(), &XmlLimits::default()).expect("parses");
+        read_table_style_list(&tree, &ClrMap::default(), &ColorScheme::default()).expect("reads")
+    }
+
+    /// The whole point of gap 1: a table naming a style paints that
+    /// style's fills, borders and text weight instead of the black grid.
+    /// Every assertion here is a value the previous slice got *wrong*,
+    /// not merely absent.
+    #[test]
+    fn a_table_naming_a_style_paints_that_styles_fills_borders_and_bold_header() {
+        let styles = styles();
+        let body = two_by_two_with(
+            &format!(
+                r#"<a:tblPr firstRow="1" bandRow="1"><a:tableStyleId>{MEDIUM_2_ID}</a:tableStyleId></a:tblPr>"#
+            ),
+            "<a:tcPr/>",
+        );
+        let paint = resolve_with_styles(&body, Some(&styles));
+        let c = |r, g, b| Some(ResolvedColor { r, g, b, a: 255 });
+        let cells = cells_of(&paint);
+        assert_eq!(cells.len(), 4);
+        assert_eq!(fill_of(&paint, cells[0].id), c(0x15, 0x60, 0x82), "header");
+        assert_eq!(fill_of(&paint, cells[1].id), c(0x15, 0x60, 0x82), "header");
+        assert_eq!(
+            fill_of(&paint, cells[2].id),
+            c(0xCC, 0xD2, 0xD8),
+            "row 1 is the first *body* row -> band1H"
+        );
+        // White grid, not black: every rule carries the style's own lt1.
+        for rule in rules_of(&paint) {
+            assert_eq!(fill_of(&paint, rule.id), c(0xFF, 0xFF, 0xFF));
+        }
+        // The header's own bottom rule is the style's 3pt one, the rest
+        // are its 1pt one -- the region rule `crate::table_style` pins.
+        assert_eq!(
+            rule_for(&paint, 0, 0, "b").map(|s| s.local_ext.1),
+            Some(38_100)
+        );
+        assert_eq!(
+            rule_for(&paint, 0, 0, "t").map(|s| s.local_ext.1),
+            Some(12_700)
+        );
+        // Header text: the style's white + bold; body text: its black,
+        // unbolded.
+        assert_eq!(paint.text_runs[0].color, ResolvedColor {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255
+        });
+        assert!(paint.run_styles[0].bold, "firstRow authors b=\"on\"");
+        assert_eq!(paint.text_runs[2].color, DEFAULT_TEXT_COLOR);
+        assert!(!paint.run_styles[2].bold);
+    }
+
+    /// A run's own `a:rPr` still beats the style — the style is a
+    /// *fallback* tier, not an override.
+    #[test]
+    fn a_runs_own_colour_and_weight_beat_the_styles() {
+        let styles = styles();
+        let tbl_pr = format!(
+            r#"<a:tblPr firstRow="1"><a:tableStyleId>{MEDIUM_2_ID}</a:tableStyleId></a:tblPr>"#
+        );
+        let body = format!(
+            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="T"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="400000" cy="400000"/></p:xfrm><a:graphic><a:graphicData uri="{TABLE_GRAPHIC_DATA_URI}"><a:tbl>{tbl_pr}<a:tblGrid><a:gridCol w="400000"/></a:tblGrid><a:tr h="400000"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr b="0"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:rPr><a:t>own</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+        );
+        let paint = resolve_with_styles(&body, Some(&styles));
+        assert_eq!(
+            paint.text_runs[0].color,
+            ResolvedColor {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+                a: 255
+            }
+        );
+        assert!(
+            !paint.run_styles[0].bold,
+            "an explicit b=\"0\" must beat the style's own b=\"on\""
+        );
+    }
+
+    /// A table naming a style id that the deck's own style part does not
+    /// declare (or a deck with no style part at all) degrades to exactly
+    /// the pre-table-styles render: the built-in black table grid. This is
+    /// the property that keeps `gslides_004_table_heavy_3sl.pptx` — which
+    /// names no style and ships no `tableStyles.xml` — pixel-identical.
+    #[test]
+    fn an_unknown_style_id_degrades_to_the_built_in_table_grid() {
+        let styles = styles();
+        let body = two_by_two_with(
+            r#"<a:tblPr firstRow="1"><a:tableStyleId>{NOT-A-REAL-STYLE}</a:tableStyleId></a:tblPr>"#,
+            "<a:tcPr/>",
+        );
+        let with_part = resolve_with_styles(&body, Some(&styles));
+        let without_part = resolve_with_styles(&body, None);
+        assert_eq!(with_part, without_part);
+        assert_eq!(rules_of(&with_part).len(), 16);
+        for rule in rules_of(&with_part) {
+            assert_eq!(fill_of(&with_part, rule.id), Some(DEFAULT_TEXT_COLOR));
+        }
+    }
+
+    /// A cell's own directly-authored properties still beat the style's,
+    /// side by side: an authored fill and an authored `a:lnT` override
+    /// exactly those two things and nothing else.
+    #[test]
+    fn a_cells_own_fill_and_side_line_beat_the_styles() {
+        let styles = styles();
+        let body = two_by_two_with(
+            &format!(r#"<a:tblPr><a:tableStyleId>{MEDIUM_2_ID}</a:tableStyleId></a:tblPr>"#),
+            r#"<a:tcPr><a:solidFill><a:srgbClr val="123456"/></a:solidFill><a:lnT w="19050"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:lnT></a:tcPr>"#,
+        );
+        let paint = resolve_with_styles(&body, Some(&styles));
+        let c = |r, g, b| Some(ResolvedColor { r, g, b, a: 255 });
+        assert_eq!(fill_of(&paint, cells_of(&paint)[0].id), c(0x12, 0x34, 0x56));
+        let top = rule_for(&paint, 0, 0, "t").expect("top");
+        assert_eq!((top.local_ext.1, fill_of(&paint, top.id)), (19_050, c(255, 0, 0)));
+        let left = rule_for(&paint, 0, 0, "l").expect("left");
+        assert_eq!(
+            (left.local_ext.0, fill_of(&paint, left.id)),
+            (12_700, c(255, 255, 255)),
+            "the untouched sides stay the style's own white 1pt rule"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Gap 5: colour transforms
+    // -----------------------------------------------------------------
+
+    /// A cell fill's own LR-A2 transform chain applies — the first slice
+    /// read the base colour and dropped every transform, so a tinted or
+    /// half-transparent cell painted at full strength. `a:alpha` also
+    /// proves the alpha channel survives into `fills`.
+    #[test]
+    fn a_cell_fills_own_colour_transforms_apply() {
+        let paint = resolve(&two_by_two(
+            r#"<a:tcPr><a:solidFill><a:srgbClr val="FF0000"><a:alpha val="50000"/></a:srgbClr></a:solidFill></a:tcPr>"#,
+        ));
+        let fill = fill_of(&paint, cells_of(&paint)[0].id).expect("fill");
+        assert_eq!((fill.r, fill.g, fill.b), (255, 0, 0));
+        assert!(
+            (126..=129).contains(&fill.a),
+            "50% alpha must survive onto the resolved fill, got {}",
+            fill.a
+        );
+    }
+
+    /// An explicit `a:tcPr/a:noFill` must beat the table style's own solid
+    /// fill — the tri-state that `Option<Option<_>>` exists for.
+    #[test]
+    fn an_explicit_cell_no_fill_beats_the_styles_solid_fill() {
+        let styles = styles();
+        let body = two_by_two_with(
+            &format!(r#"<a:tblPr><a:tableStyleId>{MEDIUM_2_ID}</a:tableStyleId></a:tblPr>"#),
+            "<a:tcPr><a:noFill/></a:tcPr>",
+        );
+        let paint = resolve_with_styles(&body, Some(&styles));
+        for cell in cells_of(&paint) {
+            assert_eq!(fill_of(&paint, cell.id), None);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Unchanged behavior + REL-REQ-5
+    // -----------------------------------------------------------------
 
     /// Each cell's own text lands on that cell's own id, at its own dense
     /// `(paragraph_index, run_index)` -- and the four texts stay distinct
@@ -1183,11 +1924,11 @@ mod tests {
     #[test]
     fn grid_span_widens_the_spanning_cell_and_h_merge_continuations_paint_nothing() {
         let body = format!(
-            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="T"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="900000" cy="100000"/></p:xfrm><a:graphic><a:graphicData uri="{TABLE_GRAPHIC_DATA_URI}"><a:tbl><a:tblGrid><a:gridCol w="400000"/><a:gridCol w="500000"/></a:tblGrid><a:tr h="100000"><a:tc gridSpan="2"><a:txBody><a:bodyPr/><a:p><a:r><a:t>wide</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc><a:tc hMerge="1"><a:txBody><a:bodyPr/><a:p><a:r><a:t>ghost</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="T"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="900000" cy="400000"/></p:xfrm><a:graphic><a:graphicData uri="{TABLE_GRAPHIC_DATA_URI}"><a:tbl><a:tblGrid><a:gridCol w="400000"/><a:gridCol w="500000"/></a:tblGrid><a:tr h="400000"><a:tc gridSpan="2"><a:txBody><a:bodyPr/><a:p><a:r><a:t>wide</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc><a:tc hMerge="1"><a:txBody><a:bodyPr/><a:p><a:r><a:t>ghost</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
         );
         let paint = resolve(&body);
         assert_eq!(cells_of(&paint).len(), 1, "only the spanning cell paints");
-        assert_eq!(cells_of(&paint)[0].local_ext, (900_000, 100_000));
+        assert_eq!(cells_of(&paint)[0].local_ext, (900_000, 400_000));
         let texts: Vec<&str> = paint.text_runs.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -1206,8 +1947,10 @@ mod tests {
 
     /// REL-REQ-5, adversarial input: a table whose `a:graphicData` claims
     /// the table URI but holds no `a:tbl`, one with an empty `a:tblGrid`,
-    /// and one with a wildly out-of-range `@gridSpan` must each degrade to
-    /// "nothing extra painted" (or a clamped box) rather than panicking.
+    /// one with a wildly out-of-range `@gridSpan`, and one whose only cell
+    /// is a one-EMU-wide column holding a long word (the degenerate wrap
+    /// width row growth has to survive) must each degrade rather than
+    /// panicking.
     #[test]
     fn malformed_tables_degrade_without_panicking() {
         let no_tbl = format!(
@@ -1229,6 +1972,16 @@ mod tests {
             cells_of(&paint)[0].local_ext,
             (1000, 1000),
             "an out-of-range span clamps to the authored grid, never past it"
+        );
+
+        let hairline_column = format!(
+            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="T"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm><a:graphic><a:graphicData uri="{TABLE_GRAPHIC_DATA_URI}"><a:tbl><a:tblGrid><a:gridCol w="1"/></a:tblGrid><a:tr h="1"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>Supercalifragilisticexpialidocious and more words besides</a:t></a:r></a:p></a:txBody><a:tcPr anchor="ctr"/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+        );
+        let paint = resolve(&hairline_column);
+        assert_eq!(cells_of(&paint).len(), 1);
+        assert!(
+            cells_of(&paint)[0].local_ext.1 > 1,
+            "the row must have grown for its own content, not stayed at 1 EMU"
         );
     }
 }

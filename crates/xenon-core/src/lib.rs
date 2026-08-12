@@ -123,6 +123,12 @@ pub mod shape_kind;
 /// needed) and for the substantial list of table features it honestly
 /// does not cover yet.
 pub mod table;
+/// The `a:tblStyleLst` part (`ppt/tableStyles.xml`) — the table styles
+/// `a:tblPr@tableStyleId` points into, resolved per cell against its own
+/// grid position. See the module's own doc comment for the thirteen style
+/// parts it reads, the region-aware border rule that puts a header row's
+/// underline on the right edge, and what it deliberately leaves out.
+pub mod table_style;
 pub mod text;
 pub mod theme;
 /// SPEC-07 API-REQ-18's Timeline IR serializer — the only production

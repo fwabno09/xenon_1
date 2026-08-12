@@ -35,6 +35,7 @@ use crate::image::{resolve_slide_background_image, resolve_slide_images};
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{slide_ole_object_ids, slide_path_kinds, slide_unpaintable_ids};
 use crate::table::resolve_slide_tables;
+use crate::table_style::resolve_table_styles;
 use crate::text::{
     resolve_slide_paragraph_aligns, resolve_slide_paragraph_bullets, resolve_slide_paragraph_spacing,
     resolve_slide_run_styles, resolve_slide_text_insets, resolve_slide_text_runs_with_chain,
@@ -855,7 +856,15 @@ pub fn resolve_slide_scene_with_theme(
     // `build_glyph_runs`, to `xenon_raster::render::paint_scene`, or to
     // any of the render entry-point signatures -- see `crate::table`'s own
     // module doc comment for the full account, including the list of table
-    // features this first slice does not cover.
+    // features it still does not cover.
+    //
+    // `table_styles` is the deck's own `a:tblStyleLst` part
+    // (`ppt/tableStyles.xml`), located via the officeDocument rel the same
+    // best-effort way every other part above is and resolved against the
+    // same already-computed `clr_map`/`scheme`. `None` -- a deck with no
+    // such part, which is the norm for tool-generated decks -- degrades to
+    // exactly the pre-table-styles render (`crate::table`'s own built-in
+    // "No Style, Table Grid" default), not to an error.
     //
     // Appended last, after every ordinary-shape resolver above has run, so
     // cells paint on top of anything a slide places behind the table (the
@@ -866,7 +875,16 @@ pub fn resolve_slide_scene_with_theme(
     let mut text_runs = text_runs;
     let mut run_styles = run_styles;
     let mut text_insets = text_insets;
-    let tables = resolve_slide_tables(&lifted.tree, tree, &scene, part_name, &clr_map, &scheme);
+    let table_styles = resolve_table_styles(&package, &xml_limits, &clr_map, &scheme);
+    let tables = resolve_slide_tables(
+        &lifted.tree,
+        tree,
+        &scene,
+        part_name,
+        &clr_map,
+        &scheme,
+        table_styles.as_ref(),
+    );
     scene.shapes.extend(tables.shapes);
     fills.extend(tables.fills);
     text_runs.extend(tables.text_runs);
