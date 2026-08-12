@@ -495,7 +495,7 @@ use xenon_opc::container::{MemberEntry, PartInventory};
 // Same posture again (own cluster, own line): the IO-REQ-22
 // ChangeSet-recording cluster's own single new import. See this module's
 // own "ChangeSet recording (IO-REQ-22)" section below for what uses it.
-use xenon_opc::changeset::ChangeSet;
+use xenon_opc::changeset::{ChangeSet, ChangeSetError};
 
 /// Failures from [`set_run_style_and_reserialize`]/
 /// [`set_run_color_and_reserialize`]. Distinct from every
@@ -1298,6 +1298,26 @@ pub enum EditError {
     /// The final ZIP assembly failed (format-limit class — see
     /// [`WriteError`]).
     Write(WriteError),
+    /// This mutation's own IO-REQ-22 declaration could not be recorded
+    /// because the log refused to grow (Appendix H A17's op-count ceiling
+    /// — see [`ChangeSetError`]).
+    ///
+    /// Unreachable through this module's *current* entry points, and
+    /// deliberately so rather than accidentally: every recording primitive
+    /// here builds a **fresh** [`ChangeSet`] per call and puts at most
+    /// seven records in it, so it cannot approach a 65,536-record ceiling.
+    /// The variant exists because the ceiling is enforced by the type on
+    /// every growth path rather than by convention at each call site — the
+    /// only arrangement under which a *future* primitive that records
+    /// per-shape or per-run (where the record count scales with document
+    /// content rather than being a small constant) inherits the protection
+    /// instead of having to remember it. Propagating rather than
+    /// unwrapping is what keeps that future honest: a breach surfaces as a
+    /// refused edit, never as a panic and never as a log that silently
+    /// stopped recording (which `xenon_opc::package_loss` would then read
+    /// as an *unexplained* delta — the exact zero-silent-loss failure
+    /// IO-A4 exists to prevent).
+    ChangeSet(ChangeSetError),
 }
 
 impl core::fmt::Display for EditError {
@@ -1663,6 +1683,7 @@ impl core::fmt::Display for EditError {
             ),
             EditError::Internal { detail } => write!(f, "E_INTERNAL: {detail}"),
             EditError::Write(e) => write!(f, "{e}"),
+            EditError::ChangeSet(e) => write!(f, "{e}"),
         }
     }
 }
@@ -1687,6 +1708,11 @@ impl From<LiftError> for EditError {
 impl From<WriteError> for EditError {
     fn from(e: WriteError) -> Self {
         EditError::Write(e)
+    }
+}
+impl From<ChangeSetError> for EditError {
+    fn from(e: ChangeSetError) -> Self {
+        EditError::ChangeSet(e)
     }
 }
 
@@ -2332,7 +2358,7 @@ pub fn set_run_text_and_reserialize_recording(
     changeset.record_touch(
         part_name,
         Some(run_text_node_path(shape_id, paragraph_index, run_index)),
-    );
+    )?;
     Ok((final_bytes, changeset))
 }
 
@@ -2607,19 +2633,19 @@ pub fn set_shape_transform_and_reserialize_recording(
     // for free; re-reading `edit` here would not.
     let mut changeset = ChangeSet::new();
     if !matches!(xfrm_edit.off, XfrmChildEdit::Untouched) {
-        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "/off")));
+        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "/off")))?;
     }
     if !matches!(xfrm_edit.ext, XfrmChildEdit::Untouched) {
-        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "/ext")));
+        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "/ext")))?;
     }
     if xfrm_edit.attrs.rot {
-        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "@rot")));
+        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "@rot")))?;
     }
     if xfrm_edit.attrs.flip_h {
-        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "@flipH")));
+        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "@flipH")))?;
     }
     if xfrm_edit.attrs.flip_v {
-        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "@flipV")));
+        changeset.record_touch(part_name, Some(shape_xfrm_node_path(shape_id, "@flipV")))?;
     }
     Ok((final_bytes, changeset))
 }
@@ -6028,8 +6054,8 @@ pub fn add_slide_and_reserialize_recording(
     // therefore the only form `xenon_opc::package_loss` can match against
     // -- NOT the bare ZIP member name these two locals otherwise carry.
     let new_slide_rels_part = format!("/{new_slide_rels_member}");
-    changeset.record_part_added(new_slide_part.clone());
-    changeset.record_part_added(new_slide_rels_part);
+    changeset.record_part_added(new_slide_part.clone())?;
+    changeset.record_part_added(new_slide_rels_part)?;
 
     // ---- 2. presentation.xml: locate p:sldIdLst, mint the new p:sldId,
     // resolve this file's own namespace-prefix convention.
@@ -6060,7 +6086,7 @@ pub fn add_slide_and_reserialize_recording(
     changeset.record_touch(
         "/ppt/presentation.xml",
         Some(format!("sldIdLst/sldId({new_sldid})")),
-    );
+    )?;
 
     // ---- 3. presentation.xml.rels: mint the new rId (this part's own
     // independent id space).
@@ -6082,11 +6108,11 @@ pub fn add_slide_and_reserialize_recording(
     changeset.record_rel_added(
         "/ppt/_rels/presentation.xml.rels",
         new_pres_rid_str.as_str(),
-    );
+    )?;
     changeset.record_touch(
         "/ppt/_rels/presentation.xml.rels",
         Some(format!("Relationships/Relationship({new_pres_rid_str})")),
-    );
+    )?;
 
     // ---- 4. [Content_Types].xml.
     let ct_entry = find_part_entry(&inventory, "/[Content_Types].xml").ok_or_else(|| {
@@ -6099,11 +6125,11 @@ pub fn add_slide_and_reserialize_recording(
     // IO-REQ-22 records 6-7: the content-type key that changed, and the
     // touch on the part that stores it (same pairing reasoning as records
     // 4-5 above).
-    changeset.record_content_type_changed(new_slide_part.as_str());
+    changeset.record_content_type_changed(new_slide_part.as_str())?;
     changeset.record_touch(
         "/[Content_Types].xml",
         Some(format!("Types/Override({new_slide_part})")),
-    );
+    )?;
 
     // ---- 5. slide1.xml.rels: reuse slide 1's own slideLayout relationship
     // verbatim (v1 boundary: always slide 1 -- this module's own doc
