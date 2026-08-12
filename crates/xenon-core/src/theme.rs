@@ -848,6 +848,91 @@ pub fn resolve_shape_font_ref_color(
     ))
 }
 
+/// [`shape_solid_fill`]'s `a:lstStyle` sibling — the placeholder-chain
+/// text-COLOR tier a real `Test_Examples/pptx/poi_themes.pptx` slide1
+/// bug needs: the "Subtitle 2" `subTitle` placeholder's own `<p:spPr/>`
+/// and `<a:txBody><a:bodyPr/><a:lstStyle/>` are both empty, and its run
+/// carries no `a:rPr` color either, so neither [`resolve_shape_fill_full`]-
+/// style direct properties nor [`resolve_shape_font_ref_color`]'s
+/// `p:style/a:fontRef` (this shape has no `p:style` at all) resolve
+/// anything — but the slide's own `slideLayout1.xml`'s **matching**
+/// `subTitle idx="1"` placeholder shape's own `p:txBody/a:lstStyle/
+/// a:lvl1pPr/a:defRPr/a:solidFill` names `<a:schemeClr val="tx1">
+/// <a:tint val="75000"/></a:schemeClr>` — real PowerPoint's own muted
+/// gray subtitle color, previously unreachable by any resolver in this
+/// crate (`xenon_model::tree::TextBody`'s own doc comment: `a:lstStyle`
+/// is not in the P0 typed subset and stays in this exact [`UnknownBag`]).
+///
+/// Scan `body_bag` (a shape's own `p:txBody`'s bag) for its `a:lstStyle`
+/// child, then that child's own `a:lvlNpPr` entry at `level` (`N = level
+/// + 1`, ECMA's own convention — the identical clamp-to-`lvl9pPr` posture
+/// `xenon_core::text::lvl_ppr_tag` already establishes for the sibling
+/// master `p:txStyles` reader; duplicated here as [`lvl_ppr_tag_name`]
+/// rather than shared across the crate-internal module boundary, the
+/// same tradeoff that function's own doc comment already accepts for
+/// [`find_first_by_local_name`]), then that level's own `a:defRPr/
+/// a:solidFill`, via the same nested [`find_tag_start`]/[`find_tag_close`]
+/// text-scanning idiom [`shape_solid_fill`]/[`shape_style_font_ref`]
+/// already use for a shape's own opaque `UnknownBag` children — never a
+/// parsed [`RawTree`], since a layout/master placeholder's matched
+/// [`xenon_model::tree::Shape`] only ever carries its own captured bytes
+/// here, not a tree node index into this shape's *own* originating part.
+#[must_use]
+pub fn lst_style_level_solid_fill(body_bag: &UnknownBag, level: u8) -> Option<FillRef> {
+    let lst_style_bytes = body_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"lstStyle".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(lst_style_bytes).ok()?;
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(text, &lvl_tag)?;
+    let lvl_end = find_tag_close(text, lvl_start, &lvl_tag)?;
+    let lvl_text = &text[lvl_start..lvl_end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
+    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
+    let solid_fill_start = find_tag_start(def_rpr_text, "solidFill")?;
+    let solid_fill_end = find_tag_close(def_rpr_text, solid_fill_start, "solidFill")?;
+    color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])
+}
+
+/// `a:lvlNpPr`'s own tag name for a 0-based paragraph list level — the
+/// same ECMA `N = level + 1` convention, clamped to `lvl9pPr`, as
+/// `xenon_core::text::lvl_ppr_tag`. Returns an owned `String` (rather
+/// than that function's own fixed `[u8; 7]`) since [`find_tag_start`]/
+/// [`find_tag_close`] want a borrowed `&str` tag name to match against,
+/// not a byte array.
+fn lvl_ppr_tag_name(level: u8) -> String {
+    let n = level.saturating_add(1).min(9);
+    format!("lvl{n}pPr")
+}
+
+/// Fully resolve a shape's own `a:lstStyle` per-level `a:defRPr` color:
+/// base color resolution ([`resolve_fill_color_ref`]) followed by the
+/// full LR-A2 transform chain ([`apply_color_transforms`]) — the
+/// `a:lstStyle` analog of [`resolve_shape_font_ref_color`]. `None` when
+/// the shape has no `a:lstStyle` at all, no entry at this exact level, no
+/// `a:defRPr/a:solidFill` there, an unsupported color kind, or an
+/// unresolvable scheme name — every one of those degrades to "nothing to
+/// inherit at this level" (REL-REQ-5: never fabricated), letting a caller
+/// walking the placeholder chain ([`xenon_layout::placeholder::
+/// resolve_placeholder_property`]) continue to the next level.
+#[must_use]
+pub fn resolve_lst_style_level_color(
+    body_bag: &UnknownBag,
+    level: u8,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let fill_ref = lst_style_level_solid_fill(body_bag, level)?;
+    let rgb = resolve_fill_color_ref(&fill_ref.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &fill_ref.transforms,
+    ))
+}
+
 /// `a:fmtScheme/a:fillStyleLst`'s `idx`-th entry (1-based, ECMA's
 /// convention â€” `idx == 0` always means "no fill" and is never looked up
 /// here), as the arena index of its `<a:schemeClr val="phClr">` color
@@ -4375,6 +4460,102 @@ mod tests {
         // No top-level solidFill entry -- the a:ln's own nested solidFill
         // must not be mistaken for the shape's own fill.
         assert_eq!(shape_solid_fill(&bag), None);
+    }
+
+    // -- lst_style_level_solid_fill / resolve_lst_style_level_color --
+
+    /// The real `poi_themes.pptx` slide1 fixture: `ppt/slideLayouts/
+    /// slideLayout1.xml`'s own `subTitle idx="1"` placeholder's
+    /// `a:lstStyle/a:lvl1pPr/a:defRPr/a:solidFill` verbatim (`<a:schemeClr
+    /// val="tx1"><a:tint val="75000"/></a:schemeClr>` — real PowerPoint's
+    /// own muted-gray subtitle color, previously unreachable).
+    #[test]
+    fn lst_style_level_solid_fill_reads_the_real_poi_themes_subtitle_entry() {
+        let bag = bag_with(
+            br#"<a:lstStyle><a:lvl1pPr marL="0" indent="0" algn="ctr"><a:buNone/><a:defRPr><a:solidFill><a:schemeClr val="tx1"><a:tint val="75000"/></a:schemeClr></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+        );
+        assert_eq!(
+            lst_style_level_solid_fill(&bag, 0),
+            Some(FillRef {
+                base: FillColorRef::Scheme("tx1".to_string()),
+                transforms: vec![ColorTransformOp::Tint(75_000)],
+            })
+        );
+    }
+
+    /// A level with no matching `a:lvlNpPr` entry at all (here, level 1 =
+    /// `a:lvl2pPr`, absent from a `<a:lstStyle>` that only authors
+    /// `a:lvl1pPr`) resolves to `None` -- "nothing to inherit at this
+    /// level", never a fabricated fallback to a different level's entry.
+    #[test]
+    fn lst_style_level_solid_fill_none_when_the_level_has_no_entry() {
+        let bag = bag_with(
+            br#"<a:lstStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+        );
+        assert_eq!(lst_style_level_solid_fill(&bag, 1), None);
+    }
+
+    /// An empty, self-closing `<a:lstStyle/>` (the real `poi_themes.pptx`
+    /// slide1's own two placeholder shapes' own `p:txBody`, and its
+    /// layout's `ctrTitle` placeholder too -- see this module's own
+    /// `resolve_lst_style_level_color`) has no `a:lvlNpPr` child to find
+    /// at all -- `None`, not a panic on the missing nested search.
+    #[test]
+    fn lst_style_level_solid_fill_none_when_lst_style_is_self_closing() {
+        let bag = bag_with(br#"<a:lstStyle/>"#);
+        assert_eq!(lst_style_level_solid_fill(&bag, 0), None);
+    }
+
+    /// A shape with no `a:lstStyle` child in its bag at all (only unrelated
+    /// entries) -- `None`, same "absent means absent" posture
+    /// [`shape_solid_fill_ignores_unrelated_bag_entries`] proves for the
+    /// sibling `a:solidFill` reader.
+    #[test]
+    fn lst_style_level_solid_fill_none_when_bag_has_no_lst_style_at_all() {
+        let bag = bag_with(br#"<a:bodyPr/>"#);
+        assert_eq!(lst_style_level_solid_fill(&bag, 0), None);
+    }
+
+    /// A deeper level (`a:lvl3pPr` = 0-based level 2) resolves its own
+    /// distinct color, not level 1's -- proof `lvl_ppr_tag_name` picks the
+    /// exact requested level, not just "the first level found".
+    #[test]
+    fn lst_style_level_solid_fill_reads_the_exact_requested_level() {
+        let bag = bag_with(
+            br#"<a:lstStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="111111"/></a:solidFill></a:defRPr></a:lvl1pPr><a:lvl3pPr><a:defRPr><a:solidFill><a:srgbClr val="333333"/></a:solidFill></a:defRPr></a:lvl3pPr></a:lstStyle>"#,
+        );
+        assert_eq!(
+            lst_style_level_solid_fill(&bag, 2),
+            Some(FillRef {
+                base: FillColorRef::Srgb(Rgb {
+                    r: 0x33,
+                    g: 0x33,
+                    b: 0x33
+                }),
+                transforms: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_lst_style_level_color_applies_the_transform_chain_end_to_end() {
+        let (scheme, map) = scheme_and_map();
+        // tx1 -> dk1 -> rgb(0,0,0) via `scheme_and_map`'s own identity-ish
+        // mapping; a 50% tint of black is a mid-gray, the exact
+        // `apply_color_transforms` computation this assertion reuses
+        // rather than hand-deriving, same discipline
+        // `resolve_run_color_full_applies_the_direct_runs_own_transform_chain`
+        // (xenon_core::text) already established for this pattern.
+        let bag = bag_with(
+            br#"<a:lstStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:schemeClr val="tx1"><a:tint val="50000"/></a:schemeClr></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+        );
+        let expected = apply_color_transforms((0, 0, 0), &[ColorTransformOp::Tint(50_000)]);
+        assert_eq!(resolve_lst_style_level_color(&bag, 0, &map, &scheme), Some(expected));
+        assert_ne!(
+            expected,
+            ResolvedColor { r: 0, g: 0, b: 0, a: 255 },
+            "a real 50% tint must actually lighten black, not resolve to the untransformed base"
+        );
     }
 
     #[test]

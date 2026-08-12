@@ -883,8 +883,15 @@ pub fn resolve_slide_scene_with_theme(
     // consumes it) -- is `resolve_run_color_full`'s own tier-1 transform-
     // chain lookup source (`ColorSpec::at.node` is only ever meaningful
     // against the exact tree it was lifted from; this is that tree).
+    // `layout_tree`/`master_tree` (already computed above for the
+    // geometry chain, `resolve_scene_with_chain`'s own two arguments) are
+    // reused unchanged as the placeholder text-COLOR chain's own
+    // `a:lstStyle` source (`placeholder_lst_style_color`) -- no new part
+    // lookup or lift needed here either.
     let text_runs = resolve_slide_text_runs_with_chain(
         &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
         master_raw,
         Some(tree),
         &clr_map,

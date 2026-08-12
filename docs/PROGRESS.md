@@ -4,6 +4,161 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-tenth run** (`fidelity2/placeholder-inherit` branch, isolated
+  worktree): dispatched to fix a pre-diagnosed real bug on
+  `Test_Examples/pptx/poi_themes.pptx` slide1 (title-slide layout: title
+  "Standard Office theme" + subtitle "No subtitle") — real PowerPoint
+  renders the title lower/larger and the subtitle in a muted gray;
+  Xenon rendered the title too high and the subtitle in solid black. The
+  handed-off diagnosis named one root cause for both symptoms: both
+  placeholder shapes have a completely empty `<p:spPr/>` (no `a:xfrm`),
+  needing slide→layout→master position/size inheritance.
+  - **Investigation first, per the task's own instruction — the diagnosis
+    was half right**: `xenon_layout::placeholder::resolve_placeholder_xfrm`/
+    `resolve_scene_with_chain` (landed the 2026-07-27 eighth run) already
+    fully implements and production-wires exactly that xfrm chain. Built
+    this worktree's own `xenon.exe` and rendered the real fixture, then
+    exported the same slide via real PowerPoint 16.0 COM automation
+    (`$pres.PageSetup.SlideWidth/Height` in points × 96/72 → 960×720px)
+    and measured both title/subtitle text bounding boxes pixel-for-pixel:
+    Xenon's title/subtitle **boxes** already land at the exact EMU-derived
+    coordinates real PowerPoint uses (subtitle text top: Xenon y=424 vs.
+    PowerPoint y=423, 1px apart) — the xfrm inheritance mechanism is
+    already correct here, not the bug. **The color bug is real and
+    unrelated to xfrm**: subtitle "No subtitle" measured solid black
+    RGB(0,0,0) in Xenon vs. muted gray RGB(137,137,137) in real
+    PowerPoint.
+  - **Root cause (color)**: `ppt/slides/slide1.xml`'s "Subtitle 2"
+    (`p:ph type="subTitle" idx="1"`) has an empty `<p:spPr/>`, an empty
+    `<a:lstStyle/>` of its own, no `p:style`, and no run-level color — so
+    real PowerPoint's gray comes from the slide's own
+    `ppt/slideLayouts/slideLayout1.xml`'s **matching** `subTitle idx="1"`
+    placeholder's own `p:txBody/a:lstStyle/a:lvl1pPr/a:defRPr/a:solidFill`
+    (`<a:schemeClr val="tx1"><a:tint val="75000"/></a:schemeClr>`) —
+    `a:lstStyle` is deliberately unmodeled (`xenon_model::tree::TextBody`'s
+    own doc comment: stays in its `UnknownBag`) and no resolver anywhere
+    in the crate walked from a slide shape's absent color out to a
+    layout/master placeholder's own `a:lstStyle` at all;
+    `xenon_core::text::resolve_run_color_full` had exactly two tiers (a
+    run's own direct color; its **own** shape's `p:style/a:fontRef`) and
+    fell straight to the hardcoded opaque-black terminal default past
+    those. Confirmed empirically which tier: the master's own
+    `titleStyle`/`bodyStyle` colors are plain `<a:schemeClr val="tx1"/>`
+    with **no** tint — the gray lives only on the layout's own placeholder
+    shape, so a fix that only reached the master `p:txStyles` tier
+    (mirroring the existing text-*size* chain) would still compute black,
+    not gray.
+  - **Fix, narrowly scoped to that one property category**:
+    `crates/xenon-core/src/theme.rs` gains `lst_style_level_solid_fill`/
+    `resolve_lst_style_level_color` — `shape_solid_fill`'s `a:lstStyle`
+    sibling, scanning a shape's own `p:txBody` `UnknownBag` for its
+    `a:lstStyle/a:lvlNpPr` entry at a given paragraph level's own
+    `a:defRPr/a:solidFill`, reusing the same nested `find_tag_start`/
+    `find_tag_close`/`color_ref_in` text-scanning idiom
+    `shape_solid_fill`/`shape_style_font_ref` already use for a shape's
+    own opaque `UnknownBag` children. `crates/xenon-core/src/text.rs`
+    gains `placeholder_lst_style_color`, a **fourth instance** of the
+    already-generic `xenon_layout::placeholder::resolve_placeholder_property`
+    chain-walk (the same engine the geometry/fill/line categories already
+    share) — tried on the matching layout placeholder first, then master,
+    consulted only as a fallback *after* `resolve_run_color_full`'s own
+    two tiers both resolve nothing. `resolve_slide_text_runs_with_chain`
+    grew two new `Option<&ShapeTree>` parameters (`layout_tree`,
+    `master_shape_tree`) to carry the typed trees this tier needs — both
+    already computed and threaded elsewhere in
+    `resolve_slide_scene_with_theme` (the same pair
+    `resolve_scene_with_chain`/`resolve_slide_fills_with_chain` already
+    use), so no new part lookup or lift was needed at the one production
+    call site.
+  - **Verification**: real-file pixel diff via PowerPoint 16.0 COM
+    automation (open read-only, `Slide.Export` at 960×720, always
+    `$app.Quit()`, confirmed no leftover `POWERPNT.exe`). Subtitle "No
+    subtitle" darkest in-region pixel: **before RGB(0,0,0) → after
+    RGB(137,137,137)**, an **exact** match to real PowerPoint's own
+    RGB(137,137,137) at the analogous position — not just "closer", byte-
+    identical. Title bounding box (negative-case sanity: this fixture's
+    layout/master title placeholders both have empty `a:lstStyle`, so it
+    legitimately still resolves opaque black either way) measured
+    pixel-identical before and after (`minX=83 maxX=617 minY=236 maxY=277`
+    both runs), proving the fix is additive and touches nothing else.
+    `crates/xenon-core/src/theme.rs`/`text.rs` gained unit tests
+    (`lst_style_level_solid_fill_*`, `resolve_lst_style_level_color_*`,
+    `resolve_slide_text_runs_with_chain_inherits_a_placeholder_color_from_the_layouts_own_lst_style`,
+    `..._falls_through_to_master_when_the_layout_placeholder_has_no_lst_style_entry`,
+    `..._prefers_the_runs_own_direct_color_over_the_placeholder_chain`,
+    `..._does_not_fabricate_a_color_for_a_non_placeholder_shape`) plus a
+    real-fixture e2e test,
+    `real_world_poi_themes_slide1_subtitle_inherits_its_gray_color_from_the_layouts_own_lst_style`
+    (`crates/xenon-core/tests/render_e2e.rs`).
+  - **Two prerequisite, pre-existing, unrelated fixes needed to even reach
+    a green baseline** (both from the same rushed `fidelity/integration`
+    merge reconstruction the hundred-ninth run entry above describes; this
+    run's own task explicitly required the *full* `cargo test --workspace`
+    green, not a per-crate spot-check, which is exactly what surfaced
+    both):
+    1. `crates/xenon-raster/src/render.rs` was missing the actual
+       `..._background_image_line_ends_and_shadows` PNG/JPEG pair the
+       merge's own commit message claimed to have consolidated —
+       `xenon-core::render.rs` imported and called two functions that
+       didn't exist in `xenon-raster` at all (`cargo build --workspace`
+       failed outright, `E0432`). Added the true richest pair (both
+       `line_ends` and `shadows` layered together, not each other's `&[]`
+       placeholder), modeled directly on the two narrower existing
+       siblings.
+    2. `crates/xenon-core/tests/render_e2e.rs`'s own
+       `placeholder_with_no_own_line_color_inherits_its_layout_placeholders_line_color`
+       asserted a stale 50/50 fill/stroke AA blend at a boundary-aligned
+       hairline stroke's top row — superseded by `xenon-raster`'s own
+       prior `5723e1a` ("pixel-snap hairline strokes to fix boundary-AA
+       dilution"), which snaps that exact case to one crisp, fully
+       opaque row instead. That commit only touched
+       `xenon-raster::backend` + its own crate's tests, never this
+       cross-crate `xenon-core` e2e test — a real, narrow integration gap
+       a full-workspace test run (not `cargo test -p xenon-raster` alone)
+       caught. Updated the assertion to the new, correct, unblended
+       expectation (verified: matches the actual painted pixel exactly).
+  - **Investigated and deliberately NOT fixed — stopped and documented,
+    per this run's own explicit scope guidance rather than pushing into
+    something riskier than the two named bugs**: the residual "title
+    renders too high/misaligned" visual gap, once the (already-correct)
+    xfrm chain is ruled out, traces to **two further, separate,
+    unimplemented mechanisms**, neither of which is "placeholder
+    position/size inheritance" as scoped:
+    1. `a:bodyPr@anchor` (vertical text-frame anchoring within an
+       already-correctly-positioned box) is authored `anchor="ctr"` on
+       this fixture's own **master** title placeholder
+       (`slideMaster1.xml`'s `<p:txBody><a:bodyPr ... anchor="ctr">`) but
+       resolves nowhere: neither is `a:bodyPr` resolved through any
+       placeholder chain at all (confirmed: zero references to
+       `AnchorKind`/`.anchor` anywhere outside `xenon_model::tree`'s own
+       type definition), nor does the vertical-line-placement pipeline
+       (`xenon_core::text::shape_line_top_offset_emu`) have any concept
+       of anchor-based centering — it only ever places the first
+       baseline relative to the box's own top inset. Implementing this
+       for real needs the shape's own total measured (wrapped) text-block
+       height compared against its box height, a materially bigger
+       change to the core glyph-run placement pipeline
+       (`crate::render::build_glyph_runs`) than this run's two named
+       bugs — exactly the "touches a deeply load-bearing function...
+       high risk of regressing other already-passing tests" case this
+       run's own instructions said to stop at.
+    2. `a:pPr@algn` (paragraph horizontal alignment) has the identical
+       gap: `resolve_slide_paragraph_aligns` defaults straight to
+       `AlignKind::Left` with no placeholder-chain fallback at all,
+       though both this fixture's master `titleStyle` and layout
+       `subTitle` `a:lstStyle` author `algn="ctr"`. Structurally this one
+       *is* comparably narrow/low-risk (the same lstStyle-scanning
+       primitive this run just built could supply an `algn` extractor
+       too) — left out anyway because it is a **third**, separately-
+       diagnosed bug this run's own task never named, and folding it in
+       would have gone beyond "exactly what's needed to fix these two
+       observed, real symptoms."
+    Pixel-measured for the record (Xenon vs. real PowerPoint, both
+    960×720): title box top y=236 vs. y=280 (anchor), title box left
+    x=83 vs. x=213 (alignment) — real, visible, unfixed gaps, left for a
+    follow-up ticket with its own risk budget.
+  - `cargo build --workspace` and `cargo test --workspace` green (every
+    crate, not just `xenon-core`/`xenon-raster`) at the final commit.
 - **Hundred-ninth run** (`fidelity/integration` branch land): merged 5
   parallel fidelity-fix agents (dispatched off `4a5f9c9`, see the
   hundred-third/-seventh/-eighth run entries below for the diagnostic
