@@ -1564,6 +1564,19 @@ pub struct Picture {
     /// doc comment). Mined copy; `p:blipFill` itself otherwise stays
     /// entirely in [`Self::unknown`].
     pub src_rect: SrcRect,
+    /// `p:blipFill/a:blip/a:grayscl` presence — ECMA-376 `CT_Blip`'s own
+    /// `EG_ColorTransform` choice group (real siblings: `a:biLevel`,
+    /// `a:duotone`, `a:alphaModFix`, `a:alphaModOff` — real-file need,
+    /// `Test_Examples/pptx/oxpt_PB001-Input1.pptx` slide1's own layout
+    /// picture, `<a:blip r:embed="rId2" cstate="print"><a:grayscl/></a:blip>`).
+    /// `true` only for a direct `<a:grayscl/>` child; `false` for its
+    /// absence *or* for any of the other, unrecognized `EG_ColorTransform`
+    /// choices — narrow first slice, this specific element only. Mined
+    /// copy (a presence bit, not a further-structured value — `a:grayscl`
+    /// itself has no attributes); `a:blip` otherwise stays entirely in
+    /// [`Self::unknown`], same posture [`Self::src_rect`]'s own doc
+    /// comment already states for `a:srcRect`.
+    pub grayscale: bool,
     /// `p:spPr` (typed: owns the xfrm write path).
     pub sp_pr: Option<SpPr>,
     /// Unmodeled attributes.

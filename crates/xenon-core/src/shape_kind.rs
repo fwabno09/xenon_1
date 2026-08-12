@@ -1113,6 +1113,7 @@ mod tests {
             image_rel: None,
             image_link: None,
             src_rect: SrcRect::default(),
+            grayscale: false,
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -1166,6 +1167,7 @@ mod tests {
                 image_rel: None,
                 image_link: None,
                 src_rect: SrcRect::default(),
+            grayscale: false,
                 sp_pr: None,
                 unknown_attrs: vec![],
                 unknown: UnknownBag::default(),

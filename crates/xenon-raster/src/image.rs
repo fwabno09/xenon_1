@@ -696,6 +696,46 @@ pub(crate) fn premultiply(straight_rgba: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// `p:blipFill/a:blip/a:grayscl` (`ImageCrop::grayscale`, mined by
+/// `xenon_core::theme::shape_blip_fill_grayscl`/`xenon_model::lift::
+/// mine_blip_grayscl`): convert every pixel of an already-decoded
+/// [`crate::backend::ImagePaint::premultiplied_rgba`] buffer in place to
+/// its own luminance-gray equivalent — R = G = B = ITU-R BT.601 integer
+/// luma, `y = (299*r + 587*g + 114*b + 500) / 1000` (the `+500` rounds to
+/// nearest rather than truncating), alpha untouched. BT.601 (not BT.709)
+/// because it is the formula ECMA-376/real Office itself documents for
+/// `a:grayscl`'s own effect (there is no precedent for this specific
+/// formula elsewhere in this codebase to instead reuse — this module's
+/// own [`premultiply`] is the only existing per-pixel integer math here,
+/// and computes a product, not a weighted luma sum).
+///
+/// **Applied directly to the already-*premultiplied* bytes, not to
+/// straight RGBA8** — this function's only real caller
+/// (`xenon_raster::render`'s own per-shape image dispatch) has no straight
+/// buffer left to work from by this point (only [`crate::image::decode_png`]/
+/// [`decode_jpeg`]/[`decode_gif`] ever see straight bytes, and each
+/// premultiplies and discards them before returning). Luminance is a
+/// linear weighted sum of R/G/B, so this is exact whenever alpha is 255
+/// (premultiplied == straight there — true for every JPEG-sourced image,
+/// [`crate::image::decode_jpeg`]'s own "no alpha channel at all" doc
+/// comment, and true for this feature's own real-fixture need,
+/// `Test_Examples/pptx/oxpt_PB001-Input1.pptx`'s opaque fruit-market
+/// photo). For a partially-transparent `a:grayscl` image (no known real
+/// fixture in this corpus authors one) this computes luma from the
+/// already-alpha-scaled channel values rather than un-premultiplying
+/// first — a documented, narrower scope than a literal "convert straight,
+/// then premultiply" round trip, not a correctness claim beyond the
+/// fully-opaque case.
+pub(crate) fn apply_grayscale(premultiplied_rgba: &mut [u8]) {
+    for px in premultiplied_rgba.chunks_exact_mut(4) {
+        let (r, g, b) = (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]));
+        let y = ((299 * r + 587 * g + 114 * b + 500) / 1000) as u8;
+        px[0] = y;
+        px[1] = y;
+        px[2] = y;
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1098,6 +1138,84 @@ mod tests {
             // soak proves is that no mutation of a real JPEG's bytes
             // ever makes decode_jpeg panic.
             let _ = decode_jpeg(&mutated);
+        }
+    }
+
+    // ---- apply_grayscale ---------------------------------------------
+
+    /// The three pure-primary channels, each independently, against the
+    /// textbook ITU-R BT.601 integer luma weights this function's own doc
+    /// comment states (`299/1000`, `587/1000`, `114/1000`) -- hand-computed
+    /// here, not re-derived from the function's own formula:
+    /// red `(299*255+500)/1000 = 76745/1000 = 76`,
+    /// green `(587*255+500)/1000 = 150185/1000 = 150`,
+    /// blue `(114*255+500)/1000 = 29570/1000 = 29`. Alpha (255 throughout)
+    /// must stay untouched.
+    #[test]
+    fn apply_grayscale_converts_pure_primaries_to_the_correct_bt601_luma() {
+        let mut pixels = vec![
+            255, 0, 0, 255, // pure red
+            0, 255, 0, 255, // pure green
+            0, 0, 255, 255, // pure blue
+        ];
+        apply_grayscale(&mut pixels);
+        assert_eq!(&pixels[0..4], &[76, 76, 76, 255], "red -> luma 76");
+        assert_eq!(&pixels[4..8], &[150, 150, 150, 255], "green -> luma 150");
+        assert_eq!(&pixels[8..12], &[29, 29, 29, 255], "blue -> luma 29");
+    }
+
+    /// White and black are the two degenerate ends of the luma range --
+    /// white must land at 255 (not clamped/overflowed: `(1000*255+500)/
+    /// 1000 = 255500/1000 = 255`, integer division truncating the exact
+    /// `.5` down, never wrapping past `u8::MAX`), black at 0 exactly.
+    #[test]
+    fn apply_grayscale_maps_white_to_255_and_black_to_0() {
+        let mut pixels = vec![
+            255, 255, 255, 255, // white
+            0, 0, 0, 255, // black
+        ];
+        apply_grayscale(&mut pixels);
+        assert_eq!(&pixels[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&pixels[4..8], &[0, 0, 0, 255]);
+    }
+
+    /// A non-primary, non-tie mixed color, independently hand-computed:
+    /// raw = 299*10 + 587*20 + 114*30 = 2990 + 11740 + 3420 = 18150;
+    /// y = (18150 + 500) / 1000 = 18650 / 1000 = 18 (integer division).
+    /// Alpha (200, deliberately not 255, and deliberately not touched by
+    /// this function at all -- see its own doc comment on why it operates
+    /// on already-premultiplied bytes) must survive unchanged.
+    #[test]
+    fn apply_grayscale_computes_the_correct_luma_for_an_arbitrary_mixed_pixel() {
+        let mut pixels = vec![10, 20, 30, 200];
+        apply_grayscale(&mut pixels);
+        assert_eq!(pixels, vec![18, 18, 18, 200]);
+    }
+
+    /// A real, non-synthetic photo, decoded then grayscale-converted: the
+    /// invariant this function must hold for *every* pixel of *any* image
+    /// (not just hand-picked ones) is R == G == B, alpha unchanged from
+    /// the pre-conversion decode. Reuses the same real extracted JPEG
+    /// fixture [`decode_jpeg`]'s own tests already exercise.
+    #[test]
+    fn apply_grayscale_leaves_every_pixel_of_a_real_photo_with_r_eq_g_eq_b() {
+        let mut image = decode_jpeg(REAL_JPEG_FIXTURE).expect("a real JPEG must decode");
+        let before_alpha: Vec<u8> = image
+            .premultiplied_rgba
+            .chunks_exact(4)
+            .map(|p| p[3])
+            .collect();
+        apply_grayscale(&mut image.premultiplied_rgba);
+        for (i, px) in image.premultiplied_rgba.chunks_exact(4).enumerate() {
+            assert_eq!(
+                (px[0], px[1]),
+                (px[1], px[2]),
+                "pixel {i}: R/G/B must all be equal after grayscale conversion"
+            );
+            assert_eq!(
+                px[3], before_alpha[i],
+                "pixel {i}: alpha must be unchanged by grayscale conversion"
+            );
         }
     }
 
