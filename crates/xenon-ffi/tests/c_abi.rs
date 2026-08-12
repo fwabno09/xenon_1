@@ -1,4 +1,4 @@
-//! App L C.7 conformance: the four implemented `extern "C"` symbols
+//! App L C.7 conformance: the seven implemented `extern "C"` symbols
 //! driven the way a C caller drives them, on real `.pptx` files from
 //! `corpus/00_smoke/`.
 //!
@@ -25,7 +25,9 @@ use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
 
-use xenon_ffi::abi::{xn_close, xn_model_view, xn_open, XnBlob, XnBuf};
+use xenon_ffi::abi::{
+    xn_close, xn_model_view, xn_open, xn_render_png, xn_slide_count, xn_verify, XnBlob, XnBuf,
+};
 use xenon_ffi::buf::xn_free_buf;
 use xenon_ffi::registry::XnHandle;
 
@@ -36,6 +38,7 @@ use xenon_ffi::registry::XnHandle;
 const XN_OK: i32 = 0;
 const XN_E_INVALID_ARG: i32 = 1;
 const XN_E_NOT_OPC: i32 = 2;
+const XN_E_RANGE: i32 = 6;
 const XN_E_QUERY: i32 = 11;
 const XN_E_INVALID_HANDLE: i32 = 14;
 
@@ -413,4 +416,387 @@ fn c_abi_free_buf_on_a_zeroed_buffer_is_a_no_op() {
         cap: 0,
     };
     unsafe { xn_free_buf(zeroed) };
+}
+
+// ---------------------------------------------------------------------------
+// xn_slide_count / xn_render_png / xn_verify
+// ---------------------------------------------------------------------------
+
+/// A caller-side scalar out-parameter, pre-filled with a value that is
+/// neither the right answer for any fixture below nor zero — so
+/// "the callee zeroed it", "the callee wrote the real count" and "the
+/// callee left my variable alone" are three distinguishable outcomes.
+/// `poisoned_out_buf`'s scalar counterpart, and load-bearing for exactly
+/// the same reason.
+const POISON_U32: u32 = 0xDEAD_BEEF;
+
+/// Read the four big-endian bytes of a PNG's IHDR width field.
+///
+/// The IHDR chunk is fixed at the head of every PNG (signature 8 bytes,
+/// then a length + type + payload chunk whose payload starts with width
+/// then height, both `u32` big-endian), so this needs no PNG decoder — and
+/// deliberately does not use one: this test file's job is to prove the
+/// bytes crossed the ABI boundary intact and that `opts_json` reached the
+/// engine, not to re-test the encoder `xenon-raster` already has goldens
+/// for.
+fn png_width(png: &[u8]) -> u32 {
+    assert!(png.len() > 24, "a PNG is at least a signature plus IHDR");
+    assert_eq!(
+        &png[0..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        "PNG signature"
+    );
+    assert_eq!(&png[12..16], b"IHDR", "first chunk must be IHDR");
+    u32::from_be_bytes([png[16], png[17], png[18], png[19]])
+}
+
+/// Copy an engine-owned buffer's bytes out the way a C caller would
+/// (`memcpy(dst, buf.ptr, buf.len)`), asserting the same `cap == len`
+/// hand-off shape `read_buf` does for the JSON symbols.
+fn read_buf_bytes(buf: &XnBuf) -> Vec<u8> {
+    assert!(!buf.ptr.is_null(), "a successful call must fill ptr");
+    assert_eq!(buf.cap, buf.len, "exactly-sized buffers (crate::buf)");
+    unsafe { core::slice::from_raw_parts(buf.ptr, buf.len) }.to_vec()
+}
+
+/// `xn_slide_count` on two decks of different sizes, cross-checked against
+/// the *other* symbol that reports the same number.
+///
+/// The cross-check is the point. API-REQ-4/5 freezes 0-based indexing, so
+/// the count this symbol reports is what tells a C caller which indexes
+/// `xn_render_png` will accept; a count that disagreed with the one inside
+/// `xn_model_view`'s `"meta"` payload would make the two read surfaces
+/// describe different documents. Asserting both, on two decks, in one
+/// test, is what makes "3" a fact about this deck rather than a constant
+/// that happens to match.
+#[test]
+fn c_abi_slide_count_reports_the_real_deck_size_and_agrees_with_model_view_meta() {
+    let (_a_bytes, three) = open_fixture("three-slides.pptx");
+    let (_b_bytes, one) = open_fixture("one-title.pptx");
+
+    let mut count: u32 = POISON_U32;
+    assert_eq!(unsafe { xn_slide_count(three, &mut count) }, XN_OK);
+    assert_eq!(count, 3, "three-slides.pptx really has three slides");
+
+    let mut count_one: u32 = POISON_U32;
+    assert_eq!(unsafe { xn_slide_count(one, &mut count_one) }, XN_OK);
+    assert_eq!(count_one, 1);
+
+    // The same number, through the other symbol that reports it.
+    let query = CString::new(r#"{"kind":"meta"}"#).unwrap();
+    let mut meta = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_model_view(three, query.as_ptr(), &mut meta) },
+        XN_OK
+    );
+    assert!(
+        read_buf(&meta).contains(&format!(r#""slide_count":{count}"#)),
+        "xn_slide_count and xn_model_view meta must not disagree"
+    );
+    unsafe { xn_free_buf(meta) };
+
+    assert_eq!(xn_close(three), XN_OK);
+    assert_eq!(xn_close(one), XN_OK);
+}
+
+/// `xn_slide_count`'s own boundary checks, and the zeroing that App L C.3
+/// requires of a *scalar* out-parameter just as much as of an `XnBuf`.
+///
+/// `0` is a plausible slide count, which is exactly why the zeroing has to
+/// be proven rather than assumed: a caller that reuses one `uint32_t`
+/// across calls and ignores the return code must be left looking at an
+/// empty deck, not at the previous document's count. The variable starts
+/// at `POISON_U32` so a call that failed to write anything is
+/// distinguishable from one that wrote `0`.
+///
+/// **Proven load-bearing by sabotage-then-revert** (deleting
+/// `xn_slide_count`'s `out.write(0)`): this test then fails with
+/// `left: 3735928559, right: 0` on the invented-handle case, i.e. the
+/// caller's `0xDEADBEEF` survived a failed call. Reverted; green again.
+#[test]
+fn c_abi_slide_count_rejects_null_and_invented_handles_and_zeroes_its_out_param() {
+    let (_bytes, handle) = open_fixture("three-slides.pptx");
+
+    // Null out-parameter: cannot be zeroed, so it is checked first.
+    assert_eq!(
+        unsafe { xn_slide_count(handle, core::ptr::null_mut()) },
+        XN_E_INVALID_ARG
+    );
+
+    // An invented handle with a slot index far past the table: reported,
+    // never dereferenced, and the caller's variable is cleared.
+    let mut count: u32 = POISON_U32;
+    assert_eq!(
+        unsafe { xn_slide_count(0xFFFF_FFFF_0000_0001, &mut count) },
+        XN_E_INVALID_HANDLE
+    );
+    assert_eq!(
+        count, 0,
+        "a failed xn_slide_count must overwrite the caller's out-parameter \
+         with 0, not leave the previous value in it"
+    );
+
+    // A closed handle is the same defined failure, and must also clear.
+    assert_eq!(xn_close(handle), XN_OK);
+    let mut after: u32 = POISON_U32;
+    assert_eq!(
+        unsafe { xn_slide_count(handle, &mut after) },
+        XN_E_INVALID_HANDLE
+    );
+    assert_eq!(after, 0);
+}
+
+/// `xn_render_png` end to end: real deck in, real PNG bytes out of an
+/// engine-owned buffer, freed by the caller.
+///
+/// Three properties, none of which a smaller test would cover:
+///
+/// 1. **The bytes are a PNG.** Signature and IHDR at the head, the
+///    standard empty-IEND chunk at the tail — so a truncated or
+///    over-reported `len` in the `XnBuf` hand-off fails here, not silently
+///    downstream in whatever the caller does with the buffer.
+/// 2. **`opts_json` is genuinely forwarded and honored.** The same slide
+///    rendered with `{"scale":"0.5"}` must come back *narrower* than at
+///    the default scale. An implementation that accepted the options
+///    string and dropped it — the failure mode that would be invisible to
+///    a "did it return XN_OK" test — produces two identical widths here.
+/// 3. **A second call after the first buffer was freed still works.**
+///    Two independent allocate/hand-off/free cycles on one handle.
+///
+/// **Property 2 proven load-bearing by sabotage-then-revert**: making
+/// `xn_render_png` validate `opts_json` and then pass a hardcoded `"{}"`
+/// to the engine — the exact silent-drop bug — fails this test with
+/// "scale 0.5 must produce a narrower image than the default scale (1280
+/// vs 1280)". Reverted; green again.
+#[test]
+fn c_abi_render_png_returns_real_png_bytes_and_honors_the_scale_option() {
+    let (_bytes, handle) = open_fixture("ascii-text.pptx");
+
+    let default_opts = CString::new("{}").unwrap();
+    let mut out = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_render_png(handle, 0, default_opts.as_ptr(), &mut out) },
+        XN_OK
+    );
+    let full = read_buf_bytes(&out);
+    unsafe { xn_free_buf(out) };
+
+    assert!(
+        full.ends_with(&[b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]),
+        "the buffer must end on the PNG IEND chunk and its fixed CRC, which \
+         it cannot if `len` under- or over-reports the real byte count"
+    );
+    let full_width = png_width(&full);
+    assert!(full_width > 0);
+
+    let half_opts = CString::new(r#"{"scale":"0.5"}"#).unwrap();
+    let mut out_half = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_render_png(handle, 0, half_opts.as_ptr(), &mut out_half) },
+        XN_OK
+    );
+    let half = read_buf_bytes(&out_half);
+    unsafe { xn_free_buf(out_half) };
+
+    let half_width = png_width(&half);
+    assert!(
+        half_width < full_width,
+        "scale 0.5 must produce a narrower image than the default scale \
+         ({half_width} vs {full_width}); equal widths mean opts_json never \
+         reached the engine"
+    );
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+/// `xn_render_png`'s rejection paths, and the out-buffer zeroing that
+/// makes the header's unconditional-cleanup idiom correct after each of
+/// them.
+///
+/// The `E_RANGE` case is the one that matters most for a C caller: it is
+/// the only failure here that the caller can hit with a perfectly
+/// well-formed call (a slide index one past the end), and App F's own C
+/// example frees the out-buffer on the error path regardless. If the
+/// buffer were left holding whatever the caller's variable had before,
+/// that idiom would be a free of foreign memory.
+///
+/// **Proven load-bearing by sabotage-then-revert** (deleting
+/// `xn_render_png`'s `out_png.write(buf::empty())`): this test then fails
+/// on "the null-opts path still zeroes out_png before returning", the
+/// first of its three zeroing assertions to run. Reverted; green again.
+#[test]
+fn c_abi_render_png_rejects_bad_arguments_and_leaves_a_zeroed_out_buffer() {
+    let (_bytes, handle) = open_fixture("three-slides.pptx");
+    let opts = CString::new("{}").unwrap();
+
+    // Null out-parameter: cannot be zeroed, so it is checked first.
+    assert_eq!(
+        unsafe { xn_render_png(handle, 0, opts.as_ptr(), core::ptr::null_mut()) },
+        XN_E_INVALID_ARG
+    );
+
+    // Null options string.
+    let mut out = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_render_png(handle, 0, core::ptr::null(), &mut out) },
+        XN_E_INVALID_ARG
+    );
+    assert!(
+        out.ptr.is_null(),
+        "the null-opts path still zeroes out_png before returning"
+    );
+
+    // Non-UTF-8 options string (NUL-terminated, but not valid UTF-8):
+    // App L C.3's "UTF-8 validation of `const char*` arguments".
+    let bad_utf8 = [0xFFu8, 0xFE, 0x00];
+    let mut out_utf8 = poisoned_out_buf();
+    assert_eq!(
+        unsafe {
+            xn_render_png(
+                handle,
+                0,
+                bad_utf8.as_ptr().cast::<core::ffi::c_char>(),
+                &mut out_utf8,
+            )
+        },
+        XN_E_INVALID_ARG
+    );
+    assert!(out_utf8.ptr.is_null());
+
+    // Slide index one past the end of a three-slide deck. Indexes are
+    // 0-based (API-REQ-4/5), so 3 is the first invalid one and 2 is valid.
+    let mut out_range = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_render_png(handle, 3, opts.as_ptr(), &mut out_range) },
+        XN_E_RANGE
+    );
+    assert!(
+        out_range.ptr.is_null(),
+        "a failed render must zero out_png so unconditional cleanup is a no-op"
+    );
+    assert_eq!(out_range.len, 0);
+    assert_eq!(out_range.cap, 0);
+    unsafe { xn_free_buf(out_range) }; // the idiom under test: a genuine no-op
+
+    // An out-of-grammar scale (App K B.52 caps it at 16.0).
+    let huge = CString::new(r#"{"scale":"99.0"}"#).unwrap();
+    let mut out_scale = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_render_png(handle, 0, huge.as_ptr(), &mut out_scale) },
+        XN_E_INVALID_ARG
+    );
+    assert!(out_scale.ptr.is_null());
+
+    // An invented handle: reported, never dereferenced.
+    let mut out_handle = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_render_png(0xFFFF_FFFF_0000_0001, 0, opts.as_ptr(), &mut out_handle) },
+        XN_E_INVALID_HANDLE
+    );
+    assert!(out_handle.ptr.is_null());
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+/// `xn_verify` end to end: a real SPEC-06 report comes back through the
+/// boundary, describing *this* deck.
+///
+/// The `slide_count` assertion is what ties the report to the document
+/// behind the handle rather than to any deck: the same call on a
+/// one-slide fixture must say `1`. API-REQ-16 is asserted directly too —
+/// content problems are diagnostics, never errors — by requiring `XN_OK`
+/// and a `diagnostics` array rather than treating an empty one as the only
+/// acceptable outcome.
+#[test]
+fn c_abi_verify_returns_a_real_report_describing_the_deck_behind_the_handle() {
+    let (_a_bytes, three) = open_fixture("three-slides.pptx");
+    let (_b_bytes, one) = open_fixture("ascii-text.pptx");
+    let opts = CString::new("{}").unwrap();
+
+    let mut out = poisoned_out_buf();
+    assert_eq!(unsafe { xn_verify(three, opts.as_ptr(), &mut out) }, XN_OK);
+    let report = read_buf(&out);
+    unsafe { xn_free_buf(out) };
+    assert!(
+        report.contains(r#""document":{"slide_count":3,"#),
+        "the report must describe the three-slide deck: {report}"
+    );
+    assert!(report.contains(r#""diagnostics":"#), "{report}");
+
+    let mut out_one = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_verify(one, opts.as_ptr(), &mut out_one) },
+        XN_OK
+    );
+    let report_one = read_buf(&out_one);
+    unsafe { xn_free_buf(out_one) };
+    assert!(
+        report_one.contains(r#""document":{"slide_count":1,"#),
+        "the same symbol on a different handle must describe that handle's \
+         own deck: {report_one}"
+    );
+
+    assert_eq!(xn_close(three), XN_OK);
+    assert_eq!(xn_close(one), XN_OK);
+}
+
+/// `xn_verify`'s boundary checks. The options-envelope case is the
+/// interesting one: App L C.6.4's `VerifyOptions` fields are all ignored
+/// by the engine today (see `Engine::verify`'s own doc comment), but the
+/// envelope's *shape* is still validated pre-dispatch — so a caller who
+/// passes something that is not an options object at all learns it
+/// immediately instead of having it silently swallowed.
+///
+/// **Proven load-bearing by sabotage-then-revert**, and deliberately by a
+/// *different* mutation than the two zeroing deletions above: moving
+/// `xn_verify`'s `out_json.write(buf::empty())` to *after* the
+/// `opts_json` null check — a reordering that still zeroes on every other
+/// path, so only App L C.3's precondition order is broken — fails this
+/// test on "the null-opts path still zeroes out_json before returning".
+/// Reverted; green again.
+#[test]
+fn c_abi_verify_rejects_bad_arguments_and_leaves_a_zeroed_out_buffer() {
+    let (_bytes, handle) = open_fixture("three-slides.pptx");
+    let opts = CString::new("{}").unwrap();
+
+    // Null out-parameter: cannot be zeroed, so it is checked first.
+    assert_eq!(
+        unsafe { xn_verify(handle, opts.as_ptr(), core::ptr::null_mut()) },
+        XN_E_INVALID_ARG
+    );
+
+    // Null options string. The zeroing must already have happened by the
+    // time this check fires -- App L C.3 fixes the precondition order, and
+    // this assertion is what pins it.
+    let mut out = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_verify(handle, core::ptr::null(), &mut out) },
+        XN_E_INVALID_ARG
+    );
+    assert!(
+        out.ptr.is_null(),
+        "the null-opts path still zeroes out_json before returning"
+    );
+    assert_eq!(out.len, 0);
+    assert_eq!(out.cap, 0);
+    unsafe { xn_free_buf(out) }; // the unconditional-cleanup idiom, a no-op
+
+    // A well-formed C string that is not a JSON options object.
+    let not_an_object = CString::new("[1,2,3]").unwrap();
+    let mut out_shape = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_verify(handle, not_an_object.as_ptr(), &mut out_shape) },
+        XN_E_INVALID_ARG
+    );
+    assert!(out_shape.ptr.is_null());
+
+    // An invented handle: reported, never dereferenced.
+    let mut out_handle = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_verify(0xFFFF_FFFF_0000_0001, opts.as_ptr(), &mut out_handle) },
+        XN_E_INVALID_HANDLE
+    );
+    assert!(out_handle.ptr.is_null());
+
+    assert_eq!(xn_close(handle), XN_OK);
 }
