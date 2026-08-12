@@ -1,4 +1,4 @@
-//! App L C.7 conformance: the seven implemented `extern "C"` symbols
+//! App L C.7 conformance: the eleven implemented `extern "C"` symbols
 //! driven the way a C caller drives them, on real `.pptx` files from
 //! `corpus/00_smoke/`.
 //!
@@ -26,7 +26,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use xenon_ffi::abi::{
-    xn_close, xn_model_view, xn_open, xn_render_png, xn_slide_count, xn_verify, XnBlob, XnBuf,
+    xn_apply_transaction, xn_close, xn_compile_timeline, xn_last_changeset, xn_model_view, xn_open,
+    xn_render_png, xn_serialize, xn_slide_count, xn_verify, XnBlob, XnBuf,
 };
 use xenon_ffi::buf::xn_free_buf;
 use xenon_ffi::registry::XnHandle;
@@ -39,6 +40,7 @@ const XN_OK: i32 = 0;
 const XN_E_INVALID_ARG: i32 = 1;
 const XN_E_NOT_OPC: i32 = 2;
 const XN_E_RANGE: i32 = 6;
+const XN_E_MUTATION_REJECTED: i32 = 8;
 const XN_E_QUERY: i32 = 11;
 const XN_E_INVALID_HANDLE: i32 = 14;
 
@@ -797,6 +799,449 @@ fn c_abi_verify_rejects_bad_arguments_and_leaves_a_zeroed_out_buffer() {
         XN_E_INVALID_HANDLE
     );
     assert!(out_handle.ptr.is_null());
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+// ---------------------------------------------------------------------------
+// xn_compile_timeline
+// ---------------------------------------------------------------------------
+
+/// `corpus/00_smoke/anim-timing.pptx` slide `slide1.xml`'s two animated
+/// shapes (`p:cNvPr id="2"`/`id="3"`), the same fixture/ids
+/// `crates/xenon-core/tests/compile_timeline_e2e.rs` addresses directly via
+/// `ObjectId::derive_shape("/ppt/slides/slide1.xml", 2/3).to_hex()`.
+///
+/// Pasted as literals rather than recomputed: this test crate cannot import
+/// `xenon_model::object_id::ObjectId` without adding a
+/// `xenon-ffi` -> `xenon-model` edge, which
+/// `crates/xenon-core/tests/layer_check.rs`'s ARCH-REQ-1 check forbids
+/// (`xenon-ffi` may depend on `xenon-core` only, including in
+/// dev-dependencies). `ObjectId::derive_shape` is a pure function of
+/// `(part_name, cnvpr_id)` — `sha256(part_name + "#cNvPr:" + id)`, per
+/// `Engine::resolve_shape_target`'s own doc comment — so these are facts
+/// about the checked-in fixture's XML, not values this test invents.
+const ANIM_SHAPE2_HEX: &str = "5329802510274a490de252469825e827";
+const ANIM_SHAPE3_HEX: &str = "d76fd4bea74786d36916e50d876cfaf3";
+
+/// `xn_compile_timeline` end to end: the exact Timeline IR JSON bytes for a
+/// real `<p:timing>` block, through the C ABI's out-buffer hand-off rather
+/// than through `Engine::compile_timeline` directly (`compile_timeline_e2e.rs`,
+/// one crate down, already pins the identical golden against the Rust
+/// surface for this same fixture/slide — this test proves the SAME bytes
+/// survive `xn_compile_timeline`'s own buffer allocation/hand-off/free
+/// cycle, which that test cannot exercise at all). An exact string
+/// equality, not `contains`, so a truncated or reordered buffer fails here
+/// rather than downstream.
+///
+/// The second assertion (slide 0, no `p:timing`) is what proves
+/// `E_RANGE`'s absence here is not laziness: two different slides on the
+/// SAME handle both return `XN_OK`, one with real nodes and one with none.
+#[test]
+fn c_abi_compile_timeline_returns_the_exact_ir_json_for_a_real_animated_slide() {
+    let (_bytes, handle) = open_fixture("anim-timing.pptx");
+
+    let expected = format!(
+        concat!(
+            r#"{{"ir_version":"0.1","slide":1,"span_end_ms":2500,"nodes":["#,
+            r#"{{"id":"n1","kind":"par","start_ms":0,"ctn_id":1,"node_type":"tmRoot","duration_ms":"indefinite","children":["n2"]}},"#,
+            r#"{{"id":"n2","kind":"seq","start_ms":0,"ctn_id":2,"node_type":"mainSeq","duration_ms":"indefinite","#,
+            r#""nav_triggers":[{{"relation":"nav-prev"}},{{"relation":"nav-next"}}],"children":["n3","n8"]}},"#,
+            r#"{{"id":"n3","kind":"par","start_ms":0,"ctn_id":3,"fill":"hold","trigger":{{"edge":"on_click"}},"children":["n4"]}},"#,
+            r#"{{"id":"n4","kind":"par","start_ms":0,"ctn_id":4,"fill":"hold","trigger":{{"relation":"after-previous","delay_ms":0}},"children":["n5"]}},"#,
+            r#"{{"id":"n5","kind":"par","start_ms":0,"ctn_id":5,"fill":"hold","node_type":"clickEffect","#,
+            r#""trigger":{{"relation":"after-previous","delay_ms":0}},"children":["n6","n7"]}},"#,
+            r#"{{"id":"n6","kind":"effect","element":"set","start_ms":0,"ctn_id":6,"fill":"hold","duration_ms":1,"target":{{"object_id":"{shape2}"}}}},"#,
+            r#"{{"id":"n7","kind":"effect","element":"animEffect","start_ms":0,"ctn_id":7,"duration_ms":500,"target":{{"object_id":"{shape2}"}}}},"#,
+            r#"{{"id":"n8","kind":"par","start_ms":500,"ctn_id":8,"fill":"hold","trigger":{{"relation":"after-previous","delay_ms":500}},"children":["n9"]}},"#,
+            r#"{{"id":"n9","kind":"par","start_ms":500,"ctn_id":9,"fill":"hold","node_type":"afterEffect","#,
+            r#""trigger":{{"relation":"after-previous","delay_ms":0}},"children":["n10","n11","n12"]}},"#,
+            r#"{{"id":"n10","kind":"effect","element":"animEffect","start_ms":500,"ctn_id":10,"duration_ms":2000,"target":{{"object_id":"{shape3}"}}}},"#,
+            r#"{{"id":"n11","kind":"opaque","approx":"unmapped_element","reason":"unsupported-effect:p:animClr","#,
+            r#""start_ms":500,"source":{{"part":"/ppt/slides/slide1.xml"}}}},"#,
+            r#"{{"id":"n12","kind":"effect","element":"set","start_ms":500,"ctn_id":12,"fill":"hold","duration_ms":1,"#,
+            r#""repeat":{{"count_x1000":2000}},"target":null}}"#,
+            r#"],"diagnostics":["#,
+            r#"{{"class":"unsupported-feature","detail":"unmapped timing element p:animClr"}},"#,
+            r#"{{"class":"broken-reference","detail":"p:spTgt@spid=99 does not resolve to a shape on this slide"}}"#,
+            r#"]}}"#
+        ),
+        shape2 = ANIM_SHAPE2_HEX,
+        shape3 = ANIM_SHAPE3_HEX,
+    );
+
+    let mut out = poisoned_out_buf();
+    assert_eq!(unsafe { xn_compile_timeline(handle, 1, &mut out) }, XN_OK);
+    assert_eq!(read_buf(&out), expected);
+    unsafe { xn_free_buf(out) };
+
+    // Presentation-order slide 0 (`slides/slide2.xml`) authors no
+    // `p:timing` at all -- still versioned, still XN_OK, empty `nodes`.
+    let mut out0 = poisoned_out_buf();
+    assert_eq!(unsafe { xn_compile_timeline(handle, 0, &mut out0) }, XN_OK);
+    assert_eq!(
+        read_buf(&out0),
+        r#"{"ir_version":"0.1","slide":0,"span_end_ms":null,"nodes":[],"diagnostics":[]}"#
+    );
+    unsafe { xn_free_buf(out0) };
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+/// `xn_compile_timeline`'s own boundary checks: a null out-parameter is
+/// `E_INVALID_ARG`, an out-of-range slide is `E_RANGE` (compilation itself
+/// never fails, per App L C.6.5 -- broken targets are diagnostics INSIDE a
+/// successful response, not a failed call), and an invented handle is
+/// `E_INVALID_HANDLE`, never dereferenced. Every rejection here leaves
+/// `*out_json` zeroed.
+///
+/// **Proven load-bearing by sabotage-then-revert** (deleting
+/// `xn_compile_timeline`'s `out_json.write(buf::empty())`): this test then
+/// fails on "an out-of-range slide must still zero out_json" — the
+/// poisoned buffer's bogus pointer survives the `E_RANGE` path instead of
+/// being cleared. Reverted; green again.
+#[test]
+fn c_abi_compile_timeline_rejects_bad_arguments_and_leaves_a_zeroed_out_buffer() {
+    let (_bytes, handle) = open_fixture("anim-timing.pptx");
+
+    // Null out-parameter.
+    assert_eq!(
+        unsafe { xn_compile_timeline(handle, 0, core::ptr::null_mut()) },
+        XN_E_INVALID_ARG
+    );
+
+    // Out-of-range slide index: this fixture is a two-slide deck (0..=1).
+    let mut out_range = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_compile_timeline(handle, 2, &mut out_range) },
+        XN_E_RANGE
+    );
+    assert!(
+        out_range.ptr.is_null(),
+        "an out-of-range slide must still zero out_json"
+    );
+    assert_eq!(out_range.len, 0);
+    assert_eq!(out_range.cap, 0);
+    unsafe { xn_free_buf(out_range) }; // the unconditional-cleanup idiom, a no-op
+
+    // Invented handle: reported, never dereferenced.
+    let mut out_handle = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_compile_timeline(0xFFFF_FFFF_0000_0001, 0, &mut out_handle) },
+        XN_E_INVALID_HANDLE
+    );
+    assert!(out_handle.ptr.is_null());
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+// ---------------------------------------------------------------------------
+// xn_apply_transaction / xn_last_changeset
+// ---------------------------------------------------------------------------
+
+/// `one-title.pptx` slide 1's real title shape (`p:cNvPr id="2"`), the same
+/// fixture/shape `xenon-core`'s own `apply_transaction` test suite
+/// addresses via `ObjectId::derive_shape("/ppt/slides/slide1.xml", 2)`.
+/// Pasted as a literal for the identical ARCH-REQ-1 layering reason
+/// [`ANIM_SHAPE2_HEX`] is above — and, not coincidentally, the SAME value:
+/// `derive_shape` only hashes `(part_name, cnvpr_id)`, and both fixtures'
+/// slide 1 title shapes share that exact pair.
+const ONE_TITLE_SHAPE_HEX: &str = "5329802510274a490de252469825e827";
+const ONE_TITLE_SLIDE1_PART: &str = "/ppt/slides/slide1.xml";
+
+/// `xn_apply_transaction` end to end on a real fixture, tied together with
+/// TWO other new symbols on the SAME handle rather than checked in
+/// isolation: a `set_run_text` op through the C ABI mutates the document,
+/// the result JSON matches App L C.6.6's shape exactly, the mutation is
+/// recorded in [`xn_last_changeset`]'s log (the exact touch
+/// `xenon_model::edit::run_text_node_path` records), and the mutation
+/// survives into [`xn_serialize`]'s output (bytes differ from the
+/// original file). A dispatch that silently no-op'd would still return
+/// `XN_OK` here but would fail every one of the three checks that follow
+/// it.
+#[test]
+fn c_abi_apply_transaction_set_run_text_mutates_and_is_visible_through_changeset_and_serialize() {
+    let (original_bytes, handle) = open_fixture("one-title.pptx");
+
+    let txn = CString::new(format!(
+        r#"{{"ops":[{{"set_run_text":{{"target":"{ONE_TITLE_SHAPE_HEX}:p0:r0","text":"Xenon Rocks"}}}}]}}"#
+    ))
+    .unwrap();
+    let mut out = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_apply_transaction(handle, txn.as_ptr(), &mut out) },
+        XN_OK
+    );
+    assert_eq!(
+        read_buf(&out),
+        format!(
+            r#"{{"result_version":"0.1","applied":[{{"op":"set_run_text","target":"{ONE_TITLE_SHAPE_HEX}:p0:r0"}}],"dirty_parts":["{ONE_TITLE_SLIDE1_PART}"]}}"#
+        )
+    );
+    unsafe { xn_free_buf(out) };
+
+    // Visible through xn_last_changeset: exactly the one touch this op
+    // records.
+    let mut cs = poisoned_out_buf();
+    assert_eq!(unsafe { xn_last_changeset(handle, &mut cs) }, XN_OK);
+    assert_eq!(
+        read_buf(&cs),
+        format!(
+            r#"{{"changeset_version":"0.1","touches":[{{"part":"{ONE_TITLE_SLIDE1_PART}","node_path":"shape({ONE_TITLE_SHAPE_HEX})/txBody/p[0]/r[0]/t"}}],"structure":[],"record_count":1}}"#
+        )
+    );
+    unsafe { xn_free_buf(cs) };
+
+    // Visible through xn_serialize: the re-emitted bytes are no longer the
+    // original file's bytes (the mutation primitive already re-saved the
+    // whole package -- Engine::serialize's own doc comment explains why
+    // this is real edited output despite serialize itself merging nothing).
+    let mut pptx = poisoned_out_buf();
+    let mut loss = poisoned_out_buf();
+    assert_eq!(unsafe { xn_serialize(handle, &mut pptx, &mut loss) }, XN_OK);
+    assert_ne!(
+        read_buf_bytes(&pptx),
+        original_bytes,
+        "the serialized bytes must reflect the applied mutation"
+    );
+    unsafe {
+        xn_free_buf(pptx);
+        xn_free_buf(loss);
+    }
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+/// `xn_apply_transaction`'s boundary checks: a JSON shape problem is
+/// `E_INVALID_ARG` (grammar checked before any op runs, DM-REQ-17), a
+/// well-formed target that resolves to no shape on this deck is
+/// `E_MUTATION_REJECTED`, null arguments are `E_INVALID_ARG`, and an
+/// invented handle is `E_INVALID_HANDLE`. Every rejection leaves
+/// `*out_result_json` zeroed, and the rejected transaction leaves
+/// `xn_last_changeset` untouched (DM-REQ-18 atomicity, checked through the
+/// OTHER symbol rather than assumed).
+///
+/// **Proven load-bearing by sabotage-then-revert** (deleting
+/// `xn_apply_transaction`'s `out_result_json.write(buf::empty())`): this
+/// test then fails on "the null-txn_json path still zeroes
+/// out_result_json before returning", the first of its zeroing assertions
+/// to run. Reverted; green again.
+#[test]
+fn c_abi_apply_transaction_rejects_bad_arguments_and_leaves_a_zeroed_out_buffer() {
+    let (_bytes, handle) = open_fixture("one-title.pptx");
+    let empty_ops = CString::new(r#"{"ops":[]}"#).unwrap();
+
+    // Null out-parameter: cannot be zeroed, so it is checked first.
+    assert_eq!(
+        unsafe { xn_apply_transaction(handle, empty_ops.as_ptr(), core::ptr::null_mut()) },
+        XN_E_INVALID_ARG
+    );
+
+    // Null txn_json.
+    let mut out = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_apply_transaction(handle, core::ptr::null(), &mut out) },
+        XN_E_INVALID_ARG
+    );
+    assert!(
+        out.ptr.is_null(),
+        "the null-txn_json path still zeroes out_result_json before returning"
+    );
+
+    // A well-formed JSON value that is not the `{"ops":[...]}` envelope.
+    let not_an_object = CString::new("[1,2,3]").unwrap();
+    let mut out_shape = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_apply_transaction(handle, not_an_object.as_ptr(), &mut out_shape) },
+        XN_E_INVALID_ARG,
+        "a JSON-shape rejection must still zero out_result_json"
+    );
+    assert!(out_shape.ptr.is_null());
+    assert_eq!(out_shape.len, 0);
+    assert_eq!(out_shape.cap, 0);
+    unsafe { xn_free_buf(out_shape) }; // the unconditional-cleanup idiom, a no-op
+
+    // A well-formed composite target that resolves to no shape on this deck.
+    let no_such_shape = CString::new(
+        r#"{"ops":[{"set_run_text":{"target":"00000000000000000000000000000000:p0:r0","text":"x"}}]}"#,
+    )
+    .unwrap();
+    let mut out_reject = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_apply_transaction(handle, no_such_shape.as_ptr(), &mut out_reject) },
+        XN_E_MUTATION_REJECTED
+    );
+    assert!(out_reject.ptr.is_null());
+
+    // An invented handle: reported, never dereferenced.
+    let mut out_handle = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_apply_transaction(0xFFFF_FFFF_0000_0001, empty_ops.as_ptr(), &mut out_handle) },
+        XN_E_INVALID_HANDLE
+    );
+    assert!(out_handle.ptr.is_null());
+
+    // The rejected transaction above applied nothing: last_changeset is
+    // still empty (DM-REQ-18), checked through that OTHER symbol rather
+    // than assumed.
+    let mut cs = poisoned_out_buf();
+    assert_eq!(unsafe { xn_last_changeset(handle, &mut cs) }, XN_OK);
+    assert_eq!(
+        read_buf(&cs),
+        r#"{"changeset_version":"0.1","touches":[],"structure":[],"record_count":0}"#
+    );
+    unsafe { xn_free_buf(cs) };
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+/// `xn_last_changeset`'s own boundary checks: null `out_json` is
+/// `E_INVALID_ARG`, an invented handle is `E_INVALID_HANDLE`, and both
+/// leave `*out_json` zeroed -- the only two failure modes this symbol has,
+/// since `Engine::last_changeset_json` is infallible (its own doc comment
+/// states as much).
+///
+/// **Proven load-bearing by sabotage-then-revert** (deleting
+/// `xn_last_changeset`'s `out_json.write(buf::empty())`): this test then
+/// fails on "an invented handle must still zero out_json" — the poisoned
+/// buffer's bogus pointer survives the `E_INVALID_HANDLE` path instead of
+/// being cleared, the same shape
+/// `c_abi_slide_count_rejects_null_and_invented_handles_and_zeroes_its_out_param`'s
+/// own sabotage note documents for its scalar out-parameter. Reverted;
+/// green again.
+#[test]
+fn c_abi_last_changeset_rejects_null_and_invented_handles_and_zeroes_its_out_buffer() {
+    let (_bytes, handle) = open_fixture("minimal.pptx");
+
+    // Null out-parameter.
+    assert_eq!(
+        unsafe { xn_last_changeset(handle, core::ptr::null_mut()) },
+        XN_E_INVALID_ARG
+    );
+
+    // Invented handle: reported, never dereferenced, buffer still zeroed.
+    let mut out = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_last_changeset(0xFFFF_FFFF_0000_0001, &mut out) },
+        XN_E_INVALID_HANDLE
+    );
+    assert!(
+        out.ptr.is_null(),
+        "an invented handle must still zero out_json"
+    );
+    assert_eq!(out.len, 0);
+    assert_eq!(out.cap, 0);
+    unsafe { xn_free_buf(out) }; // the unconditional-cleanup idiom, a no-op
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+// ---------------------------------------------------------------------------
+// xn_serialize
+// ---------------------------------------------------------------------------
+
+/// `xn_serialize` on a freshly opened, unmutated handle: the pptx bytes
+/// are byte-identical to the original file (`Engine::serialize`'s own doc
+/// comment: "reproduces the original file byte for byte" on the
+/// `corpus/00_smoke` fixtures), the loss-summary JSON is the fixed
+/// "detector never ran" payload verbatim, and a second call on the same
+/// handle reproduces the identical bytes again (SPEC-03: "repeated
+/// serialization of an unchanged engine is byte-identical").
+#[test]
+fn c_abi_serialize_on_an_unedited_handle_round_trips_the_original_bytes_exactly() {
+    let (original_bytes, handle) = open_fixture("three-slides.pptx");
+
+    let mut out_pptx = poisoned_out_buf();
+    let mut out_loss = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_serialize(handle, &mut out_pptx, &mut out_loss) },
+        XN_OK
+    );
+    assert_eq!(
+        read_buf_bytes(&out_pptx),
+        original_bytes,
+        "an unedited serialize must reproduce the original file byte for byte"
+    );
+    assert_eq!(
+        read_buf(&out_loss),
+        r#"{"explained":[],"unexplained":[],"detector":"not-run","mode":"unedited-verbatim"}"#
+    );
+    unsafe {
+        xn_free_buf(out_pptx);
+        xn_free_buf(out_loss);
+    }
+
+    // A second call on the same handle: byte-identical again, through the
+    // C ABI's own two-buffer hand-off rather than assumed from the
+    // `xenon-core` unit test that already pins this at the Rust level.
+    let mut out_pptx2 = poisoned_out_buf();
+    let mut out_loss2 = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_serialize(handle, &mut out_pptx2, &mut out_loss2) },
+        XN_OK
+    );
+    assert_eq!(read_buf_bytes(&out_pptx2), original_bytes);
+    unsafe {
+        xn_free_buf(out_pptx2);
+        xn_free_buf(out_loss2);
+    }
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+/// `xn_serialize`'s boundary checks, doubled for its two out-parameters: a
+/// null in EITHER position is `E_INVALID_ARG`, and an invented handle is
+/// `E_INVALID_HANDLE` — and both `*out_pptx`/`*out_loss_json` are left
+/// zeroed on every rejection, INDEPENDENTLY of each other.
+///
+/// **Proven load-bearing by sabotage-then-revert** (deleting
+/// `xn_serialize`'s `out_loss_json.write(buf::empty())` — the SECOND of
+/// its two zeroing writes, deliberately, to prove each buffer is zeroed on
+/// its own rather than one zeroing call happening to cover both): this
+/// test then fails on "an invented handle must still zero out_loss_json",
+/// with the poisoned buffer's bogus pointer surviving in `out_loss_json`
+/// while `out_pptx` is correctly zeroed. Reverted; green again.
+#[test]
+fn c_abi_serialize_rejects_bad_arguments_and_leaves_both_out_buffers_zeroed() {
+    let (_bytes, handle) = open_fixture("minimal.pptx");
+
+    // Null out_pptx: cannot be zeroed, so both null checks run first.
+    let mut some_loss = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_serialize(handle, core::ptr::null_mut(), &mut some_loss) },
+        XN_E_INVALID_ARG
+    );
+
+    // Null out_loss_json.
+    let mut some_pptx = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_serialize(handle, &mut some_pptx, core::ptr::null_mut()) },
+        XN_E_INVALID_ARG
+    );
+
+    // Invented handle: both buffers must independently come back zeroed.
+    let mut out_pptx = poisoned_out_buf();
+    let mut out_loss = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_serialize(0xFFFF_FFFF_0000_0001, &mut out_pptx, &mut out_loss) },
+        XN_E_INVALID_HANDLE
+    );
+    assert!(
+        out_pptx.ptr.is_null(),
+        "an invented handle must still zero out_pptx"
+    );
+    assert!(
+        out_loss.ptr.is_null(),
+        "an invented handle must still zero out_loss_json"
+    );
+    assert_eq!(out_pptx.len, 0);
+    assert_eq!(out_pptx.cap, 0);
+    assert_eq!(out_loss.len, 0);
+    assert_eq!(out_loss.cap, 0);
+    unsafe {
+        xn_free_buf(out_pptx);
+        xn_free_buf(out_loss);
+    } // the unconditional-cleanup idiom, on both, a no-op
 
     assert_eq!(xn_close(handle), XN_OK);
 }

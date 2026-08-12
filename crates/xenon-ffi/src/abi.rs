@@ -1,31 +1,45 @@
-//! The `extern "C"` surface itself: App L C.7's POD structs and seven of
+//! The `extern "C"` surface itself: App L C.7's POD structs and eleven of
 //! its fourteen callable symbols.
 //!
-//! **Which seven, and why these.** App L C.7 freezes fourteen symbols for
+//! **Which eleven, and why these.** App L C.7 freezes fourteen symbols for
 //! 0.1. This module implements [`xn_open`], [`xn_close`],
 //! [`xn_model_view`], [`xn_slide_count`], [`xn_render_png`], [`xn_verify`],
-//! and (in [`crate::buf`]) `xn_free_buf`. The first four were a spine
-//! rather than a sample: between them they exercise every mechanism the
-//! rest need and none of them can be written without — the App L C.3 slot
-//! registry and its generation-checked handle validation
-//! ([`crate::registry`]), the `XnBuf` allocate/hand-off/free ownership
-//! cycle most of the fourteen share ([`crate::buf`]), the precondition
-//! order C.3 fixes ("pointer null checks, handle validation, UTF-8
-//! validation of `const char*` arguments ..., zeroing of out-buffers,
-//! *then* `catch_unwind`"), and ARCH-REQ-12 panic containment
-//! ([`crate::guard::call_guarded`]). The three added this run are the
-//! payoff of that ordering: each is one `xenon_core::engine::Engine` call
-//! behind the same machinery, and the only genuinely new shape among them
-//! is [`xn_slide_count`]'s scalar out-parameter (`uint32_t*`, not an
-//! `XnBuf*`), which needs the same zero-before-work discipline for the
-//! same reason and gets it.
+//! [`xn_compile_timeline`], [`xn_apply_transaction`], [`xn_last_changeset`],
+//! [`xn_serialize`], and (in [`crate::buf`]) `xn_free_buf`.
 //!
-//! **Which seven are NOT here** (an honest inventory, not an omission),
+//! The first four ([`xn_open`], [`xn_close`], [`xn_model_view`],
+//! [`xn_slide_count`]) were a spine rather than a sample: between them they
+//! exercise every mechanism the rest need and none of them can be written
+//! without — the App L C.3 slot registry and its generation-checked handle
+//! validation ([`crate::registry`]), the `XnBuf` allocate/hand-off/free
+//! ownership cycle most of the fourteen share ([`crate::buf`]), the
+//! precondition order C.3 fixes ("pointer null checks, handle validation,
+//! UTF-8 validation of `const char*` arguments ..., zeroing of out-buffers,
+//! *then* `catch_unwind`"), and ARCH-REQ-12 panic containment
+//! ([`crate::guard::call_guarded`]). [`xn_render_png`] and [`xn_verify`]
+//! followed as one `xenon_core::engine::Engine` call each behind that same
+//! machinery, [`xn_slide_count`]'s scalar out-parameter (`uint32_t*`, not
+//! an `XnBuf*`) being the one genuinely new shape among those first seven.
+//!
+//! **This run's four** — [`xn_compile_timeline`], [`xn_apply_transaction`],
+//! [`xn_last_changeset`], [`xn_serialize`] — are again one `Engine` call
+//! each behind the identical machinery, plus two new shapes of their own:
+//! [`xn_serialize`]'s two-`XnBuf*` out-parameter pair (App L C.6.7:
+//! "Outputs. (pptx bytes, loss-summary JSON) --- both or neither"),
+//! handled by [`engine_two_outputs`] rather than a third copy of
+//! [`engine_bytes`]'s choreography; and [`xn_last_changeset`]'s JSON body,
+//! which is deliberately *not* `xenon_core::engine::Engine::last_changeset`
+//! (that method returns `&ChangeSet`, a typed Rust value with no C
+//! representation) but the new `Engine::last_changeset_json` projection —
+//! see that method's own doc comment, and [`xn_last_changeset`]'s, for the
+//! honest accounting of which fields of App. E's full `changeset` envelope
+//! this can and cannot populate.
+//!
+//! **Which three are NOT here** (an honest inventory, not an omission),
 //! naming C.7's own header listing: `xn_cancel`, `xn_capabilities`,
-//! `xn_compile_timeline`, `xn_apply_transaction`, `xn_last_changeset`,
-//! `xn_serialize`, `xn_take_last_error`, plus the `xn_version` accessor
-//! C.7 counts separately. Two of those absences are worth naming a
-//! consequence for rather than just listing:
+//! `xn_take_last_error`, plus the `xn_version` accessor C.7 counts
+//! separately. Two of those absences are worth naming a consequence for
+//! rather than just listing:
 //!
 //! * `xn_take_last_error`. Every function below returns a catalog
 //!   `int32_t` that says *which* error class occurred, but the rich
@@ -35,14 +49,19 @@
 //!   boundary because there is no thread-local error channel to park it in
 //!   yet. A C caller today learns `E_RANGE`, not the `details.slide_count`
 //!   that `xenon_core::engine::Engine::render_png` genuinely put in the
-//!   record it built.
+//!   record it built. [`xn_apply_transaction`]'s own doc comment names the
+//!   sharpest instance of this gap added this run: `E_MUTATION_REJECTED`'s
+//!   per-op reasons (App L C.6.6: "the same shape returns *in the error
+//!   record's details*") are real and built one crate down, but
+//!   unreachable from this boundary until `xn_take_last_error` exists.
 //! * `xn_cancel`. App L C.6.3 and C.6.4 both list `E_CANCELLED` among
-//!   `render_png`'s and `verify`'s error codes. Neither [`xn_render_png`]
-//!   nor [`xn_verify`] can ever return it: there is no cancel epoch in
-//!   [`crate::registry`], and `xenon-core`'s own `Engine` has no poll
-//!   points (its module doc comment says so directly). Both calls run to
-//!   completion, so App L C.1's 50 ms poll bound is not met by this slice
-//!   for either of them.
+//!   `render_png`'s and `verify`'s error codes; C.6.7 lists it for
+//!   `serialize` too ("between parts"). None of [`xn_render_png`],
+//!   [`xn_verify`], or [`xn_serialize`] can ever return it: there is no
+//!   cancel epoch in [`crate::registry`], and `xenon-core`'s own `Engine`
+//!   has no poll points (its module doc comment says so directly). Every
+//!   one of those calls runs to completion, so App L C.1's 50 ms poll bound
+//!   is not met by this slice for any of them.
 //!
 //! **A discrepancy inside Appendix L itself, recorded rather than
 //! silently resolved.** L C.2's symbol listing (`appendix/appL-body.tex`
@@ -210,6 +229,46 @@ where
     // `produced` is not reachable today; degrade to a catalog code rather
     // than reporting success with an empty buffer, which a caller would
     // read as a legitimately empty response.
+    produced.ok_or_else(|| XnCode::Internal.as_i32())
+}
+
+/// [`engine_bytes`]'s two-output twin, for the one symbol whose `Engine`
+/// method answers with a *pair* rather than a single buffer:
+/// [`xn_serialize`], behind `xenon_core::engine::Engine::serialize`'s
+/// `Result<(Vec<u8>, String), XnError>`.
+///
+/// **Why a second function and not a generalized N-buffer one.** App L
+/// C.7 gives `serialize` no frozen result struct of its own; C.6.7's own
+/// wording — "Outputs. (pptx bytes, loss-summary JSON) --- both or
+/// neither" — is expressed in the header as two `XnBuf*` out-parameters
+/// ([`xn_serialize`]'s own signature), not a new POD type. `xn_serialize`
+/// is C.7's only two-buffer symbol, so a generic helper parameterized over
+/// buffer count would have exactly one caller either way; this is the
+/// second, narrower instance of [`engine_bytes`]'s pattern (slot
+/// acquisition, containment, release-before-allocation) rather than a
+/// speculative abstraction over a shape nothing else needs.
+///
+/// The second output is taken as `String` (matching `Engine::serialize`'s
+/// own return type — JSON text, like every other symbol's single output)
+/// and converted to bytes here, at the one call site, rather than pushing
+/// `.into_bytes()` out to [`xn_serialize`] itself.
+///
+/// Same ordering guarantee as [`engine_bytes`]: both `Vec<u8>`s are moved
+/// out of the closure, so the `XnBuf` allocations happen only after the
+/// slot has returned to `IDLE`.
+fn engine_two_outputs<F>(h: XnHandle, stage: &str, body: F) -> Result<(Vec<u8>, Vec<u8>), i32>
+where
+    F: FnOnce(&mut Engine) -> Result<(Vec<u8>, String), XnError>,
+{
+    let mut produced: Option<(Vec<u8>, Vec<u8>)> = None;
+    registry::with_engine(h, |engine| match call_guarded(stage, || body(engine)) {
+        Ok((primary, secondary_json)) => {
+            produced = Some((primary, secondary_json.into_bytes()));
+            Ok(())
+        }
+        Err(err) => Err(err.code()),
+    })?;
+    // Same unreachable-today degrade as `engine_bytes`.
     produced.ok_or_else(|| XnCode::Internal.as_i32())
 }
 
@@ -713,6 +772,324 @@ pub unsafe extern "C" fn xn_verify(
     };
     // SAFETY: same justification as the zeroing write above.
     unsafe { out_json.write(buf::alloc(report)) };
+    XN_OK
+}
+
+/// App L C.7:
+/// ```c
+/// int32_t xn_compile_timeline(XnHandle h, uint32_t slide, XnBuf* out_json);
+/// ```
+///
+/// App L C.6.5's animation surface: compiles `slide`'s `p:timing` block
+/// through `xenon_core::engine::Engine::compile_timeline` (which reaches
+/// the real `xenon-anim` compiler) and writes the Timeline IR JSON
+/// (`ir-0.1`; see that method's own doc comment for exactly which fraction
+/// of Appendix E §3's schema this emitter fills) into an engine-owned
+/// buffer at `*out_json`, which the caller must release with
+/// [`crate::buf::xn_free_buf`].
+///
+/// **`slide` is 0-based**, the same App L C.6/API-REQ-4/5 convention
+/// [`xn_render_png`] and [`xn_slide_count`] already use: true presentation
+/// order (`p:sldIdLst` resolved through the rel graph), the same list
+/// [`xn_slide_count`] reports the length of.
+///
+/// **Compilation itself never fails.** `Engine::compile_timeline`'s own
+/// `# Errors` note states the only reachable code from this boundary is
+/// `E_RANGE` (an out-of-range `slide`); an unresolvable animation target,
+/// an unmapped timing element, or a slide part that will not parse or lift
+/// all surface as diagnostics *inside* the returned IR document rather
+/// than as a failed call — App L C.6.5: "broken targets are diagnostics
+/// inside the IR envelope, not errors (AC-REQ-2)".
+///
+/// **Overwrite semantics** are [`xn_model_view`]'s, verbatim and for the
+/// same reasons: `*out_json` is zeroed before any work and filled only on
+/// success.
+///
+/// # Safety
+///
+/// The caller must uphold ALL of the following for the duration of the
+/// call:
+///
+/// * `out_json` is non-null, well-aligned, and points to writable storage
+///   for one [`XnBuf`] (24 bytes on a 64-bit target). Null is detected and
+///   reported as `E_INVALID_ARG`; misaligned or dangling is undefined
+///   behavior.
+/// * `h` needs no guarantees at all — see [`xn_close`] on why.
+///
+/// On success the caller takes ownership of `*out_json` and must release it
+/// exactly once with [`crate::buf::xn_free_buf`].
+#[allow(unsafe_code)] // App L C.3: this crate is the workspace's only `unsafe`; contract above.
+#[no_mangle]
+pub unsafe extern "C" fn xn_compile_timeline(h: XnHandle, slide: u32, out_json: *mut XnBuf) -> i32 {
+    if out_json.is_null() {
+        return XnCode::InvalidArg.as_i32();
+    }
+    // SAFETY: `out_json` is non-null by the check above and, by this
+    // function's contract, points to writable, aligned `XnBuf` storage.
+    unsafe { out_json.write(buf::empty()) };
+
+    let json = match engine_bytes(h, "compile_timeline", |engine| {
+        engine.compile_timeline(slide).map(String::into_bytes)
+    }) {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    // SAFETY: same justification as the zeroing write above.
+    unsafe { out_json.write(buf::alloc(json)) };
+    XN_OK
+}
+
+/// App L C.7:
+/// ```c
+/// int32_t xn_apply_transaction(XnHandle h, const char* txn_json,
+///                              XnBuf* out_result_json);
+/// ```
+///
+/// App L C.6.6's mutation entry point: parses and applies `txn_json`
+/// through `xenon_core::engine::Engine::apply_transaction` — the frozen
+/// v0.1 op set (`set_run_text`, `set_shape_transform`, `reset_all`,
+/// DM-REQ-17) — and writes the result JSON (App L C.6.6's own shape:
+/// `{result_version, applied:[{op,target?}], dirty_parts}`) into an
+/// engine-owned buffer at `*out_result_json`, which the caller must
+/// release with [`crate::buf::xn_free_buf`].
+///
+/// **Atomicity crosses this boundary unchanged.** `Engine::apply_transaction`
+/// snapshots the document and the API-REQ-17 log before running any op and
+/// restores both on any failure (DM-REQ-18, "no partial state is
+/// observable from any read accessor"); this symbol adds nothing to that
+/// guarantee and removes nothing from it — a rejected transaction through
+/// this C entry point leaves [`xn_last_changeset`] and [`xn_serialize`]
+/// exactly as they were before the call.
+///
+/// **`E_MUTATION_REJECTED` (catalog 8) does NOT carry its per-op detail
+/// through `*out_result_json`.** App L C.6.6: "on `E_MUTATION_REJECTED`
+/// the same shape returns *in the error record's details*" — and this
+/// module's own doc comment already names why that detail is unreachable
+/// from the C ABI today: there is no `xn_take_last_error` here to drain it
+/// through. `*out_result_json` is left zeroed on every failure path,
+/// including this one, exactly like every other `XnBuf`-returning symbol
+/// in this module; a caller learns *that* a transaction was rejected
+/// (`E_MUTATION_REJECTED`) and nothing else, until that symbol exists.
+///
+/// **Overwrite semantics** are [`xn_model_view`]'s, verbatim and for the
+/// same reasons: `*out_result_json` is zeroed before any work and filled
+/// only on success.
+///
+/// # Safety
+///
+/// The caller must uphold ALL of the following for the duration of the
+/// call:
+///
+/// * `out_result_json` is non-null, well-aligned, and points to writable
+///   storage for one [`XnBuf`] (24 bytes on a 64-bit target). Null is
+///   detected and reported as `E_INVALID_ARG`; misaligned or dangling is
+///   undefined behavior.
+/// * `txn_json` is either null (reported as `E_INVALID_ARG`) or a
+///   NUL-terminated UTF-8 string that stays valid for the call.
+/// * `h` needs no guarantees at all — see [`xn_close`] on why.
+///
+/// On success the caller takes ownership of `*out_result_json` and must
+/// release it exactly once with [`crate::buf::xn_free_buf`].
+#[allow(unsafe_code)] // App L C.3: this crate is the workspace's only `unsafe`; contract above.
+#[no_mangle]
+pub unsafe extern "C" fn xn_apply_transaction(
+    h: XnHandle,
+    txn_json: *const c_char,
+    out_result_json: *mut XnBuf,
+) -> i32 {
+    if out_result_json.is_null() {
+        return XnCode::InvalidArg.as_i32();
+    }
+    // SAFETY: `out_result_json` is non-null by the check above and, by this
+    // function's contract, points to writable, aligned `XnBuf` storage.
+    unsafe { out_result_json.write(buf::empty()) };
+
+    if txn_json.is_null() {
+        return XnCode::InvalidArg.as_i32();
+    }
+    // SAFETY: `txn_json` is non-null by the check above; the rest is this
+    // function's documented contract on the caller.
+    let txn = match unsafe { c_str_arg(txn_json) } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+
+    let result = match engine_bytes(h, "apply_transaction", |engine| {
+        engine.apply_transaction(txn).map(String::into_bytes)
+    }) {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    // SAFETY: same justification as the zeroing write above.
+    unsafe { out_result_json.write(buf::alloc(result)) };
+    XN_OK
+}
+
+/// App L C.7:
+/// ```c
+/// int32_t xn_last_changeset(XnHandle h, XnBuf* out_json);
+/// ```
+///
+/// App L C.6.6's read side of the mutation surface: writes the API-REQ-17
+/// session log — everything mutated since [`xn_open`], or since the last
+/// `reset_all` transaction dispatched through [`xn_apply_transaction`] —
+/// into an engine-owned buffer at `*out_json`, which the caller must
+/// release with [`crate::buf::xn_free_buf`]. Never mutates; an empty log
+/// (`touches:[]`, `structure:[]`) on a freshly opened handle is the
+/// documented "nothing recorded yet" case, not a failure.
+///
+/// **This is `xenon_core::engine::Engine::last_changeset_json`, not the
+/// typed `Engine::last_changeset`.** The typed accessor returns
+/// `&ChangeSet`, a Rust reference that cannot itself cross a C boundary —
+/// see that method's own doc comment for why, and `Engine::
+/// last_changeset_json`'s for the JSON body this symbol actually sends.
+///
+/// **What that JSON is, and, just as importantly, what it is NOT.** It is
+/// a direct projection of `ChangeSet`'s own two public logs (`touches[]`:
+/// `{part, node_path}`, `node_path` JSON `null` for a whole-part touch;
+/// `structure[]`: one object per structural record, a `"kind"` field
+/// naming which — `part_added`, `part_removed`, `part_renamed`,
+/// `rel_added`, `rel_removed`, `content_type_changed`) plus a
+/// `record_count`. It is **not** App. F/L's `-> String` listing's App. E
+/// `changeset` envelope (`{transactions, serialized, loss_summary}`): no
+/// `txn_id`/`seq` counter exists anywhere in this workspace to build a
+/// `transactions[]` entry from ([`xn_apply_transaction`]'s own doc comment
+/// names the identical gap on the write side), and `serialized`/
+/// `loss_summary` are only meaningful relative to an [`xn_serialize`] call
+/// this read has no correlation with — computing either here would mean a
+/// *read* symbol fabricating a fact about a *different* call it cannot see.
+/// `Engine::last_changeset_json`'s own doc comment (and `crate::engine`'s
+/// module-level one) carry the full, itemized accounting; this symbol
+/// changes none of it, only crosses it.
+///
+/// **Overwrite semantics** are [`xn_model_view`]'s, verbatim and for the
+/// same reasons: `*out_json` is zeroed before any work and filled only on
+/// success. Unlike every other `XnBuf`-returning symbol in this module,
+/// there is no argument-validation failure mode here at all beyond the
+/// boundary check below: `Engine::last_changeset_json` is infallible
+/// (`-> String`, not `-> Result<..>`), so the only codes this function can
+/// return are `E_INVALID_ARG` (null `out_json`), `E_INVALID_HANDLE` /
+/// `E_BUSY` from the registry, and `E_INTERNAL` for a panic
+/// [`call_guarded`] contains — the same reasoning [`xn_slide_count`]'s own
+/// doc comment gives for routing an infallible `Engine` method through
+/// containment anyway.
+///
+/// # Safety
+///
+/// The caller must uphold ALL of the following for the duration of the
+/// call:
+///
+/// * `out_json` is non-null, well-aligned, and points to writable storage
+///   for one [`XnBuf`] (24 bytes on a 64-bit target). Null is detected and
+///   reported as `E_INVALID_ARG`; misaligned or dangling is undefined
+///   behavior.
+/// * `h` needs no guarantees at all — see [`xn_close`] on why.
+///
+/// On success the caller takes ownership of `*out_json` and must release it
+/// exactly once with [`crate::buf::xn_free_buf`].
+#[allow(unsafe_code)] // App L C.3: this crate is the workspace's only `unsafe`; contract above.
+#[no_mangle]
+pub unsafe extern "C" fn xn_last_changeset(h: XnHandle, out_json: *mut XnBuf) -> i32 {
+    if out_json.is_null() {
+        return XnCode::InvalidArg.as_i32();
+    }
+    // SAFETY: `out_json` is non-null by the check above and, by this
+    // function's contract, points to writable, aligned `XnBuf` storage.
+    unsafe { out_json.write(buf::empty()) };
+
+    let json = match engine_bytes(h, "last_changeset", |engine| {
+        Ok(engine.last_changeset_json().into_bytes())
+    }) {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    // SAFETY: same justification as the zeroing write above.
+    unsafe { out_json.write(buf::alloc(json)) };
+    XN_OK
+}
+
+/// App L C.7:
+/// ```c
+/// int32_t xn_serialize(XnHandle h, XnBuf* out_pptx, XnBuf* out_loss_json);
+/// ```
+///
+/// App L C.6.7's serialize surface: re-emits the session's current document
+/// through `xenon_core::engine::Engine::serialize` and writes the two
+/// outputs C.6.7 names — "Outputs. (pptx bytes, loss-summary JSON) ---
+/// both or neither" — into two separate engine-owned buffers, `*out_pptx`
+/// and `*out_loss_json`, each of which the caller must release with
+/// [`crate::buf::xn_free_buf`] independently (two calls, not one).
+///
+/// **Only the zero-edit round trip today — stated here, not just one crate
+/// down.** See `Engine::serialize`'s own doc comment for the full,
+/// itemized scope line: no dirty-part *merge* rewriting (a mutated
+/// engine's `serialize` still returns real edited bytes through this
+/// symbol, but only because each mutation primitive behind
+/// [`xn_apply_transaction`] already re-saved the whole package — this call
+/// does not itself merge anything), and no loss detector — `*out_loss_json`
+/// is always the fixed
+/// `{"explained":[],"unexplained":[],"detector":"not-run",
+/// "mode":"unedited-verbatim"}` payload, which names its own non-execution
+/// so a caller cannot mistake it for a clean detector run. App L C.6.7's
+/// zero-silent-loss `E_SERIALIZE` gate is therefore reachable from this
+/// symbol only through the writer's own format ceilings, never through a
+/// detected loss, because nothing here ever detects one.
+///
+/// **Overwrite semantics, doubled.** Both `*out_pptx` and `*out_loss_json`
+/// are set to the all-zero buffer before any work happens and are written
+/// with real buffers only on the success path — [`xn_model_view`]'s own
+/// two reasons, applied to two out-parameters instead of one: a failed
+/// call never leaves either buffer holding a pointer from a previous
+/// successful call, and `xn_free_buf` on either out-parameter after a
+/// failure is a no-op by the header's own `{0}` rule. "Both or neither" is
+/// what makes this safe rather than merely convenient: `Engine::serialize`
+/// returns one `Result<(Vec<u8>, String), XnError>`, so there is no code
+/// path in which this function fills one buffer and leaves the other
+/// genuinely empty on success.
+///
+/// # Safety
+///
+/// The caller must uphold ALL of the following for the duration of the
+/// call:
+///
+/// * `out_pptx` and `out_loss_json` are each non-null, well-aligned, and
+///   point to writable storage for one [`XnBuf`] (24 bytes on a 64-bit
+///   target) — two DISTINCT storage locations; passing the same address
+///   for both is not a supported call shape, and this function cannot
+///   detect that aliasing. A null in either position is detected and
+///   reported as `E_INVALID_ARG`; misaligned or dangling is undefined
+///   behavior.
+/// * `h` needs no guarantees at all — see [`xn_close`] on why.
+///
+/// On success the caller takes ownership of both `*out_pptx` and
+/// `*out_loss_json` and must release each exactly once with
+/// [`crate::buf::xn_free_buf`].
+#[allow(unsafe_code)] // App L C.3: this crate is the workspace's only `unsafe`; contract above.
+#[no_mangle]
+pub unsafe extern "C" fn xn_serialize(
+    h: XnHandle,
+    out_pptx: *mut XnBuf,
+    out_loss_json: *mut XnBuf,
+) -> i32 {
+    if out_pptx.is_null() || out_loss_json.is_null() {
+        return XnCode::InvalidArg.as_i32();
+    }
+    // SAFETY: both are non-null by the check above and, by this function's
+    // contract, point to writable, aligned, DISTINCT `XnBuf` storage.
+    unsafe {
+        out_pptx.write(buf::empty());
+        out_loss_json.write(buf::empty());
+    }
+
+    let (pptx, loss_json) = match engine_two_outputs(h, "serialize", |engine| engine.serialize()) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+    // SAFETY: same justification as the zeroing writes above.
+    unsafe {
+        out_pptx.write(buf::alloc(pptx));
+        out_loss_json.write(buf::alloc(loss_json));
+    }
     XN_OK
 }
 
