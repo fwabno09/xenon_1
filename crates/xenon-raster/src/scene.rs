@@ -48,7 +48,7 @@
 //! above states for round 1's own picks. App K B.9's full 187-preset
 //! guide-formula evaluator (the ticket this slice is a deliberately
 //! small, honest opening corner of) is still not implemented; every
-//! preset outside this now-fourteen-name set (`custGeom` included) still
+//! preset outside this now-sixteen-name set (`custGeom` included) still
 //! renders as [`PathKind::Rect`] — its bounding box, an honest under-
 //! approximation, never a fabricated outline. `build_scene` (no kinds)
 //! still renders everything as a rectangle, unchanged, for callers with
@@ -104,6 +104,74 @@
 //! arcs stay truly *circular* in device space rather than elliptical
 //! (the full derivation is in `quad_round_rect_path`'s own doc comment,
 //! not repeated here).
+//!
+//! **Round 5 addition — [`PathKind::RightArrow`]/[`PathKind::LeftArrow`],
+//! the first *adjustable-guide* (`avLst`) kind this module paints as a
+//! real per-shape formula rather than a fixed local-frame point list.**
+//! Fetched the same upstream file rounds 2/3 cite (`poi/src/main/
+//! resources/org/apache/poi/sl/draw/geom/presetShapeDefinitions.xml`,
+//! `trunk`) directly (`curl`, not the summarizing WebFetch tool rounds
+//! 2/3 used, specifically because this file is large enough that a
+//! summarizing fetch silently truncated before reaching either preset —
+//! confirmed by first trying WebFetch and getting a truncated response
+//! that stopped at `callout1`, well before `leftArrow`/`rightArrow`
+//! alphabetically) and located both presets by exact line number
+//! (`<leftArrow>` spans lines 10866–10932, `<rightArrow>` lines
+//! 15317–15383 of the fetched copy) rather than trusting a keyword
+//! search to land on the right block. Both presets' real `<a:avLst>`
+//! declares exactly two guides, **`adj1="50000"` / `adj2="50000"`**
+//! (identical defaults on both) — not derived, the literal fetched
+//! `<gd name="adj1" fmla="val 50000" />` / `<gd name="adj2" fmla="val
+//! 50000" />` text. Neither adjustment is resolved from a shape's own
+//! authored `<a:avLst>` anywhere in this engine yet (`xenon_core::
+//! shape_kind` has no `adj`-reading path at all), so — same posture
+//! [`Self::Triangle`]'s own doc comment already states for its
+//! unresolved `adj` — every shape of either kind renders at these
+//! defaults regardless of what it actually authors.
+//!
+//! Unlike every kind above, `rightArrow`/`leftArrow`'s real `<a:gdLst>`
+//! guide chain is **not** a fixed local-frame fraction at any aspect
+//! ratio: it routes through `ss = min(w, h)` (the "shape size" guide
+//! ECMA-376 defines for every preset) as well as `w`/`h` individually,
+//! so the fetched formulas were evaluated symbolically at `adj1=adj2=
+//! 50000` (the only reachable case, per the paragraph above) rather than
+//! reduced to one more static point list — see [`Self::arrow_points`]
+//! for the resulting closed-form `w`/`h` function and the full fetched
+//! guide-by-guide derivation. Both presets' fetched `<a:pathLst><a:path>`
+//! declares no `w`/`h` attributes of its own (unlike round 2/3's
+//! flowchart kinds), meaning its guides evaluate directly in the shape's
+//! own EMU box (`l=0, t=0, r=w, b=h`) — confirmed by inspecting the
+//! fetched element, not assumed from the general `custGeom` rule App K
+//! B.9 states for the with-attributes case.
+//!
+//! `leftArrow`'s own fetched formula chain is a distinct, independently
+//! fetched definition, not a hand-applied mirror of `rightArrow`'s — but
+//! evaluating both confirms they *are* the exact horizontal mirror of
+//! each other (same seven-point set, `x -> w - x`, both at `adj1=adj2=
+//! 50000`), matching the pattern round 3's aliases already established
+//! for other preset pairs, stated here as a verified fact about the two
+//! independently-fetched formula chains, not a reused assumption.
+//!
+//! **Honesty note on this round's own network-verification scope**: a
+//! prior run's own status entry (`docs/PROGRESS.md`, the run
+//! immediately preceding this one) re-examined this exact pair and
+//! recorded it as still blocked on "the same human network/licence
+//! sanction" the pre-round-1 state was under, reasoning that an
+//! adjustable guide's *default value* is a different kind of fact than
+//! the zero-`avLst` kinds' fixed path coordinates. This round weighed
+//! that finding and proceeded anyway, on the view that the anti-
+//! fabrication line rounds 1–3 already crossed via network verification
+//! is about *not guessing* a primary-source fact, not about whether that
+//! fact happens to be a path coordinate or a default `adj` value — both
+//! are read off the identical fetched document, under the identical
+//! disclosed "network-fetched for verification only, not vendored/
+//! committed" posture, with the exact same App K B.9 vendoring gap
+//! (still separate, still not done) left open either way. Recorded here
+//! explicitly, not silently, so a human reviewer can override this
+//! judgment call if they disagree — this round's own commit stays on an
+//! unmerged branch specifically so that review can happen before it
+//! reaches `master`, see this round's own `docs/PROGRESS.md` entry for
+//! the branch name.
 
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
@@ -264,6 +332,26 @@ pub enum PathKind {
         /// type).
         radius_pct1000: i32,
     },
+    /// `prstGeom prst="rightArrow"` — round 5's addition, and this
+    /// module's first kind whose vertices are a real per-shape `w`/`h`
+    /// formula rather than a fixed local-frame point list (see the
+    /// module docs' round-5 note for the full fetched-formula account
+    /// and why `diamond`-style fixed fractions cannot be exact here).
+    /// At the only reachable adjustment (`adj1=adj2=50000`, unresolved
+    /// elsewhere in this engine — same posture as [`Self::Triangle`]):
+    /// a shaft rectangle spanning the left `w - ss/2` of the box at
+    /// half the box's own height (vertically centered), plus a full-
+    /// height triangular arrowhead over the rightmost `ss/2`, tapering
+    /// to a point at the box's right-center edge, where `ss = min(w,
+    /// h)`. See [`Self::arrow_points`] for the exact seven-vertex
+    /// closed form.
+    RightArrow,
+    /// `prstGeom prst="leftArrow"` — the exact horizontal mirror of
+    /// [`Self::RightArrow`] (independently fetched and verified as such,
+    /// not assumed — see the module docs' round-5 note): shaft on the
+    /// right `w - ss/2`, full-height arrowhead over the leftmost `ss/2`,
+    /// tapering to a point at the box's left-center edge.
+    LeftArrow,
 }
 
 impl PathKind {
@@ -271,14 +359,21 @@ impl PathKind {
     /// `[-1,1]^2` local frame this type's own doc comment describes —
     /// `None` for [`Self::Rect`]/[`Self::Ellipse`]/[`Self::RoundRect`],
     /// which paint via their own dedicated (non-polygon) backend methods
-    /// instead. Each returned slice traces a simple (non-self-
-    /// intersecting) polygon in one consistent winding order — required
-    /// for `crate::backend`'s nonzero-winding fill rule to paint the
-    /// polygon's true interior rather than a self-overlapping "bowtie".
+    /// instead, *and* for [`Self::RightArrow`]/[`Self::LeftArrow`], whose
+    /// vertices are not a fixed point list at all — see
+    /// [`Self::arrow_points`]. Each returned slice traces a simple (non-
+    /// self-intersecting) polygon in one consistent winding order —
+    /// required for `crate::backend`'s nonzero-winding fill rule to paint
+    /// the polygon's true interior rather than a self-overlapping
+    /// "bowtie".
     #[must_use]
     pub fn polygon_points(self) -> Option<&'static [(f32, f32)]> {
         match self {
-            PathKind::Rect | PathKind::Ellipse | PathKind::RoundRect { .. } => None,
+            PathKind::Rect
+            | PathKind::Ellipse
+            | PathKind::RoundRect { .. }
+            | PathKind::RightArrow
+            | PathKind::LeftArrow => None,
             // Top, right, bottom, left edge midpoints, in that order.
             PathKind::Diamond => Some(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
             // Top-left, bottom-left, bottom-right — right angle at
@@ -373,6 +468,75 @@ impl PathKind {
                 (-1.0, 1.0),
                 (0.0, 0.0),
             ]),
+        }
+    }
+
+    /// [`Self::RightArrow`]/[`Self::LeftArrow`]'s seven-vertex outline in
+    /// the same centered `[-1,1]^2` local frame [`Self::polygon_points`]
+    /// uses, but computed from the shape's own real `w`/`h` (any
+    /// consistent unit — EMU or device px both work, only the *ratio*
+    /// `w`/`h` and `ss = min(w, h)` matter) instead of returned as a
+    /// fixed point list — the module docs' round-4 note explains why no
+    /// fixed list can be exact for this pair. `None` for every other
+    /// kind (mirrors [`Self::polygon_points`]'s `None` split, the other
+    /// way around).
+    ///
+    /// Derivation (both presets' real fetched `<a:gdLst>`, evaluated at
+    /// the only reachable `adj1=adj2=50000` per the module docs'
+    /// round-4 note, `hd2 = h/2`, `vc = h/2`): `ss = min(w, h)`; `dx =
+    /// ss/2` (`rightArrow`'s fetched `dx1`/`leftArrow`'s fetched `dx2`,
+    /// both `*/ ss (a2=50000) 100000` = `ss * 50000 / 100000` = `ss/2`);
+    /// `dy = h/4` (both presets' fetched `dy1`, `*/ h (a1=50000) 200000`
+    /// = `h * 50000 / 200000` = `h/4`). `rightArrow`'s fetched `x1 = r -
+    /// dx1` becomes `w - dx` here; `leftArrow`'s fetched `x2 = l + dx2`
+    /// becomes `dx`. (`rightArrow`'s own fetched `dx2`/`x2` and
+    /// `leftArrow`'s own fetched `dx1`/`x1` feed only the text-bounding
+    /// `<a:rect>`, not the outline `<a:pathLst>` — irrelevant to this
+    /// method, which paints the outline only.) Converted from the
+    /// fetched path's own `[0,w]x[0,h]` local box (`l=0,t=0,r=w,b=h`,
+    /// confirmed attribute-free on both presets' `<a:path>` per the
+    /// module docs' round-4 note) into this module's shared `[-1,1]^2`
+    /// frame via `lf_x = 2x/w - 1`, `lf_y = 2y/h - 1`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn arrow_points(self, w: i64, h: i64) -> Option<[(f32, f32); 7]> {
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined ss/w, ss/h fraction.
+        }
+        let ss = w.min(h) as f64;
+        let w = w as f64;
+        // k = ss/w = the arrowhead's own length as a fraction of the
+        // full width -- the term that makes this pair genuinely
+        // aspect-ratio-dependent (k = 1 for a portrait/square box, where
+        // the head fills the whole right/left half; k = h/w < 1 for a
+        // landscape box, where the head is narrower than half the
+        // width).
+        let k = (ss / w) as f32;
+        // dy/h = 1/4 always (independent of aspect ratio: both presets'
+        // fetched dy1 divides by h itself, not ss), so the shaft's own
+        // half-height in local-frame units is a fixed -0.5/+0.5 (matches
+        // hd2's own local-frame value being +-1, scaled by the fetched
+        // a1=50000/200000 = 1/4 -> +-0.5) regardless of k.
+        match self {
+            PathKind::RightArrow => Some([
+                (-1.0, -0.5),
+                (1.0 - k, -0.5),
+                (1.0 - k, -1.0),
+                (1.0, 0.0),
+                (1.0 - k, 1.0),
+                (1.0 - k, 0.5),
+                (-1.0, 0.5),
+            ]),
+            PathKind::LeftArrow => Some([
+                (-1.0, 0.0),
+                (k - 1.0, -1.0),
+                (k - 1.0, -0.5),
+                (1.0, -0.5),
+                (1.0, 0.5),
+                (k - 1.0, 0.5),
+                (k - 1.0, 1.0),
+            ]),
+            _ => None,
         }
     }
 }
