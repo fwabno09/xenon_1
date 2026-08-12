@@ -1248,11 +1248,10 @@ fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic
 /// `is_last_line`, see below), widen specific glyphs' own `x_advance` in
 /// place via [`justify_line`] — see that function's own doc comment for
 /// the exact gap-selection rule and why the last line is excluded.
-/// Wrapping itself still measures against the shape's own full resolved
-/// width ([`xenon_layout::scene::ResolvedShape::local_ext`].0), **not**
-/// width-minus-`a:bodyPr`-insets — paragraph body insets are not resolved
-/// anywhere in this crate yet; this is a documented, honest
-/// simplification, not a silent one.
+/// Wrapping measures against the shape's own resolved width **minus its
+/// own `a:bodyPr` left/right insets** ([`wrappable_content_width_emu`]) —
+/// the same content box `Center`/`Right`/`Justify` align against, and the
+/// same one every line's own `insets.l` start offset is relative to.
 ///
 /// **`is_last_line`** at each of the four call sites below: a wrapped
 /// paragraph (`Some(lines)`, either wrap function) knows its own last
@@ -1485,7 +1484,7 @@ fn build_glyph_runs(
 
         if j - i > 1 {
             let group = &text_runs[i..j];
-            match wrap_multi_run_paragraph(group, run_styles, scene) {
+            match wrap_multi_run_paragraph(group, run_styles, scene, insets) {
                 Some(lines) => {
                     let last_idx = lines.len() - 1;
                     for (idx, mut line_entries) in lines.into_iter().enumerate() {
@@ -1526,7 +1525,7 @@ fn build_glyph_runs(
             }
         } else {
             let run = text_runs[i].clone();
-            match wrap_single_run_paragraph(&run, run_styles, scene) {
+            match wrap_single_run_paragraph(&run, run_styles, scene, insets) {
                 Some(lines) => {
                     // Same shape, same loop as the multi-run `Some` arm
                     // just below: as of this pass, both wrap functions
@@ -1934,7 +1933,13 @@ fn apply_paragraph_alignment(
         | AlignKind::Distribute
         | AlignKind::ThaiDistribute => {
             if !is_last_line {
-                justify_line(entries, shape_width_emu - line_width_emu);
+                // The deficit to distribute is measured against the same
+                // *content* box `Center`/`Right` above already use, not
+                // the raw shape box: every line -- justified ones
+                // included -- already starts at `insets.l`, so stretching
+                // to `shape_width_emu` would push the line's own right
+                // edge past the content box by exactly `lIns + rIns`.
+                justify_line(entries, content_width_emu - line_width_emu);
             }
         }
     }
@@ -2061,6 +2066,37 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
     }
 }
 
+/// The width a paragraph's own line breaking must actually fit into: the
+/// shape's resolved width **minus its own `a:bodyPr` left/right insets**.
+///
+/// Both wrap functions used to measure against the raw `local_ext.0`
+/// while [`apply_paragraph_alignment`] simultaneously starts every line
+/// at `insets.l` — so a line was allowed to consume the full box width
+/// and was then drawn shifted right by the left inset, overhanging the
+/// content box by `lIns + rIns` (182_880 EMU with ECMA defaults, ~19.2 px
+/// at 96 dpi). PowerPoint breaks against the content box, so a paragraph
+/// whose own width lands in that window wraps there and did not here.
+/// Measured against this repo's fidelity corpus: no fixture's paragraph
+/// falls inside the window (the widest is 65% of its own content width),
+/// so this closes a real divergence without moving a single pixel of the
+/// current corpus — it is a correctness fix, not a fidelity one.
+///
+/// `None` — never a zero or negative width — when the insets meet or
+/// swallow the box (authorable: nothing forbids `lIns + rIns >= cx`).
+/// Both callers propagate that `None` straight out as their own
+/// "fall back to the caller's unwrapped single-line path" signal, the
+/// same graceful degradation they already use for a shape missing from
+/// `scene.shapes` (REL-REQ-5); feeding a `<= 0` width to
+/// [`greedy_fill_lines`] would instead emit one overflowing line per
+/// token, which is a far larger behavior change than the malformed
+/// input warrants.
+fn wrappable_content_width_emu(shape_width_emu: i64, insets: TextInsets) -> Option<i64> {
+    let content = shape_width_emu
+        .saturating_sub(insets.l)
+        .saturating_sub(insets.r);
+    (content > 0).then_some(content)
+}
+
 /// Attempt to wrap one single-run paragraph across multiple lines —
 /// `Some(lines)` (always 2 or more entries) only when wrapping actually
 /// happened; `None` for every case that must fall back to
@@ -2141,6 +2177,7 @@ fn wrap_single_run_paragraph(
     run: &ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
     scene: &ResolvedScene,
+    insets: TextInsets,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
     let shape_width_emu = scene
         .shapes
@@ -2148,6 +2185,7 @@ fn wrap_single_run_paragraph(
         .find(|s| s.id == run.shape_id)?
         .local_ext
         .0;
+    let shape_width_emu = wrappable_content_width_emu(shape_width_emu, insets)?;
 
     // Resolved *before* the fit-check, and used for it: `run.glyphs_emu`
     // is always shaped against CARLITO_REGULAR regardless of this run's
@@ -2330,9 +2368,11 @@ fn wrap_multi_run_paragraph(
     runs: &[ResolvedTextRun],
     run_styles: &[ResolvedRunStyle],
     scene: &ResolvedScene,
+    insets: TextInsets,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
     let shape_id = runs.first()?.shape_id;
     let shape_width_emu = scene.shapes.iter().find(|s| s.id == shape_id)?.local_ext.0;
+    let shape_width_emu = wrappable_content_width_emu(shape_width_emu, insets)?;
 
     // Resolved once per run, up front -- reused for the fit-check and the
     // wrap itself below, same posture wrap_single_run_paragraph already
@@ -4013,6 +4053,143 @@ mod build_glyph_runs_wrapping_tests {
              its natural width, never stretched to fill the shape"
         );
         assert_eq!(glyph_runs[1].1.line_start_offset_emu, 0);
+    }
+
+    /// A justified non-last line must be widened to the **content** box,
+    /// not the raw shape box. Every line already starts at `insets.l`
+    /// ([`super::apply_paragraph_alignment`]), so stretching to the raw
+    /// width would run the line's own right edge `lIns + rIns` past the
+    /// content box's own right edge.
+    ///
+    /// Same "fits three tokens, not four" sizing recipe as
+    /// [`build_glyph_runs_justifies_every_wrapped_line_except_the_paragraphs_own_last`]
+    /// above, only with real insets present and the shape widened by
+    /// exactly `lIns + rIns` so the *content* width is the identical
+    /// quantity that test uses — which pins the stretched width to the
+    /// content box and would fail loudly against the raw box.
+    #[test]
+    fn build_glyph_runs_justifies_a_wrapped_line_to_the_content_box_not_the_raw_shape_box() {
+        let shape_id = ObjectId::from_key("justify_insets#1");
+        let sz_centipt = 1800;
+        let run = run_with_text(shape_id, 0, 0, "aa bb cc dd", sz_centipt);
+
+        let three_words_emu =
+            total_advance(&shape_glyphs_emu("aa bb cc ", sz_centipt, CARLITO_REGULAR));
+        let content_width_emu = three_words_emu + 10;
+        let insets = TextInsets {
+            l: 91_440,
+            t: 45_720,
+            r: 91_440,
+            b: 45_720,
+            line_spacing_pct1000: 100_000,
+        };
+        let scene = scene_with_shape_width(shape_id, content_width_emu + insets.l + insets.r);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Justify,
+        }];
+        let glyph_runs = build_glyph_runs(
+            vec![run],
+            &[],
+            &aligns,
+            &[(shape_id, insets)],
+            &[],
+            &[],
+            &scene,
+        );
+        assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines");
+        assert_eq!(
+            total_advance(&glyph_runs[0].1.glyphs),
+            content_width_emu,
+            "a justified non-last line must fill the content box exactly, \
+             never the raw shape box (which is wider by lIns + rIns)"
+        );
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, insets.l,
+            "and it must still start at the left inset like every other line"
+        );
+    }
+
+    /// Line breaking measures against the content box too: this paragraph
+    /// fits the raw shape width but *not* the width minus its own
+    /// `a:bodyPr` insets, so it must wrap. Before
+    /// [`super::wrappable_content_width_emu`] existed it stayed on one
+    /// line and was then drawn shifted right by `lIns`, overhanging the
+    /// content box.
+    #[test]
+    fn build_glyph_runs_wraps_a_paragraph_that_only_overflows_once_its_body_insets_are_subtracted() {
+        let shape_id = ObjectId::from_key("wrap_insets#1");
+        let sz_centipt = 1800;
+        let run = run_with_text(shape_id, 0, 0, "alpha beta", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let insets = TextInsets {
+            l: 91_440,
+            t: 45_720,
+            r: 91_440,
+            b: 45_720,
+            line_spacing_pct1000: 100_000,
+        };
+
+        // Strictly between the content width and the raw width: the exact
+        // window the old raw-width measurement could not see.
+        let shape_width_emu = full_width_emu + insets.l;
+        assert!(
+            full_width_emu < shape_width_emu
+                && full_width_emu > shape_width_emu - insets.l - insets.r,
+            "sanity: the run must fit the raw box but overflow the content box"
+        );
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+
+        let unwrapped = build_glyph_runs(
+            vec![run.clone()],
+            &[],
+            &[],
+            &[(shape_id, TextInsets::ZERO)],
+            &[],
+            &[],
+            &scene,
+        );
+        assert_eq!(
+            unwrapped.len(),
+            1,
+            "control: with zero insets the very same paragraph fits on one line"
+        );
+
+        let glyph_runs =
+            build_glyph_runs(vec![run], &[], &[], &[(shape_id, insets)], &[], &[], &scene);
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap once the shape's own body insets are subtracted: {glyph_runs:?}"
+        );
+    }
+
+    /// Insets that meet or swallow the box degrade to the caller's own
+    /// unwrapped single-line path — never a zero/negative wrap width fed
+    /// to `greedy_fill_lines` (which would emit one overflowing line per
+    /// token), and never a panic (REL-REQ-5).
+    #[test]
+    fn wrappable_content_width_emu_is_none_when_the_insets_meet_or_swallow_the_box() {
+        let swallowing = TextInsets {
+            l: 91_440,
+            t: 0,
+            r: 91_440,
+            b: 0,
+            line_spacing_pct1000: 100_000,
+        };
+        assert_eq!(
+            super::wrappable_content_width_emu(182_881, swallowing),
+            Some(1)
+        );
+        assert_eq!(super::wrappable_content_width_emu(182_880, swallowing), None);
+        assert_eq!(super::wrappable_content_width_emu(1_000, swallowing), None);
+        assert_eq!(super::wrappable_content_width_emu(0, swallowing), None);
+        assert_eq!(
+            super::wrappable_content_width_emu(i64::MIN, swallowing),
+            None,
+            "saturating, never a panicking overflow"
+        );
     }
 
     /// LR-A3 step 5's "BiDi reorder per line" clause, proven at the
