@@ -36,14 +36,29 @@
 //! is only the rewritten part's semantic accounting."**
 //!
 //! **This engine's own current architecture narrows that generic
-//! algorithm.** Every write primitive this crate ships today
+//! algorithm.** Every write primitive [`EditOpKind`] covers
 //! ([`crate::edit::set_run_style_and_reserialize`],
 //! [`crate::edit::set_run_color_and_reserialize`],
 //! [`crate::edit::set_run_text_and_reserialize`],
-//! [`crate::edit::set_shape_transform_and_reserialize`]) is
+//! [`crate::edit::set_shape_transform_and_reserialize`],
+//! [`crate::edit::set_shape_fill_and_reserialize`],
+//! [`crate::edit::set_shape_line_and_reserialize`],
+//! [`crate::edit::set_shape_shadow_and_reserialize`],
+//! [`crate::edit::set_paragraph_alignment_and_reserialize`]) is
 //! **part-granularity clean/dirty** (CLAUDE.md's own iron rule): exactly
-//! ONE part is ever touched per call; every other part is raw-copied,
-//! byte-identical, unconditionally. This module reads IO-A4's generic
+//! ONE part is ever touched per call (each of the eight ends in the same
+//! `reassemble_with_edited_part` tail — grepped, not assumed); every other
+//! part is raw-copied, byte-identical, unconditionally. `crate::edit`
+//! ships write primitives BEYOND those eight, and two of them are
+//! architecturally outside this narrowing rather than merely un-contracted:
+//! `set_run_hyperlink_and_reserialize` writes the target part AND its own
+//! `_rels` part in one call (that function's own doc comment; it reaches
+//! `rels_part_name`, not `reassemble_with_edited_part`), and
+//! `add_slide_and_reserialize` ADDS parts. Contracting either would need a
+//! multi-part `touched_part` and a real content-type/relationship-graph
+//! differ (see the IO-A4-step-5 paragraph below) — deliberately not built
+//! here, and stated rather than silently implied by an unqualified "every
+//! write primitive". This module reads IO-A4's generic
 //! "join part sets, byte-compare common parts" steps (2-3) through that
 //! lens rather than building a second, independent "are the other parts
 //! untouched" mechanism next to the one
@@ -246,8 +261,9 @@ pub enum LossDetectError {
     },
     /// `target` was `Some(..)` but [`resolve_target_path`] could not find
     /// that shape (by `cNvPr@id` re-derivation against `touched_part`) in
-    /// the BEFORE tree, or — for [`EditTarget::Run`] — could not find the
-    /// given `paragraph_index`/`run_index` within it. Target identity is
+    /// the BEFORE tree, or — for [`EditTarget::Paragraph`]/
+    /// [`EditTarget::Run`] — could not find the given
+    /// `paragraph_index`(`/run_index`) within it. Target identity is
     /// always resolved against the BEFORE bytes only (SPEC-01 identity is
     /// stable for the engine lifetime; every op in this crate's own
     /// current surface mutates WITHIN one existing run/shape, never
@@ -281,7 +297,7 @@ impl core::fmt::Display for LossDetectError {
 
 impl std::error::Error for LossDetectError {}
 
-/// The real, current op surface this engine ships as of this slice --
+/// The op surface this detector carries a typed delta contract for --
 /// enumerated from [`crate::edit::RunStyleEdit`]'s five combinable fields
 /// (`color_rgb`/`bold`/`italic`/`underline`/`size_centipt`, each split into
 /// its own variant here rather than folded into one coarse `RunStyleSet`,
@@ -295,6 +311,28 @@ impl std::error::Error for LossDetectError {}
 /// currently freezes (`set_run_text`/`set_shape_transform`/`reset_all`) --
 /// this crate has already shipped more granular ops than that, and this
 /// detector should be usable against every one of them today.
+///
+/// **The four shape/paragraph-level ops below join the same scheme.**
+/// [`crate::edit::set_shape_fill_and_reserialize`],
+/// [`crate::edit::set_shape_line_and_reserialize`],
+/// [`crate::edit::set_shape_shadow_and_reserialize`] and
+/// [`crate::edit::set_paragraph_alignment_and_reserialize`] are contractible
+/// for a reason worth naming rather than assuming: each one **REJECTS**
+/// pre-existing content it does not recognize instead of silently
+/// overwriting it (`EditError::UnsupportedExistingFill`/
+/// `UnsupportedExistingLineFill`/`UnsupportedExistingEffect`/
+/// `ParagraphHasUnparseableProperties`, each variant's own doc comment).
+/// That rejection is what bounds the set of shapes their output can take:
+/// a fill edit can only ever land on a slot that was absent, `a:noFill`, or
+/// `a:solidFill` — never `a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill`,
+/// which never reach the emitter at all — so the contract below can
+/// enumerate the reachable delta shapes exhaustively instead of
+/// approximating them. Field-granularity follows the same rule the run/
+/// transform ops already set: [`crate::edit::ShapeLineEdit`]'s two
+/// independently-optional fields (`rgb_hex`/`width_emu`) get two variants,
+/// while [`crate::edit::ShapeFillEdit`] (an indivisible `Solid`-or-`None`
+/// choice) and [`crate::edit::ShapeShadowEdit`] (every field required, whole
+/// slot replaced wholesale — that type's own doc comment) get one each.
 ///
 /// [`contract_covers`] matches this enum EXHAUSTIVELY (no wildcard arm):
 /// adding a variant here without adding its own delta contract there is a
@@ -360,6 +398,103 @@ pub enum EditOpKind {
     /// add/change on `a:xfrm@flipV`; OR a fresh `a:xfrm` insertion (shared
     /// shape).
     ShapeFlipVSet,
+    /// [`crate::edit::set_shape_fill_and_reserialize`] --
+    /// `p:spPr`'s own direct `EG_FillProperties` slot, ONE variant for both
+    /// [`crate::edit::ShapeFillEdit::Solid`] and
+    /// [`crate::edit::ShapeFillEdit::None`] (that type is an indivisible
+    /// choice, not a combinable field set).
+    ///
+    /// Contract, tracking `crate::emit::emit_sp_pr_fill`'s own three real
+    /// output shapes: (a) the slot was empty, so a whole `a:noFill` or
+    /// `a:solidFill`/`a:srgbClr` subtree is fresh-inserted under `p:spPr`;
+    /// (b) the slot held the OTHER recognized choice, so the old one is
+    /// removed and the new one inserted at the same place; (c) the slot
+    /// already held an `a:solidFill` and only its own color child changes
+    /// (`@val` on a matched `a:srgbClr`, or the removal of a non-sRGB
+    /// `EG_ColorChoice` alongside a fresh `a:srgbClr` — the identical shape
+    /// [`EditOpKind::RunColorSet`] already contracts one level down, since
+    /// both go through `crate::emit::render_solid_fill_bytes`).
+    ///
+    /// Only `a:noFill`/`a:solidFill` are accepted as the REMOVED tag
+    /// ([`is_replaceable_fill_choice_tag`]): the primitive rejects a
+    /// pre-existing `a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill` with
+    /// `EditError::UnsupportedExistingFill` before emitting anything, so a
+    /// delta removing one of those is by construction NOT this op's doing
+    /// and must stay unexplained.
+    ///
+    /// **Deliberately NOT covered** (so it lands in
+    /// [`LossSummary::unexplained`], which is the honest answer): content
+    /// nested inside a replaced `a:solidFill` that the wholesale rewrite
+    /// discards — e.g. an `a:alpha`/`a:lumMod` child of the previous
+    /// `a:srgbClr`. That is real, silent fidelity loss, and this contract
+    /// declines to launder it.
+    ShapeFillSet,
+    /// [`crate::edit::set_shape_line_and_reserialize`]'s own
+    /// [`crate::edit::ShapeLineEdit::rgb_hex`] field --
+    /// `p:spPr/a:ln`'s own nested `EG_LineFillProperties` slot.
+    ///
+    /// Contract: a fresh `a:ln` insertion under `p:spPr` (shared with
+    /// [`EditOpKind::ShapeLineWidthSet`] — ONE call inserting a brand-new
+    /// `a:ln` bundles whichever of the two fields it touched into that one
+    /// element, exactly the way a fresh `a:xfrm` bundles the transform
+    /// fields; see [`EditOpKind::ShapeOffsetSet`]'s own doc comment and
+    /// [`emit_inserted_subtree`]'s "Why this exists" section for why the
+    /// SHARED clause alone can never explain the other field's attribute);
+    /// OR a fresh `a:solidFill` insertion / recognized-fill-choice removal
+    /// under `a:ln`; OR the `a:srgbClr` insertion / non-sRGB colour-choice
+    /// removal under that `a:solidFill`; OR an `@val` touch on
+    /// `a:ln/a:solidFill/a:srgbClr`.
+    ///
+    /// Same rejection-bounded reasoning as [`EditOpKind::ShapeFillSet`]:
+    /// `EditError::UnsupportedExistingLineFill` keeps
+    /// `a:gradFill`/`a:pattFill`/`a:grpFill` out of the emitter entirely,
+    /// so only `a:noFill`/`a:solidFill` are reachable removals.
+    ShapeLineColorSet,
+    /// [`crate::edit::set_shape_line_and_reserialize`]'s own
+    /// [`crate::edit::ShapeLineEdit::width_emu`] field. Contract: an
+    /// attribute add/change on `p:spPr/a:ln@w`; OR a fresh `a:ln` insertion
+    /// (shared with [`EditOpKind::ShapeLineColorSet`], see there).
+    ShapeLineWidthSet,
+    /// [`crate::edit::set_shape_shadow_and_reserialize`] -- `p:spPr`'s own
+    /// `EG_EffectProperties` slot, ONE variant covering both the
+    /// `Some(edit)` write and the `None` removal
+    /// ([`crate::edit::ShapeShadowEdit`]'s own doc comment: every field is
+    /// required and the whole slot is replaced wholesale, so there is no
+    /// combinable-field split to make).
+    ///
+    /// Contract, tracking `crate::emit::render_effect_lst_bytes`'s own
+    /// single output shape (`<a:effectLst><a:outerShdw blurRad dist dir>
+    /// <a:srgbClr val><a:alpha val/></a:srgbClr></a:outerShdw>
+    /// </a:effectLst>`): an `a:effectLst` insertion or removal under
+    /// `p:spPr`; an `a:outerShdw` insertion or removal under it; a
+    /// `blurRad`/`dist`/`dir` touch, `a:srgbClr` insertion, or colour-choice
+    /// removal on `a:outerShdw`; a `@val` touch or `a:alpha` insertion on
+    /// its `a:srgbClr`; a `@val` touch on that `a:alpha`.
+    ///
+    /// **Deliberately NOT covered**: the removal of any OTHER
+    /// `CT_EffectList` child (`a:glow`/`a:reflection`/`a:softEdge`/…) that a
+    /// pre-existing `a:effectLst` happened to carry. The primitive's own doc
+    /// comment states plainly that such content "is discarded, not merged
+    /// with" — so the detector reports it, rather than the contract quietly
+    /// absorbing a documented wholesale-discard into `explained`. See
+    /// `detects_a_wholesale_discarded_sibling_effect_as_unexplained` in
+    /// `crates/xenon-model/tests/loss.rs`.
+    ShapeShadowSet,
+    /// [`crate::edit::set_paragraph_alignment_and_reserialize`] -- the one
+    /// op in this enum anchored at [`EditTarget::Paragraph`] rather than a
+    /// run or a shape.
+    ///
+    /// Contract: an attribute add/change/REMOVE on the target paragraph's
+    /// own `a:pPr@algn` (removal is a first-class case here, unlike every
+    /// other op in this enum — `align: None` means "delete the attribute,
+    /// revert to inherited", that primitive's own doc comment); OR, if the
+    /// paragraph had no `a:pPr` at all and `align` was `Some`, a fresh
+    /// `a:pPr` insertion directly under `a:p`
+    /// (`crate::emit::synthesize_para_props_xml`, which authors exactly one
+    /// attribute onto it — so the fresh element's own decomposed
+    /// `AttributeAdded{algn}` row is covered by the same `@algn` clause,
+    /// with nothing else riding along).
+    ParagraphAlignSet,
 }
 
 /// Where in `touched_part`'s own shape tree an edit's own delta contracts
@@ -383,8 +518,29 @@ pub enum EditTarget {
         /// `a:r`/`a:br`/`a:fld` children together, document order).
         run_index: u32,
     },
+    /// A paragraph-level edit ([`EditOpKind::ParagraphAlignSet`]),
+    /// identified the same `(shape_id, paragraph_index)` way
+    /// [`crate::edit::set_paragraph_alignment_and_reserialize`] itself
+    /// resolves it (that function indexes `body.paragraphs` directly, the
+    /// lifted counterpart of the `a:p`-children-of-`p:txBody` walk
+    /// [`find_paragraph_in_shape`] does here).
+    ///
+    /// A separate variant rather than reusing [`EditTarget::Run`] with a
+    /// throwaway `run_index`: a paragraph-level op's deltas anchor at the
+    /// `a:p` element itself (`a:p/a:pPr@algn`), one level ABOVE any run, so
+    /// resolving to a run's path would put every contract formula one
+    /// segment too deep and silently match nothing.
+    Paragraph {
+        /// The owning shape's identity.
+        shape_id: ObjectId,
+        /// The target paragraph's index within the shape's `p:txBody`
+        /// (among `a:p` children only) — the same index space
+        /// [`EditTarget::Run::paragraph_index`] uses.
+        paragraph_index: u32,
+    },
     /// A shape-level edit ([`EditOpKind::ShapeOffsetSet`] through
-    /// [`EditOpKind::ShapeFlipVSet`]), identified the same way
+    /// [`EditOpKind::ShapeShadowSet`], excluding
+    /// [`EditOpKind::ParagraphAlignSet`]), identified the same way
     /// [`crate::edit::find_shape_mut`] locates it.
     Shape {
         /// The target shape's identity.
@@ -393,11 +549,13 @@ pub enum EditTarget {
 }
 
 impl EditTarget {
-    /// The target shape's own identity, common to both variants.
+    /// The target shape's own identity, common to all three variants.
     #[must_use]
     pub fn shape_id(&self) -> ObjectId {
         match self {
-            EditTarget::Run { shape_id, .. } | EditTarget::Shape { shape_id } => *shape_id,
+            EditTarget::Run { shape_id, .. }
+            | EditTarget::Paragraph { shape_id, .. }
+            | EditTarget::Shape { shape_id } => *shape_id,
         }
     }
 }
@@ -834,6 +992,24 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     let off = format!("{xfrm}/a:off#0");
     let ext = format!("{xfrm}/a:ext#0");
     let t = format!("{target_path}/a:t#0");
+    // p:spPr's own fill / line / effect slots (ECMA CT_ShapeProperties'
+    // fixed sequence `xfrm?, geometry?, EG_FillProperties?, ln?,
+    // EG_EffectProperties?, ...` -- crate::edit::set_shape_fill_and_reserialize's
+    // own doc comment cites the schema directly). Every one of these is
+    // likewise the ONLY occurrence of its own tag among its parent's
+    // children under this op surface, hence the uniform `#0` suffix the
+    // comment above this function explains.
+    let fill_solid = format!("{sp_pr}/a:solidFill#0");
+    let fill_srgb = format!("{fill_solid}/a:srgbClr#0");
+    let ln = format!("{sp_pr}/a:ln#0");
+    let ln_solid = format!("{ln}/a:solidFill#0");
+    let ln_srgb = format!("{ln_solid}/a:srgbClr#0");
+    let effect_lst = format!("{sp_pr}/a:effectLst#0");
+    let outer_shdw = format!("{effect_lst}/a:outerShdw#0");
+    let shdw_srgb = format!("{outer_shdw}/a:srgbClr#0");
+    let shdw_alpha = format!("{shdw_srgb}/a:alpha#0");
+    // Paragraph-level: anchored at EditTarget::Paragraph's own a:p path.
+    let p_pr = format!("{target_path}/a:pPr#0");
 
     let attr_touch = |name: &str| {
         matches!(
@@ -846,8 +1022,21 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     };
     let inserted_tag =
         |expect: &str| matches!(&delta.kind, DeltaKind::ElementInserted { tag } if tag == expect);
+    let removed_tag =
+        |expect: &str| matches!(&delta.kind, DeltaKind::ElementRemoved { tag } if tag == expect);
     let removed_color_choice =
         || matches!(&delta.kind, DeltaKind::ElementRemoved { tag } if is_color_choice_tag(tag));
+    // Only the two fill choices the fill/line primitives actually accept as
+    // a pre-existing value can ever be the REMOVED side of a replace -- see
+    // is_replaceable_fill_choice_tag's own doc comment.
+    let removed_replaceable_fill = || matches!(&delta.kind, DeltaKind::ElementRemoved { tag } if is_replaceable_fill_choice_tag(tag));
+    // Shared across BOTH a:ln ops, exactly as `fresh_xfrm` is shared across
+    // the five transform ops: one call inserting a brand-new a:ln bundles
+    // whichever of `rgb_hex`/`width_emu` it touched into that one element
+    // (crate::emit::emit_fresh_ln). Per-attribute/-child decomposition
+    // (emit_inserted_subtree) is what keeps this shared clause from letting
+    // either op explain the OTHER one's contribution.
+    let fresh_ln = delta.path == sp_pr && inserted_tag("a:ln");
     // Shared across every shape-transform op: a freshly-created a:xfrm
     // bundles whatever subset of off/ext/rot/flipH/flipV this call touched
     // into ONE new element (crate::emit::emit_xfrm's own fresh-insert
@@ -882,6 +1071,39 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         EditOpKind::ShapeRotationSet => fresh_xfrm || (delta.path == xfrm && attr_touch("rot")),
         EditOpKind::ShapeFlipHSet => fresh_xfrm || (delta.path == xfrm && attr_touch("flipH")),
         EditOpKind::ShapeFlipVSet => fresh_xfrm || (delta.path == xfrm && attr_touch("flipV")),
+        EditOpKind::ShapeFillSet => {
+            (delta.path == sp_pr
+                && (inserted_tag("a:solidFill")
+                    || inserted_tag("a:noFill")
+                    || removed_replaceable_fill()))
+                || (delta.path == fill_solid
+                    && (inserted_tag("a:srgbClr") || removed_color_choice()))
+                || (delta.path == fill_srgb && attr_touch("val"))
+        }
+        EditOpKind::ShapeLineColorSet => {
+            fresh_ln
+                || (delta.path == ln && (inserted_tag("a:solidFill") || removed_replaceable_fill()))
+                || (delta.path == ln_solid && (inserted_tag("a:srgbClr") || removed_color_choice()))
+                || (delta.path == ln_srgb && attr_touch("val"))
+        }
+        EditOpKind::ShapeLineWidthSet => fresh_ln || (delta.path == ln && attr_touch("w")),
+        EditOpKind::ShapeShadowSet => {
+            (delta.path == sp_pr && (inserted_tag("a:effectLst") || removed_tag("a:effectLst")))
+                || (delta.path == effect_lst
+                    && (inserted_tag("a:outerShdw") || removed_tag("a:outerShdw")))
+                || (delta.path == outer_shdw
+                    && (attr_touch("blurRad")
+                        || attr_touch("dist")
+                        || attr_touch("dir")
+                        || inserted_tag("a:srgbClr")
+                        || removed_color_choice()))
+                || (delta.path == shdw_srgb && (attr_touch("val") || inserted_tag("a:alpha")))
+                || (delta.path == shdw_alpha && attr_touch("val"))
+        }
+        EditOpKind::ParagraphAlignSet => {
+            (delta.path == target_path && inserted_tag("a:pPr"))
+                || (delta.path == p_pr && attr_touch("algn"))
+        }
     }
 }
 
@@ -894,6 +1116,27 @@ fn is_color_choice_tag(tag: &str) -> bool {
         tag,
         "a:srgbClr" | "a:schemeClr" | "a:sysClr" | "a:prstClr" | "a:scrgbClr" | "a:hslClr"
     )
+}
+
+/// The ONLY two `EG_FillProperties` members
+/// [`crate::edit::set_shape_fill_and_reserialize`] /
+/// [`crate::edit::set_shape_line_and_reserialize`] will accept as an
+/// already-authored value and therefore replace — **deliberately narrower
+/// than the ECMA group**, which also admits
+/// `a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill`.
+///
+/// Both primitives reject those four up front
+/// (`EditError::UnsupportedExistingFill` /
+/// `EditError::UnsupportedExistingLineFill`, each checked before
+/// `emit_edited_part` is ever called — see the reject blocks in
+/// `crate::edit`), so no run of either op can produce a delta that REMOVES
+/// one. Listing them here anyway would hand a future silently-overwriting
+/// regression a ready-made excuse: a gradient fill vanishing from a
+/// `p:spPr` would be reported `explained` instead of caught. That is the
+/// whole reason this pair of ops is contractible at all — see
+/// [`EditOpKind`]'s own doc comment.
+fn is_replaceable_fill_choice_tag(tag: &str) -> bool {
+    matches!(tag, "a:noFill" | "a:solidFill")
 }
 
 // ---------------------------------------------------- target-path resolution
@@ -996,10 +1239,32 @@ fn cnvpr_id(tree: &RawTree, shape_node: usize) -> Option<u32> {
 }
 
 /// From an already-located shape, walk to the `paragraph_index`-th `a:p`
-/// (among `a:p` children of `p:txBody` only) then the `run_index`-th
-/// run-like child (`a:r`/`a:br`/`a:fld` together, document order) --
-/// exactly the identity [`crate::edit::find_run_mut`] resolves over the
-/// lifted model, walked here over the raw tree instead.
+/// (among `a:p` children of `p:txBody` only) — the raw-tree counterpart of
+/// [`crate::edit::set_paragraph_alignment_and_reserialize`]'s own
+/// `body.paragraphs.get(paragraph_index)` over the lifted model, and the
+/// shared first half of [`find_run_in_shape`] (factored out when
+/// [`EditTarget::Paragraph`] landed rather than duplicated, so the two
+/// target kinds can never disagree about which `a:p` a given index names).
+fn find_paragraph_in_shape(
+    tree: &RawTree,
+    shape_node: usize,
+    shape_path: &str,
+    paragraph_index: u32,
+) -> Option<(usize, String)> {
+    let (txbody, txbody_path) = child_paths(tree, shape_node, shape_path)
+        .into_iter()
+        .find(|(c, _)| has_tag(tree, *c, b"p:txBody"))?;
+    child_paths(tree, txbody, &txbody_path)
+        .into_iter()
+        .filter(|(c, _)| has_tag(tree, *c, b"a:p"))
+        .nth(paragraph_index as usize)
+}
+
+/// From an already-located shape, walk to the `paragraph_index`-th `a:p`
+/// ([`find_paragraph_in_shape`]) then the `run_index`-th run-like child
+/// (`a:r`/`a:br`/`a:fld` together, document order) -- exactly the identity
+/// [`crate::edit::find_run_mut`] resolves over the lifted model, walked
+/// here over the raw tree instead.
 fn find_run_in_shape(
     tree: &RawTree,
     shape_node: usize,
@@ -1007,13 +1272,7 @@ fn find_run_in_shape(
     paragraph_index: u32,
     run_index: u32,
 ) -> Option<(usize, String)> {
-    let (txbody, txbody_path) = child_paths(tree, shape_node, shape_path)
-        .into_iter()
-        .find(|(c, _)| has_tag(tree, *c, b"p:txBody"))?;
-    let (para, para_path) = child_paths(tree, txbody, &txbody_path)
-        .into_iter()
-        .filter(|(c, _)| has_tag(tree, *c, b"a:p"))
-        .nth(paragraph_index as usize)?;
+    let (para, para_path) = find_paragraph_in_shape(tree, shape_node, shape_path, paragraph_index)?;
     child_paths(tree, para, &para_path)
         .into_iter()
         .filter(|(c, _)| {
@@ -1028,6 +1287,11 @@ fn resolve_target_path(tree: &RawTree, part_name: &str, target: EditTarget) -> O
     let (shape_node, shape_path) = find_shape_node(tree, part_name, target.shape_id())?;
     match target {
         EditTarget::Shape { .. } => Some(shape_path),
+        EditTarget::Paragraph {
+            paragraph_index, ..
+        } => {
+            find_paragraph_in_shape(tree, shape_node, &shape_path, paragraph_index).map(|(_, p)| p)
+        }
         EditTarget::Run {
             paragraph_index,
             run_index,

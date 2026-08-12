@@ -12,11 +12,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use xenon_model::edit::{
-    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
-    set_shape_transform_and_reserialize, RunStyleEdit, ShapeTransformEdit,
+    set_paragraph_alignment_and_reserialize, set_run_color_and_reserialize,
+    set_run_style_and_reserialize, set_run_text_and_reserialize, set_shape_fill_and_reserialize,
+    set_shape_line_and_reserialize, set_shape_shadow_and_reserialize,
+    set_shape_transform_and_reserialize, RunStyleEdit, ShapeFillEdit, ShapeLineEdit,
+    ShapeShadowEdit, ShapeTransformEdit,
 };
 use xenon_model::loss::{detect_losses, DeltaKind, EditOpKind, EditTarget, LossDetectError};
 use xenon_model::object_id::ObjectId;
+use xenon_model::tree::AlignKind;
 use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
 
 // ------------------------------------------------------------- ZIP fixtures
@@ -136,6 +140,41 @@ fn xfrm_fixture_pkg() -> Vec<u8> {
     ])
 }
 
+/// One shape per `p:spPr`-slot / paragraph-alignment op scenario, all in
+/// one part so a single fixture serves every test below (each test starts
+/// from its own fresh copy, so shape reuse across tests is safe -- the same
+/// posture [`SLIDE_XFRM_XML`]'s own comment already states).
+///
+/// `id=2` empty `<p:spPr/>` (the fill fresh-insert path); `id=3` an
+/// already-authored `a:solidFill` (the solid-replace and solid->noFill
+/// paths); `id=4` an already-authored `a:noFill` (the noFill->solid path);
+/// `id=5` empty `<p:spPr/>` (the `a:ln` fresh-insert path, where ONE call
+/// bundles both line fields into one new element); `id=6` an
+/// already-authored `a:ln` carrying both `@w` and a nested `a:solidFill`
+/// (the line replace path); `id=7` empty `<p:spPr/>` (the shadow
+/// fresh-insert path); `id=8` an already-authored `a:effectLst`/
+/// `a:outerShdw` (the shadow replace and removal paths); `id=9` an
+/// `a:effectLst` carrying an `a:glow` this crate never parses (the
+/// documented wholesale-discard adversarial test); `id=10` a bystander
+/// shape with its own `a:solidFill` (the "an unrelated shape's own fill
+/// also changed" adversarial test); `id=11` a paragraph with NO `a:pPr`
+/// (the alignment fresh-insert path); `id=12` a paragraph whose `a:pPr`
+/// already carries BOTH `@lvl` and `@algn` (the alignment change path, the
+/// alignment removal path, and the "`@lvl` must pass through untouched"
+/// property); `id=13` TWO paragraphs (the "a SECOND paragraph was also
+/// aligned" adversarial test).
+const SLIDE_SPPR_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="FillFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="FillSolid"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:solidFill><a:srgbClr val="112233"/></a:solidFill></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="FillNone"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:noFill/></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="LineFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="LineExisting"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:ln w="12700"><a:solidFill><a:srgbClr val="445566"/></a:solidFill></a:ln></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="ShadowFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="8" name="ShadowExisting"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:effectLst><a:outerShdw blurRad="10" dist="20" dir="30"><a:srgbClr val="000000"><a:alpha val="40000"/></a:srgbClr></a:outerShdw></a:effectLst></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="9" name="ShadowWithGlow"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:effectLst><a:glow rad="100"><a:srgbClr val="FFFF00"/></a:glow></a:effectLst></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="10" name="FillBystander"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:solidFill><a:srgbClr val="ABCDEF"/></a:solidFill></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="11" name="AlignFresh"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>A</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="12" name="AlignExisting"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr lvl="1" algn="ctr"/><a:r><a:rPr lang="en-US" dirty="0"/><a:t>B</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="13" name="TwoParas"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>One</a:t></a:r></a:p><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Two</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn sppr_fixture_pkg() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_SPPR_XML),
+    ])
+}
+
 fn shape_id(cnvpr_id: u32) -> ObjectId {
     ObjectId::derive_shape(SLIDE_PART, cnvpr_id)
 }
@@ -151,6 +190,27 @@ fn run_target(cnvpr_id: u32, run_index: u32) -> EditTarget {
 fn shape_target(cnvpr_id: u32) -> EditTarget {
     EditTarget::Shape {
         shape_id: shape_id(cnvpr_id),
+    }
+}
+
+fn para_target(cnvpr_id: u32, paragraph_index: u32) -> EditTarget {
+    EditTarget::Paragraph {
+        shape_id: shape_id(cnvpr_id),
+        paragraph_index,
+    }
+}
+
+/// A [`ShapeShadowEdit`] with every required field filled -- that type has
+/// no `Default`/partial shape (its own doc comment: every field is
+/// required, the whole `EG_EffectProperties` slot is replaced wholesale),
+/// so the tests below vary only what they actually mean to vary.
+fn shadow(rgb_hex: &str, blur_emu: i64) -> ShapeShadowEdit {
+    ShapeShadowEdit {
+        rgb_hex: rgb_hex.to_string(),
+        alpha_pct1000: 55_000,
+        blur_emu,
+        dist_emu: 44_000,
+        direction_60kdeg: 2_700_000,
     }
 }
 
@@ -1052,5 +1112,813 @@ fn detect_losses_reports_a_clean_error_for_an_unresolvable_target() {
     assert!(
         matches!(result, Err(LossDetectError::TargetNotFound { .. })),
         "an unresolvable target must be a named error, not a panic: {result:?}"
+    );
+}
+
+// ============================================================================
+// p:spPr-slot and paragraph-alignment op coverage
+// ============================================================================
+//
+// Four more write primitives gain a typed delta contract here:
+// set_shape_fill / set_shape_line / set_shape_shadow /
+// set_paragraph_alignment (EditOpKind::ShapeFillSet, ShapeLineColorSet,
+// ShapeLineWidthSet, ShapeShadowSet, ParagraphAlignSet). Same two-part
+// shape as every block above: a per-scenario "clean" test (the real edit is
+// FULLY explained by its own claimed op, nothing left over) and an
+// adversarial test (a delta the claimed op's contract does NOT cover is
+// caught, not waved through). The adversarial half is the load-bearing one
+// -- a contract that explains everything explains nothing.
+
+// -------------------------------------------------- shape fill, clean tests
+
+#[test]
+fn shape_fill_set_fresh_solid_insert_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(2);
+    let edited = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        ShapeFillEdit::Solid {
+            rgb_hex: "FF8800".to_string(),
+        },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeFillSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:solidFill")),
+        "expected a fresh a:solidFill insertion among explained rows: {:?}",
+        summary.explained
+    );
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeAdded { attr, value } if attr == "val" && value == "FF8800"
+        )),
+        "the fresh a:srgbClr@val must be decomposed into its OWN explained \
+         row, not hidden inside the coarse element-insert row: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn shape_fill_set_solid_replacing_solid_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(3);
+    let edited = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        ShapeFillEdit::Solid {
+            rgb_hex: "445566".to_string(),
+        },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeFillSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeChanged { attr, before, after }
+                if attr == "val" && before == "112233" && after == "445566"
+        )),
+        "expected the srgbClr@val change among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn shape_fill_set_solid_replacing_no_fill_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(4);
+    let edited = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        ShapeFillEdit::Solid {
+            rgb_hex: "00FF00".to_string(),
+        },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeFillSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementRemoved { tag } if tag == "a:noFill")),
+        "the replaced a:noFill's own removal must be explained: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn shape_fill_set_no_fill_replacing_solid_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(3);
+    let edited = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        ShapeFillEdit::None,
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeFillSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:noFill")),
+        "expected the explicit a:noFill insertion among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+// -------------------------------------------------- shape line, clean tests
+
+#[test]
+fn shape_line_color_set_fresh_ln_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(5);
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        ShapeLineEdit {
+            rgb_hex: Some("123456".to_string()),
+            width_emu: None,
+        },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeLineColorSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:ln")),
+        "expected a fresh a:ln insertion among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn shape_line_width_set_fresh_ln_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(5);
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        ShapeLineEdit {
+            rgb_hex: None,
+            width_emu: Some(19_050),
+        },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeLineWidthSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeAdded { attr, value } if attr == "w" && value == "19050"
+        )),
+        "expected the fresh a:ln@w among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn shape_line_color_and_width_replacing_an_existing_ln_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(6);
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        ShapeLineEdit {
+            rgb_hex: Some("AABBCC".to_string()),
+            width_emu: Some(25_400),
+        },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeLineColorSet, EditOpKind::ShapeLineWidthSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeChanged { attr, before, after }
+                if attr == "w" && before == "12700" && after == "25400"
+        )),
+        "expected the a:ln@w change among explained rows: {:?}",
+        summary.explained
+    );
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeChanged { attr, before, after }
+                if attr == "val" && before == "445566" && after == "AABBCC"
+        )),
+        "expected the nested a:srgbClr@val change among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+// ------------------------------------------------ shape shadow, clean tests
+
+#[test]
+fn shape_shadow_set_fresh_effect_lst_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(7);
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        Some(shadow("102030", 63_500)),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeShadowSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:outerShdw")),
+        "expected the fresh a:outerShdw insertion among explained rows: {:?}",
+        summary.explained
+    );
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeAdded { attr, value } if attr == "blurRad" && value == "63500"
+        )),
+        "every attribute of the fresh subtree must be decomposed and \
+         explained on its own merits: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn shape_shadow_set_replacing_an_existing_shadow_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(8);
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        Some(shadow("FFEEDD", 99_000)),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeShadowSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeChanged { attr, before, after }
+                if attr == "blurRad" && before == "10" && after == "99000"
+        )),
+        "expected the a:outerShdw@blurRad change among explained rows: {:?}",
+        summary.explained
+    );
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeChanged { attr, before, after }
+                if attr == "val" && before == "40000" && after == "55000"
+        )),
+        "expected the nested a:alpha@val change among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn shape_shadow_removal_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(8);
+    let edited = set_shape_shadow_and_reserialize(&original, SLIDE_PART, target.shape_id(), None)
+        .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeShadowSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementRemoved { tag } if tag == "a:effectLst")),
+        "expected the whole a:effectLst removal among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+// ------------------------------------------- paragraph alignment, clean tests
+
+#[test]
+fn paragraph_align_set_fresh_ppr_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = para_target(11, 0);
+    let edited = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        0,
+        Some(AlignKind::Center),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ParagraphAlignSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeAdded { attr, value } if attr == "algn" && value == "ctr"
+        )),
+        "expected the fresh a:pPr@algn among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn paragraph_align_set_on_an_existing_ppr_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = para_target(12, 0);
+    let edited = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        0,
+        Some(AlignKind::Right),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ParagraphAlignSet],
+    )
+    .expect("detect_losses must succeed");
+
+    // `@lvl="1"` sits on the same a:pPr and is NOT part of this op's
+    // contract -- an empty `unexplained` here is also the assertion that
+    // the primitive passed it through untouched, since any change to it
+    // would land in `unexplained` with nothing to claim it.
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeChanged { attr, before, after }
+                if attr == "algn" && before == "ctr" && after == "r"
+        )),
+        "expected the a:pPr@algn change among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn paragraph_align_removal_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = para_target(12, 0);
+    let edited =
+        set_paragraph_alignment_and_reserialize(&original, SLIDE_PART, target.shape_id(), 0, None)
+            .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ParagraphAlignSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeRemoved { attr, value } if attr == "algn" && value == "ctr"
+        )),
+        "expected the a:pPr@algn removal among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+// ------------------------------------------------------- adversarial tests
+//
+// The load-bearing half. Each of these produces a genuinely real "after"
+// package (real edit.rs calls, no hand-tampering except where explicitly
+// noted) and then claims LESS than, or something OTHER than, what actually
+// happened -- the detector must catch the difference.
+
+/// The `a:ln` counterpart of
+/// `detects_an_unclaimed_offset_bundled_into_the_same_fresh_xfrm_as_a_claimed_rotation`.
+/// ONE real `set_shape_line_and_reserialize` call against a shape with no
+/// prior `a:ln` sets BOTH fields, so both land inside the same
+/// freshly-inserted `<a:ln>` element -- but `applied_ops` claims only
+/// `ShapeLineWidthSet`. The shared `fresh_ln` clause legitimately explains
+/// the element's own creation; the COLOR subtree nested inside it must
+/// still be caught, or `fresh_ln` would be a blanket amnesty for anything
+/// riding along inside a new `a:ln`.
+#[test]
+fn detects_an_unclaimed_line_color_bundled_into_the_same_fresh_ln_as_a_claimed_width() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(5);
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        ShapeLineEdit {
+            rgb_hex: Some("C0FFEE".to_string()),
+            width_emu: Some(19_050),
+        },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeLineWidthSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        summary.unexplained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeAdded { attr, value } if attr == "val" && value == "C0FFEE"
+        )),
+        "the unclaimed line COLOR bundled into the same fresh a:ln as the \
+         claimed width must be caught as unexplained: {:?}",
+        summary.unexplained
+    );
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeAdded { attr, .. } if attr == "w"
+        )),
+        "the claimed width must still be explained on its own merits: {:?}",
+        summary.explained
+    );
+}
+
+/// The mirror image of the test above: same single real call, but now only
+/// `ShapeLineColorSet` is claimed, so the `@w` attribute riding along on
+/// the same fresh `<a:ln>` is the undeclared one.
+#[test]
+fn detects_an_unclaimed_line_width_bundled_into_the_same_fresh_ln_as_a_claimed_color() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(5);
+    let edited = set_shape_line_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        ShapeLineEdit {
+            rgb_hex: Some("C0FFEE".to_string()),
+            width_emu: Some(19_050),
+        },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeLineColorSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        summary.unexplained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeAdded { attr, value } if attr == "w" && value == "19050"
+        )),
+        "the unclaimed line WIDTH bundled into the same fresh a:ln as the \
+         claimed color must be caught as unexplained: {:?}",
+        summary.unexplained
+    );
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeAdded { attr, value } if attr == "val" && value == "C0FFEE"
+        )),
+        "the claimed color must still be explained on its own merits: {:?}",
+        summary.explained
+    );
+}
+
+/// `set_shape_shadow_and_reserialize`'s own doc comment states plainly that
+/// any OTHER `CT_EffectList` child already present ("`a:glow`/
+/// `a:reflection`/`a:softEdge`/…") "is discarded, not merged with" when a
+/// shadow is written. This is therefore a REAL, documented, single-call
+/// fidelity loss -- and `ShapeShadowSet`'s contract deliberately does not
+/// absorb it: the detector reports the vanished `a:glow` rather than
+/// laundering it into `explained` alongside the shadow the caller did ask
+/// for. Shape `id=9` carries exactly that pre-existing `a:glow`.
+#[test]
+fn detects_a_wholesale_discarded_sibling_effect_as_unexplained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(9);
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        Some(shadow("000000", 50_800)),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeShadowSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        summary
+            .unexplained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementRemoved { tag } if tag == "a:glow")),
+        "the wholesale-discarded a:glow must be reported as unexplained \
+         fidelity loss, not absorbed by the shadow contract: {:?}",
+        summary.unexplained
+    );
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:outerShdw")),
+        "the requested shadow itself must still be explained: {:?}",
+        summary.explained
+    );
+}
+
+/// Two real `set_shape_fill_and_reserialize` calls (target `id=2`, then
+/// bystander `id=10`), but `applied_ops`/`target` claim only the first.
+/// The bystander's own fill change has EXACTLY the same tag/attribute shape
+/// as the claimed one -- only the tree LOCATION differs, which is precisely
+/// what path anchoring exists to tell apart.
+#[test]
+fn detects_an_unclaimed_bystander_shape_fill_as_unexplained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(2);
+    let bystander = shape_id(10);
+
+    let step1 = set_shape_fill_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        ShapeFillEdit::Solid {
+            rgb_hex: "111111".to_string(),
+        },
+    )
+    .expect("edit target shape must succeed");
+    let step2 = set_shape_fill_and_reserialize(
+        &step1,
+        SLIDE_PART,
+        bystander,
+        ShapeFillEdit::Solid {
+            rgb_hex: "222222".to_string(),
+        },
+    )
+    .expect("edit bystander shape must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &step2,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeFillSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        summary.unexplained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeChanged { attr, after, .. } if attr == "val" && after == "222222"
+        )),
+        "the bystander shape's own unclaimed fill change must be caught: {:?}",
+        summary.unexplained
+    );
+    assert!(
+        summary.explained.iter().any(|r| matches!(
+            &r.kind,
+            DeltaKind::AttributeAdded { attr, value } if attr == "val" && value == "111111"
+        )),
+        "the claimed target shape's own legitimate fill must still be \
+         explained: {:?}",
+        summary.explained
+    );
+}
+
+/// Two real `set_paragraph_alignment_and_reserialize` calls against shape
+/// `id=13`'s two paragraphs, claiming only paragraph 0. The second
+/// paragraph's `a:pPr@algn` is byte-shape-identical to the first's; only
+/// the `a:p#1`-vs-`a:p#0` breadcrumb separates them, which is the whole
+/// reason [`EditTarget::Paragraph`] resolves to the `a:p` element itself.
+#[test]
+fn detects_an_unclaimed_second_paragraph_alignment_as_unexplained() {
+    let original = sppr_fixture_pkg();
+    let target = para_target(13, 0);
+
+    let step1 = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        0,
+        Some(AlignKind::Center),
+    )
+    .expect("align paragraph 0 must succeed");
+    let step2 = set_paragraph_alignment_and_reserialize(
+        &step1,
+        SLIDE_PART,
+        target.shape_id(),
+        1,
+        Some(AlignKind::Right),
+    )
+    .expect("align paragraph 1 must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &step2,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ParagraphAlignSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        summary.unexplained.iter().any(|r| r.path.contains("a:p#1")
+            && matches!(
+                &r.kind,
+                DeltaKind::AttributeAdded { attr, value } if attr == "algn" && value == "r"
+            )),
+        "the SECOND paragraph's own unclaimed alignment must be caught, and \
+         must be identified as a:p#1: {:?}",
+        summary.unexplained
+    );
+    assert!(
+        summary.explained.iter().any(|r| r.path.contains("a:p#0")
+            && matches!(
+                &r.kind,
+                DeltaKind::AttributeAdded { attr, value } if attr == "algn" && value == "ctr"
+            )),
+        "the claimed first paragraph's own alignment must still be \
+         explained: {:?}",
+        summary.explained
+    );
+}
+
+/// Cross-slot discrimination: a real shadow edit, claimed as every OTHER
+/// shape-level `p:spPr` op this detector knows. All four claims share the
+/// same `EditTarget::Shape` and the same `p:spPr#0` path prefix, so nothing
+/// but the per-slot path formulas can tell them apart -- if any of them
+/// matched loosely on "some element was inserted under p:spPr", this would
+/// report clean.
+#[test]
+fn a_shadow_edit_is_not_explained_by_fill_line_or_transform_claims() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(7);
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        Some(shadow("ABCDEF", 12_700)),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[
+            EditOpKind::ShapeFillSet,
+            EditOpKind::ShapeLineColorSet,
+            EditOpKind::ShapeLineWidthSet,
+            EditOpKind::ShapeOffsetSet,
+        ],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        summary
+            .unexplained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:effectLst")),
+        "a shadow edit must NOT be explained by fill/line/transform claims \
+         against the same p:spPr: {:?}",
+        summary.unexplained
+    );
+    assert!(
+        summary.explained.is_empty(),
+        "no delta of a shadow edit should be explained by any of those four \
+         wrong claims: {:?}",
+        summary.explained
     );
 }
