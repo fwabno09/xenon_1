@@ -113,19 +113,22 @@ use xenon_model::edit::{
     add_slide_and_reserialize_recording, set_run_text_and_reserialize_recording,
     set_shape_transform_and_reserialize_recording, ShapeTransformEdit,
 };
+use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
+use xenon_model::tree::ShapeNode;
 use xenon_opc::changeset::ChangeSet;
 use xenon_opc::container::{read_inventory, OpcLimits};
 use xenon_opc::writer::reserialize_unedited;
 use xenon_xml::guard::XmlLimits;
 
 use crate::error::{
-    map_container_error, map_edit_error, map_package_error, map_render_slide_error,
+    json_string, map_container_error, map_edit_error, map_package_error, map_render_slide_error,
     map_write_error, XnCode, XnError,
 };
 use crate::open_options::parse_open_options;
 use crate::render::{render_slide_png_with_theme, slide_part_names};
+use crate::transaction::TxnOp;
 
 /// API-REQ-28's named byte attachment. `blobs[0]` must be named
 /// `"document"`; further blobs (fonts, oracle reference renders) are
@@ -440,6 +443,64 @@ fn validate_blobs(blobs: &[Blob<'_>]) -> Result<(), XnError> {
         ));
     }
     Ok(())
+}
+
+/// Depth-first search for the shape whose derived [`ObjectId`] renders as
+/// `hex`, descending into `p:grpSp` children — `xenon_model::edit`'s own
+/// `find_shape_mut` reaches nested shapes, so a transaction target that
+/// names one must resolve, or `apply_transaction` would refuse edits the
+/// primitive underneath it can perfectly well perform.
+///
+/// Document order, first match wins. See
+/// [`Engine::resolve_shape_target`]'s doc comment for why "first" and
+/// "only" coincide here.
+fn find_shape_by_hex(nodes: &[ShapeNode], hex: &str) -> Option<ObjectId> {
+    for node in nodes {
+        let id = node.id();
+        if id.to_hex() == hex {
+            return Some(id);
+        }
+        if let ShapeNode::Group(group) = node {
+            if let Some(found) = find_shape_by_hex(&group.children, hex) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// App. L C.2's `apply_transaction` result payload: "lists applied ops and
+/// the parts marked dirty".
+///
+/// Hand-built, like every other JSON this crate emits (no `serde_json`
+/// exists in this workspace — [`crate::json`]'s own doc comment carries the
+/// reasoning), through [`json_string`] so a target or part name carrying a
+/// quote or a backslash cannot break the envelope. Field order is fixed
+/// and pinned by this module's own tests, the same posture
+/// [`crate::error::XnError::record`]'s field-order test established.
+///
+/// `reset_all` contributes an entry with no `target` field at all rather
+/// than a `"target":null` placeholder: it addresses the session, not an
+/// object, and a null would invite a consumer to treat "no target" and
+/// "target unknown" as the same thing.
+fn transaction_result_json(ops: &[TxnOp], dirty_parts: Vec<String>) -> String {
+    let applied: Vec<String> = ops
+        .iter()
+        .map(|op| match op.target() {
+            Some(target) => format!(
+                "{{\"op\":{},\"target\":{}}}",
+                json_string(op.name()),
+                json_string(target)
+            ),
+            None => format!("{{\"op\":{}}}", json_string(op.name())),
+        })
+        .collect();
+    let parts: Vec<String> = dirty_parts.iter().map(|p| json_string(p)).collect();
+    format!(
+        "{{\"result_version\":\"0.1\",\"applied\":[{}],\"dirty_parts\":[{}]}}",
+        applied.join(","),
+        parts.join(",")
+    )
 }
 
 impl Engine {
@@ -1192,6 +1253,262 @@ impl Engine {
             .map_err(|e| map_edit_error("add_slide", &e))?;
         self.adopt_mutation("add_slide", bytes, unit)?;
         Ok(new_part)
+    }
+
+    /// SPEC-07's `apply_transaction` (App. L C.2 / SPEC-01 DM-REQ-17/18):
+    /// the one mutation entry point every binding shares. `txn_json` is
+    /// `{"ops":[...]}` over the frozen v0.1 op set; the return value is the
+    /// result JSON described below.
+    ///
+    /// **What this adds is reach, not capability.** The three ops dispatch
+    /// to [`Engine::set_run_text`], [`Engine::set_shape_transform`] and
+    /// [`Engine::reset_mutations`], which have existed and been tested for
+    /// several runs. Their value is that they were unreachable from
+    /// `xenon-ffi`/`xenon-wasm`: `crates/xenon-core/tests/layer_check.rs`'s
+    /// ARCH-REQ-1 edge set forbids those crates from calling
+    /// `xenon_model::edit` directly, and the typed Rust signatures
+    /// (`ObjectId`, `ShapeTransformEdit`) do not cross a C ABI anyway.
+    /// DM-REQ-17's whole design — "mutation crosses every boundary as one
+    /// `apply_transaction(txn_json)` call" — is what this method
+    /// implements. The grammar itself lives in [`crate::transaction`];
+    /// read that module's doc comment for the op set, the `E_INVALID_ARG`
+    /// vs. `E_MUTATION_REJECTED` split, and the one target form it
+    /// recognizes but cannot resolve.
+    ///
+    /// **Atomicity (DM-REQ-18), and how it is actually achieved.** The
+    /// spec's implementation sketch is "validate *all* ops first ... on
+    /// any failure, undo in reverse". This method does the first half only
+    /// as far as it honestly can — the grammar and DM-REQ-17's value
+    /// ranges are checked before anything is applied, and so is every op's
+    /// *target resolution* ([`Engine::resolve_shape_target`], the
+    /// "targets resolve" clause) — and then achieves the rest with a
+    /// **snapshot/rollback** around the whole op list rather than per-op
+    /// undo entries: the remaining refusals (a paragraph/run ordinal past
+    /// the end of a real shape, text carrying a character XML 1.0 forbids,
+    /// a shape with no `p:spPr` to write an `a:xfrm` into) are the write
+    /// primitive's own to detect and it detects them mid-apply. What
+    /// DM-REQ-18 actually requires is observable — "no partial state is
+    /// observable from any read accessor" — and that is what the snapshot
+    /// delivers: on any failure `current`, `package` and the API-REQ-17
+    /// ChangeSet all revert to exactly their pre-call values. The cost,
+    /// stated rather than hidden, is one clone of the document bytes per
+    /// transaction (and one re-open on the failure path only); the
+    /// per-op undo journal the spec sketches would avoid that copy and is
+    /// a `xenon-model` change, not something this method can synthesize.
+    ///
+    /// **Result JSON**, App. L C.2's "lists applied ops and the parts
+    /// marked dirty":
+    /// `{"result_version":"0.1","applied":[{"op":...,"target":...}],
+    /// "dirty_parts":[...]}`. `dirty_parts` is *derived*, not declared —
+    /// it is the set of parts named by the ChangeSet records this very
+    /// transaction appended, first-appearance order, deduplicated with a
+    /// `Vec` (ARCH-REQ-18/DM-REQ-14 ban hashed containers on
+    /// output-affecting paths). Only touch records contribute, because the
+    /// two mutating ops in the frozen set produce touches and nothing
+    /// structural — pinned by this module's own
+    /// `set_run_text_records_that_mutation_instead_not_the_add_slide_one`
+    /// and `set_shape_transform_records_one_touch_per_applied_field` tests,
+    /// both of which assert `structure().is_empty()`. An op that changes
+    /// the part *set* (only `add_slide` does, and it is not in the frozen
+    /// whitelist) would need that arm added here.
+    ///
+    /// A `reset_all` transaction reports `dirty_parts:[]`: it empties the
+    /// log rather than adding to it, so there is no record to derive a
+    /// part name from. That is honest — after a reset no part is dirty
+    /// relative to the as-opened document, which is precisely what
+    /// `reset_all` means.
+    ///
+    /// **Not implemented, and not faked:** App. E's `transactions[]`
+    /// ChangeSet projection (`{txn_id, seq, op, target, old, new}`). This
+    /// method appends to the same typed [`ChangeSet`]
+    /// [`Engine::last_changeset`] already returns, so a caller sees the
+    /// mutation recorded; but no `txn_id` generation counter and no `seq`
+    /// exist anywhere in this workspace, and `last_changeset` still
+    /// returns `&ChangeSet` rather than App. E's envelope for the reasons
+    /// this module's own doc comment records. Inventing a `txn_id` here
+    /// would put a fabricated field into the one log a supervision UI is
+    /// meant to trust.
+    ///
+    /// # Errors
+    /// - `E_INVALID_ARG` for any envelope, type, op-name or target-shape
+    ///   problem (nothing has been applied: parsing precedes everything).
+    /// - `E_MUTATION_REJECTED` (catalog code 8) for a DM-REQ-17 value
+    ///   violation, for `reset_all` sharing a transaction, and for a target
+    ///   that parses but resolves to no shape on any slide of this deck.
+    /// - Whatever [`crate::error::map_edit_error`] classifies a write
+    ///   primitive's own mid-apply refusal as — `E_RANGE` for an
+    ///   out-of-range paragraph/run ordinal, `E_MUTATION_REJECTED` for
+    ///   text XML 1.0 forbids, and so on. Those errors carry the
+    ///   primitive's own stage (`set_run_text`, not `apply_transaction`),
+    ///   deliberately: the stage names where the failure was detected.
+    pub fn apply_transaction(&mut self, txn_json: &str) -> Result<String, XnError> {
+        let ops = crate::transaction::parse_transaction(txn_json)?;
+
+        // DM-REQ-17's "targets resolve" pre-validation, before any op runs:
+        // one lookup per op, answered from the document as it is *now*.
+        let mut targets: Vec<Option<(String, ObjectId)>> = Vec::with_capacity(ops.len());
+        for (index, op) in ops.iter().enumerate() {
+            match op.shape_hex() {
+                None => targets.push(None),
+                Some(hex) => {
+                    let resolved = self.resolve_shape_target(hex).ok_or_else(|| {
+                        crate::transaction::rejected(
+                            index,
+                            op.name(),
+                            op.target(),
+                            "target resolves to no shape on any slide of this document",
+                        )
+                    })?;
+                    targets.push(Some(resolved));
+                }
+            }
+        }
+
+        let snapshot_bytes = self.current.clone();
+        let snapshot_log = self.changeset.clone();
+        let touches_before = self.changeset.touches().len();
+
+        for (index, op) in ops.iter().enumerate() {
+            let target = targets.get(index).and_then(Option::as_ref);
+            if let Err(e) = self.apply_one_op(op, target) {
+                self.restore(snapshot_bytes, snapshot_log);
+                return Err(e);
+            }
+        }
+
+        Ok(transaction_result_json(
+            &ops,
+            self.dirty_parts_since(touches_before),
+        ))
+    }
+
+    /// Dispatch one already-validated op. `target` is the
+    /// [`Engine::resolve_shape_target`] answer for ops that address a
+    /// shape, and `None` for `reset_all` — an op whose target failed to
+    /// resolve never reaches here, so a missing target for a shape op is a
+    /// detected-impossible and is reported as such rather than silently
+    /// skipped.
+    fn apply_one_op(
+        &mut self,
+        op: &TxnOp,
+        target: Option<&(String, ObjectId)>,
+    ) -> Result<(), XnError> {
+        match op {
+            TxnOp::SetRunText {
+                paragraph,
+                run,
+                text,
+                ..
+            } => {
+                let (part, shape_id) = target.ok_or_else(|| {
+                    XnError::new(
+                        XnCode::Internal,
+                        "apply_transaction",
+                        "E_INTERNAL: a set_run_text op reached apply with no resolved target",
+                    )
+                })?;
+                self.set_run_text(part, *shape_id, *paragraph, *run, text)
+            }
+            TxnOp::SetShapeTransform { edit, .. } => {
+                let (part, shape_id) = target.ok_or_else(|| {
+                    XnError::new(
+                        XnCode::Internal,
+                        "apply_transaction",
+                        "E_INTERNAL: a set_shape_transform op reached apply with no resolved target",
+                    )
+                })?;
+                self.set_shape_transform(part, *shape_id, *edit)
+            }
+            TxnOp::ResetAll => {
+                self.reset_mutations();
+                Ok(())
+            }
+        }
+    }
+
+    /// Put the session back exactly as `apply_transaction` found it. Same
+    /// posture as [`Engine::reset_mutations`]'s own re-open: the bytes
+    /// being restored parsed successfully moments ago, so the re-open
+    /// cannot fail for a reason `open` did not already reject; if it
+    /// somehow did, the previously-parsed `package` is retained rather
+    /// than the engine being left holding a document that disagrees with
+    /// its own bytes.
+    fn restore(&mut self, bytes: Vec<u8>, log: ChangeSet) {
+        if let Ok(package) = Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default()) {
+            self.package = package;
+        }
+        self.current = bytes;
+        self.changeset = log;
+    }
+
+    /// Resolve a 32-hex [`ObjectId`] rendering to the slide part that owns
+    /// that shape, and the id itself.
+    ///
+    /// **Why a scan and not a lookup.** `ObjectId` is the first 16 bytes of
+    /// `sha256(part_name + "#cNvPr:" + id)` (`xenon_model::object_id`), a
+    /// one-way derivation: nothing can recover a part name from a hex
+    /// string. So the transaction grammar's `target` can only be honoured
+    /// by re-deriving candidate ids and comparing, which is what this does
+    /// — walking the deck's slides in presentation order, lifting each,
+    /// and matching every shape's own derived id (groups recursively,
+    /// since `xenon_model::edit`'s write primitives reach nested shapes
+    /// too). First match wins; ids are content-derived and collision-free
+    /// across parts by construction (the part name is *in* the hash key),
+    /// so "first" and "only" coincide.
+    ///
+    /// **Scope, stated plainly:** slides only. A shape living on a
+    /// slideLayout, slideMaster or notesSlide is not addressable by a
+    /// transaction from this slice and resolves to `None` (reported as
+    /// `E_MUTATION_REJECTED`, "resolves to no shape"). That is narrower
+    /// than DM-REQ-17's own wording, which does not restrict targets by
+    /// part kind; widening it is a matter of which part list this loop
+    /// walks, but layout/master edits also change every slide that
+    /// inherits from them, which is a loss-accounting question this slice
+    /// has no answer for.
+    ///
+    /// Reads under [`Engine::xml_limits`] — the ceilings this engine was
+    /// opened with (API-REQ-19), like every other part re-read in this
+    /// file. A slide that will not parse or lift is skipped rather than
+    /// failing the whole resolution: a broken part cannot own the target,
+    /// and the caller's real error is "target did not resolve", not that
+    /// part's own unrelated defect.
+    fn resolve_shape_target(&self, hex: &str) -> Option<(String, ObjectId)> {
+        for name in self.ordered_slide_part_names() {
+            let Some(part) = self.package.part(&name) else {
+                continue;
+            };
+            let Ok(tree) = part.xml(&self.xml_limits) else {
+                continue;
+            };
+            let mut diags = Vec::new();
+            let Ok(Some(lifted)) = lift_part(tree, &name, &mut diags) else {
+                continue;
+            };
+            if let Some(id) = find_shape_by_hex(&lifted.tree.shapes, hex) {
+                return Some((name, id));
+            }
+        }
+        None
+    }
+
+    /// The parts this transaction actually dirtied: every part named by a
+    /// ChangeSet touch appended since `touches_before`, first-appearance
+    /// order, deduplicated. `Vec::contains` rather than a `HashSet`
+    /// because ARCH-REQ-18/DM-REQ-14 ban hashed containers on
+    /// output-affecting paths and this list *is* output.
+    fn dirty_parts_since(&self, touches_before: usize) -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for touch in self
+            .changeset
+            .touches()
+            .get(touches_before..)
+            .unwrap_or_default()
+        {
+            if !parts.iter().any(|p| p == &touch.part) {
+                parts.push(touch.part.clone());
+            }
+        }
+        parts
     }
 
     /// SPEC-07 API-REQ-17: everything this session has recorded since
@@ -2231,5 +2548,293 @@ mod tests {
             ]
         );
         assert!(engine.last_changeset().structure().is_empty());
+    }
+
+    // ----------------------------- DM-REQ-17/18 apply_transaction (App L C.2)
+
+    /// The transaction path and the typed method must be the SAME edit, not
+    /// merely both "an edit": same output bytes, same ChangeSet. This is
+    /// what proves the JSON grammar resolved the target to the right
+    /// `(part, ObjectId)` pair and passed the right indexes through — a
+    /// dispatch that hit the same primitive with different arguments would
+    /// still succeed, and would still record a touch, but could not produce
+    /// byte-identical output.
+    #[test]
+    fn apply_transaction_set_run_text_is_the_same_edit_as_the_typed_call() {
+        let mut via_txn = open_real_fixture("one-title.pptx");
+        let mut direct = open_real_fixture("one-title.pptx");
+        let hex = one_title_shape().to_hex();
+
+        let result = via_txn
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_text":{{"target":"{hex}:p0:r0","text":"Xenon Rocks"}}}}]}}"#
+            ))
+            .expect("a real transaction on a real fixture");
+        direct
+            .set_run_text(SLIDE1_PART, one_title_shape(), 0, 0, "Xenon Rocks")
+            .expect("the same edit through the typed method");
+
+        assert_eq!(
+            via_txn.document_bytes(),
+            direct.document_bytes(),
+            "the transaction must produce the identical document"
+        );
+        assert_eq!(
+            touch_rows(via_txn.last_changeset()),
+            touch_rows(direct.last_changeset())
+        );
+        assert_eq!(
+            result,
+            format!(
+                r#"{{"result_version":"0.1","applied":[{{"op":"set_run_text","target":"{hex}:p0:r0"}}],"dirty_parts":["/ppt/slides/slide1.xml"]}}"#
+            ),
+            "result JSON shape/field order is part of the contract"
+        );
+    }
+
+    /// Same equivalence proof for the transform op, and the exact result
+    /// JSON for a two-op transaction: `applied` keeps both ops in order,
+    /// `dirty_parts` deduplicates the one part they both touched.
+    #[test]
+    fn apply_transaction_dispatches_set_shape_transform_and_dedupes_dirty_parts() {
+        let mut via_txn = open_real_fixture("one-title.pptx");
+        let mut direct = open_real_fixture("one-title.pptx");
+        let hex = one_title_shape().to_hex();
+
+        let result = via_txn
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{hex}","off_emu":{{"x":123456,"y":234567}},"rot_60kdeg":1200000}}}},{{"set_run_text":{{"target":"{hex}:p0:r0","text":"Second"}}}}]}}"#
+            ))
+            .expect("a real two-op transaction");
+        direct
+            .set_shape_transform(
+                SLIDE1_PART,
+                one_title_shape(),
+                ShapeTransformEdit {
+                    off: Some((123_456, 234_567)),
+                    rot_60kdeg: Some(1_200_000),
+                    ..ShapeTransformEdit::default()
+                },
+            )
+            .expect("typed transform");
+        direct
+            .set_run_text(SLIDE1_PART, one_title_shape(), 0, 0, "Second")
+            .expect("typed run edit");
+
+        assert_eq!(via_txn.document_bytes(), direct.document_bytes());
+        assert_eq!(
+            touch_rows(via_txn.last_changeset()),
+            touch_rows(direct.last_changeset())
+        );
+        assert_eq!(
+            via_txn.last_changeset().touches().len(),
+            3,
+            "two transform fields plus one run touch"
+        );
+        assert_eq!(
+            result,
+            format!(
+                r#"{{"result_version":"0.1","applied":[{{"op":"set_shape_transform","target":"{hex}"}},{{"op":"set_run_text","target":"{hex}:p0:r0"}}],"dirty_parts":["/ppt/slides/slide1.xml"]}}"#
+            )
+        );
+    }
+
+    /// DM-REQ-18, the headline: a transaction whose SECOND op fails leaves
+    /// nothing of its FIRST behind. The control engine proves op 1 really
+    /// does change the document, so the rollback below is undoing real work
+    /// rather than passing vacuously.
+    #[test]
+    fn a_failing_second_op_rolls_the_whole_transaction_back() {
+        let original = fs::read(corpus_path("one-title.pptx")).expect("read fixture");
+        let hex = one_title_shape().to_hex();
+        let first_op = format!(
+            r#"{{"set_shape_transform":{{"target":"{hex}","off_emu":{{"x":123456,"y":234567}}}}}}"#
+        );
+
+        let mut control = open_real_fixture("one-title.pptx");
+        control
+            .apply_transaction(&format!(r#"{{"ops":[{first_op}]}}"#))
+            .expect("op 1 alone must apply");
+        assert_ne!(
+            control.document_bytes(),
+            original.as_slice(),
+            "precondition: op 1 really does change the document"
+        );
+
+        let mut engine = open_real_fixture("one-title.pptx");
+        let err = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{first_op},{{"set_run_text":{{"target":"{hex}:p0:r99","text":"nope"}}}}]}}"#
+            ))
+            .expect_err("run ordinal 99 does not exist");
+
+        assert_eq!(err.code(), 6, "the primitive's own E_RANGE, not a new code");
+        assert_eq!(err.name(), "E_RANGE");
+        assert_eq!(
+            engine.document_bytes(),
+            original.as_slice(),
+            "op 1 must have been rolled back"
+        );
+        assert!(engine.last_changeset().touches().is_empty());
+        assert!(engine.last_changeset().structure().is_empty());
+        assert_eq!(engine.slide_count(), 1);
+    }
+
+    /// The rollback restores the state the transaction STARTED from, not
+    /// the as-opened document — the distinction between a real snapshot and
+    /// a `reset_mutations` shortcut. A prior `add_slide` must survive a
+    /// failed transaction whole, log included.
+    #[test]
+    fn rollback_restores_the_pre_transaction_state_not_the_as_opened_one() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        engine
+            .add_slide()
+            .expect("a mutation before the transaction");
+        let before_bytes = engine.document_bytes().to_vec();
+        // Owned, because the assertion below outlives the borrow the
+        // transaction needs.
+        let before_touches: Vec<(String, Option<String>)> = touch_rows(engine.last_changeset())
+            .into_iter()
+            .map(|(part, path)| (part.to_string(), path.map(str::to_string)))
+            .collect();
+        let hex = one_title_shape().to_hex();
+
+        let err = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{hex}","off_emu":{{"x":1,"y":2}}}}}},{{"set_run_text":{{"target":"{hex}:p0:r99","text":"nope"}}}}]}}"#
+            ))
+            .expect_err("run ordinal 99 does not exist");
+
+        assert_eq!(err.code(), 6);
+        assert_eq!(engine.document_bytes(), before_bytes.as_slice());
+        let after_touches: Vec<(String, Option<String>)> = touch_rows(engine.last_changeset())
+            .into_iter()
+            .map(|(part, path)| (part.to_string(), path.map(str::to_string)))
+            .collect();
+        assert_eq!(after_touches, before_touches);
+        assert_eq!(engine.last_changeset().structure().len(), 4);
+        assert_eq!(
+            engine.slide_count(),
+            2,
+            "the pre-transaction add_slide must survive the rollback"
+        );
+    }
+
+    /// A target that is spelled correctly but names no shape is
+    /// `E_MUTATION_REJECTED` — catalog code 8, produced by the transaction
+    /// layer's own pre-apply resolution pass, with DM-REQ-17's per-op
+    /// error detail. Nothing is applied, and the *first* op never runs.
+    #[test]
+    fn an_unresolvable_target_is_mutation_rejected_before_anything_applies() {
+        let original = fs::read(corpus_path("one-title.pptx")).expect("read fixture");
+        let mut engine = open_real_fixture("one-title.pptx");
+        let real = one_title_shape().to_hex();
+        let ghost = ObjectId::derive_shape(SLIDE1_PART, 99_999).to_hex();
+
+        let err = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_text":{{"target":"{real}:p0:r0","text":"first"}}}},{{"set_shape_transform":{{"target":"{ghost}","flip_h":true}}}}]}}"#
+            ))
+            .expect_err("the ghost target must be refused");
+
+        assert_eq!(err.code(), 8);
+        assert_eq!(err.name(), "E_MUTATION_REJECTED");
+        assert!(
+            err.record().contains("\"op_index\":1"),
+            "the per-op detail must name the offending op: {}",
+            err.record()
+        );
+        assert_eq!(engine.document_bytes(), original.as_slice());
+        assert!(engine.last_changeset().touches().is_empty());
+    }
+
+    /// `reset_all` is how `reset_mutations` crosses the C ABI (App. L C.2's
+    /// own words). Through a transaction it must do exactly what the typed
+    /// method does — restore the opened bytes and empty the log — and
+    /// report no dirty parts, because after a reset none are dirty.
+    #[test]
+    fn reset_all_through_a_transaction_restores_the_opened_document() {
+        let original = fs::read(corpus_path("one-title.pptx")).expect("read fixture");
+        let mut engine = open_real_fixture("one-title.pptx");
+
+        engine.add_slide().expect("add_slide");
+        assert_ne!(engine.document_bytes(), original.as_slice());
+
+        let result = engine
+            .apply_transaction(r#"{"ops":[{"reset_all":{}}]}"#)
+            .expect("reset_all must apply");
+
+        assert_eq!(
+            result,
+            r#"{"result_version":"0.1","applied":[{"op":"reset_all"}],"dirty_parts":[]}"#
+        );
+        assert_eq!(engine.document_bytes(), original.as_slice());
+        assert!(engine.last_changeset().touches().is_empty());
+        assert!(engine.last_changeset().structure().is_empty());
+        assert_eq!(engine.slide_count(), 1);
+    }
+
+    /// A malformed envelope is `E_INVALID_ARG` at the `Engine` surface too,
+    /// and — parsing preceding every side effect — cannot have applied
+    /// anything. The empty op list is the boundary case: legal, applies
+    /// nothing, and says so.
+    #[test]
+    fn a_malformed_envelope_is_invalid_arg_and_an_empty_one_is_a_legal_no_op() {
+        let original = fs::read(corpus_path("one-title.pptx")).expect("read fixture");
+        let mut engine = open_real_fixture("one-title.pptx");
+
+        let err = engine
+            .apply_transaction(r#"{"ops":[{"set_run_text":{"text":"no target"}}]}"#)
+            .expect_err("a target-less op must be refused");
+        assert_eq!(err.code(), 1);
+        assert_eq!(err.name(), "E_INVALID_ARG");
+        assert_eq!(engine.document_bytes(), original.as_slice());
+        assert!(engine.last_changeset().touches().is_empty());
+
+        assert_eq!(
+            engine
+                .apply_transaction(r#"{"ops":[]}"#)
+                .expect("an empty op list is a legal transaction"),
+            r#"{"result_version":"0.1","applied":[],"dirty_parts":[]}"#
+        );
+        assert_eq!(engine.document_bytes(), original.as_slice());
+    }
+
+    /// The target resolver is a real search over the document, not a
+    /// re-derivation from a part name the caller handed over — the JSON
+    /// never names a part at all.
+    ///
+    /// `corpus/00_smoke/anim-timing.pptx` is the fixture that can prove it:
+    /// its slide 1 and slide 2 each author a shape with the SAME
+    /// `p:cNvPr@id="2"` (read out of `tools/fixture-src/00_smoke/
+    /// anim-timing/ppt/slides/slide{1,2}.xml`). The two `ObjectId`s differ
+    /// only because the part name is inside the derivation key, so landing
+    /// on slide 2 — asserted by the part named in the ChangeSet touch —
+    /// cannot be an accident of always picking the first slide.
+    #[test]
+    fn a_target_on_a_later_slide_resolves_to_that_slides_own_part() {
+        let mut engine = open_real_fixture("anim-timing.pptx");
+        let slide2 = "/ppt/slides/slide2.xml";
+        let shape = ObjectId::derive_shape(slide2, 2);
+        assert_ne!(
+            shape,
+            ObjectId::derive_shape(SLIDE1_PART, 2),
+            "precondition: the two same-cNvPr-id shapes have different ids"
+        );
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{}","off_emu":{{"x":11,"y":22}}}}}}]}}"#,
+                shape.to_hex()
+            ))
+            .expect("slide 2's own shape must resolve");
+
+        assert_eq!(
+            touch_rows(engine.last_changeset()),
+            vec![(
+                slide2,
+                Some(format!("shape({})/spPr/xfrm/off", shape.to_hex()).as_str())
+            )]
+        );
     }
 }

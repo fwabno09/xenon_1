@@ -92,6 +92,20 @@
 //! `E_RESOURCE` classification this run, motivated by `thumbnail_png`
 //! being the first caller likely to hit a render-pixel ceiling in
 //! practice).
+//!
+//! **Eighth slice (this run)**: [`transaction`] +
+//! [`engine::Engine::apply_transaction`] — SPEC-01 DM-REQ-17's "mutation
+//! crosses every boundary as one `apply_transaction(txn_json)` call". This
+//! is a *grammar* on top of mutation methods that already existed
+//! (`set_run_text`, `set_shape_transform`, `reset_mutations`), not new
+//! mutation capability: it is what lets `xenon-ffi`'s `xn_apply_transaction`
+//! and `xenon-wasm` reach them at all, since ARCH-REQ-1 forbids those
+//! crates from calling `xenon_model::edit` themselves. The
+//! transaction-level atomicity DM-REQ-18 requires is real and tested
+//! (snapshot/rollback around the whole op list); what is *not* here is
+//! App. E's `{txn_id, seq, op, target, old, new}` ChangeSet projection —
+//! `last_changeset` still returns the typed log, for the reasons
+//! [`engine`]'s own module doc comment already records.
 #![forbid(unsafe_code)]
 
 pub mod bundle;
@@ -122,6 +136,12 @@ pub mod theme;
 /// consumer `xenon-anim` has. See the module's own doc comment for
 /// exactly which Appendix E §3 fields it fills and which it cannot.
 pub(crate) mod timeline;
+/// SPEC-01 DM-REQ-17's frozen transaction grammar — the JSON envelope
+/// `engine::Engine::apply_transaction` dispatches. See the module's own doc
+/// comment for the three-op scope, the `E_INVALID_ARG` vs.
+/// `E_MUTATION_REJECTED` split, and the one target form it recognizes but
+/// does not resolve.
+pub(crate) mod transaction;
 /// SPEC-06's first production `verify()` entry point: see the module's
 /// own doc comment for exactly what real-file wiring lands here and what
 /// (most of the taxonomy, all three oracles) honestly still does not.
