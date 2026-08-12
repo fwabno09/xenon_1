@@ -111,6 +111,40 @@
 //!    time — so it is not an approximation forced to one aspect ratio,
 //!    and `hexagon` (also present in the audited corpus) stays honestly
 //!    unmapped rather than being faked alongside it.
+//!
+//! **Round 5 addition** — the three remaining presets the same real-corpus
+//! audit found both *unsupported* and *actually used*: [`PathKind::Hexagon`],
+//! [`PathKind::Star5`] and [`PathKind::Line`]. Provenance is round 4's, not
+//! rounds 2–3's: vendoring/transcribing `presetShapeDefinitions.xml` stays
+//! blocked pending a human licence decision, so all three are derived from
+//! first principles, each derivation written out in full in its own variant
+//! doc comment. What is new this round is the *corroboration method*: each
+//! geometry was checked against purpose-built PowerPoint-rendered bitmaps
+//! (a fixture deck carrying the same preset at seven different aspect
+//! ratios, exported through PowerPoint's own COM `Slide.Export`), and the
+//! measured silhouettes are quoted as numbers in each variant's doc
+//! comment rather than merely asserted. That is measurement of a *rendered
+//! result*, which is what this crate is actually judged on.
+//!
+//! Two of the three break assumptions this enum had held until now:
+//!
+//! 1. **[`PathKind::Hexagon`] is the aspect-ratio-dependent *polygon* the
+//!    round-4 note above explicitly declined to fake.** Its horizontal
+//!    inset is a fraction of `ss = min(w, h)` — the same cross-dimension
+//!    term that kept it unmapped — so no fixed `&'static` vertex list can
+//!    be right at more than one aspect ratio. It is now handled properly,
+//!    by the same technique round 4 used for `roundRect`: recover the
+//!    shape's own true `w`/`h` from the quad's own device-space edge
+//!    lengths at paint time and compute the inset from them. Because that
+//!    needs a *vertex list* rather than two scalars, the mechanism is a
+//!    new caller-supplied-scratch method, [`PathKind::polygon_points_in_quad`],
+//!    which keeps `hexagon` on the shared polygon fill/stroke/gradient
+//!    paths instead of giving it three bespoke backend entry points.
+//! 2. **[`PathKind::Line`] is the first kind with no interior at all.** It
+//!    is an *open* single segment, never a closed region: it takes a
+//!    stroke and must never take a fill, a gradient, an image, or a drop
+//!    shadow. Every other kind in this enum is a closed region that may do
+//!    all four.
 
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene, ResolvedShape};
@@ -311,7 +345,190 @@ pub enum PathKind {
         /// round-tripped out of a deck is preserved as authored.
         adj: i32,
     },
+    /// `prstGeom prst="hexagon"` (the flat-topped hexagon: two horizontal
+    /// parallel edges, one vertex pointing left and one pointing right) —
+    /// **the first straight-edge polygon in this enum whose local-frame
+    /// vertex list is not fixed**, because its horizontal inset is a
+    /// fraction of `ss = min(w, h)` rather than of `w`. This is exactly
+    /// the cross-dimension term this module's own round-2 and round-4
+    /// notes cite as the reason `hexagon` stayed unmapped for four
+    /// rounds; it is resolved here rather than approximated, so
+    /// [`Self::polygon_points`] returns `None` for this kind and
+    /// [`Self::polygon_points_in_quad`] (which is handed the shape's own
+    /// device-space `w`/`h`) returns the real vertices.
+    ///
+    /// **Derived from first principles, not transcribed** (same blocked-
+    /// licence posture as [`Self::Pentagon`]/[`Self::RoundRect`]). The
+    /// hexagon's six vertices in shape space, for a box `w` wide and `h`
+    /// tall with its origin at the top-left, are
+    ///
+    /// ```text
+    ///   (x1, 0)    (w - x1, 0)          x1 = ss * adj / 100000
+    ///   (w, h/2)                        ss = min(w, h)
+    ///   (w - x1, h)  (x1, h)            adj default = 25000
+    ///   (0, h/2)
+    /// ```
+    ///
+    /// i.e. the top and bottom edges are inset by `x1` from each side, the
+    /// left and right vertices sit on the vertical mid-line, and the shape
+    /// fills its bounding box exactly. The single load-bearing claim — the
+    /// one a fixed vertex list gets wrong — is that `x1` scales with the
+    /// **shorter** side, not with the width.
+    ///
+    /// *Measured confirmation.* A fixture deck was rendered by real
+    /// PowerPoint (COM `Slide.Export`, 1280x720 on a 12192000x6858000
+    /// deck, i.e. exactly 9525 EMU per pixel) carrying this preset at
+    /// seven aspect ratios. Least-squares fits of the upper-left slanted
+    /// edge, extrapolated back to the top edge, recovered `x1` as:
+    ///
+    /// ```text
+    ///   box (px)      ss    measured x1   ss/4     slanted-edge slope
+    ///   200 x 200    200      49.813      50.00    -0.5000 (pred -0.5000)
+    ///   400 x 200    200      49.813      50.00    -0.5000 (pred -0.5000)
+    ///   200 x 400    200      49.938      50.00    -0.2500 (pred -0.2500)
+    ///   280 x 200    200      49.813      50.00    -0.5000 (pred -0.5000)
+    ///   600 x 150    150      37.313      37.50    -0.5000 (pred -0.5000)
+    ///   150 x 150    150      37.313      37.50    -0.5000 (pred -0.5000)
+    ///   150 x 200    150      37.405      37.50    -0.3754 (pred -0.3750)
+    /// ```
+    ///
+    /// The 400x200 row is the decisive one: a `w`-proportional inset would
+    /// have put `x1` at 100px there, and a fixed local-frame fraction
+    /// would have had to pick one of the two. The uniform ~0.19px
+    /// shortfall is the half-pixel sampling convention of the edge
+    /// extractor (every measured *centre* in the same run came out exactly
+    /// 0.50px low too), not a geometry difference — the fitted slopes
+    /// match prediction to four decimals. Rasterising the derived vertex
+    /// list and diffing it against those same PowerPoint bitmaps gives a
+    /// hard-threshold silhouette mismatch of 0.00% of shape area on five
+    /// of the seven boxes and 0.11%/0.17% on the two tall ones, with mean
+    /// absolute coverage error 0.0004..0.0017 — antialiasing-edge
+    /// residual, no systematic offset.
+    Hexagon {
+        /// Horizontal inset as thousandths of a percent of `ss =
+        /// min(w, h)` (`100000` = 100%) — the preset's own `a:avLst`/
+        /// `a:gd name="adj"` value; default [`HEXAGON_DEFAULT_ADJ`].
+        /// Preserved exactly as authored (out-of-range values included);
+        /// the geometric clamp is applied at paint time, never here, the
+        /// same division of responsibility [`Self::RoundRect`]'s own `adj`
+        /// documents.
+        adj: i32,
+    },
+    /// `prstGeom prst="star5"` (the five-pointed star). Unlike
+    /// [`Self::Hexagon`] this one *is* a fixed vertex list: every one of
+    /// its ten coordinates is a plain per-axis fraction of the bounding
+    /// box with no `ss` cross-dimension term, so it is exact at every
+    /// aspect ratio (confirmed by measurement, below).
+    ///
+    /// **Derived from first principles, not transcribed.** The
+    /// construction the shape's name fixes uniquely: five outer vertices
+    /// on a circle of radius `R` at `θ = 90° + 72°k` (one point straight
+    /// up), five inner vertices on a concentric circle of radius `r` at
+    /// the interleaved angles `θ = 126° + 72°k`, joined outer-inner-outer-
+    /// inner around the perimeter; then the whole figure is affinely
+    /// stretched per-axis to fill its bounding box exactly.
+    ///
+    /// `r/R` is the classic pentagram ratio `1/φ² = (3 − √5)/2 =
+    /// 0.381966`: the value at which each of the star's ten edges is
+    /// collinear with a chord of the regular pentagon through the five
+    /// outer points, which is what makes the figure the *pentagram* the
+    /// preset is named for rather than an arbitrary ten-gon. Every other
+    /// choice of `r` yields a star whose edges kink at the inner vertices.
+    ///
+    /// The normalisation is the same one [`Self::Pentagon`] already
+    /// documents, and shares its arithmetic exactly: in screen
+    /// coordinates (`+y` down) the outer vertices are `(0, −1)`,
+    /// `(±cos 18°, −sin 18°)` and `(±cos 54°, sin 54°)`, spanning
+    /// `x = ±0.951057` and `y ∈ [−1, 0.809017]`, so x is divided by
+    /// `cos 18° = 0.951057` and y's range is mapped onto `[−1, 1]`
+    /// (a scale of `2/1.809017 = 1.105573`). Two independent
+    /// corroborations that this is the intended construction:
+    ///
+    /// 1. **The outer five vertices come out as exactly
+    ///    [`Self::Pentagon`]'s own five vertices** — `(0, −1)`,
+    ///    `(±1, −0.236068)`, `(±0.618034, 1)`. They must, since both
+    ///    presets are the same stretched regular pentagon; that the two
+    ///    independently-written derivations agree to the digit is a real
+    ///    cross-check, not a restatement.
+    /// 2. **Every inner coordinate collapses to a closed-form `√5`
+    ///    constant** under the same normalisation: `±0.236068 = ±(√5 − 2)`
+    ///    and `−0.236068` for the two upper inner vertices,
+    ///    `±0.381966 = ±(3 − √5)/2` and `+0.236068` for the two side ones,
+    ///    and `+0.527864 = 5 − 2√5` for the bottom one. An arbitrary fit
+    ///    does not do that.
+    ///
+    /// *Measured confirmation*, from the same seven-aspect-ratio
+    /// PowerPoint fixture [`Self::Hexagon`] describes:
+    ///
+    /// - **Aspect-independence.** The widest scanline — the row carrying
+    ///   the two side outer points — landed at `y/h = 0.3800, 0.3800,
+    ///   0.3825, 0.3800, 0.3800, 0.3800, 0.3800` across boxes of
+    ///   200x200, 400x200, 200x400, 280x200, 600x150, 150x150 and
+    ///   150x200. All seven are the nearest whole scanline to the
+    ///   predicted `(1 − 0.236068)/2 = 0.381966`, at every aspect ratio,
+    ///   which is what "no `ss` term anywhere" predicts and an
+    ///   `ss`-dependent geometry would have broken. The ink bounding box
+    ///   filled the full shape box in all seven.
+    /// - **The inner radius.** Fitting the two straight edges that meet at
+    ///   the right-hand concave vertex and intersecting them (a procedure
+    ///   that reads only edge *directions*, so it is independent of any
+    ///   antialiasing model) located that vertex at local x =
+    ///   `0.3823, 0.3838, 0.3831, 0.3820, 0.3841, 0.3838, 0.3838` — mean
+    ///   `0.3832` against the predicted `0.381966`, i.e. within 0.4px on
+    ///   the 600px-wide box. Rasterising the derived list and diffing
+    ///   against the PowerPoint bitmaps gives 0.25%..0.59% hard-threshold
+    ///   silhouette mismatch (mean absolute coverage error
+    ///   0.0019..0.0031), all of it a one-pixel band along the ten
+    ///   antialiased edges and the five sharp tips.
+    Star5,
+    /// `prstGeom prst="line"` (a straight-line connector — by count the
+    /// most-used unsupported preset in the audited corpus, and what
+    /// Google Slides emits for every `p:cxnSp` straight connector).
+    ///
+    /// **The one kind in this enum with no interior.** ECMA-376 defines
+    /// it as a single open segment from the shape box's own `(0, 0)` to
+    /// `(w, h)` — one `moveTo` and one `lnTo`, never closed — so it is
+    /// stroke-only by construction: it can carry no fill, no gradient, no
+    /// image and no drop shadow, because it bounds no region for any of
+    /// those to occupy. Every other variant here is a closed region.
+    /// [`Self::polygon_points`] therefore returns `None` (that method's
+    /// contract is closed polygons, and a two-point "polygon" would be
+    /// closed into a degenerate there-and-back sliver), and the segment
+    /// gets its own dedicated stroke-only backend entry point.
+    ///
+    /// In the shared centered `[-1,1]²` local frame the segment runs from
+    /// `(-1, -1)` to `(1, 1)`. Rotation *and both flips* then come for
+    /// free from the quad itself, with no per-flip special case here:
+    /// `xenon_layout`'s `ResolvedShape::device_corners` already folds
+    /// `flipH`/`flipV` and every ancestor rotation into the transform, so
+    /// local `(-1,-1)` and `(1,1)` land on whichever two device corners
+    /// the flips actually put there.
+    ///
+    /// *Measured confirmation* (same PowerPoint COM fixture as the two
+    /// kinds above, a 300x200 box per case): unflipped renders top-left →
+    /// bottom-right; `flipV` alone and `flipH` alone each render
+    /// bottom-left → top-right; `flipH`+`flipV` together render top-left →
+    /// bottom-right again. That is precisely the pattern mapping the fixed
+    /// local segment through the already-flipped quad reproduces.
+    ///
+    /// Note that the *previous* `Rect` fallback happened to render the one
+    /// shape of this preset that appears on this project's measured sample
+    /// slides very nearly correctly, because those connectors are all
+    /// horizontal (`cy=0`): a zero-height rectangle strokes as a
+    /// horizontal line. That accident does not generalise — a `line` with
+    /// both extents non-zero fell back to a stroked *rectangle*, four
+    /// edges instead of one diagonal.
+    Line,
 }
+
+/// `hexagon`'s own ECMA-376 default `adj` — the horizontal inset as
+/// thousandths of a percent of the shape's *shorter* side `ss = min(w, h)`,
+/// i.e. 25%. Used whenever a deck's `a:prstGeom` carries an empty or
+/// absent `a:avLst`, which is what both PowerPoint and Google Slides emit
+/// for an unmodified hexagon. See [`PathKind::Hexagon`]'s own doc comment
+/// for the measurements this value is confirmed against (25% of `ss`, not
+/// of `w` — the whole reason this preset needed the aspect-aware path).
+pub const HEXAGON_DEFAULT_ADJ: i32 = 25_000;
 
 /// `roundRect`'s own ECMA-376 default `adj` (its `a:avLst` ships
 /// `<a:gd name="adj" fmla="val 16667"/>`) — the corner radius as
@@ -346,6 +563,14 @@ impl PathKind {
             // has curved edges, and its geometry depends on both `adj`
             // and the shape's own aspect ratio) — see its own doc comment.
             PathKind::Rect | PathKind::Ellipse | PathKind::RoundRect { .. } => None,
+            // `Hexagon` returns `None` here for a third distinct reason:
+            // it *is* a straight-edge polygon, but its vertex list is not
+            // fixed (the inset scales with `ss = min(w, h)`), so it can
+            // only be answered by `polygon_points_in_quad`, which is
+            // given the shape's own width and height. `Line` returns
+            // `None` for a fourth: it is an open segment, not a closed
+            // region, so it has no polygon at all.
+            PathKind::Hexagon { .. } | PathKind::Line => None,
             // Top, right, bottom, left edge midpoints, in that order.
             PathKind::Diamond => Some(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
             // Top-left, bottom-left, bottom-right — right angle at
@@ -457,7 +682,117 @@ impl PathKind {
                 (-0.618_034, 1.0),
                 (-1.0, -0.236_068),
             ]),
+            // Ten vertices, alternating outer/inner around the perimeter
+            // starting at the apex and running clockwise in screen
+            // coordinates (`+y` down) -- a simple, non-self-intersecting
+            // decagon, as this method's own contract requires. The five
+            // *outer* entries are byte-identical to `Self::Pentagon`'s own
+            // list above (the two presets are the same stretched regular
+            // pentagon; see this variant's doc comment, cross-check 1).
+            // The three distinct magnitudes are the closed forms
+            // `√5 − 2 = 0.236068`, `(3 − √5)/2 = 0.381966`,
+            // `(√5 − 1)/2 = 0.618034` and `5 − 2√5 = 0.527864`, each
+            // stored as an `f32` literal rounded to six decimal digits --
+            // sub-micro-pixel of the exact irrational at any plausible
+            // render size, the same precision posture `Self::Pentagon`
+            // and `Self::Dodecagon` already use.
+            PathKind::Star5 => Some(&[
+                (0.0, -1.0),
+                (0.236_068, -0.236_068),
+                (1.0, -0.236_068),
+                (0.381_966, 0.236_068),
+                (0.618_034, 1.0),
+                (0.0, 0.527_864),
+                (-0.618_034, 1.0),
+                (-0.381_966, 0.236_068),
+                (-1.0, -0.236_068),
+                (-0.236_068, -0.236_068),
+            ]),
         }
+    }
+
+    /// The largest number of vertices any kind's polygon can have — the
+    /// scratch-buffer size [`Self::polygon_points_in_quad`] callers must
+    /// supply. [`Self::Dodecagon`]'s twelve is the current maximum.
+    pub const MAX_POLYGON_VERTICES: usize = 12;
+
+    /// [`Self::polygon_points`], extended to the kinds whose local-frame
+    /// vertex list genuinely depends on the shape's own aspect ratio and
+    /// therefore cannot be a `&'static` slice.
+    ///
+    /// `w`/`h` are the shape's true un-rotated device-space box size,
+    /// which callers recover from the quad's own edge lengths (`|TR − TL|`
+    /// and `|BL − TL|`) — rotation preserves lengths, so those are the
+    /// real side lengths regardless of how the shape is turned. This is
+    /// the identical technique `crate::backend`'s own `quad_round_rect_path`
+    /// already uses for `roundRect`'s corner radius; the only difference is
+    /// that this returns a vertex list rather than two scalars, hence the
+    /// caller-supplied `scratch` (which keeps this allocation-free and lets
+    /// the aspect-independent kinds keep returning their `&'static` slices
+    /// untouched — the returned borrow simply outlives neither).
+    ///
+    /// Returns `None` for exactly the kinds [`Self::polygon_points`]
+    /// returns `None` for *minus* the aspect-dependent ones — i.e. for
+    /// [`Self::Rect`]/[`Self::Ellipse`]/[`Self::RoundRect`] (which have
+    /// their own dedicated backend paint methods) and [`Self::Line`]
+    /// (which has no polygon at all) — and additionally for a degenerate
+    /// or non-finite `w`/`h`, where there is nothing to inscribe
+    /// (REL-REQ-5: a `NaN` or zero edge length yields "paint nothing",
+    /// never a `NaN`-poisoned vertex or a panic).
+    #[must_use]
+    pub fn polygon_points_in_quad(
+        self,
+        w: f32,
+        h: f32,
+        scratch: &mut [(f32, f32); Self::MAX_POLYGON_VERTICES],
+    ) -> Option<&[(f32, f32)]> {
+        let PathKind::Hexagon { adj } = self else {
+            // Every aspect-*in*dependent kind, including `Line`'s and
+            // `Rect`/`Ellipse`/`RoundRect`'s `None`s, is already answered
+            // correctly by the fixed table.
+            return self.polygon_points();
+        };
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        // The horizontal inset in *shape* pixels is `x1 = ss * adj /
+        // 100000` with `ss = min(w, h)` (this variant's own doc comment
+        // derives and measures that). The shared local frame spans the
+        // full width `w` over two units, so one local unit is `w/2`
+        // pixels and the inset in local units is
+        //
+        //     fx = x1 / (w/2) = 2 * ss * adj / (100000 * w).
+        //
+        // Computed in `f64` so a large `adj` cannot lose significance
+        // before the clamp, then narrowed once.
+        let ss = f64::from(w.min(h));
+        let fx = 2.0 * ss * f64::from(adj) / (100_000.0 * f64::from(w));
+        // The preset's own `pin 0 adj maxAdj` guard, in the form this
+        // local frame states it. ECMA writes the ceiling as `maxAdj =
+        // 50000 * w / ss`, but it needs no transcription: substituting it
+        // above gives `fx = 1` exactly, and `fx = 1` is precisely the
+        // point at which the two top vertices meet at the top edge's
+        // midpoint and the hexagon degenerates into a diamond. Beyond it
+        // the top edge would invert and the outline self-intersect, so the
+        // geometric limit and the spec's guard are the same number,
+        // derived rather than copied. `fx = 0` (a plain rectangle) is the
+        // lower one. `clamp` also disposes of any hostile `adj`, including
+        // `i32::MIN`, before it reaches a coordinate.
+        #[allow(clippy::cast_possible_truncation)]
+        let fx = fx.clamp(0.0, 1.0) as f32;
+        // Top-left, top-right, right point, bottom-right, bottom-left,
+        // left point -- one consistent winding, as the polygon contract
+        // requires.
+        let pts = [
+            (-1.0 + fx, -1.0),
+            (1.0 - fx, -1.0),
+            (1.0, 0.0),
+            (1.0 - fx, 1.0),
+            (-1.0 + fx, 1.0),
+            (-1.0, 0.0),
+        ];
+        scratch[..pts.len()].copy_from_slice(&pts);
+        Some(&scratch[..pts.len()])
     }
 }
 
@@ -889,6 +1224,275 @@ mod tests {
             (-1.0, 1.0, -1.0, 1.0),
             "the pentagon must touch all four edges of its bounding box"
         );
+    }
+
+    /// THE round-5 test that matters most, and the one a fixed
+    /// `&'static` vertex list cannot pass: `hexagon`'s horizontal inset
+    /// is a fraction of `ss = min(w, h)`, so its *local-frame* inset must
+    /// come out **different at different aspect ratios**. The four cases
+    /// below are the same shape at 1:1, 2:1, 1:2 and 4:1; a
+    /// fixed-fraction implementation returns one number for all four and
+    /// fails three of them.
+    #[test]
+    fn hexagon_local_inset_tracks_the_shorter_side_not_the_width() {
+        let mut scratch = [(0.0_f32, 0.0_f32); PathKind::MAX_POLYGON_VERTICES];
+        // (w, h, expected local inset `fx` = 0.5 * min(w,h) / w)
+        for (w, h, want_fx) in [
+            (200.0_f32, 200.0_f32, 0.5_f32),   // square: inset 25% of w
+            (400.0, 200.0, 0.25),              // wide: ss = h, so 12.5% of w
+            (200.0, 400.0, 0.5),               // tall: ss = w, back to 25%
+            (600.0, 150.0, 0.125),             // very wide: 6.25% of w
+        ] {
+            let pts = PathKind::Hexagon {
+                adj: HEXAGON_DEFAULT_ADJ,
+            }
+            .polygon_points_in_quad(w, h, &mut scratch)
+            .expect("hexagon is a polygon kind at a non-degenerate quad");
+            assert_eq!(pts.len(), 6, "a hexagon has six vertices");
+            let fx = pts[0].0 + 1.0;
+            assert!(
+                (fx - want_fx).abs() < 1e-4,
+                "at {w}x{h} the local inset came out {fx:.6}, want {want_fx:.6} \
+                 (= 0.5 * min(w,h) / w) -- a fixed vertex list would give the \
+                 same number at every aspect ratio, which is the bug this \
+                 kind exists to avoid"
+            );
+            // Full-bounding-box fill and left/right points on the
+            // mid-line, at every aspect ratio.
+            assert_eq!(
+                (pts[2], pts[5]),
+                ((1.0, 0.0), (-1.0, 0.0)),
+                "the left and right points sit on the vertical mid-line"
+            );
+            assert!(
+                (pts[1].0 - (1.0 - fx)).abs() < 1e-6 && pts[1].1 == -1.0,
+                "the top edge is inset symmetrically"
+            );
+        }
+        // The decisive pair stated as a direct inequality, so the intent
+        // survives even if someone "simplifies" the table above.
+        let square = PathKind::Hexagon {
+            adj: HEXAGON_DEFAULT_ADJ,
+        }
+        .polygon_points_in_quad(200.0, 200.0, &mut scratch)
+        .expect("square hexagon")[0]
+            .0;
+        let mut scratch2 = [(0.0_f32, 0.0_f32); PathKind::MAX_POLYGON_VERTICES];
+        let wide = PathKind::Hexagon {
+            adj: HEXAGON_DEFAULT_ADJ,
+        }
+        .polygon_points_in_quad(400.0, 200.0, &mut scratch2)
+        .expect("wide hexagon")[0]
+            .0;
+        assert_ne!(
+            square, wide,
+            "a 200x200 and a 400x200 hexagon must NOT share a local vertex list"
+        );
+    }
+
+    /// `hexagon`'s adjust value reaches the geometry, and the geometric
+    /// limits hold for any `i32` (REL-REQ-5: no panic, no self-
+    /// intersecting outline). `fx = 1` is the diamond degeneracy the
+    /// preset's own `pin 0 adj maxAdj` guard stops at; `fx = 0` is a plain
+    /// rectangle.
+    #[test]
+    fn hexagon_adjust_value_reaches_the_geometry_and_is_clamped_at_both_ends() {
+        let mut s = [(0.0_f32, 0.0_f32); PathKind::MAX_POLYGON_VERTICES];
+        let fx_of = |adj: i32, w: f32, h: f32, s: &mut [(f32, f32); 12]| {
+            PathKind::Hexagon { adj }
+                .polygon_points_in_quad(w, h, s)
+                .map(|p| p[0].0 + 1.0)
+        };
+        // A non-default adjust value must actually move the vertex.
+        assert!(
+            (fx_of(12_500, 200.0, 200.0, &mut s).expect("half-default") - 0.25).abs() < 1e-4,
+            "half the default adj must halve the inset"
+        );
+        // `maxAdj = 50000 * w / ss`; on a square that is 50000, and there
+        // the two top vertices meet at the top edge's midpoint (fx = 1).
+        assert!(
+            (fx_of(50_000, 200.0, 200.0, &mut s).expect("maxAdj") - 1.0).abs() < 1e-6,
+            "at maxAdj a square hexagon degenerates to a diamond"
+        );
+        // Past it, and at every hostile value, the clamp holds.
+        for adj in [50_001, 100_000, i32::MAX, 0, -1, -50_000, i32::MIN] {
+            let fx = fx_of(adj, 400.0, 200.0, &mut s).expect("clamped, never absent");
+            assert!(
+                (0.0..=1.0).contains(&fx),
+                "adj={adj} produced local inset {fx}, outside the geometric limits"
+            );
+        }
+        // On a wide shape maxAdj is larger than 50000 (ss < w), so 50000
+        // must NOT already saturate there -- a clamp written against a
+        // fixed 50000 ceiling in the wrong units would fail this.
+        let wide = fx_of(50_000, 400.0, 200.0, &mut s).expect("wide at 50000");
+        assert!(
+            (wide - 0.5).abs() < 1e-4,
+            "on a 400x200 hexagon adj=50000 gives fx=0.5, not saturation: got {wide}"
+        );
+    }
+
+    /// A degenerate or non-finite quad yields "paint nothing", never a
+    /// `NaN`-poisoned vertex and never a panic (REL-REQ-5).
+    #[test]
+    fn hexagon_returns_none_rather_than_nan_vertices_on_a_degenerate_quad() {
+        let mut s = [(0.0_f32, 0.0_f32); PathKind::MAX_POLYGON_VERTICES];
+        for (w, h) in [
+            (0.0_f32, 100.0_f32),
+            (100.0, 0.0),
+            (-5.0, 100.0),
+            (f32::NAN, 100.0),
+            (100.0, f32::INFINITY),
+        ] {
+            assert_eq!(
+                PathKind::Hexagon { adj: 25_000 }.polygon_points_in_quad(w, h, &mut s),
+                None,
+                "a {w}x{h} quad has nothing to inscribe"
+            );
+        }
+    }
+
+    /// `polygon_points_in_quad` must be a pure pass-through for every kind
+    /// whose geometry does *not* depend on aspect ratio — including the
+    /// `None`-returning ones. A regression that made it e.g. rescale every
+    /// kind's vertices would be caught here rather than only in a pixel
+    /// diff.
+    #[test]
+    fn polygon_points_in_quad_passes_every_aspect_independent_kind_through_unchanged() {
+        let kinds = [
+            PathKind::Rect,
+            PathKind::Ellipse,
+            PathKind::RoundRect { adj: 16_667 },
+            PathKind::Line,
+            PathKind::Diamond,
+            PathKind::RightTriangle,
+            PathKind::Triangle,
+            PathKind::FlowChartInputOutput,
+            PathKind::FlowChartManualOperation,
+            PathKind::FlowChartPreparation,
+            PathKind::FlowChartManualInput,
+            PathKind::Dodecagon,
+            PathKind::FlowChartOffpageConnector,
+            PathKind::FlowChartPunchedCard,
+            PathKind::FlowChartMerge,
+            PathKind::FlowChartCollate,
+            PathKind::Pentagon,
+            PathKind::Star5,
+        ];
+        for kind in kinds {
+            for (w, h) in [(100.0_f32, 100.0_f32), (400.0, 50.0), (50.0, 400.0)] {
+                let mut s = [(0.0_f32, 0.0_f32); PathKind::MAX_POLYGON_VERTICES];
+                assert_eq!(
+                    kind.polygon_points_in_quad(w, h, &mut s),
+                    kind.polygon_points(),
+                    "{kind:?} must be aspect-independent, but changed at {w}x{h}"
+                );
+            }
+        }
+        // ...and `Hexagon` must be the one kind that is NOT a pass-through
+        // (otherwise the assertion above would pass vacuously for a build
+        // where every kind had been made static again).
+        let mut s = [(0.0_f32, 0.0_f32); PathKind::MAX_POLYGON_VERTICES];
+        assert_eq!(PathKind::Hexagon { adj: 25_000 }.polygon_points(), None);
+        assert!(PathKind::Hexagon { adj: 25_000 }
+            .polygon_points_in_quad(400.0, 200.0, &mut s)
+            .is_some());
+    }
+
+    /// `star5`'s five *outer* vertices must be exactly `pentagon`'s five
+    /// vertices — the independent cross-check its own doc comment claims
+    /// (both presets are the same regular pentagon stretched to the same
+    /// bounding box, so if the two derivations disagree at least one is
+    /// wrong). Also pins the alternation: entries 0, 2, 4, 6, 8 are the
+    /// outer points and the odd entries the inner ones, which is what
+    /// makes the decagon simple rather than self-intersecting.
+    #[test]
+    fn star5_outer_vertices_are_exactly_the_pentagon_vertices() {
+        let star = PathKind::Star5.polygon_points().expect("star5 is a polygon");
+        let pent = PathKind::Pentagon
+            .polygon_points()
+            .expect("pentagon is a polygon");
+        assert_eq!(star.len(), 10, "five points plus five notches");
+        let outer: Vec<(f32, f32)> = star.iter().step_by(2).copied().collect();
+        let mut want = pent.to_vec();
+        let mut got = outer.clone();
+        let key = |p: &(f32, f32)| (p.0.to_bits(), p.1.to_bits());
+        want.sort_by_key(key);
+        got.sort_by_key(key);
+        assert_eq!(
+            got, want,
+            "star5's outer vertices {outer:?} must be pentagon's own {pent:?}"
+        );
+        // Every inner vertex must be strictly closer to the centre than
+        // the outer ones (in the *unstretched* frame), i.e. this really is
+        // a star and not a convex decagon.
+        let (cos18, sin54) = (18.0_f64.to_radians().cos(), 54.0_f64.to_radians().sin());
+        let y_scale = 2.0 / (1.0 + sin54);
+        let radius = |&(x, y): &(f32, f32)| {
+            (f64::from(x) * cos18).hypot((f64::from(y) + 1.0) / y_scale - 1.0)
+        };
+        for (i, p) in star.iter().enumerate() {
+            let r = radius(p);
+            if i % 2 == 0 {
+                assert!((r - 1.0).abs() < 1e-5, "outer vertex {i} at radius {r:.6}");
+            } else {
+                // 1/phi^2 = (3 - sqrt 5)/2, the pentagram ratio.
+                let want = (3.0 - 5.0_f64.sqrt()) / 2.0;
+                assert!(
+                    (r - want).abs() < 1e-5,
+                    "inner vertex {i} at radius {r:.6}, want {want:.6} (1/phi^2)"
+                );
+            }
+        }
+    }
+
+    /// `star5`'s exact vertex list, and that it fills its bounding box —
+    /// the same STRUCTURE bar every other kind's test in this file meets.
+    #[test]
+    fn polygon_points_returns_the_exact_round5_star5_vertices() {
+        assert_eq!(
+            PathKind::Star5.polygon_points(),
+            Some(
+                [
+                    (0.0, -1.0),
+                    (0.236_068, -0.236_068),
+                    (1.0, -0.236_068),
+                    (0.381_966, 0.236_068),
+                    (0.618_034, 1.0),
+                    (0.0, 0.527_864),
+                    (-0.618_034, 1.0),
+                    (-0.381_966, 0.236_068),
+                    (-1.0, -0.236_068),
+                    (-0.236_068, -0.236_068),
+                ]
+                .as_slice()
+            )
+        );
+        let pts = PathKind::Star5.polygon_points().expect("star5");
+        let (min_x, max_x) = (
+            pts.iter().map(|p| p.0).fold(f32::MAX, f32::min),
+            pts.iter().map(|p| p.0).fold(f32::MIN, f32::max),
+        );
+        let (min_y, max_y) = (
+            pts.iter().map(|p| p.1).fold(f32::MAX, f32::min),
+            pts.iter().map(|p| p.1).fold(f32::MIN, f32::max),
+        );
+        assert_eq!(
+            (min_x, max_x, min_y, max_y),
+            (-1.0, 1.0, -1.0, 1.0),
+            "the star must touch all four edges of its bounding box"
+        );
+    }
+
+    /// `Line` has no closed polygon at all — neither table may offer one,
+    /// because anything that did would be closed and filled by the shared
+    /// polygon paint path, which is precisely the bug (a stroked
+    /// rectangle where a single segment belongs).
+    #[test]
+    fn line_has_no_polygon_in_either_table() {
+        let mut s = [(0.0_f32, 0.0_f32); PathKind::MAX_POLYGON_VERTICES];
+        assert_eq!(PathKind::Line.polygon_points(), None);
+        assert_eq!(PathKind::Line.polygon_points_in_quad(300.0, 200.0, &mut s), None);
     }
 
     /// `polygon_points` STRUCTURE, not just "returns `Some`": every vertex

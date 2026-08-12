@@ -755,6 +755,20 @@ pub trait RasterBackend {
         adj: i32,
         gradient: &LinearGradient,
     );
+    /// Stroke the single open segment `crate::scene::PathKind::Line`
+    /// describes — `quad`'s own top-left corner to its bottom-right one,
+    /// i.e. local `(-1, -1)` to `(1, 1)` through the same shared frame
+    /// every other method here uses (so rotation and both flips arrive
+    /// already baked into `quad`, with no special case needed here).
+    ///
+    /// **Deliberately has no `fill_*` sibling**, and that asymmetry is the
+    /// point rather than an omission: `line` is the one preset with no
+    /// interior at all (see `crate::scene::PathKind::Line`), so there is
+    /// no region for a fill, a gradient, an image or a shadow to occupy.
+    /// Giving it only a stroke entry point makes "a line is never filled"
+    /// a property of this trait's own shape rather than a rule the
+    /// renderer has to remember to follow.
+    fn stroke_quad_line(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32, style: StrokeStyle);
     /// Paint `image` mapped onto `quad`'s true (possibly rotated/
     /// flipped) device-space parallelogram — the sub-rect `image.crop`
     /// (`a:srcRect`) selects of `image`'s own pixel bounds (the full
@@ -1134,6 +1148,43 @@ fn quad_polygon_path(quad: &QuadPath, local_points: &[(f32, f32)]) -> Option<tin
         pb.line_to(dx, dy);
     }
     pb.close();
+    pb.finish()
+}
+
+/// The single open segment `crate::scene::PathKind::Line` describes,
+/// inscribed in `quad`'s true parallelogram: local `(-1, -1)` to `(1, 1)`
+/// mapped through the same [`quad_ellipse_transform`] every other local-
+/// frame path here uses, which is exactly `quad`'s own top-left and
+/// bottom-right corners.
+///
+/// Deliberately **not** closed — `close()` on a two-point path would fold
+/// the segment back over itself, which changes nothing for a butt cap but
+/// turns the two end caps into joins, so an open path is what actually
+/// reproduces PowerPoint's line ends. This is also why `line` cannot go
+/// through [`quad_polygon_path`], which closes what it builds (and would
+/// reject a two-point list outright).
+///
+/// Because the endpoints come straight from `quad`, `flipH`/`flipV` need
+/// no handling here: `xenon_layout` has already folded them into the
+/// corners, so a flipped shape's "top-left" genuinely is the corner the
+/// flip moved there. `None` on a degenerate (zero-length) or non-finite
+/// segment — nothing to stroke — never a panic (REL-REQ-5).
+///
+/// Callers pass an *already*-[`snap_hairline_quad`]ped quad, exactly as
+/// [`RasterBackend::stroke_quad`] does. That matters specifically here:
+/// [`snap_hairline_quad`]'s own doc comment calls out the fully-collapsed
+/// zero-height `p:cxnSp` connector box as a case it deliberately covers,
+/// and every `line` in the audited corpus is precisely that (a horizontal
+/// connector with `cy="0"`). Skipping the snap on the way to this path
+/// would have un-fixed an earlier round's pixel-grid work for the one
+/// shape of this preset that actually appears on the measured slides.
+fn quad_line_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
+    let transform = quad_ellipse_transform(quad);
+    let (x0, y0) = map_point(transform, -1.0, -1.0);
+    let (x1, y1) = map_point(transform, 1.0, 1.0);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
     pb.finish()
 }
 
@@ -1906,6 +1957,29 @@ impl RasterBackend for TinySkiaBackend {
                 Transform::identity(),
                 None,
             );
+        }
+    }
+
+    fn stroke_quad_line(
+        &mut self,
+        quad: &QuadPath,
+        paint: Rgba8,
+        width_px: f32,
+        style: StrokeStyle,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        let stroke = sk_stroke(width_px, style);
+        // Same hairline pixel-grid snap `stroke_quad` applies, for the
+        // reason `quad_line_path`'s own doc comment records: every `line`
+        // in the audited corpus is an axis-aligned zero-height connector
+        // box, which is exactly the case `snap_hairline_quad` exists to
+        // handle. A no-op for a diagonal segment or a non-hairline width.
+        let snapped = snap_hairline_quad(quad, width_px);
+        if let Some(sk_path) = quad_line_path(&snapped) {
+            pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
     }
 

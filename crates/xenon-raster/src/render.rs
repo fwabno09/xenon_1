@@ -795,8 +795,20 @@ fn paint_scene(
         // own transparent interior, which real PowerPoint never does
         // (its outline-only shadow silhouette is a deliberately narrower
         // case this v1 slice does not paint at all).
+        //
+        // `PathKind::Line` is excluded outright rather than by the
+        // fill/image test: it is the one kind that bounds no region at
+        // all (see `PathKind::Line`'s own doc comment), so it is the
+        // same "an unfilled outline-only shape must not show a shadow
+        // through its own transparent interior" case this gate already
+        // describes, in its most absolute form -- there is no interior.
+        // Relying on `fill.is_some()` alone would leave a connector that
+        // happened to resolve some inherited fill casting a rectangular
+        // shadow behind a bare line.
         if let Some((_, shadow)) = shadows.iter().find(|(id, _)| *id == src.id) {
-            if image.is_some() || gradient.is_some() || fill.is_some() {
+            if *kind != PathKind::Line
+                && (image.is_some() || gradient.is_some() || fill.is_some())
+            {
                 paint_outer_shadow(&mut backend, &quad, *kind, shadow, scale_fx);
             }
         }
@@ -854,7 +866,22 @@ fn paint_scene(
                     backend.stroke_quad_round_rect(&quad, *adj, stroke, width_px, style);
                 }
             }
-            PathKind::Diamond
+            PathKind::Line => {
+                // The one preset with no interior: a single open segment
+                // (`PathKind::Line`'s own doc comment). Every interior
+                // paint is skipped *structurally* -- there is no
+                // `fill_quad_line` to call even if a fill, gradient or
+                // image resolved for this shape, which for a `p:cxnSp`
+                // they generally do not. Only the stroke is painted, and
+                // `a:ln`'s own resolved colour/width/style reach it
+                // unchanged, exactly as for every other kind.
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_line(&quad, stroke, width_px, style);
+                }
+            }
+            PathKind::Hexagon { .. }
+            | PathKind::Star5
+            | PathKind::Diamond
             | PathKind::RightTriangle
             | PathKind::Triangle
             | PathKind::FlowChartInputOutput
@@ -869,12 +896,33 @@ fn paint_scene(
             | PathKind::Pentagon => {
                 // The straight-edge polygon inscribed in `quad`'s true
                 // parallelogram (RN-REQ-16 extended to these presets the
-                // same way it already covers `Ellipse`) — `polygon_points`
-                // is `None` only for `Rect`/`Ellipse`/`RoundRect`, all
-                // handled by their own arms above, so this is always
-                // `Some` here; an empty slice degrades to painting
-                // nothing rather than panicking.
-                let points = kind.polygon_points().unwrap_or(&[]);
+                // same way it already covers `Ellipse`).
+                //
+                // Resolved through `polygon_points_in_quad` rather than
+                // `polygon_points` so `Hexagon`, whose vertices depend on
+                // the shape's own aspect ratio, gets its real outline
+                // instead of one correct at a single aspect ratio (see
+                // `PathKind::Hexagon`). `w`/`h` are the quad's own device-
+                // space edge lengths — rotation preserves lengths, so
+                // these are the shape's true un-rotated side lengths —
+                // the identical recovery `quad_round_rect_path` already
+                // performs internally for `roundRect`'s radius. Every
+                // other kind in this arm ignores them and returns its
+                // fixed `&'static` list unchanged.
+                //
+                // `None` is unreachable for these kinds at a non-
+                // degenerate quad (the `None`-returning kinds all have
+                // their own arms above), and degrades to painting nothing
+                // rather than panicking if a degenerate quad makes it so.
+                let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
+                let (qw, qh) = (
+                    (trx - tlx).hypot(try_ - tly),
+                    (blx - tlx).hypot(bly - tly),
+                );
+                let mut scratch = [(0.0_f32, 0.0_f32); PathKind::MAX_POLYGON_VERTICES];
+                let points = kind
+                    .polygon_points_in_quad(qw, qh, &mut scratch)
+                    .unwrap_or(&[]);
                 if let Some(image) = &image {
                     // Full rectangular quad, not clipped to the polygon —
                     // `fill_quad_image`'s own doc comment names this scope
@@ -3025,6 +3073,136 @@ mod tests {
             [0, 0, 0, 255],
             "the diamond's own center must actually be painted, not just \
              leave the corner unpainted by painting nothing at all"
+        );
+    }
+
+    /// Round 5's whole-pipeline discriminating test for the two kinds
+    /// that change what gets *painted*, not just where.
+    ///
+    /// `PathKind::Line` must paint **no fill at all** even when a real
+    /// resolved fill colour is supplied for that shape — it bounds no
+    /// region (see `crate::scene::PathKind::Line`). It must still paint
+    /// its own diagonal, so this checks both: an off-diagonal pixel stays
+    /// background, and an on-diagonal pixel is painted. A `Rect` fallback
+    /// (the pre-round-5 behaviour) fails the first; a kind that painted
+    /// nothing at all fails the second.
+    #[test]
+    fn line_kind_paints_its_diagonal_and_never_fills_its_box() {
+        use crate::scene::PathKind;
+
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 190_500, // 20px
+            slide_h_emu: 190_500, // 20px
+            shapes: vec![shape("a#1", (0, 0), (190_500, 190_500))],
+            notes: vec![],
+        };
+        // A fill AND a stroke, both black -- the fill is the trap.
+        let fills = [(id, Rgba8::BLACK)];
+        let strokes = [(id, Rgba8::BLACK)];
+        let line_png = render_scene_png_with_fills_kinds_and_strokes(
+            &resolved,
+            &fills,
+            &[(id, PathKind::Line)],
+            &strokes,
+        )
+        .expect("renders");
+        let rect_png = render_scene_png_with_fills_kinds_and_strokes(
+            &resolved,
+            &fills,
+            &[(id, PathKind::Rect)],
+            &strokes,
+        )
+        .expect("renders");
+
+        let px = |png_bytes: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let width = reader.info().width;
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            let i = ((y * width + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        // The top-right region is inside the box but far from the
+        // main diagonal: filled by a rect, untouched by a line.
+        assert_eq!(
+            px(&rect_png, 16, 3),
+            [0, 0, 0, 255],
+            "sanity: the Rect fallback really does fill this pixel"
+        );
+        assert_eq!(
+            px(&line_png, 16, 3),
+            [255, 255, 255, 255],
+            "a line has no interior -- a resolved fill colour must not paint one"
+        );
+        // ...and the diagonal itself must actually be drawn.
+        assert_ne!(
+            px(&line_png, 10, 10),
+            [255, 255, 255, 255],
+            "the line's own diagonal must be painted, not skipped entirely"
+        );
+    }
+
+    /// `PathKind::Hexagon`'s outline must depend on the shape's own aspect
+    /// ratio — the property no fixed vertex list can have, checked here
+    /// end-to-end through the real render pipeline rather than only on the
+    /// vertex table. Two shapes of equal *width* but different *height*
+    /// must have their top edge inset by different amounts, because the
+    /// inset tracks `ss = min(w, h)`.
+    #[test]
+    fn hexagon_kind_inset_differs_between_two_aspect_ratios_at_the_same_width() {
+        use crate::scene::{PathKind, HEXAGON_DEFAULT_ADJ};
+
+        let kind = PathKind::Hexagon {
+            adj: HEXAGON_DEFAULT_ADJ,
+        };
+        // Same 80px width; 80px tall vs 20px tall. ss = 80 vs 20, so the
+        // inset is 20px vs 5px.
+        let inked_top_row_span = |h_emu: i64| -> (u32, u32) {
+            let id = ObjectId::from_key("a#1");
+            let resolved = ResolvedScene {
+                slide_w_emu: 762_000, // 80px
+                slide_h_emu: h_emu,
+                shapes: vec![shape("a#1", (0, 0), (762_000, h_emu))],
+                notes: vec![],
+            };
+            let png = render_scene_png_with_fills_and_kinds(
+                &resolved,
+                &[(id, Rgba8::BLACK)],
+                &[(id, kind)],
+            )
+            .expect("renders");
+            let decoder = png::Decoder::new(std::io::Cursor::new(png.as_slice()));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let width = reader.info().width;
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            // First row carrying ink, and that row's ink span.
+            for y in 0..reader.info().height {
+                let xs: Vec<u32> = (0..width)
+                    .filter(|x| buf[((y * width + x) * 4) as usize] < 128)
+                    .collect();
+                if xs.len() > 2 {
+                    return (xs[0], xs[xs.len() - 1]);
+                }
+            }
+            (0, 0)
+        };
+        let (tall_l, tall_r) = inked_top_row_span(762_000); // 80x80
+        let (flat_l, flat_r) = inked_top_row_span(190_500); // 80x20
+        assert!(
+            tall_l > flat_l + 8,
+            "an 80x80 hexagon's top edge must start much further in \
+             ({tall_l}) than an 80x20 one's ({flat_l}) -- the inset tracks \
+             min(w,h), so a fixed vertex list would make these equal"
+        );
+        // Both must still be symmetric within their own box.
+        assert!(
+            (i64::from(tall_l) - (79 - i64::from(tall_r))).abs() <= 1
+                && (i64::from(flat_l) - (79 - i64::from(flat_r))).abs() <= 1,
+            "each hexagon's top edge must be centred: tall {tall_l}..{tall_r}, \
+             flat {flat_l}..{flat_r}"
         );
     }
 

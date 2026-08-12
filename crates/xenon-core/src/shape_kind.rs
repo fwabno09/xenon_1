@@ -22,7 +22,7 @@
 
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{ShapeNode, ShapeTree};
-use xenon_raster::scene::{PathKind, ROUND_RECT_DEFAULT_ADJ};
+use xenon_raster::scene::{PathKind, HEXAGON_DEFAULT_ADJ, ROUND_RECT_DEFAULT_ADJ};
 use xenon_xml::emit::UnknownBag;
 
 /// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:prstGeom` child and
@@ -126,6 +126,31 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
         "roundRect" => PathKind::RoundRect {
             adj: extract_adj(text).unwrap_or(ROUND_RECT_DEFAULT_ADJ),
         },
+        // Round 5, same blocked-licence posture as round 4 (both
+        // geometries hand-derived from first principles, each derivation
+        // written out in the corresponding `xenon_raster::scene::PathKind`
+        // variant's own doc comment) — but corroborated this round against
+        // purpose-built PowerPoint-rendered bitmaps at seven different
+        // aspect ratios rather than against a single reference slide.
+        //
+        // `hexagon` is the second preset here to read `a:avLst` (after
+        // `roundRect`), and the first whose adjust value is a fraction of
+        // `ss = min(w, h)` *and* controls a polygon vertex rather than a
+        // radius — which is exactly why it could not be mapped in earlier
+        // rounds and why the raster layer grew an aspect-aware vertex path
+        // for it. An empty or absent `a:avLst` (what PowerPoint and Google
+        // Slides both emit for an unmodified hexagon) means the preset's
+        // own default inset, never zero.
+        "hexagon" => PathKind::Hexagon {
+            adj: extract_adj(text).unwrap_or(HEXAGON_DEFAULT_ADJ),
+        },
+        "star5" => PathKind::Star5,
+        // `line` is the highest-count unsupported preset in the audited
+        // corpus, and the only one here that is not a closed region at
+        // all: it is a single open segment, so it must never receive the
+        // fill (or the four-edge rectangular outline) the `Rect` fallback
+        // below would otherwise give it. It carries no adjust value.
+        "line" => PathKind::Line,
         _ => PathKind::Rect,
     })
 }
@@ -351,12 +376,23 @@ mod tests {
         assert_eq!(prst_geom_kind(&bag), Some(PathKind::Ellipse));
     }
 
+    /// `star5` used to be this test's own "still-unmapped preset" example;
+    /// round 5 implements it, so the example moved to `star7` — a preset
+    /// that really is still unmapped, and one whose name a sloppy prefix
+    /// or substring match against `star5` would wrongly catch.
     #[test]
     fn prst_geom_kind_reads_rect_and_other_presets_as_rect() {
         let rect_bag = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&rect_bag), Some(PathKind::Rect));
-        let star_bag = bag_with(br#"<a:prstGeom prst="star5"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&star_bag), Some(PathKind::Rect));
+        let star7_bag = bag_with(br#"<a:prstGeom prst="star7"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&star7_bag), Some(PathKind::Rect));
+        // `homePlate` is ECMA's right-pointing "pentagon arrow" and
+        // `heptagon` a genuinely different polygon -- neither may be
+        // caught by this round's `hexagon`/`pentagon` arms.
+        let home_plate = bag_with(br#"<a:prstGeom prst="homePlate"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&home_plate), Some(PathKind::Rect));
+        let heptagon = bag_with(br#"<a:prstGeom prst="heptagon"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&heptagon), Some(PathKind::Rect));
     }
 
     #[test]
@@ -510,6 +546,34 @@ mod tests {
         );
     }
 
+    /// RED-then-green proof for round 5's three additions, written in the
+    /// form that compiles against the *pre-change* API (no new variant
+    /// named) so the initial failure was a real assertion failure — all
+    /// three presets silently falling back to `Rect` — rather than a
+    /// missing-variant compile error. Kept as a regression guard.
+    #[test]
+    fn prst_geom_kind_does_not_fall_back_to_rect_for_hexagon_star5_or_line() {
+        let hexagon = bag_with(br#"<a:prstGeom prst="hexagon"><a:avLst/></a:prstGeom>"#);
+        assert_ne!(
+            prst_geom_kind(&hexagon),
+            Some(PathKind::Rect),
+            "hexagon must not silently render as a rectangle"
+        );
+        let star5 = bag_with(br#"<a:prstGeom prst="star5"><a:avLst/></a:prstGeom>"#);
+        assert_ne!(
+            prst_geom_kind(&star5),
+            Some(PathKind::Rect),
+            "star5 must not silently render as a rectangle"
+        );
+        let line = bag_with(br#"<a:prstGeom prst="line"><a:avLst/></a:prstGeom>"#);
+        assert_ne!(
+            prst_geom_kind(&line),
+            Some(PathKind::Rect),
+            "line must not silently render as a filled/stroked rectangle -- it \
+             has no fill region at all, only a single stroked segment"
+        );
+    }
+
     /// Round 4: both new presets pinned to their own *specific* kind, and
     /// `roundRect`'s empty-`avLst` case pinned to the preset's own
     /// documented default adjust value rather than to zero (a zero
@@ -648,6 +712,122 @@ mod tests {
         );
     }
 
+    /// Round 5: all three new presets pinned to their own *specific*
+    /// kind, and `hexagon`'s empty-`avLst` case pinned to the preset's own
+    /// documented default inset rather than to zero (a zero inset renders
+    /// a plain rectangle — the very bug this round fixes — while still
+    /// being a non-`Rect` `PathKind`, so the `assert_ne!` guard above
+    /// cannot catch it and this must).
+    #[test]
+    fn prst_geom_kind_reads_round5_presets_to_their_own_distinct_kinds() {
+        let empty_av = bag_with(br#"<a:prstGeom prst="hexagon"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&empty_av),
+            Some(PathKind::Hexagon {
+                adj: HEXAGON_DEFAULT_ADJ
+            }),
+            "an empty a:avLst means the preset's own default inset, not zero"
+        );
+        let no_av = bag_with(br#"<a:prstGeom prst="hexagon"/>"#);
+        assert_eq!(
+            prst_geom_kind(&no_av),
+            Some(PathKind::Hexagon {
+                adj: HEXAGON_DEFAULT_ADJ
+            }),
+            "an absent a:avLst behaves identically to an empty one"
+        );
+        let star5 = bag_with(br#"<a:prstGeom prst="star5"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&star5), Some(PathKind::Star5));
+        let line = bag_with(br#"<a:prstGeom prst="line"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&line), Some(PathKind::Line));
+    }
+
+    /// A deck-authored, non-default hexagon `adj` must reach the
+    /// `PathKind` (a reader that recognized `hexagon` but always returned
+    /// the default would pass every other test here), and an out-of-range
+    /// one must be *preserved* rather than clamped — the clamp is the
+    /// raster layer's own geometric `0..=maxAdj` step, so a deck's
+    /// authored value survives a model round-trip unmodified. Same
+    /// division of responsibility `roundRect` already documents.
+    #[test]
+    fn prst_geom_kind_reads_and_preserves_a_non_default_hexagon_adjust_value() {
+        let bag = bag_with(
+            br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="adj" fmla="val 12500"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(prst_geom_kind(&bag), Some(PathKind::Hexagon { adj: 12_500 }));
+        let big = bag_with(
+            br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="adj" fmla="val 90000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(prst_geom_kind(&big), Some(PathKind::Hexagon { adj: 90_000 }));
+        // Adversarial values fall back to the preset default, never to a
+        // partially-parsed number (REL-REQ-5).
+        for xml in [
+            br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="adj" fmla="val abc"/></a:avLst></a:prstGeom>"#.as_slice(),
+            br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="adj" fmla="*/ ss 1 2"/></a:avLst></a:prstGeom>"#.as_slice(),
+            br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="vf" fmla="val 115470"/></a:avLst></a:prstGeom>"#.as_slice(),
+        ] {
+            assert_eq!(
+                prst_geom_kind(&bag_with(xml)),
+                Some(PathKind::Hexagon {
+                    adj: HEXAGON_DEFAULT_ADJ
+                }),
+                "malformed or differently-named guide must fall back to the \
+                 preset default: {}",
+                String::from_utf8_lossy(xml)
+            );
+        }
+    }
+
+    /// Document-position/no-overwrite bar, same as every earlier round's
+    /// test: this round's three kinds interleaved with rect and
+    /// no-`prstGeom` shapes, plus *two* `hexagon`s carrying genuinely
+    /// different adjust values — a bug that resolved `adj` once and reused
+    /// it for every subsequent `hexagon` would pass every other test in
+    /// this file and fail here. `line` is included specifically because it
+    /// arrives as a `ShapeNode::Connector`, a different node variant from
+    /// the `ShapeNode::Shape` every other preset here uses.
+    #[test]
+    fn slide_path_kinds_distinguishes_every_round5_kind_at_its_own_document_position() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("d#1", Some(br#"<a:prstGeom prst="hexagon"><a:avLst/></a:prstGeom>"#)),
+                shape_node("d#2", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                shape_node("d#3", Some(br#"<a:prstGeom prst="star5"><a:avLst/></a:prstGeom>"#)),
+                shape_node("d#4", None),
+                connector_node("d#5", br#"<a:prstGeom prst="line"><a:avLst/></a:prstGeom>"#),
+                shape_node(
+                    "d#6",
+                    Some(
+                        br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="adj" fmla="val 40000"/></a:avLst></a:prstGeom>"#,
+                    ),
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert_eq!(
+            slide_path_kinds(&tree),
+            vec![
+                (
+                    ObjectId::from_key("d#1"),
+                    PathKind::Hexagon {
+                        adj: HEXAGON_DEFAULT_ADJ
+                    }
+                ),
+                (ObjectId::from_key("d#3"), PathKind::Star5),
+                (ObjectId::from_key("d#5"), PathKind::Line),
+                (
+                    ObjectId::from_key("d#6"),
+                    PathKind::Hexagon { adj: 40_000 }
+                ),
+            ],
+            "each shape keeps its own document position and its own adj -- \
+             the second hexagon must not inherit the first one's inset, and \
+             the line must be found on a Connector node"
+        );
+    }
+
     #[test]
     fn prst_geom_kind_none_without_a_prst_geom_element() {
         let bag = bag_with(br#"<a:custGeom><a:avLst/></a:custGeom>"#);
@@ -658,6 +838,15 @@ mod tests {
     fn shape_path_kind_defaults_to_rect_when_absent() {
         let bag = bag_with(br#"<a:custGeom><a:avLst/></a:custGeom>"#);
         assert_eq!(shape_path_kind(&bag), PathKind::Rect);
+    }
+
+    /// A `p:cxnSp`-shaped node — the variant every `line` preset actually
+    /// arrives on, and a different `ShapeNode` arm from [`shape_node`]'s.
+    fn connector_node(id_key: &str, prst_geom: &[u8]) -> ShapeNode {
+        let ShapeNode::Shape(shape) = shape_node(id_key, Some(prst_geom)) else {
+            unreachable!("shape_node always builds a Shape")
+        };
+        ShapeNode::Connector(shape)
     }
 
     fn shape_node(id_key: &str, prst_geom: Option<&[u8]>) -> ShapeNode {
