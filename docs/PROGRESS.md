@@ -4,6 +4,88 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirteenth run** (`fidelity3/pic-clip-to-shape` branch, isolated
+  worktree off `0dc1d71`): a picture (`p:pic`) clipped to a non-rectangular
+  preset outline now actually clips — `Test_Examples/pptx/
+  lo_sd_tdf134174.pptx` slide1 is a single `p:pic` (a lavender-field/hot-
+  air-balloon photo) with `p:spPr/a:prstGeom prst="triangle"` and
+  `a:xfrm@rot="5400000"` (90 degrees); real PowerPoint renders it as a
+  pennant-flag triangle silhouette, rotated. Xenon rendered it as a plain,
+  unclipped, correctly-positioned/sized/rotated rectangle instead — the
+  picture's own rotation handling was already correct, only the clip
+  outline was missing.
+  **Root cause, two parts (the second was not part of this round's own
+  initial brief, found only by actually re-rendering the real fixture and
+  seeing zero visible change after the first part alone)**: (1)
+  `crates/xenon-raster/src/render.rs`'s per-`PathKind` picture paint
+  dispatch always used `RasterBackend::fill_quad_image` (always-
+  rectangular) for every `PathKind` except `Ellipse` (which alone routed
+  to `fill_quad_ellipse_image`) — every straight-edge polygon/arrow preset
+  had a picture fill that ignored its own outline entirely. (2), the
+  actual blocker on this real fixture: `crates/xenon-core/src/
+  shape_kind.rs`'s `collect_kinds` had `ShapeNode::Picture(_) |
+  ShapeNode::GraphicFrame(_) => {}` — an empty match arm that discarded
+  every picture's own `a:prstGeom` unconditionally, so **every** `p:pic`
+  in the whole engine always resolved to `PathKind::Rect` regardless of
+  its real geometry, no matter what the raster backend could otherwise do
+  with a non-`Rect` kind. Fixing only (1) left this exact fixture visibly
+  unchanged (confirmed by rendering before finding (2) — still a full
+  rectangle); both were required.
+  **Fix**: `crates/xenon-raster/src/backend.rs` gains
+  `RasterBackend::fill_quad_polygon_image` (new trait method +
+  `TinySkiaBackend` impl), `fill_quad_ellipse_image`'s straight-edge-
+  polygon sibling — identical image-sampling `Pattern` shader
+  (`image_pattern_paint`, unchanged) filled through `quad_polygon_path`
+  (already existed, already used by `fill_quad_polygon`/
+  `fill_quad_polygon_gradient`) instead of the always-rectangular
+  `quad_path`. `crates/xenon-raster/src/render.rs`'s paint dispatch now
+  routes both the shared `Diamond | RightTriangle | Triangle |
+  FlowChartInputOutput | FlowChartManualOperation | FlowChartPreparation |
+  FlowChartManualInput | Dodecagon | FlowChartOffpageConnector |
+  FlowChartPunchedCard | FlowChartMerge | FlowChartCollate` arm and the
+  `RightArrow | LeftArrow` arm's own picture-fill branch through the new
+  primitive instead of `fill_quad_image` — nearly free once the primitive
+  existed, since `polygon_points()`/`arrow_points()` already resolve real
+  local-frame vertices for every one of those kinds, the identical
+  `&[(f32, f32)]` shape `fill_quad_polygon_image` takes. **Not** covered:
+  `PathKind::RoundRect` — its curved corners need a different clip-path
+  builder (`quad_round_rect_path`, not `quad_polygon_path`), a genuinely
+  separate amount of implementation work, not a free reuse; a picture on a
+  `roundRect` shape still paints as a full rectangle, disclosed in both
+  methods' own doc comments as the one remaining gap. `crates/xenon-core/
+  src/shape_kind.rs`'s `collect_kinds` gains a real `ShapeNode::Picture(p)`
+  arm, resolving `p.sp_pr`'s own `a:prstGeom` exactly like the existing
+  `Shape`/`Connector` arm (pictures share the identical `SpPr` type, so
+  `prst_geom_kind` needed no picture-specific variant).
+  **Verification**: real PowerPoint COM automation (`New-Object
+  -ComObject PowerPoint.Application`, read-only open, slide 1 exported at
+  the slide's own `PageSetup.SlideWidth/Height` in points times 96/72 =
+  960x720px, `$app.Quit()` confirmed with no leftover `POWERPNT.exe`)
+  against this repo's own built `xenon.exe render`, before vs. after both
+  fixes together, whole-canvas: mean per-pixel channel diff **7.038 ->
+  0.333**, percent of pixels differing (any channel by more than 8)
+  **8.83% -> 1.56%**, non-white "ink" mask IoU **0.504 -> 0.998** (ink
+  pixel counts: reference 51036, before-fix 101358 — almost exactly double
+  from the extra rectangular corners outside the true triangle silhouette
+  — after-fix 51017, within 0.04% of the reference). Visually confirmed
+  side by side: the fixed render is the same pennant-flag triangle
+  silhouette, same rotation, same image content as the real export.
+  **Tests**: `crates/xenon-raster/src/backend.rs` --
+  `fill_quad_polygon_image_paints_only_inside_the_triangle_not_the_full_quad`
+  (axis-aligned quad, apex-centered triangle, mirrors `fill_quad_ellipse_
+  image_paints_only_inside_the_inscribed_ellipse`'s own rigor) and
+  `fill_quad_polygon_image_uses_the_quads_own_basis_not_its_aabb`
+  (RN-REQ-16: a genuinely rotated/non-axis-aligned diamond-shaped quad,
+  proving the clip is the true rotated *polygon*, not the polygon mapped
+  onto the quad's own unrotated AABB, *and* not merely the whole rotated
+  quad -- a point inside the rotated quad but outside the inscribed
+  triangle stays unpainted). `crates/xenon-core/src/shape_kind.rs` --
+  `slide_path_kinds_resolves_a_pictures_own_prst_geom_too` (a rect-preset
+  and a no-`prstGeom` picture excluded, a triangle-preset one listed --
+  the exact regression this fixture hit) and
+  `slide_path_kinds_skips_a_picture_with_no_sp_pr_at_all` (no panic on a
+  picture with no `p:spPr` at all). `cargo build --workspace` and the
+  FULL `cargo test --workspace` both green throughout.
 - **Hundred-tenth run** (`fidelity2/scene3d-rotation` branch, isolated
   worktree off `30478ab`): fixed a silently-dropped-rotation bug on
   `Test_Examples/pptx/lo_oox_camera-rotation-revolution-nonwps.pptx`

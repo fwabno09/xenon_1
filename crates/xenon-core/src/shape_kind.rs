@@ -228,8 +228,34 @@ fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
                     }
                 }
             }
+            // `p:pic`'s own `p:spPr` carries a real `a:prstGeom` exactly
+            // like `p:sp`'s/`p:cxnSp`'s own (this module's own doc
+            // comment on [`Picture::sp_pr`] already says so) -- a picture
+            // clipped to a non-rectangular outline (`prstGeom
+            // prst="triangle"`, etc.) is real authored content, not an
+            // edge case (`Test_Examples/pptx/lo_sd_tdf134174.pptx` slide1
+            // is exactly this: a `p:pic` with `prstGeom prst="triangle"`).
+            // Previously omitted here entirely -- every picture silently
+            // got `PathKind::Rect` (this function's own "absent from the
+            // table defaults to Rect" contract, [`slide_path_kinds`]'s own
+            // doc comment), even when `xenon_raster::render`'s own paint
+            // dispatch had a real clipped-image primitive ready and
+            // waiting for a non-`Rect` kind that could never reach it.
+            // Same "extract kind, skip the `Rect` default" shape as the
+            // `Shape`/`Connector` arm above -- pictures share the
+            // identical [`xenon_model::tree::SpPr`] type, so
+            // [`prst_geom_kind`] needs no picture-specific variant.
+            ShapeNode::Picture(p) => {
+                if let Some(sp_pr) = &p.sp_pr {
+                    if let Some(kind) = prst_geom_kind(&sp_pr.unknown) {
+                        if kind != PathKind::Rect {
+                            out.push((p.id, kind));
+                        }
+                    }
+                }
+            }
             ShapeNode::Group(g) => collect_kinds(&g.children, out),
-            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+            ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
@@ -457,7 +483,7 @@ fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use xenon_model::tree::{ChildRef, Shape, SpPr};
+    use xenon_model::tree::{ChildRef, Picture, Shape, SpPr, SrcRect};
     use xenon_xml::emit::Anchor;
 
     fn at() -> ChildRef {
@@ -743,6 +769,80 @@ mod tests {
         };
         let kinds = slide_path_kinds(&tree);
         assert_eq!(kinds, vec![(ObjectId::from_key("a#2"), PathKind::Ellipse)]);
+    }
+
+    fn picture_node(id_key: &str, prst_geom: Option<&[u8]>) -> ShapeNode {
+        ShapeNode::Picture(Picture {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            image_rel: None,
+            image_link: None,
+            src_rect: SrcRect::default(),
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: prst_geom.map_or_else(UnknownBag::new, bag_with),
+                at: at(),
+            }),
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    /// The regression this round's own fix closes: `lo_sd_tdf134174.pptx`
+    /// slide1 is a real `p:pic` with `p:spPr/a:prstGeom prst="triangle"` --
+    /// before this fix, `collect_kinds`'s own `ShapeNode::Picture(_) => {}`
+    /// arm silently discarded every picture's own `prstGeom`, so this exact
+    /// shape always resolved to the default `PathKind::Rect` regardless of
+    /// what `xenon_raster::render`'s own paint dispatch could otherwise do
+    /// with a genuine `Triangle` kind. Mirrors
+    /// `slide_path_kinds_lists_only_non_rect_shapes`'s own `Shape` case,
+    /// just for `ShapeNode::Picture`: a rect-preset and a no-`prstGeom`
+    /// picture are both excluded, only the triangle-preset one is listed.
+    #[test]
+    fn slide_path_kinds_resolves_a_pictures_own_prst_geom_too() {
+        let tree = ShapeTree {
+            shapes: vec![
+                picture_node("p#1", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                picture_node("p#2", Some(br#"<a:prstGeom prst="triangle"/>"#)),
+                picture_node("p#3", None),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let kinds = slide_path_kinds(&tree);
+        assert_eq!(kinds, vec![(ObjectId::from_key("p#2"), PathKind::Triangle)]);
+    }
+
+    /// A picture with no `p:spPr` at all (legal -- `Picture::sp_pr` is
+    /// `Option`) must degrade to being omitted from the table (same "no
+    /// resolvable kind, no entry" contract as a `Shape`/`Connector` with no
+    /// `sp_pr`), never panic.
+    #[test]
+    fn slide_path_kinds_skips_a_picture_with_no_sp_pr_at_all() {
+        let tree = ShapeTree {
+            shapes: vec![ShapeNode::Picture(Picture {
+                id: ObjectId::from_key("p#1"),
+                cnvpr_id: 1,
+                name: String::new(),
+                ph: None,
+                image_rel: None,
+                image_link: None,
+                src_rect: SrcRect::default(),
+                sp_pr: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            })],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert_eq!(slide_path_kinds(&tree), vec![]);
     }
 
     /// STRUCTURE/ORDER, not just presence: five shapes, five *distinct*
