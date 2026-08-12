@@ -4413,6 +4413,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             &resolved.ole_objects,
             resolved.background_image.as_deref(),
             resolved.background_tile.as_ref(),
+            &[],
         )
         .expect("renders")
     };
@@ -4863,6 +4864,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             &resolved.ole_objects,
             resolved.background_image.as_deref(),
             resolved.background_tile.as_ref(),
+            &[],
         )
         .expect("renders")
     };
@@ -5515,6 +5517,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             &resolved.ole_objects,
             resolved.background_image.as_deref(),
             resolved.background_tile.as_ref(),
+            &[],
         )
         .expect("renders")
     };

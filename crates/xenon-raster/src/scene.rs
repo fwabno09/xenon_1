@@ -77,6 +77,33 @@
 //! confirmed by inspecting every one of its eight guide formulas, not
 //! assumed); the other four declare an explicit small-integer `<a:path
 //! w="…" h="…">` local space exactly like round 2's four kinds did.
+//!
+//! **Round 4 addition** — [`PathKind::RoundRect`] (`prstGeom
+//! prst="roundRect"`), this slice's *first* curved-corner preset and its
+//! first preset whose own `avLst` guide is actually threaded through
+//! per-shape rather than merely recognized-and-defaulted (contrast
+//! [`PathKind::Triangle`]'s own doc comment: that preset's `adj` is
+//! parsed nowhere in this engine, always painted at its default apex
+//! position; `roundRect`'s `adj` — ECMA-376 20.1.9.20, default 16667 —
+//! is read from the shape's own `<a:avLst>` when present,
+//! `xenon_core::shape_kind::prst_geom_kind`'s own new parsing step, and
+//! genuinely changes the painted corner radius). A curved corner cannot
+//! be expressed as [`Self::polygon_points`]'s shared straight-edge
+//! vertex list at all, so this variant carries its own resolved `adj`
+//! value (`radius_pct1000`, ECMA's own raw `0..=100000` Pct1000 units —
+//! see [`crate::backend::quad_round_rect_path`]'s own doc comment for
+//! where that value's clamp-to-50000 and device-radius formula live) and
+//! routes to dedicated backend primitives
+//! (`crate::backend::RasterBackend::{fill_quad_round_rect,
+//! stroke_quad_round_rect, fill_quad_round_rect_gradient}`) instead —
+//! [`Self::polygon_points`] returns `None` for it, same as
+//! [`Self::Rect`]/[`Self::Ellipse`]. Rotation correctness (RN-REQ-16):
+//! full, not a narrowed fallback — the same affine-mapped-local-path
+//! technique [`Self::Ellipse`] already uses, extended with an
+//! anisotropic per-axis local radius so a non-square shape's corner
+//! arcs stay truly *circular* in device space rather than elliptical
+//! (the full derivation is in `quad_round_rect_path`'s own doc comment,
+//! not repeated here).
 
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
@@ -213,21 +240,45 @@ pub enum PathKind {
     /// both lobes correctly under that rule, unlike a genuinely self-
     /// intersecting path.
     FlowChartCollate,
+    /// `prstGeom prst="roundRect"` (a rectangle with all four corners cut
+    /// by a quarter-circle arc of radius `adj/100000 * min(w, h)`,
+    /// ECMA-376 20.1.9.20's own formula) — round 4's addition, and this
+    /// enum's first curved-corner kind. Unlike every other non-default
+    /// variant here, `roundRect` *does* carry an `avLst` guide this
+    /// engine actually resolves per shape: `radius_pct1000` is the
+    /// shape's own resolved `adj` value (`xenon_core::shape_kind::
+    /// prst_geom_kind`'s own `extract_adj_guide_value`), ECMA's raw
+    /// `0..=100000` Pct1000 units — `16667` (~1/6) when the shape's own
+    /// `<a:avLst>` supplies no `<a:gd name="adj">` override, ECMA's own
+    /// documented default, same "absent = the spec default" posture
+    /// [`Self::Triangle`]'s own doc comment already states for its own
+    /// (unresolved) `adj`. See [`Self::polygon_points`]'s own doc comment
+    /// for why this variant is not a polygon at all, and
+    /// `crate::backend::quad_round_rect_path`'s doc comment for the full
+    /// geometry derivation (including the `adj` range clamp).
+    RoundRect {
+        /// The shape's own resolved `adj` guide value, ECMA-376
+        /// `ST_AdjCoordinate` Pct1000 units (`0..=100000`, unclamped here
+        /// — [`crate::backend::quad_round_rect_path`] applies ECMA's own
+        /// `pin 0 adj 50000` guide constraint at paint time, not this
+        /// type).
+        radius_pct1000: i32,
+    },
 }
 
 impl PathKind {
     /// This kind's straight-edge polygon vertices, in the shared centered
     /// `[-1,1]^2` local frame this type's own doc comment describes —
-    /// `None` for [`Self::Rect`]/[`Self::Ellipse`], which paint via their
-    /// own dedicated (non-polygon) backend methods instead. Each returned
-    /// slice traces a simple (non-self-intersecting) polygon in one
-    /// consistent winding order — required for `crate::backend`'s
-    /// nonzero-winding fill rule to paint the polygon's true interior
-    /// rather than a self-overlapping "bowtie".
+    /// `None` for [`Self::Rect`]/[`Self::Ellipse`]/[`Self::RoundRect`],
+    /// which paint via their own dedicated (non-polygon) backend methods
+    /// instead. Each returned slice traces a simple (non-self-
+    /// intersecting) polygon in one consistent winding order — required
+    /// for `crate::backend`'s nonzero-winding fill rule to paint the
+    /// polygon's true interior rather than a self-overlapping "bowtie".
     #[must_use]
     pub fn polygon_points(self) -> Option<&'static [(f32, f32)]> {
         match self {
-            PathKind::Rect | PathKind::Ellipse => None,
+            PathKind::Rect | PathKind::Ellipse | PathKind::RoundRect { .. } => None,
             // Top, right, bottom, left edge midpoints, in that order.
             PathKind::Diamond => Some(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
             // Top-left, bottom-left, bottom-right — right angle at
@@ -672,6 +723,61 @@ mod tests {
         );
     }
 
+    /// `RoundRect` carries a per-shape payload (`radius_pct1000`), unlike
+    /// every other non-default kind here -- this proves that payload
+    /// actually survives the `kinds` table lookup attached to its own
+    /// shape (not just "some RoundRect kind was found somewhere"), and
+    /// that two shapes with *different* `adj` values keep their own
+    /// distinct radius rather than one leaking onto the other.
+    #[test]
+    fn build_scene_with_kinds_carries_each_shapes_own_round_rect_radius() {
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![
+                shape("a#1", (0, 0), (100, 100)),
+                shape("a#2", (200, 200), (100, 100)),
+            ],
+            notes: vec![],
+        };
+        let kinds = [
+            (
+                ObjectId::from_key("a#1"),
+                PathKind::RoundRect {
+                    radius_pct1000: 16_667,
+                },
+            ),
+            (
+                ObjectId::from_key("a#2"),
+                PathKind::RoundRect {
+                    radius_pct1000: 50_000,
+                },
+            ),
+        ];
+        let scene = build_scene_with_kinds(&resolved, &kinds);
+        let order = paint_order(&scene);
+        let got: Vec<PathKind> = order
+            .iter()
+            .map(|n| match n {
+                SceneNode::Path { kind, .. } => *kind,
+                SceneNode::Group { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                PathKind::RoundRect {
+                    radius_pct1000: 16_667
+                },
+                PathKind::RoundRect {
+                    radius_pct1000: 50_000
+                },
+            ],
+            "each shape must keep its own distinct radius_pct1000, not the \
+             first/last kinds-table entry's value applied to everyone"
+        );
+    }
+
     /// `polygon_points` STRUCTURE, not just "returns `Some`": every vertex
     /// must be exact, in the documented order, and Rect/Ellipse must stay
     /// `None` (they paint via dedicated non-polygon backend methods, not
@@ -680,6 +786,15 @@ mod tests {
     fn polygon_points_returns_the_exact_documented_vertices_for_each_kind() {
         assert_eq!(PathKind::Rect.polygon_points(), None);
         assert_eq!(PathKind::Ellipse.polygon_points(), None);
+        assert_eq!(
+            PathKind::RoundRect {
+                radius_pct1000: 16_667
+            }
+            .polygon_points(),
+            None,
+            "a curved corner is never a straight-edge polygon -- RoundRect \
+             paints via its own dedicated backend methods, same as Rect/Ellipse"
+        );
         assert_eq!(
             PathKind::Diamond.polygon_points(),
             Some([(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)].as_slice())

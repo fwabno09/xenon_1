@@ -115,6 +115,7 @@ pub mod presentation;
 pub mod render;
 pub(crate) mod render_opts;
 pub mod shape_kind;
+pub mod table;
 pub mod text;
 pub mod theme;
 /// SPEC-07 API-REQ-18's Timeline IR serializer — the only production

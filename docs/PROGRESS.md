@@ -4,6 +4,61 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-ninth run** (`fidelity/integration` branch land): merged 5
+  parallel fidelity-fix agents (dispatched off `4a5f9c9`, see the
+  hundred-third/-seventh/-eighth run entries below for the diagnostic
+  sweep and the roundRect/GIF entries) into current master: table
+  rendering (grid + hairline borders + cell text, `crate::table::
+  RawTable`/`table_cell_paint_additions`), run text color through
+  `p:style/a:fontRef` (Box 1/Box 2 white-on-dark text — superseded in
+  transit by another concurrent session's own more complete fix, see
+  below), and connector arrowheads (`a:headEnd`/`a:tailEnd`,
+  `LineEndArrows`). Landed via two intermediate syncs against master's
+  own fast-moving concurrent work (each with a full `cargo build`+`cargo
+  test --workspace` gate) before the final merge into this branch:
+  - **Text color**: master's own `776ff53` independently reimplemented
+    the identical `p:style/a:fontRef` Box 1/Box 2 gap under the same
+    function names (`StyleFontRef`/`shape_style_font_ref`/
+    `resolve_shape_font_ref_color`) — a strict superset (also fixes the
+    LR-A2 transform chain being dropped on a run's own direct
+    `a:rPr/a:solidFill`, which this thread's own version did not).
+    Adopted master's version wholesale (deleted the redundant `theme.rs`
+    block, replaced `text.rs` in full) after a function-name-level diff
+    confirmed zero unique functions would be lost.
+  - **Shadows vs. line_ends/tables, xenon-raster**: master's own
+    concurrent outer-drop-shadow feature (`49f8421`) extended
+    `paint_scene` with its own `shadows` parameter through a *new*
+    sibling entry-point pair rather than the same growth point this
+    thread's own arrowheads work already extended for `line_ends` — kept
+    both pairs coexisting (neither aware of the other) through the first
+    sync, since nothing called the shadows-aware pair yet.
+  - **Final land**: by the time of the actual merge into master, another
+    concurrent session had finished wiring `resolve_slide_shadows`/
+    `ResolvedOuterShadow` all the way through `xenon-core::render`'s own
+    richest entry point — now genuinely needing `line_ends`, `shadows`,
+    *and* `tables` simultaneously. Consolidated into one true richest
+    pair, `..._background_image_line_ends_and_shadows`, replacing the
+    two separate siblings; `xenon-core::render.rs`/`theme.rs` reconstructed
+    by taking master's own file as the base (real `background_tile`,
+    shadow resolution/threading) and re-layering this thread's own
+    `tables`/`line_ends` fields, resolution calls, retain-filter
+    exception, and `table_cell_paint_additions` on top — same "master's
+    file as the base, layer the unique delta back on" technique used
+    throughout this merge, chosen over hand-resolving line-by-line once
+    a whole-file diff showed near-total textual divergence with only a
+    handful of real function-level differences.
+  `cargo build --workspace` + `cargo test --workspace` green at every
+  stage of this land (isolated worktree first, then the actual merge
+  here). Whole-slide pixel diff on `python-pptx_test_slides.pptx` slide1
+  (real PowerPoint 16.0 COM export, 960x720): 8.70% -> 6.31% of canvas,
+  ink-mask IoU 0.490 (baseline) — both reported bugs (Box 1/Box 2 text
+  color, missing connector arrowhead) visually confirmed fixed via
+  before/after crops, though whole-canvas ink-mask IoU is a poor metric
+  for a color-only change (see the artifact shared with the user for the
+  full account). Residual gaps on this fixture, already disclosed and
+  unrelated to this land: roundRect fill-gradient/corner-antialiasing,
+  general font-substitution weight (Carlito vs. the deck's own authored
+  face).
 - **Hundred-eighth run**: continuing the diagnostic-sweep thread — dispatched
   to fix a specific reported bug: a prior read-only diagnostic agent
   (real PowerPoint COM-automation comparison) reportedly root-caused

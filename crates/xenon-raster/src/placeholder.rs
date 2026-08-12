@@ -18,9 +18,11 @@
 //! round-trips any member byte-for-byte). This module closes the other
 //! half: an explicit, deterministic **placeholder paint** for the one
 //! asset class SPEC-17 names as its own dedicated table row (distinct
-//! from the still-genuinely-out-of-scope GIF/BMP/TIFF/WebP raster
-//! sub-formats, which stay exactly as blank as before this module —
-//! see [`sniff_metafile`]'s own doc comment for why only EMF/WMF are
+//! from the still-genuinely-out-of-scope BMP/TIFF/WebP raster
+//! sub-formats, which stay exactly as blank as before this module — GIF
+//! left this list when `crate::image::decode_gif` promoted it to a real
+//! decoder, `docs/decisions/media-intake-004-gif-raster-decode.md`; see
+//! [`sniff_metafile`]'s own doc comment for why only EMF/WMF are
 //! recognized here).
 //!
 //! **Scope, stated plainly, same posture as [`crate::image`]'s own doc
@@ -45,7 +47,7 @@
 //! this same call site, a real but separable follow-up left for a future
 //! slice rather than rushed into this one.
 
-use crate::backend::ImagePaint;
+use crate::backend::{ImageCrop, ImagePaint};
 
 /// Which of the two legacy Windows metafile container formats
 /// [`sniff_metafile`] recognized. EMF+ (GDI+ records embedded inside EMF
@@ -131,13 +133,17 @@ fn is_wmf(bytes: &[u8]) -> bool {
 /// seek driven by any length the bytes themselves declare (see this
 /// module's own doc comment for the "recognizing is not decoding"
 /// distinction). `None` for anything else, **including the other
-/// still-genuinely-unhandled raster sub-formats** (GIF/BMP/TIFF/WebP):
+/// still-genuinely-unhandled raster sub-formats** (BMP/TIFF/WebP — GIF
+/// moved to `crate::image::decode_gif`'s own real decoder, not this
+/// function's sniff-and-placeholder path):
 /// SPEC-17's asset-class table gives raster images and metafiles two
 /// *different* policy rows, and this function's whole job is telling
 /// those two rows apart by container signature — it is not, and must
 /// never become, a general "is this some unsupported format" catch-all.
 /// A truncated/empty slice, or one belonging to neither recognized
-/// signature (including a real PNG/JPEG/GIF/BMP header), returns `None`.
+/// signature (including a real PNG/JPEG/GIF/BMP header — GIF's own
+/// container signature belongs to `crate::image::decode_gif` to
+/// recognize now, not this function), returns `None`.
 #[must_use]
 pub fn sniff_metafile(raw_bytes: &[u8]) -> Option<MetafileKind> {
     if is_emf(raw_bytes) {
@@ -214,7 +220,9 @@ pub fn metafile_placeholder() -> ImagePaint {
         width: side,
         height: side,
         premultiplied_rgba: crate::image::premultiply(&straight),
-        crop: crate::backend::ImageCrop::NONE,
+        // A synthesized placeholder tile has no authored `a:srcRect` to
+        // begin with -- always the full, uncropped tile.
+        crop: ImageCrop::NONE,
     }
 }
 
@@ -296,7 +304,9 @@ pub fn ole_object_placeholder() -> ImagePaint {
         width: side,
         height: side,
         premultiplied_rgba: crate::image::premultiply(&straight),
-        crop: crate::backend::ImageCrop::NONE,
+        // Same rationale as `metafile_placeholder`'s own construction,
+        // just above: a synthesized tile has no `a:srcRect` to crop.
+        crop: ImageCrop::NONE,
     }
 }
 

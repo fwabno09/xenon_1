@@ -28,10 +28,10 @@
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree, SrcRect};
-use xenon_raster::backend::ImageCrop;
+use xenon_raster::backend::{BgTileInfo as RasterBgTileInfo, ImageCrop};
 use xenon_xml::rawtree::RawTree;
 
-use crate::theme::{bg_blip_fill, shape_blip_fill_rid};
+use crate::theme::{bg_blip_fill, bg_blip_fill_tile, shape_blip_fill_rid, BgTileInfo};
 
 /// [`SrcRect`] (`xenon-model`'s own mined `p:blipFill/a:srcRect`) ->
 /// [`ImageCrop`] (`xenon-raster`'s own backend-agnostic paint-parameter
@@ -45,6 +45,22 @@ fn to_image_crop(src_rect: SrcRect) -> ImageCrop {
         t_pct1000: src_rect.t_pct1000,
         r_pct1000: src_rect.r_pct1000,
         b_pct1000: src_rect.b_pct1000,
+    }
+}
+
+/// [`to_image_crop`]'s own sibling for the background `a:tile` case:
+/// [`crate::theme::BgTileInfo`] (this crate's own "read verbatim from the
+/// XML" shape) -> [`xenon_raster::backend::BgTileInfo`] (the raster
+/// crate's own identically-shaped, identically-named paint-parameter
+/// copy) — a plain field-by-field copy, since both types already agree
+/// on units (Pct1000 for `sx`/`sy`, EMU for `tx`/`ty`); nothing to
+/// convert, only the crate boundary to cross.
+fn to_bg_tile_info(info: BgTileInfo) -> RasterBgTileInfo {
+    RasterBgTileInfo {
+        sx_pct1000: info.sx_pct1000,
+        sy_pct1000: info.sy_pct1000,
+        tx_emu: info.tx_emu,
+        ty_emu: info.ty_emu,
     }
 }
 
@@ -196,7 +212,7 @@ pub fn resolve_slide_background_image(
     master_tree: Option<&RawTree>,
     master_part_name: Option<&str>,
     package: &Package,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Option<RasterBgTileInfo>)> {
     let levels: [(Option<&RawTree>, Option<&str>); 3] = [
         (Some(slide_tree), Some(slide_part_name)),
         (layout_tree, layout_part_name),
@@ -209,8 +225,14 @@ pub fn resolve_slide_background_image(
         // `?`s below, which are scoped to a `(|| ...)()` closure so their
         // own `None` only skips this one level too.
         let resolved = (|| {
-            let rid = bg_blip_fill(tree?)?;
-            resolve_embed_bytes(package, part_name?, &rid)
+            let t = tree?;
+            let rid = bg_blip_fill(t)?;
+            let bytes = resolve_embed_bytes(package, part_name?, &rid)?;
+            // Same tree/level `bytes` itself just resolved from — a
+            // level's own tile info is only ever meaningful paired with
+            // that same level's own image, never mixed across levels.
+            let tile = bg_blip_fill_tile(t).map(to_bg_tile_info);
+            Some((bytes, tile))
         })();
         if resolved.is_some() {
             return resolved;
@@ -241,6 +263,10 @@ mod tests {
             ph: None,
             image_rel: image_rel.map(str::to_string),
             image_link: None,
+            // No `a:srcRect` authored in this test helper's own synthetic
+            // fixtures -- `SrcRect::default()` is the same "absent = 0,
+            // no crop" value `xenon_model::tree::SrcRect`'s own doc
+            // comment states as ECMA's default.
             src_rect: SrcRect::default(),
             sp_pr: Some(SpPr {
                 xfrm: None,

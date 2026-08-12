@@ -13,8 +13,9 @@ use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    BgTileInfo, GlyphRunPaint, ImageCrop, ImagePaint, LinearGradient, QuadPath, RasterBackend,
-    RectPath, Rgba8, RgbaBuf, ShadowPaint, StrokeStyle, TextDecoration, TinySkiaBackend,
+    BgTileInfo, GlyphRunPaint, ImageCrop, ImagePaint, LineEndArrows, LinearGradient, QuadPath,
+    RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, StrokeStyle, TextDecoration,
+    TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -439,9 +440,10 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
 /// but shapes whose `ObjectId` appears in `images` additionally paint
 /// their own resolved raster image (`p:pic`'s own `a:blipFill`/
 /// `a:blip@r:embed` — SPEC-17 MEDIA-REQ-1's raster-image row, promoted
-/// from "not decoded" to "decoded" for **PNG**, then **JPEG**,
-/// `docs/decisions/media-intake-001-png-raster-decode.md` and
-/// `docs/decisions/media-intake-002-jpeg-raster-decode.md`) painted
+/// from "not decoded" to "decoded" for **PNG**, then **JPEG**, then
+/// **GIF**, `docs/decisions/media-intake-001-png-raster-decode.md`,
+/// `docs/decisions/media-intake-002-jpeg-raster-decode.md`, and
+/// `docs/decisions/media-intake-004-gif-raster-decode.md`) painted
 /// **before** that shape's own fill/stroke/text (RN-REQ-17: a picture's
 /// own image content sits where a shape's `fill` would, with its own
 /// stroke — a border — painted on top, same relative order fill-then-
@@ -449,31 +451,31 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
 /// `gradients` entry of its own, so this ordering choice rarely has
 /// anything to actually layer against). `images` entries are each shape's
 /// own **raw, still-encoded** bytes; this function tries
-/// `crate::image::decode_png` first and, only if that returns `None`,
-/// falls back to `crate::image::decode_jpeg` on the same raw bytes
-/// (decoded here, at paint time, per shape — the same "resolve bytes
-/// upstream, decode/paint at this layer" split `glyph_runs`/
-/// `font_bytes` already establish for glyph outlines) — no format
-/// sniffing/magic-byte detection for the PNG/JPEG attempts themselves,
-/// just "try PNG, then try JPEG," the exact dispatch shape
-/// `media-intake-002-jpeg-raster-decode.md`'s own "Not yet wired"
-/// section named as that round's concrete choice.
+/// `crate::image::decode_png` first, then, only if that returns `None`,
+/// `crate::image::decode_jpeg`, then, only if that also returns `None`,
+/// `crate::image::decode_gif`, all on the same raw bytes (decoded here, at
+/// paint time, per shape — the same "resolve bytes upstream, decode/paint
+/// at this layer" split `glyph_runs`/`font_bytes` already establish for
+/// glyph outlines) — no format sniffing/magic-byte detection for any of
+/// the three attempts themselves, just "try PNG, then JPEG, then GIF," the
+/// dispatch shape `media-intake-002-jpeg-raster-decode.md`'s own "Not yet
+/// wired" section originally named, extended by one more link per
+/// `media-intake-004-gif-raster-decode.md`'s own "Wire it in" section.
 ///
-/// **SPEC-17 MEDIA-REQ-3 (added this round)**: if *both* PNG and JPEG
-/// decode fail, the same raw bytes are checked against
-/// [`crate::placeholder::sniff_metafile`] — a small, fixed, bounded
-/// header read (never a decode attempt) recognizing the EMF/WMF
-/// container signatures. When recognized, [`crate::placeholder::
-/// metafile_placeholder`]'s deterministic hatch paints instead of
-/// nothing, closing the "poster honesty" gap MEDIA-REQ-3 names: before
-/// this addition, an EMF/WMF-backed `p:pic` was byte-for-byte
-/// indistinguishable, in the rendered output, from a `p:pic` with no
+/// **SPEC-17 MEDIA-REQ-3**: if *all three* raster decoders fail, the same
+/// raw bytes are checked against [`crate::placeholder::sniff_metafile`] —
+/// a small, fixed, bounded header read (never a decode attempt)
+/// recognizing the EMF/WMF container signatures. When recognized,
+/// [`crate::placeholder::metafile_placeholder`]'s deterministic hatch
+/// paints instead of nothing, closing the "poster honesty" gap MEDIA-REQ-3
+/// names: before that addition, an EMF/WMF-backed `p:pic` was byte-for-
+/// byte indistinguishable, in the rendered output, from a `p:pic` with no
 /// resolvable image at all — both painted a fully blank interior. Any
-/// other still-genuinely-unrecognized bytes (a truncated file, a GIF/
-/// BMP/TIFF/WebP raster sub-format not yet promoted past MEDIA-REQ-1's
-/// "not decoded" posture, or anything else) fall through exactly as
-/// before: nothing painted, never a panic, never a fabricated
-/// placeholder for a format this function does not actually recognize.
+/// other still-genuinely-unrecognized bytes (a truncated file, a BMP/TIFF/
+/// WebP raster sub-format not yet promoted past MEDIA-REQ-1's "not
+/// decoded" posture, or anything else) fall through exactly as before:
+/// nothing painted, never a panic, never a fabricated placeholder for a
+/// format this function does not actually recognize.
 /// Always the resulting image's own full rectangular source rect mapped
 /// onto the shape's own resolved quad, regardless of `PathKind`/any
 /// `a:srcRect` crop — see [`RasterBackend::fill_quad_image`]'s own doc
@@ -615,6 +617,7 @@ fn paint_scene(
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -652,8 +655,8 @@ fn paint_scene(
     // affine map is exactly ECMA-376's "stretch to fill" background
     // semantics (`a:stretch/a:fillRect`).
     if let Some(bg_bytes) = background_image {
-        if let Some(image) = crate::image::decode_png(bg_bytes)
-            .or_else(|| crate::image::decode_jpeg(bg_bytes))
+        if let Some(image) =
+            crate::image::decode_png(bg_bytes).or_else(|| crate::image::decode_jpeg(bg_bytes))
         {
             let tiled = background_tile
                 .is_some_and(|tile| paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx));
@@ -735,17 +738,20 @@ fn paint_scene(
         // decoded here, per shape, from the shape's own raw bytes (see
         // this function's own sibling entry point's doc comment for why
         // decode happens at this layer, not upstream). Tries PNG first,
-        // then, only on PNG failure, JPEG on the same raw bytes — no
-        // format sniffing/magic-byte detection for either of those two,
-        // just the two decoders in sequence (`media-intake-002-jpeg-
-        // raster-decode.md`'s own named dispatch choice). Only if *both*
-        // fail does a third, distinct check run: SPEC-17 MEDIA-REQ-3's
-        // metafile placeholder (see this function's own sibling entry
-        // point's doc comment for the full account) — a recognized EMF/
-        // WMF signature paints the fixed deterministic hatch instead of
-        // leaving the shape blank; anything still unrecognized falls
-        // through to `None`, painting nothing, exactly as before this
-        // addition. `image` then gates `fill`/`gradient` below out
+        // then, only on PNG failure, JPEG, then, only if both of those
+        // fail, GIF (`media-intake-004-gif-raster-decode.md`'s own named
+        // dispatch choice, extending `media-intake-002-jpeg-raster-
+        // decode.md`'s original "try PNG, then JPEG" shape by one more
+        // link) on the same raw bytes — no format sniffing/magic-byte
+        // detection for any of those three, just the decoders in
+        // sequence. Only if *all three* fail does a fourth, distinct
+        // check run: SPEC-17 MEDIA-REQ-3's metafile placeholder (see this
+        // function's own sibling entry point's doc comment for the full
+        // account) — a recognized EMF/WMF signature paints the fixed
+        // deterministic hatch instead of leaving the shape blank; anything
+        // still unrecognized falls through to `None`, painting nothing,
+        // exactly as before this addition. `image` then gates `fill`/
+        // `gradient` below out
         // entirely wherever it is `Some`: today a shape's `images`/
         // `fills`/`gradients` entries never actually coexist in practice
         // (`xenon-core::theme`'s own fill/gradient collectors explicitly
@@ -767,11 +773,12 @@ fn paint_scene(
             .find(|(id, _, _)| *id == src.id)
             .and_then(|(_, raw_bytes, crop)| {
                 // `a:srcRect` only ever describes a real decoded image's
-                // own bounds -- applied to the two real-decode arms, never
-                // to the synthetic metafile hatch fallback (see that
+                // own bounds -- applied to the three real-decode arms,
+                // never to the synthetic metafile hatch fallback (see that
                 // placeholder's own doc comment: it is never cropped).
                 crate::image::decode_png(raw_bytes)
                     .or_else(|| crate::image::decode_jpeg(raw_bytes))
+                    .or_else(|| crate::image::decode_gif(raw_bytes))
                     .map(|mut img| {
                         img.crop = *crop;
                         img
@@ -812,6 +819,40 @@ fn paint_scene(
                 }
                 if let Some(stroke) = stroke {
                     backend.stroke_quad(&quad, stroke, width_px, style);
+                    // Connector arrowheads (`a:ln/a:headEnd`/`a:tailEnd`,
+                    // [`LineEndArrows`]'s own v1 scope) -- only reachable
+                    // here, `PathKind::Rect`, since that is the only kind
+                    // a connector ever resolves to (no dedicated `PathKind`
+                    // exists for a line/connector preset). `quad.corners[0]`
+                    // (`TL`) and `quad.corners[2]` (`BR`) are exactly the
+                    // `straightConnector1` preset's own local `(0,0)`/
+                    // `(w,h)` line endpoints mapped through this shape's
+                    // full resolved transform (RN-REQ-16: correct under
+                    // rotation, not just the axis-aligned case), same
+                    // "already-baked-in ancestor transform" posture every
+                    // other `quad`-based paint step in this match already
+                    // relies on -- painted in the shape's own `stroke`
+                    // color (never a fabricated default), same "absent =
+                    // no paint" posture the color/gradient/image lookups
+                    // above already have.
+                    if let Some(&(_, ends)) = line_ends.iter().find(|(id, _)| *id == src.id) {
+                        let head_tip = quad.corners[0];
+                        let tail_tip = quad.corners[2];
+                        if ends.head {
+                            if let Some(tri) =
+                                arrowhead_triangle_points(head_tip, tail_tip, width_px)
+                            {
+                                backend.fill_triangle(tri, stroke);
+                            }
+                        }
+                        if ends.tail {
+                            if let Some(tri) =
+                                arrowhead_triangle_points(tail_tip, head_tip, width_px)
+                            {
+                                backend.fill_triangle(tri, stroke);
+                            }
+                        }
+                    }
                 }
             }
             PathKind::Ellipse => {
@@ -846,10 +887,10 @@ fn paint_scene(
                 // The straight-edge polygon inscribed in `quad`'s true
                 // parallelogram (RN-REQ-16 extended to these presets the
                 // same way it already covers `Ellipse`) — `polygon_points`
-                // is `None` only for `Rect`/`Ellipse`, both handled by
-                // their own arms above, so this is always `Some` here; an
-                // empty slice degrades to painting nothing rather than
-                // panicking.
+                // is `None` only for `Rect`/`Ellipse`/`RoundRect`, none of
+                // which ever reach this arm (each has its own arm above/
+                // below), so this is always `Some` here; an empty slice
+                // degrades to painting nothing rather than panicking.
                 let points = kind.polygon_points().unwrap_or(&[]);
                 if let Some(image) = &image {
                     // Full rectangular quad, not clipped to the polygon —
@@ -863,6 +904,41 @@ fn paint_scene(
                 }
                 if let Some(stroke) = stroke {
                     backend.stroke_quad_polygon(&quad, points, stroke, width_px, style);
+                }
+            }
+            PathKind::RoundRect { radius_pct1000 } => {
+                // The rounded rectangle inscribed in `quad`'s true
+                // parallelogram (RN-REQ-16 extended to this preset, same
+                // as `Ellipse` above — see `crate::backend::
+                // quad_round_rect_path`'s own doc comment for the full
+                // rotation-correctness argument). `radius_pct1000` is the
+                // shape's own resolved `adj` guide, ECMA's raw
+                // `0..=100000` Pct1000 units (`xenon_core::shape_kind::
+                // prst_geom_kind`'s own extraction) — converted to a
+                // plain `adj/100000` fraction here, the one place in this
+                // codebase OOXML Pct1000 units get resolved into a bare
+                // float for a geometry parameter (mirrors `crate::
+                // backend`'s own `let pct = |v: i32| v as f32 /
+                // 100_000.0;` gradient-stop conversion), before crossing
+                // into `RasterBackend`, which never sees raw OOXML units
+                // for any other kind either (`local_points` above is
+                // already resolved the same way).
+                #[allow(clippy::cast_precision_loss)]
+                let radius_pct = *radius_pct1000 as f32 / 100_000.0;
+                if let Some(image) = &image {
+                    // Full rectangular quad, not clipped to the rounded
+                    // corners — same documented scope limit as the
+                    // polygon-kind arm above and `fill_quad_image`'s own
+                    // doc comment; only `Ellipse` gets a real image clip
+                    // so far.
+                    backend.fill_quad_image(&quad, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_round_rect_gradient(&quad, radius_pct, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_round_rect(&quad, radius_pct, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_round_rect(&quad, radius_pct, stroke, width_px, style);
                 }
             }
         }
@@ -1238,6 +1314,7 @@ fn render_scene_png_core(
         None,
         None,
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1277,6 +1354,7 @@ fn render_scene_jpeg_core(
         &[],
         None,
         None,
+        &[],
         &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
@@ -1342,6 +1420,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         None,
         None,
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1385,6 +1464,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         None,
         None,
         &[],
+        &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -1420,6 +1500,26 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// `xenon_core::render::render_slide_png_with_theme` and its JPEG
 /// sibling — so extending it in place, the same posture that function's
 /// own doc comment mandates for itself, costs nothing here either.
+///
+/// **`line_ends`**: the same "extend in place" posture, one more
+/// parameter later — shapes whose `ObjectId` appears here paint a
+/// filled-triangle arrowhead decoration at whichever end(s)
+/// [`LineEndArrows`] marks (`a:ln/a:headEnd`/`a:tailEnd@type="triangle"`/
+/// `"arrow"`, connector (`p:cxnSp`) line-end decorations that were
+/// previously authored and silently never painted). Only reaches
+/// [`PathKind::Rect`] nodes (the `kind` every connector still resolves
+/// to — no dedicated `PathKind` exists for a line/connector preset,
+/// [`crate::scene`]'s own honesty note); a shape absent from
+/// `line_ends`, or one painted as any other `PathKind`, renders exactly
+/// as before this parameter existed, so this is behavior-identical
+/// whenever `line_ends` is empty. Each triangle paints in the shape's
+/// own resolved `strokes` color (no entry there ⇒ no arrowhead either,
+/// the same "absent = no paint, never a fabricated default" posture
+/// every other paint parameter in this module already has) and is sized
+/// proportional to the shape's own resolved `width_px` — see
+/// [`arrowhead_triangle_points`]'s own doc comment for the exact
+/// geometry and this feature's disclosed v1 scope (`triangle`/`arrow`
+/// end types only, one fixed size).
 #[allow(clippy::too_many_arguments)]
 pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
     resolved: &ResolvedScene,
@@ -1437,6 +1537,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -1454,6 +1555,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         ole_placeholders,
         background_image,
         background_tile,
+        line_ends,
         &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
@@ -1481,6 +1583,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -1498,6 +1601,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         background_image,
         background_tile,
+        line_ends,
         &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
@@ -1554,6 +1658,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         ole_placeholders,
         background_image,
         background_tile,
+        &[],
         shadows,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
@@ -1599,6 +1704,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         background_image,
         background_tile,
+        &[],
         shadows,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
@@ -2037,6 +2143,69 @@ fn quad_f32(quad_px: &[(i64, i64); 4]) -> Option<[(f32, f32); 4]> {
     Some(out)
 }
 
+/// [`arrowhead_triangle_points`]'s own arrowhead length, in multiples of
+/// the line's own resolved stroke width — v1's single fixed size (`a:ln/
+/// a:headEnd`/`a:tailEnd@w`/`@len`, ECMA's own three-value-each size
+/// vocabulary, are not read; see [`LineEndArrows`]'s own doc comment).
+/// `5.0` was tuned by eye against a real PowerPoint (16.0) PNG export of
+/// `Test_Examples/pptx/python-pptx_test_slides.pptx` slide 1's own
+/// `tailEnd type="arrow"` connector — not derived from any ECMA-376
+/// formula (the spec gives named `sm`/`med`/`lg` buckets, not a stroke-
+/// width multiple).
+const ARROWHEAD_LENGTH_STROKE_MULTIPLE: f32 = 5.0;
+/// [`arrowhead_triangle_points`]'s own arrowhead base width (tip-to-tip
+/// across the triangle's own base), in the same stroke-width multiples
+/// and tuned the same way as [`ARROWHEAD_LENGTH_STROKE_MULTIPLE`].
+const ARROWHEAD_WIDTH_STROKE_MULTIPLE: f32 = 4.5;
+
+/// The three device-pixel vertices of a filled-triangle arrowhead: `tip`
+/// sits exactly at the line's own resolved endpoint (so the arrow's
+/// point coincides with where [`RasterBackend::stroke_quad`] already
+/// draws the line's own end, no gap or overlap), oriented along the true
+/// device-space direction from `other_end` (the line's opposite
+/// endpoint) to `tip` — this is what makes a rotated connector's
+/// arrowhead follow the line's own real angle rather than assuming a
+/// horizontal line, since both `tip`/`other_end` are already-resolved
+/// `quad.corners` values with every ancestor transform baked in (RN-REQ-
+/// 16), not re-derived from `rot_60kdeg` here. Sized proportional to
+/// `width_px` ([`ARROWHEAD_LENGTH_STROKE_MULTIPLE`]/
+/// [`ARROWHEAD_WIDTH_STROKE_MULTIPLE`]), so a thicker line gets a
+/// proportionally bigger arrowhead, matching real PowerPoint's own
+/// visual scaling rather than a fixed device-pixel size. `None` when
+/// `tip == other_end` (a zero-length line has no direction to orient
+/// along) or `width_px <= 0.0` — the same "nothing to paint" posture
+/// [`quad_image_transform`]-style degenerate cases use throughout this
+/// crate, never a fabricated fallback orientation.
+#[must_use]
+fn arrowhead_triangle_points(
+    tip: (f32, f32),
+    other_end: (f32, f32),
+    width_px: f32,
+) -> Option<[(f32, f32); 3]> {
+    if width_px <= 0.0 {
+        return None;
+    }
+    let (dx, dy) = (tip.0 - other_end.0, tip.1 - other_end.1);
+    let len = dx.hypot(dy);
+    if len <= 0.0 {
+        return None;
+    }
+    // Unit vector from other_end toward tip (the direction the
+    // arrowhead points), and its own perpendicular (rotate 90 degrees)
+    // for the base's own half-width offset.
+    let (ux, uy) = (dx / len, dy / len);
+    let (perp_x, perp_y) = (-uy, ux);
+    let arrow_len = width_px * ARROWHEAD_LENGTH_STROKE_MULTIPLE;
+    let half_w = width_px * ARROWHEAD_WIDTH_STROKE_MULTIPLE * 0.5;
+    let base_x = tip.0 - ux * arrow_len;
+    let base_y = tip.1 - uy * arrow_len;
+    Some([
+        tip,
+        (base_x + perp_x * half_w, base_y + perp_y * half_w),
+        (base_x - perp_x * half_w, base_y - perp_y * half_w),
+    ])
+}
+
 /// The pinned PNG encoder call site (App K B.10 / dep-intake-003): RGBA8,
 /// bit depth 8, filter `NoFilter`, `DeflateCompression::Level(6)`, no
 /// pixel-dimension/gamma/sRGB/text setters called, so `png` never emits
@@ -2388,6 +2557,97 @@ mod tests {
         let reader = decoder.read_info().expect("valid PNG");
         assert_eq!(reader.info().width, 1920);
         assert_eq!(reader.info().height, 1080);
+    }
+
+    /// [`LineEndArrows`] reaches the backend through [`paint_scene`]'s new
+    /// `line_ends` parameter and paints a real filled-triangle arrowhead,
+    /// not just "the PNG bytes differ somewhere" -- a horizontal
+    /// `straightConnector1`-style connector (`cy = 0`, so the shape's own
+    /// degenerate quad is already just the line itself, `xenon-layout::
+    /// scene`'s own doc comment) with `tail: true`/`head: false` must
+    /// paint extra black pixels near its own tail end, well outside the
+    /// plain 4px-wide stroke band, while the head end (no arrow marked)
+    /// and the line's own interior stay exactly as a plain stroke would
+    /// have left them.
+    #[test]
+    fn line_ends_paints_a_triangle_arrowhead_only_at_the_marked_endpoint() {
+        use crate::backend::LineEndArrows;
+        use crate::image::decode_png;
+
+        // A 200px-long horizontal connector from (100, 100) to (300, 100)
+        // at scale 1.0 (9525 EMU/px), 4px resolved stroke width.
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![shape("cxn#1", (952_500, 952_500), (1_905_000, 0))],
+            notes: vec![],
+        };
+        let strokes = [(ObjectId::from_key("cxn#1"), Rgba8::BLACK)];
+        let widths = [(ObjectId::from_key("cxn#1"), 38_100)]; // 4px
+        let line_ends = [(
+            ObjectId::from_key("cxn#1"),
+            LineEndArrows {
+                head: false,
+                tail: true,
+            },
+        )];
+
+        let render = |line_ends: &[(ObjectId, LineEndArrows)]| {
+            let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+                &resolved, &[], &[], &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
+                &[], &[], &[], None, None, line_ends,
+            )
+            .expect("render succeeds");
+            decode_png(&bytes).expect("valid PNG")
+        };
+        let plain = render(&[]);
+        let arrowed = render(&line_ends);
+        assert_ne!(
+            plain.premultiplied_rgba, arrowed.premultiplied_rgba,
+            "a marked line_ends entry must change the painted pixels"
+        );
+
+        let px = |img: &crate::backend::ImagePaint, x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * img.width + x) * 4) as usize;
+            [
+                img.premultiplied_rgba[i],
+                img.premultiplied_rgba[i + 1],
+                img.premultiplied_rgba[i + 2],
+                img.premultiplied_rgba[i + 3],
+            ]
+        };
+        // Well inside the tail arrowhead's own triangle (base near x=286,
+        // half-width 6px around y=100) but outside the plain stroke's own
+        // ~[98,102] band -- painted only because of the arrowhead.
+        assert_eq!(
+            px(&plain, 288, 96),
+            [255, 255, 255, 255],
+            "a plain stroke alone must not reach 6px off the centerline"
+        );
+        assert_eq!(
+            px(&arrowed, 288, 96),
+            [0, 0, 0, 255],
+            "the tail arrowhead's own triangle must paint here"
+        );
+        // The mirrored position at the *head* end (no arrow marked) must
+        // stay unpainted in both renders -- proves the arrowhead is
+        // scoped to the one marked end, not both.
+        assert_eq!(
+            px(&plain, 112, 96),
+            [255, 255, 255, 255],
+            "sanity: unpainted without any arrowhead"
+        );
+        assert_eq!(
+            px(&arrowed, 112, 96),
+            [255, 255, 255, 255],
+            "head end has no arrow marked -- must stay unpainted"
+        );
+        // The line's own interior, far from either end, is unaffected.
+        assert_eq!(
+            px(&plain, 200, 100),
+            px(&arrowed, 200, 100),
+            "the line's own interior must render identically either way"
+        );
     }
 
     #[test]
@@ -5117,6 +5377,7 @@ mod tests {
                 &[],
                 Some(&red_corner_2x2_png()),
                 tile,
+                &[],
             )
             .expect("renders");
         let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -5533,6 +5794,83 @@ mod tests {
         );
     }
 
+    /// The GIF sibling of the JPEG dispatch test above — proves
+    /// `crate::image::decode_gif` is actually reached through this
+    /// function's own "PNG, then JPEG, then GIF" fallback chain
+    /// (`docs/decisions/media-intake-004-gif-raster-decode.md`'s own
+    /// named wiring choice), using the real `python-logo.gif` fixture
+    /// this whole fix targets (`crates/xenon-raster/tests/fixtures/
+    /// python_pptx_test_slides_image1.gif`, extracted from
+    /// `Test_Examples/pptx/python-pptx_test_slides.pptx`'s own
+    /// `ppt/media/image1.gif` — the exact media part that rendered as an
+    /// empty rectangle before `decode_gif` existed). Sanity assertions
+    /// confirm neither `decode_png` nor `decode_jpeg` can decode these
+    /// bytes, so any painted content can only have come from the GIF
+    /// fallback actually running. Unlike the JPEG sibling test's single
+    /// sampled center pixel (a real photograph with no one known-in-
+    /// advance value), this fixture's own logo artwork is not guaranteed
+    /// to place a fully opaque pixel at any one specific scaled
+    /// coordinate (the real GIF carries a transparent background), so
+    /// this test instead reuses [`distinct_interior_colors`]/[`round16`]
+    /// (the same structure-not-just-presence check the EMF placeholder
+    /// tests below already establish) to prove the shape's own interior
+    /// genuinely varies once the real GIF is resolved, rather than
+    /// staying the flat white background.
+    #[test]
+    fn gif_backed_image_reaches_the_backend_through_the_png_then_jpeg_then_gif_fallback() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 381_000, // 40px
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let gif_bytes: &[u8] =
+            include_bytes!("../tests/fixtures/python_pptx_test_slides_image1.gif");
+        assert!(
+            crate::image::decode_png(gif_bytes).is_none()
+                && crate::image::decode_jpeg(gif_bytes).is_none(),
+            "sanity: a real GIF must not also decode as PNG or JPEG -- \
+             otherwise this test could not tell the GIF fallback apart \
+             from an accidental decode by an earlier link in the chain"
+        );
+        let without =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[], &[],
+            )
+            .expect("renders with no images");
+        let with =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[(id, gif_bytes.to_vec(), ImageCrop::NONE)],
+            )
+            .expect("renders with a resolved, real-encoded GIF image");
+        let decode = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let (w, h) = (reader.info().width, reader.info().height);
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            (w, h, buf)
+        };
+        let (w, h, without_buf) = decode(&without);
+        let (_, _, with_buf) = decode(&with);
+        let without_colors = distinct_interior_colors(w, h, &without_buf, 4);
+        let with_colors = distinct_interior_colors(w, h, &with_buf, 4);
+        assert_eq!(
+            without_colors.len(),
+            1,
+            "sanity: with no image resolved, the shape's own interior stays \
+             the white background: {without_colors:?}"
+        );
+        assert!(
+            with_colors.len() >= 2,
+            "a real, resolved GIF image must paint genuinely varied image \
+             content through the PNG-then-JPEG-then-GIF fallback, not a \
+             flat color and not nothing: {with_colors:?}"
+        );
+    }
+
     /// A real, structurally self-consistent minimal EMF (`ENHMETAHEADER`
     /// plus `EMR_EOF`, nothing else) — the exact same construction
     /// `crate::placeholder`'s own unit tests use, duplicated here per
@@ -5717,7 +6055,7 @@ mod tests {
     /// placeholder" catch-all, only the two container formats SPEC-17
     /// names. Proven by the strongest available equality, not a coarse
     /// color sample: a shape whose `images` entry fails every recognized
-    /// path (PNG, JPEG, and now the metafile sniff) must render
+    /// path (PNG, JPEG, GIF, and the metafile sniff) must render
     /// **byte-for-byte identical** PNG output to the exact same scene
     /// with no `images` entry at all — anything else would mean some
     /// code path treated the unrecognized bytes as meaningfully
@@ -5738,6 +6076,7 @@ mod tests {
         let bmp_like: Vec<u8> = b"BM".iter().chain([0u8; 32].iter()).copied().collect();
         assert!(crate::image::decode_png(&bmp_like).is_none());
         assert!(crate::image::decode_jpeg(&bmp_like).is_none());
+        assert!(crate::image::decode_gif(&bmp_like).is_none());
         assert!(crate::placeholder::sniff_metafile(&bmp_like).is_none());
         let without =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
