@@ -4,6 +4,38 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fourteenth run**: fresh-random-fixture fidelity cycle
+  (`lo_sd_tdf106638.pptx` slide1, real PowerPoint 960x720 COM export as
+  ground truth, the runs-99+ methodology applied to a deck never tuned
+  against): baseline diff was a massive **65.61% (453,521px)** — two
+  huge `BBE0E3` pale-cyan blocks Xenon painted over most of the slide
+  that PowerPoint doesn't show at all. Root-caused in one pass: the
+  slide's `ctrTitle`/`subTitle` placeholders have exhausted
+  slide→layout→master fill chains, and the deck's theme authors
+  `a:objectDefaults/a:spDef` with `solidFill schemeClr accent1`
+  (=BBE0E3) — `resolve_slide_fills_with_chain`'s objectDefaults tier
+  (LR-REQ-21, tenth-ish-run feature) applied it to placeholders, which
+  real PowerPoint never does (objectDefaults is insertion-default
+  formatting for new drawing objects; placeholder formatting comes from
+  the prototype chain alone). Fix `bc9662c`: one `s.ph.is_some()` gate
+  on the tier; the original test pinning the now-disproven behavior
+  flipped/renamed to `..._placeholders_never_fall_to_object_defaults`
+  (true red first — it returned the objectDefaults color — green after),
+  new `..._a_plain_shape_still_falls_to_object_defaults` sibling keeps
+  the tier pinned for its surviving real purpose. 596/596 xenon-core
+  lib tests. **Post-fix diff: 1.14% (7,862px)** — entirely one 50-row
+  glyph band (font-outline AA of the red French text line, the
+  `` Wingdings arrow rendering as tofu — bundled-font coverage,
+  disclosed; `XENON_HOST_FONTS=1` was tried and measured slightly
+  *worse*, 1.24%, host-face metrics shift the line more than Carlito
+  does) plus a genuinely missing 41px slide-number "1" (sldNum
+  geometry needs layout-idx-10 → master-idx-4 type-fallback matching;
+  flagged as a spawn-task follow-up, not blocking). This cycle's
+  takeaway for the fidelity thread: the objectDefaults-on-placeholders
+  bug class was invisible on every previously-tuned fixture (their
+  themes author no spDef fill) — fresh-fixture sampling caught it
+  immediately, and the fix is a whole-corpus improvement, not
+  per-fixture tuning.
 - **Hundred-thirteenth run** (`fidelity3/master-bg-shapes` branch,
   isolated worktree off `0dc1d71`): implemented slideMaster-level
   background-*shape* compositing -- a real, previously entirely-missing
