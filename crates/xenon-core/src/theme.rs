@@ -145,10 +145,9 @@
 //! composed exactly like [`resolve_shape_fill_full`]'s own style-ref
 //! branch) â€” PowerPoint's own built-in themes' real-world convention,
 //! never a bare direct fill. Wired into [`collect_fills_with_chain`] as a
-//! whole-chain-final fallback (tried once per shape, *after* the
-//! placeholder chain already failed â€” never per placeholder-candidate
-//! level, since LR-A1 lists it as its own single tier, not part of the
-//! placeholder walk itself), so it reaches every real caller through
+//! whole-chain-final fallback for **non-placeholder** shapes only (tried
+//! once per such shape, after its own direct/style-ref fill already
+//! failed), so it reaches every real caller through
 //! [`resolve_slide_fills_with_chain`] (`crate::render`'s own fill-
 //! resolution entry point) without that module needing any change of its
 //! own. A shape's own direct-but-unresolved fill (`a:grpFill` aside,
@@ -156,6 +155,16 @@
 //! suppresses this tier exactly as it already suppresses the placeholder
 //! chain ([`shape_has_any_direct_fill`]) â€” an authored, if unresolved,
 //! direct choice must never be overridden by a theme-wide default either.
+//! **A shape with a `p:ph` placeholder link never reaches this tier at
+//! all, even once its own whole slide->layout->master chain (step 3)
+//! resolves nothing** â€” real-file-caught on `Test_Examples/pptx/
+//! lo_sd_tdf89927.pptx` slide1 (a `p:ph type="title"` whose own `p:spPr`
+//! and matching slideLayout/slideMaster placeholders are *all* completely
+//! fill-less): `a:objectDefaults/a:spDef` documents a brand-new *plain*
+//! autoshape's default style, not a placeholder fallback, and applying it
+//! to that shape fabricated a plausible accent color real PowerPoint never
+//! shows (it renders that shape with no fill at all). See
+//! [`collect_fills_with_chain`]'s own doc comment for the full account.
 //! **Purely additive**: every existing theme fixture in this module's own
 //! test suite, and (per a real scan of this project's own `Test_Examples/
 //! pptx` corpus's `theme1.xml` parts) the overwhelming majority of real-
@@ -1168,12 +1177,16 @@ fn object_defaults_style_fill_ref(theme_tree: &RawTree) -> Option<StyleFillRef> 
 /// [`fill_style_slot_phclr_ops`]'s own `phClr`-placeholder ops, identical
 /// substitution math). Called once per shape by
 /// [`collect_fills_with_chain`], only after every earlier LR-A1 tier
-/// (direct, style-ref, and -- when applicable -- the whole placeholder
-/// chain) has already failed to resolve a color; `None` when the theme
-/// carries no usable `a:objectDefaults/a:spDef` at all (this module's own
-/// doc comment records how common that is in real-world themes), in which
-/// case the caller's own LR-A1 step 5 engine default applies exactly as
-/// before this tier existed.
+/// (direct and style-ref) has already failed to resolve a color -- and,
+/// per that function's own doc comment, only for shapes with **no** `p:ph`
+/// placeholder link at all; a placeholder shape's own whole slide->layout->
+/// master chain (step 3) is a complete, self-contained resolution in ECMA's
+/// own model, with no further theme-wide-default step, so this function is
+/// never even called for one, however that chain comes out. `None` when the
+/// theme carries no usable `a:objectDefaults/a:spDef` at all (this module's
+/// own doc comment records how common that is in real-world themes), in
+/// which case the caller's own LR-A1 step 5 engine default applies exactly
+/// as before this tier existed.
 #[must_use]
 pub fn resolve_object_defaults_fill(
     theme_tree: &RawTree,
@@ -3415,12 +3428,19 @@ fn collect_gradient_fills_with_chain(
 /// groups (mirrors `xenon_layout::scene::resolve_scene_with_chain`'s
 /// identical posture for geometry).
 ///
-/// **LR-A1 step 4 (LR-REQ-21), this run**: a shape whose own fill *and*
-/// (when it has one) whole placeholder chain both fail to resolve now
-/// falls one tier further, to the theme's own `a:objectDefaults/a:spDef`
-/// default fill ([`resolve_object_defaults_fill`]) â€” see
-/// [`collect_fills_with_chain`]'s own doc comment for exactly where that
-/// tier sits in the per-shape resolution order.
+/// **LR-A1 step 4 (LR-REQ-21)**: a *non-placeholder* shape whose own fill
+/// fails to resolve falls one tier further, to the theme's own
+/// `a:objectDefaults/a:spDef` default fill ([`resolve_object_defaults_fill`])
+/// â€” see [`collect_fills_with_chain`]'s own doc comment for exactly where
+/// that tier sits in the per-shape resolution order. **A placeholder shape
+/// (one with a `p:ph` link) never falls to this tier, even once its own
+/// whole slide->layout->master chain above resolves nothing** â€” ECMA's
+/// placeholder inheritance (step 3) is already a complete, self-contained
+/// chain, and `a:objectDefaults/a:spDef` documents the default style for a
+/// brand-new *plain* autoshape, not a placeholder fallback; real PowerPoint
+/// renders a fill-less placeholder whose entire chain is fill-less as
+/// genuinely unfilled, not theme-accent-colored (`collect_fills_with_chain`'s
+/// own doc comment has the real-file case that caught this).
 ///
 /// **Graceful degrade**: `theme_tree` is `Option<&RawTree>`, mirroring
 /// [`resolve_shape_fill_full`]'s own -- a missing/unresolvable theme still
@@ -3530,21 +3550,43 @@ fn collect_fills_with_chain(
                     )
                     .map(|(rgb, _level)| rgb)
                 });
-                // LR-A1 step 4 (LR-REQ-21): once direct, style-ref, *and*
-                // (when this shape has one) its whole placeholder chain
-                // have all failed to resolve a color, fall to the theme's
-                // own `a:objectDefaults/a:spDef` default
-                // (`resolve_object_defaults_fill`) before leaving this
-                // shape unfilled -- the same `has_own_direct_fill` guard
-                // as the placeholder-chain step immediately above: an
-                // authored-but-unresolved direct fill kind must not be
-                // overridden by a theme-wide default either. Tried once
-                // per shape here, at the end of the whole chain, never per
-                // placeholder-candidate level inside the closure above --
-                // LR-A1 lists ObjectDefaults as its own single tier, not
-                // part of the placeholder walk itself.
+                // LR-A1 step 4 (LR-REQ-21): once direct and style-ref have
+                // both failed to resolve a color, fall to the theme's own
+                // `a:objectDefaults/a:spDef` default (`resolve_object_
+                // defaults_fill`) before leaving this shape unfilled -- the
+                // same `has_own_direct_fill` guard as the placeholder-chain
+                // step immediately above: an authored-but-unresolved direct
+                // fill kind must not be overridden by a theme-wide default
+                // either. Tried once per shape here, at the end of the whole
+                // chain, never per placeholder-candidate level inside the
+                // closure above -- LR-A1 lists ObjectDefaults as its own
+                // single tier, not part of the placeholder walk itself.
+                //
+                // **Placeholder shapes (`s.ph.is_some()`) never reach this
+                // tier at all, even once their own whole slide->layout->
+                // master chain above is exhausted with nothing found.**
+                // Real-file-caught on `Test_Examples/pptx/
+                // lo_sd_tdf89927.pptx` slide1: its one shape is a `p:ph
+                // type="title"` with a totally fill-less `p:spPr` (only
+                // `a:xfrm`, no `a:*Fill` child, no `p:style`), and its
+                // matching placeholder in both the slideLayout
+                // (`slideLayout23.xml`) and slideMaster (`slideMaster1.xml`)
+                // is *equally* fill-less (`a:xfrm`/`a:prstGeom` only) --
+                // real PowerPoint renders that shape with genuinely no fill
+                // at all (transparent), never a color. `a:objectDefaults/
+                // a:spDef` (ECMA `CT_ObjectStyleDefaults`) documents the
+                // default style PowerPoint gives a brand-new *plain*
+                // autoshape drawn from the Ribbon -- it is not part of the
+                // placeholder inheritance mechanism ECMA gives placeholders
+                // (slide -> layout -> master, LR-A1 step 3), which is
+                // already a complete, self-contained chain with no further
+                // theme-wide-default step of its own. Applying it to a
+                // placeholder whose own real chain is empty was fabricating
+                // a plausible-looking accent color (here, the theme's own
+                // `a:objectDefaults/a:spDef/a:style/a:fillRef idx="1"` ->
+                // `accent1`) in violation of REL-REQ-5 ("never fabricate").
                 let with_object_defaults = inherited.or_else(|| {
-                    if has_own_direct_fill {
+                    if has_own_direct_fill || s.ph.is_some() {
                         return None;
                     }
                     // Graceful degrade: no theme means no objectDefaults
@@ -7853,8 +7895,23 @@ mod tests {
     }
 
     #[test]
-    fn resolve_slide_fills_with_chain_falls_to_object_defaults_once_the_whole_placeholder_chain_is_exhausted(
+    fn resolve_slide_fills_with_chain_never_falls_to_object_defaults_for_a_placeholder_even_once_the_whole_chain_is_exhausted(
     ) {
+        // Real-file-caught: `Test_Examples/pptx/lo_sd_tdf89927.pptx` slide1
+        // has exactly one shape, a `p:ph type="title"` whose own `p:spPr`
+        // carries only `a:xfrm` (no `a:*Fill` child, no `p:style`), and
+        // whose matching placeholder in both the real slideLayout
+        // (`slideLayout23.xml`) and slideMaster (`slideMaster1.xml`) is
+        // equally fill-less (`a:xfrm`/`a:prstGeom` only) -- the whole
+        // slide->layout->master chain (LR-A1 step 3) is genuinely exhausted
+        // with nothing found. Real PowerPoint renders that shape with no
+        // fill at all (transparent), never a color -- unlike the *non*-
+        // placeholder case (`..._falls_back_to_object_defaults_for_a_non_
+        // placeholder_shape_with_no_fill` above), a placeholder must never
+        // fall to the theme's own `a:objectDefaults/a:spDef` default fill:
+        // that tier documents a brand-new plain autoshape's default style,
+        // not a fallback for placeholder inheritance, which is already a
+        // complete chain in ECMA's own model.
         let (scheme, map) = scheme_and_map();
         let theme = object_defaults_style_ref_theme_tree();
 
@@ -7882,21 +7939,10 @@ mod tests {
             &map,
             &scheme,
         );
-        assert_eq!(
-            fills.len(),
-            1,
-            "objectDefaults must still apply once the placeholder chain itself resolves nothing: {fills:?}"
-        );
-        let expected = apply_color_transforms(
-            (0x44, 0x72, 0xC4),
-            &[
-                ColorTransformOp::Shade(30_000),
-                ColorTransformOp::Tint(50_000),
-            ],
-        );
-        assert_eq!(
-            (fills[0].1.r, fills[0].1.g, fills[0].1.b),
-            (expected.r, expected.g, expected.b)
+        assert!(
+            fills.is_empty(),
+            "a placeholder whose whole slide->layout->master chain resolves nothing must stay \
+             genuinely unfilled, never fabricate the theme's own objectDefaults color: {fills:?}"
         );
     }
 

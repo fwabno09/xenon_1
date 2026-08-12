@@ -4,6 +4,74 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifteenth run** (`fidelity4/placeholder-fill-default` branch,
+  isolated worktree off `161eea0`): dispatched to fix a pre-diagnosed real
+  bug on `Test_Examples/pptx/lo_sd_tdf89927.pptx` slide1 — its one shape
+  (`p:ph type="title"`, "TEST") has a `p:spPr` carrying only `a:xfrm` (no
+  `a:*Fill` child of any kind, no `p:style`); real PowerPoint renders it
+  with **no fill at all** (white text floating over the slide's own black
+  background), Xenon rendered a solid opaque blue-ish rectangle.
+  **Root cause, confirmed by reading the real chain, not guessed**: the
+  slide's matching placeholder in both `ppt/slideLayouts/slideLayout23.xml`
+  ("Title 1") and, one tier further, `ppt/slideMasters/slideMaster1.xml`
+  ("Title Placeholder 1") are *equally* fill-less (`a:xfrm`/`a:prstGeom`
+  only) — so the whole slide->layout->master placeholder chain (LR-A1 step
+  3) genuinely resolves nothing, correctly. The bug was one tier further:
+  `crates/xenon-core/src/theme.rs`'s `collect_fills_with_chain` (LR-A1 step
+  4, `resolve_object_defaults_fill`) fell through to the theme's own
+  `a:theme/a:objectDefaults/a:spDef/a:style/a:fillRef idx="1"` ->
+  `accent1` for *any* shape whose fill and (if applicable) placeholder
+  chain both came up empty — including placeholder shapes. `a:objectDefaults/
+  a:spDef` (ECMA `CT_ObjectStyleDefaults`) documents the default style
+  PowerPoint gives a brand-new *plain* autoshape drawn from the Ribbon; it
+  is not part of the placeholder inheritance mechanism, which is already a
+  complete, self-contained chain in ECMA's own model with no further
+  theme-wide-default step of its own. Applying it to a fill-less
+  placeholder whose entire real chain also authors no fill fabricated a
+  plausible-looking accent color in violation of REL-REQ-5 ("never
+  fabricate"), instead of correctly landing on "no fill."
+  **Fix**: `collect_fills_with_chain`'s objectDefaults fallback closure now
+  also checks `s.ph.is_some()` and returns `None` (skips the tier
+  entirely) for any shape with a `p:ph` placeholder link, regardless of
+  whether its own chain resolved anything — the existing `has_own_direct_fill`
+  guard is unchanged, this is a second, independent guard alongside it.
+  Non-placeholder shapes (no `p:ph` link at all) are completely unaffected
+  and still correctly fall to `resolve_object_defaults_fill` exactly as
+  before. Updated the doc comments on `resolve_slide_fills_with_chain`,
+  `resolve_object_defaults_fill`, and the module-level `a:objectDefaults`
+  doc block to record the corrected scope, and rewrote the one existing
+  test that had codified the wrong behavior —
+  `resolve_slide_fills_with_chain_falls_to_object_defaults_once_the_whole_placeholder_chain_is_exhausted`
+  (previously asserted the theme's accent-derived color was correct for an
+  exhausted placeholder chain) is now
+  `resolve_slide_fills_with_chain_never_falls_to_object_defaults_for_a_placeholder_even_once_the_whole_chain_is_exhausted`,
+  asserting `fills.is_empty()` instead.
+  **Verification**: real PowerPoint 16.0 COM automation (`New-Object
+  -ComObject PowerPoint.Application`, read-only open, slide 1 exported at
+  `PageSetup.SlideWidth/Height` points times 96/72 = 1306x734px @96dpi,
+  `$app.Quit()` confirmed with no leftover `POWERPNT.exe`) against this
+  repo's own built `xenon.exe render`, independently rebuilt both before
+  (`git stash`) and after this fix so the comparison is a genuine same-
+  machine, same-fixture before/after, not just the handoff's own quoted
+  numbers: whole-slide pixel diff (tol=2/channel) **17.48% -> 0.13%** of
+  pixels differing, mean per-pixel channel diff **18.27 -> 0.24** (closely
+  matches the handoff's own independently-measured 17.5%/15.65 before
+  number). The tiny residual 0.13%/0.24 is consistent with ordinary text-
+  glyph antialiasing edges, not a fill defect.
+  **Tests**: `crates/xenon-core/src/theme.rs` —
+  `resolve_slide_fills_with_chain_never_falls_to_object_defaults_for_a_placeholder_even_once_the_whole_chain_is_exhausted`
+  (new/rewritten), plus confirmed still-passing:
+  `resolve_slide_fills_with_chain_prefers_the_placeholder_chain_over_object_defaults`,
+  `resolve_slide_fills_with_chain_falls_back_to_object_defaults_for_a_non_placeholder_shape_with_no_fill`,
+  `resolve_slide_fills_with_chain_does_not_fabricate_a_fill_for_non_placeholder_shapes`,
+  `resolve_slide_fills_with_chain_object_defaults_never_overrides_a_direct_unsupported_fill`.
+  `cargo build --workspace` and the FULL `cargo test --workspace` (not just
+  `xenon-core`) both green: 2789 lines of output, zero `FAILED`, exit code
+  0 — `xenon_core`'s own unit tests (595 passed) and `render_e2e.rs` (71
+  passed) both explicitly confirmed green, since a regression here could
+  silently break many other already-passing real-file fill-resolution
+  tests across the whole corpus.
+
 - **Hundred-thirteenth run** (`fidelity3/master-bg-shapes` branch,
   isolated worktree off `0dc1d71`): implemented slideMaster-level
   background-*shape* compositing -- a real, previously entirely-missing
