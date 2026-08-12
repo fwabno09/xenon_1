@@ -729,7 +729,7 @@ fn parse_timeline_args(args: &[String]) -> Result<TimelineArgs, String> {
 ///
 /// Exit codes, following the v1.9 matrix this module's own doc comment
 /// already reconciles: 0 (compiled); 2 (`Engine::open` or
-/// `compile_timeline` returned an [`XnError`] -- an `E_*`-named engine
+/// `compile_timeline` returned an [`xenon_core::error::XnError`] -- an `E_*`-named engine
 /// finding, printed via that type's own `Display`, which leads with the
 /// catalog symbol as CLI-REQ-2 requires); 3 (usage: missing/extra args,
 /// unrecognized flag, `--slide 0`); 4 (the input file itself could not be
@@ -741,7 +741,8 @@ fn parse_timeline_args(args: &[String]) -> Result<TimelineArgs, String> {
 /// said, correctly at the time, that "`xenon-cli` never mentions
 /// `XnError`" and asked to be re-checked rather than assumed when that
 /// changed; this run changes it and updates those comments. Note what is
-/// still *not* consumed: [`XnError::record`], the API-REQ-27 JSON record.
+/// still *not* consumed: [`xenon_core::error::XnError::record`], the
+/// API-REQ-27 JSON record.
 /// SPEC-11's machine-output contract puts that record on stdout as the
 /// sole document on exit 2 **under `--json`**, and `timeline` has no
 /// `--json` flag (see this module's doc comment), so the failure path here

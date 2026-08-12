@@ -489,7 +489,8 @@ mod tests {
         let record_keys = top_level_keys(e.record());
         let schema_required = required_list(&error_schema_json());
         assert_eq!(
-            record_keys, schema_required,
+            record_keys,
+            schema_required,
             "the published error schema's required[] must be the record's own \
              top-level keys in order; record was {}",
             e.record()

@@ -249,13 +249,15 @@ pub(crate) fn json_string(s: &str) -> String {
 /// date on exactly that point.** It said "`xenon-cli` never mentions
 /// `XnError` (its stderr lines come from `CliOpenError`/
 /// `CliRenderError`…)". The parenthetical is still true of `open`,
-/// `render` and `inspect`, and `xenon-cli` still never writes the type
-/// name (it binds the value through `?`-free `match` arms on
-/// `Engine::open`/`Engine::compile_timeline`, so a textual `grep` for
-/// `XnError` in `crates/xenon-cli/src/` still finds nothing) — but
-/// `xenon-cli`'s `run_timeline` now formats an `XnError` value with this
-/// type's own `Display` onto stderr and maps it to exit 2. So `Display`
-/// has a real consumer outside this crate; `record()` still does not.
+/// `render` and `inspect`, but the claim as a whole is not: `xenon-cli`'s
+/// `run_timeline` formats an `XnError` value with this type's own
+/// `Display` onto stderr and maps it to exit 2. (`grep -rn "XnError"
+/// crates/xenon-cli/src/` now returns four hits, all in `run_timeline`'s
+/// own doc comment — the *value* is still bound by type inference through
+/// `match` arms on `Engine::open`/`Engine::compile_timeline` rather than
+/// by writing the type name in code, which is why the grep result is
+/// prose-only. Checked this run rather than assumed.) So `Display` has a
+/// real consumer outside this crate; `record()` still does not.
 /// That remaining unconsumed state is a real, still-open gap — see the
 /// `record_name_field_matches_appendix_d_symbol_for_multiple_codes`
 /// test below for exactly what is and is not pinned by test today, and
