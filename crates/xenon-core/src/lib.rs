@@ -106,6 +106,22 @@
 //! App. E's `{txn_id, seq, op, target, old, new}` ChangeSet projection —
 //! `last_changeset` still returns the typed log, for the reasons
 //! [`engine`]'s own module doc comment already records.
+//!
+//! **Ninth slice (this run)**: [`schema`] — SPEC-11's `xenon schema`/
+//! CLI-REQ-10 self-describing-JSON-Schema surface, closing `docs/Gaps.md`
+//! §3's "`schema`: **Absent** — No published JSON Schema documents to
+//! print" finding honestly rather than by fabricating documents nothing
+//! validates against. A repository-wide search (recorded in full in
+//! [`schema`]'s own doc comment) confirms `appendix/appL-body.tex`'s own
+//! P0 register: the thirteen `.schema.json` artifacts SPEC-11/CLI-REQ-10
+//! presuppose are P0-15, explicitly still open, and none exists anywhere
+//! in this repository. So six of the seven kinds `xenon schema --kind K`
+//! accepts report themselves **unpublished**, each with a checked,
+//! kind-specific reason rather than a generic refusal; the seventh,
+//! `error`, is *derived* (not transcribed) from [`error::XnCode::ALL`]
+//! and [`error::ERROR_SCHEMA_VERSION`] — the same two constants
+//! [`error::XnError::with_details`] itself builds a record from — so it
+//! cannot drift from the real record shape it describes.
 #![forbid(unsafe_code)]
 
 pub mod bundle;
@@ -128,6 +144,12 @@ pub mod pdf;
 pub mod presentation;
 pub mod render;
 pub(crate) mod render_opts;
+/// SPEC-11 CLI-REQ-10's `xenon schema` composition: which of the spec's
+/// named JSON Schema kinds this build actually publishes (one, `error`,
+/// derived from real code) versus which it honestly does not (the rest —
+/// see the module's own doc comment for the repository-wide search that
+/// checked, rather than assumed, each one).
+pub mod schema;
 pub mod shape_kind;
 pub mod table;
 pub mod text;
