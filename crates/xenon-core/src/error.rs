@@ -175,11 +175,45 @@ pub(crate) fn json_string(s: &str) -> String {
     out
 }
 
-/// API-REQ-27's structured error record: `error_version, code, message,
-/// stage, details`. The JSON is built once at construction (`record()`
-/// returns the already-built string — the Rust surface listing's own
-/// `record(&self) -> &str` signature, never re-serialized per call, so
-/// every binding that reads it back sees the exact same bytes every time).
+/// API-REQ-27's structured error record: `error_version, code, name,
+/// stage, message, details`. The JSON is built once at construction
+/// (`record()` returns the already-built string — the Rust surface
+/// listing's own `record(&self) -> &str` signature, never re-serialized
+/// per call, so every binding that reads it back sees the exact same
+/// bytes every time).
+///
+/// The `name` field (added per `docs/Gaps.md` §10's "spec07/Appendix D"
+/// finding) carries the same symbol [`XnCode::name`] returns and this
+/// type's own `Display` impl prints — one source of truth for the
+/// symbol, never re-derived or independently spelled here. Appendix D's
+/// own "Per-code error-record examples (v1.9)" section
+/// (`appendix/appD.tex:30-97`) gives one concrete JSON record per
+/// catalog code, and every single one includes `"name"` right after
+/// `"code"` (e.g. `{"error_version":"0.1","code":1,
+/// "name":"E_INVALID_ARG","stage":"api.validate","message":"...",
+/// "details":{...}}`) — this builder now matches that worked-example
+/// field order exactly, not just the field *set*.
+///
+/// Who actually reads this record today: nothing outside `xenon-core`,
+/// and that is worth stating plainly rather than implying otherwise.
+/// Appendix D frames the record as what `take_last_error` /
+/// `xn_take_last_error` hands a C/WASM/hosted caller
+/// (`appendix/appD.tex:31` and the cross-boundary walkthrough at
+/// `:99-100`), but no such entry point exists in this workspace yet, and
+/// no crate outside `xenon-core` calls [`XnError::record`] at all:
+/// `xenon-cli` never mentions `XnError` (its stderr lines come from
+/// `CliOpenError`/`CliRenderError`, which wrap `PackageError` /
+/// `ContainerError`, whose `Display` impls spell the `E_*` symbols as
+/// their own independent string literals —
+/// `xenon-model/src/package.rs:51`, `xenon-opc/src/container.rs:86`);
+/// `xenon-wasm` does not reference `XnError`; `xenon-ffi` builds and
+/// forwards `XnError` (`crates/xenon-ffi/src/guard.rs`,
+/// `crates/xenon-ffi/src/lib.rs:30`) but never reads its record. So this
+/// field closes the *spec* gap; it does not yet spare any binding its
+/// own code-to-name table, because no binding consumes this payload yet.
+/// That unconsumed state is itself a real, still-open gap — see the
+/// `record_name_field_matches_appendix_d_symbol_for_multiple_codes`
+/// test below for exactly what is and is not pinned by test today.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XnError {
     code: XnCode,
@@ -213,11 +247,12 @@ impl XnError {
         let stage = stage.into();
         let message = message.into();
         let record = format!(
-            "{{\"error_version\":{},\"code\":{},\"message\":{},\"stage\":{},\"details\":{}}}",
+            "{{\"error_version\":{},\"code\":{},\"name\":{},\"stage\":{},\"message\":{},\"details\":{}}}",
             json_string(ERROR_SCHEMA_VERSION),
             code.as_i32(),
-            json_string(&message),
+            json_string(code.name()),
             json_string(&stage),
+            json_string(&message),
             details_json,
         );
         XnError {
@@ -605,19 +640,102 @@ mod tests {
         }
     }
 
-    /// `record()`'s exact JSON shape and field ORDER (API-REQ-27:
-    /// `error_version, code, message, stage, details`) — an exact string
-    /// match, not a substring/`.contains` check, so field order and
-    /// surrounding punctuation are both pinned.
+    /// `record()`'s exact JSON shape and field ORDER (API-REQ-27 plus the
+    /// `docs/Gaps.md` §10 "spec07/Appendix D" fix: `error_version, code,
+    /// name, stage, message, details` — six fields, matching Appendix
+    /// D's own worked JSON examples, `appendix/appD.tex:30-97`, field for
+    /// field) — an exact string match, not a substring/`.contains` check,
+    /// so field order and surrounding punctuation are both pinned.
     #[test]
     fn record_has_the_exact_api_req_27_field_order_and_shape() {
         let e = XnError::new(XnCode::Range, "render_png", "slide index out of range");
         assert_eq!(
             e.record(),
-            r#"{"error_version":"0.1","code":6,"message":"slide index out of range","stage":"render_png","details":{}}"#
+            r#"{"error_version":"0.1","code":6,"name":"E_RANGE","stage":"render_png","message":"slide index out of range","details":{}}"#
         );
         assert_eq!(e.code(), 6);
         assert_eq!(e.name(), "E_RANGE");
+    }
+
+    /// The `name` field inside `record()` must carry the exact Appendix D
+    /// symbol for its code — checked across three different catalog codes
+    /// against hardcoded spec-text literals, deliberately *not* derived
+    /// from `XnError::name()`/`Display` (deriving them would let a
+    /// wrong-but-internally-*consistent* symbol slip through every side at
+    /// once). So this pins `record()`'s `name` field to what
+    /// `appendix/appD.tex:34-96`'s worked examples literally spell, not to
+    /// "record() agrees with whatever `name()` happens to return".
+    ///
+    /// **What this test does not prove**, stated explicitly because the
+    /// previous revision of this comment asserted the opposite *and*
+    /// claimed to have confirmed it by inspection: no crate outside
+    /// `xenon-core` consumes `XnError::record()` or `XnError`'s `Display`
+    /// today. `grep -rn "XnError" crates/xenon-cli/src/` returns nothing
+    /// at all — `xenon-cli` never names `XnError`; the `E_*` text on its
+    /// stderr comes from `PackageError`/`ContainerError` `Display` impls
+    /// that carry their own independent copies of the symbols
+    /// (`xenon-model/src/package.rs:51`,
+    /// `xenon-opc/src/container.rs:86`; `xenon-cli/src/main.rs:340-344`'s
+    /// own comment says exactly that), and Appendix D's own spec'd CLI
+    /// line shape (`:100`, `E_RESOURCE: <message> (<details>)`) is not
+    /// even `XnError`'s `Display` shape (`{name} ({stage}): {message}`).
+    /// `xenon-wasm` likewise does not reference `XnError`;
+    /// `xenon-ffi` builds and forwards it but never calls `record()`; and
+    /// the `take_last_error` surface Appendix D describes as the record's
+    /// reader does not exist in this workspace yet. The `to_string()`
+    /// assertion below is therefore a *same-crate* consistency check
+    /// between `record()`'s `name` field and `Display`'s leading symbol —
+    /// valuable (it stops the two drifting apart), but it is not evidence
+    /// about any CLI or binding output.
+    ///
+    /// That gap is the honest disclosure, not something to paper over:
+    /// the six-field record now matches Appendix D, but nothing reads it
+    /// end-to-end, so Appendix D's cross-boundary promise (`:100`, "one
+    /// catalog, five projections --- the mapping tests assert all five
+    /// agree on code and details") has a test standing behind the Rust
+    /// projection only. Closing it needs the API-REQ-27 `take_last_error`
+    /// entry point and a binding that reads the record; when that lands,
+    /// this comment's claim about `xenon-cli` must be re-checked, not
+    /// assumed still true.
+    #[test]
+    fn record_name_field_matches_appendix_d_symbol_for_multiple_codes() {
+        let cases: &[(XnError, &str)] = &[
+            (
+                XnError::new(XnCode::InvalidArg, "api.validate", "bad arg"),
+                "E_INVALID_ARG",
+            ),
+            (
+                XnError::new(XnCode::NotOpc, "open.container", "not opc"),
+                "E_NOT_OPC",
+            ),
+            (
+                XnError::new(XnCode::Internal, "raster.tile", "contained panic"),
+                "E_INTERNAL",
+            ),
+        ];
+        for (e, expected_name) in cases {
+            // `XnCode::name()`/`XnError::name()` return the literal.
+            assert_eq!(e.name(), *expected_name);
+            // `XnError`'s own `Display` (`{name} ({stage}): {message}`)
+            // leads with that same literal — a same-crate consistency
+            // check between the two surfaces, NOT a check of any CLI or
+            // binding output (see this test's doc comment: nothing
+            // outside `xenon-core` consumes this `Display` today).
+            let display_line = e.to_string();
+            assert!(
+                display_line.starts_with(expected_name),
+                "XnError Display {display_line:?} must lead with {expected_name:?}"
+            );
+            // `record()`'s JSON `name` field carries that same literal,
+            // in the exact `"name":"<literal>"` shape Appendix D's worked
+            // examples use.
+            let expected_field = format!(r#""name":"{expected_name}""#);
+            assert!(
+                e.record().contains(&expected_field),
+                "record() must contain {expected_field:?} for {expected_name}; got {}",
+                e.record()
+            );
+        }
     }
 
     /// Escaping: a message containing a quote, a backslash, and a
@@ -632,7 +750,7 @@ mod tests {
         );
         assert_eq!(
             e.record(),
-            r#"{"error_version":"0.1","code":99,"message":"bad \"quote\", back\\slash, and\nnewline","stage":"open","details":{}}"#
+            r#"{"error_version":"0.1","code":99,"name":"E_INTERNAL","stage":"open","message":"bad \"quote\", back\\slash, and\nnewline","details":{}}"#
         );
     }
 
