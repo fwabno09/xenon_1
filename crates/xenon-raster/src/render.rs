@@ -13,9 +13,9 @@ use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    BgTileInfo, GlyphRunPaint, ImageCrop, ImagePaint, LineEndArrows, LinearGradient, QuadPath,
-    RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, StrokeStyle, TextDecoration,
-    TinySkiaBackend,
+    quad_polygon_device_points, BgTileInfo, GlyphRunPaint, ImageCrop, ImagePaint, LineEndArrows,
+    LinearGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint,
+    StrokeStyle, TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -600,6 +600,26 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// PowerPoint's per-shape compositing. Every pre-existing entry point
 /// passes `&[]` (behavior-identical); only the two dedicated
 /// `..._and_shadows` entry points below pass a real list.
+///
+/// **`soft_edges`** (`a:softEdge`, resolved by `xenon_core::theme::
+/// resolve_slide_soft_edges` — the identical direct-`p:spPr/a:effectLst`-
+/// or-theme-`a:effectStyleLst`-via-`p:style/a:effectRef` resolution
+/// `shadows` just above already has, minus the color tier this effect has
+/// none of): a shape whose id has an entry with `rad_emu > 0`, a solid
+/// (non-gradient, non-image) resolved `fill`, and a supported `kind`
+/// (`Rect`/`Ellipse`/the straight-edge polygon group — see
+/// [`paint_soft_edge_fill`]'s own doc comment for the exact list and the
+/// disclosed `RoundRect`/arrow-preset gap) paints [`paint_soft_edge_fill`]'s
+/// own inward-fading ring stack **instead of** (not before/after) its
+/// ordinary crisp fill — the ring stack *is* the fill for that shape, not
+/// a separate layer under/over it, unlike `shadows`. The shape's own
+/// stroke, if any, still paints afterward, unaffected (a disclosed v1
+/// scope gap: real PowerPoint feathers the whole shape, line included).
+/// Every pre-existing entry point passes `&[]` (behavior-identical); only
+/// the richest `..._line_ends_and_shadows` entry points below (extended in
+/// place, the same "exactly two real callers" posture that pair's own
+/// `line_ends`/`background_tile` doc comments already establish for
+/// themselves) pass a real list.
 #[allow(clippy::too_many_arguments)]
 fn paint_scene(
     resolved: &ResolvedScene,
@@ -619,6 +639,7 @@ fn paint_scene(
     background_tile: Option<&BgTileInfo>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
+    soft_edges: &[(ObjectId, SoftEdgePaint)],
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -806,6 +827,28 @@ fn paint_scene(
                 paint_outer_shadow(&mut backend, &quad, *kind, shadow, scale_fx);
             }
         }
+        // Soft edges (`a:softEdge`): unlike `shadows` just above, this
+        // *replaces* the shape's own ordinary crisp fill rather than
+        // painting alongside it — see `paint_scene`'s own doc comment for
+        // the full account and `paint_soft_edge_fill`'s own doc comment
+        // for the ring-stack technique. Gated the same defensive way
+        // every other resolved-paint-parameter lookup in this function
+        // already is (`rad_emu > 0`: an authored-but-zero radius is a
+        // real, if degenerate, "no visible blur" case, not a bug), plus
+        // `image.is_none() && gradient.is_none()`: only a solid-color
+        // fill's own ring stack is built here (a disclosed v1 scope gap —
+        // gradient/image soft edges still paint their old crisp fill,
+        // unblurred, since feathering those needs an alpha-aware backend
+        // primitive this slice does not add).
+        let soft_edge_fill = if image.is_none() && gradient.is_none() {
+            soft_edges
+                .iter()
+                .find(|(id, _)| *id == src.id)
+                .filter(|(_, se)| se.rad_emu > 0)
+                .and_then(|(_, se)| fill.map(|f| (f, se.rad_emu)))
+        } else {
+            None
+        };
         match kind {
             PathKind::Rect => {
                 // The true (possibly rotated/flipped) quad, not the AABB
@@ -813,7 +856,9 @@ fn paint_scene(
                 // ancestor chain has quad_px == rect_px's four corners,
                 // so this renders identically to the old rect path in
                 // that (common) case and correctly slanted otherwise.
-                if let Some(image) = &image {
+                if let Some((fill, rad_emu)) = soft_edge_fill {
+                    paint_soft_edge_fill(&mut backend, &quad.corners, fill, rad_emu, scale_fx, false);
+                } else if let Some(image) = &image {
                     backend.fill_quad_image(&quad, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_gradient(&quad, gradient);
@@ -864,7 +909,9 @@ fn paint_scene(
                 // shape's quad equals its AABB corners, so this renders
                 // identically to the old bounding-box-only ellipse path
                 // in that (common) case and correctly slanted otherwise.
-                if let Some(image) = &image {
+                if let Some((fill, rad_emu)) = soft_edge_fill {
+                    paint_soft_edge_fill(&mut backend, &quad.corners, fill, rad_emu, scale_fx, true);
+                } else if let Some(image) = &image {
                     backend.fill_quad_ellipse_image(&quad, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_ellipse_gradient(&quad, gradient);
@@ -895,7 +942,16 @@ fn paint_scene(
                 // below), so this is always `Some` here; an empty slice
                 // degrades to painting nothing rather than panicking.
                 let points = kind.polygon_points().unwrap_or(&[]);
-                if let Some(image) = &image {
+                if let Some((fill, rad_emu)) = soft_edge_fill {
+                    // The straight-edge polygon's own *true* device-space
+                    // vertices (`quad_polygon_device_points`, the identical
+                    // affine map `fill_quad_polygon` itself uses for
+                    // `points` below) — not `quad`'s bounding corners — so
+                    // e.g. a diamond's soft edge follows its own diagonal
+                    // silhouette, not a rectangular approximation of it.
+                    let device_points = quad_polygon_device_points(&quad, points);
+                    paint_soft_edge_fill(&mut backend, &device_points, fill, rad_emu, scale_fx, false);
+                } else if let Some(image) = &image {
                     // The straight-edge polygon inscribed in `quad`, not
                     // the full rectangular quad — closes the "picture fill
                     // still uses the always-rectangular `fill_quad_image`"
@@ -1239,6 +1295,267 @@ fn paint_outer_shadow(
     }
 }
 
+/// Per-vertex geometry [`paint_soft_edge_fill`]'s own ring stack shares
+/// across every ring: [`paint_outer_shadow`]'s own per-corner miter-offset
+/// technique (see that function's doc comment for the full derivation),
+/// generalized from a fixed 4-corner quad to an arbitrary N-vertex convex
+/// polygon (`N >= 3`) — a straight-edge preset's true silhouette
+/// (`crate::scene::PathKind::polygon_points`, mapped into device space by
+/// `crate::backend::quad_polygon_device_points`) is not always a
+/// quadrilateral (three vertices for `PathKind::Triangle`, twelve for
+/// `PathKind::Dodecagon`, …), and `PathKind::Ellipse`'s own bounding quad
+/// (`quad.corners`, still exactly 4 points) reuses this same generalized
+/// machinery too — see [`paint_soft_edge_fill`]'s own `ellipse` parameter.
+struct PolygonOffsetGeometry {
+    /// Vertex `i`'s own unit miter direction, scaled so each *edge* moves
+    /// by exactly the inflation distance — [`paint_outer_shadow`]'s own
+    /// `miter` array, generalized to `N` entries.
+    miter: Vec<(f32, f32)>,
+    /// The shortest perpendicular distance from the polygon's own centroid
+    /// to any of its edges — [`paint_soft_edge_fill`]'s deflate-degeneracy
+    /// guard: a ring deflated past this distance on its tightest edge
+    /// would self-intersect, so REL-REQ-5 skips it (and, since deflation
+    /// only grows deeper from there, every ring after it) rather than ever
+    /// painting a wrong, self-overlapping shape — [`paint_outer_shadow`]'s
+    /// own `sep_u`/`sep_v` guard's N-gon generalization (that one exploits
+    /// the quad's own two edge-pair axes directly; an arbitrary polygon
+    /// has no such fixed pair, so this takes the minimum over every edge
+    /// instead).
+    min_edge_dist: f32,
+}
+
+/// Compute [`PolygonOffsetGeometry`] for `points` (already device-space,
+/// perimeter order, either winding) — `None` on any degenerate input:
+/// fewer than three vertices, a zero-length edge, or a near-collinear/
+/// reflex corner (the identical `denom < 1e-3` guard [`paint_outer_shadow`]
+/// already has), REL-REQ-5, skip rather than spike.
+#[allow(clippy::cast_precision_loss)]
+fn polygon_offset_geometry(points: &[(f32, f32)]) -> Option<PolygonOffsetGeometry> {
+    let n = points.len();
+    if n < 3 {
+        return None;
+    }
+    let center = {
+        let (sx, sy) = points
+            .iter()
+            .fold((0.0f32, 0.0f32), |(sx, sy), &(x, y)| (sx + x, sy + y));
+        (sx / n as f32, sy / n as f32)
+    };
+    // Outward unit normal of the edge from `a` to `b` — perpendicular,
+    // oriented away from the polygon's own centroid (handles either
+    // winding). `None` for a degenerate (zero-length) edge — the identical
+    // closure [`paint_outer_shadow`] already has, generalized to N by
+    // taking `center` as a parameter instead of a captured 4-corner
+    // average.
+    let outward_normal = |a: (f32, f32), b: (f32, f32)| -> Option<(f32, f32)> {
+        let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+        let len = (ex * ex + ey * ey).sqrt();
+        if len <= f32::EPSILON {
+            return None;
+        }
+        let (mut nx, mut ny) = (-ey / len, ex / len);
+        let mid = ((a.0 + b.0) / 2.0 - center.0, (a.1 + b.1) / 2.0 - center.1);
+        if nx * mid.0 + ny * mid.1 < 0.0 {
+            nx = -nx;
+            ny = -ny;
+        }
+        Some((nx, ny))
+    };
+    // `normals[i]` is edge `i`'s own outward normal (the edge from vertex
+    // `i` to vertex `i+1`) — computed once, reused both for the per-vertex
+    // miter join below and for `min_edge_dist` here.
+    let mut normals = Vec::with_capacity(n);
+    let mut min_edge_dist = f32::INFINITY;
+    for i in 0..n {
+        let a = points[i];
+        let b = points[(i + 1) % n];
+        let normal = outward_normal(a, b)?;
+        let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        let dist = (mid.0 - center.0) * normal.0 + (mid.1 - center.1) * normal.1;
+        if dist < min_edge_dist {
+            min_edge_dist = dist;
+        }
+        normals.push(normal);
+    }
+    let mut miter = vec![(0.0f32, 0.0f32); n];
+    for i in 0..n {
+        let n_prev = normals[(i + n - 1) % n];
+        let n_next = normals[i];
+        let denom = 1.0 + n_prev.0 * n_next.0 + n_prev.1 * n_next.1;
+        if denom < 1e-3 {
+            return None;
+        }
+        miter[i] = ((n_prev.0 + n_next.0) / denom, (n_prev.1 + n_next.1) / denom);
+    }
+    Some(PolygonOffsetGeometry { miter, min_edge_dist })
+}
+
+/// Offset every vertex of `points` by `inflate` along its own
+/// [`PolygonOffsetGeometry::miter`] direction — [`paint_outer_shadow`]'s
+/// own inline `ring` closure, generalized to N vertices and with no
+/// offset translation ([`paint_soft_edge_fill`] never moves the shape,
+/// only grows/shrinks its own outline in place; a positive `inflate` grows
+/// it outward, negative shrinks/deflates it inward).
+fn offset_polygon(points: &[(f32, f32)], miter: &[(f32, f32)], inflate: f32) -> Vec<(f32, f32)> {
+    points
+        .iter()
+        .zip(miter.iter())
+        .map(|(&(x, y), &(mx, my))| (x + inflate * mx, y + inflate * my))
+        .collect()
+}
+
+/// Paint one shape's resolved soft edge (`a:softEdge`, [`SoftEdgePaint`]'s
+/// own `rad_emu`) as a stack of [`SHADOW_RING_COUNT`] concentric rings —
+/// [`paint_outer_shadow`]'s own onion-skin gaussian-CDF-approximation
+/// *technique*, reused wholesale (same ring count, same
+/// [`SHADOW_RING_CUMULATIVE`] table, same `sigma = blur_px / 2.5`
+/// empirical ratio), but applied as an INWARD-fading edge mask on `fill`
+/// in place, rather than an outward offset copy behind the shape: no
+/// `dx`/`dy` translation at all (this never moves the shape, only feathers
+/// its own already-true silhouette edge), and every ring paints in `fill`
+/// itself, not a separate shadow color. **Replaces the shape's ordinary
+/// crisp fill entirely** — the caller (`paint_scene`) must not also call
+/// `fill_quad`/`fill_quad_polygon`/`fill_quad_ellipse` for the same shape,
+/// unlike `paint_outer_shadow`, which still leaves an opaque fill painted
+/// afterward.
+///
+/// **Inward-only, not symmetric — an empirical finding, not a spec
+/// reading**: real PowerPoint's own render of `Test_Examples/pptx/
+/// lo_sd_shape-soft-edges.pptx` (hand-sampled from a COM-exported PNG,
+/// 1280x720 @ 96dpi) shows the blurred edge fading entirely *inside* the
+/// shape's own nominal boundary — zero coverage immediately outside it, no
+/// outward bleed at all, full opacity reached roughly `2*rad` inward — not
+/// a shadow-style symmetric blur straddling the edge. Modeled here as
+/// `alpha(d) = Phi((d - rad) / sigma)` for `d` = inward distance from the
+/// true edge (`d = 0` exactly on the edge, `d > 0` inside): at `d = 0`,
+/// `alpha = Phi(-rad/sigma) = Phi(-2.5) ~= 0.006` (negligible, matches the
+/// observed near-zero right at the edge); at `d = 2*rad`, `alpha =
+/// Phi(+2.5) ~= 0.994` (near-opaque, matches the observed near-full
+/// coverage `~2*rad` inward). Restated in [`paint_outer_shadow`]'s own
+/// ring-inflate variable `e` (positive = outward from the true edge,
+/// negative = deflate/inward, `d = -e`): `alpha(e) = Phi((-e - rad) /
+/// sigma) = Phi(-(e + rad) / sigma)` — substituting `u = e + rad` gives
+/// exactly `Phi(-u/sigma)`, [`paint_outer_shadow`]'s own cumulative
+/// formula with `u` playing the role its own `inflate` variable already
+/// does — so ring `k`'s *actual* inflate is shadow's own `e_k = 2*sigma*(1
+/// - 2k/7)` shifted inward by `rad_px` (`e_k - rad_px`), while the
+/// cumulative alpha at that ring is [`SHADOW_RING_CUMULATIVE`]`[k]`
+/// unchanged — no new table, just a different geometric placement of the
+/// identical values. Every one of shadow's eight ring bands lands at a
+/// negative (inward) actual inflate here (since `rad = 2.5*sigma`, the
+/// shift always exceeds shadow's own outermost `+2*sigma` band), matching
+/// the "no outward bleed" finding structurally, not by a separate clamp.
+///
+/// **Disclosed fit tolerance**: this reuses shadow's own `sigma = blur_px
+/// / 2.5` ratio (established for `a:outerShdw`, not independently re-fit
+/// for `a:softEdge`) for consistency rather than a fresh, separately-tuned
+/// constant; a direct curve fit against the same reference render found
+/// the best-matching effective radius/sigma pair somewhat off this exact
+/// ratio (within roughly 20%) — close enough that the visible falloff
+/// width and position are right (verified by direct pixel sampling, see
+/// `docs/PROGRESS.md`), but not a pixel-exact match, the same "measured,
+/// not perfect" posture [`paint_outer_shadow`]'s own doc comment already
+/// discloses for its own reference fixture.
+///
+/// **The innermost ring snaps to full `peak` opacity**, not the table's
+/// own `0.9772` — see the loop's own `last_ring` comment for why this
+/// (harmless for `paint_outer_shadow`, which layers an opaque shape on
+/// top regardless) matters here: without it, every soft-edged shape's
+/// entire interior — not just its edge band — would sit ~2.3% short of
+/// full opacity forever, a real, avoidable fidelity gap this function
+/// does not carry.
+///
+/// **`ellipse`**: when `true`, `points` is `quad.corners` (still 4 points
+/// — [`PathKind::Ellipse`] has no independent vertex list of its own) and
+/// each ring paints via [`RasterBackend::fill_quad_ellipse`] (the box
+/// inflated/deflated, then the ellipse inscribed in *that* box — the exact
+/// same approximation [`paint_outer_shadow`]'s own `Ellipse` branch already
+/// uses); when `false`, `points` is the shape's real polygon/rect vertex
+/// list and each ring paints via [`RasterBackend::fill_polygon`] directly.
+///
+/// **Scope**: only [`PathKind::Rect`]/[`PathKind::Ellipse`]/the straight-
+/// edge polygon group (`Diamond`/`Triangle`/`RightTriangle`/the flow-chart
+/// polygon kinds/`Dodecagon`) ever reach this function (`paint_scene`'s
+/// own `match kind` wiring) — `RoundRect` (curved corners, no cheap offset
+/// path yet) and the two arrow presets (`arrow_points`, not
+/// `polygon_points`, and a non-convex notch where the shaft meets the
+/// head) are a disclosed v1 scope gap: a soft edge authored on one of
+/// those still paints the old crisp fill, unblurred. Degenerate geometry
+/// (fewer than 3 vertices, a zero-length edge, a near-collinear corner, or
+/// a ring deflated past the polygon's own tightest edge) skips that one
+/// ring (or, for the vertex list itself, the whole shape) rather than ever
+/// painting a self-intersecting spike (REL-REQ-5).
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn paint_soft_edge_fill(
+    backend: &mut TinySkiaBackend,
+    points: &[(f32, f32)],
+    fill: Rgba8,
+    rad_emu: i64,
+    scale_fx: i64,
+    ellipse: bool,
+) {
+    if fill.a == 0 {
+        return; // fully transparent: nothing could ever paint
+    }
+    let Some(geometry) = polygon_offset_geometry(points) else {
+        return;
+    };
+    let fill_ring = |backend: &mut TinySkiaBackend, ring_points: &[(f32, f32)], paint: Rgba8| {
+        if ellipse {
+            if let [a, b, c, d] = *ring_points {
+                backend.fill_quad_ellipse(&QuadPath { corners: [a, b, c, d] }, paint);
+            }
+        } else {
+            backend.fill_polygon(ring_points, paint);
+        }
+    };
+    let rad_px = emu_to_px_subpixel(rad_emu, scale_fx);
+    if rad_px <= 0.0 {
+        // No blur: paint the plain crisp polygon at full opacity — same
+        // "blurRad = 0 degrades to the exact hard-edged silhouette"
+        // posture `paint_outer_shadow`'s own doc comment already states.
+        fill_ring(backend, points, fill);
+        return;
+    }
+    let sigma = rad_px / 2.5;
+    let peak = f32::from(fill.a) / 255.0;
+    let mut prev_cum = 0.0f32;
+    let last_ring = SHADOW_RING_CUMULATIVE.len() - 1;
+    for (k, &cum_weight) in SHADOW_RING_CUMULATIVE.iter().enumerate() {
+        let inflate = 2.0 * sigma * (1.0 - 2.0 * (k as f32) / 7.0) - rad_px;
+        // The innermost ring snaps its cumulative target to the full
+        // `peak` rather than the table's own `Phi(2*sigma) ~= 0.9772` —
+        // `paint_outer_shadow` never needs this (its own opaque shape,
+        // painted afterward, already covers the ~2.3% residual gap its
+        // table leaves), but this ring stack *is* the shape's entire
+        // fill: anything at or past the innermost ring's own footprint
+        // must reach true 100% coverage (real PowerPoint's own unblurred
+        // interior), not visibly asymptote just short of it.
+        let cum = if k == last_ring { peak } else { peak * cum_weight };
+        let alpha = (cum - prev_cum) / (1.0 - prev_cum);
+        prev_cum = cum;
+        // See `PolygonOffsetGeometry::min_edge_dist`'s own doc comment.
+        if geometry.min_edge_dist + inflate <= 0.0 {
+            continue;
+        }
+        let a_byte = (alpha * 255.0).round() as u8;
+        if a_byte == 0 {
+            continue;
+        }
+        let ring_points = offset_polygon(points, &geometry.miter, inflate);
+        fill_ring(
+            backend,
+            &ring_points,
+            Rgba8 {
+                r: fill.r,
+                g: fill.g,
+                b: fill.b,
+                a: a_byte,
+            },
+        );
+    }
+}
+
 /// A pathological `a:tile@sx`/`@sy` (far below 100%, adversarial or
 /// authored) tiling a large canvas with tiny tiles could otherwise demand
 /// an unbounded number of [`RasterBackend::fill_quad_image`] calls —
@@ -1415,6 +1732,7 @@ fn render_scene_png_core(
         None,
         &[],
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1454,6 +1772,7 @@ fn render_scene_jpeg_core(
         &[],
         None,
         None,
+        &[],
         &[],
         &[],
     )?;
@@ -1521,6 +1840,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         None,
         &[],
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1563,6 +1883,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         None,
         None,
+        &[],
         &[],
         &[],
     )?;
@@ -1657,6 +1978,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_tile,
         line_ends,
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1703,6 +2025,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_tile,
         line_ends,
         &[],
+        &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -1719,6 +2042,16 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// `line_ends = &[]` and/or `shadows = &[]` is behavior-identical to
 /// whichever of the two narrower siblings above is missing that
 /// capability, so this doesn't change any existing caller's output.
+///
+/// **`soft_edges`** (`a:softEdge`, [`paint_scene`]'s own doc comment has
+/// the full account): added in place rather than as yet another new
+/// sibling — this function has exactly two real callers in the whole
+/// workspace (`xenon_core::render::render_slide_png_with_theme` and its
+/// JPEG sibling), the identical "extending in place costs nothing" posture
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image`]'s
+/// own doc comment already argues for its own `background_tile`/
+/// `line_ends` parameters. `soft_edges = &[]` is behavior-identical to
+/// this function's own pre-existing behavior.
 #[allow(clippy::too_many_arguments)]
 pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
     resolved: &ResolvedScene,
@@ -1738,6 +2071,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     background_tile: Option<&BgTileInfo>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
+    soft_edges: &[(ObjectId, SoftEdgePaint)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -1757,6 +2091,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_tile,
         line_ends,
         shadows,
+        soft_edges,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1785,6 +2120,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     background_tile: Option<&BgTileInfo>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
+    soft_edges: &[(ObjectId, SoftEdgePaint)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -1804,6 +2140,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_tile,
         line_ends,
         shadows,
+        soft_edges,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -5352,6 +5689,7 @@ mod tests {
                 None,
                 &[],
                 &[(id, shadow)],
+                &[],
             )
             .expect("renders with a shadow");
         let decode = |bytes: &[u8]| -> Vec<u8> {
@@ -5500,6 +5838,7 @@ mod tests {
                     None,
                     &[],
                     shadows,
+                    &[],
                 )
                 .expect("renders");
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -5550,6 +5889,259 @@ mod tests {
         // (c) The diamond's own interior stays untinted.
         assert_eq!(px(&with, 30, 30), [51, 51, 204, 255]);
         assert_eq!(px(&without, 30, 30), [51, 51, 204, 255]);
+    }
+
+    /// The soft-edge paint op ([`paint_soft_edge_fill`], reached through
+    /// the richest `..._line_ends_and_shadows` entry point's own
+    /// `soft_edges` parameter): a filled 40x40px rect at (10,10) on a
+    /// 60x60 white canvas, `rad_emu` ~= 5.25px (deliberately small next to
+    /// the shape's own 20px half-extent, so the top and bottom edges'
+    /// own feathering never overlaps -- a shape only `~2*rad` tall would
+    /// legitimately never reach full opacity anywhere, a real convolution
+    /// effect, not a bug; this test's own job is the edge behavior, so it
+    /// keeps that overlap out of the picture), must feather its own edge
+    /// *inward* only — (a) strictly outside the shape, and even exactly on
+    /// its own nominal edge, stays pure canvas white — no outward bleed at
+    /// all (the empirical finding [`paint_soft_edge_fill`]'s own doc
+    /// comment discloses); (b) coverage rises monotonically moving further
+    /// inward from the edge, within a small antialiasing tolerance (a
+    /// ring's own rasterized boundary can sit close enough to a sampled
+    /// integer row to blend partially rather than fully, right at that one
+    /// transition); (c) deep inside (well past `2*rad` from every edge)
+    /// the fill reaches true full opacity, byte-identical to the crisp
+    /// (non-soft-edge) render — not the ~2.3% short asymptote a naive
+    /// reuse of `paint_outer_shadow`'s own ring table alone would leave
+    /// (the `last_ring` snap-to-`peak` fix this function's own doc
+    /// comment discloses).
+    #[test]
+    fn soft_edge_fill_feathers_a_rects_own_edge_inward_never_bleeding_outward() {
+        let id = ObjectId::from_key("softedge#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 571_500, // 60px
+            slide_h_emu: 571_500, // 60px
+            shapes: vec![shape("softedge#1", (95_250, 95_250), (381_000, 381_000))], // (10,10) 40x40px
+            notes: vec![],
+        };
+        let fill = Rgba8 {
+            r: 51,
+            g: 51,
+            b: 204,
+            a: 255,
+        };
+        let rad_emu = 50_000; // ~5.25px
+        let render = |soft_edges: &[(ObjectId, SoftEdgePaint)]| -> Vec<u8> {
+            let png_bytes =
+                render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
+                    &resolved,
+                    &[(id, fill)],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    SCALE_FX_ONE,
+                    Rgba8::WHITE,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    soft_edges,
+                )
+                .expect("renders");
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf
+        };
+        let crisp = render(&[]);
+        let soft = render(&[(id, SoftEdgePaint { rad_emu })]);
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 60 + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+
+        // Sanity: the crisp render's top edge sits exactly at row 10 (no
+        // partial-coverage AA row to confuse the comparison below).
+        assert_eq!(px(&crisp, 30, 9), [255, 255, 255, 255]);
+        assert_eq!(px(&crisp, 30, 10), [51, 51, 204, 255]);
+
+        // (a) No outward bleed at all: strictly outside the shape, and
+        // even the row exactly on its own nominal edge, stay pure white.
+        assert_eq!(
+            px(&soft, 30, 9),
+            [255, 255, 255, 255],
+            "1px outside the shape must never show any soft-edge tint"
+        );
+        assert_eq!(
+            px(&soft, 30, 10),
+            [255, 255, 255, 255],
+            "the shape's own nominal edge itself carries negligible alpha \
+             (Phi(-2.5) ~= 0.6%) -- rounds to fully transparent"
+        );
+
+        // (b) Monotonic rise (R channel falls) moving inward from the
+        // edge toward the shape's own center (row 30), within a small
+        // antialiasing tolerance at ring-boundary transitions.
+        let mut prev = 255i16;
+        for y in 10..=30u32 {
+            let v = i16::from(px(&soft, 30, y)[0]);
+            assert!(
+                v <= prev + 4,
+                "coverage must only grow moving inward: row {y} R={v} > row {} R={prev}",
+                y - 1
+            );
+            prev = v;
+        }
+
+        // (c) Deep inside (row 30, the shape's own center, 20px from the
+        // top edge and 20px from every other edge too -- well past
+        // 2*rad ~= 10.5px), soft-edge and crisp must be byte-identical:
+        // true full opacity, not a ~2.3% short asymptote.
+        assert_eq!(px(&soft, 30, 30), [51, 51, 204, 255]);
+        assert_eq!(px(&crisp, 30, 30), [51, 51, 204, 255]);
+    }
+
+    /// [`paint_soft_edge_fill`]'s own straight-edge-polygon dispatch
+    /// (`crate::backend::quad_polygon_device_points`, the diamond's *true*
+    /// device-space vertices, not `quad`'s bounding corners): a diamond
+    /// preset inscribed in a 20x20px box at (10,10) must feather along its
+    /// own diagonal edges only — a point safely outside the true rhombus
+    /// but well inside its bounding box (where a wrongly-box-based ring
+    /// approximation would still paint a faint tint) must stay pure white,
+    /// while the diamond's own deep interior reaches true full opacity.
+    #[test]
+    fn soft_edge_fill_follows_a_diamonds_own_silhouette_not_its_aabb() {
+        let id = ObjectId::from_key("softedge_diamond#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 381_000, // 40px
+            // (10,10), 20x20px box -- diamond vertices at top (20,10),
+            // right (30,20), bottom (20,30), left (10,20).
+            shapes: vec![shape(
+                "softedge_diamond#1",
+                (95_250, 95_250),
+                (190_500, 190_500),
+            )],
+            notes: vec![],
+        };
+        let fill = Rgba8 {
+            r: 51,
+            g: 51,
+            b: 204,
+            a: 255,
+        };
+        // 2px -- small enough that the deepest ring's own footprint
+        // (~1.8*rad = 3.6px) stays well inside the diamond's own ~7.07px
+        // perpendicular inradius (10/sqrt(2), the distance from center
+        // (20,20) to any of its four edge lines), so the degenerate-ring
+        // guard never trips and the center reaches true full opacity.
+        let rad_emu = 19_050;
+        let png_bytes =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
+                &resolved,
+                &[(id, fill)],
+                &[(id, PathKind::Diamond)],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                &[],
+                &[],
+                &[(id, SoftEdgePaint { rad_emu })],
+            )
+            .expect("renders");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 40 + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+
+        // (11, 11) sits well inside the 20x20 bounding box (whose own
+        // corner is (10,10)) but ~5.7px outside the true diamond's
+        // nearest edge (the line x+y=30, since 11+11=22 < 30): a
+        // box-based ring approximation would still paint a faint tint
+        // there (its own least-deflated ring alone spans nearly the whole
+        // box); the true-silhouette approximation must not.
+        assert_eq!(
+            px(11, 11),
+            [255, 255, 255, 255],
+            "a point outside the true diamond but inside its AABB must stay \
+             untouched -- proves the ring stack follows the diamond's own \
+             vertices, not its bounding box"
+        );
+
+        // Deep in the diamond's own center: true full opacity.
+        assert_eq!(px(20, 20), [51, 51, 204, 255]);
+    }
+
+    /// `rad_emu <= 0` (an authored-but-zero radius) degrades to the exact
+    /// crisp hard edge, byte-identical to no soft edge at all — the
+    /// `paint_scene`-level dispatch gate ([`paint_scene`]'s own doc
+    /// comment: `rad_emu > 0`), not [`paint_soft_edge_fill`]'s own
+    /// internal `rad_px <= 0.0` fallback (never reached through this
+    /// path, since the gate keeps a non-positive radius from calling in
+    /// at all) — mirrors `paint_outer_shadow`'s identical `blur_emu = 0`
+    /// degrade one layer up.
+    #[test]
+    fn soft_edge_fill_zero_radius_degrades_to_the_crisp_hard_edge() {
+        let id = ObjectId::from_key("softedge_zero#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape("softedge_zero#1", (95_250, 95_250), (190_500, 190_500))],
+            notes: vec![],
+        };
+        let fill = Rgba8 {
+            r: 51,
+            g: 51,
+            b: 204,
+            a: 255,
+        };
+        let render = |soft_edges: &[(ObjectId, SoftEdgePaint)]| -> Vec<u8> {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
+                &resolved,
+                &[(id, fill)],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                &[],
+                &[],
+                soft_edges,
+            )
+            .expect("renders")
+        };
+        let crisp = render(&[]);
+        let zero_rad = render(&[(id, SoftEdgePaint { rad_emu: 0 })]);
+        assert_eq!(
+            crisp, zero_rad,
+            "rad_emu = 0 must render byte-identical to no soft edge at all"
+        );
     }
 
     /// A real, small, encoded 2x2 PNG whose own top-left pixel is opaque

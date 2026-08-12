@@ -4,6 +4,113 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **soft edges** (`fidelity4/soft-edges` branch, isolated worktree off
+  `161eea0`): implemented `a:softEdge` (ECMA-376's blur-radius edge-
+  feathering effect) end to end — root-caused on `Test_Examples/pptx/
+  lo_sd_shape-soft-edges.pptx` slide1 (a blue diamond, `rad="228600"`
+  EMU, and a green "Soft edge" rectangle, `rad="127080"` EMU — both
+  author `a:softEdge` directly in `p:spPr/a:effectLst`, hand-verified
+  against the raw XML; nothing in this codebase read the tag at all, so
+  both shapes rendered with completely crisp edges). Whole-slide diff
+  against real PowerPoint's own 1280x720 @96dpi COM export, channel-
+  sum>30 (the same threshold `poi_54542_cropped_bitmap.pptx`'s own
+  outer-shadow scoreboard uses): **4.3% (before) -> 1.696%/15,630px
+  (after)**; mean per-pixel channel diff **3.82 -> 0.633**; ink-mask IoU
+  **0.543 -> 0.956**. Per the fixture's own diagnosis note, the raw IoU
+  number is a noisy signal for this effect (the blur halo genuinely
+  changes the ink-mask boundary) — the real verification was direct
+  pixel-value sampling across both shapes' own blurred edges (hand-
+  sampled columns clear of the "Soft edge" text label and far enough
+  from adjacent edges to avoid corner-overlap contamination), which
+  shows Xenon's own transition starting and ending at essentially the
+  same position as real PowerPoint's, with the expected "stepped"
+  8-ring discretization visible against PowerPoint's own continuous
+  gaussian (the same known, already-disclosed characteristic
+  `paint_outer_shadow`'s own doc comment states for its identical ring
+  technique) — not a pixel-exact match, but the visible blur radius and
+  falloff genuinely match.
+
+  Resolution (`xenon-core::theme`): `ResolvedSoftEdge`/
+  `shape_direct_soft_edge`/`effect_style_slot_soft_edge`/
+  `resolve_shape_soft_edge_full`/`resolve_slide_soft_edges` mirror
+  `ResolvedOuterShadow`'s own dual-path resolution (direct
+  `p:spPr/a:effectLst` wins outright over `p:style/a:effectRef` through
+  the theme's `a:effectStyleLst`; reuses `shape_style_effect_ref`'s own
+  idx lookup) exactly, minus the color tier `a:softEdge` has none of
+  (its only attribute is `rad`). This fixture's own two shapes exercise
+  only the direct tier (`p:style/a:effectRef idx="0"` — ECMA's own "no
+  effect" marker — is present but never actually resolves); the style-
+  matrix tier is covered by five new `theme.rs` unit tests mirroring the
+  shadow resolver's own suite (direct-wins-over-style-ref, empty-
+  effectLst-suppresses-style-ref, style-ref-fallback-and-graceful-
+  theme-less-degrade).
+
+  Paint (`xenon-raster::render`): `paint_soft_edge_fill` reuses
+  `paint_outer_shadow`'s own onion-skin gaussian-CDF ring-stack
+  *technique* wholesale (same `SHADOW_RING_COUNT`/
+  `SHADOW_RING_CUMULATIVE` table, same `sigma = blur_px / 2.5` ratio)
+  but applies it as an INWARD-fading edge mask on the shape's own fill
+  in place, rather than an outward offset copy behind it: no `dx`/`dy`
+  translation, every ring paints in the shape's own fill color, and it
+  *replaces* the shape's crisp fill entirely rather than painting
+  underneath an opaque top layer the way a shadow does. Empirically
+  verified against the real fixture (hand-sampled COM PNG, both the
+  rectangle's straight top edge and the diamond's left vertex, before
+  writing any paint code): the blur fades entirely *inward* from the
+  shape's own true edge — zero coverage strictly outside it, full
+  opacity reached roughly `2*rad` inward — not a shadow-style symmetric
+  blur straddling the edge; modeled as `alpha(d) = Phi((d-rad)/sigma)`
+  for inward distance `d`, which restates cleanly as shadow's own ring-
+  inflate formula shifted inward by `rad_px` (no new table, no new
+  empirical constant). Caught and fixed a real accuracy gap along the
+  way, before it ever reached a test: naively reusing shadow's own
+  cumulative table caps at `Phi(2*sigma) ~= 0.9772`, invisible for
+  shadows (an opaque shape painted afterward hides the residual) but
+  would leave every soft-edged shape's *entire interior* — not just its
+  edge band — permanently ~2.3% short of full opacity, since this ring
+  stack *is* the shape's whole fill; fixed by snapping the innermost
+  ring's own cumulative target to the true full `peak` alpha.
+
+  New primitives: `SoftEdgePaint` (backend.rs, `ShadowPaint`'s color-
+  less sibling), `RasterBackend::fill_polygon` (device-space N-gon fill,
+  `fill_triangle`'s own generalization), `quad_polygon_device_points`
+  (maps a straight-edge preset's local `[-1,1]^2` points into device
+  space via the identical transform `fill_quad_polygon` itself already
+  uses, so the ring stack's own "ring 0" lands exactly on the crisp
+  outline with no seam), `PolygonOffsetGeometry`/
+  `polygon_offset_geometry`/`offset_polygon` (`paint_outer_shadow`'s own
+  4-corner miter-offset algorithm generalized to an arbitrary N-vertex
+  convex polygon — needed since a diamond's *own* true vertices, not its
+  bounding quad, must feather along its real diagonal edges; verified
+  by `soft_edge_fill_follows_a_diamonds_own_silhouette_not_its_aabb`,
+  which pins a point outside the true rhombus but inside its AABB
+  staying untouched, discriminating against the rejected "just deflate
+  the bounding box" fallback).
+
+  Scope covered: `PathKind::Rect`/`Ellipse`/the straight-edge polygon
+  group (`Diamond`/`Triangle`/`RightTriangle`/the flow-chart polygon
+  kinds/`Dodecagon`) with a solid (non-gradient, non-image) fill —
+  exactly this fixture's own diamond (`Diamond`) and rectangle (`Rect`).
+  Disclosed v1 gaps, each still painting the old crisp fill unblurred:
+  `RoundRect` (curved corners, no cheap offset path yet) and the two
+  arrow presets (non-convex shaft/head notch); gradient/image fills
+  (feathering those needs an alpha-aware backend primitive not added
+  here); the shape's own stroke, if any, still paints crisp afterward,
+  unaffected (real PowerPoint feathers the whole shape, line included) —
+  visibly confirmed on the real fixture: the diamond's own crisp stroke
+  color pokes through as one isolated pixel right at its sharp vertex
+  tip, past where the fill's own feathering has already faded to white.
+
+  Tests: 3 new pixel-level unit tests in `xenon-raster::render::tests`
+  (`soft_edge_fill_feathers_a_rects_own_edge_inward_never_bleeding_outward`,
+  `soft_edge_fill_follows_a_diamonds_own_silhouette_not_its_aabb`,
+  `soft_edge_fill_zero_radius_degrades_to_the_crisp_hard_edge`) plus 5
+  resolver unit tests in `xenon-core::theme::tests` and one real-fixture
+  e2e test (`real_world_soft_edge_resolves_both_shapes_own_direct_rad_values`,
+  `xenon-core/tests/render_e2e.rs`) pinning both shapes' exact authored
+  `rad` values off the real XML and a deep-interior pixel sanity check.
+  `cargo build --workspace` and `cargo test --workspace` both green (103
+  test-result blocks, 0 failed) at the final commit.
 - **Hundred-thirteenth run** (`fidelity3/master-bg-shapes` branch,
   isolated worktree off `0dc1d71`): implemented slideMaster-level
   background-*shape* compositing -- a real, previously entirely-missing
