@@ -52,13 +52,90 @@
 //!   "Streaming commands" paragraph, is `--json`-gated and so is out of
 //!   scope along with the rest of that surface -- this module's `--all`
 //!   is human-output-only).
-//! - **No `verify`/`inspect`/`edit`/`serialize`/`timeline`/`schema`
-//!   commands** -- only `render`, `open`, and `version` (CLI-REQ-6) exist;
-//!   the engine itself has no verify/model-view/IR/changeset surface for
-//!   those commands to wrap yet (SPEC-07's real public API -- handles,
-//!   transactions, the frozen error catalog -- is still a future ticket,
-//!   same posture `xenon-core::render`'s own module doc has stated since
-//!   the first rendering slice).
+//! - **No `verify`/`edit`/`serialize` commands** -- the engine itself has
+//!   no verify/changeset CLI-facing composition for those commands to wrap
+//!   yet (SPEC-07's real public API -- handles, transactions -- is still a
+//!   future ticket, same posture `xenon-core::render`'s own module doc has
+//!   stated since the first rendering slice). `inspect`, `timeline` and
+//!   `schema` have since landed; see their own sections below.
+//!
+//! **`xenon timeline FILE [--slide N]` landed this run** (SPEC-11's own
+//! command-reference row: `xenon timeline <file>` / `--slide <n>` / "IR
+//! JSON"). It is the CLI half of the `Engine::compile_timeline` slice: two
+//! calls on `xenon-core`'s already-public engine surface
+//! ([`xenon_core::engine::Engine::open`] then
+//! [`xenon_core::engine::Engine::compile_timeline`]) and nothing else --
+//! unlike `open`/`inspect`/`render`, this command needed **no** new
+//! `xenon-core` composition module, because both halves are already
+//! `xenon-core`-public types and so are reachable across the ARCH-REQ-1
+//! edge as-is (CLI-INV-1 is about not owning capability, not about the
+//! number of calls made).
+//!
+//! Three things about `timeline` are deliberate and worth stating rather
+//! than leaving to be discovered:
+//!
+//! 1. **The IR it prints is admittedly partial, and this command says so
+//!    on stderr, every run.** `crates/xenon-core/src/timeline.rs`'s own
+//!    module doc comment counts Appendix E §3's leaf fields (about thirty)
+//!    and states that the emitter fills seven of them, naming the ones it
+//!    cannot fill (`transition`, `edges`, `media_deps`, `effect`, `class`,
+//!    `delay_ms`, `dir`, `iterate`, `autoreverse`) because no layer below
+//!    computes them. A CLI that printed that document with no further
+//!    comment would silently upgrade "seven of about thirty fields" into
+//!    "the IR". So [`TIMELINE_COVERAGE_NOTE`] is written to **stderr** on
+//!    every successful `timeline` run, and the same facts are in `--help`.
+//!    Stderr, not stdout, on two independent grounds: CLI-REQ-3 ("engine
+//!    JSON verbatim on stdout, logs on stderr only") and CLI-INV-2 (same
+//!    input + flags => byte-identical stdout) -- SPEC-11's own machine-
+//!    output contract paragraph puts `timeline` in the single-document
+//!    list ("stdout carries exactly one JSON document ... and nothing
+//!    else; humans live on stderr"), so the caveat has exactly one legal
+//!    home and this is it. It is unconditional rather than behind a
+//!    `--quiet`/`--verbose` flag, because a caveat a pipeline never sees
+//!    is a caveat only the careful reader gets, and stdout is already
+//!    unpolluted by it.
+//! 2. **`--slide N` is 1-based here and 0-based in the document it
+//!    prints, and neither number is rewritten.** This binary's existing
+//!    `render --slide N` is 1-based (SPEC-11's CLI grammar), while
+//!    `Engine::compile_timeline`'s parameter is 0-based (App L C.6's
+//!    boundary rule, restated in API-REQ-4/5 as "indexes are 0-based
+//!    everywhere (frozen)") -- that method's own doc comment already
+//!    flags the two conventions as genuinely different rather than
+//!    reconcilable. So this command subtracts one when it calls the
+//!    engine, and does **not** touch the `"slide"` field inside the
+//!    returned document: rewriting engine JSON before printing it is
+//!    exactly what CLI-REQ-3's "verbatim" forbids. `xenon timeline deck
+//!    --slide 2` therefore prints `"slide":1`, on purpose; `--help` says
+//!    so.
+//! 3. **`--slide 0` is a usage error (exit 3), which `render --slide 0`
+//!    is not.** Under a 1-based grammar there is no slide 0, and this
+//!    command's own parser knows that before any engine work starts --
+//!    the v1.9 exit-code matrix's category 3. `render` predates this and
+//!    routes the same input through the engine to an exit-2
+//!    `SlideIndexOutOfRange` (`crates/xenon-core/src/render.rs`'s own
+//!    `requested == 0` arm); that divergence inside one binary is real
+//!    and is recorded here rather than silently harmonized, because
+//!    changing `render`'s exit code is a behavior change to a shipped
+//!    command and belongs to whoever owns that command's goldens.
+//!
+//! There is no `--json` flag on `timeline`: the command has exactly one
+//! output shape (the IR document) and no human-readable alternative
+//! rendering to toggle away from, so a flag that changed nothing would be
+//! a worse contract than no flag at all. Its stdout already meets the
+//! single-document rule unconditionally.
+//!
+//! **`xenon schema [--kind K]` landed this run too** (SPEC-11's own
+//! command-reference row `xenon schema` / `--kind report|modelview|ir|
+//! changeset` / "the JSON Schema document", and CLI-REQ-10's "xenon
+//! schema can print each"). See [`xenon_core::schema`]'s own module doc
+//! comment for the repository-wide search that motivated its shape: this
+//! workspace contains **no** `.schema.json` file at all, so for all but
+//! one kind the honest answer is a named, cited "not published by this
+//! build", not a fabricated document. The one exception is `error`, whose
+//! schema `xenon-core` now generates from the record builder that
+//! actually produces the records -- see that module for what "published"
+//! does and does not mean there. `schema`'s own caveat line goes to
+//! stderr for the same CLI-REQ-3/CLI-INV-2 reason `timeline`'s does.
 //!
 //! **`xenon open FILE [--json]` landed this run** (SPEC-11's own command
 //! reference: `xenon open <file>` -- "validates; summary line or JSON
@@ -177,11 +254,13 @@ use xenon_core::bundle::{
     build_render_debug_bundle, build_verify_debug_bundle, reproduce_debug_bundle,
     RenderBundleOptions, ReproOutcome, ReproResult, VerifyReproOutcome,
 };
+use xenon_core::engine::{Blob, Engine};
 use xenon_core::inspect::inspect_view;
 use xenon_core::obs::{self, Level, TraceId};
 use xenon_core::open::open_summary;
 use xenon_core::pdf::render_all_slides_pdf;
 use xenon_core::render::{render_all_slides, render_slide_by_index, CliRenderError};
+use xenon_core::schema;
 
 const USAGE: &str = "\
 usage:
@@ -189,6 +268,8 @@ usage:
     xenon render FILE --all [--fail-fast] [--scale S] [--format png|jpeg|pdf] -o OUTDIR|OUT.pdf
     xenon open FILE [--json]
     xenon inspect FILE [--json]
+    xenon timeline FILE [--slide N]
+    xenon schema [--kind KIND]
     xenon debug-bundle FILE [--op render|verify] [--slide N] [--scale S] [--format F] [--include-input] -o OUT.zip
     xenon repro BUNDLE.zip [--input FILE] [--force]
     xenon version
@@ -215,6 +296,10 @@ usage:
                    --format pdf, created if missing); required
     --json         (open/inspect only) print the summary/model-view as one
                    JSON object on stdout instead of human-readable lines
+    --kind KIND    (schema only) print one schema document instead of the
+                   publication table; run `xenon schema` with no --kind to
+                   see every kind SPEC-11/CLI-REQ-10 names and whether this
+                   build publishes it
     --op OP        (debug-bundle only) which operation to capture, 'render'
                    (default) or 'verify' -- 'verify' runs
                    xenon_core::verify::verify_document instead of a render
@@ -238,10 +323,31 @@ producer yet, see crates/xenon-core/src/bundle.rs's own doc comment).
 `xenon repro` reproduces either op automatically from the bundle's own
 recorded manifest.json 'op' field -- no --op flag needed on repro itself.
 
+`timeline` prints the Timeline IR document on stdout and NOTHING else, so
+it is safe to pipe into jq. That document is PARTIAL and this command says
+so on stderr every run: it fills 7 of Appendix E section 3's ~30 leaf
+fields. Absent, because no layer below the serializer computes them:
+transition, edges, media_deps, effect, class, delay_ms, dir, iterate,
+autoreverse. Keys that ARE present but are NOT Appendix E fields (named
+extensions, not schema fields): span_end_ms, start_ms, element, ctn_id,
+fill, node_type, nav_triggers, approx, from_ctn_id, diagnostics. See
+crates/xenon-core/src/timeline.rs's own module doc comment for the full
+accounting. `timeline --slide N` is 1-based like `render --slide N`, but
+the printed document's own \"slide\" field is the 0-based App L C.6 index
+the engine was called with, reproduced verbatim (CLI-REQ-3) -- so
+`--slide 2` prints \"slide\":1. `--slide 0` is a usage error (exit 3).
+
+`schema` with no --kind prints a publication table; with --kind it prints
+one JSON Schema document (exit 0) or reports that kind as unpublished
+(exit 2). This workspace contains no .schema.json file at all, so all but
+one kind are honestly reported as unpublished rather than fabricated; the
+exception is `error`, generated by xenon-core from its own error-record
+builder. Run `xenon schema` for the exact list.
+
 Only `render` (single-slide or --all batch), `open`, `inspect`,
-`debug-bundle`, `repro`, and `version` exist so far -- see
-crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11 subset this
-covers.";
+`timeline`, `schema`, `debug-bundle`, `repro`, and `version` exist so far
+-- see crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11
+subset this covers.";
 
 fn main() -> ExitCode {
     let _obs_guard = obs::install_from_env(env!("CARGO_PKG_VERSION"));
@@ -250,6 +356,8 @@ fn main() -> ExitCode {
         Some("render") => run_render(&args[1..]),
         Some("open") => run_open(&args[1..]),
         Some("inspect") => run_inspect(&args[1..]),
+        Some("timeline") => run_timeline(&args[1..]),
+        Some("schema") => run_schema(&args[1..]),
         Some("debug-bundle") => run_debug_bundle(&args[1..]),
         Some("repro") => run_repro(&args[1..]),
         Some("version") => run_version(),
@@ -534,6 +642,301 @@ fn run_inspect(args: &[String]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// The exact stderr caveat every successful `xenon timeline` run prints,
+/// held as one named constant so the integration tests can assert against
+/// the real string rather than a paraphrase of it.
+///
+/// Its content is a projection of `crates/xenon-core/src/timeline.rs`'s
+/// own "Honest coverage" section -- that module counts Appendix E §3's
+/// leaf fields and names the nine it cannot fill plus the ten keys it
+/// emits that are *not* Appendix E fields. Reproduced here rather than
+/// re-derived: this crate cannot compute the accounting itself (it does
+/// not compile the timeline), so the alternative to a maintained copy is
+/// no user-facing disclosure at all. If `timeline.rs`'s coverage changes,
+/// this constant must change with it -- `timeline_coverage_note_matches_
+/// the_serializer_module_doc_comment` in `tests/timeline_cli.rs` reads
+/// that file and fails when the two drift.
+const TIMELINE_COVERAGE_NOTE: &str = "\
+xenon timeline: PARTIAL IR. This document fills 7 of Appendix E section 3's
+  ~30 leaf fields. Absent (no layer below the serializer computes them):
+  transition, edges, media_deps, effect, class, delay_ms, dir, iterate,
+  autoreverse.
+  Present but NOT Appendix E fields (named extensions): span_end_ms,
+  start_ms, element, ctn_id, fill, node_type, nav_triggers, approx,
+  from_ctn_id, diagnostics.
+  Full accounting: crates/xenon-core/src/timeline.rs's module doc comment.";
+
+struct TimelineArgs {
+    file: String,
+    /// 1-based, as typed on the command line; `None` means "not given",
+    /// which [`run_timeline`] treats as slide 1. Converted to the
+    /// engine's 0-based index at the call site, never here -- see this
+    /// module's own doc comment, point 2.
+    slide_1based: Option<u32>,
+}
+
+/// Hand-rolled flag parsing, same posture as [`parse_render_args`]'s own
+/// doc comment. `--slide 0` is rejected here, before any engine work, for
+/// the reason this module's doc comment gives (point 3).
+fn parse_timeline_args(args: &[String]) -> Result<TimelineArgs, String> {
+    let mut file: Option<String> = None;
+    let mut slide_1based: Option<u32> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--slide" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--slide requires a value".to_string())?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("--slide value {v:?} is not a non-negative integer"))?;
+                if n == 0 {
+                    return Err(
+                        "--slide is 1-based; 0 is not a slide index (the first slide is --slide 1)"
+                            .to_string(),
+                    );
+                }
+                slide_1based = Some(n);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            positional if file.is_none() => file = Some(positional.to_string()),
+            extra => return Err(format!("unexpected extra argument {extra:?}")),
+        }
+        i += 1;
+    }
+
+    let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
+    Ok(TimelineArgs { file, slide_1based })
+}
+
+/// `xenon timeline FILE [--slide N]` (SPEC-11's own command-reference
+/// row: `xenon timeline <file>` / `--slide <n>` / "IR JSON").
+///
+/// The whole body is: read the file, [`Engine::open`] it, call
+/// [`Engine::compile_timeline`] with the 1-based `--slide` converted to
+/// that method's 0-based parameter, print the returned document on stdout
+/// unchanged, print [`TIMELINE_COVERAGE_NOTE`] on stderr. Nothing about
+/// the document is inspected, reformatted or re-keyed on the way through
+/// (CLI-REQ-3: "engine JSON verbatim on stdout"); this crate does not even
+/// link a JSON parser.
+///
+/// Exit codes, following the v1.9 matrix this module's own doc comment
+/// already reconciles: 0 (compiled); 2 (`Engine::open` or
+/// `compile_timeline` returned an [`XnError`] -- an `E_*`-named engine
+/// finding, printed via that type's own `Display`, which leads with the
+/// catalog symbol as CLI-REQ-2 requires); 3 (usage: missing/extra args,
+/// unrecognized flag, `--slide 0`); 4 (the input file itself could not be
+/// read -- the same invocation/IO precedent `run_open`'s doc comment
+/// states).
+///
+/// **This is the first consumer of [`xenon_core::error::XnError`] outside
+/// `xenon-core`.** `crates/xenon-core/src/error.rs`'s own doc comments
+/// said, correctly at the time, that "`xenon-cli` never mentions
+/// `XnError`" and asked to be re-checked rather than assumed when that
+/// changed; this run changes it and updates those comments. Note what is
+/// still *not* consumed: [`XnError::record`], the API-REQ-27 JSON record.
+/// SPEC-11's machine-output contract puts that record on stdout as the
+/// sole document on exit 2 **under `--json`**, and `timeline` has no
+/// `--json` flag (see this module's doc comment), so the failure path here
+/// prints `Display` to stderr like every other command in this binary.
+/// Wiring the record to stdout needs the `--json` machine-mode surface
+/// that CLI-REQ-3/7/8 describe and that this binary still does not have.
+fn run_timeline(args: &[String]) -> ExitCode {
+    let parsed = match parse_timeline_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon timeline: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let bytes = match fs::read(&parsed.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xenon timeline: cannot read {:?}: {e}", parsed.file);
+            return ExitCode::from(4);
+        }
+    };
+
+    // 1-based CLI grammar -> 0-based engine index. `parse_timeline_args`
+    // has already rejected 0, so this subtraction cannot underflow; it is
+    // written as `- 1` rather than `saturating_sub(1)` precisely so that a
+    // future edit which drops that guard panics loudly in a test instead
+    // of silently aliasing `--slide 0` onto the first slide.
+    let slide_0based = parsed.slide_1based.unwrap_or(1) - 1;
+
+    let blobs = [Blob {
+        name: "document",
+        bytes: &bytes,
+    }];
+    let mut engine = match Engine::open(&blobs, "{}") {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("xenon timeline: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let ir_json = match engine.compile_timeline(slide_0based) {
+        Ok(json) => json,
+        Err(e) => {
+            eprintln!("xenon timeline: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // stdout: exactly one JSON document, byte-for-byte as the engine built
+    // it (CLI-REQ-8 single-document rule + CLI-INV-2 determinism).
+    println!("{ir_json}");
+    // stderr: the humans' stream, per SPEC-11's own machine-output
+    // contract paragraph.
+    eprintln!("{TIMELINE_COVERAGE_NOTE}");
+    ExitCode::SUCCESS
+}
+
+/// The exact stderr caveat `xenon schema --kind K` prints alongside a
+/// published document, held as a named constant for the same reason
+/// [`TIMELINE_COVERAGE_NOTE`] is.
+///
+/// It exists because "published" means something much narrower here than
+/// Appendix E's "repository files ... validated in CI against every
+/// fixture" — see [`xenon_core::schema`]'s own module doc comment, which
+/// this note summarizes. Printing the document with no such line would let
+/// an agent conclude the CI-validated artifact set exists.
+const SCHEMA_PUBLICATION_NOTE: &str = "\
+xenon schema: this document is GENERATED by xenon-core from the code that
+  builds the records it describes -- it is NOT one of Appendix E's thirteen
+  repository .schema.json artifacts. No .schema.json file exists anywhere in
+  this workspace, no JSON Schema validator is linked, and CI validates no
+  fixture against it. It also diverges from App L C.8's abridged skeleton in
+  three documented places (required[] includes details; stage/message carry
+  no pattern/maxLength, because the builder enforces none; the code and name
+  enums include XN_OK). See crates/xenon-core/src/schema.rs.";
+
+struct SchemaArgs {
+    kind: Option<String>,
+}
+
+/// Hand-rolled flag parsing, same posture as [`parse_render_args`]'s own
+/// doc comment.
+fn parse_schema_args(args: &[String]) -> Result<SchemaArgs, String> {
+    let mut kind: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--kind" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--kind requires a value".to_string())?;
+                kind = Some(v.clone());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            extra => return Err(format!("unexpected extra argument {extra:?}")),
+        }
+        i += 1;
+    }
+
+    Ok(SchemaArgs { kind })
+}
+
+/// `xenon schema [--kind KIND]` (SPEC-11's own command-reference row
+/// `xenon schema` / `--kind report|modelview|ir|changeset` / "the JSON
+/// Schema document", and CLI-REQ-10's "xenon schema can print each").
+///
+/// The design decision this command embodies is [`xenon_core::schema`]'s,
+/// not this crate's: a repository-wide search for `*.schema.json` finds
+/// nothing, so rather than fabricate documents, that module records one
+/// checked reason per unpublished kind and generates the single schema
+/// the code genuinely pins (`error-0.1`). This function is the printer
+/// (CLI-INV-1) — it owns the argument grammar and the exit codes and
+/// nothing else.
+///
+/// Exit codes: 0 (printed the publication table, or a published
+/// document); 2 (the named kind is real and spec-named but this build
+/// publishes no document for it — an operation that failed for a stated
+/// engine-level reason, the same v1.9-matrix slot `open`'s package
+/// failures use); 3 (usage: unknown/invented `--kind`, unrecognized flag,
+/// extra argument).
+///
+/// The 2-vs-3 split is [`xenon_core::schema::SchemaError`]'s own typed
+/// distinction, not a string match here: `UnknownKind` means the caller
+/// asked for something that is not a schema kind at all (a usage error
+/// the CLI can answer from its own argument grammar), while `Unpublished`
+/// means the request was well-formed and the engine could not satisfy it.
+fn run_schema(args: &[String]) -> ExitCode {
+    let parsed = match parse_schema_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon schema: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let Some(kind) = parsed.kind else {
+        // No --kind: the publication table itself, on stdout. This is
+        // human-readable text, not JSON, and deliberately so -- a JSON
+        // table would be a CLI-private shape, exactly what CLI-REQ-10
+        // forbids, and there is no published schema for "the list of
+        // schemas" to emit it against.
+        println!(
+            "xenon schema: {} kind(s) named by SPEC-11 / CLI-REQ-10; \
+             {} published by this build.",
+            schema::SCHEMA_KINDS.len(),
+            schema::SCHEMA_KINDS
+                .iter()
+                .filter(|e| e.status == schema::SchemaStatus::Published)
+                .count(),
+        );
+        for entry in schema::SCHEMA_KINDS {
+            match entry.status {
+                schema::SchemaStatus::Published => {
+                    println!(
+                        "  {:<16} {:<32} PUBLISHED   ({})",
+                        entry.kind, entry.id, entry.cited_by
+                    );
+                }
+                schema::SchemaStatus::Unpublished { reason } => {
+                    println!(
+                        "  {:<16} {:<32} unpublished ({})",
+                        entry.kind, entry.id, entry.cited_by
+                    );
+                    println!("      why: {reason}");
+                }
+            }
+        }
+        println!("run `xenon schema --kind KIND` to print a published document");
+        return ExitCode::SUCCESS;
+    };
+
+    match schema::schema_document(&kind) {
+        Ok(doc) => {
+            // One JSON document on stdout and nothing else (CLI-REQ-8);
+            // the caveat goes to stderr for the same CLI-REQ-3/CLI-INV-2
+            // reason `timeline`'s does.
+            println!("{doc}");
+            eprintln!("{SCHEMA_PUBLICATION_NOTE}");
+            ExitCode::SUCCESS
+        }
+        Err(e @ schema::SchemaError::UnknownKind { .. }) => {
+            eprintln!("xenon schema: {e}\n{USAGE}");
+            ExitCode::from(3)
+        }
+        Err(e @ schema::SchemaError::Unpublished { .. }) => {
+            eprintln!("xenon schema: {e}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 struct RenderArgs {

@@ -92,6 +92,20 @@
 //! `E_RESOURCE` classification this run, motivated by `thumbnail_png`
 //! being the first caller likely to hit a render-pixel ceiling in
 //! practice).
+//!
+//! **Eighth slice (this run)**: [`schema`] answers SPEC-11's `xenon
+//! schema` / CLI-REQ-10 ("no CLI-private JSON shapes; `xenon schema` can
+//! print each") with the *evidence-based* answer rather than the assumed
+//! one. Appendix E and Appendix L both say the thirteen `.schema.json`
+//! artifacts are repository files; a repository-wide search finds none, so
+//! for seven of the eight kinds SPEC-11/CLI-REQ-10 name, that module
+//! records why this build cannot publish them, one checked reason per
+//! kind. The eighth, `error-0.1`, it *generates* — from
+//! [`error::XnCode::ALL`] and the record builder's own version constant,
+//! cross-checked in test against the top-level keys a real
+//! [`error::XnError::record`] emits, in order. See the module's own doc
+//! comment for the three places it deliberately diverges from Appendix L
+//! C.8's abridged skeleton, and for how weak the word "published" is here.
 #![forbid(unsafe_code)]
 
 pub mod bundle;
@@ -114,6 +128,12 @@ pub mod pdf;
 pub mod presentation;
 pub mod render;
 pub(crate) mod render_opts;
+/// SPEC-11 `xenon schema` / CLI-REQ-10's publication table. Read the
+/// module doc comment first: this workspace ships **no** `.schema.json`
+/// file, so all but one kind are honestly reported as unpublished with a
+/// checked reason, and the one that is published (`error-0.1`) is
+/// generated from the record builder rather than transcribed from prose.
+pub mod schema;
 pub mod shape_kind;
 pub mod table;
 pub mod text;

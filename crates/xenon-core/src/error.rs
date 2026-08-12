@@ -96,6 +96,38 @@ pub enum XnCode {
 }
 
 impl XnCode {
+    /// The whole frozen catalog, in the spec text's own numbering order —
+    /// the single enumerable form of a set that previously existed only as
+    /// `match` arms and as a table inside one test.
+    ///
+    /// Added because [`crate::schema::error_schema_json`] generates the
+    /// published `error-0.1` schema's `code`/`name` enums from it: without
+    /// an enumerable catalog that schema would have to carry its own
+    /// hand-written copy of the sixteen entries, which is exactly the kind
+    /// of second source of truth that drifts. API-REQ-25 makes the catalog
+    /// additive-only, so a new variant must be appended here too — the
+    /// `schema_enums_cover_every_frozen_catalog_entry` test in
+    /// `crate::schema` and `catalog_codes_and_names_match_spec_text_exactly`
+    /// below both read this array, so forgetting fails loudly.
+    pub const ALL: [XnCode; 16] = [
+        XnCode::Ok,
+        XnCode::InvalidArg,
+        XnCode::NotOpc,
+        XnCode::MalformedRequired,
+        XnCode::Resource,
+        XnCode::Cancelled,
+        XnCode::Range,
+        XnCode::UnknownObject,
+        XnCode::MutationRejected,
+        XnCode::Serialize,
+        XnCode::Font,
+        XnCode::Query,
+        XnCode::Busy,
+        XnCode::Encrypted,
+        XnCode::InvalidHandle,
+        XnCode::Internal,
+    ];
+
     /// The catalog's own `i32` value (what crosses the C ABI one day).
     #[must_use]
     pub const fn as_i32(self) -> i32 {
@@ -133,7 +165,12 @@ impl XnCode {
 /// `error.schema.json`'s version this record shape implements
 /// (API-REQ-27). Bump alongside any field-shape change to the JSON
 /// `record()` builds.
-const ERROR_SCHEMA_VERSION: &str = "0.1";
+///
+/// `pub(crate)` as of this run: [`crate::schema::error_schema_json`]
+/// emits it as the published schema's `"error_version":{"const":…}`, and
+/// a schema that named a different version from the records it describes
+/// would be worse than no schema at all — so both read this one constant.
+pub(crate) const ERROR_SCHEMA_VERSION: &str = "0.1";
 
 /// Escape one string for embedding as a JSON string literal (quotes,
 /// backslashes, the two whitespace escapes JSON names, and the full C0
@@ -194,26 +231,36 @@ pub(crate) fn json_string(s: &str) -> String {
 /// "details":{...}}`) — this builder now matches that worked-example
 /// field order exactly, not just the field *set*.
 ///
-/// Who actually reads this record today: nothing outside `xenon-core`,
-/// and that is worth stating plainly rather than implying otherwise.
-/// Appendix D frames the record as what `take_last_error` /
+/// Who actually reads this record today: still nothing outside
+/// `xenon-core`, and that is worth stating plainly rather than implying
+/// otherwise. Appendix D frames the record as what `take_last_error` /
 /// `xn_take_last_error` hands a C/WASM/hosted caller
 /// (`appendix/appD.tex:31` and the cross-boundary walkthrough at
 /// `:99-100`), but no such entry point exists in this workspace yet, and
 /// no crate outside `xenon-core` calls [`XnError::record`] at all:
-/// `xenon-cli` never mentions `XnError` (its stderr lines come from
-/// `CliOpenError`/`CliRenderError`, which wrap `PackageError` /
-/// `ContainerError`, whose `Display` impls spell the `E_*` symbols as
-/// their own independent string literals —
-/// `xenon-model/src/package.rs:51`, `xenon-opc/src/container.rs:86`);
 /// `xenon-wasm` does not reference `XnError`; `xenon-ffi` builds and
 /// forwards `XnError` (`crates/xenon-ffi/src/guard.rs`,
 /// `crates/xenon-ffi/src/lib.rs:30`) but never reads its record. So this
 /// field closes the *spec* gap; it does not yet spare any binding its
 /// own code-to-name table, because no binding consumes this payload yet.
-/// That unconsumed state is itself a real, still-open gap — see the
+///
+/// **`XnError`'s `Display` is a different story as of the `xenon
+/// timeline` run, and the previous revision of this comment is now out of
+/// date on exactly that point.** It said "`xenon-cli` never mentions
+/// `XnError` (its stderr lines come from `CliOpenError`/
+/// `CliRenderError`…)". The parenthetical is still true of `open`,
+/// `render` and `inspect`, and `xenon-cli` still never writes the type
+/// name (it binds the value through `?`-free `match` arms on
+/// `Engine::open`/`Engine::compile_timeline`, so a textual `grep` for
+/// `XnError` in `crates/xenon-cli/src/` still finds nothing) — but
+/// `xenon-cli`'s `run_timeline` now formats an `XnError` value with this
+/// type's own `Display` onto stderr and maps it to exit 2. So `Display`
+/// has a real consumer outside this crate; `record()` still does not.
+/// That remaining unconsumed state is a real, still-open gap — see the
 /// `record_name_field_matches_appendix_d_symbol_for_multiple_codes`
-/// test below for exactly what is and is not pinned by test today.
+/// test below for exactly what is and is not pinned by test today, and
+/// [`crate::schema`] for the `error-0.1` schema this record shape now
+/// generates (which describes the record but does not read one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XnError {
     code: XnCode,
@@ -666,27 +713,31 @@ mod tests {
     /// `appendix/appD.tex:34-96`'s worked examples literally spell, not to
     /// "record() agrees with whatever `name()` happens to return".
     ///
-    /// **What this test does not prove**, stated explicitly because the
-    /// previous revision of this comment asserted the opposite *and*
-    /// claimed to have confirmed it by inspection: no crate outside
-    /// `xenon-core` consumes `XnError::record()` or `XnError`'s `Display`
-    /// today. `grep -rn "XnError" crates/xenon-cli/src/` returns nothing
-    /// at all — `xenon-cli` never names `XnError`; the `E_*` text on its
-    /// stderr comes from `PackageError`/`ContainerError` `Display` impls
-    /// that carry their own independent copies of the symbols
-    /// (`xenon-model/src/package.rs:51`,
-    /// `xenon-opc/src/container.rs:86`; `xenon-cli/src/main.rs:340-344`'s
-    /// own comment says exactly that), and Appendix D's own spec'd CLI
-    /// line shape (`:100`, `E_RESOURCE: <message> (<details>)`) is not
-    /// even `XnError`'s `Display` shape (`{name} ({stage}): {message}`).
-    /// `xenon-wasm` likewise does not reference `XnError`;
-    /// `xenon-ffi` builds and forwards it but never calls `record()`; and
-    /// the `take_last_error` surface Appendix D describes as the record's
-    /// reader does not exist in this workspace yet. The `to_string()`
-    /// assertion below is therefore a *same-crate* consistency check
-    /// between `record()`'s `name` field and `Display`'s leading symbol —
-    /// valuable (it stops the two drifting apart), but it is not evidence
-    /// about any CLI or binding output.
+    /// **What this test does not prove**, stated explicitly because an
+    /// older revision of this comment asserted the opposite *and* claimed
+    /// to have confirmed it by inspection: no crate outside `xenon-core`
+    /// consumes `XnError::record()` today. `xenon-wasm` does not
+    /// reference `XnError`; `xenon-ffi` builds and forwards it but never
+    /// calls `record()`; and the `take_last_error` surface Appendix D
+    /// describes as the record's reader does not exist in this workspace
+    /// yet.
+    ///
+    /// `Display` is no longer in that list, and this comment was revised
+    /// when that changed rather than left to rot: `xenon-cli`'s
+    /// `run_timeline` (the `xenon timeline` command) prints an `XnError`
+    /// through this type's own `Display` onto stderr on exit 2. Its
+    /// `open`/`render`/`inspect` arms still do not — their `E_*` text
+    /// comes from `PackageError`/`ContainerError` `Display` impls carrying
+    /// their own independent copies of the symbols
+    /// (`xenon-model/src/package.rs:51`, `xenon-opc/src/container.rs:86`)
+    /// — and Appendix D's own spec'd CLI line shape (`:100`,
+    /// `E_RESOURCE: <message> (<details>)`) is still not `XnError`'s
+    /// `Display` shape (`{name} ({stage}): {message}`), so the two
+    /// projections have not converged. The `to_string()` assertion below
+    /// remains a *same-crate* consistency check between `record()`'s
+    /// `name` field and `Display`'s leading symbol; the end-to-end
+    /// evidence that a CLI really prints it lives in
+    /// `crates/xenon-cli/tests/timeline_cli.rs`, not here.
     ///
     /// That gap is the honest disclosure, not something to paper over:
     /// the six-field record now matches Appendix D, but nothing reads it
