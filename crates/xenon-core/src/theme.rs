@@ -3269,6 +3269,119 @@ pub struct ResolvedGradient {
     pub angle_60000ths: i64,
 }
 
+/// Scan a shape's `p:spPr` [`UnknownBag`] for an `a:effectLst/
+/// a:fillOverlay/a:gradFill` and extract its stop list + linear axis
+/// angle -- the effect-category cousin of [`shape_grad_fill`]'s own
+/// direct-`a:gradFill` scan, reusing the identical
+/// [`parse_gs_lst_and_lin`] grammar on the overlay's own inner span
+/// (same `None` cases: fewer than two parseable stops, or `a:path`
+/// instead of `a:lin`). The overlay's `@blend` mode is deliberately not
+/// read -- see [`resolve_slide_fill_overlay_gradients`]'s own doc
+/// comment for the v1 approximation this feeds.
+#[must_use]
+fn shape_fill_overlay_gradient(sp_pr_bag: &UnknownBag) -> Option<GradientFill> {
+    let effect_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"effectLst".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(effect_bytes).ok()?;
+    let overlay_start = find_tag_start(text, "fillOverlay")?;
+    let overlay_end = find_tag_close(text, overlay_start, "fillOverlay")?;
+    let overlay_span = &text[overlay_start..overlay_end];
+    let grad_start = find_tag_start(overlay_span, "gradFill")?;
+    let (stops, angle_60000ths) = parse_gs_lst_and_lin(&overlay_span[grad_start..])?;
+    Some(GradientFill {
+        stops,
+        angle_60000ths,
+    })
+}
+
+/// Every shape in `tree` (descending into groups, `p:sp`/`p:cxnSp` only
+/// -- same walk scope as [`resolve_slide_shadows`], the other
+/// `a:effectLst` consumer) whose base fill is a direct `a:blipFill` AND
+/// whose `a:effectLst` carries an `a:fillOverlay` linear gradient
+/// ([`shape_fill_overlay_gradient`]), each overlay resolved to a
+/// [`ResolvedGradient`] through the same per-stop
+/// [`resolve_fill_color_ref`] + [`apply_color_transforms`] + sort steps
+/// [`resolve_shape_gradient_fill`] uses.
+///
+/// **v1 approximation, disclosed**: real `a:fillOverlay blend="mult"`
+/// multiplies the overlay into the shape's own base fill. This engine's
+/// paint step has no per-pixel blend compositing yet, so the caller
+/// (`crate::render`) paints the resolved overlay gradient IN PLACE OF
+/// the shape's image fill. That is gated -- by the `blipFill` condition
+/// here, not left to chance -- to exactly the authoring pattern of the
+/// driving fixture (`Test_Examples/pptx/
+/// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide1
+/// layout's "Freeform 10": a NEAR-WHITE 50%-alpha paper texture under a
+/// `blend="mult"` accent1 gradient), where multiplying the overlay into
+/// a near-white base is, to first order, the overlay itself. A shape
+/// with a solid/gradient base fill keeps its existing rendering
+/// untouched; the tile's own texture modulation is honestly omitted.
+/// The `@blend` mode is not read at all in this slice -- `mult` is the
+/// only mode in fixture evidence, and every mode would feed the same
+/// approximation until real blend compositing exists.
+#[must_use]
+pub fn resolve_slide_fill_overlay_gradients(
+    tree: &ShapeTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedGradient)> {
+    let mut out = Vec::new();
+    collect_fill_overlay_gradients(&tree.shapes, clr_map, scheme, &mut out);
+    out
+}
+
+fn collect_fill_overlay_gradients(
+    nodes: &[ShapeNode],
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedGradient)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                if let Some(sp_pr) = &s.sp_pr {
+                    // The blipFill gate: see this resolver's doc comment.
+                    if shape_blip_fill_rid(&sp_pr.unknown).is_none() {
+                        continue;
+                    }
+                    let Some(grad) = shape_fill_overlay_gradient(&sp_pr.unknown) else {
+                        continue;
+                    };
+                    let resolved: Option<Vec<ResolvedGradientStop>> = grad
+                        .stops
+                        .iter()
+                        .map(|stop| {
+                            let rgb = resolve_fill_color_ref(&stop.fill.base, clr_map, scheme)?;
+                            Some(ResolvedGradientStop {
+                                pos: stop.pos,
+                                color: apply_color_transforms(
+                                    (rgb.r, rgb.g, rgb.b),
+                                    &stop.fill.transforms,
+                                ),
+                            })
+                        })
+                        .collect();
+                    if let Some(mut stops) = resolved {
+                        stops.sort_by_key(|stop| stop.pos);
+                        out.push((
+                            s.id,
+                            ResolvedGradient {
+                                stops,
+                                angle_60000ths: grad.angle_60000ths,
+                            },
+                        ));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_fill_overlay_gradients(&g.children, clr_map, scheme, out),
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
 /// [`find_phclr_solid_node_in_list`]'s gradient-category counterpart:
 /// `a:fillStyleLst`'s `one_based_idx`-th entry, but only when that entry
 /// is a `gradFill` (not `solidFill`) -- returns the *entry node itself*
@@ -5064,6 +5177,126 @@ mod tests {
             "only the shape with its own a:gradFill gets an entry: {grads:?}"
         );
         assert_eq!(grads[0].0, ObjectId::from_key("s#grad"));
+    }
+
+    // ---- a:effectLst/a:fillOverlay gradients (the aascu "Freeform 10"
+    // teal-band pattern -- see resolve_slide_fill_overlay_gradients's own
+    // doc comment for the disclosed v1 approximation) ---------------------
+
+    fn shape_with_bag(id_key: &str, cnvpr_id: u32, bag_xml: &[u8]) -> ShapeNode {
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(bag_xml),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        })
+    }
+
+    /// A blip-filled shape's `a:fillOverlay` gradient resolves: stops
+    /// through the same schemeClr/transform machinery as a direct
+    /// gradFill (a `shade 50000` on accent1 = each channel halved,
+    /// `apply_color_transforms`'s own documented arithmetic), angle
+    /// carried, sorted. The bag stores blipFill and effectLst as two
+    /// separate entries, exactly how `lift_part` banks a real `p:spPr`'s
+    /// unmodeled children.
+    #[test]
+    fn resolve_slide_fill_overlay_gradients_resolves_a_blip_filled_shapes_overlay() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4
+        let mut bag = UnknownBag::new();
+        bag.push(
+            Anchor::AtStart,
+            br#"<a:blipFill><a:blip r:embed="rId2"/><a:tile tx="0" ty="0"/></a:blipFill>"#.to_vec(),
+        );
+        bag.push(
+            Anchor::AtStart,
+            concat!(
+                r#"<a:effectLst><a:fillOverlay blend="mult"><a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"<a:gs pos="0"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="450000" scaled="1"/></a:gradFill></a:fillOverlay></a:effectLst>"#,
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+        let shape = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("s#band"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag,
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let tree = tree_of_shapes(vec![shape]);
+
+        let overlays = resolve_slide_fill_overlay_gradients(&tree, &map, &scheme);
+        assert_eq!(overlays.len(), 1);
+        let (id, grad) = &overlays[0];
+        assert_eq!(*id, ObjectId::from_key("s#band"));
+        assert_eq!(grad.angle_60000ths, 450_000);
+        assert_eq!(grad.stops.len(), 2);
+        assert_eq!(grad.stops[0].pos, 0, "stops sort ascending by pos");
+        assert_eq!(
+            (
+                grad.stops[0].color.r,
+                grad.stops[0].color.g,
+                grad.stops[0].color.b
+            ),
+            (0x2F, 0x52, 0x8F),
+            "accent1 4472C4 through shade 50000 in linear sRGB (per \
+             xenon_layout::color, the same value the direct-gradFill \
+             tests already pin for this exact op)"
+        );
+        assert_eq!(grad.stops[1].pos, 100_000);
+    }
+
+    /// The blipFill gate: an identical overlay on a SOLID-filled shape
+    /// resolves nothing (that shape's existing rendering stays
+    /// untouched), and a blip-filled shape with no overlay resolves
+    /// nothing either.
+    #[test]
+    fn resolve_slide_fill_overlay_gradients_gates_on_a_blip_base_fill() {
+        let (scheme, map) = scheme_and_map();
+        let solid_with_overlay = shape_with_bag(
+            "s#solid",
+            1,
+            concat!(
+                r#"<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>"#,
+                r#"<a:effectLst><a:fillOverlay blend="mult"><a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="0"/></a:gradFill></a:fillOverlay></a:effectLst>"#,
+            )
+            .as_bytes(),
+        );
+        let blip_no_overlay = shape_with_bag(
+            "s#plain",
+            2,
+            br#"<a:blipFill><a:blip r:embed="rId2"/></a:blipFill>"#,
+        );
+        let tree = tree_of_shapes(vec![solid_with_overlay, blip_no_overlay]);
+        assert_eq!(
+            resolve_slide_fill_overlay_gradients(&tree, &map, &scheme),
+            vec![],
+            "no blip base fill, or no overlay: no entry either way"
+        );
     }
 
     // ---- p:style/a:fillRef (style-matrix resolution) -------------------
