@@ -4,6 +4,75 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifteenth run** (isolated worktree off `4887a07`, `wt-fix-
+  roundrect-picture-clip-verify`): closes the disclosed `PathKind::
+  RoundRect` picture-image-clip gap `0a02d75`'s own doc comments named as
+  the one remaining full-rectangle case after that run closed every
+  straight-edge preset's identical gap. `Test_Examples/pptx/
+  lo_oox_preset-adjust-value.pptx` slide1 is a single `p:pic` (a solid-red
+  64x64 PNG) with `p:spPr/a:prstGeom prst="roundRect"` and an authored
+  `<a:gd name="adj" fmla="val 11587"/>`; Xenon painted the photo as a
+  plain, correctly positioned/sized hard-cornered square (via the always-
+  rectangular `fill_quad_image`) instead of PowerPoint's genuinely rounded
+  corners.
+  **Fix**: `crates/xenon-raster/src/backend.rs` gains
+  `RasterBackend::fill_quad_round_rect_image` (new trait method +
+  `TinySkiaBackend` impl), `fill_quad_ellipse_image`/
+  `fill_quad_polygon_image`'s rounded-rectangle sibling — identical
+  image-sampling `Pattern` shader (`image_pattern_paint`, unchanged)
+  filled through the *existing* `quad_round_rect_path` (already built and
+  already used by `fill_quad_round_rect`/`fill_quad_round_rect_gradient`
+  for this preset's own fill/stroke outline) instead of the always-
+  rectangular `quad_path` — reuses the exact same corner-radius geometry
+  a `roundRect` shape's own visible border already computes, so the image
+  clip and the outline stay consistent by construction, not by
+  coincidence. `crates/xenon-raster/src/render.rs`'s `PathKind::RoundRect`
+  paint-dispatch arm now routes its picture-fill branch through the new
+  primitive instead of `fill_quad_image`, using the identical already-
+  resolved `radius_pct` fraction every other arm of that match already
+  uses for the same shape. `PathKind`'s other curved-corner-having variant
+  is `Ellipse` alone (checked directly — no other preset in the enum has
+  curved corners), so no further generalization was in scope.
+  **Verification**: real PowerPoint COM automation (read-only open,
+  slide 1 exported at `PageSetup.SlideWidth/Height` in points times
+  96/72 = 960x720px, `$app.Quit()` confirmed) against this repo's own
+  `xenon.exe render`, before vs. after, whole-canvas: mean per-pixel
+  channel diff **0.015 -> 0.001**, percent of pixels differing (any
+  channel by more than 8) **0.012% -> 0.006%**, non-white "ink" mask
+  IoU **0.9923 -> 0.9991**. Isolated to the picture's own bounding
+  square: mean diff **1.514 -> 0.152**, percent differing **1.265% ->
+  0.602%**. Per corner (16x16px windows at each of the 4 corners): mean
+  diff dropped top-left 10.812->1.971, top-right 10.148->1.185,
+  bottom-left 9.484->0.534, bottom-right 8.844->0.242; ink-mask IoU rose
+  from 0.949-0.959 to 0.989-1.000 at every corner. Visually confirmed
+  side by side: the fixed render is a genuinely rounded red square,
+  matching the reference's own rounded corners (a thin visible border the
+  reference has that this engine does not paint at all is a separate,
+  pre-existing, disclosed gap — no shape stroke/line resolution attempted
+  or claimed fixed this round).
+  **Tests**: `crates/xenon-raster/src/backend.rs` --
+  `fill_quad_round_rect_image_paints_only_inside_the_rounded_corner_not_the_full_quad`
+  (mirrors `fill_quad_round_rect_paints_rounded_corners_not_the_bounding_
+  rect`'s own rigor, adding a real image fill: corner unpainted, edge
+  midpoint and center painted with the image's own color) and
+  `fill_quad_round_rect_image_uses_the_quads_own_basis_not_its_aabb`
+  (RN-REQ-16: a genuinely rotated diamond-shaped quad's own rounded-
+  corner image clip differs from the same clip painted in its own
+  unrotated AABB). `crates/xenon-core/tests/
+  preset_geometry_roundrect_picture_image_clip_e2e.rs` (new file, real
+  `.pptx` bytes through `render_slide_by_index`, the exact fixture above)
+  -- one test sampling all 4 bounding-square corners (must be the slide's
+  own white background) plus all 4 edge midpoints and the shape's center
+  (must still be the picture's own solid red), with a >=3.2px margin
+  outside the arc boundary at every corner sample (hand-derived from
+  `quad_round_rect_path`'s own formula, documented in the test file's own
+  doc comment). `cargo build --workspace` and the full `cargo test
+  --workspace` both green throughout (isolated worktree; the live tree's
+  own `crates/xenon-core/src/shape_kind.rs` had an unrelated concurrent
+  in-flight edit mid-build at the time, so this round's own verification
+  ran off a clean prior commit rather than the live tree -- see this
+  run's own commit for exactly which files it touched, none of which were
+  the ones the concurrent edit had open).
 - **Hundred-fourteenth run**: fresh-random-fixture fidelity cycle
   (`lo_sd_tdf106638.pptx` slide1, real PowerPoint 960x720 COM export as
   ground truth, the runs-99+ methodology applied to a deck never tuned

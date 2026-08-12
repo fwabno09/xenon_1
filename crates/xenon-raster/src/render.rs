@@ -764,13 +764,15 @@ fn paint_scene(
         // an accident of what today's only caller happens to ever
         // supply. Decoded once, painted per-`PathKind` arm below (not
         // eagerly here) so `PathKind::Ellipse` can route to
-        // [`RasterBackend::fill_quad_ellipse_image`], and every
-        // straight-edge polygon/arrow kind can route to
-        // [`RasterBackend::fill_quad_polygon_image`], instead of the
+        // [`RasterBackend::fill_quad_ellipse_image`], every straight-edge
+        // polygon/arrow kind can route to
+        // [`RasterBackend::fill_quad_polygon_image`], and
+        // `PathKind::RoundRect` can route to
+        // [`RasterBackend::fill_quad_round_rect_image`], instead of the
         // always-rectangular [`RasterBackend::fill_quad_image`] that only
-        // `PathKind::Rect`/`PathKind::RoundRect` still use unconditionally
-        // (`fill_quad_image`'s own doc comment names `RoundRect` as the
-        // one remaining full-rectangle gap).
+        // `PathKind::Rect` still uses unconditionally (`fill_quad_image`'s
+        // own doc comment names it as the one kind with no narrower
+        // outline to clip to).
         let image = images
             .iter()
             .find(|(id, _, _)| *id == src.id)
@@ -933,19 +935,18 @@ fn paint_scene(
                 #[allow(clippy::cast_precision_loss)]
                 let radius_pct = *radius_pct1000 as f32 / 100_000.0;
                 if let Some(image) = &image {
-                    // Full rectangular quad, not clipped to the rounded
-                    // corners -- unlike the straight-edge polygon/arrow
-                    // kinds (now routed through `fill_quad_polygon_image`
-                    // just above/below), this preset's curved corners have
-                    // no image-clip variant yet: a disclosed follow-up,
-                    // not an oversight -- `quad_round_rect_path` is a
-                    // genuinely different clip-path builder than
-                    // `quad_polygon_path`, not a free reuse the way the
-                    // arrow arm's `points` were
-                    // ([`RasterBackend::fill_quad_polygon_image`]'s own
-                    // doc comment names this as the one remaining
-                    // full-rectangle gap).
-                    backend.fill_quad_image(&quad, image);
+                    // The rounded rectangle inscribed in `quad`, not the
+                    // full rectangular quad -- closes the "picture fill
+                    // still uses the always-rectangular `fill_quad_image`"
+                    // gap for this preset too, using `quad_round_rect_path`
+                    // (a genuinely different clip-path builder than
+                    // `quad_polygon_path`) via
+                    // [`RasterBackend::fill_quad_round_rect_image`], the
+                    // fill-category counterpart of
+                    // `fill_quad_round_rect_gradient` just below -- same
+                    // already-resolved `radius_pct` fraction every other
+                    // arm of this match already uses for this shape.
+                    backend.fill_quad_round_rect_image(&quad, radius_pct, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_round_rect_gradient(&quad, radius_pct, gradient);
                 } else if let Some(fill) = fill {
@@ -989,6 +990,68 @@ fn paint_scene(
                 }
                 if let Some(stroke) = stroke {
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::CurvedConnector2
+            | PathKind::CurvedConnector3 { .. }
+            | PathKind::CurvedConnector4 { .. }
+            | PathKind::CurvedConnector5 { .. } => {
+                // The confirmed bug this round fixes (`Test_Examples/pptx/
+                // lo_oox_curvedConnectors.pptx` slide1's two `p:cxnSp`
+                // connectors): real per-shape cubic-Bezier control points
+                // (`PathKind::curve_points`'s own doc comment has the full
+                // fetched-formula derivation), not the `PathKind::Rect`
+                // bounding-box fallback these two presets previously fell
+                // through to. `local_ext` (not `quad`'s own AABB) for the
+                // identical reason the arrow arm above already states.
+                //
+                // Deliberately never filled: every `curvedConnector*`
+                // preset's own real `<a:pathLst><a:path fill="none">`
+                // declares no fill sub-path at all (`PathKind::
+                // CurvedConnector2`'s own doc comment) — so `image`/
+                // `gradient`/`fill`, however resolved for this shape, are
+                // simply never reached here, unlike every other arm in
+                // this match.
+                let (w, h) = src.local_ext;
+                if let Some(points) = kind.curve_points(w, h) {
+                    if let Some(stroke) = stroke {
+                        backend.stroke_quad_curve(&quad, &points, stroke, width_px, style);
+                        // Connector arrowheads: the same `line_ends`
+                        // mechanism and `quad.corners[0]`/`quad.corners[2]`
+                        // tip points the `PathKind::Rect` arm's own comment
+                        // above explains (every `curvedConnector*` preset's
+                        // own fetched path starts its `moveTo` at local
+                        // `(l,t)` and ends its final segment at `(r,b)`,
+                        // byte-identical to the straight-connector case).
+                        // Disclosed narrower scope: this reuses the Rect
+                        // arm's own straight corner-to-corner direction
+                        // approximation rather than the curve's own true
+                        // end tangent (which would need one of `points`'
+                        // own control points mapped through this shape's
+                        // affine transform -- that mapping lives only
+                        // inside `crate::backend`'s own private path
+                        // builders today) -- not a regression versus this
+                        // shape's pre-fix `PathKind::Rect` rendering, which
+                        // used this identical approximation.
+                        if let Some(&(_, ends)) = line_ends.iter().find(|(id, _)| *id == src.id) {
+                            let head_tip = quad.corners[0];
+                            let tail_tip = quad.corners[2];
+                            if ends.head {
+                                if let Some(tri) =
+                                    arrowhead_triangle_points(head_tip, tail_tip, width_px)
+                                {
+                                    backend.fill_triangle(tri, stroke);
+                                }
+                            }
+                            if ends.tail {
+                                if let Some(tri) =
+                                    arrowhead_triangle_points(tail_tip, head_tip, width_px)
+                                {
+                                    backend.fill_triangle(tri, stroke);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -754,6 +754,35 @@ pub trait RasterBackend {
         local_points: &[(f32, f32)],
         gradient: &LinearGradient,
     );
+    /// Stroke the open cubic-Bezier path [`quad_curve_path`] builds —
+    /// `crate::scene::PathKind::{CurvedConnector2,CurvedConnector3,
+    /// CurvedConnector4,CurvedConnector5}`'s own shared paint entry point
+    /// (RN-REQ-16 extended to this preset family the same way it already
+    /// covers every other kind here). Unlike every other `stroke_quad*`
+    /// method in this trait, there is no `fill_quad_curve*` sibling at
+    /// all — every `curvedConnector*` preset's own real `<a:pathLst>
+    /// <a:path fill="none">` declares no fill sub-path (verified against
+    /// the fetched `presetShapeDefinitions.xml`, see `crate::scene::
+    /// PathKind::CurvedConnector2`'s own doc comment), so this trait
+    /// offers no fill counterpart for callers to even mistakenly reach
+    /// for. Same hairline-default posture as [`Self::
+    /// stroke_quad_polygon`]. `local_points` in the identical centered
+    /// `[-1,1]^2` local frame [`Self::stroke_quad_polygon`]'s own doc
+    /// comment establishes, but laid out as `[moveTo, (control1,
+    /// control2, end)*]` rather than a plain closed vertex list — see
+    /// `crate::scene::PathKind::curve_points`'s own doc comment for the
+    /// exact shape. `local_points` with fewer than 4 entries, or whose
+    /// length is not `1 + 3*N`, paints nothing, same "malformed caller
+    /// input, not itself validated" posture [`Self::fill_quad_polygon`]'s
+    /// own fewer-than-3-vertices case already has.
+    fn stroke_quad_curve(
+        &mut self,
+        quad: &QuadPath,
+        local_points: &[(f32, f32)],
+        paint: Rgba8,
+        width_px: f32,
+        style: StrokeStyle,
+    );
     /// Fill the rounded rectangle inscribed in `quad`'s true device-space
     /// parallelogram — `prstGeom prst="roundRect"`
     /// (`crate::scene::PathKind::RoundRect`), RN-REQ-16 extended to this
@@ -809,18 +838,17 @@ pub trait RasterBackend {
     /// picture shows through). Never clipped to an ellipse-kind or
     /// straight-edge-polygon-kind shape, regardless of `PathKind` — a
     /// picture shape marked `prstGeom="ellipse"` should route to
-    /// [`Self::fill_quad_ellipse_image`] instead, and one marked with a
+    /// [`Self::fill_quad_ellipse_image`] instead, one marked with a
     /// straight-edge preset (`"triangle"`, `"diamond"`, `"rightArrow"`, …)
-    /// should route to [`Self::fill_quad_polygon_image`] instead
-    /// (`crate::render`'s own paint dispatch does this by `PathKind`,
-    /// mirroring how it already picks between [`Self::fill_quad_gradient`]/
-    /// [`Self::fill_quad_ellipse_gradient`]/[`Self::
-    /// fill_quad_polygon_gradient`]). Still used unconditionally for
-    /// `PathKind::Rect` (correctly — a rectangle has no narrower outline to
-    /// clip to) and, for now, `PathKind::RoundRect` too — that preset's
-    /// curved corners have no image-clip variant yet ([`Self::
-    /// fill_quad_polygon_image`]'s own doc comment has the disclosed scope
-    /// note), the one remaining full-rectangle gap.
+    /// should route to [`Self::fill_quad_polygon_image`] instead, and one
+    /// marked `"roundRect"` should route to [`Self::
+    /// fill_quad_round_rect_image`] instead (`crate::render`'s own paint
+    /// dispatch does this by `PathKind`, mirroring how it already picks
+    /// between [`Self::fill_quad_gradient`]/[`Self::
+    /// fill_quad_ellipse_gradient`]/[`Self::fill_quad_polygon_gradient`]/
+    /// [`Self::fill_quad_round_rect_gradient`]). Still used unconditionally
+    /// for `PathKind::Rect` only — the one kind with no narrower outline to
+    /// clip to.
     fn fill_quad_image(&mut self, quad: &QuadPath, image: &ImagePaint);
     /// [`Self::fill_quad_image`]'s inscribed-ellipse sibling — same image
     /// sampling (the identical affine corner map), but clipped to the
@@ -864,14 +892,41 @@ pub trait RasterBackend {
     /// window still paints the full inscribed polygon, its overhang filled
     /// by the pattern's own `SpreadMode::Pad` edge clamp. **Not** reachable
     /// for `crate::scene::PathKind::RoundRect`: that preset's curved
-    /// corners need their own clip-path builder
-    /// ([`quad_round_rect_path`], not [`quad_polygon_path`]) — a picture
-    /// on a `roundRect` shape still routes through the plain [`Self::
-    /// fill_quad_image`], a disclosed follow-up, not an oversight.
+    /// corners need their own clip-path builder ([`quad_round_rect_path`],
+    /// not [`quad_polygon_path`]) — see [`Self::fill_quad_round_rect_image`]
+    /// instead.
     fn fill_quad_polygon_image(
         &mut self,
         quad: &QuadPath,
         local_points: &[(f32, f32)],
+        image: &ImagePaint,
+    );
+    /// [`Self::fill_quad_round_rect`]'s image-fill sibling — same image
+    /// sampling as [`Self::fill_quad_image`] (the identical affine corner
+    /// map), but clipped to the rounded rectangle inscribed in `quad`'s own
+    /// true parallelogram ([`Self::fill_quad_round_rect`]'s own clip path
+    /// via [`quad_round_rect_path`]), the fill-category counterpart of
+    /// [`Self::fill_quad_round_rect_gradient`]. Closes, for `prstGeom
+    /// prst="roundRect"`, the same "picture shape paints as a full
+    /// rectangle" gap [`Self::fill_quad_ellipse_image`]/[`Self::
+    /// fill_quad_polygon_image`] already closed for `PathKind::Ellipse`/the
+    /// straight-edge polygon kinds — the one preset [`Self::
+    /// fill_quad_polygon_image`]'s own doc comment named as the remaining
+    /// gap. `corner_radius_pct` is the identical already-resolved
+    /// `adj/100000` fraction [`Self::fill_quad_round_rect`] takes, same
+    /// "OOXML units resolved before reaching this trait" posture every
+    /// other image-fill sibling here already has.
+    ///
+    /// **Scope note**: like [`Self::fill_quad_ellipse_image`]/[`Self::
+    /// fill_quad_polygon_image`], the negative-crop *decal* clipping
+    /// [`Self::fill_quad_image`] performs is deliberately not applied here
+    /// yet — an out-of-bounds `a:srcRect` window still paints the full
+    /// inscribed rounded rectangle, its overhang filled by the pattern's
+    /// own `SpreadMode::Pad` edge clamp.
+    fn fill_quad_round_rect_image(
+        &mut self,
+        quad: &QuadPath,
+        corner_radius_pct: f32,
         image: &ImagePaint,
     );
     /// Fill an arbitrary triangle given in already-resolved device-pixel
@@ -1246,6 +1301,45 @@ fn quad_polygon_path(quad: &QuadPath, local_points: &[(f32, f32)]) -> Option<tin
         pb.line_to(dx, dy);
     }
     pb.close();
+    pb.finish()
+}
+
+/// An **open** (never closed, unlike [`quad_polygon_path`]) cubic-Bezier
+/// path inscribed in `quad`'s true parallelogram — `crate::scene::
+/// PathKind::{CurvedConnector2,CurvedConnector3,CurvedConnector4,
+/// CurvedConnector5}`'s own shared entry point, backing
+/// [`RasterBackend::stroke_quad_curve`]. `local_points` in the identical
+/// centered `[-1,1]^2` local frame [`quad_polygon_path`]'s own doc
+/// comment establishes, mapped through the identical
+/// [`quad_ellipse_transform`] (an affine map sends cubic Beziers to cubic
+/// Beziers exactly, the same affine-invariance argument
+/// [`quad_round_rect_path`]'s own doc comment already makes for its own
+/// hand-built corner arcs) — but laid out as `[moveTo, (control1,
+/// control2, end)*]` (see `crate::scene::PathKind::curve_points`'s own
+/// doc comment for the exact shape and per-preset derivation) rather than
+/// a plain vertex list, and never `close()`d: every `curvedConnector*`
+/// preset's own real `<a:pathLst><a:path fill="none">` is a single open
+/// sub-path from the box's own top-left to bottom-right corner, not a
+/// closed loop back to its own start.
+///
+/// `None` if `local_points` has fewer than 4 entries or `(len - 1) % 3 !=
+/// 0` (not a valid `[start, then whole cubic triples]` shape) or the
+/// finished path is otherwise degenerate.
+fn quad_curve_path(quad: &QuadPath, local_points: &[(f32, f32)]) -> Option<tiny_skia::Path> {
+    let (&(x0, y0), rest) = local_points.split_first()?;
+    if rest.is_empty() || rest.len() % 3 != 0 {
+        return None;
+    }
+    let transform = quad_ellipse_transform(quad);
+    let mut pb = PathBuilder::new();
+    let (dx0, dy0) = map_point(transform, x0, y0);
+    pb.move_to(dx0, dy0);
+    for chunk in rest.chunks_exact(3) {
+        let (c1x, c1y) = map_point(transform, chunk[0].0, chunk[0].1);
+        let (c2x, c2y) = map_point(transform, chunk[1].0, chunk[1].1);
+        let (ex, ey) = map_point(transform, chunk[2].0, chunk[2].1);
+        pb.cubic_to(c1x, c1y, c2x, c2y, ex, ey);
+    }
     pb.finish()
 }
 
@@ -1965,6 +2059,24 @@ impl RasterBackend for TinySkiaBackend {
         }
     }
 
+    fn stroke_quad_curve(
+        &mut self,
+        quad: &QuadPath,
+        local_points: &[(f32, f32)],
+        paint: Rgba8,
+        width_px: f32,
+        style: StrokeStyle,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        let stroke = sk_stroke(width_px, style);
+        if let Some(sk_path) = quad_curve_path(quad, local_points) {
+            pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
+        }
+    }
+
     fn fill_quad_round_rect(&mut self, quad: &QuadPath, corner_radius_pct: f32, paint: Rgba8) {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
@@ -2091,6 +2203,32 @@ impl RasterBackend for TinySkiaBackend {
         // the trait declaration's own scope note (same posture as
         // `fill_quad_ellipse_image`).
         if let Some(sk_path) = quad_polygon_path(quad, local_points) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_round_rect_image(
+        &mut self,
+        quad: &QuadPath,
+        corner_radius_pct: f32,
+        image: &ImagePaint,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(paint) = image_pattern_paint(quad, image) else {
+            return;
+        };
+        // Deliberately no `image_decal_subquad` clipping here yet — see
+        // the trait declaration's own scope note (same posture as
+        // `fill_quad_ellipse_image`/`fill_quad_polygon_image`).
+        if let Some(sk_path) = quad_round_rect_path(quad, corner_radius_pct) {
             pixmap.fill_path(
                 &sk_path,
                 &paint,
@@ -4088,5 +4226,110 @@ mod tests {
                  true 20px circle centered at (20,20)"
             );
         }
+    }
+
+    /// [`fill_quad_round_rect_paints_rounded_corners_not_the_bounding_
+    /// rect`]'s own image-fill sibling, same relationship as
+    /// [`fill_quad_polygon_image_paints_only_inside_the_triangle_not_the_
+    /// full_quad`] has to `fill_quad_polygon`'s own discriminating test:
+    /// closes the "picture shape marked `prstGeom=\"roundRect\"` paints as
+    /// a full rectangle" gap `RasterBackend::fill_quad_image`'s own doc
+    /// comment used to name (this round's real fixture,
+    /// `lo_oox_preset-adjust-value.pptx`, is exactly this case) —
+    /// `RasterBackend::fill_quad_round_rect_image` must sample the
+    /// identical image content (same corner-mapped `Pattern`) but clip it
+    /// to the rounded rectangle, not the raw quad.
+    #[test]
+    fn fill_quad_round_rect_image_paints_only_inside_the_rounded_corner_not_the_full_quad() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+        };
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+            ],
+            crop: ImageCrop::NONE,
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        // adj = 0.25 (ECMA `adj/100000` fraction) on a 40x40 square ->
+        // radius = 0.25 * 40 = 10px, the identical geometry
+        // `fill_quad_round_rect_paints_rounded_corners_not_the_bounding_
+        // rect` uses for its own non-image case.
+        backend.fill_quad_round_rect_image(&quad, 0.25, &image);
+        let buf = backend.end().expect("end ok");
+        assert_eq!(
+            px(&buf, 0, 0),
+            [255, 255, 255, 255],
+            "the quad's own corner pixel is cut away by the rounded arc \
+             and must stay unpainted -- proves this is genuinely clipped, \
+             not the full rectangular quad fill_quad_image itself paints"
+        );
+        assert_eq!(
+            px(&buf, 1, 1),
+            [255, 255, 255, 255],
+            "still well outside the arc (distance ~12.7 from the 10px-\
+             radius corner's own center at (10,10), a ~2.7px margin past \
+             the boundary -- not just the single extreme (0,0) pixel)"
+        );
+        assert_eq!(
+            px(&buf, 20, 1),
+            [255, 0, 0, 255],
+            "the top edge's own midpoint, far from any corner, must be \
+             painted with the image's own color -- proves this isn't just \
+             an inscribed ellipse under a different name"
+        );
+        assert_eq!(
+            px(&buf, 20, 20),
+            [255, 0, 0, 255],
+            "the shape's center must be painted with the image's own color"
+        );
+    }
+
+    /// RN-REQ-16 for `RoundRect`'s image-fill variant, same discriminating
+    /// technique [`fill_quad_round_rect_uses_the_quads_own_basis_not_its_
+    /// aabb`] already established for the non-image case: a rotated quad's
+    /// own rounded-corner image clip must be driven by the quad's true
+    /// (slanted) basis vectors, not by its axis-aligned bounding box.
+    #[test]
+    fn fill_quad_round_rect_image_uses_the_quads_own_basis_not_its_aabb() {
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+            ],
+            crop: ImageCrop::NONE,
+        };
+        let diamond = QuadPath {
+            corners: [(4.0, 10.0), (10.0, 4.0), (16.0, 10.0), (10.0, 16.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_round_rect_image(&diamond, 0.25, &image);
+        let buf_diamond = backend.end().expect("end ok");
+
+        let aabb = QuadPath {
+            corners: [(4.0, 4.0), (16.0, 4.0), (16.0, 16.0), (4.0, 16.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_round_rect_image(&aabb, 0.25, &image);
+        let buf_aabb = backend.end().expect("end ok");
+
+        assert_ne!(
+            buf_diamond.pixels, buf_aabb.pixels,
+            "a rotated quad's own rounded-corner image clip must differ \
+             from the rounded-corner image clip painted in its own \
+             unrotated bounding box"
+        );
     }
 }
