@@ -77,6 +77,55 @@ pub enum DiagnosticClass {
 }
 
 impl DiagnosticClass {
+    /// Every class, in the registry table's own row order (= [`Ord`]
+    /// order, pinned by
+    /// `class_enum_order_matches_the_registry_table_row_order` below).
+    ///
+    /// Exists so per-class bookkeeping can be a fixed-size array indexed
+    /// by [`DiagnosticClass::index`] rather than a map: ARCH-REQ-18 bans
+    /// `HashMap`/`HashSet` on output-affecting paths, and the A16 per-class
+    /// drop counts in [`crate::report::Summary`] are exactly such a path
+    /// (they reach the wire). A 9-slot array is also allocation-free on
+    /// the hot path, which matters because the A16 ceiling logic runs on
+    /// every report assembly, not only on the hostile ones.
+    pub const ALL: [DiagnosticClass; DiagnosticClass::COUNT] = [
+        DiagnosticClass::Overflow,
+        DiagnosticClass::Collision,
+        DiagnosticClass::OffSlide,
+        DiagnosticClass::Contrast,
+        DiagnosticClass::ReadingOrder,
+        DiagnosticClass::BrokenReference,
+        DiagnosticClass::FontSubstitution,
+        DiagnosticClass::UnsupportedScript,
+        DiagnosticClass::UnsupportedFeature,
+    ];
+
+    /// The frozen v0.1 class count (spec06.tex "Diagnostic class registry
+    /// (normative; full)" -- nine rows). Additions are additive with a
+    /// schema minor bump (DX-INV-1), so this widening is a deliberate,
+    /// visible edit, never an inferred one.
+    pub const COUNT: usize = 9;
+
+    /// This class's slot in [`DiagnosticClass::ALL`]. Written as an
+    /// explicit `match` rather than a `position()` search so the mapping
+    /// is a compile-time-total function (a new enum variant fails to
+    /// compile here instead of silently landing in slot 0), and pinned
+    /// against `ALL` by `class_index_round_trips_through_all` below.
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            DiagnosticClass::Overflow => 0,
+            DiagnosticClass::Collision => 1,
+            DiagnosticClass::OffSlide => 2,
+            DiagnosticClass::Contrast => 3,
+            DiagnosticClass::ReadingOrder => 4,
+            DiagnosticClass::BrokenReference => 5,
+            DiagnosticClass::FontSubstitution => 6,
+            DiagnosticClass::UnsupportedScript => 7,
+            DiagnosticClass::UnsupportedFeature => 8,
+        }
+    }
+
     /// The wire/JSON class id. DX-A1/DX-A2/DX-A3's own pseudocode emits
     /// literal `class=overflow`/`collision`/`contrast` -- this module
     /// follows those executable spellings for the three classes where the
@@ -368,6 +417,23 @@ mod tests {
                 "{:?} must sort before {:?} (registry table order)",
                 w[0],
                 w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn class_index_round_trips_through_all() {
+        // `index()` is a hand-written match and `ALL` a hand-written
+        // array; nothing but this test stops the two from drifting apart,
+        // and a drift would silently mis-attribute A16 per-class drop
+        // counts to the wrong class name on the wire.
+        assert_eq!(DiagnosticClass::ALL.len(), DiagnosticClass::COUNT);
+        for (slot, class) in DiagnosticClass::ALL.into_iter().enumerate() {
+            assert_eq!(
+                class.index(),
+                slot,
+                "{class:?} claims slot {} but sits at {slot} in ALL",
+                class.index()
             );
         }
     }
