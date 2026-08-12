@@ -376,10 +376,10 @@ pub struct ImagePaint {
 /// rectangle extends past the source image's own edge on that side);
 /// [`RasterBackend::fill_quad_image`] gives that out-of-bounds overhang
 /// *decal* semantics — the overhang region is left unpainted, matching
-/// PowerPoint ([`image_decal_subquad`]) — while the ellipse variant
-/// still fills it via `image_pattern_paint`'s own `SpreadMode::Pad`
-/// nearest-edge clamp (see [`RasterBackend::fill_quad_ellipse_image`]'s
-/// own scope note).
+/// PowerPoint ([`image_decal_subquad`]) — while the ellipse and polygon
+/// variants still fill it via `image_pattern_paint`'s own `SpreadMode::Pad`
+/// nearest-edge clamp (see [`RasterBackend::fill_quad_ellipse_image`]'s/
+/// [`RasterBackend::fill_quad_polygon_image`]'s own scope notes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ImageCrop {
     /// Left inset, Pct1000 of the source image's own width.
@@ -806,13 +806,21 @@ pub trait RasterBackend {
     /// in-bounds sub-parallelogram is filled, the overhang past the
     /// source's own edges stays unpainted ([`image_decal_subquad`] —
     /// PowerPoint's own observed behavior, whatever sits behind the
-    /// picture shows through). Never clipped to an ellipse-kind shape,
-    /// regardless of `PathKind` — a picture shape marked
-    /// `prstGeom="ellipse"` should route to
-    /// [`Self::fill_quad_ellipse_image`] instead (`crate::render`'s own
-    /// paint dispatch does this by `PathKind`, mirroring how it already
-    /// picks between [`Self::fill_quad_gradient`]/
-    /// [`Self::fill_quad_ellipse_gradient`]).
+    /// picture shows through). Never clipped to an ellipse-kind or
+    /// straight-edge-polygon-kind shape, regardless of `PathKind` — a
+    /// picture shape marked `prstGeom="ellipse"` should route to
+    /// [`Self::fill_quad_ellipse_image`] instead, and one marked with a
+    /// straight-edge preset (`"triangle"`, `"diamond"`, `"rightArrow"`, …)
+    /// should route to [`Self::fill_quad_polygon_image`] instead
+    /// (`crate::render`'s own paint dispatch does this by `PathKind`,
+    /// mirroring how it already picks between [`Self::fill_quad_gradient`]/
+    /// [`Self::fill_quad_ellipse_gradient`]/[`Self::
+    /// fill_quad_polygon_gradient`]). Still used unconditionally for
+    /// `PathKind::Rect` (correctly — a rectangle has no narrower outline to
+    /// clip to) and, for now, `PathKind::RoundRect` too — that preset's
+    /// curved corners have no image-clip variant yet ([`Self::
+    /// fill_quad_polygon_image`]'s own doc comment has the disclosed scope
+    /// note), the one remaining full-rectangle gap.
     fn fill_quad_image(&mut self, quad: &QuadPath, image: &ImagePaint);
     /// [`Self::fill_quad_image`]'s inscribed-ellipse sibling — same image
     /// sampling (the identical affine corner map), but clipped to the
@@ -830,6 +838,42 @@ pub trait RasterBackend {
     /// narrower scope, same posture as the crop feature itself before
     /// decal landed).
     fn fill_quad_ellipse_image(&mut self, quad: &QuadPath, image: &ImagePaint);
+    /// [`Self::fill_quad_polygon`]'s image-fill sibling — same image
+    /// sampling as [`Self::fill_quad_image`] (the identical affine corner
+    /// map), but clipped to the straight-edge polygon inscribed in
+    /// `quad`'s own true parallelogram ([`Self::fill_quad_polygon`]'s own
+    /// clip path via [`quad_polygon_path`]), the fill-category counterpart
+    /// of [`Self::fill_quad_polygon_gradient`]. Closes, for every
+    /// straight-edge preset, the same "picture shape paints as a full
+    /// rectangle" gap [`Self::fill_quad_ellipse_image`] already closed for
+    /// `PathKind::Ellipse` — reachable for `crate::scene::PathKind::
+    /// {Diamond,RightTriangle,Triangle,FlowChartInputOutput,
+    /// FlowChartManualOperation,FlowChartPreparation,FlowChartManualInput,
+    /// Dodecagon,FlowChartOffpageConnector,FlowChartPunchedCard,
+    /// FlowChartMerge,FlowChartCollate,RightArrow,LeftArrow}` — every kind
+    /// [`crate::scene::PathKind::polygon_points`]/[`crate::scene::PathKind::
+    /// arrow_points`] already resolves real local-frame vertices for, both
+    /// sharing the identical centered `[-1,1]^2` frame [`Self::
+    /// fill_quad_polygon`]'s own doc comment establishes. `local_points`
+    /// with fewer than 3 vertices paints nothing, same posture as
+    /// [`Self::fill_quad_polygon`].
+    ///
+    /// **Scope note**: like [`Self::fill_quad_ellipse_image`], the
+    /// negative-crop *decal* clipping [`Self::fill_quad_image`] performs is
+    /// deliberately not applied here yet — an out-of-bounds `a:srcRect`
+    /// window still paints the full inscribed polygon, its overhang filled
+    /// by the pattern's own `SpreadMode::Pad` edge clamp. **Not** reachable
+    /// for `crate::scene::PathKind::RoundRect`: that preset's curved
+    /// corners need their own clip-path builder
+    /// ([`quad_round_rect_path`], not [`quad_polygon_path`]) — a picture
+    /// on a `roundRect` shape still routes through the plain [`Self::
+    /// fill_quad_image`], a disclosed follow-up, not an oversight.
+    fn fill_quad_polygon_image(
+        &mut self,
+        quad: &QuadPath,
+        local_points: &[(f32, f32)],
+        image: &ImagePaint,
+    );
     /// Fill an arbitrary triangle given in already-resolved device-pixel
     /// space (nonzero winding, same rule every other `fill_*` method
     /// here uses) — the new primitive this connector-arrowhead slice
@@ -2021,6 +2065,32 @@ impl RasterBackend for TinySkiaBackend {
         // Deliberately no `image_decal_subquad` clipping here yet — see
         // the trait declaration's own scope note on the ellipse variant.
         if let Some(sk_path) = quad_ellipse_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_polygon_image(
+        &mut self,
+        quad: &QuadPath,
+        local_points: &[(f32, f32)],
+        image: &ImagePaint,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(paint) = image_pattern_paint(quad, image) else {
+            return;
+        };
+        // Deliberately no `image_decal_subquad` clipping here yet — see
+        // the trait declaration's own scope note (same posture as
+        // `fill_quad_ellipse_image`).
+        if let Some(sk_path) = quad_polygon_path(quad, local_points) {
             pixmap.fill_path(
                 &sk_path,
                 &paint,
@@ -3723,6 +3793,122 @@ mod tests {
             "the corner, outside the diamond but inside the quad, must \
              keep showing the first fill's red — the polygon fill must not \
              touch pixels outside its own true outline"
+        );
+    }
+
+    /// [`fill_quad_ellipse_image_paints_only_inside_the_inscribed_ellipse`]'s
+    /// own straight-edge-polygon sibling: closes the "picture shape marked
+    /// with a straight-edge preset paints as a full rectangle" gap
+    /// [`RasterBackend::fill_quad_image`]'s own doc comment names for
+    /// `PathKind::Triangle` (this round's real fixture, `lo_sd_tdf134174.
+    /// pptx`, is exactly this case) and every other straight-edge preset
+    /// sharing the same primitive — `RasterBackend::fill_quad_polygon_image`
+    /// must sample the identical image content (same corner-mapped
+    /// `Pattern`) but clip it to the polygon, not the raw quad.
+    #[test]
+    fn fill_quad_polygon_image_paints_only_inside_the_triangle_not_the_full_quad() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+        };
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+            ],
+            crop: ImageCrop::NONE,
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_polygon_image(&quad, &TRIANGLE_POINTS, &image);
+        let buf = backend.end().expect("end ok");
+
+        assert_eq!(
+            px(&buf, 20, 35),
+            [255, 0, 0, 255],
+            "near the base's own center (well inside the apex-centered \
+             triangle) must be painted with the image's own color"
+        );
+        assert_eq!(
+            px(&buf, 1, 1),
+            [255, 255, 255, 255],
+            "the quad's top-left corner is outside the apex-centered \
+             triangle (only the apex touches the top edge) and must stay \
+             unpainted -- proves this is genuinely clipped, not the full \
+             rectangular quad fill_quad_image itself paints"
+        );
+        assert_eq!(
+            px(&buf, 38, 1),
+            [255, 255, 255, 255],
+            "the quad's top-right corner is likewise outside the triangle \
+             and must stay unpainted"
+        );
+    }
+
+    /// [`fill_quad_image_maps_correctly_onto_a_rotated_quad_not_just_its_
+    /// aabb`]'s own polygon-clipped sibling (RN-REQ-16 extended to
+    /// `fill_quad_polygon_image`): proves the clip uses `quad`'s true
+    /// rotated parallelogram, not the polygon mapped onto `quad`'s own
+    /// unrotated AABB, *and* that within that rotated quad the clip is
+    /// still the genuine polygon, not the whole rotated quad. Uses a
+    /// diamond-shaped quad (a square rotated 45 degrees, the identical
+    /// quad `fill_quad_polygon_uses_the_quads_own_basis_not_its_aabb`
+    /// already uses for the non-image case) with `RIGHT_TRIANGLE_POINTS`
+    /// (local top-left/bottom-left/bottom-right -- deliberately omitting
+    /// the quad's own top-right-mapped local corner) inscribed in it, so
+    /// the resulting device-space triangle is the diamond's lower/right
+    /// half, spanning only device-y `10..=16`, excluding the diamond's own
+    /// top spike near device-y `4`.
+    #[test]
+    fn fill_quad_polygon_image_uses_the_quads_own_basis_not_its_aabb() {
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+                255, 0, 0, 255, //
+            ],
+            crop: ImageCrop::NONE,
+        };
+        // Same rotated diamond quad as
+        // `fill_quad_polygon_uses_the_quads_own_basis_not_its_aabb`: local
+        // (-1,-1)/(1,-1)/(1,1)/(-1,1) -> device (4,10)/(10,4)/(16,10)/
+        // (10,16).
+        let rotated = QuadPath {
+            corners: [(4.0, 10.0), (10.0, 4.0), (16.0, 10.0), (10.0, 16.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_polygon_image(&rotated, &RIGHT_TRIANGLE_POINTS, &image);
+        let buf = backend.end().expect("end ok");
+
+        assert_eq!(
+            px(&buf, 4, 4),
+            [255, 255, 255, 255],
+            "the rotated quad's own AABB corner, outside the diamond \
+             entirely, must stay unpainted"
+        );
+        assert_eq!(
+            px(&buf, 10, 5),
+            [255, 255, 255, 255],
+            "device-(10,5) sits inside the diamond quad itself (which \
+             spans device-y 4..=16) but outside the inscribed triangle \
+             (which spans only device-y 10..=16, excluding the diamond's \
+             own top spike) -- must stay unpainted, proving this is \
+             clipped to the true rotated *polygon*, not merely the true \
+             rotated quad"
+        );
+        assert_eq!(
+            px(&buf, 10, 12),
+            [255, 0, 0, 255],
+            "the triangle's own centroid, genuinely inside both the \
+             rotated quad and the inscribed triangle, must be painted \
+             with the image's own color"
         );
     }
 

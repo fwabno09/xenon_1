@@ -764,10 +764,13 @@ fn paint_scene(
         // an accident of what today's only caller happens to ever
         // supply. Decoded once, painted per-`PathKind` arm below (not
         // eagerly here) so `PathKind::Ellipse` can route to
-        // [`RasterBackend::fill_quad_ellipse_image`] instead of the
-        // always-rectangular [`RasterBackend::fill_quad_image`] every
-        // other kind still uses (`fill_quad_image`'s own doc comment
-        // names this as the one PathKind that gets a real clip).
+        // [`RasterBackend::fill_quad_ellipse_image`], and every
+        // straight-edge polygon/arrow kind can route to
+        // [`RasterBackend::fill_quad_polygon_image`], instead of the
+        // always-rectangular [`RasterBackend::fill_quad_image`] that only
+        // `PathKind::Rect`/`PathKind::RoundRect` still use unconditionally
+        // (`fill_quad_image`'s own doc comment names `RoundRect` as the
+        // one remaining full-rectangle gap).
         let image = images
             .iter()
             .find(|(id, _, _)| *id == src.id)
@@ -893,10 +896,14 @@ fn paint_scene(
                 // degrades to painting nothing rather than panicking.
                 let points = kind.polygon_points().unwrap_or(&[]);
                 if let Some(image) = &image {
-                    // Full rectangular quad, not clipped to the polygon —
-                    // `fill_quad_image`'s own doc comment names this scope
-                    // limit; only `Ellipse` gets a real clip so far.
-                    backend.fill_quad_image(&quad, image);
+                    // The straight-edge polygon inscribed in `quad`, not
+                    // the full rectangular quad — closes the "picture fill
+                    // still uses the always-rectangular `fill_quad_image`"
+                    // gap for this whole `PathKind` group
+                    // ([`RasterBackend::fill_quad_polygon_image`]'s own
+                    // doc comment), the fill-category counterpart of the
+                    // `fill_quad_polygon_gradient` call just below.
+                    backend.fill_quad_polygon_image(&quad, points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, points, gradient);
                 } else if let Some(fill) = fill {
@@ -927,10 +934,17 @@ fn paint_scene(
                 let radius_pct = *radius_pct1000 as f32 / 100_000.0;
                 if let Some(image) = &image {
                     // Full rectangular quad, not clipped to the rounded
-                    // corners — same documented scope limit as the
-                    // polygon-kind arm above and `fill_quad_image`'s own
-                    // doc comment; only `Ellipse` gets a real image clip
-                    // so far.
+                    // corners -- unlike the straight-edge polygon/arrow
+                    // kinds (now routed through `fill_quad_polygon_image`
+                    // just above/below), this preset's curved corners have
+                    // no image-clip variant yet: a disclosed follow-up,
+                    // not an oversight -- `quad_round_rect_path` is a
+                    // genuinely different clip-path builder than
+                    // `quad_polygon_path`, not a free reuse the way the
+                    // arrow arm's `points` were
+                    // ([`RasterBackend::fill_quad_polygon_image`]'s own
+                    // doc comment names this as the one remaining
+                    // full-rectangle gap).
                     backend.fill_quad_image(&quad, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_round_rect_gradient(&quad, radius_pct, gradient);
@@ -959,11 +973,15 @@ fn paint_scene(
                 let (w, h) = src.local_ext;
                 let points = kind.arrow_points(w, h).unwrap_or([(0.0, 0.0); 7]);
                 if let Some(image) = &image {
-                    // Full rectangular quad, not clipped to the arrow
-                    // outline — same disclosed scope limit as the
-                    // polygon arm above (`fill_quad_image`'s own doc
-                    // comment).
-                    backend.fill_quad_image(&quad, image);
+                    // The arrow outline inscribed in `quad`, not the full
+                    // rectangular quad — the exact same
+                    // `fill_quad_polygon_image` primitive the polygon-kind
+                    // arm above now uses; `points` here just comes from
+                    // the real per-shape `arrow_points` formula instead of
+                    // a fixed vertex list, but both already share the
+                    // identical centered `[-1,1]^2` local frame
+                    // `fill_quad_polygon_image` expects.
+                    backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, &points, gradient);
                 } else if let Some(fill) = fill {
