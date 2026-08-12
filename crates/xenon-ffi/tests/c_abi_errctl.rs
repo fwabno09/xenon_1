@@ -11,15 +11,25 @@
 //! different set of fixtures and helpers (failure-producing inputs and
 //! record parsing, rather than success-path buffer round-trips).
 //!
-//! **The one thing to know before reading the isolation tests.** Cargo
+//! **Why the registry-touching tests serialize on [`REGISTRY`].** Cargo
 //! runs the `#[test]` functions of ONE test binary on several threads by
-//! default, and the slot registry is process-wide within that binary. The
-//! per-handle assertions below are therefore written to be independent of
-//! what any concurrent test is doing: they never assert on a *slot index*,
-//! never assert that the registry is empty, and compare `open_handles`
-//! only as a delta they themselves caused. The handle-less
-//! (`h_or_0 == 0`) channel needs no such care — it is thread-local, and a
-//! test function owns its thread.
+//! default, and the slot registry is process-wide within that binary — so
+//! two tests opening handles concurrently see each other's slots. That is
+//! not a theoretical hazard: it was found by sabotage. With these tests
+//! running in parallel, `a_closed_handles_record_does_not_leak_into_the_
+//! next_document` passed even with the clear in `registry::release`
+//! deleted (the reopen landed on a *different* free slot, so no reuse
+//! happened and nothing could leak), and
+//! `get_library_info_open_handles_tracks_live_handles` failed spuriously
+//! with `with_two=3, after=2` because another test held a handle across
+//! the measurement. A test that cannot observe the bug it names is not a
+//! test, so every function below that opens a handle or reads
+//! `open_handles` takes the lock first, which makes slot reuse and the
+//! live-handle count both deterministic and lets them assert exact
+//! numbers rather than hopeful inequalities.
+//!
+//! The handle-less (`h_or_0 == 0`) channel needs no such care — it is
+//! thread-local, and a test function owns its thread.
 //!
 //! **What these tests do NOT prove.** They run in-process, so they
 //! exercise the symbols' bodies and the calling convention rustc
@@ -33,6 +43,7 @@
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 use xenon_ffi::abi::{xn_close, xn_model_view, xn_open, XnBlob, XnBuf};
 use xenon_ffi::buf::xn_free_buf;
@@ -49,6 +60,20 @@ const XN_E_INVALID_ARG: i32 = 1;
 const XN_E_NOT_OPC: i32 = 2;
 const XN_E_QUERY: i32 = 11;
 const XN_E_INVALID_HANDLE: i32 = 14;
+
+/// Serializes every test in this binary that opens a handle or reads
+/// `open_handles` — see the module doc for the two concrete failures that
+/// forced it.
+static REGISTRY: Mutex<()> = Mutex::new(());
+
+/// Take [`REGISTRY`], tolerating poisoning. A test that fails an assertion
+/// while holding the lock would otherwise poison it and turn one real
+/// failure into a cascade of unrelated ones, hiding the first.
+fn registry_lock() -> MutexGuard<'static, ()> {
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn corpus_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -214,6 +239,7 @@ fn take_last_error_moves_the_record_out_so_a_second_call_reports_nothing() {
 /// records are told apart by content rather than by mere presence.
 #[test]
 fn two_handles_do_not_clobber_each_others_last_error() {
+    let _guard = registry_lock();
     let (_a_bytes, a) = open_fixture("three-slides.pptx");
     let (_b_bytes, b) = open_fixture("minimal.pptx");
 
@@ -255,6 +281,7 @@ fn two_handles_do_not_clobber_each_others_last_error() {
 /// handle and gets the key wrong.
 #[test]
 fn draining_one_handle_leaves_the_other_handles_record_in_place() {
+    let _guard = registry_lock();
     let (_a_bytes, a) = open_fixture("minimal.pptx");
     let (_b_bytes, b) = open_fixture("minimal.pptx");
 
@@ -281,12 +308,19 @@ fn draining_one_handle_leaves_the_other_handles_record_in_place() {
 /// slots, so without the clear in `registry::release` a document could
 /// open, drain, and read the *previous* document's `stage` and `message`.
 ///
-/// The test cannot pin which slot gets reused (other tests in this binary
-/// run concurrently), so it proves the property the way a caller would
-/// experience it: a freshly opened handle always starts with an empty
-/// channel, even right after a handle that died holding a record.
+/// **Holding [`REGISTRY`] is what makes this test able to fail.** The slot
+/// allocator hands out the lowest FREE slot, so the reopen only lands on
+/// the slot just freed if no other test is holding slots below it. Without
+/// the lock this test passed even with the clear in `registry::release`
+/// deleted — the reopen went to a different slot and nothing was reused,
+/// so there was nothing to leak. With the lock the reuse is forced, and
+/// the assertion below is the one that actually observes the clear. The
+/// same-slot reuse is asserted directly (the slot index is the handle's
+/// high 32 bits) rather than assumed.
 #[test]
 fn a_closed_handles_record_does_not_leak_into_the_next_document() {
+    let _guard = registry_lock();
+
     let (_bytes, first) = open_fixture("minimal.pptx");
     assert_eq!(
         failing_query(first, "leak_probe_from_first_document"),
@@ -296,6 +330,19 @@ fn a_closed_handles_record_does_not_leak_into_the_next_document() {
     assert_eq!(xn_close(first), XN_OK);
 
     let (_bytes2, second) = open_fixture("minimal.pptx");
+    assert_eq!(
+        second >> 32,
+        first >> 32,
+        "this test is only meaningful if the new handle reuses the closed \
+         handle's slot; it did not, so the leak it guards against was never \
+         given a chance to happen"
+    );
+    assert_ne!(
+        second, first,
+        "the generation bump must make the reused slot's new handle a \
+         different value from the retired one"
+    );
+
     let (rc, record) = take_error(second);
     assert_eq!(rc, XN_OK);
     assert_eq!(
@@ -315,6 +362,7 @@ fn a_closed_handles_record_does_not_leak_into_the_next_document() {
 /// dead end for a caller.
 #[test]
 fn take_last_error_on_a_stale_handle_is_invalid_handle_and_the_reason_is_in_the_thread_channel() {
+    let _guard = registry_lock();
     let (_bytes, handle) = open_fixture("minimal.pptx");
     assert_eq!(xn_close(handle), XN_OK);
 
@@ -455,29 +503,43 @@ fn get_library_info_returns_the_c13_handshake_payload() {
 }
 
 /// `open_handles` is the one mutable field in the payload
-/// (`specs/spec07.tex:138`), so it must actually move. Asserted as a
-/// self-caused DELTA rather than an absolute count, because other tests in
-/// this binary hold handles concurrently.
+/// (`specs/spec07.tex:138`), so it must actually move.
+///
+/// Asserted as EXACT counts, which is only possible because [`REGISTRY`]
+/// is held: an earlier draft compared self-caused deltas instead and still
+/// failed spuriously (`with_two=3, after=2`) when a concurrent test opened
+/// a handle between two measurements. Exact counts also catch a bug the
+/// delta form could not — a count that is merely monotonic in the right
+/// direction but off by a constant.
 #[test]
 fn get_library_info_open_handles_tracks_live_handles() {
-    let before = read_open_handles();
+    let _guard = registry_lock();
 
-    let (_b1, h1) = open_fixture("minimal.pptx");
-    let (_b2, h2) = open_fixture("minimal.pptx");
-    let with_two = read_open_handles();
-    assert!(
-        with_two >= before + 2,
-        "opening two handles must raise open_handles by at least 2 \
-         (before={before}, with_two={with_two})"
+    let before = read_open_handles();
+    assert_eq!(
+        before, 0,
+        "with the registry lock held and every other test closing what it \
+         opens, no handle should be live here; a non-zero count means some \
+         test in this binary leaks handles"
     );
 
+    let (_b1, h1) = open_fixture("minimal.pptx");
+    assert_eq!(read_open_handles(), 1, "one open handle must read as 1");
+    let (_b2, h2) = open_fixture("minimal.pptx");
+    assert_eq!(read_open_handles(), 2, "two open handles must read as 2");
+
     assert_eq!(xn_close(h1), XN_OK);
+    assert_eq!(
+        read_open_handles(),
+        1,
+        "closing one must drop the count to 1"
+    );
     assert_eq!(xn_close(h2), XN_OK);
-    let after = read_open_handles();
-    assert!(
-        after <= with_two - 2,
-        "closing both handles must lower open_handles by at least 2 \
-         (with_two={with_two}, after={after})"
+    assert_eq!(
+        read_open_handles(),
+        0,
+        "closing both must return the count to 0 — this is the leak \
+         observable SPEC-07 names, so it has to come back down"
     );
 }
 
