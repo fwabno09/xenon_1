@@ -2766,8 +2766,11 @@ pub fn resolve_bg_full(
 /// of `p:cSld`, not nested under it the way `p:bg` is. Gates whether that
 /// part's own slideMaster contributes its own non-placeholder background
 /// shapes to the composited scene (`crate::render::
-/// resolve_master_background_shapes`'s own doc comment has the
-/// compositing this flag gates) -- the "shape inheritance" half of the
+/// resolve_inherited_background_shapes`'s own doc comment has the
+/// compositing this flag gates; note the slide's own attribute gates the
+/// slideLayout tier too, while a layout's own attribute gates only the
+/// master's shapes, never the layout's own) -- the "shape inheritance"
+/// half of the
 /// distinction [`resolve_slide_background`]'s own doc comment already
 /// draws against the unconditional `p:bg` *color* chain below.
 ///
@@ -4514,8 +4517,9 @@ mod tests {
         assert_eq!(map.resolve("tx1"), Some("lt1"));
     }
 
-    // -- show_master_sp (RD-BG-1's own gate on master background-shape
-    // compositing, `crate::render::resolve_master_background_shapes`) --
+    // -- show_master_sp (RD-BG-1's own gate on master/layout background-
+    // shape compositing, `crate::render::
+    // resolve_inherited_background_shapes`) --
 
     #[test]
     fn show_master_sp_defaults_true_when_the_attribute_is_absent() {
