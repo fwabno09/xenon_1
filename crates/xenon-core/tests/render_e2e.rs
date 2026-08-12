@@ -3351,6 +3351,124 @@ fn real_world_cxnsp_resolves_geometry_and_stroke_through_the_actual_cli_entry_po
 }
 
 // ---------------------------------------------------------------------
+// a:scene3d camera-rotation-as-2-D-rotation substitution, real-world
+// proof: neither shape on this fixture carries its own a:xfrm@rot --
+// before this fix both rendered completely axis-aligned (the rotation
+// silently dropped), root-caused by reading the raw slide XML directly
+// (Test_Examples/pptx/lo_oox_camera-rotation-revolution-nonwps.pptx's
+// own ppt/slides/slide1.xml, hand-verified) rather than assumed.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_oox_camera-rotation-revolution-nonwps.pptx`
+/// slide1: two `p:sp` shapes, neither with its own `a:xfrm@rot`, each
+/// instead authoring `a:scene3d/a:camera[prst=orthographicFront][lat=0]
+/// [lon=0]` with a nonzero `a:rot@rev` -- "TextBox 3" (`cNvPr id=4`,
+/// `rev="5400000"`, 90 deg) and "Rectangle 4" (`cNvPr id=5`,
+/// `rev="18300000"`, 305 deg). Real PowerPoint (COM-automation PNG
+/// export, this fix's own verification method) renders both visibly
+/// rotated -- the textbox's own text reading bottom-to-top, the
+/// rectangle tilted -- never axis-aligned. Confirms the derived rotation
+/// reaches all the way through `resolve_slide_scene_with_theme`'s own
+/// [`xenon_layout::scene::ResolvedShape::rot_60kdeg`] (not just the
+/// `xenon-model` unit-test level [`scene3d_orthographic_front_qualifying_pattern_supplies_rotation_when_xfrm_has_none`]
+/// already pins in `xenon-model/tests/lift_p0.rs`) and that the actual
+/// CLI-reachable PNG paints real, non-blank ink for both shapes. Also
+/// checks Rectangle 4's own four `device_corners()` directly (its own
+/// 305-degree `rev` is not a multiple of 90, so a correctly-rotated
+/// rectangle must show 4 geometrically distinct corners, not an
+/// axis-aligned box) -- TextBox 3 is exempt from that particular check
+/// (a rectangle rotated by exactly +/-90 degrees is still
+/// axis-aligned as a bounding box; its own exact `rot_60kdeg` equality
+/// assertion below is the real pin for that shape).
+#[test]
+fn real_world_scene3d_camera_revolution_substitutes_for_xfrm_rot_on_both_fixture_shapes() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_camera-rotation-revolution-nonwps.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1, "one slide in this fixture");
+    let slide1 = &names[0];
+
+    let textbox_id = ObjectId::derive_shape(slide1, 4);
+    let rect_id = ObjectId::derive_shape(slide1, 5);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let textbox = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == textbox_id)
+        .expect("TextBox 3 must resolve");
+    let rect = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == rect_id)
+        .expect("Rectangle 4 must resolve");
+
+    // rev=5400000 (90 deg) -> -90 deg (counterclockwise) at the model
+    // level (`xenon_model::tree::Xfrm::rot_60kdeg`, "as authored", any
+    // i32 -- see that field's own doc comment); `ResolvedShape::
+    // rot_60kdeg` is that same value AFTER
+    // `xenon_layout::affine::normalize_rot_60k`'s own mod-21_600_000
+    // fold (`resolve_leaf_xfrm`'s own call), so -5_400_000 normalizes to
+    // 16_200_000 here, and -18_300_000 (rev=18300000, 305 deg, times
+    // -1) normalizes to 3_300_000 -- the same `-rev` rule (empirically
+    // measured, see `xenon_model::lift`'s own `scene3d_camera_rot_60kdeg`
+    // doc comment) pinned at the unit level in `xenon-model/tests/
+    // lift_p0.rs`, reconfirmed here through the real file and through
+    // this crate's own normalization step.
+    assert_eq!(
+        textbox.rot_60kdeg, 16_200_000,
+        "TextBox 3: rev=5400000 must resolve to -90 deg (== 16_200_000 \
+         normalized), not the naive +90 (== 5_400_000)"
+    );
+    assert_eq!(
+        rect.rot_60kdeg, 3_300_000,
+        "Rectangle 4: rev=18300000 must resolve to -305 deg normalized \
+         (== 3_300_000), the same -rev rule"
+    );
+
+    // Rectangle 4's own four transformed corners must NOT form an
+    // axis-aligned rectangle -- the exact defect this fix closes (before
+    // it, this shape rendered perfectly axis-aligned, its rotation
+    // silently dropped). TextBox 3 is deliberately excluded from this
+    // particular check: at exactly -90 degrees a rectangle's bounding
+    // corners are still axis-aligned (only its own long/short axes swap,
+    // not a genuinely tilted quad) even though the shape is very much
+    // rotated -- its own exact `rot_60kdeg` equality assertion above is
+    // already the strong, unambiguous pin for that shape; a geometric
+    // "not axis-aligned" check would be actively wrong for a 90-degree
+    // multiple, not just a redundant belt-and-suspenders one.
+    let corners = rect.device_corners();
+    let xs_distinct = corners
+        .iter()
+        .map(|c| c.0)
+        .collect::<std::collections::BTreeSet<_>>();
+    let ys_distinct = corners
+        .iter()
+        .map(|c| c.1)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        xs_distinct.len() > 2 && ys_distinct.len() > 2,
+        "Rectangle 4: four real corners at four distinct x's and y's -- an \
+         axis-aligned rectangle would only ever show 2 distinct x's and 2 \
+         distinct y's across its 4 corners"
+    );
+
+    // Real, non-blank PNG bytes through the actual CLI entry point.
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(w > 0 && h > 0, "a real decoded canvas, got {w}x{h}");
+    assert!(
+        !all_pixels_white(&pixels),
+        "the rotated textbox plus the rotated, filled rectangle should paint something"
+    );
+}
+
+// ---------------------------------------------------------------------
 // p:graphicFrame real-world proof, a second/independent fixture from the
 // python-pptx_test_slides.pptx nine-shape test above: this one's whole
 // spTree is a single p:graphicFrame, so it isolates the new capability

@@ -4,6 +4,137 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-tenth run** (`fidelity2/scene3d-rotation` branch, isolated
+  worktree off `30478ab`): fixed a silently-dropped-rotation bug on
+  `Test_Examples/pptx/lo_oox_camera-rotation-revolution-nonwps.pptx`
+  slide1 -- root-caused by reading the raw slide XML directly (a plain
+  zip, `ppt/slides/slide1.xml`) before touching any code: real
+  PowerPoint (COM-automation PNG export,960x540pt slide -> 1280x720px at
+  96dpi) renders this slide with a textbox ("TextBox 3", `cNvPr id=4`)
+  rotated 90 degrees so its text reads bottom-to-top, and a blue
+  rectangle ("Rectangle 4", `cNvPr id=5`) tilted at a shallow angle --
+  Xenon rendered both perfectly axis-aligned, rotation dropped entirely.
+  Neither shape authors `a:xfrm@rot` at all; both instead author
+  `<a:scene3d><a:camera prst="orthographicFront"><a:rot lat="0" lon="0"
+  rev="N"/></a:camera>...</a:scene3d>` as a `p:spPr`-level sibling of
+  their own (rotationless) `a:xfrm` -- `rev="5400000"` (90 deg) on the
+  textbox, `rev="18300000"` (305 deg) on the rectangle. This is a real,
+  narrow ECMA-376 mechanism this engine had never read for rotation at
+  all (only ever consulted, elsewhere, for theme `a:effectStyleLst`
+  bevel entries it walks past): an `orthographicFront` camera with no
+  actual 3-D tilt (`lat=lon=0`) plus a nonzero `rev` (revolution about
+  the camera's own viewing axis) is mathematically -- and, confirmed by
+  real PowerPoint's own rendering of this exact fixture -- equivalent to
+  a plain 2-D `a:xfrm@rot` rotation.
+  **Fix**: `crates/xenon-model/src/lift.rs`'s new `scene3d_camera_rot_60kdeg`
+  (a read-only peek at `p:spPr`'s own `a:scene3d` child, never claimed out
+  of `SpPr::unknown` -- `a:scene3d` still round-trips byte-verbatim
+  regardless of what this function finds in it) recognizes exactly the
+  `prst="orthographicFront"` + `lat="0"` + `lon="0"` + nonzero `rev`
+  pattern and nothing else; `build_sppr` (now taking a new
+  `allow_scene3d_rotation: bool`, `true` for its three `p:sp`/`p:pic`/
+  `p:cxnSp` callers, `false` for its one `p:grpSpPr` group caller --
+  groups were never verified against this substitution and a silently-
+  rotated group risked newly tripping `EditError::
+  UngroupUnsupportedGroupTransform` for an ungroup call that never
+  touched rotation) applies the derived value directly onto the same
+  `Xfrm::rot_60kdeg` field `a:xfrm@rot` itself already populates, feeding
+  the exact same downstream `xenon_layout`/`xenon_raster` rotation
+  pipeline -- no parallel mechanism. **Precedence** (both mechanisms
+  present, not seen on any real file yet): an already-nonzero
+  `a:xfrm@rot` always wins outright; the scene3d peek only ever fills in
+  when `a:xfrm`'s own rotation is the ECMA default zero. **Sign/direction,
+  empirically measured** (ECMA does not state it, and this repo's own
+  specs don't cover the mechanism at all): `a:camera/a:rot@rev` is the
+  OPPOSITE sense from `a:xfrm@rot`'s clockwise-positive convention --
+  confirmed independently on both fixture shapes (textbox: `rev=5400000`
+  measured, via the real PNG export, as a 90-degree COUNTERCLOCKWISE
+  turn; rectangle: `rev=18300000` measured via precise corner-pixel
+  extraction, consistent to within 0.5 deg across all four corners, as a
+  +54.9-degree CLOCKWISE tilt, matching `-305 mod 360 = 55` within noise)
+  -- so the rule this fix implements is **effective rotation = -rev**
+  (`i32::wrapping_neg`, same "any i32 accepted, no bound enforced"
+  tolerance `a:xfrm@rot` itself already gets). Explicitly, deliberately
+  NOT handled, per REL-REQ-5 ("no rotation from this source" rather than
+  a guess): any other camera preset, nonzero `lat`/`lon` (a genuine 3-D
+  tilt this engine does not implement), `rev="0"`, or a malformed/
+  missing `rev` -- all fall through to the pre-existing "no rotation"
+  behavior, completely unchanged.
+  **Verification**: real PowerPoint COM automation (`New-Object
+  -ComObject PowerPoint.Application`, read-only open, slide 1 exported at
+  the slide's own `PageSetup.SlideWidth/Height` in points times 96/72 =
+  1280x720px, `$app.Quit()` confirmed with no leftover `POWERPNT.exe`)
+  against this repo's own built `xenon.exe render`, before vs. after this
+  fix, whole-canvas: percent of pixels differing by more than a 24
+  sum-of-abs-channel-diff threshold **10.51% -> 8.20%**, mean per-pixel
+  abs channel diff **16.34 -> 4.03**, non-white "ink" mask IoU **0.564 ->
+  0.972**. The residual 8.2%/IoU gap is the same disclosed, unrelated
+  class of difference this file's other entries already carry (Carlito
+  vs. the deck's own Calibri font substitution, general AA/stroke-color
+  minutiae) -- not a rotation-direction or rotation-angle defect; the
+  fixed render was eyeballed side by side with the real export and the
+  two rotated shapes visually match (same tilt direction, same
+  approximate angle, same reading direction on the textbox).
+  **Unrelated prerequisite fix, same branch**: `cargo build --workspace`
+  was red at this branch's very first iteration, before any of the above
+  -- a genuine pre-existing cross-crate merge inconsistency (unrelated to
+  scene3d): `xenon-core/src/render.rs` already called
+  `xenon_raster::render`'s richest PNG/JPEG entry-point pair by the
+  `..._background_image_line_ends_and_shadows` name (passing a real
+  `line_ends` argument in the exact slot `paint_scene` expects), but
+  `xenon-raster/src/render.rs`'s own two functions were still named
+  `..._background_image_and_shadows` and hardcoded `line_ends` to `&[]`
+  -- silently dropping connector arrowheads for any caller reaching the
+  shadow-aware pair, and failing the build outright once a caller
+  (`xenon-core`) expected the already-renamed target. Renamed both
+  functions to the name `xenon-core` already expected and threaded a
+  real `line_ends` parameter through to `paint_scene` instead of
+  inventing a third naming scheme; one internal test call site updated
+  to match (`crates/xenon-raster/src/render.rs`). A second, same-shape
+  drift surfaced only once `cargo test --workspace` compiled this
+  crate's own test target (`cargo build --workspace` does not, so it was
+  invisible until the fuller gate ran): the older, shadow-less
+  `..._and_background_image` PNG entry point had *already* grown a real
+  `line_ends` parameter (16 args, well-documented, genuinely part of its
+  current signature -- confirmed via its own doc comment and its other
+  six call sites, which all already pass it correctly) but one single
+  test call in `outer_shadow_paints_a_soft_offset_ramp_below_the_shape_
+  and_never_tints_it`'s own `without_shadow_png` baseline was still
+  stuck at the old 15-arg call, a stray miss from whichever concurrent
+  session added the parameter elsewhere. Fixed by adding the missing
+  trailing `&[]`, not by touching the function itself.
+  **Tests**: `crates/xenon-model/tests/lift_p0.rs` --
+  `scene3d_orthographic_front_qualifying_pattern_supplies_rotation_when_xfrm_has_none`
+  (qualifying pattern applies, exact `-5_400_000`, `a:scene3d` still
+  bag-preserved, emit-identity holds), `scene3d_non_qualifying_patterns_are_correctly_ignored`
+  (five sub-cases: wrong preset, nonzero lat, nonzero lon, `rev=0`, no
+  `a:rot` child -- all leave `rot_60kdeg` at `0`),
+  `scene3d_never_overrides_an_already_nonzero_xfrm_rot` (precedence),
+  `scene3d_under_group_grpsppr_is_never_scanned` (group scope exclusion).
+  `crates/xenon-core/tests/render_e2e.rs` --
+  `real_world_scene3d_camera_revolution_substitutes_for_xfrm_rot_on_both_fixture_shapes`
+  (the real fixture end to end: both shapes' `ResolvedShape::rot_60kdeg`
+  pinned to their exact normalized values, Rectangle 4's own four
+  `device_corners()` confirmed non-axis-aligned, a real non-blank PNG
+  through the actual CLI entry point). `cargo build --workspace` green.
+  **One pre-existing, unrelated red test found and isolated, left
+  untouched**: `cargo test --workspace` surfaces
+  `xenon-core::render_e2e::placeholder_with_no_own_line_color_inherits_its_layout_placeholders_line_color`
+  failing deterministically (`channel 0: got 237, expected ~246
+  (fill/inherited-stroke 50/50 AA blend, +-4 tolerance)`, identical
+  values on repeat runs -- not a flake). Confirmed via a throwaway
+  isolation (stashed every scene3d-related file, kept only the two
+  unrelated `xenon-raster` build fixes above so the tree would compile
+  at all, reran just this one test): it fails byte-for-byte identically
+  with zero scene3d code present, so this is pre-existing breakage on
+  `30478ab` itself in this execution environment (plausibly an AA/font-
+  rendering-library version sensitivity in whatever tolerance this
+  fixture's expectation was pinned against), unrelated to this run's own
+  `a:scene3d` work and out of this run's own scope to chase down. Every
+  other test in the workspace, including every test this run itself
+  added, passes. Files touched:
+  `crates/xenon-model/src/lift.rs`, `crates/xenon-model/tests/lift_p0.rs`,
+  `crates/xenon-core/tests/render_e2e.rs`, `crates/xenon-raster/src/render.rs`.
 - **Hundred-ninth run** (`fidelity/integration` branch land): merged 5
   parallel fidelity-fix agents (dispatched off `4a5f9c9`, see the
   hundred-third/-seventh/-eighth run entries below for the diagnostic

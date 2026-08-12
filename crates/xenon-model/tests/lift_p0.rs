@@ -613,6 +613,206 @@ fn xfrm_attrs_typed_and_unknown_attr_recorded() {
     assert_emit_identity(&tree, &lp, "xfrm attrs");
 }
 
+// ---------------------------------------------------- a:scene3d camera rot
+
+/// The narrow `a:scene3d/a:camera[prst=orthographicFront][lat=0][lon=0]
+/// [rev!=0]` substitution ([`xenon_model::lift`]'s own
+/// `scene3d_camera_rot_60kdeg`, private but exercised here through the
+/// public `lift_part` surface): fixture bytes are `TextBox 3`'s own exact
+/// `p:spPr` from `Test_Examples/pptx/lo_oox_camera-rotation-revolution-
+/// nonwps.pptx` slide1 (`rev="5400000"`, no `a:xfrm@rot` of its own). Real
+/// PowerPoint (COM-automation PNG export, this fix's own verification)
+/// renders that shape's text reading bottom-to-top -- a 90-degree
+/// COUNTERCLOCKWISE turn, `-90` degrees in this crate's clockwise-positive
+/// convention -- so the qualifying `rev="5400000"` (90 deg) must resolve
+/// to exactly `-5_400_000`, not `+5_400_000` (the naive, unnegated
+/// reading) and not some normalized-to-`[0, 21_600_000)` positive
+/// spelling (`Xfrm::rot_60kdeg` is "as authored", any `i32` — see that
+/// field's own doc comment; normalization is `xenon_layout::affine::
+/// normalize_rot_60k`'s job downstream, not this lift-time step's).
+#[test]
+fn scene3d_orthographic_front_qualifying_pattern_supplies_rotation_when_xfrm_has_none() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"TextBox 3\"/><p:cNvSpPr txBox=\"1\"/>",
+        "<p:nvPr/></p:nvSpPr><p:spPr>",
+        "<a:xfrm><a:off x=\"941033\" y=\"2714802\"/><a:ext cx=\"4438835\" cy=\"369332\"/></a:xfrm>",
+        "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/>",
+        "<a:scene3d><a:camera prst=\"orthographicFront\"><a:rot lat=\"0\" lon=\"0\" rev=\"5400000\"/>",
+        "</a:camera><a:lightRig rig=\"threePt\" dir=\"t\"/></a:scene3d>",
+        "</p:spPr></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let sp_pr = sp.sp_pr.as_ref().expect("spPr");
+    let xfrm = sp_pr.xfrm.as_ref().expect("xfrm");
+    assert_eq!(
+        xfrm.rot_60kdeg, -5_400_000,
+        "rev=5400000 (90 deg) must resolve to -90 deg (counterclockwise), \
+         the empirically measured real-PowerPoint direction, not the naive \
+         unnegated +90"
+    );
+    assert!(!xfrm.flip_h, "scene3d carries no flip signal");
+    assert!(!xfrm.flip_v);
+    // The a:scene3d element itself is never claimed out of the bag --
+    // this is a read-only peek, not a typed field (see
+    // `scene3d_camera_rot_60kdeg`'s own doc comment) -- so it must still
+    // be present, byte-verbatim, and emit-identity must still hold.
+    assert!(
+        bag_texts(&sp_pr.unknown)
+            .iter()
+            .any(|t| t.starts_with("<a:scene3d>")),
+        "a:scene3d must stay in SpPr::unknown, byte-verbatim, regardless \
+         of this peek finding a qualifying rotation in it"
+    );
+    assert_emit_identity(&tree, &lp, "scene3d qualifying rotation");
+}
+
+/// [`scene3d_orthographic_front_qualifying_pattern_supplies_rotation_when_xfrm_has_none`]'s
+/// negative-space sibling: every one of the ways a real `a:scene3d` can
+/// fail to qualify (REL-REQ-5 -- "no rotation from this source", never a
+/// guess) must leave [`xenon_model::tree::Xfrm::rot_60kdeg`] at its
+/// untouched `0`, not some approximated angle. Five sub-cases in one test
+/// (each its own bare `p:sp`, same shared assertion) rather than five
+/// separate `#[test]` functions -- purely a readability call, since they
+/// share every helper call and only the one `scene3d` fragment differs.
+#[test]
+fn scene3d_non_qualifying_patterns_are_correctly_ignored() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "wrong camera preset (not orthographicFront)",
+            concat!(
+                "<a:scene3d><a:camera prst=\"isometricLeftUp\">",
+                "<a:rot lat=\"0\" lon=\"0\" rev=\"5400000\"/></a:camera></a:scene3d>"
+            ),
+        ),
+        (
+            "nonzero lat -- a genuine 3-D tilt, out of scope",
+            concat!(
+                "<a:scene3d><a:camera prst=\"orthographicFront\">",
+                "<a:rot lat=\"600000\" lon=\"0\" rev=\"5400000\"/></a:camera></a:scene3d>"
+            ),
+        ),
+        (
+            "nonzero lon -- a genuine 3-D tilt, out of scope",
+            concat!(
+                "<a:scene3d><a:camera prst=\"orthographicFront\">",
+                "<a:rot lat=\"0\" lon=\"600000\" rev=\"5400000\"/></a:camera></a:scene3d>"
+            ),
+        ),
+        (
+            "rev=0 -- no revolution authored, nothing to contribute",
+            concat!(
+                "<a:scene3d><a:camera prst=\"orthographicFront\">",
+                "<a:rot lat=\"0\" lon=\"0\" rev=\"0\"/></a:camera></a:scene3d>"
+            ),
+        ),
+        (
+            "no a:rot child at all under a:camera",
+            "<a:scene3d><a:camera prst=\"orthographicFront\"/></a:scene3d>",
+        ),
+    ];
+    for (label, scene3d_fragment) in cases {
+        let xml = slide_xml(&format!(
+            concat!(
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"S\"/><p:cNvSpPr/>",
+                "<p:nvPr/></p:nvSpPr><p:spPr>",
+                "<a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"100\" cy=\"100\"/></a:xfrm>",
+                "{}</p:spPr></p:sp>"
+            ),
+            scene3d_fragment
+        ));
+        let tree = parse(&xml);
+        let mut diags = Vec::new();
+        let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+        let sp = only_shape(&lp);
+        let xfrm = sp
+            .sp_pr
+            .as_ref()
+            .and_then(|p| p.xfrm.as_ref())
+            .expect("xfrm");
+        assert_eq!(
+            xfrm.rot_60kdeg, 0,
+            "non-qualifying scene3d case [{label}] must leave rot_60kdeg untouched"
+        );
+        assert_emit_identity(&tree, &lp, label);
+    }
+}
+
+/// Precedence: an already-nonzero `a:xfrm@rot` always wins outright over
+/// a qualifying `a:scene3d` sibling -- the explicit, unambiguous, already-
+/// correctly-handled ECMA mechanism is never overridden by a derived
+/// approximation of a niche substitute one (see `build_sppr`'s own doc
+/// comment for the full reasoning). Not expected to co-occur on any real
+/// file this engine has seen, but covered defensively regardless.
+#[test]
+fn scene3d_never_overrides_an_already_nonzero_xfrm_rot() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"S\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr><a:xfrm rot=\"1200000\">",
+        "<a:off x=\"0\" y=\"0\"/><a:ext cx=\"100\" cy=\"100\"/></a:xfrm>",
+        "<a:scene3d><a:camera prst=\"orthographicFront\">",
+        "<a:rot lat=\"0\" lon=\"0\" rev=\"5400000\"/></a:camera></a:scene3d>",
+        "</p:spPr></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let xfrm = sp
+        .sp_pr
+        .as_ref()
+        .and_then(|p| p.xfrm.as_ref())
+        .expect("xfrm");
+    assert_eq!(
+        xfrm.rot_60kdeg, 1_200_000,
+        "the explicit a:xfrm@rot must win outright, unmodified by the \
+         qualifying scene3d sibling"
+    );
+    assert_emit_identity(&tree, &lp, "xfrm rot wins over scene3d");
+}
+
+/// A group's own `p:grpSpPr` is deliberately never scanned for this
+/// substitution ([`build_sppr`]'s own `allow_scene3d_rotation: false` for
+/// its one `p:grpSpPr` caller) -- this fix was only ever verified against
+/// real `p:sp` shapes, and silently rotating a group here would risk
+/// surprising a caller of `crate::edit`'s own ungroup primitive (see
+/// `build_sppr`'s own doc comment). A qualifying `a:scene3d` directly
+/// under `p:grpSpPr` must leave the group's own rotation at `0`.
+#[test]
+fn scene3d_under_group_grpsppr_is_never_scanned() {
+    let xml = slide_xml(concat!(
+        "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"10\" name=\"G\"/><p:cNvGrpSpPr/><p:nvPr/>",
+        "</p:nvGrpSpPr><p:grpSpPr><a:xfrm>",
+        "<a:off x=\"0\" y=\"0\"/><a:ext cx=\"100\" cy=\"100\"/>",
+        "<a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"100\" cy=\"100\"/></a:xfrm>",
+        "<a:scene3d><a:camera prst=\"orthographicFront\">",
+        "<a:rot lat=\"0\" lon=\"0\" rev=\"5400000\"/></a:camera></a:scene3d>",
+        "</p:grpSpPr>",
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"11\" name=\"C\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/></p:sp></p:grpSp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert_eq!(lp.tree.shapes.len(), 1);
+    let grp = match &lp.tree.shapes[0] {
+        ShapeNode::Group(g) => g,
+        other => panic!("expected group, got {other:?}"),
+    };
+    let xfrm = grp
+        .grp_sp_pr
+        .as_ref()
+        .and_then(|p| p.xfrm.as_ref())
+        .expect("group xfrm");
+    assert_eq!(
+        xfrm.rot_60kdeg, 0,
+        "a qualifying scene3d directly under p:grpSpPr must never be scanned"
+    );
+    assert_emit_identity(&tree, &lp, "scene3d under grpSpPr ignored");
+}
+
 /// Group lift: child coordinate space (chOff/chExt) typed, nested shape
 /// lifted with its own part-scoped id.
 #[test]

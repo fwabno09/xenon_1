@@ -1623,8 +1623,21 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// which is kept unchanged alongside this pair for its own existing
 /// callers — same coexistence every previous richest-entry-point
 /// extension in this module followed.
+// **Pre-existing cross-crate naming fix (scene3d-rotation branch, not this
+// branch's own feature work)**: `xenon-core::render` already called this
+// pair by the `..._background_image_line_ends_and_shadows` name (and
+// already passed a real `line_ends` argument in the exact slot
+// `paint_scene` expects it) — this file's own two functions had not yet
+// been renamed/extended to match, a genuine cross-crate merge
+// inconsistency found at `cargo build --workspace` on this branch's very
+// first iteration (unrelated to the `a:scene3d` camera-rotation fix this
+// branch exists for, but blocking every build until fixed). Renamed both
+// functions to the name `xenon-core` already expected and threaded a real
+// `line_ends` parameter through to `paint_scene` (previously hardcoded to
+// `&[]`, silently dropping connector arrowheads whenever a caller reached
+// the shadow-aware pair) instead of inventing a third naming scheme.
 #[allow(clippy::too_many_arguments)]
-pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
@@ -1640,6 +1653,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -1658,19 +1672,19 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         ole_placeholders,
         background_image,
         background_tile,
-        &[],
+        line_ends,
         shadows,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
 
 /// The direct JPEG sibling of
-/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows`]
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows`]
 /// — identical parameters and paint pipeline, diverging only at the final
 /// [`encode_jpeg`] call, same relationship every other PNG/JPEG pair in
 /// this module already has.
 #[allow(clippy::too_many_arguments)]
-pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
+pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
@@ -1686,6 +1700,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -1704,7 +1719,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         background_image,
         background_tile,
-        &[],
+        line_ends,
         shadows,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
@@ -5176,8 +5191,8 @@ mod tests {
     }
 
     /// The outer-drop-shadow paint op ([`paint_outer_shadow`], reached
-    /// through the new richest `..._background_image_and_shadows` entry
-    /// point): a filled 20x20px shape at (10,10) on a 40x40 white canvas,
+    /// through the new richest `..._background_image_line_ends_and_shadows`
+    /// entry point): a filled 20x20px shape at (10,10) on a 40x40 white canvas,
     /// with the real Office default theme's own shadow parameters
     /// (`dist` 23000 EMU = 2.415px straight down, `blurRad` 40000 EMU =
     /// 4.199px) at 50% black, must paint a soft neutral-gray ramp *below*
@@ -5232,10 +5247,11 @@ mod tests {
                 &[],
                 None,
                 None,
+                &[],
             )
             .expect("renders without shadows");
         let with_shadow_png =
-            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_and_shadows(
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
                 &resolved,
                 &[(id, fill)],
                 &[],
@@ -5251,6 +5267,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                &[],
                 &[(id, shadow)],
             )
             .expect("renders with a shadow");

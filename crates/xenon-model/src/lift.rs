@@ -1226,6 +1226,93 @@ fn xfrm_attr_fields(tree: &RawTree, node: usize) -> Option<(i32, bool, bool, Vec
     Some((rot, flip_h, flip_v, residual))
 }
 
+/// `p:spPr/a:scene3d/a:camera[@prst="orthographicFront"]/a:rot[@lat="0"]
+/// [@lon="0"][@rev=N, N != 0]` -- ECMA-376's `a:scene3d/a:camera`
+/// (`CT_Camera`) is ordinarily a genuine 3-D projection (nonzero `lat`/
+/// `lon` tilt the camera off the shape's own viewing axis), permanently
+/// out of this engine's P0 subset and left in [`SpPr::unknown`]
+/// unmodeled, same as every other effect-properties child. The one
+/// documented exception real PowerPoint itself renders specially:
+/// `prst="orthographicFront"` with `lat="0" lon="0"` (no actual 3-D tilt
+/// at all -- the camera looks straight on) plus a nonzero `rev`
+/// (revolution about the camera's own viewing axis, the one axis a pure
+/// front-on orthographic camera can turn without any perspective/
+/// projection math) is mathematically -- and, confirmed by this
+/// function's own real-PowerPoint-COM-automation pixel comparison
+/// against `Test_Examples/pptx/lo_oox_camera-rotation-revolution-
+/// nonwps.pptx` (its own "TextBox 3"/"Rectangle 4" shapes, `rev`
+/// `5400000`/`18300000` respectively, neither carrying an `a:xfrm@rot`
+/// of its own) -- visually identical to a plain 2-D `a:xfrm@rot`
+/// rotation of the shape's own content.
+///
+/// **Direction/sign, empirically measured, not assumed from the ECMA
+/// text (which does not state it):** `a:camera/a:rot@rev` turns out to
+/// be the OPPOSITE sense from `a:xfrm@rot` (clockwise-positive, this
+/// crate's own established convention -- see [`Xfrm::rot_60kdeg`]'s own
+/// doc comment). `rev="5400000"` (90 deg) on the fixture's own textbox
+/// renders real PowerPoint text reading bottom-to-top (a 90-degree
+/// COUNTERCLOCKWISE turn, i.e. -90 deg in this crate's convention);
+/// `rev="18300000"` (305 deg) on the fixture's own rectangle measured,
+/// via that same real-PowerPoint PNG export (corner-pixel extraction,
+/// consistent across all four corners to within 0.5 deg), as a
+/// +54.9-degree CLOCKWISE tilt -- `-305 mod 360 = 55`, matching within
+/// measurement noise. Both fixture shapes independently confirm the same
+/// rule: **effective 2-D rotation = -rev**, fed into the exact same
+/// [`Xfrm::rot_60kdeg`] field/downstream pipeline `a:xfrm@rot` itself
+/// already uses (`xenon_layout::affine::normalize_rot_60k`'s own
+/// mod-circle normalization included) -- not a parallel rotation
+/// mechanism. `wrapping_neg` rather than a checked negation: same "any
+/// i32 accepted, no upper/lower bound enforced" tolerance
+/// [`xfrm_attr_fields`]'s own `rot`
+/// already extends to `a:xfrm@rot` itself; negation overflow is only
+/// reachable at `rev == i32::MIN`, a value no real authoring tool would
+/// ever produce, and wrapping is a silent, bounded, panic-free degrade
+/// (REL-REQ-5), never a fabricated substitute value.
+///
+/// Returns `None` -- "no rotation from this source", never a guess
+/// (REL-REQ-5) -- for every other `a:scene3d` shape: a different camera
+/// preset, nonzero `lat`/`lon` (a genuine 3-D tilt this engine does not
+/// implement), a `rev` of exactly `0` (no revolution authored, nothing
+/// to contribute), a missing/unparseable `rev`/`lat`/`lon`, or no
+/// qualifying `a:scene3d`/`a:camera`/`a:rot` structure at all. This is a
+/// **read-only peek**, never run through [`capture_children`]'s own
+/// claim mechanism -- `a:scene3d` always stays in [`SpPr::unknown`],
+/// byte-verbatim, regardless of whether this function finds anything in
+/// it (see [`build_sppr`]'s own doc comment for why: the identical
+/// "throwaway, on-demand, never claims the bag entry" posture
+/// [`scan_sp_pr_fill_and_ln`] already established for `a:solidFill`/
+/// `a:ln`, one level up).
+fn scene3d_camera_rot_60kdeg(tree: &RawTree, ns: &NsIndex, sp_pr_node: usize) -> Option<i32> {
+    let scene3d = find_child(tree, ns, sp_pr_node, Family::Dml, b"scene3d")?;
+    let camera = find_child(tree, ns, scene3d, Family::Dml, b"camera")?;
+    let (camera_attrs, _) = elem_parts(tree, camera)?;
+    let prst = attr_decoded(camera_attrs, b"prst")??;
+    if prst != "orthographicFront" {
+        return None;
+    }
+    let rot_node = find_child(tree, ns, camera, Family::Dml, b"rot")?;
+    let (rot_attrs, _) = elem_parts(tree, rot_node)?;
+    let lat = match parse_num::<i32>(rot_attrs, b"lat") {
+        None => 0,
+        Some(Some(v)) => v,
+        Some(None) => return None,
+    };
+    let lon = match parse_num::<i32>(rot_attrs, b"lon") {
+        None => 0,
+        Some(Some(v)) => v,
+        Some(None) => return None,
+    };
+    let rev = match parse_num::<i32>(rot_attrs, b"rev") {
+        None => 0,
+        Some(Some(v)) => v,
+        Some(None) => return None,
+    };
+    if lat != 0 || lon != 0 || rev == 0 {
+        return None;
+    }
+    Some(rev.wrapping_neg())
+}
+
 /// Trial output of one `a:rPr` candidate's typed *attributes* (SPEC-01
 /// §16 table; no children this slice — see [`RunProps`]'s own doc
 /// comment for what stays in the bag). Bundled in a struct rather than a
@@ -1698,7 +1785,36 @@ fn build_ln(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<LnProps> 
 /// `solidFill`/`highlight` capture already establishes) -- geometry
 /// (`a:prstGeom`/`a:custGeom`) and effects are not in the P0 subset and
 /// stay in the bag.
-fn build_sppr(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> SpPr {
+///
+/// `allow_scene3d_rotation`: when true AND the typed `a:xfrm` has no
+/// rotation of its own (`rot_60kdeg == 0` -- ECMA's own default, and this
+/// crate's existing "absent authors the same as explicit zero" posture,
+/// [`Xfrm::rot_60kdeg`]'s own doc comment), [`scene3d_camera_rot_60kdeg`]
+/// gets one read-only peek at this same `p:spPr`'s own `a:scene3d` child
+/// (never claimed out of [`SpPr::unknown`] -- see that function's own doc
+/// comment) and, only for the narrow qualifying pattern it documents,
+/// overwrites the freshly-built [`Xfrm::rot_60kdeg`] in place before it
+/// ever leaves this function. **Precedence**: an already-nonzero
+/// `a:xfrm@rot` always wins outright and this peek is skipped entirely --
+/// `a:xfrm@rot` is the universal, unambiguous ECMA rotation mechanism
+/// every downstream consumer already resolves correctly, so an explicit
+/// authored value is never overridden by a derived approximation of a
+/// niche substitute mechanism, even though the two are not expected to
+/// coexist on any real shape this engine has seen. Callers building a
+/// `p:grpSpPr` (groups) pass `false`: `a:scene3d` is defensively
+/// out-of-scope there too (this substitution was only ever verified
+/// against real `p:sp` shapes), and mutating a group's own rotation here
+/// would additionally risk newly tripping
+/// [`crate::edit::EditError::UngroupUnsupportedGroupTransform`] for a
+/// group `set_shape_fill_and_reserialize`/friends never touched -- an
+/// unrelated, surprising side effect a purely additive rendering-hint
+/// change must never cause.
+fn build_sppr(
+    tree: &RawTree,
+    ctx: &mut Ctx<'_>,
+    at: ChildRef,
+    allow_scene3d_rotation: bool,
+) -> SpPr {
     let mut claimed = false;
     let cap = {
         let ns = &ctx.ns;
@@ -1724,6 +1840,15 @@ fn build_sppr(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> SpPr {
     let mut xfrm = None;
     for ct in &cap.typed {
         xfrm = build_xfrm(tree, ctx, child_ref(ct));
+    }
+    if allow_scene3d_rotation {
+        if let Some(x) = xfrm.as_mut() {
+            if x.rot_60kdeg == 0 {
+                if let Some(derived) = scene3d_camera_rot_60kdeg(tree, &ctx.ns, at.node) {
+                    x.rot_60kdeg = derived;
+                }
+            }
+        }
     }
     let (attrs, _) = elem_parts(tree, at.node).unwrap_or((&[], &[]));
     SpPr {
@@ -2473,7 +2598,9 @@ fn build_sp(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Shape> {
     let mut body = None;
     for ct in &cap.typed {
         match ctx.ns.elem_name(tree, ct.node) {
-            Some((Family::Pml, b"spPr")) => sp_pr = Some(build_sppr(tree, ctx, child_ref(ct))),
+            Some((Family::Pml, b"spPr")) => {
+                sp_pr = Some(build_sppr(tree, ctx, child_ref(ct), true))
+            }
             Some((Family::Pml, b"txBody")) => body = Some(build_txbody(tree, ctx, child_ref(ct))),
             _ => {}
         }
@@ -2519,7 +2646,7 @@ fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture>
     ctx.note_bag(&cap);
     let mut sp_pr = None;
     for ct in &cap.typed {
-        sp_pr = Some(build_sppr(tree, ctx, child_ref(ct)));
+        sp_pr = Some(build_sppr(tree, ctx, child_ref(ct), true));
     }
     let src_rect = mine_src_rect(tree, ctx, at.node);
     let (attrs, _) = elem_parts(tree, at.node)?;
@@ -2569,7 +2696,7 @@ fn build_cxn(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Shape> {
     ctx.note_bag(&cap);
     let mut sp_pr = None;
     for ct in &cap.typed {
-        sp_pr = Some(build_sppr(tree, ctx, child_ref(ct)));
+        sp_pr = Some(build_sppr(tree, ctx, child_ref(ct), true));
     }
     let (attrs, _) = elem_parts(tree, at.node)?;
     Some(Shape {
@@ -2667,7 +2794,7 @@ fn build_grp(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef, depth: u32) -> Opt
     for ct in &cap.typed {
         let child_at = child_ref(ct);
         if ctx.ns.is_elem(tree, ct.node, Family::Pml, b"grpSpPr") {
-            grp_sp_pr = Some(build_sppr(tree, ctx, child_at));
+            grp_sp_pr = Some(build_sppr(tree, ctx, child_at, false));
         } else if let Some(node) = build_shape_node(tree, ctx, child_at, depth + 1) {
             children.push(node);
         }
