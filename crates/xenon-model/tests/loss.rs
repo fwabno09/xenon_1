@@ -12,11 +12,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use xenon_model::edit::{
-    set_paragraph_alignment_and_reserialize, set_run_color_and_reserialize,
-    set_run_style_and_reserialize, set_run_text_and_reserialize, set_shape_fill_and_reserialize,
-    set_shape_line_and_reserialize, set_shape_shadow_and_reserialize,
-    set_shape_transform_and_reserialize, RunStyleEdit, ShapeFillEdit, ShapeLineEdit,
-    ShapeShadowEdit, ShapeTransformEdit,
+    delete_paragraph_and_reserialize, delete_run_and_reserialize, delete_shape_and_reserialize,
+    set_paragraph_alignment_and_reserialize, set_paragraph_bullet_and_reserialize,
+    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
+    set_shape_fill_and_reserialize, set_shape_line_and_reserialize,
+    set_shape_shadow_and_reserialize, set_shape_transform_and_reserialize, ParagraphBulletEdit,
+    RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeShadowEdit, ShapeTransformEdit,
 };
 use xenon_model::loss::{detect_losses, DeltaKind, EditOpKind, EditTarget, LossDetectError};
 use xenon_model::object_id::ObjectId;
@@ -162,9 +163,17 @@ fn xfrm_fixture_pkg() -> Vec<u8> {
 /// already carries BOTH `@lvl` and `@algn` (the alignment change path, the
 /// alignment removal path, and the "`@lvl` must pass through untouched"
 /// property); `id=13` TWO paragraphs (the "a SECOND paragraph was also
-/// aligned" adversarial test).
+/// aligned" adversarial test, and — reused, a fresh copy each time,
+/// [`sppr_fixture_pkg`]'s own established safe-reuse posture — the
+/// [`EditOpKind::ParagraphDeleted`] clean test, deleting its own LAST
+/// paragraph); `id=14` a paragraph with NO `a:pPr` at all (the
+/// [`EditOpKind::ParagraphBulletSet`] fresh-`a:pPr` insert path); `id=15` a
+/// paragraph whose `a:pPr` already carries `@lvl` AND an `a:buChar` (the
+/// [`EditOpKind::ParagraphBulletSet`] kind-change replace path, and the
+/// "`@lvl` must pass through untouched" property one level down from
+/// `id=12`'s own).
 const SLIDE_SPPR_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="FillFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="FillSolid"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:solidFill><a:srgbClr val="112233"/></a:solidFill></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="FillNone"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:noFill/></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="LineFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="LineExisting"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:ln w="12700"><a:solidFill><a:srgbClr val="445566"/></a:solidFill></a:ln></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="ShadowFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="8" name="ShadowExisting"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:effectLst><a:outerShdw blurRad="10" dist="20" dir="30"><a:srgbClr val="000000"><a:alpha val="40000"/></a:srgbClr></a:outerShdw></a:effectLst></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="9" name="ShadowWithGlow"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:effectLst><a:glow rad="100"><a:srgbClr val="FFFF00"/></a:glow></a:effectLst></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="10" name="FillBystander"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:solidFill><a:srgbClr val="ABCDEF"/></a:solidFill></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="11" name="AlignFresh"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>A</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="12" name="AlignExisting"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr lvl="1" algn="ctr"/><a:r><a:rPr lang="en-US" dirty="0"/><a:t>B</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="13" name="TwoParas"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>One</a:t></a:r></a:p><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Two</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="FillFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="FillSolid"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:solidFill><a:srgbClr val="112233"/></a:solidFill></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="FillNone"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:noFill/></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="LineFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="LineExisting"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:ln w="12700"><a:solidFill><a:srgbClr val="445566"/></a:solidFill></a:ln></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="7" name="ShadowFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="8" name="ShadowExisting"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:effectLst><a:outerShdw blurRad="10" dist="20" dir="30"><a:srgbClr val="000000"><a:alpha val="40000"/></a:srgbClr></a:outerShdw></a:effectLst></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="9" name="ShadowWithGlow"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:effectLst><a:glow rad="100"><a:srgbClr val="FFFF00"/></a:glow></a:effectLst></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="10" name="FillBystander"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:solidFill><a:srgbClr val="ABCDEF"/></a:solidFill></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="11" name="AlignFresh"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>A</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="12" name="AlignExisting"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr lvl="1" algn="ctr"/><a:r><a:rPr lang="en-US" dirty="0"/><a:t>B</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="13" name="TwoParas"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>One</a:t></a:r></a:p><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Two</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="14" name="BulletFresh"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>C</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="15" name="BulletReplace"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr lvl="1"><a:buChar char="-"/></a:pPr><a:r><a:rPr lang="en-US" dirty="0"/><a:t>D</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
 
 fn sppr_fixture_pkg() -> Vec<u8> {
     build_zip(&[
@@ -1920,5 +1929,227 @@ fn a_shadow_edit_is_not_explained_by_fill_line_or_transform_claims() {
         "no delta of a shadow edit should be explained by any of those four \
          wrong claims: {:?}",
         summary.explained
+    );
+}
+
+// ------------------------------------- paragraph bullet, clean tests
+//
+// EditOpKind::ParagraphBulletSet -- Gaps.md 5.3's own "list-level primitive"
+// candidate: crate::edit::set_paragraph_bullet_and_reserialize rejects an
+// unparseable pre-existing a:pPr exactly like set_paragraph_alignment_and_reserialize
+// does (EditError::ParagraphBulletHasUnparseableProperties), and its own
+// bullet-choice write surface is a closed, three-tag vocabulary -- see
+// EditOpKind::ParagraphBulletSet's own doc comment.
+
+#[test]
+fn paragraph_bullet_set_fresh_ppr_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = para_target(14, 0);
+    let edited = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        0,
+        ParagraphBulletEdit::Char { ch: '\u{2022}' },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ParagraphBulletSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:pPr")),
+        "expected the fresh a:pPr insertion among explained rows: {:?}",
+        summary.explained
+    );
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:buChar")),
+        "expected the nested a:buChar insertion among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn paragraph_bullet_set_replacing_a_different_kind_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = para_target(15, 0);
+    let edited = set_paragraph_bullet_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id(),
+        0,
+        ParagraphBulletEdit::AutoNum {
+            scheme: "arabicPeriod".to_string(),
+        },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ParagraphBulletSet],
+    )
+    .expect("detect_losses must succeed");
+
+    // `@lvl="1"` sits on the same a:pPr and is NOT part of this op's
+    // contract -- an empty `unexplained` here is also the assertion that
+    // the primitive passed it through untouched, the same property
+    // `paragraph_align_set_on_an_existing_ppr_is_explained` already
+    // establishes one level up.
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementRemoved { tag } if tag == "a:buChar")),
+        "expected the old a:buChar removal among explained rows: {:?}",
+        summary.explained
+    );
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:buAutoNum")),
+        "expected the new a:buAutoNum insertion among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+// ------------------------------------- delete-primitive, clean tests
+//
+// EditOpKind::RunDeleted/ParagraphDeleted/ShapeDeleted -- this crate's first
+// DELETE-shaped ops. Each test below deletes the LAST occurrence of its own
+// tag among its siblings -- the one positionally-sound case these contracts
+// cover, see each variant's own doc comment for why a middle-of-list
+// deletion is NOT claimed to be covered.
+
+#[test]
+fn run_deleted_is_explained() {
+    let original = run_fixture_pkg();
+    let target = para_target(12, 0);
+    let edited = delete_run_and_reserialize(&original, SLIDE_PART, target.shape_id(), 0, 1)
+        .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::RunDeleted],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementRemoved { tag } if tag == "a:r")),
+        "expected the removed a:r among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn paragraph_deleted_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(13);
+    let edited = delete_paragraph_and_reserialize(&original, SLIDE_PART, target.shape_id(), 1)
+        .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ParagraphDeleted],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementRemoved { tag } if tag == "a:p")),
+        "expected the removed a:p among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn shape_deleted_is_explained() {
+    let original = run_fixture_pkg();
+    let target = shape_target(12);
+    let edited = delete_shape_and_reserialize(&original, SLIDE_PART, target.shape_id())
+        .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeDeleted],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementRemoved { tag } if tag == "p:sp")),
+        "expected the removed p:sp among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+// ------------------------------------- delete-primitive, adversarial tests
+
+/// A REAL `delete_run_and_reserialize` call against a paragraph whose OWN
+/// deleted run was NOT its own tag's last occurrence -- the positional
+/// boundary [`EditOpKind::RunDeleted`]'s own doc comment states honestly.
+/// Deleting the FIRST of two runs ("First"/"Second") leaves survivor
+/// "Second" reindexed to `a:r#0`, which [`align_children`]'s own tag-only
+/// signature pairs against the ORIGINAL "First" `a:r#0` instead of
+/// recognizing a clean removal -- this must show up as unexplained content
+/// churn, not a falsely-clean report, proving this contract does not
+/// over-claim positions it cannot actually verify.
+#[test]
+fn run_deleted_from_the_middle_of_a_same_tag_run_is_not_falsely_clean() {
+    let original = run_fixture_pkg();
+    let target = para_target(12, 0);
+    let edited = delete_run_and_reserialize(&original, SLIDE_PART, target.shape_id(), 0, 0)
+        .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::RunDeleted],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "a middle-of-list run deletion must NOT be reported clean by this \
+         contract -- its own doc comment states this boundary honestly: {:?}",
+        summary.unexplained
     );
 }
