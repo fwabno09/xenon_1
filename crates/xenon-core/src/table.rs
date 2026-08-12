@@ -120,12 +120,19 @@
 //!   never trusted (REL-REQ-5), and a `@rowSpan > 1` cell's own text never
 //!   contributes to row growth (its content is not any one row's to grow
 //!   for).
-//! - **Adjacent cells each paint the rule along their shared edge**, so an
-//!   interior rule is painted twice, later cell last. With opaque colours
-//!   that is a no-op; where two cells disagree about a shared edge (a
-//!   style's 3pt header underline against the next row's own 1pt inside
-//!   rule) the later, lower-right cell wins. PowerPoint's own tie-break
-//!   there is not documented in ECMA and was not reverse-engineered here.
+//! - **A shared interior edge is emitted exactly once**
+//!   ([`RuleAccumulator`]), because two coincident rectangles stopped
+//!   being harmless the moment thin shapes started rasterizing at true
+//!   sub-pixel coverage: two 50%-covered black quads composite
+//!   source-over to 75%. Where two adjacent cells *disagree* about that
+//!   edge's colour, the later (lower/right) one wins — which is exactly
+//!   what the previous paint-both-in-order behaviour produced, so the
+//!   collapse changes how many rectangles exist, never which colour lands.
+//!   Two rules at the same edge but different **widths** (a style's 3pt
+//!   header underline against the next row's own 1pt inside rule) are
+//!   different rectangles and both still paint, wider one first.
+//!   PowerPoint's own tie-break for genuinely conflicting colours is not
+//!   documented in ECMA and was not reverse-engineered here.
 //!
 //! # Reading strategy
 //!
@@ -136,6 +143,8 @@
 //! from the frame's own [`xenon_model::tree::GraphicFrame::at`] node
 //! index. Same posture as [`crate::theme`]'s own raw-XML readers, and the
 //! same "a future typed read path retires this half" scope note.
+
+use std::collections::BTreeMap;
 
 use xenon_layout::color::{ResolvedColor, ResolvedGradientStop};
 use xenon_layout::fill::{greedy_fill_lines, measure_segmentation};
@@ -460,9 +469,9 @@ fn expand_table_frame(gf: &GraphicFrame, ctx: &TableCtx<'_>, out: &mut SlideTabl
     };
     // Rules are accumulated separately and appended after every cell of
     // *this* table, so a later cell's own fill can never cover an earlier
-    // cell's rule (see `SlideTablePaint::shapes`' own doc comment).
-    let mut rules: Vec<ResolvedShape> = Vec::new();
-    let mut rule_fills: Vec<(ObjectId, ResolvedColor)> = Vec::new();
+    // cell's rule (see `SlideTablePaint::shapes`' own doc comment) -- and
+    // de-duplicated by geometry as they go, see `RuleAccumulator`.
+    let mut rules = RuleAccumulator::default();
 
     for (r, &(_, tr)) in rows.iter().enumerate() {
         let mut col = 0usize;
@@ -545,13 +554,89 @@ fn expand_table_frame(gf: &GraphicFrame, ctx: &TableCtx<'_>, out: &mut SlideTabl
                 (x, y, w, h),
                 cell_borders(raw, tc_pr, &cell_style, style.is_some(), default_border, ctx),
                 &mut rules,
-                &mut rule_fills,
             );
             collect_cell_text(raw, tc, id, &cell_style, ctx, out);
         }
     }
-    out.shapes.append(&mut rules);
-    out.fills.append(&mut rule_fills);
+    out.shapes.append(&mut rules.shapes);
+    out.fills.append(&mut rules.fills);
+}
+
+/// One table's grid rules, **de-duplicated by geometry** as they are
+/// pushed.
+///
+/// # The bug this exists to prevent
+///
+/// Every cell emits the rule along each of its own four edges, so the
+/// interior rule between two adjacent cells is authored twice at
+/// byte-identical coordinates (the left cell's `r` rule and the right
+/// cell's `l` rule; the upper cell's `b` and the lower cell's `t`). While
+/// a one-pixel rule was rasterized as one *fully* opaque device column
+/// that was harmless — painting an opaque quad twice is idempotent, and
+/// [`push_cell_rules`]' own doc comment relied on exactly that.
+///
+/// It stops being harmless the moment a sub-pixel-accurate rasterizer
+/// paints a 1px-wide rule as **two 50%-coverage columns**: two coincident
+/// 50% black quads composite source-over to 75%, so the engine paints
+/// `(64,64,64)` where PowerPoint paints `(127,127,127)`. Measured
+/// directly against this project's own PowerPoint-exported styled fixture
+/// — the shared edge between two cells that *both* author a black 1pt
+/// rule comes back from PowerPoint as exactly two rows of `(127,127,127)`,
+/// i.e. one hairline split 50/50, never a doubled one.
+///
+/// # The rule
+///
+/// One rectangle per distinct `(local_off, local_ext)`. When a later cell
+/// re-emits an edge an earlier one already claimed, its **colour replaces**
+/// the existing entry's rather than being dropped: that keeps the painted
+/// result identical to the pre-de-duplication "both painted, later one
+/// last, later one wins" behaviour for the rare case where two cells
+/// disagree about a shared edge's colour, while emitting the one
+/// rectangle PowerPoint itself does. The retained entry keeps the *first*
+/// claimant's [`ObjectId`] (ids here are synthetic and carry no meaning
+/// beyond being distinct and stable).
+///
+/// Keyed with a [`BTreeMap`], not a hash map: ARCH-REQ-18's
+/// `disallowed-types` bans `std::collections::HashMap` workspace-wide for
+/// the determinism reason `xenon_model::index`'s own doc comment records.
+#[derive(Debug, Default)]
+struct RuleAccumulator {
+    shapes: Vec<ResolvedShape>,
+    fills: Vec<(ObjectId, ResolvedColor)>,
+    /// `(off_x, off_y, ext_w, ext_h)` -> its index in
+    /// [`Self::shapes`]/[`Self::fills`]. The transform is not part of the
+    /// key: one accumulator only ever holds one table's rules, and every
+    /// rule of one table shares that table's frame transform.
+    at: BTreeMap<(i64, i64, i64, i64), usize>,
+}
+
+impl RuleAccumulator {
+    /// How many distinct rectangles this table has produced so far — what
+    /// the [`MAX_TABLE_SHAPES_PER_SLIDE`] ceiling counts.
+    fn len(&self) -> usize {
+        self.shapes.len()
+    }
+
+    fn push(&mut self, shape: ResolvedShape, color: ResolvedColor) {
+        let key = (
+            shape.local_off.0,
+            shape.local_off.1,
+            shape.local_ext.0,
+            shape.local_ext.1,
+        );
+        match self.at.get(&key) {
+            Some(&i) => {
+                if let Some(entry) = self.fills.get_mut(i) {
+                    entry.1 = color;
+                }
+            }
+            None => {
+                self.at.insert(key, self.shapes.len());
+                self.fills.push((shape.id, color));
+                self.shapes.push(shape);
+            }
+        }
+    }
 }
 
 /// `a:tblPr`'s own six switches.
@@ -845,22 +930,22 @@ fn anchor_extra_top_emu(
 /// property of `emu_to_px_scaled`, not of this function, and it is the
 /// single largest remaining pixel difference on the table fixtures.
 ///
-/// # Overlap is intentional and idempotent
+/// # Shared edges are emitted once
 ///
-/// Adjacent cells each emit the rule along their shared edge, so interior
-/// rules get painted twice. With an opaque fill that is a no-op (unlike a
-/// stroke, where two 50%-covered passes composite to 75% and visibly
-/// over-darken the interior rules — the second measured bug this design
-/// removes). A *translucent* authored border colour would double up; that
-/// is a real, disclosed edge case, not an oversight.
+/// Adjacent cells each *ask* for the rule along their shared edge, so
+/// every interior rule is requested twice. [`RuleAccumulator`] collapses
+/// the two requests into one rectangle — see its own doc comment for why
+/// that matters (two coincident 50%-coverage quads composite to 75%, so
+/// a doubled hairline paints `(64,64,64)` where PowerPoint paints
+/// `(127,127,127)`), and for what happens when the two cells disagree
+/// about the edge's colour.
 fn push_cell_rules(
     frame_key: &str,
     frame: &ResolvedShape,
     (row, col): (usize, usize),
     (x, y, w, h): (i64, i64, i64, i64),
     borders: CellBorders,
-    rules: &mut Vec<ResolvedShape>,
-    fills: &mut Vec<(ObjectId, ResolvedColor)>,
+    rules: &mut RuleAccumulator,
 ) {
     for (tag, border) in [
         ("t", borders.top),
@@ -899,8 +984,7 @@ fn push_cell_rules(
             continue;
         }
         let id = rule_object_id(frame_key, row, col, tag);
-        rules.push(cell_shape(id, frame, rx, ry, rw, rh));
-        fills.push((id, border.color));
+        rules.push(cell_shape(id, frame, rx, ry, rw, rh), border.color);
     }
 }
 
@@ -1550,12 +1634,14 @@ mod tests {
 
     /// The built-in table-grid default: a cell with an empty `a:tcPr` in a
     /// table naming no style gets four hairline rules of its own, and no
-    /// fill.
+    /// fill — but the interior ones are shared, so a 2x2 grid produces
+    /// **12** rectangles (3 column edges x 2 rows + 3 row edges x 2
+    /// columns), not the 16 that four independent cells would ask for.
     #[test]
     fn an_unstyled_cell_gets_the_table_grid_hairline_rules_and_no_fill() {
         let paint = resolve(&two_by_two("<a:tcPr/>"));
         let rules = rules_of(&paint);
-        assert_eq!(rules.len(), 16, "four cells x four rules each");
+        assert_eq!(rules.len(), 12, "3 vertical x 2 + 3 horizontal x 2");
         for rule in rules {
             let (w, h) = rule.local_ext;
             assert!(
@@ -1570,8 +1656,72 @@ mod tests {
         }
         assert_eq!(
             paint.fills.len(),
-            16,
+            12,
             "this fixture authors no cell fill; only the rules may carry one"
+        );
+    }
+
+    /// THE de-duplication property, stated as geometry rather than as a
+    /// count: **no two rule rectangles may share a box**. Two coincident
+    /// rules were harmless while a hairline rasterized as one fully opaque
+    /// device column, and stopped being harmless the moment thin shapes
+    /// started painting at true sub-pixel coverage — two 50% black quads
+    /// composite source-over to 75%, i.e. `(64,64,64)` where a real
+    /// PowerPoint export of this project's own styled fixture puts
+    /// `(127,127,127)` on that exact shared edge.
+    #[test]
+    fn no_two_grid_rules_ever_occupy_the_same_box() {
+        for tc_pr in [
+            "<a:tcPr/>",
+            r#"<a:tcPr><a:lnL w="38100"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:lnL></a:tcPr>"#,
+            r#"<a:tcPr><a:solidFill><a:srgbClr val="1A2B3C"/></a:solidFill></a:tcPr>"#,
+        ] {
+            let paint = resolve(&two_by_two(tc_pr));
+            let mut boxes: Vec<((i64, i64), (i64, i64))> = rules_of(&paint)
+                .iter()
+                .map(|r| (r.local_off, r.local_ext))
+                .collect();
+            let total = boxes.len();
+            boxes.sort();
+            boxes.dedup();
+            assert_eq!(
+                boxes.len(),
+                total,
+                "coincident rule rectangles emitted for {tc_pr}"
+            );
+        }
+    }
+
+    /// When two adjacent cells disagree about their shared edge's colour,
+    /// the single de-duplicated rectangle takes the **later** (lower/
+    /// right) cell's colour — byte-for-byte the result the pre-de-
+    /// duplication "paint both, later one last" behaviour produced, so
+    /// collapsing the pair changes the pixel count, never the pixel.
+    #[test]
+    fn a_shared_edge_two_cells_disagree_about_takes_the_later_cells_colour() {
+        // Left cell: a red right rule. Right cell: a blue left rule. Same
+        // width, so the two land on byte-identical boxes.
+        let body = format!(
+            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="T"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="800000" cy="400000"/></p:xfrm><a:graphic><a:graphicData uri="{TABLE_GRAPHIC_DATA_URI}"><a:tbl><a:tblGrid><a:gridCol w="400000"/><a:gridCol w="400000"/></a:tblGrid><a:tr h="400000">
+<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>L</a:t></a:r></a:p></a:txBody><a:tcPr><a:lnR w="12700"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:lnR></a:tcPr></a:tc>
+<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>R</a:t></a:r></a:p></a:txBody><a:tcPr><a:lnL w="12700"><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:lnL></a:tcPr></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+        );
+        let paint = resolve(&body);
+        let shared: Vec<ResolvedColor> = rules_of(&paint)
+            .iter()
+            .filter(|r| r.local_off.0 == 400_000 - 12_700 / 2 && r.local_ext.0 == 12_700)
+            .filter_map(|r| fill_of(&paint, r.id))
+            .collect();
+        assert_eq!(
+            shared,
+            vec![ResolvedColor {
+                r: 0,
+                g: 0,
+                b: 255,
+                a: 255
+            }],
+            "exactly one rectangle on the shared edge, carrying the right \
+             cell's own blue"
         );
     }
 
@@ -1614,7 +1764,7 @@ mod tests {
         for cell in cells_of(&paint) {
             assert_eq!(fill_of(&paint, cell.id), Some(expected));
         }
-        assert_eq!(rules_of(&paint).len(), 16, "rules still painted");
+        assert_eq!(rules_of(&paint).len(), 12, "rules still painted");
     }
 
     /// All four sides explicitly `a:noFill` -> no rules at all (the author
@@ -1679,11 +1829,16 @@ mod tests {
     /// The four sides are genuinely independent, not "one authored side
     /// plus three defaults": a cell authoring three *different* sides gets
     /// three different colours, and its `a:noFill` side gets no rule.
+    /// Deliberately a **1x1** table, so every edge is exterior and no
+    /// neighbouring cell can claim a shared edge (which
+    /// [`RuleAccumulator`] would then de-duplicate onto the later cell's
+    /// own colour, muddying what this test is about).
     #[test]
     fn each_authored_side_keeps_its_own_colour_and_a_no_fill_side_paints_nothing() {
-        let paint = resolve(&two_by_two(
-            r#"<a:tcPr><a:lnL><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:lnL><a:lnT><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:lnT><a:lnR><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:lnR><a:lnB><a:noFill/></a:lnB></a:tcPr>"#,
-        ));
+        let body = format!(
+            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="T"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="400000" cy="400000"/></p:xfrm><a:graphic><a:graphicData uri="{TABLE_GRAPHIC_DATA_URI}"><a:tbl><a:tblGrid><a:gridCol w="400000"/></a:tblGrid><a:tr h="400000"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>A</a:t></a:r></a:p></a:txBody><a:tcPr><a:lnL><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:lnL><a:lnT><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:lnT><a:lnR><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:lnR><a:lnB><a:noFill/></a:lnB></a:tcPr></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+        );
+        let paint = resolve(&body);
         let c = |r, g, b| Some(ResolvedColor { r, g, b, a: 255 });
         let side_fill = |side| rule_for(&paint, 0, 0, side).and_then(|s| fill_of(&paint, s.id));
         assert_eq!(side_fill("l"), c(255, 0, 0));
@@ -1694,11 +1849,7 @@ mod tests {
             None,
             "the noFill side must emit no rule shape at all"
         );
-        assert_eq!(
-            rules_of(&paint).len(),
-            12,
-            "four cells x three painted sides"
-        );
+        assert_eq!(rules_of(&paint).len(), 3, "one cell x three painted sides");
     }
 
     // -----------------------------------------------------------------
@@ -1920,7 +2071,7 @@ mod tests {
         let with_part = resolve_with_styles(&body, Some(&styles));
         let without_part = resolve_with_styles(&body, None);
         assert_eq!(with_part, without_part);
-        assert_eq!(rules_of(&with_part).len(), 16);
+        assert_eq!(rules_of(&with_part).len(), 12);
         for rule in rules_of(&with_part) {
             assert_eq!(fill_of(&with_part, rule.id), Some(DEFAULT_TEXT_COLOR));
         }
