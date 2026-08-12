@@ -15,10 +15,10 @@
 //! still unimplemented, not silently approximated.
 #![forbid(unsafe_code)]
 
+/// SPEC-15 OOXML Feature Coverage Matrix: the machine grid's parser +
+/// self-consistency checks. See the module's own doc comment for scope.
+pub mod coverage;
 pub mod diagnostic;
 pub mod json;
 pub mod off_slide;
 pub mod report;
-/// SPEC-15 OOXML Feature Coverage Matrix: the machine grid's parser +
-/// self-consistency checks. See the module's own doc comment for scope.
-pub mod coverage;
