@@ -458,6 +458,32 @@ mod tests {
     fn abutting_shapes_share_no_area_and_never_collide() {
         // spec06 edge-case table: "Two shapes abutting (touching edges)
         // -> intersection area 0 => no collision".
+        //
+        // The two shapes touch along a *horizontal* edge (identical x
+        // spans, upper's top == lower's bottom) rather than a vertical
+        // one, on purpose: a vertical touch is also rejected by the
+        // x-sweep's own strict `right > left` active-list pruning, so it
+        // would pass even with the area predicate broken and would prove
+        // nothing about this rule. Sharing the full x span forces the
+        // pair into the same sweep window, leaving the zero-area
+        // intersection as the only thing that can reject it.
+        let shapes = [
+            text_box("lower", 0, 0, 3_000_000, 3_000_000),
+            sh(
+                "upper",
+                0,
+                3_000_000,
+                3_000_000,
+                3_000_000,
+                false,
+                Opacity::KnownOpaque,
+            ),
+        ];
+        let out = detect_collision(&shapes, 1);
+        assert!(out.is_empty(), "edge-touching is not a collision: {out:?}");
+
+        // The vertical-touch arrangement must be silent too; it just is
+        // not what makes this test load-bearing.
         let shapes = [
             text_box("lower", 0, 0, 3_000_000, 3_000_000),
             sh(
@@ -470,8 +496,7 @@ mod tests {
                 Opacity::KnownOpaque,
             ),
         ];
-        let out = detect_collision(&shapes, 1);
-        assert!(out.is_empty(), "edge-touching is not a collision: {out:?}");
+        assert!(detect_collision(&shapes, 1).is_empty());
     }
 
     #[test]
