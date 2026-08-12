@@ -2045,6 +2045,80 @@ fn real_world_direct_ln_solid_fill_wins_over_a_present_style_lnref() {
     }
 }
 
+/// `Test_Examples/pptx/lo_sd_shape-soft-edges.pptx` slide1's two shapes
+/// each author a direct `p:spPr/a:effectLst/a:softEdge` (hand-verified
+/// against the raw XML): "Diamond 3" (`cNvPr id="65"`, same shape
+/// [`real_world_direct_ln_solid_fill_wins_over_a_present_style_lnref`]
+/// above already exercises for its stroke) carries `rad="228600"`; the
+/// text box "Soft edge" (`cNvPr id="66"`) carries `rad="127080"`. Both
+/// shapes' own `p:style/a:effectRef idx="0"` (ECMA's "no effect" marker,
+/// when authored at all) never actually resolves anything -- this fixture
+/// exercises the *direct* `a:effectLst` tier only, not the style-matrix
+/// one (see `resolve_shape_soft_edge_full`'s own dual-path doc comment for
+/// the tier that *does* cover, tested separately in `theme.rs`'s own unit
+/// tests).
+#[test]
+fn real_world_soft_edge_resolves_both_shapes_own_direct_rad_values() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_shape-soft-edges.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, &names[0]).expect("resolves");
+    assert_eq!(
+        with_fills.soft_edges.len(),
+        2,
+        "both shapes author a direct a:softEdge"
+    );
+    let rads: std::collections::BTreeSet<i64> = with_fills
+        .soft_edges
+        .iter()
+        .map(|(_, se)| se.rad_emu)
+        .collect();
+    assert_eq!(
+        rads,
+        std::collections::BTreeSet::from([228_600, 127_080]),
+        "the diamond's own rad=228600 and the text box's own rad=127080, \
+         read straight off each shape's direct a:effectLst -- not a \
+         fabricated or swapped value"
+    );
+
+    // End-to-end sanity: the real fixture must still render as a valid
+    // PNG through the exact entry point `xenon_core::render::
+    // render_slide_png_with_theme` (the pinned CLI/richest entry point),
+    // and each shape's own resolved fill color must still reach its own
+    // deep interior (far from any edge) at full opacity -- the soft edge
+    // ring stack replaces the crisp fill only near the boundary, never
+    // discoloring or hollowing out the shape's own center.
+    let png_bytes =
+        render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    for (id, expected_fill) in &with_fills.fills {
+        let Some(shape) = with_fills.scene.shapes.iter().find(|s| s.id == *id) else {
+            continue;
+        };
+        let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+        let row = xenon_layout::math::emu_to_px((min_y + max_y) / 2) as u32;
+        let col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
+        if row >= h || col >= w {
+            continue;
+        }
+        let idx = ((row * w + col) * 4) as usize;
+        let got = &pixels[idx..idx + 4];
+        let expected = [expected_fill.r, expected_fill.g, expected_fill.b];
+        for (ch, (&g, &e)) in got[..3].iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (i16::from(g) - i16::from(e)).abs() <= 4,
+                "channel {ch}: got {g}, expected ~{e} -- shape {id:?}'s own \
+                 center must still be pure resolved fill under its soft \
+                 edge, exactly as deep-interior pixels {got:?}"
+            );
+        }
+    }
+}
+
 /// `Test_Examples/pptx/lo_sd_accent-color.pptx` slide1's "Prostokąt 3"
 /// (a plain rect, no own `a:xfrm`-level fill/line at all): its **only**
 /// line color source is `p:style/a:lnRef idx="2"` (`a:schemeClr
