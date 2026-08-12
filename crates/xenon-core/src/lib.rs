@@ -142,6 +142,12 @@ pub(crate) mod timeline;
 /// `E_MUTATION_REJECTED` split, and the one target form it recognizes but
 /// does not resolve.
 pub(crate) mod transaction;
+/// SPEC-19 OBS-REQ-6's render trace: the timed stage timeline a debug
+/// bundle carries as `stage_trace.json`. See the module's own doc comment
+/// for which pipeline phases are measured, which SPEC-19 stage names are
+/// reused verbatim, and exactly how the (nondeterministic) timing values
+/// are kept out of everything this workspace byte-compares.
+pub mod trace;
 /// SPEC-06's first production `verify()` entry point: see the module's
 /// own doc comment for exactly what real-file wiring lands here and what
 /// (most of the taxonomy, all three oracles) honestly still does not.
