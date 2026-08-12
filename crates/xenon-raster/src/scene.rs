@@ -77,6 +77,40 @@
 //! confirmed by inspecting every one of its eight guide formulas, not
 //! assumed); the other four declare an explicit small-integer `<a:path
 //! w="…" h="…">` local space exactly like round 2's four kinds did.
+//!
+//! **Round 4 addition** — the two presets a real-corpus audit found to be
+//! both *unsupported* and *actually used*: [`PathKind::Pentagon`] and
+//! [`PathKind::RoundRect`]. Two things make this round different from
+//! rounds 1–3 and are called out here rather than buried:
+//!
+//! 1. **Provenance.** Rounds 2 and 3 verified their vertices against a
+//!    real `presetShapeDefinitions.xml` copy fetched over the network.
+//!    This round does **not**: vendoring or transcribing that file is
+//!    blocked in this repo pending a human licence decision, so both
+//!    geometries are *derived from first principles* — the regular
+//!    pentagon stretched to its bounding box, and the four-quarter-arc
+//!    rounded rectangle — with each derivation written out in full in the
+//!    variant's own doc comment, and each corroborated empirically
+//!    against a real PowerPoint-rendered reference bitmap rather than
+//!    against a transcribed constant.
+//! 2. **`roundRect` breaks two of this enum's standing assumptions.** It
+//!    is the first kind that is not a straight-edge polygon (so
+//!    [`PathKind::polygon_points`] returns `None` for it and it gets its
+//!    own `crate::backend` paint methods, as `Ellipse` already does), and
+//!    the first that carries a real adjust value (so the variant holds
+//!    data — `adj` — rather than being a bare unit variant). It is also
+//!    the first whose local-frame geometry genuinely depends on the
+//!    shape's own aspect ratio: its corner radius is a fraction of
+//!    `ss = min(w, h)`, a cross-dimension term of exactly the kind the
+//!    round-2 note above cites as its reason for leaving `parallelogram`/
+//!    `trapezoid`/`hexagon` unmapped. The difference is that those three
+//!    would need an aspect-dependent *vertex list*, which this module's
+//!    fixed `&'static [(f32, f32)]` representation cannot express at all,
+//!    whereas `roundRect` is handled exactly and generally by computing
+//!    its two local semi-axes from the quad's own edge lengths at paint
+//!    time — so it is not an approximation forced to one aspect ratio,
+//!    and `hexagon` (also present in the audited corpus) stays honestly
+//!    unmapped rather than being faked alongside it.
 
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
@@ -213,7 +247,85 @@ pub enum PathKind {
     /// both lobes correctly under that rule, unlike a genuinely self-
     /// intersecting path.
     FlowChartCollate,
+    /// `prstGeom prst="pentagon"` (the regular, apex-at-top pentagon —
+    /// *not* `homePlate`, ECMA-376's separate right-pointing "pentagon
+    /// arrow" preset, which stays unmapped). No `avLst`.
+    ///
+    /// **Derived from first principles, not transcribed** (this repo
+    /// blocks vendoring `presetShapeDefinitions.xml` pending a licence
+    /// decision — see this module's own round-2/round-3 provenance notes
+    /// for the contrasting cases where a real copy *was* consulted over
+    /// the network for verification only). The construction is the one
+    /// the shape's name already fixes uniquely: take the regular pentagon
+    /// inscribed in the unit circle with one vertex at the top
+    /// (`θ = 90° + 72°k`), then affinely stretch it per-axis so it
+    /// exactly fills its bounding box (apex on the top edge, the two
+    /// shoulder vertices on the left/right edges, the two base vertices
+    /// on the bottom edge). In screen coordinates (`+y` down) the unit-
+    /// circle vertices are `(0, -1)`, `(±cos 18°, -sin 18°)` and
+    /// `(±cos 54°, sin 54°)`, i.e. x spans `±0.951057` and y spans
+    /// `[-1, 0.809017]`; normalizing x by `cos 18°` and mapping y's range
+    /// onto `[-1, 1]` yields vertices whose coordinates come out as exact
+    /// golden-ratio constants — `±(√5 − 1)/2 = ±0.618034` for the base
+    /// vertices' x, and `−(√5 − 2) = −0.236068` for the shoulders' y.
+    /// That the normalization collapses to closed-form φ constants is the
+    /// corroborating check that this is the intended construction and not
+    /// an arbitrary fit; it is additionally verified empirically against a
+    /// real PowerPoint-rendered reference bitmap (see this ticket's own
+    /// measured pixel-diff result), which is stronger evidence for the
+    /// *rendered* result than a transcribed constant would be.
+    Pentagon,
+    /// `prstGeom prst="roundRect"` (a rectangle with all four corners
+    /// rounded by one shared radius) — the first kind in this enum that
+    /// is **not** a straight-edge polygon and the first that carries an
+    /// adjust value, so it is also the first with its own dedicated
+    /// backend paint methods rather than a fixed
+    /// [`Self::polygon_points`] list.
+    ///
+    /// `adj` is the preset's own `a:avLst`/`a:gd name="adj"` value in
+    /// ECMA-376's thousandths-of-a-percent units (`100000` = 100%), i.e.
+    /// the corner radius as a fraction of `ss = min(w, h)` — the shape's
+    /// *shorter* side, which is why the radius is not simply a per-axis
+    /// fraction the way every polygon vertex in this enum is. The
+    /// preset's own default is `16667` (16.667% of the shorter side);
+    /// `xenon_core::shape_kind` supplies that when `a:avLst` is empty or
+    /// absent. Values are clamped to `0..=50000` at paint time, matching
+    /// the preset's own `pin 0 adj 50000` guard (at `50000` on a square
+    /// shape the geometry degenerates to a circle, which is correct, not
+    /// a failure).
+    ///
+    /// **Derived from first principles, not transcribed**, same posture
+    /// as [`Self::Pentagon`]: `roundRect`'s definition is four quarter-
+    /// circle corner arcs of radius `ss * adj / 100000` joined by the
+    /// four straight edge segments between them. Because the corner
+    /// radius is a *circular* radius in the shape's own un-rotated frame
+    /// but this crate's shared local frame scales x and y independently
+    /// (`[-1,1]^2` onto a possibly non-square box), each arc is a quarter
+    /// *ellipse* with distinct local semi-axes `2r/w` and `2r/h` — see
+    /// `crate::backend`'s own round-rect path builder for the Bezier
+    /// construction and the exactness note.
+    RoundRect {
+        /// Corner radius as thousandths of a percent of `min(w, h)` —
+        /// see this variant's own doc comment. Clamped to `0..=50000`
+        /// when the path is built, never at construction, so a value
+        /// round-tripped out of a deck is preserved as authored.
+        adj: i32,
+    },
 }
+
+/// `roundRect`'s own ECMA-376 default `adj` (its `a:avLst` ships
+/// `<a:gd name="adj" fmla="val 16667"/>`) — the corner radius as
+/// thousandths of a percent of the shape's shorter side, i.e. 16.667%.
+/// Used whenever a deck's `a:prstGeom` carries an empty or absent
+/// `a:avLst` (by far the common case: PowerPoint and Google Slides both
+/// emit a bare `<a:avLst/>` for an unmodified rounded rectangle).
+pub const ROUND_RECT_DEFAULT_ADJ: i32 = 16_667;
+
+/// The inclusive upper bound `roundRect`'s own `pin 0 adj 50000` guide
+/// formula clamps `adj` to (50% of the shorter side — the point at which
+/// the two corner arcs on a side meet and the shape becomes a stadium,
+/// or a circle when the shape is square).
+pub const ROUND_RECT_MAX_ADJ: i32 = 50_000;
 
 impl PathKind {
     /// This kind's straight-edge polygon vertices, in the shared centered
@@ -227,7 +339,13 @@ impl PathKind {
     #[must_use]
     pub fn polygon_points(self) -> Option<&'static [(f32, f32)]> {
         match self {
-            PathKind::Rect | PathKind::Ellipse => None,
+            // `RoundRect` joins `Rect`/`Ellipse` here for a *different*
+            // reason than those two: they are simple enough to have their
+            // own dedicated backend methods, whereas `RoundRect` is
+            // genuinely not expressible as a fixed vertex list at all (it
+            // has curved edges, and its geometry depends on both `adj`
+            // and the shape's own aspect ratio) — see its own doc comment.
+            PathKind::Rect | PathKind::Ellipse | PathKind::RoundRect { .. } => None,
             // Top, right, bottom, left edge midpoints, in that order.
             PathKind::Diamond => Some(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
             // Top-left, bottom-left, bottom-right — right angle at
@@ -321,6 +439,23 @@ impl PathKind {
                 (1.0, 1.0),
                 (-1.0, 1.0),
                 (0.0, 0.0),
+            ]),
+            // Apex top-center, then clockwise (screen `+y` down): the
+            // right shoulder, the two base vertices, the left shoulder.
+            // `0.618034` is `(√5 − 1)/2` and `0.236068` is `√5 − 2` —
+            // both stored as `f32` literals rounded to six decimal digits
+            // (exact values `0.6180339...`/`0.2360679...`), sub-micro-
+            // pixel of the exact irrational at any plausible render size,
+            // the same precision posture `Self::Dodecagon`'s own rational
+            // guide fractions already use. See this variant's own doc
+            // comment for the full derivation these two constants fall
+            // out of.
+            PathKind::Pentagon => Some(&[
+                (0.0, -1.0),
+                (1.0, -0.236_068),
+                (0.618_034, 1.0),
+                (-0.618_034, 1.0),
+                (-1.0, -0.236_068),
             ]),
         }
     }
@@ -672,6 +807,77 @@ mod tests {
         );
     }
 
+    /// The derivation check that matters most for [`PathKind::Pentagon`],
+    /// because this repo could not consult a real
+    /// `presetShapeDefinitions.xml` for it (licence decision pending, see
+    /// this module's own round-4 provenance note): the stored vertices
+    /// are asserted to be a *genuinely regular* pentagon that has been
+    /// stretched to its bounding box, by undoing the per-axis
+    /// normalization and checking the recovered polygon has five equal
+    /// side lengths and five vertices equidistant from its own center.
+    /// A transcription slip, a swapped constant, or an "eyeballed" vertex
+    /// list would fail this; the exact-value test below would not.
+    #[test]
+    fn pentagon_vertices_describe_a_regular_pentagon_stretched_to_its_bounding_box() {
+        let pts = PathKind::Pentagon
+            .polygon_points()
+            .expect("pentagon is a polygon kind");
+        // Undo the stretch: x was divided by cos18, and y's original
+        // `[-1, sin54]` range was mapped onto `[-1, 1]`.
+        let (cos18, sin54) = (18.0_f64.to_radians().cos(), 54.0_f64.to_radians().sin());
+        let y_scale = 2.0 / (1.0 + sin54);
+        let circle: Vec<(f64, f64)> = pts
+            .iter()
+            .map(|&(x, y)| {
+                (
+                    f64::from(x) * cos18,
+                    (f64::from(y) + 1.0) / y_scale - 1.0,
+                )
+            })
+            .collect();
+        // Every recovered vertex must sit on the unit circle centered at
+        // the origin...
+        for &(x, y) in &circle {
+            let r = x.hypot(y);
+            assert!(
+                (r - 1.0).abs() < 1e-5,
+                "recovered vertex ({x:.6}, {y:.6}) is at radius {r:.6}, not on the unit circle"
+            );
+        }
+        // ...and all five sides must be the same length (regularity).
+        let side = |i: usize| {
+            let (x0, y0) = circle[i];
+            let (x1, y1) = circle[(i + 1) % circle.len()];
+            (x1 - x0).hypot(y1 - y0)
+        };
+        let first = side(0);
+        for i in 1..circle.len() {
+            assert!(
+                (side(i) - first).abs() < 1e-5,
+                "side {i} has length {:.6} but side 0 has {first:.6} -- not a regular pentagon",
+                side(i)
+            );
+        }
+        // The apex must be exactly top-center, and the polygon must
+        // actually reach all four box edges (that is what "stretched to
+        // its bounding box" means, and it is what makes the shape fill
+        // the shape's own extent rather than float inside it).
+        assert_eq!(pts[0], (0.0, -1.0), "apex is top-center");
+        let (min_x, max_x) = (
+            pts.iter().map(|p| p.0).fold(f32::MAX, f32::min),
+            pts.iter().map(|p| p.0).fold(f32::MIN, f32::max),
+        );
+        let (min_y, max_y) = (
+            pts.iter().map(|p| p.1).fold(f32::MAX, f32::min),
+            pts.iter().map(|p| p.1).fold(f32::MIN, f32::max),
+        );
+        assert_eq!(
+            (min_x, max_x, min_y, max_y),
+            (-1.0, 1.0, -1.0, 1.0),
+            "the pentagon must touch all four edges of its bounding box"
+        );
+    }
+
     /// `polygon_points` STRUCTURE, not just "returns `Some`": every vertex
     /// must be exact, in the documented order, and Rect/Ellipse must stay
     /// `None` (they paint via dedicated non-polygon backend methods, not
@@ -680,6 +886,15 @@ mod tests {
     fn polygon_points_returns_the_exact_documented_vertices_for_each_kind() {
         assert_eq!(PathKind::Rect.polygon_points(), None);
         assert_eq!(PathKind::Ellipse.polygon_points(), None);
+        assert_eq!(
+            PathKind::RoundRect {
+                adj: ROUND_RECT_DEFAULT_ADJ
+            }
+            .polygon_points(),
+            None,
+            "roundRect has curved edges -- it must never be paintable \
+             through the straight-edge polygon path"
+        );
         assert_eq!(
             PathKind::Diamond.polygon_points(),
             Some([(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)].as_slice())
@@ -818,6 +1033,22 @@ mod tests {
             ),
             "the hourglass's own repeated center vertex must survive \
              verbatim, not get deduplicated"
+        );
+        assert_eq!(
+            PathKind::Pentagon.polygon_points(),
+            Some(
+                [
+                    (0.0, -1.0),
+                    (1.0, -0.236_068),
+                    (0.618_034, 1.0),
+                    (-0.618_034, 1.0),
+                    (-1.0, -0.236_068),
+                ]
+                .as_slice()
+            ),
+            "apex top-center, then clockwise; the two magnitudes are the \
+             golden-ratio constants (√5−1)/2 and √5−2 this variant's own \
+             doc comment derives"
         );
     }
 

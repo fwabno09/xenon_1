@@ -3265,9 +3265,32 @@ fn real_world_cxnsp_resolves_geometry_and_stroke_through_the_actual_cli_entry_po
 /// it never even entered `ShapeTree::shapes`. This is the slide's *only*
 /// shape, so it also proves the honest half of the claim: a `GraphicFrame`
 /// has no `p:spPr` at all (see [`xenon_model::tree::ShapeNode::
-/// GraphicFrame`]'s own doc comment), so nothing paints for it -- the
-/// canvas must resolve real geometry yet stay blank, not gain a
-/// fabricated outline just because the shape is now "supported".
+/// GraphicFrame`]'s own doc comment), so **the frame itself** still never
+/// resolves a fill or a stroke of its own -- no fabricated outline just
+/// because the shape is now "supported".
+///
+/// **Amended when `xenon_core::table` landed.** This test previously also
+/// asserted the whole 1280x720 canvas stayed *blank*, on the reasoning
+/// that "this slide's only shape is a graphicFrame, which paints
+/// nothing". That reasoning was right about the frame and wrong about the
+/// slide: the frame's `a:graphicData` payload is a real `a:tbl` whose
+/// cells carry their own borders and text, and a real PowerPoint export of
+/// this exact slide paints a full 2x3 cell grid. The blank-canvas
+/// assertion was therefore pinning a rendering *bug* (the entire table
+/// missing, measured at 0.880% differing pixels against that export), and
+/// is replaced below by the two invariants that are actually true and
+/// worth protecting:
+///
+/// 1. the frame's own id still resolves neither a fill nor a stroke
+///    (unchanged, and the reason the original test existed), and
+/// 2. every pixel the slide does paint lies inside the frame's own
+///    resolved bounds -- a strictly stronger statement than "blank" about
+///    not fabricating pixels somewhere a `graphicFrame` never was.
+///
+/// Its sibling `graphicframe_gets_no_fabricated_outline_through_the_simple_and_chain_entry_points_either`
+/// still asserts a genuinely blank canvas and still passes untouched:
+/// those two entry points do not run `resolve_slide_scene_with_theme` at
+/// all, so no table expansion reaches them.
 #[test]
 fn real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels() {
     let Some(bytes) = test_examples_google_slides_or_skip("gslides_004_table_heavy_3sl.pptx")
@@ -3303,16 +3326,40 @@ fn real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels() {
         "a graphicFrame must never fabricate a stroke"
     );
 
-    // Render for real through the actual CLI entry point: geometry
-    // resolves (proven above), but since this slide's only shape paints
-    // nothing, the canvas must stay genuinely blank.
+    // Render for real through the actual CLI entry point. The frame's own
+    // `a:tbl` payload now paints (`xenon_core::table`), so the canvas is
+    // no longer blank -- but every painted pixel must still lie inside the
+    // frame's own resolved box. Bounds computed from the *authored* EMU
+    // geometry asserted just above, never read back off the image:
+    // x in [685800, 685800+7772400] EMU -> [72, 888] px, y in [900000,
+    // 900000+4400000] -> [94.49, 556.49] px, each widened by one pixel for
+    // the half-border-width overhang a mitred grid rule legitimately has.
     let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert_eq!((w, h), (1280, 720));
+    let mut painted = 0usize;
+    let mut outside = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if pixels[i] == 255 && pixels[i + 1] == 255 && pixels[i + 2] == 255 {
+                continue;
+            }
+            painted += 1;
+            if !(71..=889).contains(&x) || !(93..=558).contains(&y) {
+                outside += 1;
+            }
+        }
+    }
     assert!(
-        all_pixels_white(&pixels),
-        "this slide's only shape is a graphicFrame, which paints nothing -- the canvas \
-         must stay blank, not gain a fabricated outline"
+        painted > 0,
+        "the frame's own a:tbl payload must paint a real cell grid -- a blank \
+         canvas here is the whole-table-missing bug xenon_core::table closes"
+    );
+    assert_eq!(
+        outside, 0,
+        "every painted pixel must lie inside the graphicFrame's own resolved \
+         bounds; {outside} of {painted} fell outside"
     );
 }
 

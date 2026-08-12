@@ -831,6 +831,25 @@ fn paint_scene(
                     backend.stroke_quad_ellipse(&quad, stroke, width_px, style);
                 }
             }
+            PathKind::RoundRect { adj } => {
+                // Curved-edge geometry, so this preset gets its own
+                // backend entry points rather than the shared polygon
+                // ones — see `PathKind::RoundRect`'s own doc comment for
+                // why a vertex list cannot express it. Same
+                // image-is-unclipped scope limit as the polygon arm below
+                // (only `Ellipse` clips an image to its own outline so
+                // far); `adj` is clamped inside the backend, not here.
+                if let Some(image) = &image {
+                    backend.fill_quad_image(&quad, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_round_rect_gradient(&quad, *adj, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_round_rect(&quad, *adj, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_round_rect(&quad, *adj, stroke, width_px, style);
+                }
+            }
             PathKind::Diamond
             | PathKind::RightTriangle
             | PathKind::Triangle
@@ -842,14 +861,15 @@ fn paint_scene(
             | PathKind::FlowChartOffpageConnector
             | PathKind::FlowChartPunchedCard
             | PathKind::FlowChartMerge
-            | PathKind::FlowChartCollate => {
+            | PathKind::FlowChartCollate
+            | PathKind::Pentagon => {
                 // The straight-edge polygon inscribed in `quad`'s true
                 // parallelogram (RN-REQ-16 extended to these presets the
                 // same way it already covers `Ellipse`) — `polygon_points`
-                // is `None` only for `Rect`/`Ellipse`, both handled by
-                // their own arms above, so this is always `Some` here; an
-                // empty slice degrades to painting nothing rather than
-                // panicking.
+                // is `None` only for `Rect`/`Ellipse`/`RoundRect`, all
+                // handled by their own arms above, so this is always
+                // `Some` here; an empty slice degrades to painting
+                // nothing rather than panicking.
                 let points = kind.polygon_points().unwrap_or(&[]);
                 if let Some(image) = &image {
                     // Full rectangular quad, not clipped to the polygon —
@@ -1624,6 +1644,102 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
 
+/// Sub-pixel units per device pixel for [`fresh_baseline_subpx`] — a
+/// power of two so the `as f32 / BASELINE_SUBPX` at the one consuming
+/// call site is an *exact* IEEE-754 division (an exponent decrement, no
+/// mantissa rounding), keeping the painted baseline bit-identical across
+/// runs and platforms (RN-REQ-2's byte-identical-output requirement).
+/// 64 (1/64 px ≈ 0.016 px) is far finer than the ~0.1px accuracy the
+/// first-baseline model itself was measured to, so the grid contributes
+/// no error of its own; nothing here relies on that exact value.
+const BASELINE_SUBPX: i64 = 64;
+
+/// A line's own *fresh* baseline, in 1/[`BASELINE_SUBPX`] device pixels —
+/// the one place this crate converts the baseline's EMU quantity into a
+/// device position.
+///
+/// **One EMU quantity, one rounding.** A baseline is `(line_index + 1) *
+/// sz_emu + line_top_offset_emu`. That exact expression is what
+/// `xenon_core::render::build_glyph_runs` builds
+/// [`GlyphRunPaint::line_top_offset_emu`] *against* (its own
+/// vertical-origin pass folds `a:bodyPr@tIns`, the font's own
+/// first-baseline `OS/2.usWinAscent` correction, `a:spcBef`/`a:spcAft`
+/// paragraph gaps and `a:lnSpc`'s own per-line delta into that single EMU
+/// number), and it is the same expression that function's own bullet pass
+/// solves *backwards* to land an `a:buChar` glyph on the identical
+/// baseline as the text it marks. So it crosses the EMU-to-device
+/// boundary through exactly one `xenon_layout::math::round_emu` call —
+/// ARCH-REQ-18's one-rounding-site rule applied to the quantity as a
+/// whole, not to each half separately.
+///
+/// **Two measured errors this replaced.** Both were found by diffing this
+/// engine's own renders against real PowerPoint PNG exports of this
+/// repo's fidelity corpus, so both numbers below are observations, not
+/// derivations. The previous expression was `line_number * ppem +
+/// emu_to_px_scaled(line_top_offset_emu, scale_fx)`:
+///
+/// 1. *Two independent roundings, added.* Rounding is not additive — two
+///    halves that each round the same way sum their biases, and once that
+///    sum passes half a pixel the total lands a full row off. On
+///    `gslides_001_minimal_outline_3sl.pptx` slide 1 (a plain 32pt text
+///    box, default `a:bodyPr@tIns`, Carlito's 1950/2048 `usWinAscent`):
+///    `sz_emu = 406_400` rounds 42.667 -> 43 (+0.333) and
+///    `line_top_offset_emu = 26_274` rounds 2.758 -> 3 (+0.242), so the
+///    halves summed to 46 where the whole rounds to 45 — every glyph on
+///    that line painted a full pixel low.
+///
+/// 2. *Snapping to a whole device row at all.* PowerPoint does not. Its
+///    own exported baselines, recovered by sub-pixel registration against
+///    this engine's renders, sit at fractional device positions that
+///    track the unrounded `box_y + tIns + winAscent * size` model to
+///    within 0.02–0.13 px across every text box in the four fixtures this
+///    was measured on (`gslides_001_minimal_outline_3sl`,
+///    `gslides_006_long_outline_50sl`, `gslides_007_multi_layout_6sl`,
+///    `gslides_002_text_heavy_4sl`). The model was therefore already
+///    right; rounding its result to an integer row was throwing away up
+///    to half a pixel of it. `gslides_007_multi_layout_6sl.pptx` slide 2
+///    is the clearest case: model 122.503, PowerPoint 122.38, and an
+///    integer snap is forced to answer 123 — half a pixel of pure
+///    quantisation error on a value that was correct to a tenth.
+///
+/// Returning sub-pixel units rather than a rounded row is what lets the
+/// caller keep that accuracy; the value is consumed as `as f32 /
+/// BASELINE_SUBPX`, an exact division (see that constant's own doc
+/// comment). Pinned by [`tests::
+/// fresh_baseline_rounds_the_whole_emu_quantity_once_not_each_half_separately`]
+/// and [`tests::fresh_baseline_resolves_below_a_whole_device_pixel`].
+///
+/// `line_index + 1` saturates rather than wrapping, and the EMU multiply/
+/// add saturate too, for the same REL-REQ-5 reason [`paint_glyph_run`]'s
+/// own doc comment gives for the original `saturating_add`: a `u32::MAX`
+/// line index is not producible by any caller this engine ships, but a
+/// bare `+`/`*` would panic in debug and wrap in release. The conversion
+/// itself widens to `i128` first, so even a saturated EMU input converts
+/// without overflow.
+fn fresh_baseline_subpx(
+    line_index: u32,
+    sz_emu: i64,
+    line_top_offset_emu: i64,
+    scale_fx: i64,
+) -> i64 {
+    let line_number = i64::from(line_index).saturating_add(1);
+    let baseline_emu = line_number
+        .saturating_mul(sz_emu)
+        .saturating_add(line_top_offset_emu);
+    // Structurally [`emu_to_px_scaled`]'s own `round_emu(emu * scale_fx,
+    // 9525 * SCALE_FX_ONE)` with `BASELINE_SUBPX` folded into the
+    // numerator: the same single rounding site, the same call, just
+    // landing on a finer grid. Written here rather than added to
+    // `xenon_layout::math` as a general `emu_to_subpx_scaled` because
+    // only this one quantity is *measured* to need sub-pixel resolution
+    // today -- a new cross-crate public API would be a wider claim than
+    // the evidence above supports.
+    xenon_layout::math::round_emu(
+        i128::from(baseline_emu) * i128::from(scale_fx) * i128::from(BASELINE_SUBPX),
+        i128::from(EMU_PER_PX_AT_SCALE_1) * i128::from(SCALE_FX_ONE),
+    )
+}
+
 /// Paint one shape's own resolved [`GlyphRunPaint`] — see
 /// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs`]'s
 /// own doc comment for the documented pen-origin/baseline
@@ -1867,19 +1983,40 @@ fn paint_glyph_run(
     let bold_stroke_width_px =
         (!has_font_override && run.bold).then_some(ppem * FAUX_BOLD_WIDTH_RATIO);
     let apply_faux_italic = !has_font_override && run.italic;
+    // The shape's own vertical text offset (top inset + vertical-anchor
+    // centering, `GlyphRunPaint::line_top_offset_emu`) is folded into
+    // each *fresh* baseline here; a continuing same-line run inherits it
+    // via `shared_baseline_y` and so never re-adds it. The whole
+    // `(line_index + 1) * sz_emu + line_top_offset_emu` EMU quantity
+    // crosses into device space through exactly one rounding, inside
+    // `fresh_baseline_subpx`, and lands on a sub-pixel grid rather than a
+    // whole device row -- see that function's own doc comment for the two
+    // measured errors (a full-pixel double-rounding bias, and up to half a
+    // pixel of pure row-snapping) that arrangement replaced.
+    //
+    // `#[allow(cast_precision_loss)]` on the `as f32`: a real baseline is
+    // a few thousand sub-pixel units, far inside f32's exact-integer
+    // range, and the `/ BASELINE_SUBPX` that follows is exact (that
+    // constant's own doc comment) -- so this conversion is lossless in
+    // practice and deterministic in all cases.
     let baseline_y = shared_baseline_y.unwrap_or_else(|| {
         #[allow(clippy::cast_precision_loss)]
-        let line_number = run.line_index.saturating_add(1) as f32;
-        // The shape's own vertical text offset (top inset + vertical-anchor
-        // centering, `GlyphRunPaint::line_top_offset_emu`) is folded into
-        // each *fresh* baseline here; a continuing same-line run inherits it
-        // via `shared_baseline_y` and so never re-adds it. Sub-pixel for
-        // the same reason as every other quantity here: `line_number *
-        // ppem` is already fractional once `ppem` is, and rounding only
-        // this one addend to a whole pixel would re-introduce a per-line
-        // vertical quantization on top of an otherwise exact baseline.
-        let top_offset_px = emu_to_px_subpixel(run.line_top_offset_emu, scale_fx);
-        line_number * ppem + top_offset_px
+        // A fresh line's baseline is ONE EMU quantity --
+        // `(line_index + 1) * sz_emu + line_top_offset_emu` -- and is taken
+        // through exactly ONE `round_emu` onto a 1/64-px grid by
+        // `fresh_baseline_subpx`, rather than rounding its two halves
+        // separately and adding them (which could land a full device pixel
+        // low: 42.667 -> 43 plus 2.758 -> 3 sums to 46 where the whole
+        // 45.425 rounds to 45). Keeping the whole expression in integer EMU
+        // also means the fractional-`ppem` problem never arises here at
+        // all -- `ppem` is never materialized as a separate rounded addend
+        // on this path. `BASELINE_SUBPX` is a power of two, so the `as f32`
+        // division below is exact and determinism is preserved.
+        let subpx =
+            fresh_baseline_subpx(run.line_index, sz_emu, run.line_top_offset_emu, scale_fx) as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let denom = BASELINE_SUBPX as f32;
+        subpx / denom
     });
     // This run's own private vertical paint offset (superscript/subscript)
     // -- applied to glyphs/decorations below, never to the `baseline_y`
@@ -3375,6 +3512,163 @@ mod tests {
         assert!(
             top2 > top0,
             "line_index 2 must paint strictly below line_index 0: top0={top0} top2={top2}"
+        );
+    }
+
+    /// A line's own baseline is **one** EMU quantity — `(line_index + 1) *
+    /// sz_emu + line_top_offset_emu`, the exact formula
+    /// `xenon_core::render::build_glyph_runs` already builds
+    /// [`GlyphRunPaint::line_top_offset_emu`] against and that its own
+    /// bullet pass already solves backwards — so it must cross the
+    /// EMU-to-device boundary through **one** `xenon_layout::math::
+    /// round_emu` call, not two independently-rounded halves added
+    /// together in device space (ARCH-REQ-18's one-rounding-site rule;
+    /// [`super::fresh_baseline_subpx`]'s own doc comment has the full
+    /// derivation and the measurements).
+    ///
+    /// **The real, measured 1px error this pins**, taken straight off a
+    /// fixture in this repo's own fidelity corpus
+    /// (`Test_Examples/google_slides/gslides_001_minimal_outline_3sl.pptx`
+    /// slide 1: a plain 32pt text box at `a:off@y=685800`, default
+    /// `a:bodyPr@tIns`, Carlito's own `OS/2.usWinAscent` of 1950/2048):
+    /// `sz_emu = 406_400` (42.667px) and `line_top_offset_emu = 26_274`
+    /// (2.758px). Rounded *separately* to whole device rows those become
+    /// `43 + 3 = 46`; the whole quantity is 45.425. The separately-rounded
+    /// arrangement therefore painted every glyph on that line a full
+    /// device pixel below where PowerPoint's own PNG export puts it,
+    /// because both halves happened to round the same direction and their
+    /// two upward biases (+0.333 and +0.242) summed past a whole pixel.
+    ///
+    /// Asserted on the arithmetic rather than on painted ink rows: the
+    /// three candidate models differ by well under a pixel here, so an
+    /// ink-row assertion would be pinning Ahem's own glyph geometry and
+    /// the rasterizer's coverage threshold as much as this crate's
+    /// rounding. [`fresh_baseline_resolves_below_a_whole_device_pixel`]
+    /// covers the "and it actually reaches the paint" half.
+    #[test]
+    fn fresh_baseline_rounds_the_whole_emu_quantity_once_not_each_half_separately() {
+        // 32pt -> 406_400 EMU -> 42.667px: a size whose own EMU-to-px
+        // conversion is deliberately *not* exact, which is what makes the
+        // double-rounding bias observable at all.
+        let got = super::fresh_baseline_subpx(0, 406_400, 26_274, SCALE_FX_ONE);
+        // round_emu(432_674 * 64, 9525) = 2907 sixty-fourths = 45.422px,
+        // within 0.004px of the exact 45.4251.
+        assert_eq!(
+            got, 2907,
+            "the whole 432_674 EMU baseline must round once, to 2907/64 = 45.422px; \
+             2944 (= 46px) is the two-separate-roundings bug (43 + 3) and 2880 (= 45px) \
+             is the correctly-rounded-but-then-snapped-to-a-whole-row model"
+        );
+        // The same run's own zero-offset baseline, for the record: the
+        // engine's line advance is the em, and 406_400 EMU is 42.667px.
+        assert_eq!(super::fresh_baseline_subpx(0, 406_400, 0, SCALE_FX_ONE), 2731);
+        // `line_index` scales the em, not the top offset: line 2's own
+        // baseline is three ems plus one top offset, still one rounding.
+        assert_eq!(
+            super::fresh_baseline_subpx(2, 406_400, 26_274, SCALE_FX_ONE),
+            xenon_layout::math::round_emu((3 * 406_400 + 26_274) * 64, 9525)
+        );
+    }
+
+    /// The baseline must land on a **sub-pixel** grid, not a whole device
+    /// row — and that resolution must actually reach the painted glyphs,
+    /// not merely exist inside
+    /// [`super::fresh_baseline_subpx`]'s arithmetic.
+    ///
+    /// **Why sub-pixel at all** (the measurement, in full in that
+    /// function's own doc comment): real PowerPoint does not snap text
+    /// baselines to whole device rows. Its own exported baselines,
+    /// recovered by sub-pixel registration against this engine's renders
+    /// of the same fixtures, sit at fractional positions matching the
+    /// unrounded `box_y + tIns + winAscent * size` model to within
+    /// 0.02–0.13 px. Snapping the engine's own (already accurate) model
+    /// output to an integer row was throwing away up to half a pixel of
+    /// that accuracy.
+    ///
+    /// Two top offsets are chosen to fall inside the **same** whole device
+    /// row but a quarter of a pixel apart: `0` -> 42.672px and `2_381` ->
+    /// 42.922px, both of which round to row 43. Any whole-row baseline
+    /// model must therefore render these two byte-identically; a
+    /// sub-pixel one cannot. Byte inequality of the two PNGs is the whole
+    /// assertion — deliberately not a specific pixel value, so this does
+    /// not re-pin the rasterizer's own anti-aliasing behavior.
+    #[test]
+    fn fresh_baseline_resolves_below_a_whole_device_pixel() {
+        // Both land in row 43; they differ by 16 sixty-fourths = 0.25px.
+        assert_eq!(super::fresh_baseline_subpx(0, 406_400, 0, SCALE_FX_ONE), 2731);
+        assert_eq!(
+            super::fresh_baseline_subpx(0, 406_400, 2_381, SCALE_FX_ONE),
+            2747
+        );
+        assert_eq!(
+            xenon_layout::math::emu_to_px_scaled(406_400, SCALE_FX_ONE),
+            xenon_layout::math::emu_to_px_scaled(406_400 + 2_381, SCALE_FX_ONE),
+            "the premise of this test: a whole-row model cannot tell these two apart"
+        );
+
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px at scale 1.0
+            slide_h_emu: 1_905_000,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 3200i32;
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let render_with_offset = |line_top_offset_emu: i64| {
+            let run = GlyphRunPaint {
+                line_index: 0,
+                sz_centipt,
+                color: Rgba8::BLACK,
+                bold: false,
+                italic: false,
+                font_bytes: None,
+                underline: TextDecoration::None,
+                strike: TextDecoration::None,
+                baseline_shift_pct1000: 0,
+                line_start_offset_emu: 0,
+                line_top_offset_emu,
+                glyphs: vec![glyph],
+            };
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run)],
+                font_test_data::AHEM,
+            )
+            .expect("renders with a single glyph run")
+        };
+        let flat = render_with_offset(0);
+        let quarter = render_with_offset(2_381);
+        assert_ne!(
+            flat, quarter,
+            "a quarter-pixel difference in a line's own baseline must reach the painted \
+             glyphs; identical PNGs mean the baseline was snapped back to a whole device row"
+        );
+        // Determinism (RN-REQ-2) still holds on the finer grid.
+        assert_eq!(
+            quarter,
+            render_with_offset(2_381),
+            "a sub-pixel baseline must still render byte-identically across runs"
         );
     }
 

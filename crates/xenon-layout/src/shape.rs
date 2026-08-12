@@ -86,13 +86,83 @@ pub trait Shaper {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RustybuzzShaper;
 
+/// The one place this engine deviates from HarfBuzz's own default feature
+/// selection, and why.
+///
+/// rustybuzz shapes with HarfBuzz's default plan whenever the caller passes
+/// an empty feature slice. For horizontal text that plan turns on `calt`,
+/// `clig`, `curs`, `dist`, `kern`, `liga` and `rclt`, plus the common
+/// `abvm`/`blwm`/`ccmp`/`locl`/`mark`/`mkmk`/`rlig` set — read directly out
+/// of rustybuzz's own `hb::ot_shape::collect_features`
+/// (`HORIZONTAL_FEATURES`/`COMMON_FEATURES`), not assumed. That is the
+/// right default for a general-purpose text stack. It is the **wrong**
+/// default for this engine, whose entire correctness criterion is
+/// "whatever PowerPoint's own DirectWrite stack put on the page".
+///
+/// **Measured, not assumed.** Rendering the fidelity corpus against real
+/// PowerPoint PNG exports showed PowerPoint applies **no standard Latin
+/// ligatures**. The clearest single instance, at 32pt where it is
+/// unambiguous in the raster: `gslides_001_minimal_outline_3sl.pptx`
+/// slide 1's title "Slide 1: fjord" renders in PowerPoint with the `f`'s
+/// crossbar visibly *stopping* before the `j`'s stem — two separate glyphs
+/// — where this engine painted one continuous crossbar running straight
+/// through the `j`, which is Carlito's own `fj` ligature (`liga`, lookup
+/// 37, `latn/dflt`) firing. The same divergence is measurable as a width
+/// error wherever a ligature-bearing pair occurs: Carlito's
+/// three-component `tti` ligature makes "lattice" 60 design units (~1.1 px
+/// at 28pt/96dpi) narrower than the unligated form, dragging the whole
+/// remainder of that line left of PowerPoint's own.
+///
+/// Only `liga` (standard ligatures) and `clig` (contextual ligatures) are
+/// switched off. Deliberately **not** touched:
+/// * `rlig` — *required* ligatures. Turning these off would mis-render
+///   scripts where a ligature is not a stylistic nicety but the only
+///   correct form (Arabic lam-alef being the canonical case).
+/// * `kern` — a GPOS feature, unaffected by ligature policy, and one
+///   PowerPoint demonstrably does apply (Carlito's own "AV" pair shapes
+///   tighter than the two glyphs' bare `hmtx` widths, matching the
+///   reference raster). Disabling it was measured too, and made every
+///   text-bearing comparison worse.
+/// * `calt`/`rclt`, `ccmp`, `locl`, `mark`/`mkmk` — contextual alternates,
+///   glyph composition/decomposition, localized forms and mark attachment.
+///   None produced a measurable divergence from the reference, and all are
+///   load-bearing for non-Latin scripts.
+///
+/// `dlig` (discretionary ligatures — Carlito carries `ch`/`ck`/`ct`/`st`/
+/// `ij`) is already off in HarfBuzz's default plan and stays off; it is
+/// named here only so a later reader need not re-derive that.
+///
+/// A fixed `const` slice, applied over the whole buffer: shaping stays a
+/// pure function of (font bytes, text) with no run-time-assembled or
+/// order-dependent state, so DET-REQ-3's byte-identical-output-every-run
+/// guarantee is untouched.
+/// Built as struct literals rather than through `rustybuzz::Feature::new`
+/// only because the latter is not a `const fn` (it normalizes a
+/// `RangeBounds` at run time); `start: 0, end: u32::MAX` is exactly what
+/// `new(tag, value, ..)` produces for an unbounded range, read from that
+/// function's own body rather than guessed.
+const POWERPOINT_SHAPING_FEATURES: [rustybuzz::Feature; 2] = [
+    rustybuzz::Feature {
+        tag: rustybuzz::ttf_parser::Tag::from_bytes(b"liga"),
+        value: 0,
+        start: 0,
+        end: u32::MAX,
+    },
+    rustybuzz::Feature {
+        tag: rustybuzz::ttf_parser::Tag::from_bytes(b"clig"),
+        value: 0,
+        start: 0,
+        end: u32::MAX,
+    },
+];
+
 impl Shaper for RustybuzzShaper {
     fn shape(&self, font_bytes: &[u8], text: &str) -> Option<ShapedRun> {
         let face = rustybuzz::Face::from_slice(font_bytes, 0)?;
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
         buffer.set_direction(rustybuzz::Direction::LeftToRight);
-        let output = rustybuzz::shape(&face, &[], buffer);
+        let output = rustybuzz::shape(&face, &POWERPOINT_SHAPING_FEATURES, buffer);
         let glyphs = output
             .glyph_infos()
             .iter()

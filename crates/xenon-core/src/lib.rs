@@ -115,6 +115,14 @@ pub mod presentation;
 pub mod render;
 pub(crate) mod render_opts;
 pub mod shape_kind;
+/// DrawingML tables (`p:graphicFrame/a:graphic/a:graphicData/a:tbl`)
+/// expanded into paintable per-cell geometry, fills, borders and text —
+/// the first slice that puts a table on the canvas at all. See the
+/// module's own doc comment for the design (synthetic per-cell shapes in
+/// the paint vocabulary the pipeline already has, so no raster change was
+/// needed) and for the substantial list of table features it honestly
+/// does not cover yet.
+pub mod table;
 pub mod text;
 pub mod theme;
 /// SPEC-07 API-REQ-18's Timeline IR serializer — the only production

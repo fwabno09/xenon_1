@@ -22,7 +22,7 @@
 
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{ShapeNode, ShapeTree};
-use xenon_raster::scene::PathKind;
+use xenon_raster::scene::{PathKind, ROUND_RECT_DEFAULT_ADJ};
 use xenon_xml::emit::UnknownBag;
 
 /// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:prstGeom` child and
@@ -102,8 +102,64 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
         // comment) — both alias the same variant.
         "flowChartMerge" | "flowChartOfflineStorage" => PathKind::FlowChartMerge,
         "flowChartCollate" => PathKind::FlowChartCollate,
+        // Round 4, and the two entries here that were *not* verified
+        // against a real `presetShapeDefinitions.xml` copy the way rounds
+        // 2 and 3 were: vendoring/transcribing that file is blocked in
+        // this repo pending a human licence decision, so both geometries
+        // are hand-derived from first principles instead — each
+        // derivation is written out in full in the corresponding
+        // `xenon_raster::scene::PathKind` variant's own doc comment, and
+        // each is corroborated empirically against a real
+        // PowerPoint-rendered reference bitmap.
+        //
+        // `pentagon` is the regular apex-at-top pentagon; ECMA-376's
+        // separate right-pointing "pentagon arrow" is a *different*
+        // preset name (`homePlate`) and stays unmapped, so there is no
+        // ambiguity to resolve here.
+        "pentagon" => PathKind::Pentagon,
+        // `roundRect` is the first preset this module maps that carries a
+        // real adjust value, so it is also the first that reads
+        // `a:avLst` rather than only `@prst` -- an empty or absent
+        // `a:avLst` (what both PowerPoint and Google Slides emit for an
+        // unmodified rounded rectangle) means "use the preset's own
+        // default", never "no rounding".
+        "roundRect" => PathKind::RoundRect {
+            adj: extract_adj(text).unwrap_or(ROUND_RECT_DEFAULT_ADJ),
+        },
         _ => PathKind::Rect,
     })
+}
+
+/// The `val N` payload of the `<a:gd name="adj" .../>` child of an
+/// `a:prstGeom`'s own `a:avLst`, or `None` when there is no such child
+/// (an empty `<a:avLst/>`, an absent one, a differently-named guide, or
+/// any `fmla` this narrow reader does not recognize) — callers substitute
+/// the preset's own documented default in that case.
+///
+/// Deliberately narrow: it recognizes only the literal `fmla="val N"`
+/// form, which is the only form an `a:avLst` adjust value ever takes in
+/// practice (the *computed* `gdLst` formulas — `*/`, `pin`, `+-`, … —
+/// live in the preset's own definition, not in a deck's `a:avLst`). An
+/// unrecognized or out-of-range value yields `None` rather than a
+/// partially-parsed number, so a malformed deck falls back to the
+/// preset default instead of rendering an arbitrary radius (REL-REQ-5:
+/// no panic, and no fabricated value either).
+///
+/// Only the *first* `adj`-named guide is read. Presets with several
+/// adjust values name them `adj1`/`adj2`/… and are not mapped by this
+/// module at all yet, so there is no multi-guide case to get wrong here.
+fn extract_adj(prst_geom_text: &str) -> Option<i32> {
+    let mut search_from = 0usize;
+    while let Some(rel) = prst_geom_text[search_from..].find("<a:gd ") {
+        let tag_start = search_from + rel;
+        search_from = tag_start + "<a:gd ".len();
+        if extract_own_attr(prst_geom_text, tag_start, "name").as_deref() != Some("adj") {
+            continue;
+        }
+        let fmla = extract_own_attr(prst_geom_text, tag_start, "fmla")?;
+        return fmla.strip_prefix("val ")?.trim().parse::<i32>().ok();
+    }
+    None
 }
 
 /// [`prst_geom_kind`], defaulted to [`PathKind::Rect`] when absent or
@@ -429,6 +485,167 @@ mod tests {
         );
         let collate = bag_with(br#"<a:prstGeom prst="flowChartCollate"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&collate), Some(PathKind::FlowChartCollate));
+    }
+
+    /// RED-then-green proof for this round's two additions, deliberately
+    /// written in the form that *compiles against the pre-change API* so
+    /// the initial failure was a real assertion failure (both presets
+    /// silently falling back to `Rect`) rather than merely a
+    /// missing-variant compile error. Kept as a regression guard: the
+    /// exact-value tests below would still pass if someone reintroduced
+    /// a `Rect` fallback under a new name, this one would not.
+    #[test]
+    fn prst_geom_kind_does_not_fall_back_to_rect_for_round_rect_or_pentagon() {
+        let round_rect = bag_with(br#"<a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>"#);
+        assert_ne!(
+            prst_geom_kind(&round_rect),
+            Some(PathKind::Rect),
+            "roundRect must not silently render as a sharp-cornered rectangle"
+        );
+        let pentagon = bag_with(br#"<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom>"#);
+        assert_ne!(
+            prst_geom_kind(&pentagon),
+            Some(PathKind::Rect),
+            "pentagon must not silently render as a rectangle"
+        );
+    }
+
+    /// Round 4: both new presets pinned to their own *specific* kind, and
+    /// `roundRect`'s empty-`avLst` case pinned to the preset's own
+    /// documented default adjust value rather than to zero (a zero
+    /// radius would render sharp corners — the very bug this round
+    /// fixes — while still being a non-`Rect` `PathKind`, so the
+    /// `assert_ne!` guard above cannot catch it and this must).
+    #[test]
+    fn prst_geom_kind_reads_round4_presets_to_their_own_distinct_kinds() {
+        let pentagon = bag_with(br#"<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&pentagon), Some(PathKind::Pentagon));
+        let empty_av = bag_with(br#"<a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&empty_av),
+            Some(PathKind::RoundRect {
+                adj: ROUND_RECT_DEFAULT_ADJ
+            }),
+            "an empty a:avLst means the preset's own default radius, not zero"
+        );
+        let no_av = bag_with(br#"<a:prstGeom prst="roundRect"/>"#);
+        assert_eq!(
+            prst_geom_kind(&no_av),
+            Some(PathKind::RoundRect {
+                adj: ROUND_RECT_DEFAULT_ADJ
+            }),
+            "an absent a:avLst behaves identically to an empty one"
+        );
+    }
+
+    /// A deck-authored, non-default `adj` must actually reach the
+    /// `PathKind` — a reader that recognized `roundRect` but always
+    /// returned the default would pass every other test in this file.
+    #[test]
+    fn prst_geom_kind_reads_a_non_default_round_rect_adjust_value() {
+        let bag = bag_with(
+            br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::RoundRect { adj: 25_000 })
+        );
+    }
+
+    /// Adversarial `a:avLst` content must never panic and must never
+    /// yield a half-parsed radius: every one of these falls back to the
+    /// preset default (REL-REQ-5). Includes a *differently-named* guide
+    /// (`adj2`) that must not be mistaken for `adj` by a substring match,
+    /// and a non-`val` formula this narrow reader deliberately declines.
+    #[test]
+    fn prst_geom_kind_round_rect_survives_adversarial_adjust_values() {
+        for xml in [
+            br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val "/></a:avLst></a:prstGeom>"#.as_slice(),
+            br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val abc"/></a:avLst></a:prstGeom>"#.as_slice(),
+            br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 99999999999999999999"/></a:avLst></a:prstGeom>"#.as_slice(),
+            br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="*/ ss 1 2"/></a:avLst></a:prstGeom>"#.as_slice(),
+            br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj2" fmla="val 25000"/></a:avLst></a:prstGeom>"#.as_slice(),
+            br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd/></a:avLst></a:prstGeom>"#.as_slice(),
+        ] {
+            let bag = bag_with(xml);
+            assert_eq!(
+                prst_geom_kind(&bag),
+                Some(PathKind::RoundRect {
+                    adj: ROUND_RECT_DEFAULT_ADJ
+                }),
+                "malformed adj must fall back to the preset default, not a \
+                 partially-parsed or fabricated radius: {}",
+                String::from_utf8_lossy(xml)
+            );
+        }
+    }
+
+    /// Out-of-range values are *preserved* here rather than clamped --
+    /// the clamp is the raster layer's own `pin 0 adj 50000` step, so a
+    /// deck's authored value survives a model round-trip unmodified.
+    /// This pins that division of responsibility so a later "helpful"
+    /// clamp added here would be caught.
+    #[test]
+    fn prst_geom_kind_round_rect_preserves_out_of_range_adj_for_the_raster_layer_to_clamp() {
+        let big = bag_with(
+            br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 90000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&big),
+            Some(PathKind::RoundRect { adj: 90_000 })
+        );
+        let negative = bag_with(
+            br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val -5000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&negative),
+            Some(PathKind::RoundRect { adj: -5_000 })
+        );
+    }
+
+    /// Document-position/no-overwrite bar, same as the round-1 and
+    /// round-3 tests above: this round's two kinds interleaved with rect
+    /// and no-`prstGeom` shapes, plus *two* `roundRect`s carrying
+    /// genuinely different adjust values — a bug that resolved `adj`
+    /// once and reused it for every subsequent `roundRect` would pass
+    /// every other test in this file and fail here.
+    #[test]
+    fn slide_path_kinds_distinguishes_every_round4_kind_at_its_own_document_position() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("c#1", Some(br#"<a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>"#)),
+                shape_node("c#2", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                shape_node("c#3", Some(br#"<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom>"#)),
+                shape_node("c#4", None),
+                shape_node(
+                    "c#5",
+                    Some(
+                        br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 40000"/></a:avLst></a:prstGeom>"#,
+                    ),
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert_eq!(
+            slide_path_kinds(&tree),
+            vec![
+                (
+                    ObjectId::from_key("c#1"),
+                    PathKind::RoundRect {
+                        adj: ROUND_RECT_DEFAULT_ADJ
+                    }
+                ),
+                (ObjectId::from_key("c#3"), PathKind::Pentagon),
+                (
+                    ObjectId::from_key("c#5"),
+                    PathKind::RoundRect { adj: 40_000 }
+                ),
+            ],
+            "each shape keeps its own document position and its own adj -- \
+             the second roundRect must not inherit the first one's radius"
+        );
     }
 
     #[test]

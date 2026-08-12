@@ -34,6 +34,7 @@ use crate::fonts::{family_for_typeface, resolve_face, FontFamily, CARLITO_REGULA
 use crate::image::{resolve_slide_background_image, resolve_slide_images};
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{slide_ole_object_ids, slide_path_kinds, slide_unpaintable_ids};
+use crate::table::resolve_slide_tables;
 use crate::text::{
     resolve_slide_paragraph_aligns, resolve_slide_paragraph_bullets, resolve_slide_paragraph_spacing,
     resolve_slide_run_styles, resolve_slide_text_insets, resolve_slide_text_runs_with_chain,
@@ -842,6 +843,35 @@ pub fn resolve_slide_scene_with_theme(
     let paragraph_bullets = resolve_slide_paragraph_bullets(&lifted.tree);
 
     let images = resolve_slide_images(&lifted.tree, &package, part_name);
+
+    // DrawingML tables (`crate::table`). A `p:graphicFrame` is, and stays,
+    // classified unpaintable (`unpaintable` above still lists every one of
+    // them, and `resolve_slide_render_inputs` still filters every one that
+    // is not an OLE placeholder straight out of the scene) -- what this
+    // adds is a set of **new, synthetic per-cell shapes beside the frame**,
+    // each carrying its own box, border, optional fill, insets and text in
+    // exactly the vectors this function already builds for ordinary
+    // shapes. That is what lets a table paint with no change at all to
+    // `build_glyph_runs`, to `xenon_raster::render::paint_scene`, or to
+    // any of the render entry-point signatures -- see `crate::table`'s own
+    // module doc comment for the full account, including the list of table
+    // features this first slice does not cover.
+    //
+    // Appended last, after every ordinary-shape resolver above has run, so
+    // cells paint on top of anything a slide places behind the table (the
+    // scene is painted in vector order) and so the ordinary resolvers'
+    // own output is never perturbed by ids they have never seen.
+    let mut scene = scene;
+    let mut fills = fills;
+    let mut text_runs = text_runs;
+    let mut run_styles = run_styles;
+    let mut text_insets = text_insets;
+    let tables = resolve_slide_tables(&lifted.tree, tree, &scene, part_name, &clr_map, &scheme);
+    scene.shapes.extend(tables.shapes);
+    fills.extend(tables.fills);
+    text_runs.extend(tables.text_runs);
+    run_styles.extend(tables.run_styles);
+    text_insets.extend(tables.text_insets);
 
     Ok(SlideSceneWithFills {
         scene,
