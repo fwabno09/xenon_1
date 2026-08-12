@@ -458,7 +458,7 @@ impl TableStyle {
         if pos.row < start || pos.row >= end {
             return None;
         }
-        let part = if (pos.row - start) % 2 == 0 {
+        let part = if (pos.row - start).is_multiple_of(2) {
             &self.band1_h
         } else {
             &self.band2_h
@@ -477,7 +477,7 @@ impl TableStyle {
         if pos.col < start || pos.col >= end {
             return None;
         }
-        let part = if (pos.col - start) % 2 == 0 {
+        let part = if (pos.col - start).is_multiple_of(2) {
             &self.band1_v
         } else {
             &self.band2_v
@@ -829,9 +829,7 @@ mod tests {
     /// The Office theme's own `a:clrScheme`, with the four slots this
     /// fixture's style actually reaches (`dk1`/`lt1`/`accent1`).
     fn office_scheme() -> ColorScheme {
-        let theme = format!(
-            r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="0E2841"/></a:dk2><a:lt2><a:srgbClr val="E8E8E8"/></a:lt2><a:accent1><a:srgbClr val="156082"/></a:accent1><a:accent2><a:srgbClr val="E97132"/></a:accent2><a:accent3><a:srgbClr val="196B24"/></a:accent3><a:accent4><a:srgbClr val="0F9ED5"/></a:accent4><a:accent5><a:srgbClr val="A02B93"/></a:accent5><a:accent6><a:srgbClr val="4EA72E"/></a:accent6><a:hlink><a:srgbClr val="467886"/></a:hlink><a:folHlink><a:srgbClr val="96607D"/></a:folHlink></a:clrScheme></a:themeElements></a:theme>"#
-        );
+        let theme = r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="0E2841"/></a:dk2><a:lt2><a:srgbClr val="E8E8E8"/></a:lt2><a:accent1><a:srgbClr val="156082"/></a:accent1><a:accent2><a:srgbClr val="E97132"/></a:accent2><a:accent3><a:srgbClr val="196B24"/></a:accent3><a:accent4><a:srgbClr val="0F9ED5"/></a:accent4><a:accent5><a:srgbClr val="A02B93"/></a:accent5><a:accent6><a:srgbClr val="4EA72E"/></a:accent6><a:hlink><a:srgbClr val="467886"/></a:hlink><a:folHlink><a:srgbClr val="96607D"/></a:folHlink></a:clrScheme></a:themeElements></a:theme>"#;
         let tree = RawTree::parse(theme.as_bytes(), &XmlLimits::default()).expect("theme parses");
         crate::theme::read_color_scheme(&tree).expect("scheme reads")
     }

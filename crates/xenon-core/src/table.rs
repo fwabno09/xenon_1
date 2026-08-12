@@ -76,13 +76,15 @@
 //! Deliberately narrow, and each of these is a real, visible gap, not a
 //! rounding error:
 //!
-//! - **Cell fill is `a:solidFill`/`a:noFill` only.** `a:gradFill`,
-//!   `a:blipFill` and `a:pattFill` inside `a:tcPr` (or inside a table
-//!   style's own `a:tcStyle/a:fill`) all resolve to "no fill" — the same
-//!   "absent = no paint, never a fabricated default" posture
-//!   [`crate::render::SlideSceneWithFills::fills`] already takes. A
-//!   gradient-filled cell therefore renders as its background rather than
-//!   as an averaged-out solid.
+//! - **Cell fill is `a:solidFill`, `a:noFill` and *linear* `a:gradFill`.**
+//!   `a:blipFill`/`a:pattFill`/`a:grpFill`, and a `a:gradFill` whose
+//!   geometry is `a:path` (radial/rectangular/shape) rather than `a:lin`,
+//!   all resolve to "no fill" — the same "absent = no paint, never a
+//!   fabricated default" posture
+//!   [`crate::render::SlideSceneWithFills::fills`] already takes, never an
+//!   averaged-out solid stand-in. A table *style*'s own
+//!   `a:tcStyle/a:fill` resolves solid and `a:noFill` only (no built-in
+//!   PowerPoint table style authors anything else there).
 //! - **Diagonals are not read.** `a:lnTlToBr`/`a:lnBlToTr` (`a:tcPr`) and
 //!   `a:tl2br`/`a:tr2bl` (a table style's own `a:tcBdr`) contribute
 //!   nothing: this module's whole paint vocabulary is axis-aligned filled
@@ -135,7 +137,7 @@
 //! index. Same posture as [`crate::theme`]'s own raw-XML readers, and the
 //! same "a future typed read path retires this half" scope note.
 
-use xenon_layout::color::ResolvedColor;
+use xenon_layout::color::{ResolvedColor, ResolvedGradientStop};
 use xenon_layout::fill::{greedy_fill_lines, measure_segmentation};
 use xenon_layout::math::round_emu;
 use xenon_layout::scene::{ResolvedScene, ResolvedShape};
@@ -156,7 +158,7 @@ use crate::table_style::{
 use crate::text::{
     ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_SZ_CENTIPT, DEFAULT_TEXT_COLOR,
 };
-use crate::theme::{resolve_scheme_color_name, ClrMap, ColorScheme};
+use crate::theme::{resolve_scheme_color_name, ClrMap, ColorScheme, ResolvedGradient};
 
 /// ECMA-376's own registered `a:graphicData@uri` for a DrawingML table —
 /// the one `p:graphicFrame` sub-kind this module expands. Recognized
@@ -260,6 +262,17 @@ pub struct SlideTablePaint {
     /// vertical-centering offset already folded into `t`
     /// ([`anchor_extra_top_emu`]).
     pub text_insets: Vec<(ObjectId, TextInsets)>,
+    /// `(cell id, resolved linear gradient)` for every cell whose own
+    /// `a:tcPr/a:gradFill` resolved ([`cell_gradient`]) — the same table
+    /// `crate::theme::resolve_slide_gradient_fills_with_chain` produces
+    /// for ordinary shapes, so `crate::render` densifies and threads it
+    /// through the identical path. **Disjoint from [`Self::fills`]**: a
+    /// cell appearing here never also appears there (ECMA's
+    /// `EG_FillProperties` is a choice group, so a cell has one fill or
+    /// the other, never both), which keeps the raster layer's own
+    /// documented "if a shape is in both, gradients wins" tie-break out of
+    /// play entirely.
+    pub gradients: Vec<(ObjectId, ResolvedGradient)>,
 }
 
 /// The bundled font's own metrics, read once per
@@ -517,8 +530,13 @@ fn expand_table_frame(gf: &GraphicFrame, ctx: &TableCtx<'_>, out: &mut SlideTabl
             ));
             out.text_insets.push((id, insets));
 
-            if let Some(fill) = cell_fill(raw, tc_pr, &cell_style, ctx) {
-                out.fills.push((id, fill));
+            match cell_gradient(raw, tc_pr, ctx) {
+                Some(grad) => out.gradients.push((id, grad)),
+                None => {
+                    if let Some(fill) = cell_fill(raw, tc_pr, &cell_style, ctx) {
+                        out.fills.push((id, fill));
+                    }
+                }
             }
             push_cell_rules(
                 &frame_key,
@@ -965,22 +983,99 @@ fn direct_side_line(
     first_child_named(raw, ln, b"noFill").map(|_| None)
 }
 
-/// One cell's own fill: its direct `a:tcPr` fill choice if it authors one
-/// (`a:solidFill` with its full transform chain, or an explicit
-/// `a:noFill`), otherwise the table style's own. `None` means "paint
-/// nothing", which covers a genuinely absent fill, an authored `a:noFill`
-/// at either tier, and every fill choice this slice does not resolve
-/// (`a:gradFill`/`a:blipFill`/`a:pattFill` — module scope note).
+/// One cell's own **solid** fill: its direct `a:tcPr` fill choice if it
+/// authors one at all, otherwise the table style's own. `None` means
+/// "paint no solid fill", which covers a genuinely absent fill, an
+/// authored `a:noFill` at either tier, and every non-solid choice.
+///
+/// The "authors one at all" test is deliberately *presence* of any
+/// `EG_FillProperties` child, not "resolved to a colour"
+/// ([`has_any_direct_fill`]): a cell authoring `a:gradFill` (or a
+/// `a:blipFill` this slice cannot paint) has fully determined its own
+/// fill, and must not silently inherit the table style's solid colour
+/// underneath. Same posture as `crate::theme::shape_has_any_direct_fill`
+/// for the shape-level `p:spPr`/`p:style` pair.
 fn cell_fill(
     raw: &RawTree,
     tc_pr: Option<usize>,
     style: &TableCellStyle,
     ctx: &TableCtx<'_>,
 ) -> Option<ResolvedColor> {
-    match tc_pr.and_then(|n| read_fill_choice(raw, n, ctx.clr_map, ctx.scheme)) {
-        Some(v) => v,
-        None => style.fill.flatten(),
+    match tc_pr {
+        Some(n) if has_any_direct_fill(raw, n) => {
+            read_fill_choice(raw, n, ctx.clr_map, ctx.scheme).flatten()
+        }
+        _ => style.fill.flatten(),
     }
+}
+
+/// Whether `a:tcPr` authors any `EG_FillProperties` choice at all — see
+/// [`cell_fill`] for why presence, not resolvability, is the question.
+fn has_any_direct_fill(raw: &RawTree, tc_pr: usize) -> bool {
+    [
+        b"noFill".as_slice(),
+        b"solidFill",
+        b"gradFill",
+        b"blipFill",
+        b"pattFill",
+        b"grpFill",
+    ]
+    .iter()
+    .any(|name| first_child_named(raw, tc_pr, name).is_some())
+}
+
+/// One cell's own `a:tcPr/a:gradFill`, resolved to the same
+/// [`ResolvedGradient`] shape `crate::theme` produces for an ordinary
+/// shape's gradient — so `crate::render` densifies it through the exact
+/// same path, with no table-specific branch.
+///
+/// `None` (paint no gradient; [`cell_fill`] then decides what solid, if
+/// any, applies) when the cell authors no `a:gradFill`, when fewer than
+/// two of its `a:gs` stops resolve a colour (a one-stop "gradient" is not
+/// one, and [`xenon_layout::color::densify_gradient_stops`] documents two
+/// as its own caller invariant), or when the fill's geometry is `a:path`
+/// (radial/rectangular/shape) rather than `a:lin` — this engine's
+/// gradient primitive is linear-only, and rendering a radial gradient as
+/// a linear one would be a fabrication, not an approximation.
+///
+/// Stops are sorted by `@pos` with a **stable** sort, which is exactly
+/// SPEC-05's own "stops sorted by pos (ties: document order)" rule.
+fn cell_gradient(
+    raw: &RawTree,
+    tc_pr: Option<usize>,
+    ctx: &TableCtx<'_>,
+) -> Option<ResolvedGradient> {
+    let grad = first_child_named(raw, tc_pr?, b"gradFill")?;
+    if first_child_named(raw, grad, b"path").is_some() {
+        return None;
+    }
+    let gs_lst = first_child_named(raw, grad, b"gsLst")?;
+    let mut stops: Vec<ResolvedGradientStop> = children_named(raw, gs_lst, b"gs")
+        .filter_map(|gs| {
+            let pos = attr_i64(raw, gs, b"pos").unwrap_or(0).clamp(0, 100_000);
+            Some(ResolvedGradientStop {
+                pos: u32::try_from(pos).ok()?,
+                color: direct_color_child(raw, gs, ctx.clr_map, ctx.scheme)?,
+            })
+        })
+        .collect();
+    if stops.len() < 2 {
+        return None;
+    }
+    stops.sort_by_key(|s| s.pos);
+    // `a:lin@ang` is 60000ths of a degree clockwise from 3 o'clock;
+    // absent (a `a:gradFill` with neither `a:lin` nor `a:path`, which
+    // ECMA allows) is 0. Normalized into one turn so a pathological
+    // authored angle cannot reach the raster layer's own trig as an
+    // out-of-range value.
+    let angle_60000ths = first_child_named(raw, grad, b"lin")
+        .and_then(|lin| attr_i64(raw, lin, b"ang"))
+        .unwrap_or(0)
+        .rem_euclid(21_600_000);
+    Some(ResolvedGradient {
+        stops,
+        angle_60000ths,
+    })
 }
 
 /// The synthetic per-cell identity: the owning frame's own B.4 shape key
@@ -1874,6 +1969,61 @@ mod tests {
             "50% alpha must survive onto the resolved fill, got {}",
             fill.a
         );
+    }
+
+    /// A cell's own `a:gradFill` resolves into the gradient table rather
+    /// than the solid one, sorted by `@pos` and carrying `a:lin@ang` —
+    /// byte-for-byte the `a:gradFill` PowerPoint itself writes for a
+    /// two-colour vertical cell gradient. And it must be **absent** from
+    /// `fills`, since a shape in both would leave the raster layer's own
+    /// tie-break deciding.
+    #[test]
+    fn a_cell_grad_fill_resolves_into_the_gradient_table_and_not_the_solid_one() {
+        let paint = resolve(&two_by_two(
+            r#"<a:tcPr><a:gradFill flip="none" rotWithShape="1"><a:gsLst><a:gs pos="100000"><a:srgbClr val="FFFF00"/></a:gs><a:gs pos="0"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="5400000" scaled="1"/><a:tileRect/></a:gradFill></a:tcPr>"#,
+        ));
+        assert_eq!(paint.gradients.len(), 4, "one per cell");
+        let (id, grad) = &paint.gradients[0];
+        assert_eq!(*id, cells_of(&paint)[0].id);
+        assert_eq!(grad.angle_60000ths, 5_400_000, "90 degrees, top to bottom");
+        assert_eq!(
+            grad.stops.iter().map(|s| s.pos).collect::<Vec<_>>(),
+            vec![0, 100_000],
+            "stops sort by pos even when authored out of order"
+        );
+        assert_eq!((grad.stops[0].color.r, grad.stops[0].color.b), (0, 255));
+        assert_eq!((grad.stops[1].color.r, grad.stops[1].color.b), (255, 0));
+        assert!(
+            paint.fills.iter().all(|(fid, _)| fid != id),
+            "a gradient cell must not also carry a solid fill"
+        );
+    }
+
+    /// A `a:gradFill` this slice cannot paint (a radial `a:path` gradient,
+    /// or a degenerate one-stop list) still counts as the cell having
+    /// authored its own fill — it must NOT silently fall through to the
+    /// table style's solid colour underneath.
+    #[test]
+    fn an_unpaintable_grad_fill_still_suppresses_the_styles_solid_fill() {
+        let styles = styles();
+        for grad in [
+            r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="0000FF"/></a:gs><a:gs pos="100000"><a:srgbClr val="FFFF00"/></a:gs></a:gsLst><a:path path="circle"><a:fillToRect l="50000" t="50000"/></a:path></a:gradFill>"#,
+            r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+        ] {
+            let body = two_by_two_with(
+                &format!(r#"<a:tblPr><a:tableStyleId>{MEDIUM_2_ID}</a:tableStyleId></a:tblPr>"#),
+                &format!("<a:tcPr>{grad}</a:tcPr>"),
+            );
+            let paint = resolve_with_styles(&body, Some(&styles));
+            assert!(paint.gradients.is_empty(), "not a paintable gradient");
+            assert!(
+                paint
+                    .fills
+                    .iter()
+                    .all(|(id, _)| !cells_of(&paint).iter().any(|c| c.id == *id)),
+                "no cell may inherit the style's solid fill under its own gradFill"
+            );
+        }
     }
 
     /// An explicit `a:tcPr/a:noFill` must beat the table style's own solid

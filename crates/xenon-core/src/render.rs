@@ -253,6 +253,38 @@ fn find_rel_target(package: &Package, source: &str, suffix: &str) -> Option<Stri
         .map(String::from)
 }
 
+/// One resolved gradient, densified into the many-evenly-spaced-samples
+/// form the raster backend consumes ([`densify_gradient_stops`]'s own doc
+/// comment has the "keep the backend a dumb consumer" rationale).
+///
+/// Extracted from `resolve_slide_scene_with_theme`'s own gradient map so
+/// the *table* gradient table (`crate::table::SlideTablePaint::gradients`,
+/// per-cell `a:tcPr/a:gradFill`) goes through byte-for-byte the same
+/// conversion rather than a second, drifting copy of it.
+fn densify_resolved_gradient(
+    (id, grad): (ObjectId, crate::theme::ResolvedGradient),
+) -> (ObjectId, LinearGradient) {
+    let stops = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS)
+        .into_iter()
+        .map(|s| GradientStop {
+            pos: s.pos,
+            color: Rgba8 {
+                r: s.color.r,
+                g: s.color.g,
+                b: s.color.b,
+                a: s.color.a,
+            },
+        })
+        .collect();
+    (
+        id,
+        LinearGradient {
+            stops,
+            angle_60000ths: grad.angle_60000ths,
+        },
+    )
+}
+
 /// Best-effort lift of a shape-bearing part by name: `None` on any failure
 /// (missing part, parse error, no `p:cSld/p:spTree` spine, or the
 /// internal-invariant lift error) rather than propagating — a missing or
@@ -786,28 +818,7 @@ pub fn resolve_slide_scene_with_theme(
         })
         .unwrap_or_default()
         .into_iter()
-        .map(|(id, grad)| {
-            let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
-            let stops = dense
-                .into_iter()
-                .map(|s| GradientStop {
-                    pos: s.pos,
-                    color: Rgba8 {
-                        r: s.color.r,
-                        g: s.color.g,
-                        b: s.color.b,
-                        a: s.color.a,
-                    },
-                })
-                .collect();
-            (
-                id,
-                LinearGradient {
-                    stops,
-                    angle_60000ths: grad.angle_60000ths,
-                },
-            )
-        })
+        .map(densify_resolved_gradient)
         .collect();
 
     let unpaintable = slide_unpaintable_ids(&lifted.tree);
@@ -875,6 +886,7 @@ pub fn resolve_slide_scene_with_theme(
     let mut text_runs = text_runs;
     let mut run_styles = run_styles;
     let mut text_insets = text_insets;
+    let mut gradients = gradients;
     let table_styles = resolve_table_styles(&package, &xml_limits, &clr_map, &scheme);
     let tables = resolve_slide_tables(
         &lifted.tree,
@@ -890,6 +902,7 @@ pub fn resolve_slide_scene_with_theme(
     text_runs.extend(tables.text_runs);
     run_styles.extend(tables.run_styles);
     text_insets.extend(tables.text_insets);
+    gradients.extend(tables.gradients.into_iter().map(densify_resolved_gradient));
 
     Ok(SlideSceneWithFills {
         scene,
