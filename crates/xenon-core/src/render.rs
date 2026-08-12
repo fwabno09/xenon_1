@@ -1701,7 +1701,14 @@ fn resolve_slide_render_inputs(
             .collect();
         let soft_edges: Vec<(ObjectId, SoftEdgePaint)> = soft_edges
             .into_iter()
-            .map(|(id, se)| (id, SoftEdgePaint { rad_emu: se.rad_emu }))
+            .map(|(id, se)| {
+                (
+                    id,
+                    SoftEdgePaint {
+                        rad_emu: se.rad_emu,
+                    },
+                )
+            })
             .collect();
         (fills, strokes, shadows, soft_edges)
     });
