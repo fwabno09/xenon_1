@@ -52,7 +52,11 @@
 //! [`map_broken_reference`]'s own doc comment for the severity
 //! self-contradiction this mapping had to pick a reading for.
 //!
-//! **Round 8's own addition: `collision` (DX-A2) and `reading-order`
+//! **Authored in round 8, landed in round 9 (`loop/spec06-detectors-r8` was
+//! implemented and fully tested but never merged; round 9 rebased its three
+//! commits onto current master with no logic changes -- see that round's
+//! own commit for the merge-base delta and the fresh sabotage-then-revert
+//! proof): `collision` (DX-A2) and `reading-order`
 //! (DX-A4)**, both real detectors in `xenon-verify`
 //! (`xenon_verify::collision` / `xenon_verify::reading_order`; each
 //! module's own doc comment quotes its registry rule verbatim and records
