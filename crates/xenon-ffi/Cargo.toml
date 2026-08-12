@@ -7,12 +7,23 @@ publish.workspace = true
 
 [lib]
 # The TODO this replaces read "crate-type = [\"staticlib\", \"cdylib\"] once
-# symbols exist". Four of App L C.7's fourteen symbols now exist
-# (`src/abi.rs`), so the dynamic/static C library artifacts a `dlopen`/link
-# client actually needs are produced. `rlib` is listed FIRST and explicitly:
+# symbols exist". Seven of App L C.7's fourteen symbols now exist
+# (`src/abi.rs` and `src/buf.rs`), so the dynamic/static C library artifacts
+# a `dlopen`/link client actually needs are produced. `rlib` is listed
+# FIRST and explicitly:
 # dropping it would break `tests/c_abi.rs` (and every future in-workspace
 # consumer), because naming a `crate-type` list replaces the default `lib`
 # entry rather than adding to it.
+#
+# That the seven really are EXPORTED (not merely compiled) was checked by
+# hand this run against `target/debug/xenon_ffi.dll`, by `LoadLibrary` +
+# `GetProcAddress` on each name: all seven resolve to distinct addresses and
+# `xn_cancel` — a C.7 symbol this crate does not implement — correctly does
+# not resolve. That check is a manual one, not a test: asserting it in CI
+# needs a way to open the built cdylib from a test process, and no dynamic
+# loader is an ARCH-REQ-18-approved dependency (`libloading` is absent from
+# `specs/dependencies-v0.1.toml`). Worth knowing: string-scanning the DLL
+# for the names is NOT a substitute — it reports false negatives here.
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
