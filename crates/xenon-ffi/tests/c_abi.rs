@@ -21,12 +21,13 @@
 #![allow(unsafe_code)] // the point of this file: call the C ABI as C does.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::PathBuf;
 
 use xenon_ffi::abi::{
-    xn_close, xn_model_view, xn_open, xn_render_png, xn_slide_count, xn_verify, XnBlob, XnBuf,
+    xn_close, xn_get_library_info, xn_model_view, xn_open, xn_render_png, xn_slide_count,
+    xn_verify, xn_version, XnBlob, XnBuf,
 };
 use xenon_ffi::buf::xn_free_buf;
 use xenon_ffi::registry::XnHandle;
@@ -738,6 +739,92 @@ fn c_abi_verify_returns_a_real_report_describing_the_deck_behind_the_handle() {
 
     assert_eq!(xn_close(three), XN_OK);
     assert_eq!(xn_close(one), XN_OK);
+}
+
+// ---------------------------------------------------------------------------
+// xn_version / xn_get_library_info
+// ---------------------------------------------------------------------------
+
+/// `xn_version`: a bare `const char*`, no handle, no out-parameter, and no
+/// possible failure — the one C.7 symbol outside the catalog-return
+/// convention. Two properties: the string is exactly this crate's compiled
+/// `CARGO_PKG_VERSION` (the same value the test binary itself was built
+/// with, via `env!`), and calling it twice returns the SAME pointer both
+/// times — the header's own "backed by a `concat!` literal ... never
+/// freed" contract, checked directly rather than only asserted in a doc
+/// comment.
+///
+/// **Proven load-bearing by sabotage-then-revert** (replacing
+/// `xn_version`'s `concat!(env!("CARGO_PKG_VERSION"), "\0")` with the
+/// hardcoded literal `"9.9.9\0"`): this test then fails with
+/// `assertion `left == right` failed: xn_version must report this crate's
+/// own compiled version` / `left: "9.9.9"` / `right: "0.1.0"` — the real
+/// observed output, not a predicted one. Reverted; green again.
+#[test]
+fn c_abi_version_reports_the_crates_own_compiled_semver_from_a_stable_static_pointer() {
+    let first = xn_version();
+    assert!(!first.is_null());
+    let text = unsafe { CStr::from_ptr(first) }
+        .to_str()
+        .expect("xn_version must be valid UTF-8");
+    assert_eq!(
+        text,
+        env!("CARGO_PKG_VERSION"),
+        "xn_version must report this crate's own compiled version"
+    );
+
+    let second = xn_version();
+    assert_eq!(
+        first, second,
+        "xn_version must return the SAME static pointer every call, \
+         never a fresh allocation"
+    );
+}
+
+/// `xn_get_library_info`: the pre-open version handshake, callable with no
+/// document open at all. Checks the exact JSON shape this run's own doc
+/// comment commits to — `api_major`/`api_minor` from C.7's frozen
+/// `#define`s, `engine_version` agreeing with [`xn_version`] byte-for-byte
+/// (never a second, independently-derived copy of the same number), and
+/// `schema_versions` naming exactly the two real, independently-tested
+/// version tags this workspace has today (`error`, `modelview`) — not a
+/// fabricated stand-in for App L C.15's full thirteen-file table.
+///
+/// **Proven load-bearing by sabotage-then-revert** (deleting
+/// `xn_get_library_info`'s `if out.is_null() { return E_INVALID_ARG; }`
+/// guard): `cargo test -p xenon-ffi --test c_abi
+/// c_abi_get_library_info_reports_api_and_engine_version_before_any_open`
+/// then aborts the whole test process — the real observed output is
+/// `process didn't exit successfully: ...c_abi-*.exe ...
+/// c_abi_get_library_info_reports_api_and_engine_version_before_any_open`
+/// `(exit code: 0xc0000005, STATUS_ACCESS_VIOLATION)`, i.e. the null
+/// `out.write(buf::empty())` genuinely segfaults with the guard gone.
+/// Reverted; green again.
+#[test]
+fn c_abi_get_library_info_reports_api_and_engine_version_before_any_open() {
+    // Null out-parameter: cannot be zeroed, so it is checked first.
+    assert_eq!(
+        unsafe { xn_get_library_info(core::ptr::null_mut()) },
+        XN_E_INVALID_ARG
+    );
+
+    let mut out = poisoned_out_buf();
+    assert_eq!(unsafe { xn_get_library_info(&mut out) }, XN_OK);
+    let info = read_buf(&out);
+    unsafe { xn_free_buf(out) };
+
+    let version_text = unsafe { CStr::from_ptr(xn_version()) }
+        .to_str()
+        .expect("xn_version must be valid UTF-8")
+        .to_string();
+    assert_eq!(
+        info,
+        format!(
+            "{{\"api_major\":0,\"api_minor\":1,\"engine_version\":\"{version_text}\",\
+             \"schema_versions\":{{\"error\":\"0.1\",\"modelview\":\"0.1\"}}}}"
+        ),
+        "xn_get_library_info's JSON shape and field order are pinned exactly"
+    );
 }
 
 /// `xn_verify`'s boundary checks. The options-envelope case is the

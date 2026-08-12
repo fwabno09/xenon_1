@@ -49,11 +49,12 @@
 //! contract, but the ASan/TSan state-machine battery App L C.6.8 names is
 //! not part of this slice — the tests that exist are single-threaded.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use xenon_core::engine::Engine;
-use xenon_core::error::XnCode;
+use xenon_core::error::{XnCode, XnError};
 
 /// App L C.7's `typedef uint64_t XnHandle` — `(slot:u32 << 32) |
 /// generation:u32`. A plain integer by design (see the module doc comment);
@@ -93,6 +94,76 @@ struct Slot {
     /// lives and a registry bug here would be the worst possible place for
     /// one. It costs an uncontended lock per call.
     inner: Mutex<Option<Engine>>,
+    /// App L C.1/C.6.8's `xn_take_last_error` channel for THIS handle: the
+    /// API-REQ-27 JSON `record()` of the most recent [`XnError`] a call
+    /// through [`with_engine`] produced for this slot, or `None` if nothing
+    /// has failed since the last [`take_last_error`] drained it (or since
+    /// [`allocate`], whichever is more recent). `Mutex` rather than
+    /// `AtomicPtr`/`UnsafeCell` for the same soundness-without-relying-on-
+    /// the-protocol-being-bug-free reason [`inner`]'s own doc comment
+    /// gives — this is not a hot path (one failing call per write, one
+    /// `xn_take_last_error` call per read), so the lock cost is not worth
+    /// buying back with `unsafe`.
+    ///
+    /// **Why per-slot and not one global.** Two live handles whose
+    /// underlying operations fail around the same time must each be able
+    /// to retrieve their OWN failure through their OWN handle — a shared
+    /// global last-error cell is exactly the "two handles could interleave
+    /// on it" hazard this field exists to avoid (see this module's own
+    /// `E_INVALID_HANDLE`/generation-check argument for why a shared
+    /// resource keyed by nothing is the wrong shape at this boundary).
+    /// `tests/last_error.rs`'s
+    /// `two_handles_do_not_clobber_each_others_last_error` test is what
+    /// proves this on a single thread, with no interleaving required to
+    /// observe it: each handle's record is a distinct `Mutex` cell, full
+    /// stop.
+    ///
+    /// **What this does NOT cover** — the handle-less half of App L C.1's
+    /// contract ("for failures where no usable handle exists (`xn_open`,
+    /// `E_INVALID_HANDLE`, `E_BUSY`), the record is held in thread-local
+    /// storage and drained by the same call with handle 0"). There is no
+    /// slot to put a record in before a handle exists at all, so
+    /// [`PENDING_ERROR`] is the separate channel for exactly that case.
+    /// Not every `xn_open` precondition failure populates
+    /// [`PENDING_ERROR`] either — only the ones already routed through a
+    /// real [`XnError`] (the `open_guarded` failure path and slot-table
+    /// exhaustion); the raw pointer/UTF-8/blob-grammar rejections in
+    /// [`crate::abi::xn_open`] return a bare catalog `i32` today and do not
+    /// yet build a record to store. `xn_take_last_error` after one of
+    /// those returns `XN_OK` with an empty (`len == 0`) buffer — a
+    /// documented gap, not a crash or a wrong answer, and consistent with
+    /// C.6.8's own "empty record (len 0) if none".
+    last_error: Mutex<Option<String>>,
+}
+
+thread_local! {
+    /// App L C.1's handle-less half of the `xn_take_last_error` channel: a
+    /// failure that has no resolved [`Slot`] to record itself against
+    /// (today, only [`crate::abi::xn_open`]'s `open_guarded` failure path
+    /// and slot-table exhaustion in [`allocate`] — see [`Slot::
+    /// last_error`]'s own doc comment for what is and is not covered) is
+    /// parked here instead, keyed by the calling OS thread rather than
+    /// shared globally. `xn_take_last_error(0, ...)` drains this cell for
+    /// the calling thread; a `RefCell` (not a `Mutex`) is correct and
+    /// sufficient because a `thread_local!` cell is, by construction,
+    /// never observed from a second thread.
+    static PENDING_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Store `record` (an [`XnError::record`] JSON string) in the calling
+/// thread's handle-less error channel, overwriting whatever was there —
+/// App L C.1's "latest failure wins if two occur before retrieval" rule,
+/// applied to the thread-local half of the channel the same way
+/// [`with_engine`] applies it to a slot's [`Slot::last_error`].
+pub fn set_pending_error(record: String) {
+    PENDING_ERROR.with(|cell| *cell.borrow_mut() = Some(record));
+}
+
+/// Drain (take, not peek) the calling thread's handle-less error channel.
+/// `None` if nothing is pending — [`crate::abi::xn_take_last_error`] turns
+/// that into `XN_OK` with an empty buffer, never an error of its own.
+pub fn take_pending_error() -> Option<String> {
+    PENDING_ERROR.with(|cell| cell.borrow_mut().take())
 }
 
 fn registry() -> &'static [Slot] {
@@ -104,6 +175,7 @@ fn registry() -> &'static [Slot] {
                 generation: AtomicU32::new(0),
                 state: AtomicU8::new(FREE),
                 inner: Mutex::new(None),
+                last_error: Mutex::new(None),
             });
         }
         slots
@@ -191,13 +263,27 @@ pub fn allocate(engine: Engine) -> Result<XnHandle, i32> {
 /// for a stale/closed/invented handle, `E_BUSY` for a slot already in an
 /// operation, and whatever `body` itself returns.
 ///
+/// `body` returns a full [`XnError`], not a bare code, precisely so this
+/// function can park [`XnError::record`] in the resolved slot's own
+/// [`Slot::last_error`] before collapsing it to the `i32` every caller
+/// above this layer still deals in — this is the ONE choke point every
+/// buffer-returning symbol's engine-level failure passes through
+/// ([`crate::abi::engine_bytes`]) plus [`crate::abi::xn_slide_count`]'s own
+/// direct call, so it is also the one place that needs to know how to
+/// store a record rather than three near-identical copies at the call
+/// sites. A registry-level rejection (`E_INVALID_HANDLE` from [`resolve`],
+/// `E_BUSY` from the CAS below) returns before any slot-scoped storage is
+/// possible or, for `E_BUSY`, before the slot's `inner` engine has been
+/// touched at all this call — both are the handle-less/no-record gap
+/// [`Slot::last_error`]'s own doc comment already names.
+///
 /// The slot is restored to [`IDLE`] on every exit path including `body`
 /// returning an error; `body` is expected to have been wrapped in
 /// [`crate::guard::call_guarded`] by its caller so a panic cannot skip that
 /// restore by unwinding through here.
 pub fn with_engine<F>(handle: XnHandle, body: F) -> Result<(), i32>
 where
-    F: FnOnce(&mut Engine) -> Result<(), i32>,
+    F: FnOnce(&mut Engine) -> Result<(), XnError>,
 {
     let slot = resolve(handle)?;
     slot.state
@@ -210,11 +296,54 @@ where
             // Unreachable through the public API (a slot is never IDLE
             // with an empty `inner`), but a registry bug must degrade to a
             // catalog error rather than a panic at the ABI boundary.
-            None => Err(XnCode::InvalidHandle.as_i32()),
+            None => Err(XnError::new(
+                XnCode::InvalidHandle,
+                "with_engine",
+                "registry slot was IDLE with no engine inside it",
+            )),
         }
     };
     slot.state.store(IDLE, Ordering::SeqCst);
-    result
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let code = err.code();
+            *lock_last_error(slot) = Some(err.record().to_string());
+            Err(code)
+        }
+    }
+}
+
+/// Recover the guard even from a poisoned mutex, same rationale as
+/// [`lock_slot`]: a panic elsewhere that poisoned this slot's `last_error`
+/// mutex must not make every later `xn_take_last_error` on that slot
+/// unusable, and the `Option<String>` behind it is still a structurally
+/// valid value either way.
+fn lock_last_error(slot: &'static Slot) -> MutexGuard<'static, Option<String>> {
+    slot.last_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// [`crate::abi::xn_take_last_error`]'s handle-having path: resolve `handle`
+/// (the same `E_INVALID_HANDLE` rules [`resolve`] applies everywhere else —
+/// an invented or stale handle is reported, not silently answered with
+/// "nothing pending"), then drain (not peek) that slot's [`Slot::
+/// last_error`]. `Ok(None)` means the handle is live and nothing has failed
+/// on it since the last drain — [`crate::abi::xn_take_last_error`] turns
+/// that into `XN_OK` with an empty buffer, per C.6.8's "empty record (len 0)
+/// if none".
+///
+/// Deliberately does NOT require the slot to be `IDLE`: App L C.3 lists
+/// `xn_take_last_error` as one of the three calls exempt from the
+/// `IDLE`-to-`BUSY` transition, so a caller may retrieve a handle's last
+/// error while a *different* operation on that same handle is genuinely
+/// impossible (this crate has no re-entrant call path), but the exemption
+/// is honored here by construction: no `BUSY` check gates this function at
+/// all.
+pub fn take_last_error(handle: XnHandle) -> Result<Option<String>, i32> {
+    let slot = resolve(handle)?;
+    Ok(lock_last_error(slot).take())
 }
 
 /// App L C.3's `xn_close` core: retire every outstanding handle for this
