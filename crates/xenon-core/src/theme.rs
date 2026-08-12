@@ -2615,6 +2615,32 @@ pub fn resolve_bg_full(
     Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops))
 }
 
+/// ECMA-376 `CT_Slide`/`CT_SlideLayout`'s own `@showMasterSp` attribute --
+/// directly on the part's root element (`p:sld`/`p:sldLayout`), a sibling
+/// of `p:cSld`, not nested under it the way `p:bg` is. Gates whether that
+/// part's own slideMaster contributes its own non-placeholder background
+/// shapes to the composited scene (`crate::render::
+/// resolve_master_background_shapes`'s own doc comment has the
+/// compositing this flag gates) -- the "shape inheritance" half of the
+/// distinction [`resolve_slide_background`]'s own doc comment already
+/// draws against the unconditional `p:bg` *color* chain below.
+///
+/// Absent, or present with any value other than the literal `"0"`, means
+/// "show" (ECMA's own default) -- this function is total, same "never
+/// fail closed on a malformed/absent attribute" posture as every other
+/// attribute reader in this module (a malformed root element degrades to
+/// `true`, never a panic, REL-REQ-5).
+#[must_use]
+pub fn show_master_sp(tree: &RawTree) -> bool {
+    let RawKind::Element { attrs, .. } = &tree.node(tree.root_index()).kind else {
+        return true;
+    };
+    let Some(attr) = attrs.iter().find(|a| a.name.as_slice() == b"showMasterSp") else {
+        return true;
+    };
+    std::str::from_utf8(&attr.value_raw) != Ok("0")
+}
+
 /// SPEC-04's own normative background chain: "slide `p:bg` -> layout
 /// `p:bg` -> master `p:bg` -> default (white)" -- the first level whose
 /// [`resolve_bg_full`] resolves (direct `p:bgPr` color, or `p:bgRef`'s
@@ -4296,6 +4322,51 @@ mod tests {
         let map = read_clr_map(&tree).expect("clrMap found");
         assert_eq!(map.resolve("bg1"), Some("dk1"));
         assert_eq!(map.resolve("tx1"), Some("lt1"));
+    }
+
+    // -- show_master_sp (RD-BG-1's own gate on master background-shape
+    // compositing, `crate::render::resolve_master_background_shapes`) --
+
+    #[test]
+    fn show_master_sp_defaults_true_when_the_attribute_is_absent() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sld>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        assert!(show_master_sp(&tree));
+    }
+
+    #[test]
+    fn show_master_sp_is_false_only_for_the_literal_zero_value() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" showMasterSp="0">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sld>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        assert!(!show_master_sp(&tree));
+    }
+
+    #[test]
+    fn show_master_sp_is_true_for_an_explicit_one_and_for_slidelayout_roots() {
+        let explicit_one = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" showMasterSp="1">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sld>"#;
+        let tree = RawTree::parse(explicit_one, &XmlLimits::default()).expect("parses");
+        assert!(show_master_sp(&tree));
+
+        // Same attribute, same reader, on a slideLayout root -- this
+        // function reads whatever root element it is handed, matching
+        // ECMA-376's own `CT_SlideLayout@showMasterSp` (a separate,
+        // independent gate `crate::render::resolve_slide_scene_with_theme`
+        // also consults).
+        let layout_zero = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" showMasterSp="0">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sldLayout>"#;
+        let tree = RawTree::parse(layout_zero, &XmlLimits::default()).expect("parses");
+        assert!(!show_master_sp(&tree));
     }
 
     fn scheme_and_map() -> (ColorScheme, ClrMap) {

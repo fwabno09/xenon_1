@@ -6670,3 +6670,280 @@ fn synthetic_mixed_bidi_paragraph_renders_through_the_real_pipeline_and_reorders
          real, non-blank ink"
     );
 }
+
+// ---------------------------------------------------------------------
+// RD-BG-1: a slideMaster's own top-level `p:spTree` non-placeholder
+// shapes composite as a background layer, underneath the slide's own
+// shapes, unless `showMasterSp="0"` opts out
+// (`xenon_core::render::resolve_master_background_shapes`,
+// `xenon_core::theme::show_master_sp`) -- landed against the real-world
+// gap `Test_Examples/pptx/lo_sd_tdf123684.pptx` exposed: a slide whose
+// only shape is a plain textbox, but whose slideMaster's own `p:spTree`
+// carries real decorative shapes real PowerPoint composites onto it.
+// ---------------------------------------------------------------------
+
+/// A minimal, complete package for the master-background-shape gap: one
+/// slide with its own single red (`accent1`) rect covering the *left
+/// half* of the slide, an empty-`spTree` slideLayout (isolating this
+/// fixture to the master tier alone), and a slideMaster whose own
+/// `p:spTree` carries **two** shapes: a non-placeholder orange
+/// (`accent2`) rect covering the *whole* slide (the master-level
+/// background content this session's own work composites), and a
+/// **placeholder** (`p:ph type="title"`) yellow (`accent3`) rect (proof
+/// that a real placeholder in the master's own tree must NOT be treated
+/// as background content -- that's the pre-existing, separate
+/// placeholder-inheritance mechanism's job, not this one's).
+///
+/// `show_master_sp_attr`, when `Some`, is written verbatim as `p:sld`'s
+/// own `@showMasterSp` (e.g. `Some("0")` to opt out); `None` omits the
+/// attribute entirely (ECMA's own "show" default).
+fn build_master_background_shape_package(show_master_sp_attr: Option<&str>) -> Vec<u8> {
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldSz cx="1828800" cy="914400"/>
+</p:presentation>"#;
+
+    let show_attr = show_master_sp_attr
+        .map(|v| format!(" showMasterSp=\"{v}\""))
+        .unwrap_or_default();
+    let slide_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"{show_attr}>
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Slide Rect"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:schemeClr val="accent1"/></a:solidFill>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#
+    );
+
+    const SLIDE_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+    const LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sldLayout>"#;
+
+    const LAYOUT_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+
+    const MASTER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="3" name="Master Background Rect"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:schemeClr val="accent2"/></a:solidFill>
+      </p:spPr>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="4" name="Title Placeholder"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="500000" cy="500000"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:schemeClr val="accent3"/></a:solidFill>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>"#;
+
+    const MASTER_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+
+    const THEME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="FF0000"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="FFFF00"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", slide_xml.as_bytes()),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_RELS),
+        ("ppt/slideLayouts/slideLayout1.xml", LAYOUT_XML),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", LAYOUT_RELS),
+        ("ppt/slideMasters/slideMaster1.xml", MASTER_XML),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", MASTER_RELS),
+        ("ppt/theme/theme1.xml", THEME_XML),
+    ])
+}
+
+/// The positive case: `showMasterSp` absent (ECMA default = show) means
+/// the master's own non-placeholder rect composites underneath the
+/// slide's own rect -- proven at both the resolved-structure level
+/// (`resolve_slide_scene_with_theme`'s own `scene`/`fills`) and by
+/// sampling real painted pixels through the unmodified production entry
+/// point `render_slide_png_with_theme`. The master's own placeholder
+/// shape must NOT appear anywhere -- that is a distinct, pre-existing
+/// mechanism (layout/master placeholder *inheritance*), not this one.
+#[test]
+fn master_background_shapes_composite_underneath_the_slides_own_shapes() {
+    let bytes = build_master_background_shape_package(None);
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+    let slide_name = &names[0];
+
+    // `slide_shape_id` uses `slide_name` verbatim -- the exact same
+    // string `resolve_slide_scene_with_theme` is called with below, so
+    // this is exact regardless of how `Package` internally normalizes
+    // part-name strings. The master's own background shape's id is
+    // deliberately NOT hardcoded via a guessed master part-name string:
+    // it's identified structurally instead (the one other id in a
+    // 2-shape scene), which also doubles as the "no third (placeholder)
+    // shape" proof via the `len() == 2` assertion just below.
+    let slide_shape_id = ObjectId::derive_shape(slide_name, 2);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide_name).expect("resolves");
+    assert_eq!(
+        with_fills.scene.shapes.len(),
+        2,
+        "the slide's own rect plus the master's own non-placeholder rect \
+         -- the master's own placeholder must not add a third"
+    );
+    assert_eq!(
+        with_fills.scene.shapes[1].id, slide_shape_id,
+        "the slide's own shape must still be present, last (painted on \
+         top)"
+    );
+    let master_bg_id = with_fills.scene.shapes[0].id;
+    assert_ne!(
+        master_bg_id, slide_shape_id,
+        "the master's own background shape must paint FIRST (furthest \
+         back), before the slide's own shape, as a genuinely different id"
+    );
+
+    assert_eq!(with_fills.fills.len(), 2);
+    let master_fill = with_fills
+        .fills
+        .iter()
+        .find(|(id, _)| *id == master_bg_id)
+        .expect("the master's own background rect resolves a fill")
+        .1;
+    assert_eq!(
+        (master_fill.r, master_fill.g, master_fill.b),
+        (0xED, 0x7D, 0x31),
+        "the master rect's own accent2 solidFill must resolve through the \
+         master's own clrMap/theme, same chain the slide's own shapes use"
+    );
+
+    // End-to-end: the real production entry point must actually paint
+    // both layers. Slide size 1828800x914400 EMU / 9525 = 192x96 px; the
+    // slide's own rect covers px x in [0,96), the master's own rect
+    // covers the whole canvas, so a pixel sampled from the right half
+    // (x=150) can only be the master's own accent2 orange, while a pixel
+    // from the left half (x=20) must be the slide's own accent1 red,
+    // painted on top.
+    let png = render_slide_png_with_theme(&bytes, slide_name, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (192, 96));
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    assert_eq!(
+        px(20, 48),
+        [0xFF, 0x00, 0x00, 0xFF],
+        "left half: the slide's own red rect must win, painted over the \
+         master's own background"
+    );
+    assert_eq!(
+        px(150, 48),
+        [0xED, 0x7D, 0x31, 0xFF],
+        "right half: only the master's own background rect reaches this \
+         pixel, so it must be its accent2 orange, not white"
+    );
+}
+
+/// The negative case: `p:sld/@showMasterSp="0"` must suppress the
+/// master's own background shape entirely -- the slide renders exactly
+/// as if the master's own `p:spTree` were empty.
+#[test]
+fn master_background_shapes_are_suppressed_when_show_master_sp_is_explicitly_zero() {
+    let bytes = build_master_background_shape_package(Some("0"));
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide_name = &names[0];
+    let slide_shape_id = ObjectId::derive_shape(slide_name, 2);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide_name).expect("resolves");
+    assert_eq!(
+        with_fills.scene.shapes.len(),
+        1,
+        "showMasterSp=\"0\" must suppress the master's own background \
+         shape -- only the slide's own shape remains"
+    );
+    assert_eq!(with_fills.scene.shapes[0].id, slide_shape_id);
+    assert_eq!(
+        with_fills.fills.len(),
+        1,
+        "only the slide's own shape's fill should resolve"
+    );
+    assert_eq!(with_fills.fills[0].0, slide_shape_id);
+
+    let png = render_slide_png_with_theme(&bytes, slide_name, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    assert_eq!(
+        px(20, 48),
+        [0xFF, 0x00, 0x00, 0xFF],
+        "the slide's own rect must still paint normally"
+    );
+    assert_eq!(
+        px(150, 48),
+        [0xFF, 0xFF, 0xFF, 0xFF],
+        "with the master's own background shape suppressed, the right \
+         half must fall back to the plain white default background, not \
+         the master's own accent2 orange"
+    );
+}

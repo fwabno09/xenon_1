@@ -4,6 +4,150 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirteenth run** (`fidelity3/master-bg-shapes` branch,
+  isolated worktree off `0dc1d71`): implemented slideMaster-level
+  background-*shape* compositing -- a real, previously entirely-missing
+  ECMA-376 mechanism, root-caused on `Test_Examples/pptx/
+  lo_sd_tdf123684.pptx` slide1. That slide's own `ppt/slides/slide1.xml`
+  contains exactly ONE shape (a plain `useBgFill="1"` textbox, six lines
+  of "Test"), no `p:bg` of its own, and its layout (`slideLayout1.xml`)
+  has no `p:bg` and no non-placeholder shapes either -- yet real
+  PowerPoint renders a rich decorated background (dark backdrop, blurred
+  decorative glow overlays, a gradient-filled circle, a small dark-red
+  rectangle top-right). The slideMaster (`slideMaster1.xml`) is where all
+  of it actually lives: a `<p:bg><p:bgRef idx="1003">...` (a background
+  COLOR/image reference this codebase's existing `resolve_slide_
+  background`/`resolve_slide_background_image` chain already correctly
+  reaches, confirmed unchanged -- see the disclosed gap below for why it
+  still doesn't fully resolve on *this* fixture) **and**, the actual gap
+  this run closes, a real `p:spTree` full of ordinary, non-placeholder
+  shapes directly inside the master itself: 4 `p:pic` pictures and 2
+  `p:sp` shapes (a gradient-filled "Oval 15" and a solid-`accent1`-filled
+  "Rectangle 13"), alongside its 5 real placeholders (title/body/date/
+  footer/slide-number). Per ECMA-376 `CT_GroupShape`/`CT_Slide`/
+  `CT_SlideLayout`, a master's own top-level non-placeholder shapes are
+  genuine background content real PowerPoint composites onto every slide
+  using that master, underneath the slide's own shapes, unless
+  `showMasterSp="0"` on the slide or its layout opts out -- a mechanism
+  this engine had never implemented at all (confirmed by reading the
+  existing `resolve_slide_background` chain first: its own doc comment
+  already correctly states `showMasterSp` gates *shape* inheritance, not
+  the `p:bg` *color* chain -- but nothing anywhere actually read that
+  attribute or ever looked at a master's own `p:spTree` for anything
+  other than placeholder-inheritance matching).
+  **Fix**: `crates/xenon-core/src/theme.rs`'s new `show_master_sp(tree:
+  &RawTree) -> bool` reads `p:sld`/`p:sldLayout`'s own root-level
+  `@showMasterSp` attribute (absent or non-`"0"` = show, ECMA's default).
+  `crates/xenon-core/src/render.rs`'s new `resolve_master_background_shapes`
+  filters a master's own top-level `ShapeNode`s to non-placeholders
+  (`is_master_background_candidate`: `ph.is_none()` for `Shape`/
+  `Connector`/`Picture`/`GraphicFrame`, always-true for `Group` -- ECMA
+  placeholders are never nested in a group) into a synthetic sub-`ShapeTree`,
+  then resolves that subtree through the *exact same* per-category
+  resolvers `resolve_slide_scene_with_theme` already uses for the slide's
+  own shapes -- `resolve_scene_with_chain`, `resolve_slide_fills_with_chain`,
+  `resolve_slide_strokes_with_chain`, `resolve_slide_gradient_fills_with_chain`
+  (factored into a new shared `resolve_gradients_for` helper so both call
+  sites share one densify/convert path, not two), `resolve_slide_shadows`,
+  `resolve_slide_stroke_widths/_styles/_arrow_ends`, `resolve_slide_images`
+  (keyed against the MASTER's own part name, not the slide's, since
+  `r:embed` rels resolve against the owning part), `resolve_slide_text_runs_with_chain`
+  (its `slide_tree` tier-1 lookup argument is the master's own raw tree,
+  `master_raw` -- NOT the slide's, since `ColorSpec::at.node` is only ever
+  meaningful against the exact tree a shape's `ShapeTree` was lifted
+  from), and the paragraph/table/kind/unpaintable helpers -- genuinely one
+  pipeline, not a parallel one. `resolve_slide_scene_with_theme` calls this
+  once (gated on `show_master_sp(slide) && show_master_sp(layout)`,
+  both independent gates), then prepends the master contribution's own
+  `scene.shapes` to the FRONT of the slide's own (so master shapes paint
+  first/furthest-back, matching real PowerPoint's z-order) and `.extend()`s
+  every other (already `ObjectId`-keyed, order-independent) field. REL-REQ-5
+  throughout: an unresolvable master, an empty non-placeholder shape set,
+  or a shape with no `a:xfrm` anywhere in scope all degrade to "contributes
+  nothing," never a fabricated shape.
+  **Deliberately out of scope, left disclosed, not attempted**: (1)
+  layout-tier background shapes (a slideLayout authoring its own non-
+  placeholder shapes) -- this fixture's own layout has none, so it isn't
+  exercised here; master-tier only. (2) `p:bg/p:bgRef` pointing at a
+  `bgFillStyleLst` slot whose entry is a `blipFill` (a background PICTURE
+  resolved through the style-matrix, with duotone recoloring via the
+  referenced theme color as `phClr`) -- confirmed, by reading `resolve_bg_full`/
+  `bg_style_slot_phclr_ops` and `resolve_slide_background_image` directly,
+  that this codebase's existing background resolver only ever handles a
+  `bgRef` pointing at a phClr-`solidFill` slot (color) or a DIRECT `p:bg/
+  p:bgPr/a:blipFill` (never a `bgRef`-indirected one) -- confirmed
+  pre-existing, in the codebase's own test suite even
+  (`bg_style_slot_phclr_ops_idx_over_1000_addresses_bg_fill_style_lst_at_the_offset_position`'s
+  own comment: "slot 2 (raw idx 1002): gradFill -- unsupported", and slot
+  3/blipFill is the same story, one slot further). This fixture's own
+  master `p:bg` is exactly this unsupported case (`idx="1003"` = the
+  bgFillStyleLst's 3rd/blipFill entry), so the master's own dark backdrop
+  never resolves, on this fixture, with or without this run's fix -- a
+  genuinely separate, pre-existing gap in the background color/image
+  resolver, not the master-*shape*-compositing capability this run adds.
+  (3) `a:gradFill` with `<a:path path="circle">` (a radial/path gradient,
+  "Oval 15"'s own fill) -- this codebase's gradient resolver only produces
+  `LinearGradient`s; a path gradient resolves to nothing (no fill, no
+  crash, REL-REQ-5), same pre-existing, disclosed, separate gap.
+  **Verification**: real PowerPoint COM automation (`New-Object
+  -ComObject PowerPoint.Application`, read-only open, slide 1 exported at
+  `PageSetup.SlideWidth/Height` points times 96/72 = 1280x720px,
+  `$app.Quit()` confirmed with no leftover `POWERPNT.exe`) against this
+  repo's own built `xenon.exe render`, before vs. after this fix, whole
+  canvas: percent of pixels differing **99.9468% -> 99.0209%**, mean
+  per-pixel channel diff **169.62 -> 166.52**, non-white "ink" mask IoU
+  **0.0017 -> 0.1659**, non-white ink pixel count **1,764 -> 152,936** (a
+  ~87x increase -- the master's own shapes now genuinely paint). The
+  whole-canvas numbers stay dominated by disclosed gap (2) above (the
+  real render's dark backdrop covers 920,892/921,600 = 99.9% of the
+  canvas as "ink" under this same threshold, so a still-white Xenon
+  background swamps the diff metric regardless of shape compositing) --
+  so a second, isolated, unconfounded check: cropped to master shape
+  "Rectangle 13"'s own resolved bounding box (the one master shape whose
+  fill -- solid `accent1` -- isn't blocked by either disclosed gap),
+  exact RGB pixel match against the real PowerPoint export **0.00% before
+  -> 100.00% after**, proving the compositing mechanism itself (geometry
+  resolution, clrMap/theme fill resolution through the master's own
+  chain, z-order, alpha-blended paint) is fully correct end to end on a
+  real, third-party-authored file, not just the synthetic fixtures below.
+  Also spot-verified the two `p:pic` overlay images now paint real (if
+  faint) content: their own source PNGs decode to ~4% average alpha
+  (`ppt/media/image2.png`/`image3.png`, confirmed via direct PIL
+  inspection) -- correctly alpha-blended against Xenon's still-white
+  background, their composited mean (~248/255 per channel) matches the
+  expected `white*0.96 + teal*0.04` blend math almost exactly, confirming
+  alpha compositing itself works correctly even though the visual result
+  looks faint (an accurate rendering of a graphic designed to sit on the
+  still-missing dark backdrop, not a decode bug).
+  **Tests**: `crates/xenon-core/src/theme.rs` --
+  `show_master_sp_defaults_true_when_the_attribute_is_absent`,
+  `show_master_sp_is_false_only_for_the_literal_zero_value`,
+  `show_master_sp_is_true_for_an_explicit_one_and_for_slidelayout_roots`.
+  `crates/xenon-core/tests/render_e2e.rs` --
+  `master_background_shapes_composite_underneath_the_slides_own_shapes`
+  (synthetic master with one non-placeholder rect + one placeholder rect:
+  only the non-placeholder one composites, painted first/furthest-back,
+  its `accent2` fill resolves through the master's own clrMap/theme,
+  real end-to-end PNG pixels sampled on both sides of the composited
+  boundary), `master_background_shapes_are_suppressed_when_show_master_sp_is_explicitly_zero`
+  (same fixture, `showMasterSp="0"` on the slide: master shape absent
+  from both the resolved scene/fills and the painted PNG, slide's own
+  shape unaffected). `cargo build --workspace` and `cargo test --workspace`
+  both green (every existing test still passes -- checked explicitly for
+  the "a fixture's master happens to carry background shapes too" risk:
+  every hand-built `MASTER_XML` test fixture in this repo uses an empty
+  `<p:spTree/>`, and every `corpus/00_smoke/*.pptx` master's own `p:spTree`
+  contains only placeholders, so no existing pinned assertion was at risk
+  and none needed updating). `cargo clippy --workspace -- -D warnings` was
+  also tried (not required by this run's own gate, but this is a
+  foundational area): it fails, but only on 4 pre-existing, unrelated
+  `dead_code` warnings-promoted-to-errors in `crates/xenon-model/src/
+  lift.rs` (`body_pr_has_autofit_element`, `body_pr_prst_tx_warp_node`,
+  `scan_ppr_has_lnspc`, `scan_ppr_has_tab_lst`) -- confirmed present,
+  identically, in this branch's very first `cargo build --workspace` run
+  before any of this session's own edits; that file was never touched by
+  this run and is left alone.
+
 - **Hundred-tenth run** (`fidelity2/scene3d-rotation` branch, isolated
   worktree off `30478ab`): fixed a silently-dropped-rotation bug on
   `Test_Examples/pptx/lo_oox_camera-rotation-revolution-nonwps.pptx`

@@ -16,7 +16,7 @@ use xenon_layout::segment::segment_text;
 use xenon_layout::shape::Shaper as _;
 use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
-use xenon_model::tree::{AlignKind, BulletKind, PctOrPts};
+use xenon_model::tree::{AlignKind, BulletKind, PctOrPts, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
     BgTileInfo, GlyphRunPaint, GradientStop, ImageCrop, LineEndArrows, LinearGradient, Rgba8,
@@ -29,6 +29,7 @@ use xenon_raster::render::{
 };
 use xenon_raster::scene::PathKind;
 use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
@@ -50,7 +51,8 @@ use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
     resolve_slide_fills_with_chain, resolve_slide_gradient_fills_with_chain,
     resolve_slide_shadows, resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles,
-    resolve_slide_stroke_widths, resolve_slide_strokes_with_chain, ResolvedOuterShadow,
+    resolve_slide_stroke_widths, resolve_slide_strokes_with_chain, show_master_sp, ClrMap,
+    ColorScheme, FontScheme, ResolvedOuterShadow,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -708,7 +710,7 @@ pub fn resolve_slide_scene_with_theme(
         .as_deref()
         .and_then(|n| try_lift_named_part(&package, n, &xml_limits));
 
-    let scene = resolve_scene_with_chain(
+    let mut scene = resolve_scene_with_chain(
         &lifted.tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
@@ -754,7 +756,7 @@ pub fn resolve_slide_scene_with_theme(
         .and_then(|n| package.part(n))
         .and_then(|p| p.xml(&xml_limits).ok());
 
-    let fills = resolve_slide_fills_with_chain(
+    let mut fills = resolve_slide_fills_with_chain(
         &lifted.tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
@@ -763,9 +765,9 @@ pub fn resolve_slide_scene_with_theme(
         &scheme,
     );
 
-    let kinds = slide_path_kinds(&lifted.tree);
+    let mut kinds = slide_path_kinds(&lifted.tree);
 
-    let strokes = resolve_slide_strokes_with_chain(
+    let mut strokes = resolve_slide_strokes_with_chain(
         &lifted.tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
@@ -778,16 +780,16 @@ pub fn resolve_slide_scene_with_theme(
     // same graceful theme_raw degrade as fills/strokes just above: a
     // missing theme still lets a direct p:spPr/a:effectLst shadow
     // resolve, only the style-matrix tier needs the theme tree.
-    let shadows = resolve_slide_shadows(&lifted.tree, theme_raw, &clr_map, &scheme);
+    let mut shadows = resolve_slide_shadows(&lifted.tree, theme_raw, &clr_map, &scheme);
 
     // Same "direct properties only, no style-matrix indirection" posture
     // as `styles`/`shadows` above -- `a:headEnd`/`a:tailEnd` have no
     // `p:style`-level fallback in ECMA-376 at all.
-    let line_ends = resolve_slide_stroke_arrow_ends(&lifted.tree);
+    let mut line_ends = resolve_slide_stroke_arrow_ends(&lifted.tree);
 
-    let tables = slide_tables(&lifted.tree);
+    let mut tables = slide_tables(&lifted.tree);
 
-    let widths = (|| {
+    let mut widths = (|| {
         let theme_part = package.part(theme_name.as_deref()?)?;
         let theme_tree = theme_part.xml(&xml_limits).ok()?;
         Some(resolve_slide_stroke_widths(&lifted.tree, theme_tree))
@@ -796,7 +798,7 @@ pub fn resolve_slide_scene_with_theme(
 
     // Direct properties only (no theme/style-ref involved), so this
     // needs no `.unwrap_or_default()` gate the way `widths` does.
-    let styles = resolve_slide_stroke_styles(&lifted.tree);
+    let mut styles = resolve_slide_stroke_styles(&lifted.tree);
 
     // Background resolution is total (always resolves to *something*,
     // defaulting to white) so it does not need the fills/strokes/widths
@@ -832,15 +834,174 @@ pub fn resolve_slide_scene_with_theme(
     // meaningful empty default to fall back to) -- an unresolvable theme
     // degrades to no gradients resolved, same as `fills`' own
     // best-effort posture, not an error.
-    let gradients: Vec<(ObjectId, LinearGradient)> = theme_raw
-        .map(|theme_tree| {
-            resolve_slide_gradient_fills_with_chain(
-                &lifted.tree,
-                layout_tree.as_ref(),
-                master_tree.as_ref(),
-                theme_tree,
+    let mut gradients: Vec<(ObjectId, LinearGradient)> = resolve_gradients_for(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        theme_raw,
+        &clr_map,
+        &scheme,
+    );
+
+    let mut unpaintable = slide_unpaintable_ids(&lifted.tree);
+    let mut ole_objects = slide_ole_object_ids(&lifted.tree);
+
+    // Reuses the same already-computed total-with-defaults `clr_map`/
+    // `scheme` as `background` above -- an empty ClrMap/ColorScheme
+    // still lets direct (non-schemeClr) run colors resolve, same
+    // best-effort posture. `master_raw` (already computed for
+    // `background`'s own resolution) doubles as the placeholder
+    // text-size chain's master `p:txStyles` source (FIX-PLAN-001 §3.3) --
+    // no new part lookup needed. `Some(tree)` -- this slide part's own
+    // already-parsed tree, still alive here (`lift_part` borrows it, never
+    // consumes it) -- is `resolve_run_color_full`'s own tier-1 transform-
+    // chain lookup source (`ColorSpec::at.node` is only ever meaningful
+    // against the exact tree it was lifted from; this is that tree).
+    // `layout_tree`/`master_tree` (already computed above for the
+    // geometry chain, `resolve_scene_with_chain`'s own two arguments) are
+    // reused unchanged as the placeholder text-COLOR chain's own
+    // `a:lstStyle` source (`placeholder_lst_style_color`) -- no new part
+    // lookup or lift needed here either.
+    let mut text_runs = resolve_slide_text_runs_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+        Some(tree),
+        &clr_map,
+        &scheme,
+    );
+    // LR-A1 step 6's theme font slots (`+mj-lt`/`+mn-lt`) -- reuses the
+    // same already-parsed `theme_raw` every other theme-backed resolver
+    // above uses. An unresolvable theme degrades to `FontScheme::default`
+    // (both slots `None`), which reproduces the pre-theme-awareness
+    // Carlito fallback exactly, same best-effort posture as `scheme`.
+    let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
+    let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
+    let mut paragraph_aligns = resolve_slide_paragraph_aligns(&lifted.tree);
+    let mut text_insets = resolve_slide_text_insets(&lifted.tree);
+    let mut paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
+    let mut paragraph_bullets = resolve_slide_paragraph_bullets(&lifted.tree);
+
+    let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
+
+    // RD-BG-1: a slideMaster's own top-level `p:spTree` shapes that are
+    // NOT placeholders (no `p:nvPr/p:ph`) are master-level decorative
+    // background content -- real PowerPoint composites them onto every
+    // slide using that master (via its layout), UNDERNEATH the slide's
+    // own shapes, unless the slide or its layout opts out via
+    // `showMasterSp="0"` (ECMA-376 `CT_Slide`/`CT_SlideLayout`,
+    // `crate::theme::show_master_sp`). `resolve_slide_background`'s own
+    // doc comment already established that flag gates *shape*
+    // inheritance only, never the `p:bg` *color* chain resolved above --
+    // this is that gated shape inheritance, landing separately.
+    // `master_tree`/`master_raw`/`master_name` all come from the exact
+    // same best-effort IO-A1 navigation already computed above for the
+    // placeholder chain; a master that doesn't resolve contributes
+    // nothing here either, same graceful degrade.
+    if let (Some(master_shape_tree), Some(master_raw_tree), Some(master_part_name)) =
+        (master_tree.as_ref(), master_raw, master_name.as_deref())
+    {
+        let shown = show_master_sp(tree) && layout_raw.map_or(true, show_master_sp);
+        if shown {
+            if let Some(bg) = resolve_master_background_shapes(
+                master_shape_tree,
+                master_raw_tree,
+                master_part_name,
+                theme_raw,
                 &clr_map,
                 &scheme,
+                &font_scheme,
+                &package,
+                slide_w,
+                slide_h,
+            ) {
+                // Master shapes paint first (furthest back): prepend to
+                // the slide's own already-resolved geometry, preserving
+                // each group's own document order (RN-REQ-17).
+                let mut shapes = bg.scene.shapes;
+                shapes.extend(std::mem::take(&mut scene.shapes));
+                scene.shapes = shapes;
+                scene.notes.extend(bg.scene.notes);
+                // Every other field is a parallel, `ObjectId`-keyed
+                // lookup table (`paint_scene`'s own per-node `.find`),
+                // never positionally paired with `scene.shapes` -- append
+                // order does not matter for these, only membership.
+                fills.extend(bg.fills);
+                kinds.extend(bg.kinds);
+                strokes.extend(bg.strokes);
+                widths.extend(bg.widths);
+                styles.extend(bg.styles);
+                gradients.extend(bg.gradients);
+                unpaintable.extend(bg.unpaintable);
+                ole_objects.extend(bg.ole_objects);
+                text_runs.extend(bg.text_runs);
+                images.extend(bg.images);
+                run_styles.extend(bg.run_styles);
+                paragraph_aligns.extend(bg.paragraph_aligns);
+                text_insets.extend(bg.text_insets);
+                paragraph_spacing.extend(bg.paragraph_spacing);
+                paragraph_bullets.extend(bg.paragraph_bullets);
+                shadows.extend(bg.shadows);
+                tables.extend(bg.tables);
+                line_ends.extend(bg.line_ends);
+            }
+        }
+    }
+
+    Ok(SlideSceneWithFills {
+        scene,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        background,
+        gradients,
+        unpaintable,
+        ole_objects,
+        text_runs,
+        images,
+        run_styles,
+        paragraph_aligns,
+        text_insets,
+        paragraph_spacing,
+        paragraph_bullets,
+        background_image,
+        background_tile,
+        shadows,
+        tables,
+        line_ends,
+    })
+}
+
+/// Direct `a:gradFill`/`p:style/a:fillRef`/placeholder-chain gradient
+/// resolution ([`resolve_slide_gradient_fills_with_chain`]), densified and
+/// converted to the raster backend's own straight-alpha discrete-sample
+/// form -- factored out of [`resolve_slide_scene_with_theme`] so
+/// [`resolve_master_background_shapes`] can resolve the identical
+/// category over a different tree/chain (`layout_tree`/`master_tree`
+/// both `None` for a master's own shapes -- nothing above a master in
+/// ECMA-376's own chain) without duplicating the conversion.  An
+/// unresolvable theme degrades to no gradients resolved, same posture as
+/// every other best-effort resolver in this module.
+fn resolve_gradients_for(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_tree: Option<&ShapeTree>,
+    theme_raw: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(ObjectId, LinearGradient)> {
+    theme_raw
+        .map(|theme_tree| {
+            resolve_slide_gradient_fills_with_chain(
+                tree,
+                layout_tree,
+                master_tree,
+                theme_tree,
+                clr_map,
+                scheme,
             )
         })
         .unwrap_or_default()
@@ -867,58 +1028,153 @@ pub fn resolve_slide_scene_with_theme(
                 },
             )
         })
+        .collect()
+}
+
+/// A `p:sp`/`p:pic`/`p:cxnSp`/`p:graphicFrame` node with no `p:nvPr/p:ph`
+/// link (§18: "`None` = not a placeholder") is ordinary authored content,
+/// never a placeholder-inheritance target -- exactly the master-level
+/// shape kind [`resolve_master_background_shapes`] composites. A
+/// `p:grpSp` is never itself a placeholder (only its *members* can be),
+/// so a group always qualifies as a candidate; its own placeholder
+/// members, if any, are simply never authored in a real master (ECMA
+/// placeholders are always top-level siblings of `p:spTree`, never nested
+/// in a group) -- not filtered recursively here, matching this module's
+/// own existing placeholder-matching scope note
+/// ([`resolve_slide_strokes_with_chain`]'s own doc comment).
+fn is_master_background_candidate(node: &ShapeNode) -> bool {
+    match node {
+        ShapeNode::Shape(s) | ShapeNode::Connector(s) => s.ph.is_none(),
+        ShapeNode::Picture(p) => p.ph.is_none(),
+        ShapeNode::GraphicFrame(gf) => gf.ph.is_none(),
+        ShapeNode::Group(_) => true,
+    }
+}
+
+/// One resolved master-level background-shape contribution
+/// ([`resolve_master_background_shapes`]) -- the same per-category shape
+/// data [`SlideSceneWithFills`] carries for the slide's own shapes, minus
+/// the three fields that are meaningless for this partial contribution
+/// (`background`/`background_image`/`background_tile`, the `p:bg` COLOR
+/// chain, resolved once for the whole slide and untouched by this shape
+/// layer).
+struct MasterBackgroundShapes {
+    scene: ResolvedScene,
+    fills: Vec<(ObjectId, ResolvedColor)>,
+    kinds: Vec<(ObjectId, PathKind)>,
+    strokes: Vec<(ObjectId, ResolvedColor)>,
+    widths: Vec<(ObjectId, i64)>,
+    styles: Vec<(ObjectId, StrokeStyle)>,
+    gradients: Vec<(ObjectId, LinearGradient)>,
+    unpaintable: Vec<ObjectId>,
+    ole_objects: Vec<ObjectId>,
+    text_runs: Vec<ResolvedTextRun>,
+    images: Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+    run_styles: Vec<ResolvedRunStyle>,
+    paragraph_aligns: Vec<ResolvedParagraphAlign>,
+    text_insets: Vec<(ObjectId, TextInsets)>,
+    paragraph_spacing: Vec<ResolvedParagraphSpacing>,
+    paragraph_bullets: Vec<ResolvedParagraphBullet>,
+    shadows: Vec<(ObjectId, ResolvedOuterShadow)>,
+    tables: Vec<(ObjectId, RawTable)>,
+    line_ends: Vec<(ObjectId, LineEndArrows)>,
+}
+
+/// RD-BG-1: resolve a slideMaster's own top-level `p:spTree` non-
+/// placeholder shapes ([`is_master_background_candidate`]) through the
+/// identical per-category resolvers [`resolve_slide_scene_with_theme`]
+/// already uses for the slide's own shapes -- same fill/stroke/gradient/
+/// text/image/shadow/table machinery, this call just points it at
+/// `master_tree` (already-lifted, typed) instead of the slide's own tree.
+///
+/// **`master_raw` -- not the slide's own raw tree**: threaded down to
+/// [`resolve_slide_text_runs_with_chain`]'s own `slide_tree` parameter,
+/// whose doc comment is explicit that argument must be "the same tree
+/// [`xenon_model::lift::lift_part`] lifted [the shapes] from" (its own
+/// `ColorSpec::at.node` tier-1 lookup is only ever meaningful against
+/// that exact tree) -- using the slide's tree there instead would look
+/// run-color transform ops up against the wrong arena and either resolve
+/// nothing or, worse, an unrelated node at that same index. `master_tree`
+/// (chain-up) is `None`, both there and for the geometry/fill/line/
+/// gradient chains below: nothing sits above a slideMaster in ECMA-376's
+/// own inheritance chain, so a master's own shapes never inherit further.
+///
+/// Returns `None` -- a fast no-op, never an error -- whenever there is
+/// nothing to composite: the master's own top-level spTree has no non-
+/// placeholder shapes at all (by far the common case: every plain
+/// PowerPoint template master already in this corpus's `corpus/00_smoke`
+/// fixtures has placeholder-only masters), or none of those shapes
+/// resolves real geometry ([`xenon_layout::scene::resolve_scene_with_chain`]'s
+/// own "no `a:xfrm` anywhere in scope -- skipped, never fabricated"
+/// posture, REL-REQ-5). Caller gates this on `show_master_sp` before ever
+/// calling in.
+#[allow(clippy::too_many_arguments)]
+fn resolve_master_background_shapes(
+    master_tree: &ShapeTree,
+    master_raw: &RawTree,
+    master_part_name: &str,
+    theme_raw: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    font_scheme: &FontScheme,
+    package: &Package,
+    slide_w_emu: i64,
+    slide_h_emu: i64,
+) -> Option<MasterBackgroundShapes> {
+    let bg_shapes: Vec<ShapeNode> = master_tree
+        .shapes
+        .iter()
+        .filter(|n| is_master_background_candidate(n))
+        .cloned()
         .collect();
+    if bg_shapes.is_empty() {
+        return None;
+    }
+    let mut bg_tree = master_tree.clone();
+    bg_tree.shapes = bg_shapes;
 
-    let unpaintable = slide_unpaintable_ids(&lifted.tree);
-    let ole_objects = slide_ole_object_ids(&lifted.tree);
+    let scene = resolve_scene_with_chain(&bg_tree, None, None, slide_w_emu, slide_h_emu);
+    if scene.shapes.is_empty() {
+        return None;
+    }
 
-    // Reuses the same already-computed total-with-defaults `clr_map`/
-    // `scheme` as `background` above -- an empty ClrMap/ColorScheme
-    // still lets direct (non-schemeClr) run colors resolve, same
-    // best-effort posture. `master_raw` (already computed for
-    // `background`'s own resolution) doubles as the placeholder
-    // text-size chain's master `p:txStyles` source (FIX-PLAN-001 §3.3) --
-    // no new part lookup needed. `Some(tree)` -- this slide part's own
-    // already-parsed tree, still alive here (`lift_part` borrows it, never
-    // consumes it) -- is `resolve_run_color_full`'s own tier-1 transform-
-    // chain lookup source (`ColorSpec::at.node` is only ever meaningful
-    // against the exact tree it was lifted from; this is that tree).
-    // `layout_tree`/`master_tree` (already computed above for the
-    // geometry chain, `resolve_scene_with_chain`'s own two arguments) are
-    // reused unchanged as the placeholder text-COLOR chain's own
-    // `a:lstStyle` source (`placeholder_lst_style_color`) -- no new part
-    // lookup or lift needed here either.
+    let fills = resolve_slide_fills_with_chain(&bg_tree, None, None, theme_raw, clr_map, scheme);
+    let kinds = slide_path_kinds(&bg_tree);
+    let strokes =
+        resolve_slide_strokes_with_chain(&bg_tree, None, None, theme_raw, clr_map, scheme);
+    let widths = theme_raw
+        .map(|t| resolve_slide_stroke_widths(&bg_tree, t))
+        .unwrap_or_default();
+    let styles = resolve_slide_stroke_styles(&bg_tree);
+    let shadows = resolve_slide_shadows(&bg_tree, theme_raw, clr_map, scheme);
+    let line_ends = resolve_slide_stroke_arrow_ends(&bg_tree);
+    let tables = slide_tables(&bg_tree);
+    let gradients = resolve_gradients_for(&bg_tree, None, None, theme_raw, clr_map, scheme);
+    let unpaintable = slide_unpaintable_ids(&bg_tree);
+    let ole_objects = slide_ole_object_ids(&bg_tree);
     let text_runs = resolve_slide_text_runs_with_chain(
-        &lifted.tree,
-        layout_tree.as_ref(),
-        master_tree.as_ref(),
-        master_raw,
-        Some(tree),
-        &clr_map,
-        &scheme,
+        &bg_tree,
+        None,
+        None,
+        None,
+        Some(master_raw),
+        clr_map,
+        scheme,
     );
-    // LR-A1 step 6's theme font slots (`+mj-lt`/`+mn-lt`) -- reuses the
-    // same already-parsed `theme_raw` every other theme-backed resolver
-    // above uses. An unresolvable theme degrades to `FontScheme::default`
-    // (both slots `None`), which reproduces the pre-theme-awareness
-    // Carlito fallback exactly, same best-effort posture as `scheme`.
-    let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
-    let run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
-    let paragraph_aligns = resolve_slide_paragraph_aligns(&lifted.tree);
-    let text_insets = resolve_slide_text_insets(&lifted.tree);
-    let paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
-    let paragraph_bullets = resolve_slide_paragraph_bullets(&lifted.tree);
+    let run_styles = resolve_slide_run_styles(&bg_tree, font_scheme);
+    let paragraph_aligns = resolve_slide_paragraph_aligns(&bg_tree);
+    let text_insets = resolve_slide_text_insets(&bg_tree);
+    let paragraph_spacing = resolve_slide_paragraph_spacing(&bg_tree);
+    let paragraph_bullets = resolve_slide_paragraph_bullets(&bg_tree);
+    let images = resolve_slide_images(&bg_tree, package, master_part_name);
 
-    let images = resolve_slide_images(&lifted.tree, &package, part_name);
-
-    Ok(SlideSceneWithFills {
+    Some(MasterBackgroundShapes {
         scene,
         fills,
         kinds,
         strokes,
         widths,
         styles,
-        background,
         gradients,
         unpaintable,
         ole_objects,
@@ -929,8 +1185,6 @@ pub fn resolve_slide_scene_with_theme(
         text_insets,
         paragraph_spacing,
         paragraph_bullets,
-        background_image,
-        background_tile,
         shadows,
         tables,
         line_ends,
