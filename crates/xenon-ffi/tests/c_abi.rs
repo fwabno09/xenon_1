@@ -508,6 +508,11 @@ fn c_abi_slide_count_reports_the_real_deck_size_and_agrees_with_model_view_meta(
 /// empty deck, not at the previous document's count. The variable starts
 /// at `POISON_U32` so a call that failed to write anything is
 /// distinguishable from one that wrote `0`.
+///
+/// **Proven load-bearing by sabotage-then-revert** (deleting
+/// `xn_slide_count`'s `out.write(0)`): this test then fails with
+/// `left: 3735928559, right: 0` on the invented-handle case, i.e. the
+/// caller's `0xDEADBEEF` survived a failed call. Reverted; green again.
 #[test]
 fn c_abi_slide_count_rejects_null_and_invented_handles_and_zeroes_its_out_param() {
     let (_bytes, handle) = open_fixture("three-slides.pptx");
@@ -557,6 +562,12 @@ fn c_abi_slide_count_rejects_null_and_invented_handles_and_zeroes_its_out_param(
 ///    a "did it return XN_OK" test — produces two identical widths here.
 /// 3. **A second call after the first buffer was freed still works.**
 ///    Two independent allocate/hand-off/free cycles on one handle.
+///
+/// **Property 2 proven load-bearing by sabotage-then-revert**: making
+/// `xn_render_png` validate `opts_json` and then pass a hardcoded `"{}"`
+/// to the engine — the exact silent-drop bug — fails this test with
+/// "scale 0.5 must produce a narrower image than the default scale (1280
+/// vs 1280)". Reverted; green again.
 #[test]
 fn c_abi_render_png_returns_real_png_bytes_and_honors_the_scale_option() {
     let (_bytes, handle) = open_fixture("ascii-text.pptx");
@@ -608,6 +619,11 @@ fn c_abi_render_png_returns_real_png_bytes_and_honors_the_scale_option() {
 /// example frees the out-buffer on the error path regardless. If the
 /// buffer were left holding whatever the caller's variable had before,
 /// that idiom would be a free of foreign memory.
+///
+/// **Proven load-bearing by sabotage-then-revert** (deleting
+/// `xn_render_png`'s `out_png.write(buf::empty())`): this test then fails
+/// on "the null-opts path still zeroes out_png before returning", the
+/// first of its three zeroing assertions to run. Reverted; green again.
 #[test]
 fn c_abi_render_png_rejects_bad_arguments_and_leaves_a_zeroed_out_buffer() {
     let (_bytes, handle) = open_fixture("three-slides.pptx");
@@ -730,6 +746,14 @@ fn c_abi_verify_returns_a_real_report_describing_the_deck_behind_the_handle() {
 /// envelope's *shape* is still validated pre-dispatch — so a caller who
 /// passes something that is not an options object at all learns it
 /// immediately instead of having it silently swallowed.
+///
+/// **Proven load-bearing by sabotage-then-revert**, and deliberately by a
+/// *different* mutation than the two zeroing deletions above: moving
+/// `xn_verify`'s `out_json.write(buf::empty())` to *after* the
+/// `opts_json` null check — a reordering that still zeroes on every other
+/// path, so only App L C.3's precondition order is broken — fails this
+/// test on "the null-opts path still zeroes out_json before returning".
+/// Reverted; green again.
 #[test]
 fn c_abi_verify_rejects_bad_arguments_and_leaves_a_zeroed_out_buffer() {
     let (_bytes, handle) = open_fixture("three-slides.pptx");
