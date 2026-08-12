@@ -194,24 +194,28 @@ pub(crate) fn json_string(s: &str) -> String {
 /// "details":{...}}`) — this builder now matches that worked-example
 /// field order exactly, not just the field *set*.
 ///
-/// Who actually reads this record today: nothing outside `xenon-core`,
-/// and that is worth stating plainly rather than implying otherwise.
-/// Appendix D frames the record as what `take_last_error` /
+/// Who actually reads this record today, stated plainly rather than
+/// implied. Appendix D frames it as what `take_last_error` /
 /// `xn_take_last_error` hands a C/WASM/hosted caller
 /// (`appendix/appD.tex:31` and the cross-boundary walkthrough at
-/// `:99-100`), but no such entry point exists in this workspace yet, and
-/// no crate outside `xenon-core` calls [`XnError::record`] at all:
-/// `xenon-cli` never mentions `XnError` (its stderr lines come from
-/// `CliOpenError`/`CliRenderError`, which wrap `PackageError` /
+/// `:99-100`). **The C half of that now exists**: `xenon-ffi` exports
+/// `xn_take_last_error` (App L C.6.8) and calls [`XnError::record`] at
+/// `crates/xenon-ffi/src/lasterr.rs` and `crates/xenon-ffi/src/abi.rs`,
+/// parking the record per-handle or in a thread-local channel until a C
+/// caller drains it; `crates/xenon-ffi/tests/c_abi_errctl.rs` asserts the
+/// six-field JSON survives the crossing with its Appendix D field order
+/// intact. This type is no longer write-only.
+///
+/// The other projections are still unconverted, and that IS still a real
+/// gap: `xenon-cli` never mentions `XnError` at all (its stderr lines come
+/// from `CliOpenError`/`CliRenderError`, which wrap `PackageError` /
 /// `ContainerError`, whose `Display` impls spell the `E_*` symbols as
 /// their own independent string literals —
-/// `xenon-model/src/package.rs:51`, `xenon-opc/src/container.rs:86`);
-/// `xenon-wasm` does not reference `XnError`; `xenon-ffi` builds and
-/// forwards `XnError` (`crates/xenon-ffi/src/guard.rs`,
-/// `crates/xenon-ffi/src/lib.rs:30`) but never reads its record. So this
-/// field closes the *spec* gap; it does not yet spare any binding its
-/// own code-to-name table, because no binding consumes this payload yet.
-/// That unconsumed state is itself a real, still-open gap — see the
+/// `xenon-model/src/package.rs:51`, `xenon-opc/src/container.rs:86`), and
+/// `xenon-wasm` does not reference `XnError` either (both re-verified by
+/// grep on the branch that wrote this paragraph, not assumed). So this
+/// field spares the C binding its own code-to-name table; it does not yet
+/// spare the CLI or WASM theirs. See the
 /// `record_name_field_matches_appendix_d_symbol_for_multiple_codes`
 /// test below for exactly what is and is not pinned by test today.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -679,24 +683,35 @@ mod tests {
     /// own comment says exactly that), and Appendix D's own spec'd CLI
     /// line shape (`:100`, `E_RESOURCE: <message> (<details>)`) is not
     /// even `XnError`'s `Display` shape (`{name} ({stage}): {message}`).
-    /// `xenon-wasm` likewise does not reference `XnError`;
-    /// `xenon-ffi` builds and forwards it but never calls `record()`; and
-    /// the `take_last_error` surface Appendix D describes as the record's
-    /// reader does not exist in this workspace yet. The `to_string()`
-    /// assertion below is therefore a *same-crate* consistency check
-    /// between `record()`'s `name` field and `Display`'s leading symbol —
-    /// valuable (it stops the two drifting apart), but it is not evidence
-    /// about any CLI or binding output.
+    /// `xenon-wasm` likewise does not reference `XnError`. The
+    /// `to_string()` assertion below is therefore a *same-crate*
+    /// consistency check between `record()`'s `name` field and `Display`'s
+    /// leading symbol — valuable (it stops the two drifting apart), but it
+    /// is not evidence about any CLI or binding output.
     ///
-    /// That gap is the honest disclosure, not something to paper over:
-    /// the six-field record now matches Appendix D, but nothing reads it
-    /// end-to-end, so Appendix D's cross-boundary promise (`:100`, "one
+    /// **Partially closed since this comment was written.** The previous
+    /// revision continued "`xenon-ffi` builds and forwards it but never
+    /// calls `record()`; and the `take_last_error` surface Appendix D
+    /// describes as the record's reader does not exist in this workspace
+    /// yet", and asked for its claims to be re-checked rather than assumed
+    /// when that landed. It landed: `xenon-ffi` now exports
+    /// `xn_take_last_error` (App L C.6.8) and calls `record()` at
+    /// `crates/xenon-ffi/src/lasterr.rs` and
+    /// `crates/xenon-ffi/src/abi.rs`, with
+    /// `crates/xenon-ffi/tests/c_abi_errctl.rs` asserting the six-field
+    /// JSON crosses the C ABI intact. The two claims this comment asked to
+    /// re-check were re-checked on that branch rather than assumed:
+    /// `grep -rn "XnError" crates/xenon-cli/src/` and the same over
+    /// `crates/xenon-wasm/` both still return nothing, so the CLI and WASM
+    /// halves of the paragraph above remain true.
+    ///
+    /// What is still open, so this stays an honest disclosure rather than
+    /// a victory lap: Appendix D's cross-boundary promise (`:100`, "one
     /// catalog, five projections --- the mapping tests assert all five
-    /// agree on code and details") has a test standing behind the Rust
-    /// projection only. Closing it needs the API-REQ-27 `take_last_error`
-    /// entry point and a binding that reads the record; when that lands,
-    /// this comment's claim about `xenon-cli` must be re-checked, not
-    /// assumed still true.
+    /// agree on code and details") now has tests behind the Rust and C
+    /// projections, not five. The CLI, WASM and hosted projections still
+    /// carry their own independent symbol spellings and no test asserts
+    /// they agree with this record.
     #[test]
     fn record_name_field_matches_appendix_d_symbol_for_multiple_codes() {
         let cases: &[(XnError, &str)] = &[
