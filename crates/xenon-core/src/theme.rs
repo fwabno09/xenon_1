@@ -4270,7 +4270,13 @@ pub(crate) fn preset_color_rgb(name: &str) -> Option<Rgb> {
 
 /// The local (prefix-stripped) element name of one `<tag â€¦>`-starting
 /// byte span, or `None` if `bytes` does not start with a `<` tag open.
-fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
+///
+/// `pub(crate)`: reused as-is by [`crate::verify`]'s DX-A2 opacity
+/// classifier, which makes the identical "which `EG_FillProperties`
+/// choice did this `p:spPr` bag actually carry" decision this module's
+/// own [`shape_has_any_direct_fill`] makes -- same tag vocabulary, same
+/// namespace-prefix-insensitivity, no reason for a second copy.
+pub(crate) fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
     let rest = bytes.strip_prefix(b"<")?;
     let end = rest.iter().position(|&b| {
         b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'/' || b == b'>'
