@@ -4,6 +4,41 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-eleventh run**: rotated-quad outer shadows (`4d1d19e`),
+  closing the v1 scope note `49f8421`'s `paint_outer_shadow` disclosed
+  (any non-axis-aligned quad painted no shadow at all). The onion-skin
+  rings now follow the shape's true parallelogram: per-edge outward-
+  normal offset with miter corners — algebraically identical to the old
+  `(±e, ±e)` AABB inflate for the 90° corners every pure-rotation quad
+  keeps (axis-aligned shadows render byte-identically), correct
+  silhouette-following rings for rotated/group-skewed quads, near-
+  collinear degenerate guard skips rather than spikes (REL-REQ-5). The
+  deflated-ring guard generalizes from AABB width/height to the
+  parallelogram's own edge-pair separations. True red-then-green:
+  `outer_shadow_follows_a_rotated_quads_true_silhouette_not_its_aabb`
+  (45°-rotated square, real theme dist/blurRad) failed against the
+  pre-fix gate exactly as predicted, green after; its AABB-corner
+  assertion pins silhouette-following vs the rejected paint-the-AABB
+  fallback. 171/171 xenon-raster tests. **Fixture scoreboard**
+  (`poi_54542_cropped_bitmap.pptx` slide1 vs its real PowerPoint 960x720
+  export, channel-sum>30): 12.33% (session start) → 5.47% (srcRect
+  threading `d2c0091`) → 4.34% (decal overhang `4e65930`) → 2.84%
+  (theme effectRef shadows `8b93d02` + hairline snap `5723e1a`) →
+  **2.58% (17,864px)** after this run. Post-fix tile/statistics
+  analysis: the remaining diff's per-pixel intensity in the rotated-
+  groups region (mean |Δ| 5.36) matches the known-noise unrotated-logo
+  region (4.83) — remaining categories are cross-engine antialiasing
+  width (PowerPoint feathers ~3px vs tiny-skia ~2px on long rotated
+  edges) and bitmap bilinear-resample differences, i.e. the measured
+  floor for a different rasterization engine, not outstanding logic
+  bugs. Concurrency notes: this run's in-flight edits were wiped once
+  by a concurrent `fidelity/integration` merge (re-applied from a
+  scratchpad backup; the interruption converted the planned sabotage-red
+  into a cleaner true-red-first sequence), and the missing combined
+  `..._line_ends_and_shadows` entry pair another session's refactor
+  left dangling was restored by that session mid-run — one argument-
+  list break in this file's test module was completed here (same
+  narrow unblock posture as `da64891`/`8142a72`).
 - **Hundred-tenth run**: same user-reported bug an earlier run's own
   entry left explicitly blocked — `Test_Examples/pptx/poi_pptx2svg.pptx`
   slide1's "Right Arrow"/"Left Arrow" shapes render as plain rectangles
