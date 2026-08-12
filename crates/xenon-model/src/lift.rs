@@ -690,6 +690,28 @@ fn mine_src_rect(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> SrcRect {
     out
 }
 
+/// [`mine_src_rect`]'s own sibling, one level shallower: does
+/// `p:blipFill/a:blip` (the same blip [`mine_blip_rels`] already reaches
+/// into for `r:embed`/`r:link`) carry a direct `<a:grayscl/>` child —
+/// ECMA-376 `CT_Blip`'s own `EG_ColorTransform` choice group. Real
+/// siblings in that same choice group (`a:biLevel`/`a:duotone`/
+/// `a:alphaModFix`/`a:alphaModOff`/etc.) are deliberately not recognized
+/// here — narrow first slice, only the one element a real fixture
+/// (`Test_Examples/pptx/oxpt_PB001-Input1.pptx` slide1's own
+/// `slideLayout2.xml` decorative photo) actually needs. Absent
+/// `p:blipFill`/`a:blip`, or a `a:blip` with no `a:grayscl` child at all
+/// (the overwhelmingly common case), both read as `false` — REL-REQ-5:
+/// never fabricate a color transform that was not actually authored.
+fn mine_blip_grayscl(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> bool {
+    let Some(blip_fill) = find_child(tree, &ctx.ns, pic, Family::Pml, b"blipFill") else {
+        return false;
+    };
+    let Some(blip) = find_child(tree, &ctx.ns, blip_fill, Family::Dml, b"blip") else {
+        return false;
+    };
+    find_child(tree, &ctx.ns, blip, Family::Dml, b"grayscl").is_some()
+}
+
 /// Mine `p:graphicFrame/a:graphic/a:graphicData@uri` (a plain, non-
 /// namespaced attribute) by navigation, the same node-walk style as
 /// [`mine_blip_rels`] rather than a raw-text scan. `None` covers both "no
@@ -2649,6 +2671,7 @@ fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture>
         sp_pr = Some(build_sppr(tree, ctx, child_ref(ct), true));
     }
     let src_rect = mine_src_rect(tree, ctx, at.node);
+    let grayscale = mine_blip_grayscl(tree, ctx, at.node);
     let (attrs, _) = elem_parts(tree, at.node)?;
     Some(Picture {
         id,
@@ -2658,6 +2681,7 @@ fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture>
         image_rel,
         image_link,
         src_rect,
+        grayscale,
         sp_pr,
         unknown_attrs: attrs.to_vec(),
         unknown: cap.bag,

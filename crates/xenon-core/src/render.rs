@@ -901,26 +901,34 @@ pub fn resolve_slide_scene_with_theme(
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
 
-    // RD-BG-1: a slideMaster's own top-level `p:spTree` shapes that are
-    // NOT placeholders (no `p:nvPr/p:ph`) are master-level decorative
-    // background content -- real PowerPoint composites them onto every
-    // slide using that master (via its layout), UNDERNEATH the slide's
-    // own shapes, unless the slide or its layout opts out via
-    // `showMasterSp="0"` (ECMA-376 `CT_Slide`/`CT_SlideLayout`,
-    // `crate::theme::show_master_sp`). `resolve_slide_background`'s own
-    // doc comment already established that flag gates *shape*
-    // inheritance only, never the `p:bg` *color* chain resolved above --
-    // this is that gated shape inheritance, landing separately.
-    // `master_tree`/`master_raw`/`master_name` all come from the exact
+    // RD-BG-1/RD-BG-2: a slideMaster's *and* a slideLayout's own top-level
+    // `p:spTree` shapes that are NOT placeholders (no `p:nvPr/p:ph`) are
+    // tier-level decorative background content -- real PowerPoint
+    // composites both onto every slide using that layout/master,
+    // UNDERNEATH the slide's own shapes, in master-then-layout-then-slide
+    // paint order (furthest back to nearest front). The master tier
+    // (RD-BG-1, landed first) is gated by `showMasterSp="0"`
+    // (ECMA-376 `CT_Slide`/`CT_SlideLayout`, `crate::theme::
+    // show_master_sp` -- `resolve_slide_background`'s own doc comment
+    // already established that flag gates *shape* inheritance only, never
+    // the `p:bg` *color* chain resolved above); the layout tier (RD-BG-2,
+    // this round) has no such gate at all -- see
+    // [`resolve_tier_background_shapes`]'s own doc comment for why that
+    // is correct, not an oversight, and the real fixture
+    // (`Test_Examples/pptx/oxpt_PB001-Input1.pptx`) that proves it: its
+    // own layout sets `showMasterSp="0"` (suppressing that deck's master
+    // shapes, unaffected by this addition) while its own directly-
+    // authored decorative photo/bars/logo/textbox still render on every
+    // slide using it. `master_tree`/`master_raw`/`master_name` and
+    // `layout_tree`/`layout_raw`/`layout_name` all come from the exact
     // same best-effort IO-A1 navigation already computed above for the
-    // placeholder chain; a master that doesn't resolve contributes
-    // nothing here either, same graceful degrade.
-    if let (Some(master_shape_tree), Some(master_raw_tree), Some(master_part_name)) =
-        (master_tree.as_ref(), master_raw, master_name.as_deref())
-    {
-        let shown = show_master_sp(tree) && layout_raw.map_or(true, show_master_sp);
-        if shown {
-            if let Some(bg) = resolve_master_background_shapes(
+    // placeholder chain; a tier that doesn't resolve contributes nothing
+    // here, same graceful degrade both tiers already share.
+    let master_bg = match (master_tree.as_ref(), master_raw, master_name.as_deref()) {
+        (Some(master_shape_tree), Some(master_raw_tree), Some(master_part_name))
+            if show_master_sp(tree) && layout_raw.is_none_or(show_master_sp) =>
+        {
+            resolve_tier_background_shapes(
                 master_shape_tree,
                 master_raw_tree,
                 master_part_name,
@@ -931,18 +939,46 @@ pub fn resolve_slide_scene_with_theme(
                 &package,
                 slide_w,
                 slide_h,
-            ) {
-                // Master shapes paint first (furthest back): prepend to
-                // the slide's own already-resolved geometry, preserving
-                // each group's own document order (RN-REQ-17).
+            )
+        }
+        _ => None,
+    };
+    let layout_bg = match (layout_tree.as_ref(), layout_raw, layout_name.as_deref()) {
+        (Some(layout_shape_tree), Some(layout_raw_tree), Some(layout_part_name)) => {
+            resolve_tier_background_shapes(
+                layout_shape_tree,
+                layout_raw_tree,
+                layout_part_name,
+                theme_raw,
+                &clr_map,
+                &scheme,
+                &font_scheme,
+                &package,
+                slide_w,
+                slide_h,
+            )
+        }
+        _ => None,
+    };
+    // One merge step per resolved tier, each prepending that tier's own
+    // shapes to whatever has already been assembled -- applied
+    // layout-first, master-second so the *final* order comes out
+    // master, layout, slide (furthest back to nearest front): starting
+    // from `scene.shapes == [slide]`, the layout prepend gives
+    // `[layout, slide]`, and the master prepend applied to *that* gives
+    // `[master, layout, slide]`. Every other field is a parallel,
+    // `ObjectId`-keyed lookup table (`paint_scene`'s own per-node
+    // `.find`), never positionally paired with `scene.shapes` -- append
+    // order does not matter for these, only membership, so the two
+    // `merge_tier_background!` calls below are order-independent for
+    // every field except `scene.shapes` itself (RN-REQ-17).
+    macro_rules! merge_tier_background {
+        ($bg:expr) => {
+            if let Some(bg) = $bg {
                 let mut shapes = bg.scene.shapes;
                 shapes.extend(std::mem::take(&mut scene.shapes));
                 scene.shapes = shapes;
                 scene.notes.extend(bg.scene.notes);
-                // Every other field is a parallel, `ObjectId`-keyed
-                // lookup table (`paint_scene`'s own per-node `.find`),
-                // never positionally paired with `scene.shapes` -- append
-                // order does not matter for these, only membership.
                 fills.extend(bg.fills);
                 kinds.extend(bg.kinds);
                 strokes.extend(bg.strokes);
@@ -963,8 +999,10 @@ pub fn resolve_slide_scene_with_theme(
                 tables.extend(bg.tables);
                 line_ends.extend(bg.line_ends);
             }
-        }
+        };
     }
+    merge_tier_background!(layout_bg);
+    merge_tier_background!(master_bg);
 
     Ok(SlideSceneWithFills {
         scene,
@@ -1051,16 +1089,19 @@ fn resolve_gradients_for(
 
 /// A `p:sp`/`p:pic`/`p:cxnSp`/`p:graphicFrame` node with no `p:nvPr/p:ph`
 /// link (§18: "`None` = not a placeholder") is ordinary authored content,
-/// never a placeholder-inheritance target -- exactly the master-level
-/// shape kind [`resolve_master_background_shapes`] composites. A
-/// `p:grpSp` is never itself a placeholder (only its *members* can be),
-/// so a group always qualifies as a candidate; its own placeholder
-/// members, if any, are simply never authored in a real master (ECMA
-/// placeholders are always top-level siblings of `p:spTree`, never nested
-/// in a group) -- not filtered recursively here, matching this module's
-/// own existing placeholder-matching scope note
-/// ([`resolve_slide_strokes_with_chain`]'s own doc comment).
-fn is_master_background_candidate(node: &ShapeNode) -> bool {
+/// never a placeholder-inheritance target -- exactly the master- and
+/// layout-level shape kind [`resolve_tier_background_shapes`] composites
+/// (RD-BG-1 for the master tier; RD-BG-2, below, for the layout tier --
+/// the identical candidate rule at both levels, ECMA-376 draws no
+/// distinction between them here). A `p:grpSp` is never itself a
+/// placeholder (only its *members* can be), so a group always qualifies
+/// as a candidate; its own placeholder members, if any, are simply never
+/// authored in a real master/layout (ECMA placeholders are always
+/// top-level siblings of `p:spTree`, never nested in a group) -- not
+/// filtered recursively here, matching this module's own existing
+/// placeholder-matching scope note ([`resolve_slide_strokes_with_chain`]'s
+/// own doc comment).
+fn is_background_shape_candidate(node: &ShapeNode) -> bool {
     match node {
         ShapeNode::Shape(s) | ShapeNode::Connector(s) => s.ph.is_none(),
         ShapeNode::Picture(p) => p.ph.is_none(),
@@ -1069,14 +1110,14 @@ fn is_master_background_candidate(node: &ShapeNode) -> bool {
     }
 }
 
-/// One resolved master-level background-shape contribution
-/// ([`resolve_master_background_shapes`]) -- the same per-category shape
+/// One resolved master- or layout-tier background-shape contribution
+/// ([`resolve_tier_background_shapes`]) -- the same per-category shape
 /// data [`SlideSceneWithFills`] carries for the slide's own shapes, minus
 /// the three fields that are meaningless for this partial contribution
 /// (`background`/`background_image`/`background_tile`, the `p:bg` COLOR
 /// chain, resolved once for the whole slide and untouched by this shape
 /// layer).
-struct MasterBackgroundShapes {
+struct TierBackgroundShapes {
     scene: ResolvedScene,
     fills: Vec<(ObjectId, ResolvedColor)>,
     kinds: Vec<(ObjectId, PathKind)>,
@@ -1099,39 +1140,65 @@ struct MasterBackgroundShapes {
     line_ends: Vec<(ObjectId, LineEndArrows)>,
 }
 
-/// RD-BG-1: resolve a slideMaster's own top-level `p:spTree` non-
-/// placeholder shapes ([`is_master_background_candidate`]) through the
-/// identical per-category resolvers [`resolve_slide_scene_with_theme`]
-/// already uses for the slide's own shapes -- same fill/stroke/gradient/
-/// text/image/shadow/table machinery, this call just points it at
-/// `master_tree` (already-lifted, typed) instead of the slide's own tree.
+/// RD-BG-1 (originally master-only)/RD-BG-2 (widened to the layout tier,
+/// this round): resolve a slideMaster's *or* a slideLayout's own
+/// top-level `p:spTree` non-placeholder shapes
+/// ([`is_background_shape_candidate`]) through the identical per-category
+/// resolvers [`resolve_slide_scene_with_theme`] already uses for the
+/// slide's own shapes -- same fill/stroke/gradient/text/image/shadow/
+/// table machinery, this call just points it at `tier_tree` (already-
+/// lifted, typed -- either a master's or a layout's own) instead of the
+/// slide's own tree.
 ///
-/// **`master_raw` -- not the slide's own raw tree**: threaded down to
-/// [`resolve_slide_text_runs_with_chain`]'s own `slide_tree` parameter,
-/// whose doc comment is explicit that argument must be "the same tree
-/// [`xenon_model::lift::lift_part`] lifted [the shapes] from" (its own
-/// `ColorSpec::at.node` tier-1 lookup is only ever meaningful against
-/// that exact tree) -- using the slide's tree there instead would look
-/// run-color transform ops up against the wrong arena and either resolve
-/// nothing or, worse, an unrelated node at that same index. `master_tree`
-/// (chain-up) is `None`, both there and for the geometry/fill/line/
-/// gradient chains below: nothing sits above a slideMaster in ECMA-376's
-/// own inheritance chain, so a master's own shapes never inherit further.
+/// **`tier_raw` -- the master's/layout's own raw tree, never the
+/// slide's**: threaded down to [`resolve_slide_text_runs_with_chain`]'s
+/// own `slide_tree` parameter, whose doc comment is explicit that
+/// argument must be "the same tree [`xenon_model::lift::lift_part`]
+/// lifted [the shapes] from" (its own `ColorSpec::at.node` tier-1 lookup
+/// is only ever meaningful against that exact tree) -- using the slide's
+/// tree there instead would look run-color transform ops up against the
+/// wrong arena and either resolve nothing or, worse, an unrelated node at
+/// that same index.
+///
+/// **The `layout_tree`/`master_tree` "chain-up" arguments passed to the
+/// geometry/fill/line/gradient/text-size resolvers below are always
+/// `None, None`, at *both* call sites (master AND layout)** -- not an
+/// oversight, and not the same thing as "nothing sits above a layout":
+/// every node `tier_tree.shapes` was already filtered down to via
+/// [`is_background_shape_candidate`] has `ph.is_none()` (or is a `Group`,
+/// whose own top-level `ph` is never meaningful -- ECMA placeholders are
+/// never nested in a group), so none of them is ever a placeholder-
+/// inheritance target in the first place; the chain-up arguments exist
+/// purely to resolve a *placeholder's* own missing property one level up,
+/// which never applies here regardless of which tier `tier_tree` is.
 ///
 /// Returns `None` -- a fast no-op, never an error -- whenever there is
-/// nothing to composite: the master's own top-level spTree has no non-
+/// nothing to composite: `tier_tree`'s own top-level spTree has no non-
 /// placeholder shapes at all (by far the common case: every plain
-/// PowerPoint template master already in this corpus's `corpus/00_smoke`
-/// fixtures has placeholder-only masters), or none of those shapes
-/// resolves real geometry ([`xenon_layout::scene::resolve_scene_with_chain`]'s
-/// own "no `a:xfrm` anywhere in scope -- skipped, never fabricated"
-/// posture, REL-REQ-5). Caller gates this on `show_master_sp` before ever
-/// calling in.
+/// PowerPoint template master/layout already in this corpus's
+/// `corpus/00_smoke` fixtures has placeholder-only spTrees), or none of
+/// those shapes resolves real geometry
+/// ([`xenon_layout::scene::resolve_scene_with_chain`]'s own "no `a:xfrm`
+/// anywhere in scope -- skipped, never fabricated" posture, REL-REQ-5).
+/// **Gating differs by tier, at the one call site,
+/// [`resolve_slide_scene_with_theme`]**: the master-tier call is gated on
+/// `show_master_sp` (`p:sld`/`p:sldLayout`'s own `@showMasterSp`, ECMA-376
+/// §19.3.1.42/§19.3.1.39) exactly as before this round; the layout-tier
+/// call is **not** gated at all -- ECMA-376 defines no analogous
+/// "hide this layout's own shapes from the slide" flag (`showMasterSp`
+/// only ever gates a layout's/slide's own view of shapes inherited *from
+/// its master*, never a layout's own directly-authored content), and this
+/// fixture's own layout (`slideLayout2.xml`, `Test_Examples/pptx/
+/// oxpt_PB001-Input1.pptx`) proves the point empirically: it declares
+/// `showMasterSp="0"` on itself (correctly suppressing this deck's
+/// master's own background shapes, unchanged by this round) while real
+/// PowerPoint still renders the layout's *own* fruit-market photo/blue
+/// bars/logo/textbox -- content this function call now resolves.
 #[allow(clippy::too_many_arguments)]
-fn resolve_master_background_shapes(
-    master_tree: &ShapeTree,
-    master_raw: &RawTree,
-    master_part_name: &str,
+fn resolve_tier_background_shapes(
+    tier_tree: &ShapeTree,
+    tier_raw: &RawTree,
+    tier_part_name: &str,
     theme_raw: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
@@ -1139,17 +1206,17 @@ fn resolve_master_background_shapes(
     package: &Package,
     slide_w_emu: i64,
     slide_h_emu: i64,
-) -> Option<MasterBackgroundShapes> {
-    let bg_shapes: Vec<ShapeNode> = master_tree
+) -> Option<TierBackgroundShapes> {
+    let bg_shapes: Vec<ShapeNode> = tier_tree
         .shapes
         .iter()
-        .filter(|n| is_master_background_candidate(n))
+        .filter(|n| is_background_shape_candidate(n))
         .cloned()
         .collect();
     if bg_shapes.is_empty() {
         return None;
     }
-    let mut bg_tree = master_tree.clone();
+    let mut bg_tree = tier_tree.clone();
     bg_tree.shapes = bg_shapes;
 
     let scene = resolve_scene_with_chain(&bg_tree, None, None, slide_w_emu, slide_h_emu);
@@ -1177,7 +1244,7 @@ fn resolve_master_background_shapes(
         None,
         None,
         None,
-        Some(master_raw),
+        Some(tier_raw),
         clr_map,
         scheme,
     );
@@ -1186,9 +1253,9 @@ fn resolve_master_background_shapes(
     let text_insets = resolve_slide_text_insets(&bg_tree);
     let paragraph_spacing = resolve_slide_paragraph_spacing(&bg_tree);
     let paragraph_bullets = resolve_slide_paragraph_bullets(&bg_tree);
-    let images = resolve_slide_images(&bg_tree, package, master_part_name);
+    let images = resolve_slide_images(&bg_tree, package, tier_part_name);
 
-    Some(MasterBackgroundShapes {
+    Some(TierBackgroundShapes {
         scene,
         fills,
         kinds,

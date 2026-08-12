@@ -390,10 +390,24 @@ pub struct ImageCrop {
     pub r_pct1000: i32,
     /// Bottom inset, Pct1000 of the source image's own height.
     pub b_pct1000: i32,
+    /// `p:blipFill/a:blip/a:grayscl`'s own resolved presence
+    /// (`xenon_model::tree::Picture::grayscale`/`xenon_core::theme::
+    /// shape_blip_fill_grayscl`) — despite this struct's own name, it is
+    /// the one place a picture's per-instance, non-pixel paint parameters
+    /// already thread end to end (crop was the original, and only, such
+    /// parameter; this is its first sibling, not a second parallel
+    /// mechanism — see [`crate::image::apply_grayscale`]'s own doc
+    /// comment for the actual pixel transform this flag triggers, applied
+    /// once, at the same paint-time call site that already sets
+    /// [`ImagePaint::crop`] from this same struct). `false` — the
+    /// overwhelmingly common case — leaves decoded pixels untouched,
+    /// REL-REQ-5.
+    pub grayscale: bool,
 }
 
 impl ImageCrop {
-    /// No crop at all — every side `0`, the full source image paints.
+    /// No crop, no color transform — every side `0`, `grayscale: false`,
+    /// the full source image paints exactly as decoded.
     /// [`ImageCrop::default`] is identical; named explicitly so a caller
     /// site reads as "deliberately uncropped," not "forgot to set crop."
     pub const NONE: Self = Self {
@@ -401,6 +415,7 @@ impl ImageCrop {
         t_pct1000: 0,
         r_pct1000: 0,
         b_pct1000: 0,
+        grayscale: false,
     };
 }
 
@@ -3087,6 +3102,7 @@ mod tests {
                 t_pct1000: 0,
                 r_pct1000: 50_000,
                 b_pct1000: 50_000,
+                grayscale: false,
             },
         };
         let quad = QuadPath {
@@ -3159,6 +3175,7 @@ mod tests {
                 t_pct1000: 0,
                 r_pct1000: 0,
                 b_pct1000: -100_000, // window extends 100% past the bottom edge
+                grayscale: false,
             },
         };
         let quad = QuadPath {
@@ -3231,6 +3248,7 @@ mod tests {
                 t_pct1000: 0,
                 r_pct1000: 60_000, // l + r > 100% => negative/zero width
                 b_pct1000: 0,
+                grayscale: false,
             },
         };
         let quad = QuadPath {

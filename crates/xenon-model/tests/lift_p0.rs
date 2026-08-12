@@ -2333,6 +2333,70 @@ fn picture_without_ph_lifts_to_none() {
     assert!(pic.ph.is_none());
 }
 
+/// `p:blipFill/a:blip/a:grayscl` mines to `Picture::grayscale: true` --
+/// the exact real-file XML shape `Test_Examples/pptx/
+/// oxpt_PB001-Input1.pptx` slide1's own layout picture authors
+/// (`<a:blip r:embed="rId2" cstate="print"><a:grayscl/></a:blip>`),
+/// proving the presence check works with an unrelated `cstate` attribute
+/// also present on `a:blip`.
+#[test]
+fn picture_blip_grayscl_mines_true_when_authored() {
+    let xml = slide_xml(concat!(
+        "<p:pic><p:nvPicPr>",
+        "<p:cNvPr id=\"5\" name=\"Picture 1\"/><p:cNvPicPr/><p:nvPr/>",
+        "</p:nvPicPr>",
+        "<p:blipFill><a:blip r:embed=\"rId2\" cstate=\"print\"><a:grayscl/></a:blip></p:blipFill>",
+        "<p:spPr/></p:pic>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let pic = only_picture(&lp);
+    assert!(
+        pic.grayscale,
+        "a direct a:grayscl child must mine to grayscale: true"
+    );
+    assert_emit_identity(&tree, &lp, "picture blip grayscl");
+}
+
+/// The common case -- no `a:grayscl` child at all -- must mine to
+/// `false`, never fabricated (REL-REQ-5).
+#[test]
+fn picture_blip_grayscl_defaults_false_when_absent() {
+    let xml = slide_xml(concat!(
+        "<p:pic><p:nvPicPr>",
+        "<p:cNvPr id=\"5\" name=\"Picture 1\"/><p:cNvPicPr/><p:nvPr/>",
+        "</p:nvPicPr>",
+        "<p:blipFill><a:blip r:embed=\"rId2\"/></p:blipFill>",
+        "<p:spPr/></p:pic>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let pic = only_picture(&lp);
+    assert!(!pic.grayscale);
+}
+
+/// A real ECMA `EG_ColorTransform` sibling this narrow first slice does
+/// NOT recognize (`a:duotone`) must still mine to `false` -- proves this
+/// is a specific `a:grayscl` presence check, not "any color transform
+/// child at all" (disclosed follow-up scope, `docs/PROGRESS.md`).
+#[test]
+fn picture_blip_grayscl_stays_false_for_an_unrecognized_sibling_color_transform() {
+    let xml = slide_xml(concat!(
+        "<p:pic><p:nvPicPr>",
+        "<p:cNvPr id=\"5\" name=\"Picture 1\"/><p:cNvPicPr/><p:nvPr/>",
+        "</p:nvPicPr>",
+        "<p:blipFill><a:blip r:embed=\"rId2\"><a:duotone/></a:blip></p:blipFill>",
+        "<p:spPr/></p:pic>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let pic = only_picture(&lp);
+    assert!(!pic.grayscale);
+}
+
 /// A minimal `p:sp` with a `p:ph@idx` (no `@type`, defaulting to body per
 /// ECMA) at a given `cNvPr@id` — the fixture builder for the DM-A2 step 5
 /// tests below.

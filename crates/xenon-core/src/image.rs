@@ -31,20 +31,26 @@ use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree, SrcRect};
 use xenon_raster::backend::{BgTileInfo as RasterBgTileInfo, ImageCrop};
 use xenon_xml::rawtree::RawTree;
 
-use crate::theme::{bg_blip_fill, bg_blip_fill_tile, shape_blip_fill_rid, BgTileInfo};
+use crate::theme::{
+    bg_blip_fill, bg_blip_fill_tile, shape_blip_fill_grayscl, shape_blip_fill_rid, BgTileInfo,
+};
 
-/// [`SrcRect`] (`xenon-model`'s own mined `p:blipFill/a:srcRect`) ->
-/// [`ImageCrop`] (`xenon-raster`'s own backend-agnostic paint-parameter
-/// shape), field-by-field — the same "convert once, at the caller
-/// boundary" posture [`ImageCrop`]'s own doc comment already names
-/// relative to this exact type (`xenon-raster` sits below `xenon-model`
-/// in the locked layering, ARCH-REQ-1, and cannot depend on it directly).
-fn to_image_crop(src_rect: SrcRect) -> ImageCrop {
+/// [`SrcRect`] (`xenon-model`'s own mined `p:blipFill/a:srcRect`) plus a
+/// `p:pic`'s own mined [`Picture::grayscale`] bit -> [`ImageCrop`]
+/// (`xenon-raster`'s own backend-agnostic per-instance paint-parameter
+/// shape — crop and the color-transform flag are siblings in that one
+/// struct, [`ImageCrop`]'s own doc comment), field-by-field — the same
+/// "convert once, at the caller boundary" posture [`ImageCrop`]'s own doc
+/// comment already names relative to this exact type (`xenon-raster` sits
+/// below `xenon-model` in the locked layering, ARCH-REQ-1, and cannot
+/// depend on it directly).
+fn to_image_crop(src_rect: SrcRect, grayscale: bool) -> ImageCrop {
     ImageCrop {
         l_pct1000: src_rect.l_pct1000,
         t_pct1000: src_rect.t_pct1000,
         r_pct1000: src_rect.r_pct1000,
         b_pct1000: src_rect.b_pct1000,
+        grayscale,
     }
 }
 
@@ -91,17 +97,31 @@ fn collect_images(
         match node {
             ShapeNode::Picture(pic) => {
                 if let Some(bytes) = resolve_picture_bytes(pic, package, part_name) {
-                    out.push((pic.id, bytes, to_image_crop(pic.src_rect)));
+                    out.push((pic.id, bytes, to_image_crop(pic.src_rect, pic.grayscale)));
                 }
             }
             ShapeNode::Shape(s) => {
                 if let Some(bytes) = resolve_shape_blip_fill_bytes(s, package, part_name) {
                     // A shape's own direct `a:blipFill` has no modeled
                     // `a:srcRect` at this layer yet (`Shape` carries no
-                    // `src_rect` field -- only `Picture` does); `NONE`
-                    // here, not a fabricated crop, matches the module's
-                    // own "narrow first slice" posture.
-                    out.push((s.id, bytes, ImageCrop::NONE));
+                    // `src_rect` field -- only `Picture` does); no crop
+                    // here, not a fabricated one, matches the module's
+                    // own "narrow first slice" posture. `a:grayscl` (if
+                    // any) is still read, the same [`shape_blip_fill_rid`]
+                    // `UnknownBag`-scanning mechanism `s.sp_pr`'s own
+                    // `a:blipFill` already goes through for the embed rid.
+                    let grayscale = s
+                        .sp_pr
+                        .as_ref()
+                        .is_some_and(|sp_pr| shape_blip_fill_grayscl(&sp_pr.unknown));
+                    out.push((
+                        s.id,
+                        bytes,
+                        ImageCrop {
+                            grayscale,
+                            ..ImageCrop::NONE
+                        },
+                    ));
                 }
             }
             ShapeNode::Group(g) => collect_images(&g.children, package, part_name, out),
@@ -268,6 +288,7 @@ mod tests {
             // no crop" value `xenon_model::tree::SrcRect`'s own doc
             // comment states as ECMA's default.
             src_rect: SrcRect::default(),
+            grayscale: false,
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
