@@ -42,14 +42,35 @@
 //!    slide, absent on layout, present on master ⇒ inherit from master,
 //!    skip missing level").
 //!
-//! **Read carefully: rule 1 and rules 2/3 are not a fallback chain.**
-//! When the querying ph carries an `idx`, only rule 1 (exact idx match)
-//! is tried — an idx present with no idx match anywhere is an orphan at
-//! that level (row 4), *not* a fallback to type matching. Type matching
-//! (rules 2/3) only ever applies when the querying ph has **no** idx at
-//! all. This is deliberately asymmetric and is exercised by
-//! [`tests::idx_match_wins_even_when_type_disagrees`] and
-//! [`tests::idx_present_but_unmatched_is_an_orphan_not_a_type_fallback`].
+//! **Read carefully: a rule-1 idx miss falls back to type matching at
+//! the same level.** When the querying ph carries an `idx`, rule 1
+//! (exact idx match) is tried first and wins outright when it lands
+//! (type is ignored — [`tests::idx_match_wins_even_when_type_disagrees`]).
+//! When *no* candidate at the level carries that idx, the level is not
+//! abandoned: matching falls back to rule 3's type-equivalence classes,
+//! this time against every candidate **regardless of the candidate's own
+//! idx** (rule 2's idx-less-candidate restriction is scoped to idx-less
+//! queries, where "absent on both" is itself the shared key). This is
+//! LR-A1 step 3's literal "idx-first, then type-compatible" chain, and
+//! real PowerPoint output demands it: `Test_Examples/pptx/
+//! lo_sd_tdf106638.pptx`'s slide+layout sldNum placeholders carry
+//! `idx="10"` with no `a:xfrm` at either level, and the only geometry in
+//! the chain sits on the master's sldNum at `idx="4"` — PowerPoint's own
+//! 960×720 export renders the "1" at that master geometry (~(912,684)px),
+//! reachable only through the type fallback
+//! ([`tests::idx_miss_falls_back_to_type_match_lo_sd_tdf106638_sldnum_chain`],
+//! plus `xenon-core`'s `render_sldnum_placeholder_fallback_e2e` through
+//! the real render path). An earlier revision of this module read the
+//! normative table's row 4 as forbidding exactly that fallback
+//! ("idx present with no idx match is an orphan, full stop"); the fixture
+//! disproved that reading against real PowerPoint renders, the same way
+//! the objectDefaults-on-placeholders tier was disproven and flipped
+//! (`docs/PROGRESS.md`, hundred-fourteenth run). Row 4 still exists — it
+//! now fires only when idx *and* type both find nothing at every level
+//! ([`tests::idx_and_type_both_unmatched_is_still_an_orphan`]), and the
+//! same-level fallback also means a type-equivalent candidate at the
+//! layout level wins before the walk ever consults the master
+//! ([`tests::idx_miss_falls_back_to_type_at_the_same_level_before_walking_up`]).
 //!
 //! **Scope note:** placeholders are direct `p:spTree` children in the
 //! ECMA-376 schema (never nested inside a `p:grpSp`), so matching only
@@ -146,12 +167,18 @@ fn placeholder_candidates(shapes: &[ShapeNode]) -> impl Iterator<Item = (&Shape,
 }
 
 /// LR-REQ-23's matching rule (see the module docs for the exact, cited
-/// wording): idx-only when the querying ph carries an idx; type-
-/// equivalence-only (against idx-less candidates) when it does not.
+/// wording): idx-first with a same-level type-equivalence fallback (the
+/// candidate's own idx ignored) when the querying ph carries an idx —
+/// LR-A1 step 3's "idx-first, then type-compatible" — and
+/// type-equivalence against idx-less candidates only when it does not.
 fn match_placeholder_shape<'a>(shapes: &'a [ShapeNode], ph: &PhRef) -> Option<&'a Shape> {
     match ph.idx {
         Some(idx) => placeholder_candidates(shapes)
             .find(|(_, p)| p.idx == Some(idx))
+            .or_else(|| {
+                placeholder_candidates(shapes)
+                    .find(|(_, p)| types_equivalent(&ph.ph_type, &p.ph_type))
+            })
             .map(|(s, _)| s),
         None => placeholder_candidates(shapes)
             .find(|(_, p)| p.idx.is_none() && types_equivalent(&ph.ph_type, &p.ph_type))
@@ -310,12 +337,20 @@ mod tests {
         );
     }
 
-    /// The other half of the same disambiguation: an idx that matches
-    /// nothing is an orphan at that level (skip to the next level), even
-    /// though a type-compatible candidate with a *different* idx exists —
-    /// rules 2/3 never fire once the querying ph carries an idx.
+    /// The other half of the same disambiguation, **flipped by the
+    /// tdf106638 sldNum-geometry fix** (this test originally pinned the
+    /// opposite, idx-miss-is-an-orphan reading, which
+    /// `Test_Examples/pptx/lo_sd_tdf106638.pptx` disproved against real
+    /// PowerPoint output — see
+    /// [`idx_miss_falls_back_to_type_match_lo_sd_tdf106638_sldnum_chain`]):
+    /// an idx miss at a level falls back to type-equivalence matching *at
+    /// that same level* before the walk moves up — LR-A1 step 3's
+    /// "idx-first, then type-compatible" is a per-level fallback chain,
+    /// not a per-query mode switch. The type-compatible idx=3 candidate
+    /// at the layout level therefore wins over the exact-idx match
+    /// waiting at the master level.
     #[test]
-    fn idx_present_but_unmatched_is_an_orphan_not_a_type_fallback() {
+    fn idx_miss_falls_back_to_type_at_the_same_level_before_walking_up() {
         let layout = tree_of(vec![ph_shape(
             "l#a",
             Some("body"),
@@ -329,15 +364,64 @@ mod tests {
             Some(xfrm((20, 20), (2, 2))),
         )]);
         let ph = query(Some("body"), Some(7));
-        // Layout has no idx=7 placeholder (only idx=3) -> orphan at the
-        // layout level, chain skips to master, where idx=7 matches.
         let (x, level) =
             resolve_placeholder_xfrm(&ph, Some(&layout), Some(&master)).expect("matches");
         assert_eq!(
             (x.off.as_ref().unwrap().x, x.off.as_ref().unwrap().y),
-            (20, 20)
+            (10, 10),
+            "the layout's own type-equivalent candidate must win before \
+             the walk ever reaches the master"
+        );
+        assert_eq!(level, PlaceholderLevel::Layout);
+    }
+
+    /// The real-world chain the fallback exists for, reduced to its
+    /// exact shape: `Test_Examples/pptx/lo_sd_tdf106638.pptx` slide 1's
+    /// slide-number placeholder (the hundred-fourteenth run's flagged
+    /// follow-up — "sldNum geometry needs layout-idx-10 → master-idx-4
+    /// type-fallback matching"). Slide and layout both author
+    /// `p:ph type="sldNum" idx="10"` with no `a:xfrm` anywhere; the
+    /// master's sldNum is `idx="4"` and carries the only geometry in the
+    /// chain. Exact-idx matching alone finds the layout shape (no xfrm →
+    /// skip level) and then *nothing* at the master, dropping geometry
+    /// real PowerPoint renders (the "1" at ~(912,684)px in its own
+    /// 960×720 export). idx-first-then-type must recover the master's
+    /// xfrm: idx=10 misses, the type pass (sldNum ↔ sldNum, exact class)
+    /// finds idx=4 regardless of the candidate's own idx.
+    #[test]
+    fn idx_miss_falls_back_to_type_match_lo_sd_tdf106638_sldnum_chain() {
+        let layout = tree_of(vec![ph_shape("l#sldnum", Some("sldNum"), Some(10), None)]);
+        let master = tree_of(vec![ph_shape(
+            "m#sldnum",
+            Some("sldNum"),
+            Some(4),
+            Some(xfrm((8_688_388, 6_515_100), (258_762, 254_000))),
+        )]);
+        let ph = query(Some("sldNum"), Some(10));
+        let (x, level) = resolve_placeholder_xfrm(&ph, Some(&layout), Some(&master))
+            .expect("must inherit the master sldNum's geometry through the type fallback");
+        assert_eq!(
+            (x.off.as_ref().unwrap().x, x.off.as_ref().unwrap().y),
+            (8_688_388, 6_515_100)
         );
         assert_eq!(level, PlaceholderLevel::Master);
+    }
+
+    /// Row 4 (orphan) still exists for idx-carrying queries after the
+    /// fallback: an idx miss whose type pass *also* finds nothing
+    /// type-equivalent (sldNum is an exact-only class — no equivalence
+    /// to ftr) skips the level, and a chain that is all misses resolves
+    /// to `None` rather than grabbing a type-incompatible candidate.
+    #[test]
+    fn idx_and_type_both_unmatched_is_still_an_orphan() {
+        let layout = tree_of(vec![ph_shape(
+            "l#ftr",
+            Some("ftr"),
+            Some(11),
+            Some(xfrm((1, 1), (2, 2))),
+        )]);
+        let ph = query(Some("sldNum"), Some(10));
+        assert!(resolve_placeholder_xfrm(&ph, Some(&layout), None).is_none());
     }
 
     // ---- rule 2/3: no idx, type-equivalence -------------------------

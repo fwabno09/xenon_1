@@ -4,6 +4,58 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-eighteenth run**: the hundred-fourteenth run's flagged sldNum
+  follow-up, landed: `lo_sd_tdf106638.pptx` slide1's slide-number "1"
+  (slide+layout author `p:ph type="sldNum" idx="10"` with no `a:xfrm` at
+  either level; the master's sldNum carries the chain's only geometry at
+  `idx="4"`) painted nothing because `xenon_layout::placeholder::
+  match_placeholder_shape` treated an idx-carrying query as
+  exact-idx-only — an idx miss was a hard orphan ("deliberately
+  asymmetric" per its own module doc, which read LR-REQ-23's normative
+  table row 4 as forbidding a fallback). Real PowerPoint output
+  disproves that reading, and LR-A1 step 3's own text already says
+  "idx-first, then type-compatible": fixed to idx-first with a
+  same-level type-equivalence fallback (candidate idx ignored; rule 2's
+  idx-less-candidate restriction stays scoped to idx-less queries). True
+  red first at both altitudes: unit
+  `idx_miss_falls_back_to_type_match_lo_sd_tdf106638_sldnum_chain` (the
+  exact fixture chain, resolved `None` before) + new standalone
+  `crates/xenon-core/tests/render_sldnum_placeholder_fallback_e2e.rs`
+  (real bytes through `render_slide_png_with_theme`, 0 dark px in the
+  master-inherited box before; a new file rather than `render_e2e.rs`,
+  which was mid-flight from another process —
+  `stroke_existence_fallback_e2e.rs` precedent). The old orphan pin
+  flipped/renamed to
+  `idx_miss_falls_back_to_type_at_the_same_level_before_walking_up` (a
+  same-level type match now beats walking up), and
+  `idx_and_type_both_unmatched_is_still_an_orphan` keeps row 4 pinned
+  for its surviving cases. Post-fix: the "1" paints at bbox x[924,932]
+  y[697,711], dark navy (27,56,97), inside the same master box as
+  PowerPoint's own glyph (x[923,926] y[692,703], (52,78,114); residual
+  offset = the disclosed Carlito-metric drift); whole-slide diff vs the
+  run-114 PowerPoint export: 1.14% (7,862px) → 1.08% (7,488px). The
+  shared matcher serves the fill/text-style categories too
+  (`resolve_placeholder_property`'s other callers in
+  `xenon-core::theme`/`text`) — verified green: xenon-layout 158/158
+  lib and the fixture e2e both re-run green AFTER the
+  `fidelity4/integration` merge (`6c6183b`) landed mid-cycle;
+  xenon-core lib (incl. every theme.rs fill-chain test) 634/634 post-merge;
+  pre-merge full sweeps: workspace-minus-core/model 745/745 across 52
+  suites, xenon-model 477/477 across 16 buildable suites, xenon-core
+  820 passed across 37 buildable suites with 9 failures ALL confirmed
+  external to this change — the 2 `edit_e2e` arrow-move/font-size ones
+  fail identically with this run's only source edit stashed out (A/B
+  verified), and the 7 `render_e2e` ones appeared exactly as the
+  integration agent's mid-merge swap of that file was in flight (at
+  this writing that file doesn't compile against the merged lib at
+  all — 17-vs-18-arg drift from the soft-edge signature growth —
+  concurrent in-flight state, no matcher semantics involved). Skipped
+  as pre-existing/pre-confirmed broken before this run's first edit:
+  another agent's untracked edit_* targets referencing unmerged
+  `xenon_model::edit` APIs (model: edit_delete_slide,
+  edit_reorder_slides, edit_duplicate_slide; core:
+  edit_slide_lifecycle_e2e, edit_add_image_e2e, edit_reorder_slides_e2e,
+  edit_table_e2e; example zz_slide_lifecycle).
 - **Hundred-seventeenth run**: implements real geometry for the
   `curvedConnector2`/`curvedConnector3`/`curvedConnector4`/
   `curvedConnector5` preset family (App K B.9) — the confirmed bug: a
