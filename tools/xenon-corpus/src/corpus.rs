@@ -4,8 +4,27 @@
 //! it cross-checks each manifest's schema (`manifest.rs`) *and* its
 //! relationship to the real bytes on disk -- the sha256 hash match, the
 //! `bucket`/`id` fields matching the manifest's real location, fixture
-//! files with no manifest, manifests with no fixture file, and duplicate
-//! ids across the whole corpus tree.
+//! files with no manifest, manifests with no fixture file, orphaned
+//! expectation sidecars, and duplicate ids across the whole corpus tree.
+//!
+//! **Where the "(CI-enforced)" half of that sentence actually happens:**
+//! the `corpus-manifest-check` job in `.github/workflows/ci.yml`. It runs
+//! this crate's own test suite *and* points `xenon-corpus-check` at the
+//! real `corpus/` directory on every push and pull request. That second
+//! step is the load-bearing one -- running only the unit tests would prove
+//! the validator works on synthetic temp directories while saying nothing
+//! about the fixtures actually checked into this repository.
+//!
+//! The job is separate from the `rust` job's `cargo test --workspace`
+//! because this crate is deliberately *not* a workspace member (see
+//! `Cargo.toml`'s own comment and spec13.tex "Harness-vs-engine
+//! separation"); `--workspace` cannot reach it by construction, which is
+//! precisely how the claim in this comment was false for as long as it
+//! was (Gaps.md §10). The gap was not theoretical: when the check was
+//! first pointed at the real corpus it immediately reported three
+//! false-positive orphans in `corpus/07_i18n` (expectation sidecars
+//! misfiled as fixtures, fixed by `EXPECT_SUFFIX` below) -- a validator
+//! nothing runs is a validator that rots.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,6 +35,38 @@ use crate::manifest::{validate_schema, ManifestSummary};
 use crate::sha256::sha256_hex;
 
 const MANIFEST_SUFFIX: &str = ".manifest.json";
+
+/// SPEC-13's expectation-file suffix (`specs/spec13.tex` "Expectation-file
+/// format"). These are a *separate artifact class* from fixtures:
+/// "Harness-vs-engine separation" (spec13.tex) says the harness's outputs
+/// "enter the repository as data (fixtures, expectation files, capture
+/// manifests)", and an expectation file names the fixture it belongs to in
+/// its own `fixture` field rather than carrying a manifest of its own.
+///
+/// It needs its own suffix constant because the generic "everything that
+/// is not a manifest is a fixture" rule below splits file names on the
+/// *last* dot: `foo.expect.json` would otherwise be filed under the stem
+/// `foo.expect` and then reported as an orphan fixture with no manifest
+/// beside it. That is exactly the false positive the real `corpus/07_i18n`
+/// bucket hit -- three checked-in expectation files, three bogus
+/// "orphan fixture" errors -- which stayed invisible only because nothing
+/// in CI ever ran this validator against the real corpus (Gaps.md §10).
+const EXPECT_SUFFIX: &str = ".expect.json";
+
+/// The files that make up one corpus entry, keyed by shared filename stem.
+///
+/// Three slots rather than two because an expectation sidecar is neither a
+/// manifest nor a fixture, and conflating it with either produces a wrong
+/// answer in both directions: counted as a fixture it is a spurious orphan
+/// (it has no manifest of its own and is not supposed to have one);
+/// ignored entirely it could sit in the corpus forever pointing at a
+/// fixture nobody ever added.
+#[derive(Debug, Default)]
+struct StemFiles {
+    manifest: Option<PathBuf>,
+    fixture: Option<PathBuf>,
+    expectation: Option<PathBuf>,
+}
 
 /// One manifest that passed CO-REQ-8 schema validation *and* every
 /// structural cross-check (bucket/id match its real location, sha256
@@ -84,10 +135,10 @@ fn scan_bucket_dir(bucket_dir: &Path) -> (Vec<ParsedManifest>, Vec<ValidatedFixt
         }
     };
 
-    // stem -> (manifest path?, fixture path?) -- BTreeMap keeps the report
-    // in deterministic, sorted-by-stem order regardless of directory
+    // stem -> the files that make up one corpus entry -- BTreeMap keeps the
+    // report in deterministic, sorted-by-stem order regardless of directory
     // iteration order (ARCH-REQ-18 determinism convention: no HashMap).
-    let mut by_stem: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
+    let mut by_stem: BTreeMap<String, StemFiles> = BTreeMap::new();
 
     for entry in entries {
         let entry = match entry {
@@ -112,20 +163,24 @@ fn scan_bucket_dir(bucket_dir: &Path) -> (Vec<ParsedManifest>, Vec<ValidatedFixt
             }
         };
         let file_name = file_name.as_str();
+        // Order matters: both compound suffixes must be tested before the
+        // generic last-dot split below, which cannot see them.
         if let Some(stem) = file_name.strip_suffix(MANIFEST_SUFFIX) {
-            by_stem.entry(stem.to_string()).or_default().0 = Some(path);
+            by_stem.entry(stem.to_string()).or_default().manifest = Some(path);
+        } else if let Some(stem) = file_name.strip_suffix(EXPECT_SUFFIX) {
+            by_stem.entry(stem.to_string()).or_default().expectation = Some(path);
         } else {
             let stem = Path::new(file_name)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or(file_name)
                 .to_string();
-            by_stem.entry(stem).or_default().1 = Some(path);
+            by_stem.entry(stem).or_default().fixture = Some(path);
         }
     }
 
-    for (stem, (manifest_path, fixture_path)) in by_stem {
-        let (manifest_path, fixture_path) = match (manifest_path, fixture_path) {
+    for (stem, files) in by_stem {
+        let (manifest_path, fixture_path) = match (files.manifest, files.fixture) {
             (Some(m), Some(f)) => (m, f),
             (Some(m), None) => {
                 errors.push(format!(
@@ -143,7 +198,26 @@ fn scan_bucket_dir(bucket_dir: &Path) -> (Vec<ParsedManifest>, Vec<ValidatedFixt
                 continue;
             }
             (None, None) => {
-                unreachable!("by_stem only ever gets entries with at least one side set")
+                // `by_stem` only ever gets an entry when one of the three
+                // slots is set, so reaching here means the expectation
+                // sidecar is that one: an expectation file whose fixture
+                // and manifest are both absent. That is the same orphan
+                // discipline CO-REQ-8 states for fixtures, applied to the
+                // sidecar class -- spec13.tex's capture-VM checklist spells
+                // out the identical rule for the harness side ("an artifact
+                // without a manifest row is deleted by the sweeper -- same
+                // orphan discipline as the corpus"), so a dangling
+                // expectation file is a defect, not something to skip
+                // silently.
+                if let Some(expectation_path) = files.expectation {
+                    errors.push(format!(
+                        "{}: orphan expectation file -- no \"{stem}{MANIFEST_SUFFIX}\" beside it \
+                         (CO-REQ-8: a fixture without a valid manifest is not in the corpus, and \
+                         a SPEC-13 expectation file is keyed to a manifested fixture)",
+                        expectation_path.display()
+                    ));
+                }
+                continue;
             }
         };
 
@@ -412,6 +486,59 @@ mod tests {
         );
     }
 
+    /// A SPEC-13 expectation sidecar (`<stem>.expect.json`) belongs to the
+    /// fixture whose stem it shares and has no manifest of its own. It must
+    /// therefore be silent here: not an orphan, not a second fixture, and
+    /// not something that changes the validated-fixture count.
+    ///
+    /// This is the exact shape of the real `corpus/07_i18n` bucket, which
+    /// the validator reported three bogus "orphan fixture" errors for until
+    /// `EXPECT_SUFFIX` existed -- undetected for as long as nothing in CI
+    /// pointed this code at the real corpus (Gaps.md §10, CO-REQ-8).
+    #[test]
+    fn expectation_sidecar_is_not_mistaken_for_an_orphan_fixture() {
+        let tmp = TempDir::new("expect-sidecar");
+        let bucket_dir = tmp.bucket("07_test");
+        write_valid_pair(&bucket_dir, "alpha", "07_test");
+        fs::write(
+            bucket_dir.join("alpha.expect.json"),
+            br#"{ "expect_version": "0.1", "fixture": "07_test/alpha", "claims": [] }"#,
+        )
+        .unwrap();
+
+        let (ok, errors) = validate_bucket_dir(&bucket_dir);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            ok.len(),
+            1,
+            "the sidecar must not be counted as a second fixture: {:?}",
+            ok.iter().map(|f| f.summary.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// The other half of the same rule: an expectation file with no
+    /// manifest (and no fixture) beside it *is* a defect. Without this the
+    /// `EXPECT_SUFFIX` fix above would be indistinguishable from simply
+    /// ignoring every `.expect.json` file, which would let a sidecar
+    /// pointing at a deleted fixture sit in the corpus unnoticed.
+    #[test]
+    fn detects_orphan_expectation_file_with_no_manifest() {
+        let tmp = TempDir::new("orphan-expect");
+        let bucket_dir = tmp.bucket("07_test");
+        write_valid_pair(&bucket_dir, "alpha", "07_test");
+        fs::write(
+            bucket_dir.join("ghost.expect.json"),
+            br#"{ "expect_version": "0.1", "fixture": "07_test/ghost", "claims": [] }"#,
+        )
+        .unwrap();
+
+        let (_, errors) = validate_bucket_dir(&bucket_dir);
+        assert!(
+            errors.iter().any(|e| e.contains("orphan expectation file")),
+            "{errors:?}"
+        );
+    }
+
     #[test]
     fn detects_dangling_manifest_with_no_fixture() {
         let tmp = TempDir::new("dangling-manifest");
@@ -499,10 +626,12 @@ mod tests {
     }
 
     #[test]
-    fn real_00_smoke_corpus_validates_clean() {
-        // The actual end-to-end proof: every fixture checked into
-        // corpus/00_smoke today must pass schema + hash + structural
-        // validation with zero errors.
+    fn real_corpus_validates_clean() {
+        // The actual end-to-end proof: every fixture checked into corpus/
+        // today must pass schema + hash + structural validation with zero
+        // errors. Note this walks the whole corpus root, both buckets --
+        // 07_i18n included, which is what surfaced the expectation-sidecar
+        // misclassification fixed above.
         let corpus_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -519,5 +648,10 @@ mod tests {
         assert!(ids.contains(&"00_smoke/one-title"), "{ids:?}");
         assert!(ids.contains(&"00_smoke/three-slides"), "{ids:?}");
         assert!(ids.contains(&"00_smoke/ascii-text"), "{ids:?}");
+        // The 07_i18n bucket is the one carrying expectation sidecars.
+        assert!(
+            ids.contains(&"07_i18n/txt-gly-latin-digits-baseline"),
+            "{ids:?}"
+        );
     }
 }

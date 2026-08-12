@@ -6,7 +6,7 @@
 //! (infrastructure)" section describes, not that scanner in full (there is
 //! no build-time dispatch-table inventory pass here, and no CI wiring) --
 //! it gives the checked-in grid (`tools/coverage-grid.json`) a real parser
-//! and the three checks the spec text states as load-bearing:
+//! and the four checks the spec text states as load-bearing:
 //!
 //! 1. [`validate_schema`] -- the literal CI-validation rules from SPEC-15's
 //!    "Grid machine format" section (state enum; `delta` non-null iff
@@ -27,6 +27,31 @@
 //!    to a real, manifest-registered corpus fixture (`corpus/<id>.manifest.json`
 //!    whose own `"id"` field echoes the same string) -- OOXML-REQ-5's
 //!    "you cannot claim what you do not test", made mechanical.
+//! 4. [`check_emitted_diagnostics`] -- OOXML-REQ-4's diagnostics binding:
+//!    a Preserved-opaque/Approximated row that names a diagnostic class
+//!    must actually see that class emitted when its fixture runs ("a
+//!    family emitting nothing where the grid requires a diagnostic is a
+//!    defect"). This is the only one of the four that judges *runtime
+//!    behavior* rather than static existence -- checks 1-3 all confirm
+//!    that a symbol or a file exists, which a row can satisfy while still
+//!    lying about what the engine does.
+//!
+//! **Scope boundary on check 4, stated up front because it is the whole
+//! reason this file can host that check at all**: [`check_emitted_diagnostics`]
+//! is a pure function over [`FixtureEmission`] records a *caller* supplies.
+//! Nothing here opens a `.pptx` or runs a pipeline, and nothing here can:
+//! this crate's entire dependency edge set is `xenon-layout` + `sha2` (its
+//! own `Cargo.toml`), so it cannot read an OPC package, and the only
+//! diagnostic surface any P/A row in the checked-in grid currently claims
+//! (the `animation-timing-and-transitions` row) is produced by
+//! `xenon_core::engine::Engine::compile_timeline`, a layer *above* this
+//! crate. The missing producer is named and greppable as
+//! [`OOXML_REQ_4_UNWIRED_PRODUCER`]; wiring it belongs in `xenon-core`'s
+//! own test tier, where every other real-fixture end-to-end test in this
+//! workspace already lives. Until then this check has a mechanism, its
+//! data plumbing, and unit proof -- and honestly returns "no verdict"
+//! (see [`DiagnosticCrossCheck::not_observed`]) rather than a green tick
+//! for any row nobody supplied a real run for.
 //!
 //! No third-party JSON crate is used (an addition would need its own
 //! dependency-intake doc first, ARCH-REQ-18); [`JsonValue`] is a small
@@ -35,6 +60,8 @@
 
 use std::fs;
 use std::path::Path;
+
+use crate::diagnostic::Diagnostic;
 
 // ---------------------------------------------------------------------
 // Minimal JSON value model + parser
@@ -62,11 +89,7 @@ impl JsonValue {
     /// deliberately, not by accident of iteration order).
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
         match self {
-            JsonValue::Obj(fields) => fields
-                .iter()
-                .rev()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v),
+            JsonValue::Obj(fields) => fields.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
@@ -266,7 +289,12 @@ impl<'a> JsonParser<'a> {
                     continue;
                 }
                 Some(b']') => return Ok(JsonValue::Arr(items)),
-                Some(c) => return Err(format!("expected ',' or ']' in array, found '{}'", c as char)),
+                Some(c) => {
+                    return Err(format!(
+                        "expected ',' or ']' in array, found '{}'",
+                        c as char
+                    ))
+                }
                 None => return Err("unterminated array".to_string()),
             }
         }
@@ -426,8 +454,9 @@ pub fn parse_grid(text: &str) -> Result<Grid, String> {
     for (idx, row_json) in rows_val.iter().enumerate() {
         let row = str_field(row_json, "row", &format!("#{idx}"))?;
         let state_code = str_field(row_json, "state", &row)?;
-        let state = State::parse(&state_code)
-            .ok_or_else(|| format!("row {row:?}: invalid state code {state_code:?} (want one of M/P/A/U/R)"))?;
+        let state = State::parse(&state_code).ok_or_else(|| {
+            format!("row {row:?}: invalid state code {state_code:?} (want one of M/P/A/U/R)")
+        })?;
         let attr_mask_present = !row_json
             .get("attr_mask")
             .map(JsonValue::is_null)
@@ -476,7 +505,10 @@ pub fn validate_schema(grid: &Grid) -> Vec<String> {
         // "delta non-null iff A"
         match (r.state, &r.delta) {
             (State::Approximated, None) => {
-                violations.push(format!("row {:?}: state A requires a non-null delta", r.row));
+                violations.push(format!(
+                    "row {:?}: state A requires a non-null delta",
+                    r.row
+                ));
             }
             (s, Some(_)) if s != State::Approximated => {
                 violations.push(format!(
@@ -639,7 +671,10 @@ pub fn check_handlers_exist(grid: &Grid, workspace_root: &Path) -> Vec<String> {
             continue;
         };
         let Some(ident) = handler.rsplit("::").next() else {
-            violations.push(format!("row {:?}: handler {:?} has no trailing item", r.row, handler));
+            violations.push(format!(
+                "row {:?}: handler {:?} has no trailing item",
+                r.row, handler
+            ));
             continue;
         };
         let Some(crate_dir) = crate_dir_for(crate_name) else {
@@ -707,10 +742,255 @@ pub fn check_fixtures_exist(grid: &Grid, workspace_root: &Path) -> Vec<String> {
     violations
 }
 
+// ---------------------------------------------------------------------
+// OOXML-REQ-4: the diagnostics-binding cross-check
+// ---------------------------------------------------------------------
+
+/// The one piece of OOXML-REQ-4 this module deliberately does **not**
+/// implement, spelled out as a greppable constant so a follow-up finds it
+/// by name instead of rediscovering it: the *producer* of
+/// [`FixtureEmission`] records -- "open `corpus/<id>.pptx`, run it through
+/// the real pipeline, collect what it emitted".
+///
+/// Why it is absent rather than merely unwritten: `xenon-verify` depends
+/// on `xenon-layout` + `sha2` and nothing else (its own `Cargo.toml`, whose
+/// comment records the ARCH-REQ-1 edge set on purpose), so this crate
+/// cannot open an OPC package at all; and the only diagnostic surface a
+/// P/A row currently claims comes out of `xenon_core::engine::Engine::compile_timeline`,
+/// one layer up. A corpus-running producer therefore belongs in
+/// `xenon-core`'s test tier and would hand its results to
+/// [`check_emitted_diagnostics`] unchanged -- which is exactly why the
+/// mechanism below takes emissions as data rather than fetching them.
+pub const OOXML_REQ_4_UNWIRED_PRODUCER: &str =
+    "coverage.rs implements OOXML-REQ-4's cross-check over caller-supplied \
+     FixtureEmission records; no corpus-run producer exists in this crate \
+     (no OPC dependency edge), so rows with no supplied emission are \
+     reported as not_observed, never as verified";
+
+/// One corpus fixture's *observed* diagnostic emission from a real run.
+///
+/// The empty-vs-absent distinction is the load-bearing part of this type,
+/// and it is what keeps the cross-check from inventing results:
+/// - `classes` **empty** means "this fixture ran and emitted nothing" --
+///   which is precisely the defect OOXML-REQ-4 names when the row claims a
+///   class ("a family emitting nothing where the grid requires a
+///   diagnostic is a defect").
+/// - a fixture id **absent** from the slice handed to
+///   [`check_emitted_diagnostics`] means something entirely different --
+///   "not run, nothing known" -- and can never be a violation. It lands in
+///   [`DiagnosticCrossCheck::not_observed`] instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixtureEmission {
+    pub fixture_id: String,
+    /// Diagnostic class ids as emitted, in emission order (duplicates
+    /// kept: this is a record of a run, not a set).
+    pub classes: Vec<String>,
+}
+
+impl FixtureEmission {
+    /// Build a record from raw class-id strings. Class ids are strings
+    /// rather than [`crate::diagnostic::DiagnosticClass`] because the grid
+    /// legitimately claims classes outside SPEC-06's nine-class taxonomy:
+    /// the `animation-timing-and-transitions` row's own `diag` field names
+    /// `invalid-value`/`invalid-structure`, which are `xenon_anim::diag`
+    /// classes not yet mapped into the shared SPEC-06 envelope (that row's
+    /// own note says so). Typing this as the SPEC-06 enum would silently
+    /// make half of the only P-row claim in the grid uncheckable.
+    pub fn new(fixture_id: impl Into<String>, classes: &[&str]) -> FixtureEmission {
+        FixtureEmission {
+            fixture_id: fixture_id.into(),
+            classes: classes.iter().map(|c| (*c).to_string()).collect(),
+        }
+    }
+
+    /// Build a record from real SPEC-06 [`Diagnostic`] records -- the
+    /// conversion the future corpus-running producer needs, kept here so
+    /// that wiring is a call, not a re-design. Deliberately takes the
+    /// already-built diagnostics rather than producing them (see
+    /// [`OOXML_REQ_4_UNWIRED_PRODUCER`]).
+    pub fn from_diagnostics(
+        fixture_id: impl Into<String>,
+        diagnostics: &[Diagnostic],
+    ) -> FixtureEmission {
+        FixtureEmission {
+            fixture_id: fixture_id.into(),
+            classes: diagnostics
+                .iter()
+                .map(|d| d.class.as_str().to_string())
+                .collect(),
+        }
+    }
+}
+
+/// The outcome of one OOXML-REQ-4 cross-check pass. Three lists, not one,
+/// because "checked and wrong", "checked and right", and "never checked"
+/// are three different states and collapsing the third into either of the
+/// other two is how a coverage tool starts lying.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiagnosticCrossCheck {
+    /// Real OOXML-REQ-4 defects: the fixture ran, and none of the classes
+    /// its row claims came out.
+    pub violations: Vec<String>,
+    /// Row/fixture pairs that ran and did emit a claimed class.
+    pub verified: Vec<String>,
+    /// Row/fixture pairs whose row claims a class but for which no
+    /// emission record was supplied at all -- an honest "unknown", the
+    /// bucket every claim lands in until the producer named by
+    /// [`OOXML_REQ_4_UNWIRED_PRODUCER`] exists.
+    pub not_observed: Vec<String>,
+}
+
+/// Drop every parenthesized span (nesting-aware) from `text`.
+///
+/// The grid's `diag` fields follow a consistent authoring convention:
+/// a short machine claim, then prose commentary in parentheses and after
+/// a comma/semicolon. Stripping parentheses *first* is what makes the
+/// convention mechanically readable -- and it is the difference between
+/// reading `"--- (no unsupported-feature diagnostic implemented yet
+/// anywhere in this codebase)"` as "claims nothing" (correct: that row is
+/// documenting an *absence*) and reading it as "claims unsupported-feature"
+/// (a substring scan's answer, and exactly backwards).
+fn strip_parenthesized(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    for c in text.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The diagnostic class ids a grid row's `diag` field claims, per the
+/// checked-in grid's own authoring convention: parenthetical prose is
+/// commentary, the claim ends at the first `,` or `;`, alternatives are
+/// separated by `/`, and a leading dash run (`---`) means "no diagnostic
+/// claimed". Each alternative contributes its first whitespace-delimited
+/// word, which drops the severity suffix the grid sometimes appends
+/// (`"duplicate-placeholder info"` -> `duplicate-placeholder`).
+///
+/// Returns an empty vec for every row that claims nothing -- including the
+/// several rows whose commentary *mentions* a class name while stating
+/// that no such diagnostic exists anywhere in the codebase yet.
+pub fn claimed_diagnostic_classes(diag: &str) -> Vec<String> {
+    let without_prose = strip_parenthesized(diag);
+    let head_end = without_prose
+        .find([',', ';'])
+        .unwrap_or(without_prose.len());
+    let head = without_prose[..head_end].trim();
+    let mut classes: Vec<String> = Vec::new();
+    for alternative in head.split('/') {
+        let Some(word) = alternative.split_whitespace().next() else {
+            continue;
+        };
+        let token = word.trim_matches(|c: char| c == '.' || c == ':');
+        // The dash-run rule ("---" means *no* diagnostic claimed) lives
+        // here and only here. An earlier draft also short-circuited on a
+        // whole-head dash run before this loop; that guard was removed
+        // once sabotage-testing showed it was fully subsumed by this one
+        // -- two copies of a rule where only one can be proven load-
+        // bearing is exactly the kind of unfalsifiable code this
+        // project's own test discipline exists to keep out.
+        if token.is_empty() || token.chars().all(|c| c == '-') {
+            continue;
+        }
+        if !classes.iter().any(|c| c == token) {
+            classes.push(token.to_string());
+        }
+    }
+    classes
+}
+
+/// OOXML-REQ-4 (`specs/spec15.tex:42`): "Preserved-opaque and Approximated
+/// families emit exactly the diagnostic class listed in their Appendix-G
+/// row; the coverage scanner cross-checks emitted classes against the grid
+/// on every corpus run (a family emitting nothing where the grid requires
+/// a diagnostic is a defect)."
+///
+/// Scope, deliberately bounded, each bound for a stated reason:
+/// - **P and A rows only.** The REQ names those two states; an M row's
+///   `diag` (`"---"` for most of them) is not a promise this check owns,
+///   and an R row's `diag` names fatal container codes (`E_ENCRYPTED`),
+///   not diagnostic classes.
+/// - **A multi-class claim is read as alternatives (any-of), not a
+///   required set.** The grid's own animation row lists four classes that
+///   arise from four different authored constructs; demanding all four
+///   from every fixture would flag a fixture for exercising only one,
+///   which is not a defect the REQ describes. The check therefore fires on
+///   exactly the failure the REQ *does* name: nothing from the claimed set
+///   came out.
+/// - **Emitted classes the row does not claim are not flagged.** The REQ's
+///   word is "exactly", but a [`FixtureEmission`] is per *fixture*, not
+///   per *family*: one deck legitimately produces diagnostics belonging to
+///   other rows entirely, and this record shape cannot attribute a class
+///   back to a family. Flagging extras would therefore report noise as
+///   defects. Closing that half needs family attribution on the emission
+///   record -- a second follow-up, named here rather than half-done.
+/// - **A claim-bearing row with zero fixtures is not reported here.** That
+///   is OOXML-REQ-5's fixture-gap, which [`validate_schema`] already
+///   reports; double-reporting one problem under two REQ ids makes both
+///   reports harder to act on.
+pub fn check_emitted_diagnostics(
+    grid: &Grid,
+    emissions: &[FixtureEmission],
+) -> DiagnosticCrossCheck {
+    let mut out = DiagnosticCrossCheck::default();
+    for r in &grid.rows {
+        if !matches!(r.state, State::Preserved | State::Approximated) {
+            continue;
+        }
+        let claimed = claimed_diagnostic_classes(&r.diag);
+        if claimed.is_empty() {
+            // The row promises no diagnostic; there is nothing for a
+            // corpus run to contradict. Silence is correct behavior here,
+            // not an unchecked case.
+            continue;
+        }
+        for fixture_id in &r.fixtures {
+            let Some(emission) = emissions.iter().find(|e| &e.fixture_id == fixture_id) else {
+                out.not_observed.push(format!(
+                    "row {:?}: fixture {:?} -- grid claims [{}] but no emission record was supplied (not run; no verdict)",
+                    r.row,
+                    fixture_id,
+                    claimed.join(", ")
+                ));
+                continue;
+            };
+            let matched = emission
+                .classes
+                .iter()
+                .any(|emitted| claimed.iter().any(|want| want == emitted));
+            if matched {
+                out.verified.push(format!(
+                    "row {:?}: fixture {:?} emitted a claimed class",
+                    r.row, fixture_id
+                ));
+            } else {
+                let emitted = if emission.classes.is_empty() {
+                    "nothing at all".to_string()
+                } else {
+                    format!("[{}]", emission.classes.join(", "))
+                };
+                out.violations.push(format!(
+                    "row {:?}: fixture {:?} emitted {emitted}, but the grid requires one of [{}] (OOXML-REQ-4: a family emitting nothing where the grid requires a diagnostic is a defect)",
+                    r.row,
+                    fixture_id,
+                    claimed.join(", ")
+                ));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::diagnostic::{DiagnosticClass, Severity};
 
     #[test]
     fn parses_scalars_and_containers() {
@@ -774,11 +1054,22 @@ mod tests {
         assert_eq!(ids, vec!["zzz-row", "aaa-row", "mmm-row"]);
     }
 
-    fn sample_row(row: &str, state: &str, delta: Option<&str>, fixtures: &[&str], handler: Option<&str>, tickets: &[&str]) -> String {
+    fn sample_row(
+        row: &str,
+        state: &str,
+        delta: Option<&str>,
+        fixtures: &[&str],
+        handler: Option<&str>,
+        tickets: &[&str],
+    ) -> String {
         format!(
             r#"{{"row":{row:?},"family":"f","state":{state:?},"since":"0.1.0","owner":"01","phase":"now","diag":"---","fixtures":{fixtures:?},"attr_mask":null,"delta":{delta},"ppt_notes":[],"tickets":{tickets:?},"handler":{handler}}}"#,
-            delta = delta.map(|d| format!("{d:?}")).unwrap_or_else(|| "null".to_string()),
-            handler = handler.map(|h| format!("{h:?}")).unwrap_or_else(|| "null".to_string()),
+            delta = delta
+                .map(|d| format!("{d:?}"))
+                .unwrap_or_else(|| "null".to_string()),
+            handler = handler
+                .map(|h| format!("{h:?}"))
+                .unwrap_or_else(|| "null".to_string()),
         )
     }
 
@@ -786,8 +1077,22 @@ mod tests {
     fn validate_schema_accepts_a_well_formed_grid() {
         let json = format!(
             r#"{{"coverage_version":"0.1.0","rows":[{},{},{}]}}"#,
-            sample_row("m-row", "M", None, &["00_smoke/minimal"], Some("xenon_model::lift::lift_presentation"), &[]),
-            sample_row("a-row", "A", Some("nearest preset"), &["00_smoke/minimal"], None, &[]),
+            sample_row(
+                "m-row",
+                "M",
+                None,
+                &["00_smoke/minimal"],
+                Some("xenon_model::lift::lift_presentation"),
+                &[]
+            ),
+            sample_row(
+                "a-row",
+                "A",
+                Some("nearest preset"),
+                &["00_smoke/minimal"],
+                None,
+                &[]
+            ),
             sample_row("p-row", "P", None, &[], None, &["fixture-gap: none yet"]),
         );
         let grid = parse_grid(&json).unwrap();
@@ -798,12 +1103,21 @@ mod tests {
     fn validate_schema_rejects_modeled_row_without_fixtures() {
         let json = format!(
             r#"{{"coverage_version":"0.1.0","rows":[{}]}}"#,
-            sample_row("m-row", "M", None, &[], Some("xenon_model::lift::lift_presentation"), &["fixture-gap"]),
+            sample_row(
+                "m-row",
+                "M",
+                None,
+                &[],
+                Some("xenon_model::lift::lift_presentation"),
+                &["fixture-gap"]
+            ),
         );
         let grid = parse_grid(&json).unwrap();
         let violations = validate_schema(&grid);
         assert!(
-            violations.iter().any(|v| v.contains("requires >=1 fixture")),
+            violations
+                .iter()
+                .any(|v| v.contains("requires >=1 fixture")),
             "violations: {violations:?}"
         );
     }
@@ -817,7 +1131,9 @@ mod tests {
         let grid = parse_grid(&json).unwrap();
         let violations = validate_schema(&grid);
         assert!(
-            violations.iter().any(|v| v.contains("requires a non-null handler")),
+            violations
+                .iter()
+                .any(|v| v.contains("requires a non-null handler")),
             "violations: {violations:?}"
         );
     }
@@ -831,7 +1147,9 @@ mod tests {
         let grid = parse_grid(&json).unwrap();
         let violations = validate_schema(&grid);
         assert!(
-            violations.iter().any(|v| v.contains("requires a non-null delta")),
+            violations
+                .iter()
+                .any(|v| v.contains("requires a non-null delta")),
             "violations: {violations:?}"
         );
     }
@@ -840,7 +1158,14 @@ mod tests {
     fn validate_schema_rejects_non_approximated_row_with_delta() {
         let json = format!(
             r#"{{"coverage_version":"0.1.0","rows":[{}]}}"#,
-            sample_row("p-row", "P", Some("should not be here"), &[], None, &["fixture-gap"]),
+            sample_row(
+                "p-row",
+                "P",
+                Some("should not be here"),
+                &[],
+                None,
+                &["fixture-gap"]
+            ),
         );
         let grid = parse_grid(&json).unwrap();
         let violations = validate_schema(&grid);
@@ -893,7 +1218,10 @@ mod tests {
         assert!(!is_legal_transition(State::Rejected, State::Modeled));
         // Not a stated legal step (only U->A, U->M, A->M, P->M are named).
         assert!(!is_legal_transition(State::Preserved, State::Approximated));
-        assert!(!is_legal_transition(State::Approximated, State::Unsupported));
+        assert!(!is_legal_transition(
+            State::Approximated,
+            State::Unsupported
+        ));
     }
 
     #[test]
@@ -905,5 +1233,290 @@ mod tests {
         // substring/prefix of a real declaration.
         assert!(!declares_identifier(src, "ba"));
         assert!(!declares_identifier(src, "Nonexistent"));
+    }
+
+    // -----------------------------------------------------------------
+    // OOXML-REQ-4 diagnostics binding (check 4)
+    // -----------------------------------------------------------------
+
+    fn diag_row(row: &str, state: &str, diag: &str, fixtures: &[&str]) -> String {
+        format!(
+            r#"{{"row":{row:?},"family":"f","state":{state:?},"since":"0.1.0","owner":"01","phase":"now","diag":{diag:?},"fixtures":{fixtures:?},"attr_mask":null,"delta":{delta},"ppt_notes":[],"tickets":[],"handler":{handler}}}"#,
+            delta = if state == "A" {
+                "\"rendered as nearest preset\""
+            } else {
+                "null"
+            },
+            handler = if state == "M" {
+                "\"xenon_model::lift::lift_presentation\""
+            } else {
+                "null"
+            },
+        )
+    }
+
+    fn grid_of(rows: &[String]) -> Grid {
+        let json = format!(
+            r#"{{"coverage_version":"0.1.0","rows":[{}]}}"#,
+            rows.join(",")
+        );
+        parse_grid(&json).unwrap()
+    }
+
+    #[test]
+    fn claimed_classes_reads_slash_separated_alternatives_before_the_prose() {
+        // Verbatim from tools/coverage-grid.json's own
+        // animation-timing-and-transitions row -- the only P/A row in the
+        // checked-in grid that claims anything at all.
+        let diag = "unsupported-feature / broken-reference / invalid-value / invalid-structure, \
+                    surfaced in the diagnostics[] array of the IR document \
+                    Engine::compile_timeline returns (xenon_anim::diag::Diagnostic -> \
+                    xenon_core::timeline::push_diagnostic). Not yet mapped into the shared \
+                    SPEC-06 Diagnostic envelope";
+        assert_eq!(
+            claimed_diagnostic_classes(diag),
+            vec![
+                "unsupported-feature".to_string(),
+                "broken-reference".to_string(),
+                "invalid-value".to_string(),
+                "invalid-structure".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn claimed_classes_ignores_a_class_named_only_inside_absence_prose() {
+        // The trap a substring scan walks straight into: four rows of the
+        // real grid write "---" and then explain, in parentheses, that no
+        // such diagnostic exists. Reading those as *claims* would invert
+        // the row's meaning and make check 4 demand emissions the grid
+        // explicitly says nothing produces.
+        assert!(claimed_diagnostic_classes(
+            "--- (no unsupported-feature diagnostic implemented yet anywhere in this codebase)"
+        )
+        .is_empty());
+        assert!(claimed_diagnostic_classes(
+            "--- (silent by design at this layer; no dedicated diagnostic exists for this class yet)"
+        )
+        .is_empty());
+        assert!(claimed_diagnostic_classes("---").is_empty());
+        // Severity words after the class id are commentary, not a class.
+        assert_eq!(
+            claimed_diagnostic_classes(
+                "duplicate-placeholder info (xenon_model::diag::Diagnostic::DuplicatePlaceholder) \
+                 on idx collision only; no separate orphan diagnostic exists yet"
+            ),
+            vec!["duplicate-placeholder".to_string()]
+        );
+    }
+
+    #[test]
+    fn claimed_classes_do_not_leak_slash_separated_words_out_of_parenthetical_prose() {
+        // Why parentheses are stripped *before* the head is split on '/':
+        // the grid writes explanatory parentheticals that themselves
+        // contain slashes, and splitting first turns each fragment into a
+        // bogus "claimed class". Verbatim from the real grid's
+        // package-open-rejection-cfb-and-non-opc row -- without the strip
+        // this parses as four claims (E_ENCRYPTED, E_NOT_OPC, truncated,
+        // oversized-scan), two of them prose words.
+        assert_eq!(
+            claimed_diagnostic_classes(
+                "E_ENCRYPTED (CFB signature) / E_NOT_OPC (no EOCD / truncated / oversized-scan)"
+            ),
+            vec!["E_ENCRYPTED".to_string(), "E_NOT_OPC".to_string()]
+        );
+
+        // The same hazard on a P-row-shaped claim, where the consequence
+        // is worse than noise: a leaked fragment ("audio") would silently
+        // *satisfy* the row for any fixture that emitted a class of that
+        // name, so a real OOXML-REQ-4 defect could pass unnoticed.
+        assert_eq!(
+            claimed_diagnostic_classes("unsupported-feature (media/audio and media/video posters)"),
+            vec!["unsupported-feature".to_string()]
+        );
+    }
+
+    #[test]
+    fn cross_check_verifies_a_row_whose_claimed_class_was_emitted() {
+        let grid = grid_of(&[diag_row(
+            "p-claims",
+            "P",
+            "unsupported-feature / broken-reference, prose after the comma",
+            &["00_smoke/synthetic"],
+        )]);
+        let emissions = [FixtureEmission::new(
+            "00_smoke/synthetic",
+            &["broken-reference"],
+        )];
+        let result = check_emitted_diagnostics(&grid, &emissions);
+        assert_eq!(result.violations, Vec::<String>::new());
+        assert_eq!(result.not_observed, Vec::<String>::new());
+        assert_eq!(result.verified.len(), 1, "verified: {:?}", result.verified);
+    }
+
+    #[test]
+    fn cross_check_reports_a_row_whose_claimed_class_is_absent_as_a_defect() {
+        // OOXML-REQ-4's own named defect, in both its shapes: the fixture
+        // ran and emitted nothing, and the fixture ran and emitted only
+        // classes the row does not claim.
+        let grid = grid_of(&[
+            diag_row("p-silent", "P", "unsupported-feature", &["00_smoke/silent"]),
+            diag_row(
+                "a-wrong-class",
+                "A",
+                "unsupported-feature",
+                &["00_smoke/wrong"],
+            ),
+        ]);
+        let emissions = [
+            FixtureEmission::new("00_smoke/silent", &[]),
+            FixtureEmission::new("00_smoke/wrong", &["off-slide", "contrast"]),
+        ];
+        let result = check_emitted_diagnostics(&grid, &emissions);
+        assert_eq!(
+            result.verified,
+            Vec::<String>::new(),
+            "neither row emitted a claimed class"
+        );
+        assert_eq!(
+            result.violations.len(),
+            2,
+            "violations: {:?}",
+            result.violations
+        );
+        assert!(
+            result.violations[0].contains("\"p-silent\"")
+                && result.violations[0].contains("nothing at all"),
+            "violations: {:?}",
+            result.violations
+        );
+        assert!(
+            result.violations[1].contains("\"a-wrong-class\"")
+                && result.violations[1].contains("[off-slide, contrast]"),
+            "violations: {:?}",
+            result.violations
+        );
+        assert!(
+            result.violations.iter().all(|v| v.contains("OOXML-REQ-4")),
+            "every violation must cite the REQ it enforces: {:?}",
+            result.violations
+        );
+    }
+
+    #[test]
+    fn cross_check_leaves_a_row_claiming_no_diagnostic_completely_alone() {
+        // A P row that promises nothing cannot be contradicted by a run
+        // that produced nothing -- and must not be quietly counted as
+        // "verified" either, which would inflate the check's own coverage.
+        let grid = grid_of(&[diag_row(
+            "p-no-claim",
+            "P",
+            "--- (silent by design at this layer; no dedicated diagnostic exists for this class yet)",
+            &["00_smoke/quiet"],
+        )]);
+        let emissions = [FixtureEmission::new("00_smoke/quiet", &[])];
+        let result = check_emitted_diagnostics(&grid, &emissions);
+        assert_eq!(result, DiagnosticCrossCheck::default());
+
+        // Same row, same silence, but now the fixture was never run: still
+        // nothing to say.
+        let result_unrun = check_emitted_diagnostics(&grid, &[]);
+        assert_eq!(result_unrun, DiagnosticCrossCheck::default());
+    }
+
+    #[test]
+    fn cross_check_reports_an_unsupplied_fixture_as_not_observed_never_verified() {
+        // The property that makes the un-wired producer honest rather than
+        // a silent green tick: with no emission records at all, a claim
+        // is "unknown", not "passing" and not "failing".
+        let grid = grid_of(&[diag_row(
+            "p-claims",
+            "P",
+            "unsupported-feature",
+            &["00_smoke/never-run"],
+        )]);
+        let result = check_emitted_diagnostics(&grid, &[]);
+        assert_eq!(result.violations, Vec::<String>::new());
+        assert_eq!(result.verified, Vec::<String>::new());
+        assert_eq!(
+            result.not_observed.len(),
+            1,
+            "not_observed: {:?}",
+            result.not_observed
+        );
+        assert!(
+            result.not_observed[0].contains("no emission record was supplied"),
+            "not_observed: {:?}",
+            result.not_observed
+        );
+    }
+
+    #[test]
+    fn cross_check_covers_p_and_a_rows_only_not_m_or_r() {
+        // OOXML-REQ-4 binds Preserved-opaque and Approximated families.
+        // An M row's diag is not this check's promise, and an R row's diag
+        // names container fatal codes (E_ENCRYPTED), not diagnostic
+        // classes -- neither may be turned into a defect by a run that
+        // emitted nothing.
+        let grid = grid_of(&[
+            diag_row("m-row", "M", "duplicate-placeholder info", &["00_smoke/m"]),
+            diag_row(
+                "r-row",
+                "R",
+                "E_ENCRYPTED (CFB signature) / E_NOT_OPC (no EOCD)",
+                &["00_smoke/r"],
+            ),
+        ]);
+        let emissions = [
+            FixtureEmission::new("00_smoke/m", &[]),
+            FixtureEmission::new("00_smoke/r", &[]),
+        ];
+        assert_eq!(
+            check_emitted_diagnostics(&grid, &emissions),
+            DiagnosticCrossCheck::default()
+        );
+    }
+
+    #[test]
+    fn fixture_emission_from_real_spec06_diagnostics_uses_the_wire_class_ids() {
+        // The plumbing the future corpus-run producer calls: real
+        // Diagnostic records in, the grid's own class-id spelling out.
+        let object_id = crate::diagnostic::ObjectId::from_key("shape#1");
+        let diagnostics = [
+            Diagnostic::new(
+                DiagnosticClass::OffSlide,
+                Severity::Error,
+                1,
+                object_id,
+                None,
+                "off slide",
+            ),
+            Diagnostic::new(
+                DiagnosticClass::UnsupportedFeature,
+                Severity::Info,
+                1,
+                object_id,
+                None,
+                "preserved opaquely",
+            ),
+        ];
+        let emission = FixtureEmission::from_diagnostics("00_smoke/minimal", &diagnostics);
+        assert_eq!(emission.fixture_id, "00_smoke/minimal");
+        assert_eq!(
+            emission.classes,
+            vec!["off-slide".to_string(), "unsupported-feature".to_string()]
+        );
+
+        // And those ids really are what the cross-check matches on: a row
+        // claiming unsupported-feature is satisfied by this emission.
+        let grid = grid_of(&[diag_row(
+            "p-claims",
+            "P",
+            "unsupported-feature",
+            &["00_smoke/minimal"],
+        )]);
+        let result = check_emitted_diagnostics(&grid, &[emission]);
+        assert_eq!(result.violations, Vec::<String>::new());
+        assert_eq!(result.verified.len(), 1);
     }
 }

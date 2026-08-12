@@ -941,6 +941,38 @@ fn paint_scene(
                     backend.stroke_quad_round_rect(&quad, radius_pct, stroke, width_px, style);
                 }
             }
+            PathKind::RightArrow | PathKind::LeftArrow => {
+                // A real per-shape `w`/`h` formula, not a fixed point
+                // list (`PathKind::arrow_points`'s own doc comment has
+                // the full fetched-formula derivation) — `local_ext` is
+                // the shape's own *true* pre-rotation/-flip authored
+                // width/height, the ECMA-376 guide formulas for this
+                // preset are defined in terms of; the AABB derived from
+                // `quad`'s own corners would be wrong here for a rotated
+                // arrow (rotation is folded into `quad`, not `local_ext`).
+                // `arrow_points` is `None` only for a degenerate non-
+                // positive extent (or a kind other than these two, which
+                // never reaches this arm) — falls back to a zero-area
+                // point list, painting nothing, same "degrade, don't
+                // panic" posture the polygon arm's own empty-slice
+                // fallback above already has.
+                let (w, h) = src.local_ext;
+                let points = kind.arrow_points(w, h).unwrap_or([(0.0, 0.0); 7]);
+                if let Some(image) = &image {
+                    // Full rectangular quad, not clipped to the arrow
+                    // outline — same disclosed scope limit as the
+                    // polygon arm above (`fill_quad_image`'s own doc
+                    // comment).
+                    backend.fill_quad_image(&quad, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
         }
         // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
         // — within one shape, not across shapes). A shape may have
@@ -1034,14 +1066,24 @@ fn emu_to_px_subpixel(emu: i64, scale_fx: i64) -> f32 {
 /// sampled edge offsets; this ring reconstruction reproduces that
 /// measured profile to within 0.013 alpha (~3 gray levels on white).
 ///
-/// **Disclosed v1 scope**: axis-aligned quads only (a rotated shape
-/// paints no shadow at all rather than a wrong one — the inflate below is
-/// an axis-aligned AABB operation); every polygon [`PathKind`] paints
-/// rectangular rings (its AABB's shadow), only `Ellipse` gets true
-/// elliptical rings; corner falloff is L∞ (square-cornered) rather than a
-/// true 2D gaussian's rounded isolines — invisible at real themes' ~4px
-/// blur radii. `blurRad = 0` degrades to the exact hard-edged offset
-/// silhouette at full peak alpha (one quad, no rings).
+/// **Disclosed scope** (v1's axis-aligned-only limit removed — rotated/
+/// skewed quads now paint true parallelogram rings): every polygon
+/// [`PathKind`] paints parallelogram rings (its quad's shadow, not the
+/// polygon silhouette's), only `Ellipse` gets true elliptical rings;
+/// corner falloff is L∞ (square-cornered) rather than a true 2D
+/// gaussian's rounded isolines — invisible at real themes' ~4px blur
+/// radii. Ring inflation offsets each *edge* by the inflation distance
+/// along its own outward normal, corners landing on the adjacent offset
+/// edges' intersection (the miter point — for the 90° corners every
+/// pure-rotation quad keeps, that is exactly the old axis-aligned
+/// `(±e, ±e)` corner inflate; a group-transform-skewed quad's miter
+/// grows with corner acuteness, correct for edge-offset falloff, with a
+/// near-collinear degenerate guard that skips the shadow rather than
+/// spiking). The shadow offset `(dx, dy)` stays device-absolute,
+/// deliberately not rotated with the shape — ECMA's `rotWithShape="0"`,
+/// the only variant real Office themes author. `blurRad = 0` degrades
+/// to the exact hard-edged offset silhouette at full peak alpha (one
+/// quad, no rings).
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn paint_outer_shadow(
     backend: &mut TinySkiaBackend,
@@ -1053,32 +1095,60 @@ fn paint_outer_shadow(
     if shadow.color.a == 0 {
         return; // fully transparent: nothing could ever paint
     }
-    let xs = [
-        quad.corners[0].0,
-        quad.corners[1].0,
-        quad.corners[2].0,
-        quad.corners[3].0,
-    ];
-    let ys = [
-        quad.corners[0].1,
-        quad.corners[1].1,
-        quad.corners[2].1,
-        quad.corners[3].1,
-    ];
-    let (min_x, max_x) = (
-        xs.iter().copied().fold(f32::INFINITY, f32::min),
-        xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+    let c = quad.corners;
+    let center = (
+        (c[0].0 + c[1].0 + c[2].0 + c[3].0) / 4.0,
+        (c[0].1 + c[1].1 + c[2].1 + c[3].1) / 4.0,
     );
-    let (min_y, max_y) = (
-        ys.iter().copied().fold(f32::INFINITY, f32::min),
-        ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-    );
-    // Axis-aligned check (every corner sits on the AABB's own corners,
-    // any winding/flip): the disclosed v1 scope — a rotated quad skips
-    // the shadow entirely rather than painting its AABB's shadow, which
-    // would hang visibly off the true silhouette.
-    let on_aabb = |&(x, y): &(f32, f32)| (x == min_x || x == max_x) && (y == min_y || y == max_y);
-    if !quad.corners.iter().all(on_aabb) || !(min_x < max_x && min_y < max_y) {
+    // Outward unit normal of the edge from `a` to `b` — perpendicular,
+    // oriented away from the quad's own center (handles either winding,
+    // flips included). `None` for a degenerate (zero-length) edge.
+    let outward_normal = |a: (f32, f32), b: (f32, f32)| -> Option<(f32, f32)> {
+        let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+        let len = (ex * ex + ey * ey).sqrt();
+        if len <= f32::EPSILON {
+            return None;
+        }
+        let (mut nx, mut ny) = (-ey / len, ex / len);
+        let mid = ((a.0 + b.0) / 2.0 - center.0, (a.1 + b.1) / 2.0 - center.1);
+        if nx * mid.0 + ny * mid.1 < 0.0 {
+            nx = -nx;
+            ny = -ny;
+        }
+        Some((nx, ny))
+    };
+    // Per-corner unit displacement (the miter direction, scaled so each
+    // *edge* moves by exactly the inflation distance): shared by every
+    // ring, computed once. Bails (no shadow, REL-REQ-5 posture: skip,
+    // never a wrong spike) on a degenerate or near-collinear-corner quad.
+    let mut miter = [(0.0f32, 0.0f32); 4];
+    for i in 0..4 {
+        let prev = c[(i + 3) % 4];
+        let next = c[(i + 1) % 4];
+        let Some(n_prev) = outward_normal(prev, c[i]) else {
+            return;
+        };
+        let Some(n_next) = outward_normal(c[i], next) else {
+            return;
+        };
+        let denom = 1.0 + n_prev.0 * n_next.0 + n_prev.1 * n_next.1;
+        if denom < 1e-3 {
+            return;
+        }
+        miter[i] = ((n_prev.0 + n_next.0) / denom, (n_prev.1 + n_next.1) / denom);
+    }
+    // Edge-pair separations (the parallelogram's own two "thicknesses"),
+    // for the deflated-ring degeneracy guard below — for an axis-aligned
+    // quad these are exactly its width and height.
+    let dot_abs = |v: (f32, f32), n: (f32, f32)| (v.0 * n.0 + v.1 * n.1).abs();
+    let (sep_u, sep_v) = match (outward_normal(c[0], c[1]), outward_normal(c[0], c[3])) {
+        (Some(n_u), Some(n_v)) => (
+            dot_abs((c[3].0 - c[0].0, c[3].1 - c[0].1), n_u),
+            dot_abs((c[1].0 - c[0].0, c[1].1 - c[0].1), n_v),
+        ),
+        _ => return,
+    };
+    if sep_u <= 0.0 || sep_v <= 0.0 {
         return;
     }
     let dx = emu_to_px_subpixel(shadow.dx_emu, scale_fx);
@@ -1086,10 +1156,22 @@ fn paint_outer_shadow(
     let blur_px = emu_to_px_subpixel(shadow.blur_emu, scale_fx);
     let ring = |inflate: f32| QuadPath {
         corners: [
-            (min_x + dx - inflate, min_y + dy - inflate),
-            (max_x + dx + inflate, min_y + dy - inflate),
-            (max_x + dx + inflate, max_y + dy + inflate),
-            (min_x + dx - inflate, max_y + dy + inflate),
+            (
+                c[0].0 + dx + inflate * miter[0].0,
+                c[0].1 + dy + inflate * miter[0].1,
+            ),
+            (
+                c[1].0 + dx + inflate * miter[1].0,
+                c[1].1 + dy + inflate * miter[1].1,
+            ),
+            (
+                c[2].0 + dx + inflate * miter[2].0,
+                c[2].1 + dy + inflate * miter[2].1,
+            ),
+            (
+                c[3].0 + dx + inflate * miter[3].0,
+                c[3].1 + dy + inflate * miter[3].1,
+            ),
         ],
     };
     let fill_ring = |backend: &mut TinySkiaBackend, ring_quad: &QuadPath, paint: Rgba8| {
@@ -1119,7 +1201,7 @@ fn paint_outer_shadow(
         // self-intersect — skip painting it (its area is entirely under
         // the opaque shape anyway) but keep the cumulative chain honest
         // for the rings after it.
-        if max_x - min_x + 2.0 * inflate <= 0.0 || max_y - min_y + 2.0 * inflate <= 0.0 {
+        if sep_u + 2.0 * inflate <= 0.0 || sep_v + 2.0 * inflate <= 0.0 {
             continue;
         }
         let a_byte = (alpha * 255.0).round() as u8;
@@ -5441,6 +5523,133 @@ mod tests {
         // without the shadow — an outer shadow never tints the shape.
         assert_eq!(px(&with, 20, 20), [51, 51, 204, 255]);
         assert_eq!(px(&without, 20, 20), [51, 51, 204, 255]);
+    }
+
+    /// The rotated extension of
+    /// [`outer_shadow_paints_a_soft_offset_ramp_below_the_shape_and_never_tints_it`]
+    /// — the exact gap that test's v1 scope note disclosed (a rotated
+    /// quad painted no shadow at all). A 20x20px square rotated 45°
+    /// (a diamond) with the same real-theme shadow must now paint (a) a
+    /// gray ramp below the diamond's own *bottom vertex* — pixels the
+    /// shadowless render leaves pure white; written and run RED against
+    /// the pre-fix axis-aligned gate before the parallelogram-ring fix
+    /// existed — and (b) **nothing** at the diamond AABB's own bottom-
+    /// right corner region, which the true rotated silhouette never
+    /// reaches: the one assertion that distinguishes real parallelogram
+    /// rings from the rejected paint-the-AABB's-shadow fallback, which
+    /// would blanket that corner in gray.
+    #[test]
+    fn outer_shadow_follows_a_rotated_quads_true_silhouette_not_its_aabb() {
+        let id = ObjectId::from_key("spun#1");
+        let to_emu = |px: i64| px * EMU_PER_PX_AT_SCALE_1;
+        let off = (to_emu(20), to_emu(20));
+        let ext = (to_emu(20), to_emu(20));
+        let rot_60kdeg: i32 = 2_700_000; // 45 degrees
+        let transform = Affine2Fx::IDENTITY.compose(&shape_local_transform(
+            off.0, off.1, ext.0, ext.1, rot_60kdeg, false, false,
+        ));
+        let spun = ResolvedShape {
+            id,
+            transform,
+            local_off: off,
+            local_ext: ext,
+            rot_60kdeg: i64::from(rot_60kdeg),
+            flip_h: false,
+            flip_v: false,
+        };
+        let resolved = ResolvedScene {
+            slide_w_emu: 571_500, // 60px
+            slide_h_emu: 571_500, // 60px
+            shapes: vec![spun],
+            notes: vec![],
+        };
+        let fill = Rgba8 {
+            r: 51,
+            g: 51,
+            b: 204,
+            a: 255,
+        };
+        let shadow = ShadowPaint {
+            color: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 128,
+            },
+            dx_emu: 0,
+            dy_emu: 23_000,   // 2.415px straight down (real theme dist)
+            blur_emu: 40_000, // 4.199px (real theme blurRad)
+        };
+        let render = |shadows: &[(ObjectId, ShadowPaint)]| -> Vec<u8> {
+            let png_bytes =
+                render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
+                    &resolved,
+                    &[(id, fill)],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    SCALE_FX_ONE,
+                    Rgba8::WHITE,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    None,
+                    &[],
+                    shadows,
+                )
+                .expect("renders");
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf
+        };
+        let without = render(&[]);
+        let with = render(&[(id, shadow)]);
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 60 + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+
+        // (a) Below the diamond's bottom vertex (center (30,30), half-
+        // diagonal 14.14 => vertex at y≈44.1; offset silhouette vertex at
+        // y≈46.6): the shadowless render is pure white here — and the
+        // shadowed render paints a real neutral-gray ramp.
+        assert_eq!(
+            px(&without, 30, 47),
+            [255, 255, 255, 255],
+            "no shadows passed: nothing may paint below the diamond's own vertex"
+        );
+        let ramp = px(&with, 30, 47);
+        assert_eq!(
+            (ramp[0], ramp[3]),
+            (ramp[1], 255),
+            "rotated shadow pixels are opaque neutral gray (r==g==b): {ramp:?}"
+        );
+        assert_eq!(ramp[1], ramp[2], "neutral gray: g==b too: {ramp:?}");
+        assert!(
+            ramp[0] < 250,
+            "a real ramp pixel must be visibly darker than canvas white: {ramp:?}"
+        );
+
+        // (b) The diamond's AABB corner region stays untouched: (44, 46)
+        // sits inside where the AABB's own offset shadow would fall, but
+        // ~9px outside the true rotated silhouette's nearest edge — far
+        // past the outermost ring. Gray here would mean the shadow is
+        // hanging off the bounding box, not the shape.
+        assert_eq!(
+            px(&with, 44, 46),
+            [255, 255, 255, 255],
+            "the shadow must follow the rotated silhouette, never the AABB"
+        );
+
+        // (c) The diamond's own interior stays untinted.
+        assert_eq!(px(&with, 30, 30), [51, 51, 204, 255]);
+        assert_eq!(px(&without, 30, 30), [51, 51, 204, 255]);
     }
 
     /// A real, small, encoded 2x2 PNG whose own top-left pixel is opaque

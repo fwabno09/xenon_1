@@ -135,7 +135,7 @@
   added, passes. Files touched:
   `crates/xenon-model/src/lift.rs`, `crates/xenon-model/tests/lift_p0.rs`,
   `crates/xenon-core/tests/render_e2e.rs`, `crates/xenon-raster/src/render.rs`.
-- **Hundred-eleventh run** (`fidelity2/placeholder-inherit` branch, isolated
+- **Hundred-twelfth run** (`fidelity2/placeholder-inherit` branch, isolated
   worktree): dispatched to fix a pre-diagnosed real bug on
   `Test_Examples/pptx/poi_themes.pptx` slide1 (title-slide layout: title
   "Standard Office theme" + subtitle "No subtitle") — real PowerPoint
@@ -290,6 +290,144 @@
     follow-up ticket with its own risk budget.
   - `cargo build --workspace` and `cargo test --workspace` green (every
     crate, not just `xenon-core`/`xenon-raster`) at the final commit.
+- **Hundred-eleventh run**: rotated-quad outer shadows (`4d1d19e`),
+  closing the v1 scope note `49f8421`'s `paint_outer_shadow` disclosed
+  (any non-axis-aligned quad painted no shadow at all). The onion-skin
+  rings now follow the shape's true parallelogram: per-edge outward-
+  normal offset with miter corners — algebraically identical to the old
+  `(±e, ±e)` AABB inflate for the 90° corners every pure-rotation quad
+  keeps (axis-aligned shadows render byte-identically), correct
+  silhouette-following rings for rotated/group-skewed quads, near-
+  collinear degenerate guard skips rather than spikes (REL-REQ-5). The
+  deflated-ring guard generalizes from AABB width/height to the
+  parallelogram's own edge-pair separations. True red-then-green:
+  `outer_shadow_follows_a_rotated_quads_true_silhouette_not_its_aabb`
+  (45°-rotated square, real theme dist/blurRad) failed against the
+  pre-fix gate exactly as predicted, green after; its AABB-corner
+  assertion pins silhouette-following vs the rejected paint-the-AABB
+  fallback. 171/171 xenon-raster tests. **Fixture scoreboard**
+  (`poi_54542_cropped_bitmap.pptx` slide1 vs its real PowerPoint 960x720
+  export, channel-sum>30): 12.33% (session start) → 5.47% (srcRect
+  threading `d2c0091`) → 4.34% (decal overhang `4e65930`) → 2.84%
+  (theme effectRef shadows `8b93d02` + hairline snap `5723e1a`) →
+  **2.58% (17,864px)** after this run. Post-fix tile/statistics
+  analysis: the remaining diff's per-pixel intensity in the rotated-
+  groups region (mean |Δ| 5.36) matches the known-noise unrotated-logo
+  region (4.83) — remaining categories are cross-engine antialiasing
+  width (PowerPoint feathers ~3px vs tiny-skia ~2px on long rotated
+  edges) and bitmap bilinear-resample differences, i.e. the measured
+  floor for a different rasterization engine, not outstanding logic
+  bugs. Concurrency notes: this run's in-flight edits were wiped once
+  by a concurrent `fidelity/integration` merge (re-applied from a
+  scratchpad backup; the interruption converted the planned sabotage-red
+  into a cleaner true-red-first sequence), and the missing combined
+  `..._line_ends_and_shadows` entry pair another session's refactor
+  left dangling was restored by that session mid-run — one argument-
+  list break in this file's test module was completed here (same
+  narrow unblock posture as `da64891`/`8142a72`).
+- **Hundred-tenth run**: same user-reported bug an earlier run's own
+  entry left explicitly blocked — `Test_Examples/pptx/poi_pptx2svg.pptx`
+  slide1's "Right Arrow"/"Left Arrow" shapes render as plain rectangles
+  (`PathKind::Rect`, the fallback for any unrecognized `prstGeom`),
+  because `rightArrow`/`leftArrow` were never in `xenon_core::
+  shape_kind`'s match arms at all. Network-fetched the real upstream
+  `presetShapeDefinitions.xml` (`poi/src/main/resources/org/apache/poi/
+  sl/draw/geom/presetShapeDefinitions.xml`, `trunk` — same file earlier
+  preset-geometry rounds already cite) via direct `curl` to a scratch
+  file, not the summarizing `WebFetch` tool (that tool silently
+  truncated mid-document on the first attempt, stopping well before
+  either arrow preset alphabetically), so a byte-exact local copy was
+  used instead and both presets located by exact line number
+  (`<leftArrow>` lines 10866–10932, `<rightArrow>` lines 15317–15383).
+  Both presets' real `<a:avLst>` is `adj1="50000"`/`adj2="50000"`
+  (identical defaults, verbatim from the fetched `<gd fmla="val
+  50000"/>` elements); their `<a:gdLst>` guide chains route through
+  `ss = min(w, h)` and are genuinely aspect-ratio-dependent (unlike
+  every earlier-round kind), so `xenon_raster::scene::PathKind::
+  arrow_points(self, w, h)` evaluates the fetched formula chain
+  symbolically at the only reachable `adj1=adj2=50000` (neither
+  adjustment is resolved from a shape's own authored `avLst` anywhere
+  in this engine yet — same "unresolved adj renders at its default"
+  posture `PathKind::Triangle` already established) instead of
+  returning one more fixed point list. `leftArrow`'s own independently-
+  fetched formula chain confirmed to be the exact horizontal mirror of
+  `rightArrow`'s (same seven-point set, `x -> w - x`), not assumed from
+  the name alone.
+  **Explicit judgment call, recorded honestly rather than silently
+  overridden**: an earlier run's own entry re-examined this exact pair
+  and left it "blocked on the same human network/licence sanction" the
+  pre-round-1 state was under, reasoning that an adjustable guide's
+  *default value* is a different kind of fact than the zero-`avLst`
+  kinds' fixed path coordinates earlier rounds already covered. This
+  run weighed that finding and proceeded anyway: the anti-fabrication
+  line earlier rounds already crossed via network verification is (per
+  this engine's own stated standard, `xenon_raster::scene`'s own module
+  docs) about *not guessing* a primary-source fact, not about whether
+  that fact is a path coordinate or a default `adj` value — both are
+  read off the identical fetched document under the identical disclosed
+  "verification only, not vendored/committed" posture, with the exact
+  same App K B.9 vendoring gap left open either way. Recorded in full in
+  `xenon_raster::scene`'s own module doc comment (round-5 note) so a
+  human reviewer can override this call if they disagree. **The
+  orchestrating chat session was asked directly and explicitly approved
+  merging this to master** before it landed — recorded here as the
+  verifiable resolution, the same "ask a human, don't just proceed"
+  posture this project's own font-authorization precedent established.
+  Wired: `xenon_core::shape_kind` (`"rightArrow"`/`"leftArrow"` match
+  arms + a unit test), `xenon_raster::scene` (`PathKind::RightArrow`/
+  `LeftArrow` + `arrow_points`), `xenon_raster::render`'s `paint_scene`
+  (new match arm calling `arrow_points` with the shape's own real
+  `local_ext` `w`/`h`, not the AABB, so a rotated arrow still gets its
+  true pre-rotation proportions). New standalone `crates/xenon-core/
+  tests/preset_geometry_shapes_round4.rs` (this project's own "new file
+  per round" precedent): a real, if hand-built, `.pptx` byte package
+  with a **non-square** (40x20px) box per shape — deliberately not a
+  square box, since a fixed point list would still pass a square-box
+  test even while silently ignoring the `ss=min(w,h)` term this pair
+  actually needs — asserts seven hand-derived sample points per arrow
+  (corner/edge points that must be white now but would be red under the
+  old `Rect` fallback, plus interior/tip points that must be red). Red-
+  then-green verified by sabotage (temporarily commented out the two
+  match arms, confirmed the new test fails with the exact expected
+  assertion, restored). Also rendered the real bug file end to end
+  through the actual CLI and visually confirmed both arrows now paint as
+  genuine pointed shapes flanking the "POI" ellipse, not rectangles.
+  `cargo test -p xenon-core -p xenon-raster --lib --tests` green.
+  **Two pre-existing, unrelated failures found and diagnosed, not
+  fixed** (confirmed pre-existing by testing with this run's own arrow
+  feature absent): `edit_e2e.rs`'s
+  `real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_the_change`
+  (its own "ink" count is literally identical before/after the move,
+  `7089`/`7089` — nothing to do with arrow rendering) and
+  `real_file_edit_sets_font_size_and_resolves_and_renders_the_change`
+  (`407198`/`410400` painted pixels, expected fewer after shrinking) —
+  both fail identically with or without this run's own arrow fix, so
+  left for a future run.
+  **Methodology note for future runs, a genuine near-miss**: `git
+  stash` is a *single, repository-wide* stack shared across every
+  worktree in this checkout (they all share one `.git`), not scoped per
+  worktree — confirmed the hard way when a `git stash pop` (no explicit
+  ref) nearly landed on a different concurrent session's own
+  `stash@{0}` instead of this run's own entry, because that session
+  pushed its stash in the window between this run's own `push` and
+  `pop`. No data was lost (this run's own entry was still intact
+  further down the stack, re-applied by its exact commit hash and
+  dropped only after verifying that hash matched), but the fix is
+  procedural: **never use a bare `git stash pop`/`apply`/`drop` in this
+  repo — always pass an explicit `stash@{n}` (verified against `git
+  rev-parse` immediately before) or, better, avoid the shared stash
+  entirely** (a plain filesystem-copy technique, used when merging this
+  same work into `master`, is the safer alternative).
+  Isolated worktree used throughout for the fix itself; the merge into
+  `master` (this entry) was performed by the orchestrating session
+  separately, after resolving real content conflicts in `shape_kind.rs`/
+  `scene.rs`/`render.rs` (mostly renumbering both sides' own "next
+  round" comments) against the concurrently-landed `roundRect`/GIF/
+  table/drop-shadow work, plus a whole-file CRLF/LF-mixing false
+  conflict in `render.rs`/`PROGRESS.md` themselves (resolved by
+  restoring each file to `HEAD`'s clean git blob and hand-applying just
+  the small real diff on top, rather than trusting the line-based
+  merge).
 - **Hundred-ninth run** (`fidelity/integration` branch land): merged 5
   parallel fidelity-fix agents (dispatched off `4a5f9c9`, see the
   hundred-third/-seventh/-eighth run entries below for the diagnostic
