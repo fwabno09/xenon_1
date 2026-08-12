@@ -51,8 +51,7 @@ fn corpus_fixture(name: &str) -> PathBuf {
 /// `scratch_dir` already uses (no `tempfile` crate; see that function's
 /// doc comment for why).
 fn scratch_dir(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("xenon-cli-thumbs-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("xenon-cli-thumbs-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create scratch dir");
     dir

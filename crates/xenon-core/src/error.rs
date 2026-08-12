@@ -200,17 +200,30 @@ pub(crate) fn json_string(s: &str) -> String {
 /// `xn_take_last_error` hands a C/WASM/hosted caller
 /// (`appendix/appD.tex:31` and the cross-boundary walkthrough at
 /// `:99-100`), but no such entry point exists in this workspace yet, and
-/// no crate outside `xenon-core` calls [`XnError::record`] at all:
-/// `xenon-cli` never mentions `XnError` (its stderr lines come from
-/// `CliOpenError`/`CliRenderError`, which wrap `PackageError` /
-/// `ContainerError`, whose `Display` impls spell the `E_*` symbols as
-/// their own independent string literals —
-/// `xenon-model/src/package.rs:51`, `xenon-opc/src/container.rs:86`);
+/// no crate outside `xenon-core` calls [`XnError::record`] at all.
+///
+/// **`xenon-cli` does consume `XnError` as of the run that added its
+/// `thumbnails`/`serialize` subcommands** — this sentence replaces an
+/// earlier one here that said it "never mentions `XnError`", which was
+/// true when written and is not any more. Those two subcommands drive
+/// [`crate::engine::Engine`] directly, so they receive `XnError` and read
+/// [`XnError::code`] + [`XnError::stage`] to pick a SPEC-11 exit-code
+/// slot, plus the `Display` impl for their stderr line (see that crate's
+/// own `xn_error_exit_code`). What has NOT changed is the claim this
+/// paragraph is actually about: `xenon-cli` still never calls
+/// [`XnError::record`] — a `.record()` grep over `crates/xenon-cli/`
+/// returned nothing the run this sentence was written. Its other
+/// subcommands' stderr lines still come from `CliOpenError`/
+/// `CliRenderError`, which wrap `PackageError` / `ContainerError`, whose
+/// `Display` impls spell the `E_*` symbols as their own independent
+/// string literals — `xenon-model/src/package.rs:51`,
+/// `xenon-opc/src/container.rs:86`.
 /// `xenon-wasm` does not reference `XnError`; `xenon-ffi` builds and
 /// forwards `XnError` (`crates/xenon-ffi/src/guard.rs`,
 /// `crates/xenon-ffi/src/lib.rs:30`) but never reads its record. So this
 /// field closes the *spec* gap; it does not yet spare any binding its
-/// own code-to-name table, because no binding consumes this payload yet.
+/// own code-to-name table, because no binding consumes this *payload*
+/// (as distinct from the typed accessors) yet.
 /// That unconsumed state is itself a real, still-open gap — see the
 /// `record_name_field_matches_appendix_d_symbol_for_multiple_codes`
 /// test below for exactly what is and is not pinned by test today.

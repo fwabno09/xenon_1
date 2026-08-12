@@ -1304,8 +1304,9 @@ fn parse_serialize_args(args: &[String]) -> Result<SerializeArgs, String> {
         return Err("--check writes nothing; it cannot be combined with -o/--out".to_string());
     }
     if !check && out.is_none() {
-        return Err("missing required -o/--out OUT.pptx (or pass --check to write nothing)"
-            .to_string());
+        return Err(
+            "missing required -o/--out OUT.pptx (or pass --check to write nothing)".to_string(),
+        );
     }
     Ok(SerializeArgs { file, out, json })
 }
