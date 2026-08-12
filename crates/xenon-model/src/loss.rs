@@ -1029,9 +1029,7 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     // Only the two fill choices the fill/line primitives actually accept as
     // a pre-existing value can ever be the REMOVED side of a replace -- see
     // is_replaceable_fill_choice_tag's own doc comment.
-    let removed_replaceable_fill = || {
-        matches!(&delta.kind, DeltaKind::ElementRemoved { tag } if is_replaceable_fill_choice_tag(tag))
-    };
+    let removed_replaceable_fill = || matches!(&delta.kind, DeltaKind::ElementRemoved { tag } if is_replaceable_fill_choice_tag(tag));
     // Shared across BOTH a:ln ops, exactly as `fresh_xfrm` is shared across
     // the five transform ops: one call inserting a brand-new a:ln bundles
     // whichever of `rgb_hex`/`width_emu` it touched into that one element
@@ -1084,8 +1082,7 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         }
         EditOpKind::ShapeLineColorSet => {
             fresh_ln
-                || (delta.path == ln
-                    && (inserted_tag("a:solidFill") || removed_replaceable_fill()))
+                || (delta.path == ln && (inserted_tag("a:solidFill") || removed_replaceable_fill()))
                 || (delta.path == ln_solid && (inserted_tag("a:srgbClr") || removed_color_choice()))
                 || (delta.path == ln_srgb && attr_touch("val"))
         }
@@ -1275,8 +1272,7 @@ fn find_run_in_shape(
     paragraph_index: u32,
     run_index: u32,
 ) -> Option<(usize, String)> {
-    let (para, para_path) =
-        find_paragraph_in_shape(tree, shape_node, shape_path, paragraph_index)?;
+    let (para, para_path) = find_paragraph_in_shape(tree, shape_node, shape_path, paragraph_index)?;
     child_paths(tree, para, &para_path)
         .into_iter()
         .filter(|(c, _)| {
@@ -1293,8 +1289,9 @@ fn resolve_target_path(tree: &RawTree, part_name: &str, target: EditTarget) -> O
         EditTarget::Shape { .. } => Some(shape_path),
         EditTarget::Paragraph {
             paragraph_index, ..
-        } => find_paragraph_in_shape(tree, shape_node, &shape_path, paragraph_index)
-            .map(|(_, p)| p),
+        } => {
+            find_paragraph_in_shape(tree, shape_node, &shape_path, paragraph_index).map(|(_, p)| p)
+        }
         EditTarget::Run {
             paragraph_index,
             run_index,

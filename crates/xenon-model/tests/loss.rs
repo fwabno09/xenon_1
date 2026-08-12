@@ -1481,9 +1481,8 @@ fn shape_shadow_set_replacing_an_existing_shadow_is_explained() {
 fn shape_shadow_removal_is_explained() {
     let original = sppr_fixture_pkg();
     let target = shape_target(8);
-    let edited =
-        set_shape_shadow_and_reserialize(&original, SLIDE_PART, target.shape_id(), None)
-            .expect("edit must succeed");
+    let edited = set_shape_shadow_and_reserialize(&original, SLIDE_PART, target.shape_id(), None)
+        .expect("edit must succeed");
 
     let summary = detect_losses(
         &original,
@@ -1582,14 +1581,9 @@ fn paragraph_align_set_on_an_existing_ppr_is_explained() {
 fn paragraph_align_removal_is_explained() {
     let original = sppr_fixture_pkg();
     let target = para_target(12, 0);
-    let edited = set_paragraph_alignment_and_reserialize(
-        &original,
-        SLIDE_PART,
-        target.shape_id(),
-        0,
-        None,
-    )
-    .expect("edit must succeed");
+    let edited =
+        set_paragraph_alignment_and_reserialize(&original, SLIDE_PART, target.shape_id(), 0, None)
+            .expect("edit must succeed");
 
     let summary = detect_losses(
         &original,
