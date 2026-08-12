@@ -52,9 +52,34 @@
 //! [`map_broken_reference`]'s own doc comment for the severity
 //! self-contradiction this mapping had to pick a reading for.
 //!
+//! **Round 8's own addition: `collision` (DX-A2) and `reading-order`
+//! (DX-A4)**, both real detectors in `xenon-verify`
+//! (`xenon_verify::collision` / `xenon_verify::reading_order`; each
+//! module's own doc comment quotes its registry rule verbatim and records
+//! the spec self-contradictions it had to pick a side in). They are wired
+//! through [`run_geometry_detectors`], which runs them over the *same*
+//! `resolve_shape_rects` output [`detect_off_slide`] already consumes on
+//! the same slide loop pass -- no second geometry resolution, no second
+//! traversal of the shape tree beyond the one [`collect_shape_facts`]
+//! walk that supplies the per-shape facts a `ResolvedRect` does not
+//! carry (text-bearing, content-bearing, `a:pPr@rtl`, and DX-A2's
+//! opacity tri-state). Those facts are computed *here* rather than in
+//! `xenon-verify` for the ARCH-REQ-1 reason that crate's detectors
+//! already document: `xenon-verify` has no `xenon-model` edge, and this
+//! crate is the layer that already holds the lifted parts.
+//!
 //! **What is still honestly missing** (this run's own scope line, not a
-//! silent gap): 7 of the 9 v0.1 detector classes (`broken-reference` and
-//! `off-slide` are the two landed so far); only *dangling internal rel
+//! silent gap): 5 of the 9 v0.1 detector classes (`off-slide`,
+//! `broken-reference`, `collision` and `reading-order` are the four
+//! landed so far; `overflow` in particular is *blocked*, not merely
+//! unstarted -- its registry rule thresholds a "recorded overflow extent
+//! ... after autofit" that no part of this workspace computes, since
+//! `xenon-layout`'s own crate doc comment lists autofit and vertical line
+//! stacking among its unimplemented pieces); DX-A2's picture-*header*
+//! opacity sniffing, so every `p:pic` and every fill this pass cannot
+//! resolve classifies as the registry's own `unknown` and lands at `info`
+//! severity; the placeholder-role tier of DX-REQ-10's reading-order
+//! derivation; only *dangling internal rel
 //! edges* are mapped for `broken-reference` -- DX-A5's other named
 //! sub-checks (timing/`spid` targets, notes-slide links specifically, the
 //! `anim_target_missing`/`external_never_fetched` detail modes) are not;
@@ -72,20 +97,24 @@
 
 use std::collections::BTreeMap;
 
-use xenon_layout::geometry::resolve_shape_rects;
+use xenon_layout::geometry::{resolve_shape_rects, ResolvedRect};
 use xenon_model::diag::Diagnostic as ModelDiagnostic;
 use xenon_model::lift::lift_part;
 use xenon_model::package::Package;
+use xenon_model::tree::{Shape, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
+use xenon_verify::collision::{detect_collision, CollisionShape, Opacity};
 use xenon_verify::diagnostic::{Diagnostic, DiagnosticClass, Hint, HintAction, ObjectId, Severity};
 use xenon_verify::json::JsonValue;
 use xenon_verify::off_slide::detect_off_slide;
+use xenon_verify::reading_order::{detect_reading_order, ReadingOrderShape};
 use xenon_verify::report::{DeterminismEnvelope, DocumentInfo, OracleSection, Oracles, Report};
 use xenon_xml::guard::XmlLimits;
 
 use crate::error::{map_package_error, XnError};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
+use crate::theme::element_local_name;
 
 /// Best-effort `kind` classification for a broken-reference detail record
 /// (Appendix E's own broken-reference detail dictionary: closed enum
@@ -187,6 +216,250 @@ fn map_broken_reference(
     )
     .with_detail(detail)
     .with_hint(hint)
+}
+
+/// The per-shape facts the two geometry detectors need but
+/// `xenon-layout`'s [`ResolvedRect`] does not carry -- everything that
+/// requires reading the *lifted model* rather than the resolved geometry.
+/// Collected by [`collect_shape_facts`] in one walk and joined onto the
+/// rects by [`ObjectId`], rather than re-implementing
+/// `resolve_shape_rects`' own group-flatten traversal a second time and
+/// risking the two walks drifting out of step.
+#[derive(Debug, Clone, Copy)]
+struct ShapeFacts {
+    /// DX-A4's `text_bearing_shapes(slide)` filter: this shape has a
+    /// `p:txBody` with at least one run carrying non-empty text.
+    text_bearing: bool,
+    /// DX-REQ-11's "content-bearing" filter -- the eligibility test for
+    /// being the *lower* (occluded) shape of a collision pair.
+    content_bearing: bool,
+    /// DX-A2's `opacity_of(upper)` classification, for when this shape is
+    /// the *upper* shape of a pair.
+    opacity: Opacity,
+    /// `a:pPr@rtl` of the shape's first paragraph that declares it, for
+    /// DX-A4's "leading edge in paragraph direction" within-band sort.
+    rtl: bool,
+}
+
+/// Whether a lifted `p:txBody` carries any run with non-empty text.
+///
+/// Emptiness matters: a `p:sp` whose `p:txBody` holds only an
+/// `a:endParaRPr` (PowerPoint writes one on every shape it touches, and
+/// three of the five `00_smoke` fixtures have exactly that) is not a
+/// text-bearing shape in DX-A4's sense -- there is no reading order to
+/// contribute to and nothing for an occluder to hide.
+fn shape_has_text(shape: &Shape) -> bool {
+    shape.body.as_ref().is_some_and(|body| {
+        body.paragraphs
+            .iter()
+            .any(|p| p.runs.iter().any(|r| !r.text.is_empty()))
+    })
+}
+
+/// The first `a:pPr@rtl` any paragraph of this shape declares, defaulting
+/// to `false` (LTR).
+///
+/// "The first that declares it" rather than "the first paragraph's":
+/// `rtl` is `Option<bool>` precisely because absent and `0` are different
+/// authored states, and a shape whose opening paragraph omits `@rtl`
+/// while its body paragraphs set it is a real authoring shape. A shape
+/// with genuinely mixed directions gets its first declared one -- a
+/// documented simplification, not a resolution rule: DX-A4's within-band
+/// sort takes one direction per *shape*, so there is no per-paragraph
+/// answer to give it.
+fn shape_rtl(shape: &Shape) -> bool {
+    shape
+        .body
+        .as_ref()
+        .and_then(|body| {
+            body.paragraphs
+                .iter()
+                .find_map(|p| p.props.as_ref().and_then(|pr| pr.rtl))
+        })
+        .unwrap_or(false)
+}
+
+/// DX-A2's `opacity_of(shape)`, decided from the shape's own directly
+/// authored `p:spPr` fill choice **and nothing else** -- the registry's
+/// own "decided *without media decoding*" constraint, taken at its word.
+///
+/// The mapping, and why each arm is the arm it is:
+///
+/// * `a:noFill` -> [`Opacity::KnownTransparent`]. The one case the
+///   authored XML settles outright.
+/// * `a:solidFill` with no alpha transform child (`a:alpha`,
+///   `a:alphaMod`, `a:alphaOff`) anywhere in its own span ->
+///   [`Opacity::KnownOpaque`]. This is the registry's own first opaque
+///   case, "solid fill alpha 100%": a solid fill with no alpha op *is*
+///   alpha 100%, since ECMA's default alpha is fully opaque.
+/// * `a:solidFill` that *does* carry an alpha op -> [`Opacity::Unknown`].
+///   Evaluating the op chain to a final alpha is real work
+///   `xenon_layout::color` already implements, but wiring the theme/
+///   `clrMap` base-color resolution needed to run it belongs to the
+///   contrast detector's slice, not this one. Declaring the uncertainty
+///   is the spec's own sanctioned outcome; guessing "still opaque"
+///   would not be.
+/// * `a:blipFill` -> [`Opacity::Unknown`]. The registry's *second*
+///   opaque case is "a picture whose header declares no transparency
+///   (JPEG always opaque; PNG opaque iff color type lacks alpha and no
+///   tRNS; GIF opaque iff no transparency flag)". That header sniffer is
+///   not implemented in this workspace (a grep for `tRNS` outside
+///   `xenon-raster`'s full PNG decoder finds nothing), so a picture fill
+///   is exactly the registry's own `unknown` -- "undecodable header".
+/// * `a:gradFill` / `a:pattFill` / `a:grpFill` -> [`Opacity::Unknown`].
+///   None is decidable from the fill element alone.
+/// * **no direct fill child at all** -> [`Opacity::Unknown`]. The fill
+///   then comes from `p:style/a:fillRef` or from the placeholder's
+///   layout/master chain, neither of which this pass resolves. This is
+///   the common case on real placeholder shapes, so it is also the main
+///   reason a real deck's collision findings land at `info`: the
+///   detector says "these overlap and I could not decide whether the
+///   top one paints", which is true, rather than asserting a defect.
+fn shape_opacity(shape: &Shape) -> Opacity {
+    let Some(sp_pr) = shape.sp_pr.as_ref() else {
+        return Opacity::Unknown;
+    };
+    for entry in sp_pr.unknown.entries() {
+        match element_local_name(&entry.bytes) {
+            Some(b"noFill") => return Opacity::KnownTransparent,
+            Some(b"solidFill") => {
+                let has_alpha_op = [
+                    b"<a:alpha".as_slice(),
+                    b"<a:alphaMod".as_slice(),
+                    b"<a:alphaOff".as_slice(),
+                ]
+                .iter()
+                .any(|needle| {
+                    entry
+                        .bytes
+                        .windows(needle.len())
+                        .any(|window| window == *needle)
+                });
+                return if has_alpha_op {
+                    Opacity::Unknown
+                } else {
+                    Opacity::KnownOpaque
+                };
+            }
+            Some(b"gradFill" | b"blipFill" | b"pattFill" | b"grpFill") => return Opacity::Unknown,
+            _ => {}
+        }
+    }
+    Opacity::Unknown
+}
+
+/// Walk a lifted shape tree (groups included, at any depth) collecting
+/// [`ShapeFacts`] per [`ObjectId`].
+///
+/// **`p:grpSp` nodes are deliberately absent from the result**, which is
+/// what excludes them from both detectors downstream (the join below
+/// drops any rect with no facts entry). A group's resolved rect is the
+/// bounding box of its children, not a painted surface: counting it as a
+/// collision victim would double-count whatever its children already
+/// report, and counting it as an occluder would flag its own children as
+/// occluded by their parent. Its children are still walked and still
+/// carry their own facts, so nothing is lost -- only the phantom
+/// container rect is.
+///
+/// `p:pic` and `p:graphicFrame` are content-bearing by construction (an
+/// image, a table, a chart -- all things a viewer loses when covered) and
+/// never text-bearing here: `p:pic` has no `p:txBody` in the lifted model
+/// at all, and `p:graphicFrame`'s text (a table's cell text) lives inside
+/// its opaque `a:graphic` payload, which this workspace does not lift into
+/// paragraphs.
+fn collect_shape_facts(tree: &ShapeTree) -> BTreeMap<ObjectId, ShapeFacts> {
+    fn walk(nodes: &[ShapeNode], out: &mut BTreeMap<ObjectId, ShapeFacts>) {
+        for node in nodes {
+            match node {
+                ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                    let text_bearing = shape_has_text(s);
+                    out.entry(s.id).or_insert(ShapeFacts {
+                        text_bearing,
+                        content_bearing: text_bearing,
+                        opacity: shape_opacity(s),
+                        rtl: shape_rtl(s),
+                    });
+                }
+                ShapeNode::Picture(p) => {
+                    out.entry(p.id).or_insert(ShapeFacts {
+                        text_bearing: false,
+                        content_bearing: true,
+                        // A picture paints its image, whose transparency
+                        // is a header fact this slice does not read --
+                        // see `shape_opacity`'s own `a:blipFill` arm.
+                        opacity: Opacity::Unknown,
+                        rtl: false,
+                    });
+                }
+                ShapeNode::GraphicFrame(gf) => {
+                    out.entry(gf.id).or_insert(ShapeFacts {
+                        text_bearing: false,
+                        content_bearing: true,
+                        opacity: Opacity::Unknown,
+                        rtl: false,
+                    });
+                }
+                ShapeNode::Group(g) => walk(&g.children, out),
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(&tree.shapes, &mut out);
+    out
+}
+
+/// Run the two geometry detectors this round adds over one slide's
+/// already-resolved rects, appending their findings to `diagnostics`.
+///
+/// The join: `rects` is `resolve_shape_rects`' output, already in
+/// document = z = attachment order, and `facts` is keyed by the same
+/// [`ObjectId`] the rects carry. A rect with no facts entry is dropped --
+/// which is exactly the `p:grpSp` exclusion [`collect_shape_facts`]
+/// documents, and (harmlessly) any future node kind that gains a rect
+/// before it gains facts.
+///
+/// **The inherited scope boundary, stated plainly**: `resolve_shape_rects`
+/// only yields a rect for a shape that has its own `a:xfrm`
+/// (`xenon-layout::geometry`'s own module doc: shapes with no `a:xfrm`
+/// "are skipped rather than placed at a fabricated origin"). Placeholder
+/// shapes that inherit their box from the layout/master chain therefore
+/// reach neither detector here. That is the same boundary
+/// [`detect_off_slide`]'s existing call site already lives with, not a
+/// new one -- `corpus/00_smoke/one-title.pptx`'s single title placeholder
+/// is precisely such a shape, and this is why that fixture stays clean.
+fn run_geometry_detectors(
+    tree: &ShapeTree,
+    rects: &[ResolvedRect],
+    slide_number: u32,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let facts = collect_shape_facts(tree);
+
+    let collision_shapes: Vec<CollisionShape> = rects
+        .iter()
+        .filter_map(|rect| {
+            facts.get(&rect.id).map(|f| CollisionShape {
+                rect: *rect,
+                content_bearing: f.content_bearing,
+                opacity: f.opacity,
+            })
+        })
+        .collect();
+    diagnostics.extend(detect_collision(&collision_shapes, slide_number));
+
+    let reading_order_shapes: Vec<ReadingOrderShape> = rects
+        .iter()
+        .filter_map(|rect| {
+            facts
+                .get(&rect.id)
+                .filter(|f| f.text_bearing)
+                .map(|f| ReadingOrderShape {
+                    rect: *rect,
+                    rtl: f.rtl,
+                })
+        })
+        .collect();
+    diagnostics.extend(detect_reading_order(&reading_order_shapes, slide_number));
 }
 
 /// SPEC-06's own "Rust sketch" `verify()`: open `pptx_bytes`, resolve
@@ -306,6 +579,7 @@ pub fn verify_package(package: &Package, xml_limits: &XmlLimits) -> Report {
         };
         let rects = resolve_shape_rects(&lifted.tree);
         diagnostics.extend(detect_off_slide(&rects, slide_cx, slide_cy, slide_number));
+        run_geometry_detectors(&lifted.tree, &rects, slide_number, &mut diagnostics);
     }
 
     let mut report = Report::new(
