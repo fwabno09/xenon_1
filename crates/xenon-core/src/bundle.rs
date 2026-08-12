@@ -17,6 +17,8 @@
 //! log.ndjson         # this operation's own structured log (one real
 //!                    # OBS-REQ-3 line, captured via a scoped subscriber
 //!                    # independent of the ambient XENON_LOG setting)
+//! stage_trace.json   # OBS-REQ-6 render trace: the timed stage timeline
+//!                    # of this exact captured render (render op only)
 //! repro.sh           # exact CLI invocation to replay ($INPUT/$OUT
 //!                    # templated -- OBS-REQ-2: no real filesystem paths
 //!                    # ever land in a bundle)
@@ -54,10 +56,38 @@
 //! [`reproduce_verify_debug_bundle`] actually applies, so one CLI command
 //! keeps working across both bundle shapes.
 //!
-//! **`stage_trace.json` remains out of scope** this round too -- this
-//! workspace still has no OBS-REQ-6 render-trace capture to produce it, so
-//! it stays permanently absent from every bundle this crate can build so
-//! far, not merely unimplemented for this run.
+//! **Round 4 of this spec's implementation lands `stage_trace.json`** --
+//! the member every earlier round of this doc comment honestly disclosed
+//! as permanently absent ("this workspace still has no OBS-REQ-6
+//! render-trace capture to produce it"). [`crate::trace`] is that capture:
+//! [`crate::render::render_slide_by_index_traced`] records one timed entry
+//! per real pipeline phase (`api.validate`, `open.container`, `open.rels`,
+//! `api.resolve`, `layout.resolve`, `scene.build`, `layout.shape`,
+//! `layout.geom`, `raster.tile`), every stage name taken verbatim from
+//! SPEC-19's own Stage tree table, and [`build_render_debug_bundle`]
+//! serializes the result into this member. Read [`crate::trace`]'s own
+//! module doc comment for what the trace deliberately does *not* measure
+//! (no `raster.encode` split, no per-slide fan-out, no `--debug-trace` CLI
+//! flag).
+//!
+//! **Determinism.** The trace is the first bundle member whose *content*
+//! carries wall-clock durations in a structured place tooling might be
+//! tempted to compare, so, per SPEC-19's own render-trace rule ("timing
+//! fields are excluded from any hash and marked `nondeterministic:true` in
+//! the schema"): each entry's duration lives in its own `"timing"`
+//! sub-object carrying that literal marker, and the document's
+//! `structure_sha256` covers stage names/order/counters *only*. Nothing in
+//! this module byte-compares bundle ZIPs in the first place --
+//! [`reproduce_render_debug_bundle`] compares [`BundleOutcome`] (a SHA-256
+//! of the *rendered output bytes*), which the trace cannot influence
+//! because [`crate::trace::StageTrace`] only observes. `log.ndjson` has
+//! carried a wall-clock `ts` and a `dur_us` since round 1 under exactly
+//! this arrangement; `stage_trace.json` inherits it rather than inventing
+//! a second posture.
+//!
+//! `build_verify_debug_bundle` gains no `stage_trace.json`: a verify op
+//! runs no render, so the member is legitimately absent there, the same
+//! honest-absence posture `report.json` and `input/` already have.
 //!
 //! **What this slice deliberately does NOT land** (scope, stated honestly
 //! rather than silently implied complete -- same posture `crate::obs`'s
@@ -100,9 +130,8 @@
 //!   normally -- `xenon-cli`'s own `run_repro` prints the mismatch as part
 //!   of the refusal message, satisfying "printing the caveat" without a
 //!   separate structured caveat field.
-//! - Anything about hosted-service bundles (OBS-REQ-9), metrics
-//!   (OBS-REQ-5), or the render trace itself (OBS-REQ-6) -- out of scope,
-//!   same as round 1.
+//! - Anything about hosted-service bundles (OBS-REQ-9) or metrics
+//!   (OBS-REQ-5) -- out of scope, same as round 1.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -116,7 +145,8 @@ use xenon_verify::report::Report;
 
 use crate::error::XnError;
 use crate::obs::{write_json_string, JsonLineSubscriber, Level, TraceId};
-use crate::render::{render_slide_by_index, CliRenderError};
+use crate::render::{render_slide_by_index, render_slide_by_index_traced, CliRenderError};
+use crate::trace::StageTrace;
 use crate::verify::verify_document;
 
 /// The v1.9 EXPANSION's own "Failure bundle" section names `bundle-0.1` as
@@ -126,6 +156,9 @@ pub const BUNDLE_FORMAT_VERSION: &str = "bundle-0.1";
 const MANIFEST_MEMBER: &str = "manifest.json";
 const LOG_MEMBER: &str = "log.ndjson";
 const REPORT_MEMBER: &str = "report.json";
+/// SPEC-19's "Failure bundle (normative layout)" listing names this member
+/// `stage_trace.json   # render trace if enabled`; see [`crate::trace`].
+const STAGE_TRACE_MEMBER: &str = "stage_trace.json";
 const REPRO_MEMBER: &str = "repro.sh";
 const INPUT_MEMBER: &str = "input/deck.pptx";
 
@@ -651,13 +684,20 @@ pub fn build_render_debug_bundle(
     // logging after it returns (even using the same `trace`/timing values)
     // would emit into whatever was installed before (typically nothing),
     // never into `log_buf`, silently producing an empty `log.ndjson`.
+    // SPEC-19 OBS-REQ-6: a debug bundle is by construction the "enabled"
+    // case of the normative layout's own `stage_trace.json # render trace
+    // if enabled`, so the captured render runs with tracing on. Every
+    // other caller of the render path keeps a `StageTrace::disabled()`,
+    // which reads no clock at all.
+    let mut stage_trace = StageTrace::enabled();
     let started = Instant::now();
     let outcome = crate::obs::with_scoped_subscriber(subscriber, || {
-        let result = render_slide_by_index(
+        let result = render_slide_by_index_traced(
             deck_bytes,
             options.slide,
             options.scale.as_deref(),
             options.format.as_deref(),
+            &mut stage_trace,
         );
         let dur_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let outcome = BundleOutcome::from_render_result(&result);
@@ -686,7 +726,10 @@ pub fn build_render_debug_bundle(
         &outcome,
     );
     let repro_sh = render_repro_sh(engine_version, options);
+    let stage_trace_json = stage_trace.to_json_string(trace.as_str(), "render", engine_version);
 
+    // Member order follows SPEC-19's own layout listing (manifest, log,
+    // report [render has none], stage_trace, repro, input).
     let mut members = vec![
         compress_member(
             MANIFEST_MEMBER.as_bytes().to_vec(),
@@ -695,6 +738,10 @@ pub fn build_render_debug_bundle(
         compress_member(
             LOG_MEMBER.as_bytes().to_vec(),
             &log_buf.lock().unwrap_or_else(|e| e.into_inner()),
+        ),
+        compress_member(
+            STAGE_TRACE_MEMBER.as_bytes().to_vec(),
+            stage_trace_json.as_bytes(),
         ),
         compress_member(REPRO_MEMBER.as_bytes().to_vec(), repro_sh.as_bytes()),
     ];
@@ -1512,7 +1559,12 @@ mod tests {
             .expect("bundle assembles");
         assert_eq!(
             inventory_names(&zip),
-            vec!["manifest.json", "log.ndjson", "repro.sh"],
+            vec![
+                "manifest.json",
+                "log.ndjson",
+                "stage_trace.json",
+                "repro.sh"
+            ],
             "member order/structure must be exact, and input/ must be \
              genuinely absent (not merely empty) when include_input is false"
         );
@@ -1525,7 +1577,13 @@ mod tests {
             .expect("bundle assembles");
         assert_eq!(
             inventory_names(&zip),
-            vec!["manifest.json", "log.ndjson", "repro.sh", "input/deck.pptx"]
+            vec![
+                "manifest.json",
+                "log.ndjson",
+                "stage_trace.json",
+                "repro.sh",
+                "input/deck.pptx"
+            ]
         );
         assert_eq!(
             read_member(&zip, "input/deck.pptx"),
@@ -1550,6 +1608,177 @@ mod tests {
         // XENON_LOG-installed subscriber -- proven here by the simple fact
         // that no such subscriber is installed anywhere in this test
         // process at all, yet a line was still captured.
+    }
+
+    // ---- stage_trace.json (SPEC-19 OBS-REQ-6, round 4) ----
+
+    /// The stage names a successful single-slide PNG render must produce,
+    /// in order. Every one is in `crate::obs::STAGE_VOCABULARY` (SPEC-19's
+    /// own Stage tree table) -- asserted below, not assumed.
+    const EXPECTED_RENDER_STAGES: &[&str] = &[
+        "api.validate",
+        "open.container",
+        "open.rels",
+        "api.resolve",
+        "layout.resolve",
+        "scene.build",
+        "layout.shape",
+        "layout.geom",
+        "raster.tile",
+    ];
+
+    fn stage_trace_of(zip: &[u8]) -> String {
+        String::from_utf8(read_member(zip, "stage_trace.json")).expect("utf8 stage trace")
+    }
+
+    #[test]
+    fn stage_trace_json_records_the_real_pipeline_stages_of_a_real_render() {
+        let deck = read_corpus("ascii-text.pptx");
+        let zip = build_render_debug_bundle(&deck, &RenderBundleOptions::default(), "0.1.0", false)
+            .expect("bundle assembles");
+        let text = stage_trace_of(&zip);
+
+        // The stages, in order, exactly -- a real render of a real corpus
+        // deck through the real pipeline, not a synthesized trace.
+        let stages: Vec<&str> = text
+            .match_indices("{\"stage\":\"")
+            .map(|(i, m)| {
+                let rest = &text[i + m.len()..];
+                let end = rest.find('"').unwrap_or(0);
+                &rest[..end]
+            })
+            .collect();
+        assert_eq!(stages, EXPECTED_RENDER_STAGES, "{text}");
+
+        // The trace id in the trace is the bundle's own trace id (OBS-REQ-4:
+        // "the join key for support without content"), not a second random
+        // one -- so a support engineer can join stage_trace.json to
+        // log.ndjson and manifest.json.
+        let manifest_text = String::from_utf8(read_member(&zip, "manifest.json")).unwrap();
+        let manifest = parse_manifest_json(&manifest_text).expect("parses");
+        assert!(
+            text.contains(&format!("\"trace\":\"{}\"", manifest.trace)),
+            "trace id must match the manifest's: {text}"
+        );
+
+        // Real counters from the real render, not placeholders.
+        assert!(text.contains("\"bytes\":"), "{text}");
+        assert!(text.contains("\"parts\":"), "{text}");
+        assert!(text.contains("\"shapes\":"), "{text}");
+        assert!(text.contains("\"glyphs\":"), "{text}");
+
+        // Every timing is marked nondeterministic, once per stage entry
+        // (SPEC-19: "marked nondeterministic:true in the schema so no
+        // tooling ever gates on them").
+        assert_eq!(
+            text.matches("\"nondeterministic\":true").count(),
+            EXPECTED_RENDER_STAGES.len(),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn stage_trace_uses_only_spec19_stage_names_and_allowlisted_field_keys() {
+        // Runs the real traced render and checks the *collected* trace
+        // (not the serialized text) against `crate::obs`'s two closed
+        // vocabularies -- OBS-REQ-2's field-key allowlist and SPEC-19's
+        // Stage tree. A stage or counter key added later without being
+        // added to the reviewed lists fails here.
+        let deck = read_corpus("ascii-text.pptx");
+        let mut trace = StageTrace::enabled();
+        let out = crate::render::render_slide_by_index_traced(&deck, None, None, None, &mut trace);
+        assert!(
+            out.is_ok(),
+            "the corpus deck must render for this to mean anything"
+        );
+        assert!(!trace.entries().is_empty());
+        for entry in trace.entries() {
+            assert!(
+                crate::obs::is_known_stage(entry.stage),
+                "stage {:?} is not in SPEC-19's Stage tree",
+                entry.stage
+            );
+            for (key, _) in &entry.counters {
+                assert!(
+                    crate::obs::is_allowed_field_key(key),
+                    "counter key {key:?} is not in FIELD_KEY_ALLOWLIST"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stage_trace_structure_sha256_is_stable_across_two_renders_of_the_same_deck() {
+        // SPEC-19: "The trace is deterministic in structure (same stages,
+        // same order) but not in timing values." Two real renders of the
+        // same deck must agree on the structural digest; their `dur_us`
+        // values are free to differ and are excluded from it.
+        let deck = read_corpus("ascii-text.pptx");
+        let mut a = StageTrace::enabled();
+        let mut b = StageTrace::enabled();
+        crate::render::render_slide_by_index_traced(&deck, None, None, None, &mut a)
+            .expect("renders");
+        crate::render::render_slide_by_index_traced(&deck, None, None, None, &mut b)
+            .expect("renders");
+        assert_eq!(a.stage_names(), b.stage_names());
+        assert_eq!(
+            a.structure_sha256("render", "0.1.0"),
+            b.structure_sha256("render", "0.1.0"),
+            "structure must be stable across runs"
+        );
+    }
+
+    #[test]
+    fn stage_trace_of_a_failed_render_records_the_stages_that_did_run() {
+        // A failure bundle is the case bundles exist for (DET-REQ-4): the
+        // trace must still be present and must stop exactly where the
+        // pipeline stopped, rather than being empty or fabricated.
+        let deck = read_corpus("ascii-text.pptx"); // 1 slide
+        let zip = build_render_debug_bundle(
+            &deck,
+            &RenderBundleOptions {
+                slide: Some(99),
+                scale: None,
+                format: None,
+            },
+            "0.1.0",
+            false,
+        )
+        .expect("bundle assembles even though the captured render failed");
+        let text = stage_trace_of(&zip);
+        assert!(text.contains("\"stage\":\"api.validate\""), "{text}");
+        assert!(text.contains("\"stage\":\"open.container\""), "{text}");
+        assert!(text.contains("\"stage\":\"open.rels\""), "{text}");
+        assert!(text.contains("\"stage\":\"api.resolve\""), "{text}");
+        assert!(
+            !text.contains("\"stage\":\"raster.tile\""),
+            "the pipeline never reached rasterizing: {text}"
+        );
+    }
+
+    #[test]
+    fn adding_the_stage_trace_member_leaves_the_reproduced_outcome_untouched() {
+        // The determinism guard this whole member has to clear: the trace
+        // carries wall-clock durations, so it must not be able to make
+        // reproduction (which compares BundleOutcome -- a SHA-256 of the
+        // *rendered bytes*) flaky. Build twice, reproduce both.
+        let deck = read_corpus("ascii-text.pptx");
+        let options = RenderBundleOptions::default();
+        let zip_a = build_render_debug_bundle(&deck, &options, "0.1.0", true).expect("bundle a");
+        let zip_b = build_render_debug_bundle(&deck, &options, "0.1.0", true).expect("bundle b");
+        for zip in [&zip_a, &zip_b] {
+            let (_, outcome) =
+                reproduce_render_debug_bundle(zip, None, "0.1.0", false).expect("reproduces");
+            assert_eq!(outcome, ReproOutcome::Identical);
+        }
+        // ... and the two bundles' *traces* really do differ only in the
+        // fields marked nondeterministic: same structural digest.
+        let (a, b) = (stage_trace_of(&zip_a), stage_trace_of(&zip_b));
+        let digest_of = |t: &str| {
+            let i = t.find("\"structure_sha256\":\"").expect("digest present") + 20;
+            t[i..i + 64].to_string()
+        };
+        assert_eq!(digest_of(&a), digest_of(&b));
     }
 
     #[test]

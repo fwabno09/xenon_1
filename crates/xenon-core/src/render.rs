@@ -54,6 +54,7 @@ use crate::theme::{
     resolve_slide_stroke_widths, resolve_slide_strokes_with_chain, show_master_sp, ClrMap,
     ColorScheme, FontScheme, ResolvedOuterShadow,
 };
+use crate::trace::StageTrace;
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
 /// across a resolved gradient's full `pos` range before handing them to
@@ -1237,7 +1238,28 @@ pub fn render_slide_png_with_theme(
     part_name: &str,
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
-    let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
+    render_slide_png_with_theme_traced(pptx_bytes, part_name, scale_fx, &mut StageTrace::disabled())
+}
+
+/// [`render_slide_png_with_theme`]'s body, with a SPEC-19 OBS-REQ-6 stage
+/// trace threaded through it ([`crate::trace`]). The public, untraced name
+/// above delegates here with a [`StageTrace::disabled`] trace, so there is
+/// exactly one implementation of this pipeline rather than a traced copy
+/// that could drift from it — the same "extend in place, never fork a
+/// sibling" rule [`render_slide_png_with_theme`]'s own doc comment states,
+/// applied to instrumentation.
+///
+/// A disabled trace takes no clock readings and allocates nothing (see
+/// [`StageTrace::time`]), so every existing caller of the public name is
+/// unchanged in behavior *and* in cost.
+pub(crate) fn render_slide_png_with_theme_traced(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    scale_fx: i64,
+    trace: &mut StageTrace,
+) -> Result<Vec<u8>, RenderSlideError> {
+    let inputs = resolve_slide_render_inputs(pptx_bytes, part_name, trace)?;
+    let bytes = trace.time("raster.tile", || {
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
         &inputs.scene,
         &inputs.fills,
@@ -1257,7 +1279,10 @@ pub fn render_slide_png_with_theme(
         &inputs.line_ends,
         &inputs.shadows,
     )
-    .map_err(|e| RenderSlideError::Raster(e.to_string()))
+    })
+    .map_err(|e| RenderSlideError::Raster(e.to_string()))?;
+    trace.counter("bytes", bytes.len() as u64);
+    Ok(bytes)
 }
 
 /// The direct JPEG sibling of [`render_slide_png_with_theme`] — same
@@ -1288,7 +1313,27 @@ pub fn render_slide_jpeg_with_theme(
     part_name: &str,
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
-    let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
+    render_slide_jpeg_with_theme_traced(
+        pptx_bytes,
+        part_name,
+        scale_fx,
+        &mut StageTrace::disabled(),
+    )
+}
+
+/// [`render_slide_jpeg_with_theme`]'s body with a SPEC-19 OBS-REQ-6 stage
+/// trace threaded through — the exact counterpart of
+/// [`render_slide_png_with_theme_traced`], same delegation shape, same
+/// stage names (the two formats differ only in the final encode call, so
+/// their traces differ only in `raster.tile`'s own `bytes` counter).
+pub(crate) fn render_slide_jpeg_with_theme_traced(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    scale_fx: i64,
+    trace: &mut StageTrace,
+) -> Result<Vec<u8>, RenderSlideError> {
+    let inputs = resolve_slide_render_inputs(pptx_bytes, part_name, trace)?;
+    let bytes = trace.time("raster.tile", || {
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
         &inputs.scene,
         &inputs.fills,
@@ -1308,7 +1353,10 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.line_ends,
         &inputs.shadows,
     )
-    .map_err(|e| RenderSlideError::Raster(e.to_string()))
+    })
+    .map_err(|e| RenderSlideError::Raster(e.to_string()))?;
+    trace.counter("bytes", bytes.len() as u64);
+    Ok(bytes)
 }
 
 /// Every step [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
@@ -1363,10 +1411,39 @@ struct SlideRenderInputs {
     line_ends: Vec<(ObjectId, LineEndArrows)>,
 }
 
+/// **SPEC-19 OBS-REQ-6 stage boundaries, added this run.** `trace` records
+/// this function's four natural phases, using stage names already in
+/// SPEC-19's own closed Stage tree table (`crate::obs::STAGE_VOCABULARY`);
+/// a [`StageTrace::disabled`] trace (what every untraced caller passes)
+/// makes each `trace.time(...)` a plain call of the closure with no clock
+/// reading and no allocation, so the phases below are *only* a grouping
+/// annotation for an untraced render:
+///
+/// - `layout.resolve` — [`resolve_slide_scene_with_theme`], i.e. LR-A1's
+///   whole inheritance chain plus resolved geometry for the slide.
+/// - `scene.build` — the unpaintable-`GraphicFrame` filter plus the
+///   `ResolvedColor` -> [`Rgba8`] conversions, which together produce the
+///   drawable list and its paint parameters.
+/// - `layout.shape` — [`build_glyph_runs`] (LR-A9 itemization + shaping;
+///   this workspace does those inside one call, so the trace cannot split
+///   `layout.itemize` out of it and does not pretend to).
+/// - `layout.geom` — [`table_cell_paint_additions`] and the three
+///   `Vec::extend`s that flatten its synthetic per-cell shapes/strokes/
+///   glyph runs into the scene. SPEC-19's table glosses `layout.geom` as
+///   "preset evaluation + flatten"; per-cell rectangle evaluation followed
+///   by flattening into the drawable list is the closest existing entry,
+///   and naming it here is a documented interpretive choice (the same
+///   posture `crate::obs`'s own doc comment took for `api.dispatch`), not
+///   a registry-disciplined reading.
 fn resolve_slide_render_inputs(
     pptx_bytes: &[u8],
     part_name: &str,
+    trace: &mut StageTrace,
 ) -> Result<SlideRenderInputs, RenderSlideError> {
+    let resolved = trace.time("layout.resolve", || {
+        resolve_slide_scene_with_theme(pptx_bytes, part_name)
+    })?;
+    trace.counter("shapes", resolved.scene.shapes.len() as u64);
     let SlideSceneWithFills {
         mut scene,
         fills,
@@ -1390,7 +1467,7 @@ fn resolve_slide_render_inputs(
         shadows,
         tables,
         line_ends,
-    } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
+    } = resolved;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
     // theme`), but must never reach the raster backend's own per-shape
@@ -1418,36 +1495,40 @@ fn resolve_slide_render_inputs(
     // off `gf.id` for paint purposes), so keeping it in `scene` is a
     // structural no-op for the raster backend's own per-shape paint loop
     // (no `fills`/`strokes`/`glyph_runs` entry ever matches it either).
-    if !unpaintable.is_empty() {
-        scene.shapes.retain(|s| {
-            !unpaintable.contains(&s.id)
-                || ole_objects.contains(&s.id)
-                || tables.iter().any(|(id, _)| *id == s.id)
-        });
-    }
-    let fills: Vec<(ObjectId, Rgba8)> = fills
-        .into_iter()
-        .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
-        .collect();
-    let mut strokes: Vec<(ObjectId, Rgba8)> = strokes
-        .into_iter()
-        .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
-        .collect();
-    let shadows: Vec<(ObjectId, ShadowPaint)> = shadows
-        .into_iter()
-        .map(|(id, sh)| {
-            (
-                id,
-                ShadowPaint {
-                    color: resolved_color_to_rgba8(sh.color),
-                    dx_emu: sh.dx_emu,
-                    dy_emu: sh.dy_emu,
-                    blur_emu: sh.blur_emu,
-                },
-            )
-        })
-        .collect();
-    let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
+    let (fills, mut strokes, shadows) = trace.time("scene.build", || {
+        if !unpaintable.is_empty() {
+            scene.shapes.retain(|s| {
+                !unpaintable.contains(&s.id)
+                    || ole_objects.contains(&s.id)
+                    || tables.iter().any(|(id, _)| *id == s.id)
+            });
+        }
+        let fills: Vec<(ObjectId, Rgba8)> = fills
+            .into_iter()
+            .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
+            .collect();
+        let strokes: Vec<(ObjectId, Rgba8)> = strokes
+            .into_iter()
+            .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
+            .collect();
+        let shadows: Vec<(ObjectId, ShadowPaint)> = shadows
+            .into_iter()
+            .map(|(id, sh)| {
+                (
+                    id,
+                    ShadowPaint {
+                        color: resolved_color_to_rgba8(sh.color),
+                        dx_emu: sh.dx_emu,
+                        dy_emu: sh.dy_emu,
+                        blur_emu: sh.blur_emu,
+                    },
+                )
+            })
+            .collect();
+        (fills, strokes, shadows)
+    });
+    trace.counter("shapes", scene.shapes.len() as u64);
+    let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> = trace.time("layout.shape", || {
         build_glyph_runs(
             text_runs,
             &run_styles,
@@ -1456,17 +1537,23 @@ fn resolve_slide_render_inputs(
             &paragraph_spacing,
             &paragraph_bullets,
             &scene,
-        );
+        )
+    });
+    trace.counter("glyphs", glyph_runs.len() as u64);
     // Table cells: brand-new synthetic shapes/strokes/glyph runs, appended
     // (never replacing anything already resolved above) -- see
     // `table_cell_paint_additions`'s own doc comment for the exact v1
     // scope (grid + plain hairline border + plain black top-left text,
     // no banding/merge/per-cell fill/vertical alignment).
-    let (cell_shapes, cell_strokes, cell_glyph_runs) =
-        table_cell_paint_additions(&tables, &scene);
-    scene.shapes.extend(cell_shapes);
-    strokes.extend(cell_strokes);
-    glyph_runs.extend(cell_glyph_runs);
+    trace.time("layout.geom", || {
+        let (cell_shapes, cell_strokes, cell_glyph_runs) =
+            table_cell_paint_additions(&tables, &scene);
+        scene.shapes.extend(cell_shapes);
+        strokes.extend(cell_strokes);
+        glyph_runs.extend(cell_glyph_runs);
+    });
+    trace.counter("count", tables.len() as u64);
+    trace.counter("shapes", scene.shapes.len() as u64);
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -5489,12 +5576,28 @@ fn render_slide_bytes(
     part_name: &str,
     scale_fx: i64,
     format: RenderFormat,
+    trace: &mut StageTrace,
 ) -> Result<Vec<u8>, RenderSlideError> {
     match format {
-        RenderFormat::Png => render_slide_png_with_theme(pptx_bytes, part_name, scale_fx),
-        RenderFormat::Jpeg => render_slide_jpeg_with_theme(pptx_bytes, part_name, scale_fx),
+        RenderFormat::Png => {
+            render_slide_png_with_theme_traced(pptx_bytes, part_name, scale_fx, trace)
+        }
+        RenderFormat::Jpeg => {
+            render_slide_jpeg_with_theme_traced(pptx_bytes, part_name, scale_fx, trace)
+        }
+        // **PDF is deliberately not decomposed** (SPEC-19 OBS-REQ-6): the
+        // PDF path re-enters the *untraced* `render_slide_png_with_theme`
+        // from inside `crate::pdf`, so its trace is one coarse
+        // `raster.tile` entry covering the whole raster+PDF-assembly call
+        // rather than the four-stage breakdown the PNG/JPEG paths get.
+        // Threading a trace through `crate::pdf` too is a later additive
+        // change; recording a fabricated breakdown here would not be.
         RenderFormat::Pdf => {
-            crate::pdf::render_slide_pdf_with_theme(pptx_bytes, part_name, scale_fx)
+            let bytes = trace.time("raster.tile", || {
+                crate::pdf::render_slide_pdf_with_theme(pptx_bytes, part_name, scale_fx)
+            })?;
+            trace.counter("bytes", bytes.len() as u64);
+            Ok(bytes)
         }
     }
 }
@@ -5533,38 +5636,93 @@ pub fn render_slide_by_index(
     scale: Option<&str>,
     format: Option<&str>,
 ) -> Result<Vec<u8>, CliRenderError> {
-    let scale_fx = match scale {
-        Some(s) => xenon_layout::math::parse_scale_fx(s)
-            .ok_or_else(|| CliRenderError::InvalidScale(s.to_string()))?,
-        None => xenon_layout::math::SCALE_FX_ONE,
-    };
-    let format = parse_render_format(format)?;
+    render_slide_by_index_traced(
+        pptx_bytes,
+        slide_index_1based,
+        scale,
+        format,
+        &mut StageTrace::disabled(),
+    )
+}
+
+/// [`render_slide_by_index`]'s body with a SPEC-19 OBS-REQ-6 stage trace
+/// threaded through it — the entry point `crate::bundle::
+/// build_render_debug_bundle` calls so a debug bundle can carry the
+/// `stage_trace.json` member SPEC-19's own "Failure bundle (normative
+/// layout)" section lists (and which `crate::bundle`'s module doc comment
+/// has, until this run, honestly disclosed as missing).
+///
+/// The four package-level stages recorded here, all named from SPEC-19's
+/// own closed Stage tree table (`crate::obs::STAGE_VOCABULARY`):
+///
+/// - `api.validate` — the `--scale`/`--format` argument grammar (the
+///   table's own "argument grammar" gloss).
+/// - `open.container` — [`Package::open`]: EOCD scan, CD walk, member
+///   checks. Counters: `bytes` (deck size), `parts` (member count).
+/// - `open.rels` — [`ordered_slide_part_names`], which walks the
+///   officeDocument relationship, `p:sldIdLst`, and the presentation
+///   part's own rels ("the two navigation structures"). Counter: `count`
+///   (slides found).
+/// - `api.resolve` — turning `--slide N` into a part name (the table's own
+///   "id resolution" gloss). Counter: `slide`.
+///
+/// then the per-slide stages [`render_slide_bytes`] and
+/// [`resolve_slide_render_inputs`] record. An early failure (bad scale,
+/// unopenable package, out-of-range slide) simply produces a shorter
+/// trace — the stages that did run are still recorded and still written to
+/// the bundle, which is the case a failure bundle exists for.
+pub fn render_slide_by_index_traced(
+    pptx_bytes: &[u8],
+    slide_index_1based: Option<u32>,
+    scale: Option<&str>,
+    format: Option<&str>,
+    trace: &mut StageTrace,
+) -> Result<Vec<u8>, CliRenderError> {
+    let (scale_fx, format) = trace.time("api.validate", || {
+        let scale_fx = match scale {
+            Some(s) => xenon_layout::math::parse_scale_fx(s)
+                .ok_or_else(|| CliRenderError::InvalidScale(s.to_string()))?,
+            None => xenon_layout::math::SCALE_FX_ONE,
+        };
+        Ok::<_, CliRenderError>((scale_fx, parse_render_format(format)?))
+    })?;
 
     let xml_limits = XmlLimits::default();
-    let package = Package::open(pptx_bytes, &OpcLimits::default(), &xml_limits)
-        .map_err(CliRenderError::Package)?;
+    let package = trace.time("open.container", || {
+        Package::open(pptx_bytes, &OpcLimits::default(), &xml_limits)
+            .map_err(CliRenderError::Package)
+    })?;
+    trace.counter("bytes", pptx_bytes.len() as u64);
+    trace.counter("parts", package.parts().len() as u64);
 
-    let names = ordered_slide_part_names(&package, &xml_limits);
+    let names = trace.time("open.rels", || {
+        ordered_slide_part_names(&package, &xml_limits)
+    });
+    trace.counter("count", names.len() as u64);
     if names.is_empty() {
         return Err(CliRenderError::NoSlideParts);
     }
 
     let requested = slide_index_1based.unwrap_or(1);
-    if requested == 0 {
-        return Err(CliRenderError::SlideIndexOutOfRange {
-            requested,
-            available: names.len(),
-        });
-    }
-    let part_name =
+    trace.set_current_slide(requested);
+    let part_name = trace.time("api.resolve", || {
+        if requested == 0 {
+            return Err(CliRenderError::SlideIndexOutOfRange {
+                requested,
+                available: names.len(),
+            });
+        }
         names
             .get((requested - 1) as usize)
             .ok_or(CliRenderError::SlideIndexOutOfRange {
                 requested,
                 available: names.len(),
-            })?;
+            })
+    })?;
+    trace.counter("slide", u64::from(requested));
 
-    render_slide_bytes(pptx_bytes, part_name, scale_fx, format).map_err(CliRenderError::Render)
+    render_slide_bytes(pptx_bytes, part_name, scale_fx, format, trace)
+        .map_err(CliRenderError::Render)
 }
 
 /// [`crate::presentation::slide_order`]'s true `p:sldIdLst`-resolved
@@ -5652,7 +5810,18 @@ pub fn render_all_slides(
     let mut outcomes = Vec::with_capacity(names.len());
     for (i, part_name) in names.iter().enumerate() {
         let index_1based = u32::try_from(i + 1).unwrap_or(u32::MAX);
-        let result = render_slide_bytes(pptx_bytes, part_name, scale_fx, format);
+        // `--all` batch mode is untraced: SPEC-19's render trace is
+        // per-operation, and this slice's only enabled caller is the
+        // single-slide debug-bundle path (see
+        // `render_slide_by_index_traced`). A disabled trace records
+        // nothing and reads no clock.
+        let result = render_slide_bytes(
+            pptx_bytes,
+            part_name,
+            scale_fx,
+            format,
+            &mut StageTrace::disabled(),
+        );
         let failed = result.is_err();
         outcomes.push(SlideRenderOutcome {
             index_1based,
