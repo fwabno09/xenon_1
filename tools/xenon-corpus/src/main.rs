@@ -10,6 +10,16 @@
 //! problem found (not just the first) on failure -- this is the
 //! CI-enforcement CO-REQ-8 calls for ("a fixture without a valid manifest
 //! is not in the corpus (CI-enforced)").
+//!
+//! The enforcement is real and has an address: the `corpus-manifest-check`
+//! job in `.github/workflows/ci.yml` runs
+//! `cargo run --manifest-path tools/xenon-corpus/Cargo.toml --locked \
+//! --bin xenon-corpus-check -- corpus` on every push and pull request, so
+//! this binary's exit code is what blocks a bad fixture from merging.
+//! Before that job existed the "(CI-enforced)" claim above was simply
+//! false -- this crate is outside the root Cargo workspace, so the only
+//! CI job that ran tests (`cargo test --workspace`) never compiled it
+//! (Gaps.md §10).
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
