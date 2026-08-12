@@ -1110,6 +1110,39 @@ fn paint_scene(
                     }
                 }
             }
+            PathKind::Snip1Rect { .. } | PathKind::Snip2SameRect { .. } => {
+                // App K B.9's confirmed bug (`Test_Examples/pptx/
+                // lo_oox_curvedConnectors.pptx` slide1's "Rectangle: Top
+                // Corners Snipped 1", `snip2SameRect`): real per-shape
+                // straight-line corner-cut vertices (`PathKind::
+                // snip_points`'s own doc comment has the full fetched-
+                // formula derivation), not the `PathKind::Rect` bounding-
+                // box fallback this preset previously fell through to.
+                // `local_ext` (not `quad`'s own AABB) for the identical
+                // reason the arrow/curve arms above already state. Unlike
+                // `curvedConnector*`, both these presets' own real
+                // `<a:pathLst>` fills the region normally -- routed
+                // through the exact same `fill_quad_polygon`/
+                // `stroke_quad_polygon` primitives the arrow arm above
+                // uses, `points` here just coming from a variable-length
+                // `Vec` (5 vertices for `Snip1Rect`, 8 for
+                // `Snip2SameRect`) instead of a fixed 7-element array —
+                // both already share the identical centered `[-1,1]^2`
+                // local frame every polygon-painting arm in this match
+                // expects.
+                let (w, h) = src.local_ext;
+                let points = kind.snip_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
         }
         // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
         // — within one shape, not across shapes). A shape may have
