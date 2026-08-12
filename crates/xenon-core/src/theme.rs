@@ -3547,6 +3547,21 @@ fn collect_fills_with_chain(
                     if has_own_direct_fill {
                         return None;
                     }
+                    // Placeholders never consult objectDefaults -- their
+                    // formatting comes from the layout/master prototype
+                    // chain alone; ECMA's objectDefaults is the default
+                    // for newly-inserted drawing objects. Real-PowerPoint
+                    // verified: lo_sd_tdf106638.pptx slide1's ctrTitle/
+                    // subTitle placeholders (exhausted chains, theme
+                    // spDef solidFill accent1=BBE0E3) export unfilled
+                    // from PowerPoint itself; applying the tier here
+                    // painted two ~BBE0E3 blocks covering most of the
+                    // slide (see resolve_slide_fills_with_chain_
+                    // placeholders_never_fall_to_object_defaults' own
+                    // doc comment for the full account).
+                    if s.ph.is_some() {
+                        return None;
+                    }
                     // Graceful degrade: no theme means no objectDefaults
                     // tier either (there is nothing to consult), not a
                     // lost shape -- the earlier tiers above already had
@@ -7853,8 +7868,21 @@ mod tests {
     }
 
     #[test]
-    fn resolve_slide_fills_with_chain_falls_to_object_defaults_once_the_whole_placeholder_chain_is_exhausted(
-    ) {
+    /// **Flipped from its original assertion on real-PowerPoint
+    /// evidence**: this test originally pinned "objectDefaults must still
+    /// apply once the placeholder chain itself resolves nothing" — but a
+    /// real PowerPoint render proves the opposite for placeholders.
+    /// `Test_Examples/pptx/lo_sd_tdf106638.pptx` slide1's `ctrTitle` and
+    /// `subTitle` placeholders have exhausted slide→layout→master fill
+    /// chains while the deck's theme authors `a:objectDefaults/a:spDef/
+    /// a:spPr/a:solidFill schemeClr accent1` (`BBE0E3`, a pale cyan) —
+    /// PowerPoint's own 960x720 PNG export paints **both placeholders
+    /// completely unfilled** (the pre-fix render painted two huge BBE0E3
+    /// blocks, ~420k px of a 65.61% whole-slide diff). ECMA-376's
+    /// `objectDefaults` is the default formatting for newly-inserted
+    /// drawing objects; a placeholder's formatting comes from its
+    /// layout/master prototype chain alone.
+    fn resolve_slide_fills_with_chain_placeholders_never_fall_to_object_defaults() {
         let (scheme, map) = scheme_and_map();
         let theme = object_defaults_style_ref_theme_tree();
 
@@ -7882,10 +7910,52 @@ mod tests {
             &map,
             &scheme,
         );
+        assert!(
+            fills.is_empty(),
+            "a placeholder whose whole chain resolves nothing stays unfilled -- \
+             objectDefaults never applies to placeholders (PowerPoint-verified, \
+             lo_sd_tdf106638.pptx): {fills:?}"
+        );
+    }
+
+    /// The counterpart keeping [`resolve_object_defaults_fill`]'s tier
+    /// alive for its real ECMA purpose: a plain, **non-placeholder**
+    /// shape with no fill anywhere still falls to the theme's
+    /// `a:objectDefaults` default — only placeholders are excluded
+    /// (see the flipped sibling test above for the PowerPoint evidence).
+    #[test]
+    fn resolve_slide_fills_with_chain_a_plain_shape_still_falls_to_object_defaults() {
+        let (scheme, map) = scheme_and_map();
+        let theme = object_defaults_style_ref_theme_tree();
+
+        // A genuinely placeholder-less shape: `shape_node_with_ph` always
+        // builds a `Some(PhRef)` (even from `None` parts), which is
+        // exactly what this test must NOT have -- build the literal
+        // directly with `ph: None`.
+        let plain = ShapeNode::Shape(Shape {
+            id: ObjectId::from_key("slide#plain"),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::new(),
+                at: cr(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::new(),
+            at: cr(),
+        });
+        let slide = tree_of_shapes(vec![plain]);
+
+        let fills =
+            resolve_slide_fills_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
         assert_eq!(
             fills.len(),
             1,
-            "objectDefaults must still apply once the placeholder chain itself resolves nothing: {fills:?}"
+            "a non-placeholder shape with nothing anywhere still gets objectDefaults: {fills:?}"
         );
         let expected = apply_color_transforms(
             (0x44, 0x72, 0xC4),
