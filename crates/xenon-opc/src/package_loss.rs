@@ -337,7 +337,9 @@ mod tests {
         let output = build_zip(&[("ppt/slides/slide1.xml", b"<sld><t>bye</t></sld>")]);
         let inv = read_inventory(&input, &limits()).expect("read_inventory");
         let mut changeset = ChangeSet::new();
-        changeset.record_touch("/ppt/slides/slide1.xml", Some("sld/t".into()));
+        changeset
+            .record_touch("/ppt/slides/slide1.xml", Some("sld/t".into()))
+            .unwrap();
         let report = detect_package_losses(&input, &inv, &output, &changeset, &limits())
             .expect("detect_package_losses");
         assert_eq!(report.unexplained, vec![]);
@@ -365,7 +367,9 @@ mod tests {
         );
 
         let mut changeset = ChangeSet::new();
-        changeset.record_part_added("/ppt/media/image1.png");
+        changeset
+            .record_part_added("/ppt/media/image1.png")
+            .unwrap();
         let report_covered = detect_package_losses(&input, &inv, &output, &changeset, &limits())
             .expect("detect_package_losses");
         assert_eq!(report_covered.unexplained, vec![]);
@@ -392,7 +396,9 @@ mod tests {
         );
 
         let mut changeset = ChangeSet::new();
-        changeset.record_part_removed("/ppt/media/image1.png");
+        changeset
+            .record_part_removed("/ppt/media/image1.png")
+            .unwrap();
         let report_covered = detect_package_losses(&input, &inv, &output, &changeset, &limits())
             .expect("detect_package_losses");
         assert_eq!(report_covered.unexplained, vec![]);
@@ -428,7 +434,9 @@ mod tests {
         );
 
         let mut changeset = ChangeSet::new();
-        changeset.record_part_renamed("/ppt/media/image1.png", "/ppt/media/image9.png");
+        changeset
+            .record_part_renamed("/ppt/media/image1.png", "/ppt/media/image9.png")
+            .unwrap();
         let covered = detect_package_losses(&input, &inv, &output, &changeset, &limits())
             .expect("detect_package_losses");
         // A rename record covers all three derived findings: `records_rename`

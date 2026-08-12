@@ -165,7 +165,9 @@ fn real_fixture_edited_slide_is_unexplained_without_touch_and_explained_with_it(
 
     // Coverage declared via a touch: must become explained.
     let mut changeset = ChangeSet::new();
-    changeset.record_touch("/ppt/slides/slide1.xml", Some("sld/comment[append]".into()));
+    changeset
+        .record_touch("/ppt/slides/slide1.xml", Some("sld/comment[append]".into()))
+        .unwrap();
     let report_covered = detect_package_losses(&original, &inventory, &output, &changeset, &limits)
         .expect("detect_package_losses");
     assert!(report_covered.unexplained.is_empty());
@@ -209,7 +211,9 @@ fn real_fixture_silently_dropped_part_is_caught() {
     );
 
     let mut changeset = ChangeSet::new();
-    changeset.record_part_removed("/ppt/slides/slide3.xml");
+    changeset
+        .record_part_removed("/ppt/slides/slide3.xml")
+        .unwrap();
     let report_covered = detect_package_losses(&original, &inventory, &output, &changeset, &limits)
         .expect("detect_package_losses");
     assert!(report_covered.unexplained.is_empty());
