@@ -44,12 +44,16 @@
 //! [`crate::edit::set_shape_fill_and_reserialize`],
 //! [`crate::edit::set_shape_line_and_reserialize`],
 //! [`crate::edit::set_shape_shadow_and_reserialize`],
-//! [`crate::edit::set_paragraph_alignment_and_reserialize`]) is
+//! [`crate::edit::set_paragraph_alignment_and_reserialize`],
+//! [`crate::edit::set_paragraph_bullet_and_reserialize`],
+//! [`crate::edit::delete_run_and_reserialize`],
+//! [`crate::edit::delete_paragraph_and_reserialize`],
+//! [`crate::edit::delete_shape_and_reserialize`]) is
 //! **part-granularity clean/dirty** (CLAUDE.md's own iron rule): exactly
-//! ONE part is ever touched per call (each of the eight ends in the same
+//! ONE part is ever touched per call (each of the twelve ends in the same
 //! `reassemble_with_edited_part` tail — grepped, not assumed); every other
 //! part is raw-copied, byte-identical, unconditionally. `crate::edit`
-//! ships write primitives BEYOND those eight, and two of them are
+//! ships write primitives BEYOND those twelve, and two of them are
 //! architecturally outside this narrowing rather than merely un-contracted:
 //! `set_run_hyperlink_and_reserialize` writes the target part AND its own
 //! `_rels` part in one call (that function's own doc comment; it reaches
@@ -58,7 +62,37 @@
 //! multi-part `touched_part` and a real content-type/relationship-graph
 //! differ (see the IO-A4-step-5 paragraph below) — deliberately not built
 //! here, and stated rather than silently implied by an unqualified "every
-//! write primitive". This module reads IO-A4's generic
+//! write primitive".
+//!
+//! **The remaining single-part primitives this module still does not
+//! contract** (`add_shape_and_reserialize`, `add_title_and_reserialize`,
+//! `insert_paragraph_and_reserialize`, `insert_run_and_reserialize`,
+//! `duplicate_shape_and_reserialize`, `reorder_shape_z_order_and_reserialize`,
+//! `group_shapes_and_reserialize`, `ungroup_shapes_and_reserialize`) share a
+//! DIFFERENT real obstacle from the two above, worth naming rather than
+//! leaving as an unexplained gap in this list: [`align_children`]'s own
+//! sibling-matching signature ([`ChildSig`]) keys purely on TAG NAME, not
+//! content, so once more than one same-tag sibling is in play, matching a
+//! caller-arbitrary SPLICE POSITION (an insert/duplicate/reorder at an
+//! index that is not the tail of its own same-tag run) makes the LCS
+//! backtrack pair the WRONG elements — the genuinely-unchanged sibling that
+//! got shifted one slot is diffed against its new same-tag neighbor instead
+//! of matched to itself, producing a cascade of spurious attribute/text
+//! deltas rather than one clean insertion. Only a TRAILING splice (the new/
+//! moved element becomes the same-tag run's own new LAST member, so nothing
+//! after it shifts) is immune to this — [`EditOpKind::RunDeleted`]/
+//! [`EditOpKind::ParagraphDeleted`]/[`EditOpKind::ShapeDeleted`]'s own doc
+//! comments below lean on exactly that same trailing-position soundness
+//! argument for DELETION, the one structural-edit shape this module
+//! currently does contract despite the shared underlying limitation.
+//! Extending that same argument to INSERTION would need each contract to
+//! also pin down the fresh element's own exact `#k` breadcrumb index
+//! (`target_path`'s resolution scheme has no side channel for "how many
+//! same-tag siblings existed before this call", unlike a caller-supplied
+//! `paragraph_index`/`run_index` naming an EXISTING element) — real,
+//! buildable future work, not attempted by this round.
+//!
+//! This module reads IO-A4's generic
 //! "join part sets, byte-compare common parts" steps (2-3) through that
 //! lens rather than building a second, independent "are the other parts
 //! untouched" mechanism next to the one
@@ -334,6 +368,37 @@ impl std::error::Error for LossDetectError {}
 /// choice) and [`crate::edit::ShapeShadowEdit`] (every field required, whole
 /// slot replaced wholesale — that type's own doc comment) get one each.
 ///
+/// **A fifth op joins the same "rejects unrecognized pre-existing content"
+/// scheme**: [`crate::edit::set_paragraph_bullet_and_reserialize`]
+/// ([`EditOpKind::ParagraphBulletSet`]) rejects an unparseable pre-existing
+/// `a:pPr` exactly the way [`crate::edit::set_paragraph_alignment_and_reserialize`]
+/// does (`EditError::ParagraphBulletHasUnparseableProperties`, a distinct
+/// variant from that op's own `ParagraphHasUnparseableProperties` — two
+/// different guards, not a typo), and its own bullet-choice write surface
+/// (`a:buNone`/`a:buChar`/`a:buAutoNum`, [`crate::emit::BulletWrite`]) is
+/// exactly as closed as [`EditOpKind::ShapeFillSet`]'s two-tag fill choice —
+/// `a:buBlip` (ECMA's fourth `EG_TextBullet` member) is never written by
+/// this primitive and is not [`crate::tree::BulletKind`]-typed on the READ
+/// side either, so this contract, like [`EditOpKind::ShapeFillSet`]'s own
+/// doc comment states for its narrower-than-ECMA fill vocabulary, only ever
+/// needs to recognize the three tags the primitive can actually produce.
+///
+/// **Three more ops cover this crate's first DELETE primitives**
+/// ([`EditOpKind::RunDeleted`]/[`EditOpKind::ParagraphDeleted`]/
+/// [`EditOpKind::ShapeDeleted`], for
+/// [`crate::edit::delete_run_and_reserialize`]/
+/// [`crate::edit::delete_paragraph_and_reserialize`]/
+/// [`crate::edit::delete_shape_and_reserialize`]) — a structurally
+/// DIFFERENT shape of contract from every op above: a deletion's own delta
+/// is a single [`DeltaKind::ElementRemoved`] row at the target's own PARENT
+/// path ([`removed_kind`] never recurses into what it removes, unlike
+/// [`emit_inserted_subtree`]), so there is no per-attribute/per-child
+/// vocabulary to enumerate at all. The real constraint these three carry
+/// instead is POSITIONAL, not vocabulary-shaped — see each variant's own
+/// doc comment, and the module doc comment's "remaining single-part
+/// primitives this module still does not contract" paragraph for the
+/// shared [`align_children`] limitation this soundness argument turns on.
+///
 /// [`contract_covers`] matches this enum EXHAUSTIVELY (no wildcard arm):
 /// adding a variant here without adding its own delta contract there is a
 /// compile error, the mechanical form of App K B.20's own "adding a
@@ -495,6 +560,119 @@ pub enum EditOpKind {
     /// `AttributeAdded{algn}` row is covered by the same `@algn` clause,
     /// with nothing else riding along).
     ParagraphAlignSet,
+    /// [`crate::edit::set_paragraph_bullet_and_reserialize`] -- the
+    /// paragraph-level, CHILD-ELEMENT-choice-group counterpart of
+    /// [`EditOpKind::ParagraphAlignSet`]'s own attribute-choice contract, one
+    /// tree level down: `a:pPr`'s own `EG_TextBullet` slot rather than
+    /// `a:pPr@algn` itself.
+    ///
+    /// Contract, tracking `crate::emit::emit_para_props_with_bullet`'s own
+    /// three real output shapes (mirroring [`EditOpKind::ShapeFillSet`]'s own
+    /// "(a)/(b)/(c)" structure one tree level over): (a) the target
+    /// paragraph had no `a:pPr` at all, so a whole fresh `<a:pPr>` wrapping
+    /// exactly one bullet-choice child (`a:buNone`/`a:buChar`/`a:buAutoNum`)
+    /// is inserted directly under `a:p`
+    /// (`crate::emit::synthesize_fresh_p_pr_xml`); (b) `a:pPr` already
+    /// existed with NO bullet-choice child of its own yet, so one of the
+    /// same three tags is freshly inserted under it; (c) `a:pPr` already
+    /// carried a bullet-choice child, so either its own `@char`/`@type`
+    /// value changes in place (same tag, [`crate::emit::BulletWrite::Char`]/
+    /// [`crate::emit::BulletWrite::AutoNum`] replacing a same-kind prior
+    /// value) or the OLD tag is removed and a DIFFERENT one of the three
+    /// inserted in its place (a kind change, e.g. `a:buChar` -> `a:buNone`).
+    ///
+    /// Only `a:buNone`/`a:buChar`/`a:buAutoNum` are recognized as the
+    /// REMOVED tag in case (c) ([`is_bullet_choice_tag`]): ECMA's fourth
+    /// `EG_TextBullet` member, `a:buBlip`, is never written by this
+    /// primitive AND is not itself [`crate::tree::BulletKind`]-typed on the
+    /// read side (`crate::tree::ParaProps::bullet`'s own doc comment lists
+    /// only the three this contract names), so a pre-existing `a:buBlip`
+    /// can never legitimately be the tag this op's own delta removes — the
+    /// same "narrower than the full ECMA choice group, and that narrowness
+    /// is what makes the contract exhaustive" reasoning
+    /// [`EditOpKind::ShapeFillSet`]'s own doc comment already gives for
+    /// `a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill`.
+    ParagraphBulletSet,
+    /// [`crate::edit::delete_run_and_reserialize`] -- this crate's first
+    /// DELETE-shaped op in this enum; see [`EditOpKind`]'s own doc comment
+    /// ("Three more ops cover this crate's first DELETE primitives") for how
+    /// its contract shape differs structurally from every REPLACE/INSERT op
+    /// above it.
+    ///
+    /// Contract: a single [`DeltaKind::ElementRemoved`] row, tag
+    /// `a:r`/`a:br`/`a:fld` ([`is_run_like_tag`], the same three tags
+    /// [`resolve_target_path`]'s own `EditTarget::Run` walk already treats
+    /// as "run-like", [`find_run_in_shape`]'s own doc comment), anchored
+    /// directly at [`EditTarget::Paragraph`]'s own resolved `a:p` path (the
+    /// removed run's own PARENT, [`removed_kind`]'s own single-row,
+    /// non-recursive shape).
+    ///
+    /// **Positional soundness boundary, stated plainly (not silently
+    /// assumed general)**: this contract is sound ONLY when the deleted run
+    /// was the LAST run-like child of its own exact tag among the target
+    /// paragraph's children — i.e. `run_index` named the highest
+    /// [`child_paths`]-numbered `a:r#k`/`a:br#k`/`a:fld#k` sibling of its
+    /// own tag. [`align_children`]'s own tag-only [`ChildSig`] signature (see
+    /// the module doc comment's "remaining single-part primitives" paragraph)
+    /// means a deletion from the MIDDLE of a same-tag run instead pairs the
+    /// deleted run's own former slot with its shifted successor, diffing two
+    /// genuinely different runs' content against each other rather than
+    /// reporting one clean removal — real, correct `delete_run_and_reserialize`
+    /// behavior that this contract does not yet recognize. This is a
+    /// coverage gap (extra rows land in `unexplained` that a smarter,
+    /// content-aware diff would not produce), never a silent-loss risk: no
+    /// call this contract mis-explains ever explains something that did NOT
+    /// happen, only under-explains a real, harmless mid-list shift.
+    RunDeleted,
+    /// [`crate::edit::delete_paragraph_and_reserialize`] -- the paragraph-
+    /// level counterpart of [`EditOpKind::RunDeleted`], one tree level up.
+    ///
+    /// Contract: a single [`DeltaKind::ElementRemoved`] row, tag `a:p`,
+    /// anchored at `{target_path}/p:txBody#0` -- [`EditTarget::Shape`]'s own
+    /// resolved path names the shape, so the removed paragraph's own PARENT
+    /// (`p:txBody`, one level further in, the same
+    /// [`find_paragraph_in_shape`] reaches for [`EditTarget::Paragraph`]
+    /// resolution) is a fixed one-segment extension of it -- `p:txBody` is
+    /// itself always the shape's own sole occurrence of that tag (one
+    /// `p:txBody` per `p:sp`/`p:cxnSp`, [`contract_covers`]'s own
+    /// "ONLY occurrence of its own tag" invariant comment), so `#0` is
+    /// always correct regardless of which shape.
+    ///
+    /// **Same positional soundness boundary as [`EditOpKind::RunDeleted`]**,
+    /// one tree level up: sound only when `paragraph_index` named the LAST
+    /// `a:p` among the shape's own paragraphs. See that variant's own doc
+    /// comment for the full [`align_children`]/[`ChildSig`] reasoning,
+    /// identical here.
+    ParagraphDeleted,
+    /// [`crate::edit::delete_shape_and_reserialize`] -- the shape-level
+    /// counterpart of [`EditOpKind::RunDeleted`]/[`EditOpKind::ParagraphDeleted`],
+    /// one tree level up again, and this enum's only op anchored at a
+    /// target whose own resolved path names the REMOVED element itself
+    /// rather than its parent.
+    ///
+    /// Contract: a single [`DeltaKind::ElementRemoved`] row, tag
+    /// `p:sp`/`p:cxnSp`/`p:pic`/`p:grpSp`/`p:graphicFrame`
+    /// ([`is_shape_node_tag`] -- every [`crate::tree::ShapeNode`] variant
+    /// `delete_shape_and_reserialize`'s own "Scope, precisely" section
+    /// documents as a valid target, [`crate::tree::ShapeNode`]'s own
+    /// variant list), anchored at [`parent_path`]`(target_path)` --
+    /// [`EditTarget::Shape`] resolves to the shape's OWN path (correct: the
+    /// shape still exists in the BEFORE tree this resolution walks,
+    /// [`resolve_target_path`]'s own doc comment), so this op's own contract
+    /// is the one place in this module that steps UP one path segment from
+    /// `target_path` rather than reading directly at it or one segment
+    /// DOWN, to reach the removed shape's own PARENT (`p:spTree` for a
+    /// top-level shape, or the containing `p:grpSp` at whatever depth
+    /// [`find_shape_in`]'s own recursive walk found it -- `delete_shape_and_reserialize`'s
+    /// own "any nesting depth" reach, its own doc comment).
+    ///
+    /// **Same positional soundness boundary as [`EditOpKind::RunDeleted`]/
+    /// [`EditOpKind::ParagraphDeleted`]**: sound only when the deleted shape
+    /// was the LAST child of its own exact tag among its own immediate
+    /// parent's children (top-level or within one `p:grpSp`). See
+    /// [`EditOpKind::RunDeleted`]'s own doc comment for the full
+    /// [`align_children`]/[`ChildSig`] reasoning, identical here.
+    ShapeDeleted,
 }
 
 /// Where in `touched_part`'s own shape tree an edit's own delta contracts
@@ -970,19 +1148,27 @@ fn display_part_name(m: &MemberEntry) -> String {
 /// changed" apart from "some UNRELATED element happens to have the same
 /// tag/attribute shape", the property the adversarial test in
 /// `crates/xenon-model/tests/loss.rs` exists to prove.
-// Every element this function's own formulas name below is the ONLY
-// occurrence of its own tag among its immediate parent's children under
-// this engine's current op surface (one a:rPr per a:r, one fill-choice
+// Every element this function's own REPLACE/INSERT-op formulas name below is
+// the ONLY occurrence of its own tag among its immediate parent's children
+// under this engine's current op surface (one a:rPr per a:r, one fill-choice
 // child per a:rPr, one color-choice child per a:solidFill, one a:t per
 // a:r, one p:spPr per p:sp, one a:xfrm per p:spPr, one a:off/a:ext per
-// a:xfrm) — so each always carries [`child_paths`]'s own `#0`
+// a:xfrm, one p:txBody per p:sp/p:cxnSp, one bullet-choice child per
+// a:pPr) — so each always carries [`child_paths`]'s own `#0`
 // same-tag-sibling suffix, which these formulas must reproduce exactly to
 // compare equal against a real delta's own path (`child_paths` is the ONE
 // path-naming scheme this module uses; see the module doc comment's "Path
 // anchoring" section — a formula here that omitted `#0` would silently
 // never match anything, which is exactly the bug a red-then-green pass
 // against this module's own test suite caught before this comment was
-// written).
+// written). The three DELETE ops' own formulas (`RunDeleted`/
+// `ParagraphDeleted`/`ShapeDeleted`) are a deliberate exception to the
+// same-tag-sibling-uniqueness framing above: they match a REMOVED tag by
+// NAME-membership in a closed set ([`is_run_like_tag`]/[`is_shape_node_tag`]),
+// not a `#0`-suffixed exact path, because [`removed_kind`] never encodes
+// which SPECIFIC same-tag sibling was removed in the delta itself — see
+// each of those three variants' own doc comment for the positional
+// soundness boundary this implies.
 fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     let r_pr = format!("{target_path}/a:rPr#0");
     let solid_fill = format!("{r_pr}/a:solidFill#0");
@@ -1010,6 +1196,15 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     let shdw_alpha = format!("{shdw_srgb}/a:alpha#0");
     // Paragraph-level: anchored at EditTarget::Paragraph's own a:p path.
     let p_pr = format!("{target_path}/a:pPr#0");
+    // a:pPr's own bullet-choice-group slot (EG_TextBullet) --
+    // EditOpKind::ParagraphBulletSet's own three reachable tags.
+    let bu_char = format!("{p_pr}/a:buChar#0");
+    let bu_auto_num = format!("{p_pr}/a:buAutoNum#0");
+    // ParagraphDeleted: anchored at EditTarget::Shape's own p:sp/p:cxnSp
+    // path; the removed a:p's own PARENT is that shape's p:txBody, one
+    // fixed segment further in (EditOpKind::ParagraphDeleted's own doc
+    // comment explains why `#0` is always correct here).
+    let tx_body = format!("{target_path}/p:txBody#0");
 
     let attr_touch = |name: &str| {
         matches!(
@@ -1030,6 +1225,19 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     // a pre-existing value can ever be the REMOVED side of a replace -- see
     // is_replaceable_fill_choice_tag's own doc comment.
     let removed_replaceable_fill = || matches!(&delta.kind, DeltaKind::ElementRemoved { tag } if is_replaceable_fill_choice_tag(tag));
+    // ParagraphBulletSet's own case (c) (a kind-change replace, e.g.
+    // a:buChar -> a:buNone) -- see is_bullet_choice_tag's own doc comment
+    // for why a:buBlip can never legitimately appear here.
+    let removed_bullet_choice =
+        || matches!(&delta.kind, DeltaKind::ElementRemoved { tag } if is_bullet_choice_tag(tag));
+    // RunDeleted's own single-row contract -- see is_run_like_tag's own doc
+    // comment for the three tags this recognizes.
+    let removed_run_like =
+        || matches!(&delta.kind, DeltaKind::ElementRemoved { tag } if is_run_like_tag(tag));
+    // ShapeDeleted's own single-row contract -- see is_shape_node_tag's own
+    // doc comment for the five tags this recognizes.
+    let removed_shape_node =
+        || matches!(&delta.kind, DeltaKind::ElementRemoved { tag } if is_shape_node_tag(tag));
     // Shared across BOTH a:ln ops, exactly as `fresh_xfrm` is shared across
     // the five transform ops: one call inserting a brand-new a:ln bundles
     // whichever of `rgb_hex`/`width_emu` it touched into that one element
@@ -1104,7 +1312,68 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
             (delta.path == target_path && inserted_tag("a:pPr"))
                 || (delta.path == p_pr && attr_touch("algn"))
         }
+        EditOpKind::ParagraphBulletSet => {
+            (delta.path == target_path && inserted_tag("a:pPr"))
+                || (delta.path == p_pr
+                    && (inserted_tag("a:buNone")
+                        || inserted_tag("a:buChar")
+                        || inserted_tag("a:buAutoNum")
+                        || removed_bullet_choice()))
+                || (delta.path == bu_char && attr_touch("char"))
+                || (delta.path == bu_auto_num && attr_touch("type"))
+        }
+        EditOpKind::RunDeleted => delta.path == target_path && removed_run_like(),
+        EditOpKind::ParagraphDeleted => delta.path == tx_body && removed_tag("a:p"),
+        EditOpKind::ShapeDeleted => delta.path == parent_path(target_path) && removed_shape_node(),
     }
+}
+
+/// The three `EG_TextBullet` tags [`crate::edit::set_paragraph_bullet_and_reserialize`]
+/// can ever write ([`crate::emit::BulletWrite`]'s own three variants) --
+/// deliberately narrower than ECMA's own four-member choice group, which
+/// also admits `a:buBlip`. See [`EditOpKind::ParagraphBulletSet`]'s own doc
+/// comment for why a pre-existing `a:buBlip` can never legitimately be the
+/// tag this op's own delta removes.
+fn is_bullet_choice_tag(tag: &str) -> bool {
+    matches!(tag, "a:buNone" | "a:buChar" | "a:buAutoNum")
+}
+
+/// The three run-like tags a paragraph's own runs can carry
+/// ([`find_run_in_shape`]'s own doc comment; ECMA `CT_TextParagraph`'s own
+/// `(EG_TextRun)*` sequence, `EG_TextRun` = `a:r | a:br | a:fld`) -- used
+/// solely by [`EditOpKind::RunDeleted`]'s own contract to recognize which
+/// removed tag [`crate::edit::delete_run_and_reserialize`] can produce.
+fn is_run_like_tag(tag: &str) -> bool {
+    matches!(tag, "a:r" | "a:br" | "a:fld")
+}
+
+/// Every [`crate::tree::ShapeNode`] variant's own tag
+/// (`p:sp`/`p:cxnSp`/`p:pic`/`p:grpSp`/`p:graphicFrame`) --
+/// [`crate::edit::delete_shape_and_reserialize`]'s own "Scope, precisely"
+/// section states every one of these is a valid deletion target, unlike
+/// every MUTATE-in-place op in this module (`p:sp`/`p:cxnSp` only). Used
+/// solely by [`EditOpKind::ShapeDeleted`]'s own contract.
+fn is_shape_node_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p:sp" | "p:cxnSp" | "p:pic" | "p:grpSp" | "p:graphicFrame"
+    )
+}
+
+/// The substring of `path` before its own LAST `/`-separated segment --
+/// [`EditOpKind::ShapeDeleted`]'s own one-segment "step up from
+/// `target_path` to its PARENT" need, since [`EditTarget::Shape`] resolves
+/// to the shape's own path, but a deletion's own delta is anchored at that
+/// shape's PARENT ([`removed_kind`]'s own convention, matching every other
+/// [`DeltaKind::ElementRemoved`]/[`DeltaKind::ElementInserted`] row in this
+/// module). Every path this module ever builds is `/`-joined
+/// ([`child_paths`]'s own scheme), so a bare `path` with no `/` at all (only
+/// possible for [`root_path`] itself, never a resolved shape path -- a shape
+/// is always at least one `p:sld#0/.../p:sp#k` deep) falls back to `""`
+/// rather than panicking (REL-REQ-5), a case this function's own one real
+/// caller never reaches in practice.
+fn parent_path(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
 /// ECMA `CT_ColorChoice` group members (`a:solidFill`'s only legal
