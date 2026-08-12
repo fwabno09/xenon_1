@@ -2800,41 +2800,53 @@ mod tests {
         assert_eq!(engine.document_bytes(), original.as_slice());
     }
 
-    /// The target resolver is a real search over the document, not a
-    /// re-derivation from a part name the caller handed over — the JSON
-    /// never names a part at all.
+    /// The target resolver is a real search over the whole document, not a
+    /// re-derivation from a part name the caller handed over — the
+    /// transaction JSON never names a part at all.
     ///
-    /// `corpus/00_smoke/anim-timing.pptx` is the fixture that can prove it:
-    /// its slide 1 and slide 2 each author a shape with the SAME
-    /// `p:cNvPr@id="2"` (read out of `tools/fixture-src/00_smoke/
-    /// anim-timing/ppt/slides/slide{1,2}.xml`). The two `ObjectId`s differ
-    /// only because the part name is inside the derivation key, so landing
-    /// on slide 2 — asserted by the part named in the ChangeSet touch —
-    /// cannot be an accident of always picking the first slide.
+    /// `corpus/00_smoke/anim-timing.pptx` is the fixture that can prove
+    /// both halves at once, and its two peculiarities are why it was
+    /// chosen (both read out of `tools/fixture-src/00_smoke/anim-timing/`
+    /// before this test was written):
+    ///
+    /// 1. Slide 1 and slide 2 each author a shape with the **same**
+    ///    `p:cNvPr@id="2"`. Their `ObjectId`s differ only because the part
+    ///    name is inside the derivation key, so landing on the right part
+    ///    cannot be luck.
+    /// 2. Its `p:sldIdLst` is **reversed** — `sldId 256 -> rId3 ->
+    ///    slides/slide2.xml` comes first — so presentation-order index 0 is
+    ///    slide *2*. Whichever of the two targets this loop is on, one of
+    ///    them is never the first entry, which is what makes the loop over
+    ///    the part list load-bearing rather than decorative. (An earlier
+    ///    version of this test checked only slide 2 and survived
+    ///    sabotaging the resolver down to `take(1)` — precisely because of
+    ///    this reversal.)
     #[test]
-    fn a_target_on_a_later_slide_resolves_to_that_slides_own_part() {
-        let mut engine = open_real_fixture("anim-timing.pptx");
-        let slide2 = "/ppt/slides/slide2.xml";
-        let shape = ObjectId::derive_shape(slide2, 2);
+    fn a_target_resolves_to_its_own_slide_part_wherever_that_slide_sits() {
         assert_ne!(
-            shape,
             ObjectId::derive_shape(SLIDE1_PART, 2),
+            ObjectId::derive_shape("/ppt/slides/slide2.xml", 2),
             "precondition: the two same-cNvPr-id shapes have different ids"
         );
+        for part in [SLIDE1_PART, "/ppt/slides/slide2.xml"] {
+            let mut engine = open_real_fixture("anim-timing.pptx");
+            let shape = ObjectId::derive_shape(part, 2);
 
-        engine
-            .apply_transaction(&format!(
-                r#"{{"ops":[{{"set_shape_transform":{{"target":"{}","off_emu":{{"x":11,"y":22}}}}}}]}}"#,
-                shape.to_hex()
-            ))
-            .expect("slide 2's own shape must resolve");
+            engine
+                .apply_transaction(&format!(
+                    r#"{{"ops":[{{"set_shape_transform":{{"target":"{}","off_emu":{{"x":11,"y":22}}}}}}]}}"#,
+                    shape.to_hex()
+                ))
+                .unwrap_or_else(|e| panic!("{part}'s own shape must resolve: {e}"));
 
-        assert_eq!(
-            touch_rows(engine.last_changeset()),
-            vec![(
-                slide2,
-                Some(format!("shape({})/spPr/xfrm/off", shape.to_hex()).as_str())
-            )]
-        );
+            assert_eq!(
+                touch_rows(engine.last_changeset()),
+                vec![(
+                    part,
+                    Some(format!("shape({})/spPr/xfrm/off", shape.to_hex()).as_str())
+                )],
+                "the edit must land on {part}"
+            );
+        }
     }
 }

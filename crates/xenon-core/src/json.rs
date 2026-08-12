@@ -325,6 +325,10 @@ pub(crate) fn object_fields(json: &str) -> Result<Vec<(String, String)>, String>
         .collect())
 }
 
+/// One container's items as [`scan_container_items`] returns them: the
+/// key (`Some` only for `'{'` containers) and the item's raw value source.
+type ContainerItems = Vec<(Option<String>, String)>;
+
 /// The shared item walk behind [`array_elements`] and [`object_fields`]:
 /// one pass over a `{...}`/`[...]` container starting at `chars[i] == open`,
 /// returning each item's `(key, raw value source)` and the index just past
@@ -340,9 +344,9 @@ fn scan_container_items(
     i: usize,
     open: char,
     close: char,
-) -> Result<(Vec<(Option<String>, String)>, usize), String> {
+) -> Result<(ContainerItems, usize), String> {
     debug_assert_eq!(chars.get(i), Some(&open));
-    let mut items: Vec<(Option<String>, String)> = Vec::new();
+    let mut items: ContainerItems = Vec::new();
     let mut j = skip_ws(chars, i + 1);
     if chars.get(j) == Some(&close) {
         return Ok((items, j + 1));

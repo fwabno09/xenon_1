@@ -263,7 +263,7 @@ pub(crate) fn invalid_arg(reason: &str) -> XnError {
 /// A later slice that collects all verdicts fills the same array shape
 /// without a schema change.
 pub(crate) fn rejected(op_index: usize, op: &str, target: Option<&str>, reason: &str) -> XnError {
-    let target_field = target.map_or_else(|| String::from("null"), |t| json_string(t));
+    let target_field = target.map_or_else(|| String::from("null"), json_string);
     let details = format!(
         "{{\"errors\":[{{\"op_index\":{op_index},\"op\":{},\"target\":{target_field},\"reason\":{}}}]}}",
         json_string(op),
@@ -842,9 +842,12 @@ mod tests {
                 r#"{{"ops":[{{"reset_all":{{}}}},{{"set_shape_transform":{{"target":"{HEX}","flip_h":true}}}}]}}"#
             ),
         ];
-        for bad in &cases {
+        // Identified by index, not by echoing the payload: case 0 is a
+        // 100k-char string and printing it on failure buries the actual
+        // assertion under 100 kB of `x`.
+        for (index, bad) in cases.iter().enumerate() {
             let err = parse_transaction(bad).unwrap_err();
-            assert_eq!(err.code(), 8, "{bad:?} must be E_MUTATION_REJECTED");
+            assert_eq!(err.code(), 8, "case {index} must be E_MUTATION_REJECTED");
             assert_eq!(err.name(), "E_MUTATION_REJECTED");
             assert!(err.record().contains("\"errors\":[{\"op_index\":"));
         }
