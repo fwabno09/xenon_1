@@ -109,6 +109,12 @@
 #![forbid(unsafe_code)]
 
 pub mod bundle;
+/// SPEC-07 API-REQ-24's cancellation epoch primitive (`CancelHandle`/
+/// `CancelToken`). See the module's own doc comment for why it is a
+/// counter rather than a flag, and for exactly which entry points poll it
+/// today (only [`render::render_all_slides_cancellable`] — no
+/// single-slide [`engine::Engine`] method does yet).
+pub mod cancel;
 /// SPEC-03 IO-A4's container-level zero-silent-loss detector, wired into
 /// its first real (non-test) call site: see the module's own doc comment
 /// for the full account of what round 2 left standalone and what this
