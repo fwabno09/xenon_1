@@ -20,7 +20,7 @@ use xenon_model::tree::{AlignKind, BulletKind, PctOrPts, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
     BgTileInfo, GlyphRunPaint, GradientStop, ImageCrop, LineEndArrows, LinearGradient, Rgba8,
-    ShadowPaint, StrokeStyle,
+    ShadowPaint, SoftEdgePaint, StrokeStyle,
 };
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
@@ -50,9 +50,9 @@ use crate::text::{
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
     resolve_slide_fills_with_chain, resolve_slide_gradient_fills_with_chain,
-    resolve_slide_shadows, resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles,
-    resolve_slide_stroke_widths, resolve_slide_strokes_with_chain, show_master_sp, ClrMap,
-    ColorScheme, FontScheme, ResolvedOuterShadow,
+    resolve_slide_shadows, resolve_slide_soft_edges, resolve_slide_stroke_arrow_ends,
+    resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
+    show_master_sp, ClrMap, ColorScheme, FontScheme, ResolvedOuterShadow, ResolvedSoftEdge,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -636,6 +636,17 @@ pub struct SlideSceneWithFills {
     /// disclosed v1 scope (outerShdw only, no placeholder-chain
     /// inheritance, Picture/GraphicFrame excluded).
     pub shadows: Vec<(ObjectId, ResolvedOuterShadow)>,
+    /// `(shape id, resolved soft edge)` for every shape that resolves one
+    /// ([`crate::theme::resolve_slide_soft_edges`]: a direct
+    /// `p:spPr/a:effectLst/a:softEdge`, or the theme's `a:effectStyleLst`
+    /// entry the shape's `p:style/a:effectRef` points at — [`Self::shadows`]'s
+    /// own effect-category sibling, identical dual-path resolution, no
+    /// color tier). Shapes without a resolvable soft edge are simply
+    /// absent — never a fabricated default, the same posture as
+    /// [`Self::shadows`]. See that resolver's own doc comments for the
+    /// disclosed v1 scope (softEdge only, no placeholder-chain
+    /// inheritance, Picture/GraphicFrame excluded).
+    pub soft_edges: Vec<(ObjectId, ResolvedSoftEdge)>,
     /// Every real, parseable `a:tbl` table on this slide
     /// ([`crate::shape_kind::slide_tables`], `(graphic-frame id,
     /// RawTable)` pairs) — [`resolve_slide_render_inputs`] is what
@@ -781,6 +792,11 @@ pub fn resolve_slide_scene_with_theme(
     // missing theme still lets a direct p:spPr/a:effectLst shadow
     // resolve, only the style-matrix tier needs the theme tree.
     let mut shadows = resolve_slide_shadows(&lifted.tree, theme_raw, &clr_map, &scheme);
+
+    // `shadows`' own effect-category sibling (a:effectRef / a:softEdge) --
+    // identical graceful theme_raw degrade, no clr_map/scheme needed at
+    // all (a:softEdge has no color tier to resolve).
+    let mut soft_edges = resolve_slide_soft_edges(&lifted.tree, theme_raw);
 
     // Same "direct properties only, no style-matrix indirection" posture
     // as `styles`/`shadows` above -- `a:headEnd`/`a:tailEnd` have no
@@ -943,6 +959,7 @@ pub fn resolve_slide_scene_with_theme(
                 paragraph_spacing.extend(bg.paragraph_spacing);
                 paragraph_bullets.extend(bg.paragraph_bullets);
                 shadows.extend(bg.shadows);
+                soft_edges.extend(bg.soft_edges);
                 tables.extend(bg.tables);
                 line_ends.extend(bg.line_ends);
             }
@@ -970,6 +987,7 @@ pub fn resolve_slide_scene_with_theme(
         background_image,
         background_tile,
         shadows,
+        soft_edges,
         tables,
         line_ends,
     })
@@ -1076,6 +1094,7 @@ struct MasterBackgroundShapes {
     paragraph_spacing: Vec<ResolvedParagraphSpacing>,
     paragraph_bullets: Vec<ResolvedParagraphBullet>,
     shadows: Vec<(ObjectId, ResolvedOuterShadow)>,
+    soft_edges: Vec<(ObjectId, ResolvedSoftEdge)>,
     tables: Vec<(ObjectId, RawTable)>,
     line_ends: Vec<(ObjectId, LineEndArrows)>,
 }
@@ -1147,6 +1166,7 @@ fn resolve_master_background_shapes(
         .unwrap_or_default();
     let styles = resolve_slide_stroke_styles(&bg_tree);
     let shadows = resolve_slide_shadows(&bg_tree, theme_raw, clr_map, scheme);
+    let soft_edges = resolve_slide_soft_edges(&bg_tree, theme_raw);
     let line_ends = resolve_slide_stroke_arrow_ends(&bg_tree);
     let tables = slide_tables(&bg_tree);
     let gradients = resolve_gradients_for(&bg_tree, None, None, theme_raw, clr_map, scheme);
@@ -1186,6 +1206,7 @@ fn resolve_master_background_shapes(
         paragraph_spacing,
         paragraph_bullets,
         shadows,
+        soft_edges,
         tables,
         line_ends,
     })
@@ -1256,6 +1277,7 @@ pub fn render_slide_png_with_theme(
         inputs.background_tile.as_ref(),
         &inputs.line_ends,
         &inputs.shadows,
+        &inputs.soft_edges,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -1307,6 +1329,7 @@ pub fn render_slide_jpeg_with_theme(
         inputs.background_tile.as_ref(),
         &inputs.line_ends,
         &inputs.shadows,
+        &inputs.soft_edges,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -1357,6 +1380,12 @@ struct SlideRenderInputs {
     /// EMU offset/blur fields copied verbatim — they stay EMU so the
     /// caller's own `scale_fx` applies at paint time).
     shadows: Vec<(ObjectId, ShadowPaint)>,
+    /// [`SlideSceneWithFills::soft_edges`], converted to the raster
+    /// backend's own [`SoftEdgePaint`] — a trivial field copy (`rad_emu`
+    /// straight through, still EMU so the caller's own `scale_fx` applies
+    /// at paint time), unlike `shadows`' own [`resolved_color_to_rgba8`]
+    /// step: `a:softEdge` has no color of its own to convert.
+    soft_edges: Vec<(ObjectId, SoftEdgePaint)>,
     /// [`SlideSceneWithFills::line_ends`], carried straight through
     /// unchanged — connector arrowhead decorations, one more per-shape
     /// paint parameter alongside `fills`/`strokes`/`widths`/`styles`.
@@ -1388,6 +1417,7 @@ fn resolve_slide_render_inputs(
         background_image,
         background_tile,
         shadows,
+        soft_edges,
         tables,
         line_ends,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
@@ -1447,6 +1477,10 @@ fn resolve_slide_render_inputs(
             )
         })
         .collect();
+    let soft_edges: Vec<(ObjectId, SoftEdgePaint)> = soft_edges
+        .into_iter()
+        .map(|(id, se)| (id, SoftEdgePaint { rad_emu: se.rad_emu }))
+        .collect();
     let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
         build_glyph_runs(
             text_runs,
@@ -1482,6 +1516,7 @@ fn resolve_slide_render_inputs(
         background_image,
         background_tile,
         shadows,
+        soft_edges,
         line_ends,
     })
 }

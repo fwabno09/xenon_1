@@ -460,6 +460,28 @@ pub struct ShadowPaint {
     pub blur_emu: i64,
 }
 
+/// One shape's resolved `a:softEdge` effect (whether authored directly in
+/// `p:spPr/a:effectLst` or reached through `p:style/a:effectRef` into the
+/// theme's `a:effectStyleLst` — resolved by `xenon_core::theme::
+/// resolve_shape_soft_edge_full`; the same "backend-agnostic local type,
+/// converted field-by-field at the caller boundary" posture [`ShadowPaint`]'s
+/// own doc comment already establishes). Unlike [`ShadowPaint`] this carries
+/// no color at all — `a:softEdge` has exactly one attribute (`rad`, ECMA's
+/// blur radius), no `EG_ColorChoice` child, so there is nothing else to
+/// resolve. Consumed only by `crate::render::paint_soft_edge_fill`, not
+/// part of the [`RasterBackend`] trait's own vocabulary — the effect is
+/// painted as a stack of plain [`RasterBackend::fill_quad`]/
+/// [`RasterBackend::fill_quad_ellipse`]/[`RasterBackend::fill_polygon`]
+/// rings one layer up, no new backend primitive, the same posture
+/// [`ShadowPaint`]'s own doc comment already states for its own ring stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoftEdgePaint {
+    /// `a:softEdge@rad`, EMU — the blur radius, still in EMU so the render
+    /// scale `k` applies at paint time (same posture as
+    /// [`ShadowPaint::blur_emu`]).
+    pub rad_emu: i64,
+}
+
 /// `a:ln@cap` (App K B.10/`spec05.tex`'s own data table row: `"flat,
 /// round, sq" -> "butt / round / square caps"`). Backend-agnostic (same
 /// posture as [`Rgba8`] not leaking a raw `tiny_skia::Color`) — this
@@ -943,6 +965,21 @@ pub trait RasterBackend {
     /// than panicking, the same posture [`Self::fill_quad_polygon`]'s own
     /// "fewer than 3 vertices" case already has.
     fn fill_triangle(&mut self, points: [(f32, f32); 3], paint: Rgba8);
+    /// [`Self::fill_triangle`]'s own N-vertex generalization: fill an
+    /// arbitrary simple polygon given in already-resolved device-pixel
+    /// space (nonzero winding, same rule every other `fill_*` method here
+    /// uses) — `crate::render::paint_soft_edge_fill`'s own primitive, since
+    /// its onion-ring deflate stack (generalizing `paint_outer_shadow`'s
+    /// own 4-corner miter-offset technique to an arbitrary straight-edge
+    /// preset's true vertex count, e.g. 3 for a triangle or 12 for a
+    /// dodecagon) needs to paint raw device-space rings this trait's other
+    /// polygon method ([`Self::fill_quad_polygon`], which maps *local*
+    /// `[-1,1]^2`-frame points through a quad's own affine transform) is
+    /// not shaped for. Fewer than 3 points, or an otherwise degenerate
+    /// (collinear/zero-area) polygon, paints nothing rather than panicking
+    /// — the identical posture [`Self::fill_triangle`]'s own doc comment
+    /// already states.
+    fn fill_polygon(&mut self, points: &[(f32, f32)], paint: Rgba8);
     /// RN-REQ-19 glyph compositing — no-op (no `GlyphRun` nodes exist).
     fn blit_glyphs(&mut self);
     /// RN-REQ-20 clip-stack push (`true`) / pop (`false`) — no-op (no
@@ -1215,6 +1252,25 @@ fn triangle_path(points: [(f32, f32); 3]) -> Option<tiny_skia::Path> {
     pb.move_to(x0, y0);
     pb.line_to(x1, y1);
     pb.line_to(x2, y2);
+    pb.close();
+    pb.finish()
+}
+
+/// [`triangle_path`]'s N-vertex generalization — backing
+/// [`RasterBackend::fill_polygon`]. `None` for fewer than three points or
+/// an otherwise degenerate path, the identical "let `PathBuilder::finish`
+/// itself decide" posture [`triangle_path`]'s own doc comment already
+/// states.
+fn polygon_path(points: &[(f32, f32)]) -> Option<tiny_skia::Path> {
+    let (&(x0, y0), rest) = points.split_first()?;
+    if rest.len() < 2 {
+        return None; // fewer than 3 vertices total
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    for &(x, y) in rest {
+        pb.line_to(x, y);
+    }
     pb.close();
     pb.finish()
 }
@@ -1602,6 +1658,30 @@ pub(crate) fn quad_from_local_rect(quad: &QuadPath, rect: &RectPath) -> Option<Q
             map_point(transform, rect.x, rect.y + rect.h),
         ],
     })
+}
+
+/// `local_points` (`crate::scene::PathKind`'s shared centered `[-1,1]^2`
+/// local frame), mapped through [`quad_ellipse_transform`] into `quad`'s
+/// own true device-space parallelogram — the *exact same* transform
+/// [`quad_polygon_path`] itself uses to build the ordinary crisp fill/
+/// stroke path for every straight-edge preset (`PathKind::Diamond`/
+/// `Triangle`/…), deliberately reused rather than independently
+/// recomputed, so `crate::render::paint_soft_edge_fill`'s own ring-0
+/// vertex list lands exactly on that same crisp outline with no seam —
+/// exposed here (rather than kept `quad_polygon_path`-private) because
+/// that ring stack needs the actual `(f32, f32)` device coordinates to
+/// compute each ring's own per-vertex miter offset, not just a paintable
+/// `tiny_skia::Path`. Returns one device point per input point, in the
+/// same order; an empty `local_points` maps to an empty result.
+pub(crate) fn quad_polygon_device_points(
+    quad: &QuadPath,
+    local_points: &[(f32, f32)],
+) -> Vec<(f32, f32)> {
+    let transform = quad_ellipse_transform(quad);
+    local_points
+        .iter()
+        .map(|&(x, y)| map_point(transform, x, y))
+        .collect()
 }
 
 /// Build a `tiny_skia` linear-gradient shader for `gradient`, its axis
@@ -2245,6 +2325,22 @@ impl RasterBackend for TinySkiaBackend {
         };
         let sk_paint = sk_paint(paint);
         if let Some(sk_path) = triangle_path(points) {
+            pixmap.fill_path(
+                &sk_path,
+                &sk_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_polygon(&mut self, points: &[(f32, f32)], paint: Rgba8) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        if let Some(sk_path) = polygon_path(points) {
             pixmap.fill_path(
                 &sk_path,
                 &sk_paint,

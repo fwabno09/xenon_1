@@ -145,10 +145,9 @@
 //! composed exactly like [`resolve_shape_fill_full`]'s own style-ref
 //! branch) â€” PowerPoint's own built-in themes' real-world convention,
 //! never a bare direct fill. Wired into [`collect_fills_with_chain`] as a
-//! whole-chain-final fallback (tried once per shape, *after* the
-//! placeholder chain already failed â€” never per placeholder-candidate
-//! level, since LR-A1 lists it as its own single tier, not part of the
-//! placeholder walk itself), so it reaches every real caller through
+//! whole-chain-final fallback for **non-placeholder** shapes only (tried
+//! once per such shape, after its own direct/style-ref fill already
+//! failed), so it reaches every real caller through
 //! [`resolve_slide_fills_with_chain`] (`crate::render`'s own fill-
 //! resolution entry point) without that module needing any change of its
 //! own. A shape's own direct-but-unresolved fill (`a:grpFill` aside,
@@ -156,6 +155,16 @@
 //! suppresses this tier exactly as it already suppresses the placeholder
 //! chain ([`shape_has_any_direct_fill`]) â€” an authored, if unresolved,
 //! direct choice must never be overridden by a theme-wide default either.
+//! **A shape with a `p:ph` placeholder link never reaches this tier at
+//! all, even once its own whole slide->layout->master chain (step 3)
+//! resolves nothing** â€” real-file-caught on `Test_Examples/pptx/
+//! lo_sd_tdf89927.pptx` slide1 (a `p:ph type="title"` whose own `p:spPr`
+//! and matching slideLayout/slideMaster placeholders are *all* completely
+//! fill-less): `a:objectDefaults/a:spDef` documents a brand-new *plain*
+//! autoshape's default style, not a placeholder fallback, and applying it
+//! to that shape fabricated a plausible accent color real PowerPoint never
+//! shows (it renders that shape with no fill at all). See
+//! [`collect_fills_with_chain`]'s own doc comment for the full account.
 //! **Purely additive**: every existing theme fixture in this module's own
 //! test suite, and (per a real scan of this project's own `Test_Examples/
 //! pptx` corpus's `theme1.xml` parts) the overwhelming majority of real-
@@ -1168,12 +1177,16 @@ fn object_defaults_style_fill_ref(theme_tree: &RawTree) -> Option<StyleFillRef> 
 /// [`fill_style_slot_phclr_ops`]'s own `phClr`-placeholder ops, identical
 /// substitution math). Called once per shape by
 /// [`collect_fills_with_chain`], only after every earlier LR-A1 tier
-/// (direct, style-ref, and -- when applicable -- the whole placeholder
-/// chain) has already failed to resolve a color; `None` when the theme
-/// carries no usable `a:objectDefaults/a:spDef` at all (this module's own
-/// doc comment records how common that is in real-world themes), in which
-/// case the caller's own LR-A1 step 5 engine default applies exactly as
-/// before this tier existed.
+/// (direct and style-ref) has already failed to resolve a color -- and,
+/// per that function's own doc comment, only for shapes with **no** `p:ph`
+/// placeholder link at all; a placeholder shape's own whole slide->layout->
+/// master chain (step 3) is a complete, self-contained resolution in ECMA's
+/// own model, with no further theme-wide-default step, so this function is
+/// never even called for one, however that chain comes out. `None` when the
+/// theme carries no usable `a:objectDefaults/a:spDef` at all (this module's
+/// own doc comment records how common that is in real-world themes), in
+/// which case the caller's own LR-A1 step 5 engine default applies exactly
+/// as before this tier existed.
 #[must_use]
 pub fn resolve_object_defaults_fill(
     theme_tree: &RawTree,
@@ -2263,6 +2276,139 @@ fn collect_shadows(
             }
             ShapeNode::Group(g) => collect_shadows(&g.children, theme_tree, clr_map, scheme, out),
             // See resolve_slide_shadows's own doc comment for the
+            // deliberate Picture/GraphicFrame exclusion.
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+/// One fully resolved `a:softEdge` effect: just the blur radius, in EMU --
+/// [`ResolvedOuterShadow`]'s own effect-category sibling, but with no
+/// color tier at all (`a:softEdge` has exactly one attribute, `rad`, and
+/// no `EG_ColorChoice` child -- there is nothing else here to resolve).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedSoftEdge {
+    /// `a:softEdge@rad`, EMU (ECMA's own `0` default when unauthored --
+    /// the same "absent attribute -> 0" posture [`outer_shadow_attrs`]'s
+    /// own `blurRad`/`dist`/`dir` triple already has).
+    pub rad_emu: i64,
+}
+
+/// If `a:fmtScheme/a:effectStyleLst`'s `idx`-th entry authors an
+/// `a:effectLst/a:softEdge`, resolve it -- [`effect_style_slot_outer_
+/// shadow`]'s own effect-category sibling, structurally identical
+/// (`find_effect_style_entry` + [`element_child_by_local_name`] down to
+/// the sibling effect element) but far simpler: `a:softEdge` has no color
+/// child to resolve against a `ref_color`, so this needs no `FillRef`/
+/// `ClrMap`/`ColorScheme` parameter at all -- just the one `rad` attribute
+/// off the element's own [`RawAttr`] list. `None` for `idx == 0`, an
+/// out-of-range `idx`, or an entry with no `a:effectLst/a:softEdge`
+/// (including the schema-legal empty `<a:effectLst/>` entry -- a real "no
+/// effects" declaration).
+#[must_use]
+pub fn effect_style_slot_soft_edge(theme_tree: &RawTree, idx: u32) -> Option<ResolvedSoftEdge> {
+    let entry = find_effect_style_entry(theme_tree, idx)?;
+    let effect_lst = element_child_by_local_name(theme_tree, entry, b"effectLst")?;
+    let soft_edge = element_child_by_local_name(theme_tree, effect_lst, b"softEdge")?;
+    let RawKind::Element { attrs, .. } = &theme_tree.node(soft_edge).kind else {
+        return None;
+    };
+    let rad_emu = attrs
+        .iter()
+        .find(|a| a.name.as_slice() == b"rad")
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Some(ResolvedSoftEdge { rad_emu })
+}
+
+/// A shape's own direct `p:spPr/a:effectLst/a:softEdge`, fully resolved
+/// ([`extract_own_attr`] for the one `rad` attribute, ECMA's `0` default
+/// when absent) -- [`shape_direct_outer_shadow`]'s own effect-category
+/// sibling, minus the color resolution that function needs and this one
+/// does not. `None` when the effect list has no `a:softEdge` (including
+/// the explicit empty `<a:effectLst/>`).
+fn shape_direct_soft_edge(sp_pr_bag: &UnknownBag) -> Option<ResolvedSoftEdge> {
+    let effect_lst_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"effectLst".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(effect_lst_bytes).ok()?;
+    let se_start = find_tag_start(text, "softEdge")?;
+    let rad_emu = extract_own_attr(text, se_start, "rad")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Some(ResolvedSoftEdge { rad_emu })
+}
+
+/// Fully resolve a shape's soft edge: its own direct `p:spPr/a:effectLst`
+/// first -- **direct properties win full stop**
+/// ([`resolve_shape_effect_shadow_full`]'s own guard, mirrored exactly):
+/// any authored direct effect choice, including an empty `<a:effectLst/>`
+/// (a real "no effects" declaration) or an effect list with no
+/// `a:softEdge`, fully determines the shape's own effects and never falls
+/// through to the style reference -- then `p:style/a:effectRef` through
+/// the theme's `a:effectStyleLst` ([`effect_style_slot_soft_edge`]),
+/// reusing [`shape_style_effect_ref`]'s own already-built style-matrix
+/// `idx` lookup (its `color` field is simply unused here -- `a:softEdge`
+/// has no `phClr` substitution site).
+///
+/// **Graceful degrade**: `theme_tree` is `Option<&RawTree>` -- the direct
+/// tier needs no theme; only the style-matrix tier is gated on
+/// `theme_tree.is_some()` via the early `?`, identical to
+/// [`resolve_shape_effect_shadow_full`]'s own posture.
+#[must_use]
+pub fn resolve_shape_soft_edge_full(
+    shape_bag: &UnknownBag,
+    sp_pr_bag: &UnknownBag,
+    theme_tree: Option<&RawTree>,
+) -> Option<ResolvedSoftEdge> {
+    if sp_pr_has_direct_effect_props(sp_pr_bag) {
+        return shape_direct_soft_edge(sp_pr_bag);
+    }
+    let style_ref = shape_style_effect_ref(shape_bag)?;
+    // Graceful degrade (see this function's own doc comment): no theme
+    // means no style-matrix tier, not a fabricated soft edge.
+    let theme_tree = theme_tree?;
+    effect_style_slot_soft_edge(theme_tree, style_ref.idx)
+}
+
+/// Every shape's (id, [`ResolvedSoftEdge`]) pair in `tree` that resolves
+/// one ([`resolve_shape_soft_edge_full`]) -- [`resolve_slide_shadows`]'s
+/// own effect-category sibling, identical descent (groups recursed into,
+/// [`ShapeNode::Picture`]/[`ShapeNode::GraphicFrame`] skipped -- a picture
+/// has no `p:spPr`-style effect authoring tested here, a graphic frame has
+/// no `p:spPr`/`p:style` at all) and identical "no placeholder-chain
+/// inheritance" v1 scope gap.
+#[must_use]
+pub fn resolve_slide_soft_edges(
+    tree: &ShapeTree,
+    theme_tree: Option<&RawTree>,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedSoftEdge)> {
+    let mut out = Vec::new();
+    collect_soft_edges(&tree.shapes, theme_tree, &mut out);
+    out
+}
+
+fn collect_soft_edges(
+    nodes: &[ShapeNode],
+    theme_tree: Option<&RawTree>,
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedSoftEdge)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                if let Some(sp_pr) = &s.sp_pr {
+                    if let Some(soft_edge) =
+                        resolve_shape_soft_edge_full(&s.unknown, &sp_pr.unknown, theme_tree)
+                    {
+                        out.push((s.id, soft_edge));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_soft_edges(&g.children, theme_tree, out),
+            // See resolve_slide_soft_edges's own doc comment for the
             // deliberate Picture/GraphicFrame exclusion.
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
@@ -3415,12 +3561,19 @@ fn collect_gradient_fills_with_chain(
 /// groups (mirrors `xenon_layout::scene::resolve_scene_with_chain`'s
 /// identical posture for geometry).
 ///
-/// **LR-A1 step 4 (LR-REQ-21), this run**: a shape whose own fill *and*
-/// (when it has one) whole placeholder chain both fail to resolve now
-/// falls one tier further, to the theme's own `a:objectDefaults/a:spDef`
-/// default fill ([`resolve_object_defaults_fill`]) â€” see
-/// [`collect_fills_with_chain`]'s own doc comment for exactly where that
-/// tier sits in the per-shape resolution order.
+/// **LR-A1 step 4 (LR-REQ-21)**: a *non-placeholder* shape whose own fill
+/// fails to resolve falls one tier further, to the theme's own
+/// `a:objectDefaults/a:spDef` default fill ([`resolve_object_defaults_fill`])
+/// â€” see [`collect_fills_with_chain`]'s own doc comment for exactly where
+/// that tier sits in the per-shape resolution order. **A placeholder shape
+/// (one with a `p:ph` link) never falls to this tier, even once its own
+/// whole slide->layout->master chain above resolves nothing** â€” ECMA's
+/// placeholder inheritance (step 3) is already a complete, self-contained
+/// chain, and `a:objectDefaults/a:spDef` documents the default style for a
+/// brand-new *plain* autoshape, not a placeholder fallback; real PowerPoint
+/// renders a fill-less placeholder whose entire chain is fill-less as
+/// genuinely unfilled, not theme-accent-colored (`collect_fills_with_chain`'s
+/// own doc comment has the real-file case that caught this).
 ///
 /// **Graceful degrade**: `theme_tree` is `Option<&RawTree>`, mirroring
 /// [`resolve_shape_fill_full`]'s own -- a missing/unresolvable theme still
@@ -3530,21 +3683,43 @@ fn collect_fills_with_chain(
                     )
                     .map(|(rgb, _level)| rgb)
                 });
-                // LR-A1 step 4 (LR-REQ-21): once direct, style-ref, *and*
-                // (when this shape has one) its whole placeholder chain
-                // have all failed to resolve a color, fall to the theme's
-                // own `a:objectDefaults/a:spDef` default
-                // (`resolve_object_defaults_fill`) before leaving this
-                // shape unfilled -- the same `has_own_direct_fill` guard
-                // as the placeholder-chain step immediately above: an
-                // authored-but-unresolved direct fill kind must not be
-                // overridden by a theme-wide default either. Tried once
-                // per shape here, at the end of the whole chain, never per
-                // placeholder-candidate level inside the closure above --
-                // LR-A1 lists ObjectDefaults as its own single tier, not
-                // part of the placeholder walk itself.
+                // LR-A1 step 4 (LR-REQ-21): once direct and style-ref have
+                // both failed to resolve a color, fall to the theme's own
+                // `a:objectDefaults/a:spDef` default (`resolve_object_
+                // defaults_fill`) before leaving this shape unfilled -- the
+                // same `has_own_direct_fill` guard as the placeholder-chain
+                // step immediately above: an authored-but-unresolved direct
+                // fill kind must not be overridden by a theme-wide default
+                // either. Tried once per shape here, at the end of the whole
+                // chain, never per placeholder-candidate level inside the
+                // closure above -- LR-A1 lists ObjectDefaults as its own
+                // single tier, not part of the placeholder walk itself.
+                //
+                // **Placeholder shapes (`s.ph.is_some()`) never reach this
+                // tier at all, even once their own whole slide->layout->
+                // master chain above is exhausted with nothing found.**
+                // Real-file-caught on `Test_Examples/pptx/
+                // lo_sd_tdf89927.pptx` slide1: its one shape is a `p:ph
+                // type="title"` with a totally fill-less `p:spPr` (only
+                // `a:xfrm`, no `a:*Fill` child, no `p:style`), and its
+                // matching placeholder in both the slideLayout
+                // (`slideLayout23.xml`) and slideMaster (`slideMaster1.xml`)
+                // is *equally* fill-less (`a:xfrm`/`a:prstGeom` only) --
+                // real PowerPoint renders that shape with genuinely no fill
+                // at all (transparent), never a color. `a:objectDefaults/
+                // a:spDef` (ECMA `CT_ObjectStyleDefaults`) documents the
+                // default style PowerPoint gives a brand-new *plain*
+                // autoshape drawn from the Ribbon -- it is not part of the
+                // placeholder inheritance mechanism ECMA gives placeholders
+                // (slide -> layout -> master, LR-A1 step 3), which is
+                // already a complete, self-contained chain with no further
+                // theme-wide-default step of its own. Applying it to a
+                // placeholder whose own real chain is empty was fabricating
+                // a plausible-looking accent color (here, the theme's own
+                // `a:objectDefaults/a:spDef/a:style/a:fillRef idx="1"` ->
+                // `accent1`) in violation of REL-REQ-5 ("never fabricate").
                 let with_object_defaults = inherited.or_else(|| {
-                    if has_own_direct_fill {
+                    if has_own_direct_fill || s.ph.is_some() {
                         return None;
                     }
                     // Placeholders never consult objectDefaults -- their
@@ -6433,6 +6608,120 @@ mod tests {
         );
     }
 
+    // ---- soft edge (a:softEdge@rad direct / p:style/a:effectRef) ----
+
+    /// A dedicated `a:effectStyleLst` fixture for the soft-edge tests below
+    /// -- [`effect_style_theme_tree`]'s own sibling, since that fixture's
+    /// four entries author only `a:outerShdw` (or an empty `<a:effectLst/>`),
+    /// none of them `a:softEdge`. Entry 1 authors a soft edge (`rad =
+    /// 127000`, LibreOffice's own `lo_sd_shape-soft-edges.pptx` rectangle
+    /// value); entry 2 is the schema-legal empty `<a:effectLst/>` -- a real
+    /// "no effects" entry, not an error.
+    fn soft_edge_theme_tree() -> RawTree {
+        const SOFT_EDGE_THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:fmtScheme name="t">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:fillStyleLst>
+      <a:lnStyleLst>
+        <a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+      </a:lnStyleLst>
+      <a:effectStyleLst>
+        <a:effectStyle><a:effectLst><a:softEdge rad="127000"/></a:effectLst></a:effectStyle>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+      </a:effectStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>"#;
+        RawTree::parse(SOFT_EDGE_THEME, &XmlLimits::default()).expect("parses")
+    }
+
+    #[test]
+    fn effect_style_slot_soft_edge_resolves_the_rad_attribute() {
+        let theme = soft_edge_theme_tree();
+        let soft_edge = effect_style_slot_soft_edge(&theme, 1).expect("entry 1 resolves");
+        assert_eq!(soft_edge.rad_emu, 127_000);
+    }
+
+    #[test]
+    fn effect_style_slot_soft_edge_none_for_idx_zero_out_of_range_or_effectless_entry() {
+        let theme = soft_edge_theme_tree();
+        // idx=0 is the "no effect" marker.
+        assert_eq!(effect_style_slot_soft_edge(&theme, 0), None);
+        // Out of range.
+        assert_eq!(effect_style_slot_soft_edge(&theme, 99), None);
+        // Entry 2 is the schema-legal empty <a:effectLst/> -- a real "no
+        // effects" entry, not an error.
+        assert_eq!(effect_style_slot_soft_edge(&theme, 2), None);
+    }
+
+    #[test]
+    fn resolve_shape_soft_edge_full_direct_effectlst_wins_over_the_style_ref() {
+        let theme = soft_edge_theme_tree();
+        // Style ref points at entry 1 (rad=127000); the shape's own direct
+        // effect list authors a different radius -- direct must win.
+        let shape_bag = bag_with(
+            br#"<p:style><a:effectRef idx="1"><a:schemeClr val="accent1"/></a:effectRef></p:style>"#,
+        );
+        let sp_pr_bag = bag_with(br#"<a:effectLst><a:softEdge rad="228600"/></a:effectLst>"#);
+        let soft_edge =
+            resolve_shape_soft_edge_full(&shape_bag, &sp_pr_bag, Some(&theme))
+                .expect("the direct a:effectLst resolves");
+        assert_eq!(
+            soft_edge.rad_emu, 228_600,
+            "the direct softEdge's own radius -- not the style entry's 127000"
+        );
+    }
+
+    #[test]
+    fn resolve_shape_soft_edge_full_empty_direct_effectlst_suppresses_the_style_ref() {
+        let theme = soft_edge_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:effectRef idx="1"><a:schemeClr val="accent1"/></a:effectRef></p:style>"#,
+        );
+        // An explicit, empty effect list is a real "no effects"
+        // declaration -- direct properties win full stop, the style ref
+        // must never resurrect a soft edge.
+        let sp_pr_bag = bag_with(br#"<a:effectLst/>"#);
+        assert_eq!(
+            resolve_shape_soft_edge_full(&shape_bag, &sp_pr_bag, Some(&theme)),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_shape_soft_edge_full_falls_back_to_the_style_ref_and_degrades_without_a_theme() {
+        let theme = soft_edge_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:effectRef idx="1"><a:schemeClr val="accent1"/></a:effectRef></p:style>"#,
+        );
+        let empty_sp_pr = UnknownBag::new();
+        let soft_edge = resolve_shape_soft_edge_full(&shape_bag, &empty_sp_pr, Some(&theme))
+            .expect("no direct effects: the style ref's entry 1 resolves");
+        assert_eq!(soft_edge.rad_emu, 127_000);
+        // Graceful degrade: no theme tree means no style-matrix tier --
+        // None, never a panic, never a fabricated soft edge.
+        assert_eq!(
+            resolve_shape_soft_edge_full(&shape_bag, &empty_sp_pr, None),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_shape_soft_edge_full_none_without_any_effect_authored_at_all() {
+        // No p:style, no p:spPr/a:effectLst -- the ordinary "shape has no
+        // effects" case, same REL-REQ-5 "absent, never fabricated" posture
+        // every other resolver in this module already has.
+        let shape_bag = UnknownBag::new();
+        let empty_sp_pr = UnknownBag::new();
+        assert_eq!(
+            resolve_shape_soft_edge_full(&shape_bag, &empty_sp_pr, None),
+            None
+        );
+    }
+
     // ---- stroke width (a:ln@w direct / p:style/a:lnRef, hairline default) ----
 
     #[test]
@@ -7881,7 +8170,12 @@ mod tests {
     /// blocks, ~420k px of a 65.61% whole-slide diff). ECMA-376's
     /// `objectDefaults` is the default formatting for newly-inserted
     /// drawing objects; a placeholder's formatting comes from its
-    /// layout/master prototype chain alone.
+    /// layout/master prototype chain alone. Independently re-confirmed
+    /// against a second real fixture, `Test_Examples/pptx/
+    /// lo_sd_tdf89927.pptx` slide1 (a `p:ph type="title"` whose own
+    /// `p:spPr` carries only `a:xfrm`, with an equally fill-less matching
+    /// placeholder in both `slideLayout23.xml` and `slideMaster1.xml`) —
+    /// same real-PowerPoint-verified "stays genuinely unfilled" result.
     fn resolve_slide_fills_with_chain_placeholders_never_fall_to_object_defaults() {
         let (scheme, map) = scheme_and_map();
         let theme = object_defaults_style_ref_theme_tree();
@@ -7914,7 +8208,7 @@ mod tests {
             fills.is_empty(),
             "a placeholder whose whole chain resolves nothing stays unfilled -- \
              objectDefaults never applies to placeholders (PowerPoint-verified, \
-             lo_sd_tdf106638.pptx): {fills:?}"
+             lo_sd_tdf106638.pptx and lo_sd_tdf89927.pptx): {fills:?}"
         );
     }
 
