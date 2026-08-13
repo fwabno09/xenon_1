@@ -4,14 +4,18 @@
 //! **This crate's state**: the DX-REQ-3..5/DX-REQ-19 Report/Diagnostic
 //! type definitions, a hand-rolled canonical JSON writer ([`json`])
 //! standing in for the still-unapproved `serde`/`serde_json` (see
-//! `docs/PROGRESS.md`'s Blockers list), and **four** of spec06's nine
+//! `docs/PROGRESS.md`'s Blockers list), and **five** of spec06's nine
 //! registry detector classes implemented here as pure functions over
 //! `xenon-layout`'s real, already-shipped geometry resolution:
-//! [`off_slide`], [`collision`] (DX-A2), [`reading_order`] (DX-A4), and
-//! [`contrast`] (DX-A3, contrast/min-size -- DX-REQ-9/15). A fifth class,
-//! `broken-reference` (DX-A5), is emitted by `xenon-core`'s own verify
-//! pass from the package-open-time rel-graph walk rather than from a
-//! detector in this crate -- spec06's own DX-A6 paragraph describes
+//! [`off_slide`], [`collision`] (DX-A2), [`reading_order`] (DX-A4),
+//! [`contrast`] (DX-A3, contrast/min-size -- DX-REQ-9/15), and
+//! [`unsupported_script`] -- a real detector over `xenon-layout`'s own
+//! script itemizer, not a mapping pass (see that module's own doc comment
+//! for exactly what "LR-REQ-10 subset" was read to mean; the requirement
+//! itself names no concrete script list anywhere in the specs). A sixth
+//! class, `broken-reference` (DX-A5), is emitted by `xenon-core`'s own
+//! verify pass from the package-open-time rel-graph walk rather than from
+//! a detector in this crate -- spec06's own DX-A6 paragraph describes
 //! exactly that split ("the detection site is upstream but the reporting
 //! contract lives here").
 //!
@@ -19,8 +23,8 @@
 //! verbatim and records the spec self-contradictions it had to pick a
 //! reading for; see also [`diagnostic`]'s and [`report`]'s module doc
 //! comments for the report-shape contradictions. **Still honestly
-//! unimplemented, not silently approximated**: the remaining four
-//! classes (`overflow`, `font-substitution`, `unsupported-script`,
+//! unimplemented, not silently approximated**: the remaining three
+//! classes (`overflow`, `font-substitution`,
 //! `unsupported-feature`), the three oracles, hint computation beyond
 //! `move_shape`/`reorder_z`, and the tolerance registry. `overflow` in
 //! particular is blocked, not merely unstarted:
@@ -51,3 +55,4 @@ pub mod json;
 pub mod off_slide;
 pub mod reading_order;
 pub mod report;
+pub mod unsupported_script;

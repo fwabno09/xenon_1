@@ -72,10 +72,32 @@
 //! already document: `xenon-verify` has no `xenon-model` edge, and this
 //! crate is the layer that already holds the lifted parts.
 //!
+//! **This round's own addition: `unsupported-script`.** A real detector
+//! (`xenon_verify::unsupported_script::detect_unsupported_script`, not a
+//! mapping pass -- that module's own doc comment records exactly why no
+//! upstream diagnostic exists for it to map, unlike `broken-reference`)
+//! over `xenon-layout`'s own UAX #24 script itemizer
+//! (`xenon_layout::itemize::itemize_by_script`, already real and shipped
+//! for LR-REQ-4/5, just not previously reachable from any render or
+//! verify entry point -- see that detector module's own doc comment for
+//! the exact "not wired in" citations this claim rests on, including
+//! `xenon_core::text::ResolvedTextRun::family`'s own independent
+//! confirmation). Wired through the same [`run_geometry_detectors`] call
+//! site as `collision`/`reading-order`, over the same per-shape
+//! [`collect_shape_facts`] walk -- which now also collects each
+//! text-bearing shape's own full text content ([`shape_text`],
+//! [`ShapeFacts::text`]), the one extra fact this detector needs that a
+//! `ResolvedRect` does not carry, gathered directly from the already-
+//! lifted `xenon_model::tree::Run::text` (no new tree walk, no `xenon-
+//! core::text` involvement -- that module resolves shaped *glyphs*, a
+//! different and heavier thing than the plain authored text string this
+//! detector itemizes).
+//!
 //! **What is still honestly missing** (this run's own scope line, not a
-//! silent gap): 5 of the 9 v0.1 detector classes (`off-slide`,
-//! `broken-reference`, `collision` and `reading-order` are the four
-//! landed so far; `overflow` in particular is *blocked*, not merely
+//! silent gap): 4 of the 9 v0.1 detector classes (`off-slide`,
+//! `broken-reference`, `collision`, `reading-order`, and now
+//! `unsupported-script` are the five landed so far; `overflow` in
+//! particular is *blocked*, not merely
 //! unstarted -- its registry rule thresholds a "recorded overflow extent
 //! ... after autofit" that no part of this workspace computes, since
 //! `xenon-layout`'s own crate doc comment lists autofit and vertical line
@@ -113,6 +135,7 @@ use xenon_verify::json::JsonValue;
 use xenon_verify::off_slide::detect_off_slide;
 use xenon_verify::reading_order::{detect_reading_order, ReadingOrderShape};
 use xenon_verify::report::{DeterminismEnvelope, DocumentInfo, OracleSection, Oracles, Report};
+use xenon_verify::unsupported_script::{detect_unsupported_script, TextShape};
 use xenon_xml::guard::XmlLimits;
 
 use crate::cancel::CancelToken;
@@ -230,7 +253,7 @@ fn map_broken_reference(
 /// rects by [`ObjectId`], rather than re-implementing
 /// `resolve_shape_rects`' own group-flatten traversal a second time and
 /// risking the two walks drifting out of step.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ShapeFacts {
     /// DX-A4's `text_bearing_shapes(slide)` filter: this shape has a
     /// `p:txBody` with at least one run carrying non-empty text.
@@ -244,6 +267,14 @@ struct ShapeFacts {
     /// `a:pPr@rtl` of the shape's first paragraph that declares it, for
     /// DX-A4's "leading edge in paragraph direction" within-band sort.
     rtl: bool,
+    /// This shape's full text content, concatenated across every run of
+    /// every paragraph in document order -- the unsupported-script
+    /// detector's own input (`xenon_verify::unsupported_script::
+    /// TextShape::text`). Empty for a shape with no `p:txBody` and for
+    /// every non-text-bearing shape (`p:pic`/`p:graphicFrame`), matching
+    /// [`shape_has_text`]'s own emptiness rule so `text_bearing` and
+    /// "this string is non-empty" never disagree.
+    text: String,
 }
 
 /// Whether a lifted `p:txBody` carries any run with non-empty text.
@@ -258,6 +289,25 @@ fn shape_has_text(shape: &Shape) -> bool {
         body.paragraphs
             .iter()
             .any(|p| p.runs.iter().any(|r| !r.text.is_empty()))
+    })
+}
+
+/// This shape's full text content, concatenated across every run of every
+/// paragraph in document order -- [`ShapeFacts::text`]'s own source.
+/// Paragraph boundaries are not represented by any separator: the
+/// unsupported-script detector only cares which scripts are present, and
+/// no supported/unsupported script boundary can ever fall on a
+/// paragraph-break character itself, so concatenating verbatim (the same
+/// choice `xenon_layout::segment::segment_text`'s own doc comment makes
+/// for line-breaking, for the analogous reason) loses nothing this
+/// detector reads.
+fn shape_text(shape: &Shape) -> String {
+    shape.body.as_ref().map_or_else(String::new, |body| {
+        body.paragraphs
+            .iter()
+            .flat_map(|p| p.runs.iter())
+            .map(|r| r.text.as_str())
+            .collect()
     })
 }
 
@@ -383,6 +433,7 @@ fn collect_shape_facts(tree: &ShapeTree) -> BTreeMap<ObjectId, ShapeFacts> {
                         content_bearing: text_bearing,
                         opacity: shape_opacity(s),
                         rtl: shape_rtl(s),
+                        text: shape_text(s),
                     });
                 }
                 ShapeNode::Picture(p) => {
@@ -394,6 +445,7 @@ fn collect_shape_facts(tree: &ShapeTree) -> BTreeMap<ObjectId, ShapeFacts> {
                         // see `shape_opacity`'s own `a:blipFill` arm.
                         opacity: Opacity::Unknown,
                         rtl: false,
+                        text: String::new(),
                     });
                 }
                 ShapeNode::GraphicFrame(gf) => {
@@ -402,6 +454,7 @@ fn collect_shape_facts(tree: &ShapeTree) -> BTreeMap<ObjectId, ShapeFacts> {
                         content_bearing: true,
                         opacity: Opacity::Unknown,
                         rtl: false,
+                        text: String::new(),
                     });
                 }
                 ShapeNode::Group(g) => walk(&g.children, out),
@@ -413,8 +466,12 @@ fn collect_shape_facts(tree: &ShapeTree) -> BTreeMap<ObjectId, ShapeFacts> {
     out
 }
 
-/// Run the two geometry detectors this round adds over one slide's
-/// already-resolved rects, appending their findings to `diagnostics`.
+/// Run `collision`, `reading-order`, and `unsupported-script` over one
+/// slide's already-resolved rects, appending their findings to
+/// `diagnostics`. (`unsupported-script` is not itself a *geometry*
+/// detector -- it never inspects a rect's own numbers -- but it shares
+/// this exact per-shape join and per-slide call site, so it lives here
+/// rather than duplicating the join.)
 ///
 /// The join: `rects` is `resolve_shape_rects`' output, already in
 /// document = z = attachment order, and `facts` is keyed by the same
@@ -465,6 +522,23 @@ fn run_geometry_detectors(
         })
         .collect();
     diagnostics.extend(detect_reading_order(&reading_order_shapes, slide_number));
+
+    let unsupported_script_shapes: Vec<TextShape> = rects
+        .iter()
+        .filter_map(|rect| {
+            facts
+                .get(&rect.id)
+                .filter(|f| f.text_bearing)
+                .map(|f| TextShape {
+                    rect: *rect,
+                    text: f.text.clone(),
+                })
+        })
+        .collect();
+    diagnostics.extend(detect_unsupported_script(
+        &unsupported_script_shapes,
+        slide_number,
+    ));
 }
 
 /// SPEC-06's own "Rust sketch" `verify()`: open `pptx_bytes`, resolve
@@ -701,5 +775,138 @@ mod tests {
         let bytes = b"this is not a zip file at all, just text".to_vec();
         let err = verify_document(&bytes).expect_err("garbage bytes must not verify");
         assert_eq!(err.name(), "E_NOT_OPC");
+    }
+
+    /// Two real `p:sp` shapes, same schema as `corpus/00_smoke/ascii-
+    /// text.pptx`'s own authored `slide1.xml` -- one plain-Latin run, one
+    /// run mixing an unsupported Mongolian-script word between two Latin
+    /// words. Parsed and lifted directly (`RawTree::parse` + `lift_part`),
+    /// bypassing the OPC/zip container this module's own detector wiring
+    /// never touches, so these two tests exercise exactly
+    /// `collect_shape_facts`/`run_geometry_detectors` -- the real
+    /// `unsupported-script` wiring this round adds -- and nothing else.
+    const UNSUPPORTED_SCRIPT_SLIDE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr>
+        <p:cNvPr id="1" name=""/>
+        <p:cNvGrpSpPr/>
+        <p:nvPr/>
+      </p:nvGrpSpPr>
+      <p:grpSpPr/>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="2" name="Latin box"/>
+          <p:cNvSpPr txBox="1"/>
+          <p:nvPr/>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="914400" y="914400"/>
+            <a:ext cx="6096000" cy="1143000"/>
+          </a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:noFill/>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"/>
+          <a:lstStyle/>
+          <a:p><a:r><a:rPr lang="en-US"/><a:t>Hello world</a:t></a:r><a:endParaRPr lang="en-US"/></a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="3" name="Mongolian box"/>
+          <p:cNvSpPr txBox="1"/>
+          <p:nvPr/>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="914400" y="3200400"/>
+            <a:ext cx="6096000" cy="1143000"/>
+          </a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:noFill/>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"/>
+          <a:lstStyle/>
+          <a:p><a:r><a:rPr lang="en-US"/><a:t>Hello ᠮᠣᠩᠭᠣᠯ world</a:t></a:r><a:endParaRPr lang="en-US"/></a:p>
+        </p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+</p:sld>
+"#;
+
+    fn lift_literal_slide(xml: &str) -> ShapeTree {
+        let xml_limits = XmlLimits::default();
+        let tree = xenon_xml::rawtree::RawTree::parse(xml.as_bytes(), &xml_limits)
+            .expect("fixture XML is well-formed");
+        let mut diags = Vec::new();
+        lift_part(&tree, "/ppt/slides/slide1.xml", &mut diags)
+            .expect("lift is infallible for this fixture")
+            .expect("fixture has a cSld/spTree spine")
+            .tree
+    }
+
+    /// `collect_shape_facts` (this round's own extension) must record each
+    /// text-bearing shape's own real concatenated run text, and leave a
+    /// non-text-bearing shape's `text` empty -- the one new fact
+    /// `unsupported-script` needs that no earlier detector's facts
+    /// carried.
+    #[test]
+    fn collect_shape_facts_records_each_shapes_own_real_text() {
+        let tree = lift_literal_slide(UNSUPPORTED_SCRIPT_SLIDE_XML);
+        let facts = collect_shape_facts(&tree);
+        assert_eq!(facts.len(), 2, "both real shapes must get a facts entry");
+        let texts: std::collections::BTreeSet<String> =
+            facts.values().map(|f| f.text.clone()).collect();
+        assert!(
+            texts.contains("Hello world"),
+            "the Latin shape's own exact text must be recorded: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("ᠮᠣᠩᠭᠣᠯ")),
+            "the Mongolian shape's own real run text must be recorded verbatim: {texts:?}"
+        );
+    }
+
+    /// The real wiring, end to end at the private-function level: a real
+    /// lifted tree's real resolved rects, run through the actual
+    /// production `run_geometry_detectors` (not a test-side
+    /// reimplementation of the join), must flag exactly the shape whose
+    /// own real text carries the unsupported Mongolian run -- and never
+    /// the pure-Latin shape next to it.
+    #[test]
+    fn run_geometry_detectors_flags_only_the_shape_with_the_real_unsupported_script_run() {
+        let tree = lift_literal_slide(UNSUPPORTED_SCRIPT_SLIDE_XML);
+        let rects = resolve_shape_rects(&tree);
+        assert_eq!(rects.len(), 2);
+
+        let mut diagnostics = Vec::new();
+        run_geometry_detectors(&tree, &rects, 1, &mut diagnostics);
+
+        let unsupported: Vec<&Diagnostic> = diagnostics
+            .iter()
+            .filter(|d| d.class == DiagnosticClass::UnsupportedScript)
+            .collect();
+        assert_eq!(
+            unsupported.len(),
+            1,
+            "exactly one unsupported-script finding out of the real wiring, got {diagnostics:?}"
+        );
+        let finding = unsupported[0];
+        assert_eq!(finding.slide, 1);
+        let mongolian_rect = rects
+            .iter()
+            .find(|r| r.off_y == 3_200_400)
+            .expect("the Mongolian shape's own real resolved rect");
+        assert_eq!(
+            finding.object_id, mongolian_rect.id,
+            "the finding must target the real Mongolian shape's own ObjectId, not the Latin one"
+        );
     }
 }
