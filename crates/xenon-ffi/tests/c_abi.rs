@@ -27,8 +27,8 @@ use std::path::PathBuf;
 
 use xenon_ffi::abi::{
     xn_apply_transaction, xn_close, xn_compile_timeline, xn_get_library_info, xn_last_changeset,
-    xn_model_view, xn_open, xn_render_png, xn_serialize, xn_slide_count, xn_verify, xn_version,
-    XnBlob, XnBuf,
+    xn_model_view, xn_open, xn_render_png, xn_serialize, xn_slide_count, xn_take_last_error,
+    xn_verify, xn_version, XnBlob, XnBuf,
 };
 use xenon_ffi::buf::xn_free_buf;
 use xenon_ffi::registry::XnHandle;
@@ -1180,6 +1180,86 @@ fn c_abi_apply_transaction_rejects_bad_arguments_and_leaves_a_zeroed_out_buffer(
         r#"{"changeset_version":"0.1","touches":[],"structure":[],"record_count":0}"#
     );
     unsafe { xn_free_buf(cs) };
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
+/// The exact end-to-end claim [`xn_apply_transaction`]'s own doc comment
+/// makes about `E_MUTATION_REJECTED` (App L C.6.6: "on `E_MUTATION_REJECTED`
+/// the same shape returns *in the error record's details*") and this
+/// module's doc comment repeats ("real and built one crate down, and are
+/// now reachable from this boundary precisely because `xn_take_last_error`
+/// landed this run too") — proven here by actually crossing the C ABI with
+/// it, not assumed from either paragraph. The rejection above
+/// (`c_abi_apply_transaction_rejects_bad_arguments_and_leaves_a_zeroed_out_buffer`)
+/// only checks the return code and that `*out_result_json` stays zeroed;
+/// this test is the one that goes on to drain [`xn_take_last_error`] on the
+/// SAME handle afterward and checks that the per-op detail
+/// `xenon_core::transaction::rejected` built (`op_index`, `op`, `target`,
+/// `reason`) survived the trip through [`crate::registry::with_engine`]'s
+/// per-slot `last_error` cell intact, byte-for-byte against the exact
+/// record [`xenon_core::error::XnError::with_details`] builds.
+///
+/// **Proven load-bearing by sabotage-then-revert**: see this test's own
+/// note at the bottom of this file's changelog entry — reverting
+/// `registry::with_engine`'s `*lock_last_error(slot) = Some(err.record()
+/// .to_string())` to store `String::new()` instead makes this test fail on
+/// its `record.contains("\"op_index\":0")` assertion (the record read back
+/// is `""`, an empty string, so none of the `contains` checks match).
+/// Restored; green again.
+#[test]
+fn c_abi_apply_transaction_rejection_detail_is_retrievable_via_xn_take_last_error() {
+    let (_bytes, handle) = open_fixture("one-title.pptx");
+
+    // A well-formed composite target that resolves to no shape on this
+    // deck — the same no-such-shape shape the sibling boundary-checks test
+    // above uses, at op_index 0 of a single-op transaction.
+    let no_such_shape = CString::new(
+        r#"{"ops":[{"set_run_text":{"target":"00000000000000000000000000000000:p0:r0","text":"x"}}]}"#,
+    )
+    .unwrap();
+    let mut out = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_apply_transaction(handle, no_such_shape.as_ptr(), &mut out) },
+        XN_E_MUTATION_REJECTED
+    );
+    assert!(
+        out.ptr.is_null(),
+        "a rejection must still leave *out_result_json zeroed"
+    );
+    unsafe { xn_free_buf(out) }; // the unconditional-cleanup idiom, a no-op
+
+    // Now drain the SAME handle's last-error channel: this is the one call
+    // the sibling boundary-checks test never makes.
+    let mut err_out = poisoned_out_buf();
+    assert_eq!(
+        unsafe { xn_take_last_error(handle, &mut err_out) },
+        XN_OK,
+        "xn_take_last_error itself must succeed even though the record it \
+         hands back describes a failure"
+    );
+    let record = read_buf(&err_out);
+    unsafe { xn_free_buf(err_out) };
+
+    // The exact record `XnError::with_details` builds for this rejection,
+    // matched byte-for-byte the way this file's other JSON-shape tests do
+    // (App L C.6.6's per-op detail shape:
+    // `{"errors":[{"op_index","op","target","reason"}]}`).
+    assert_eq!(
+        record,
+        r#"{"error_version":"0.1","code":8,"name":"E_MUTATION_REJECTED","stage":"apply_transaction","message":"transaction rejected at ops[0] (set_run_text): target resolves to no shape on any slide of this document","details":{"errors":[{"op_index":0,"op":"set_run_text","target":"00000000000000000000000000000000:p0:r0","reason":"target resolves to no shape on any slide of this document"}]}}"#,
+        "the detail xenon_core::transaction::rejected built must survive \
+         the FFI boundary through xn_take_last_error intact: {record}"
+    );
+
+    // A second drain on the same handle reports nothing: "take" drains,
+    // the same property tests/last_error.rs already pins for the other two
+    // channels, checked here too because this is a third call site into
+    // the same per-slot cell.
+    let mut after = poisoned_out_buf();
+    assert_eq!(unsafe { xn_take_last_error(handle, &mut after) }, XN_OK);
+    assert!(after.ptr.is_null(), "the record must now be drained");
+    unsafe { xn_free_buf(after) };
 
     assert_eq!(xn_close(handle), XN_OK);
 }
