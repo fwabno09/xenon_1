@@ -1065,6 +1065,143 @@ fn unknown_kinds_and_foreign_namespace_stay_in_bag() {
     assert_emit_identity(&tree, &lp, "unknown kinds");
 }
 
+// ------------------------------------------------ graphicFrame table mining
+//
+// Gaps.md §10 / SPEC-01 §7, SPEC-05: `GraphicFrame::table` mines a table's
+// own grid/row-height/cell-text shape (see `xenon_model::tree::Table`'s own
+// doc comment for the exact typed-vs-opaque scope split). These three
+// tests pin the mining directly, at the same P0-suite level as every other
+// `build_graphic_frame` fixture in this file, and each closes with
+// `assert_emit_identity` -- the SAME byte-identity round-trip check this
+// whole file's headline pin (module doc comment above) already runs for
+// every P0 element -- to prove `table`'s mining is additive-only and
+// disturbs nothing about what re-emits from `unknown`/`xfrm`.
+
+/// A `p:graphicFrame` wrapping a real 2-column/2-row `a:tbl` mines both
+/// `graphic_ref.uri` (pre-existing) and `table` (new in this slice) as
+/// typed, while the full `a:tbl` subtree still round-trips byte-identical
+/// out of `unknown` via the same checkpoint mechanism every other element
+/// in this file is pinned against.
+#[test]
+fn graphic_frame_table_mines_grid_and_cell_text_and_still_round_trips() {
+    let xml = slide_xml(concat!(
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"9\" name=\"Tbl\"/>",
+        "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>",
+        "<p:xfrm><a:off x=\"100\" y=\"200\"/><a:ext cx=\"300\" cy=\"400\"/></p:xfrm>",
+        "<a:graphic><a:graphicData ",
+        "uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\">",
+        "<a:tbl>",
+        "<a:tblPr firstRow=\"1\"><a:tableStyleId>{GUID}</a:tableStyleId></a:tblPr>",
+        "<a:tblGrid><a:gridCol w=\"1000\"/><a:gridCol w=\"2000\"/></a:tblGrid>",
+        "<a:tr h=\"50\">",
+        "<a:tc><a:txBody><a:p><a:r><a:rPr sz=\"2400\"/><a:t>A1</a:t></a:r></a:p></a:txBody>",
+        "<a:tcPr/></a:tc>",
+        "<a:tc><a:txBody><a:p><a:r><a:t>B1</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>",
+        "</a:tr>",
+        "<a:tr h=\"60\">",
+        "<a:tc><a:txBody/></a:tc>", // deliberately empty cell -> zero paragraphs
+        "<a:tc><a:txBody><a:p><a:r><a:t>B2</a:t></a:r></a:p></a:txBody></a:tc>",
+        "</a:tr>",
+        "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    assert_eq!(lp.tree.shapes.len(), 1);
+    let gf = match &lp.tree.shapes[0] {
+        ShapeNode::GraphicFrame(gf) => gf,
+        other => panic!("expected GraphicFrame, got {other:?}"),
+    };
+    assert_eq!(
+        gf.graphic_ref.as_ref().map(|g| g.uri.as_str()),
+        Some("http://schemas.openxmlformats.org/drawingml/2006/table")
+    );
+    let table = gf
+        .table
+        .as_ref()
+        .expect("a real a:tbl must mine Some(Table)");
+    assert_eq!(table.col_widths_emu, vec![1000, 2000]);
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.rows[0].height_emu, 50);
+    assert_eq!(table.rows[1].height_emu, 60);
+    assert_eq!(table.rows[0].cells.len(), 2);
+    assert_eq!(table.rows[0].cells[0].paragraphs[0][0].text, "A1");
+    assert_eq!(
+        table.rows[0].cells[0].paragraphs[0][0].sz_centipt,
+        Some(2_400)
+    );
+    assert_eq!(table.rows[0].cells[1].paragraphs[0][0].text, "B1");
+    assert_eq!(
+        table.rows[0].cells[1].paragraphs[0][0].sz_centipt, None,
+        "no a:rPr@sz authored on this run -- must mine None, not a fabricated default"
+    );
+    assert!(
+        table.rows[1].cells[0].paragraphs.is_empty(),
+        "an empty a:txBody must mine as zero paragraphs, not an error"
+    );
+    assert_eq!(table.rows[1].cells[1].paragraphs[0][0].text, "B2");
+
+    // Every byte -- tblPr/tableStyleId/tcPr included -- must still be
+    // reproducible from unknown alone; `table` changes nothing here.
+    assert_emit_identity(&tree, &lp, "graphicFrame table mining");
+}
+
+/// A `p:graphicFrame` whose `a:graphicData` is a chart (no `a:tbl` child at
+/// all) mines `table: None` -- the overwhelmingly common non-table case --
+/// while `graphic_ref.uri` still mines and the frame still round-trips.
+#[test]
+fn graphic_frame_non_table_graphic_data_mines_no_table() {
+    let xml = slide_xml(concat!(
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"9\" name=\"Chart\"/>",
+        "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>",
+        "<a:graphic><a:graphicData ",
+        "uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">",
+        "<c:chart xmlns:c=\"urn:x\" r:id=\"rId1\"/>",
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let gf = match &lp.tree.shapes[0] {
+        ShapeNode::GraphicFrame(gf) => gf,
+        other => panic!("expected GraphicFrame, got {other:?}"),
+    };
+    assert!(gf.table.is_none(), "a chart frame has no a:tbl to mine");
+    assert_eq!(
+        gf.graphic_ref.as_ref().map(|g| g.uri.as_str()),
+        Some("http://schemas.openxmlformats.org/drawingml/2006/chart")
+    );
+    assert_emit_identity(&tree, &lp, "graphicFrame non-table graphicData");
+}
+
+/// An `a:tbl` whose `a:tblGrid` has zero parseable `a:gridCol` entries
+/// mines `table: None` rather than a half-built `Table` with an empty
+/// grid (REL-REQ-5: never fabricate a non-empty shell).
+#[test]
+fn graphic_frame_table_with_empty_grid_mines_no_table() {
+    let xml = slide_xml(concat!(
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"9\" name=\"Tbl\"/>",
+        "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>",
+        "<a:graphic><a:graphicData ",
+        "uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\">",
+        "<a:tbl><a:tblGrid/></a:tbl>",
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let gf = match &lp.tree.shapes[0] {
+        ShapeNode::GraphicFrame(gf) => gf,
+        other => panic!("expected GraphicFrame, got {other:?}"),
+    };
+    assert!(
+        gf.table.is_none(),
+        "an empty a:tblGrid has nothing to lay a grid out with"
+    );
+    assert_emit_identity(&tree, &lp, "graphicFrame empty-grid table");
+}
+
 /// IO-REQ-19 read posture: ISO Strict namespace URIs lift identically.
 #[test]
 fn strict_namespace_slide_lifts() {

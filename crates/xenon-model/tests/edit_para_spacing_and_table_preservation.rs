@@ -41,12 +41,17 @@
 //!    nothing about this one.
 //!
 //! 2. **A real `a:tbl` must survive an unrelated edit byte-for-byte.**
-//!    xenon-model has no typed table model at all — `GraphicFrame`'s own doc
-//!    comment (`crates/xenon-model/src/tree.rs`) states that internals stay
-//!    entirely bag-preserved, only `a:graphicData@uri` mined out. That
-//!    verbatim-preservation invariant is the one thing any future
-//!    row/column primitive would build on, and it is exactly what the four
-//!    absent table primitives would have had to not break. It has real
+//!    xenon-model's `GraphicFrame` additionally mines a table's own
+//!    grid/row-height/cell-text shape into a typed `Table` as of Gaps.md
+//!    §10 (`crates/xenon-model/src/tree.rs`'s own `Table`/`GraphicFrame::
+//!    table` doc comments) — but that mining is read-only, a copy taken
+//!    from the same bytes the bag already holds, never a serialization
+//!    source; internals otherwise stay entirely bag-preserved, exactly as
+//!    `GraphicFrame`'s own doc comment already stated before `Table`
+//!    existed. That verbatim-preservation invariant is the one thing any
+//!    future row/column primitive would build on, and it is exactly what
+//!    the four absent table primitives would have had to not break. It has
+//!    real
 //!    coverage today only in
 //!    `crates/xenon-model/tests/graphicframe_table_bag_preservation.rs`,
 //!    which reads `Test_Examples/pptx/lo_oox_table-shadow.pptx` — an ad hoc,
@@ -383,8 +388,13 @@ fn assert_spacing_and_tabs_survived(pptx_bytes: &[u8], cnvpr_id: u32, ctx: &str)
 }
 
 /// The table half of the same promise: the whole `a:tbl` subtree must come
-/// through byte-identical, AND still lift the one way xenon-model claims it
-/// does (uri typed, everything else bag-preserved).
+/// through byte-identical, AND still lift the way xenon-model claims it does
+/// (`uri` mined typed, grid/row-height/cell-text ALSO mined typed as of
+/// Gaps.md §10's `xenon_model::tree::Table` — both are read-only mined
+/// copies, never a serialization source — and every remaining byte,
+/// including the ones `Table` itself was mined from, still bag-preserved
+/// verbatim; see `Table`'s own doc comment, `crates/xenon-model/src/tree.rs`,
+/// for the exact typed-vs-opaque split).
 fn assert_table_survived(pptx_bytes: &[u8], ctx: &str) {
     let text = slide_text(pptx_bytes);
     assert!(
@@ -417,6 +427,34 @@ fn assert_table_survived(pptx_bytes: &[u8], ctx: &str) {
         Some(TABLE_URI),
         "{ctx}: a:graphicData@uri must still be mined verbatim"
     );
+    // The typed Table mining (Gaps.md §10) must also still resolve
+    // correctly post-edit -- TABLE_TBL is a real 2x2 grid with real cell
+    // text in every cell, so this exercises the same mining this file's
+    // sibling (`graphicframe_table_bag_preservation.rs`) proves against a
+    // real corpus file, here against a hand-built fixture that needs none.
+    let table = gf
+        .table
+        .as_ref()
+        .unwrap_or_else(|| panic!("{ctx}: a:tbl must still mine to Some(Table) after the edit"));
+    assert_eq!(
+        table.col_widths_emu,
+        vec![2_000_000, 3_000_000],
+        "{ctx}: col_widths_emu must still be mined verbatim from a:tblGrid/a:gridCol@w"
+    );
+    assert_eq!(table.rows.len(), 2, "{ctx}: TABLE_TBL has two a:tr");
+    for row in &table.rows {
+        assert_eq!(
+            row.height_emu, 370_840,
+            "{ctx}: each a:tr@h must still be mined verbatim"
+        );
+    }
+    let cell_text =
+        |r: usize, c: usize| -> &str { table.rows[r].cells[c].paragraphs[0][0].text.as_str() };
+    assert_eq!(cell_text(0, 0), "R1C1", "{ctx}: row 0 cell 0 text");
+    assert_eq!(cell_text(0, 1), "R1C2", "{ctx}: row 0 cell 1 text");
+    assert_eq!(cell_text(1, 0), "R2C1", "{ctx}: row 1 cell 0 text");
+    assert_eq!(cell_text(1, 1), "R2C2", "{ctx}: row 1 cell 1 text");
+
     let bag_text: String = gf
         .unknown
         .entries()
@@ -426,8 +464,8 @@ fn assert_table_survived(pptx_bytes: &[u8], ctx: &str) {
         .join("");
     assert!(
         bag_text.contains(TABLE_TBL),
-        "{ctx}: the whole a:tbl must still sit verbatim in the frame's UnknownBag \
-         (xenon-model has no typed table model to put it anywhere else); bag was: {bag_text:?}"
+        "{ctx}: the whole a:tbl must still sit verbatim in the frame's UnknownBag, byte-for-\
+         byte, unaffected by Table's own additional typed mining above; bag was: {bag_text:?}"
     );
 }
 

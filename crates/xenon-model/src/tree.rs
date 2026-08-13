@@ -1632,6 +1632,94 @@ pub struct GraphicRef {
     pub uri: String,
 }
 
+/// One `a:tbl` (DrawingML table), mined out of a `p:graphicFrame` whose
+/// `graphic_ref.uri` is the table graphic-data URI — [`GraphicFrame::table`]'s
+/// own doc comment states the "mined copy, not a serialization source"
+/// posture this struct follows; see that field for the full scope
+/// statement. Column count is `col_widths_emu.len()`; a row's own cell
+/// count may legitimately differ from it (a malformed/unusual deck) —
+/// consumers index defensively, never assuming the two agree, same as the
+/// pre-existing `xenon-core::table::RawTable` raw-byte scanner (a
+/// downstream crate this one cannot depend on or doc-link to — ARCH-REQ-1
+/// — described here only in prose) this type mirrors the scope of; see
+/// [`GraphicFrame::table`] for why the two nonetheless coexist rather than
+/// one replacing the other.
+///
+/// **Typed here** (this v0.1 slice's whole scope, deliberately narrow —
+/// Gaps.md §10 / SPEC-01 §7, SPEC-05):
+/// 1. the grid: column widths (`a:tblGrid/a:gridCol@w`) and row heights
+///    (`a:tr@h`), both EMU, authored values used verbatim (never
+///    reconciled against the graphic frame's own `p:xfrm/a:ext`, never
+///    recomputed from content);
+/// 2. each cell's own plain text, grouped by paragraph and run
+///    (`a:tc/a:txBody/a:p/a:r` — `a:t`'s decoded text content, plus a
+///    directly-authored `a:rPr@sz` when present).
+///
+/// **Still opaque** (all deliberate, none silently dropped — every byte
+/// named below still survives verbatim in [`GraphicFrame::unknown`], this
+/// struct just does not additionally expose it in typed form):
+/// - `a:tblPr@firstRow`/`@bandRow`/`a:tableStyleId` and the `tblStyleLst`
+///   part it points into — no banding, no theme-derived cell colors typed.
+/// - `a:tcPr` entirely — no per-cell fill, no borders-per-side, no
+///   vertical anchor, no cell margins.
+/// - `gridSpan`/`rowSpan`/`hMerge`/`vMerge` — merged cells are read as
+///   however many plain `a:tc` elements are actually present; no cell
+///   spans multiple grid positions in this type.
+/// - `a:br`/`a:fld` inside a paragraph, and every `a:rPr` attribute other
+///   than `@sz` (color, bold, italic, font, …) — only `a:r`'s own text and
+///   `@sz` are mined; a run's full [`Run`]/[`RunProps`] typed form is not
+///   reused here (see [`GraphicFrame::table`]'s own doc comment for why).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table {
+    /// `a:tblGrid/a:gridCol@w`, in document order, EMU, verbatim.
+    pub col_widths_emu: Vec<i64>,
+    /// `a:tr` elements, in document order.
+    pub rows: Vec<TableRow>,
+}
+
+/// One `a:tr`, mined as part of [`Table`] — see that struct's own doc
+/// comment for exact scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRow {
+    /// `a:tr@h`, EMU, verbatim; `0` if absent/unparseable (defensive
+    /// degrade, never a fabricated non-zero default — REL-REQ-5 posture,
+    /// same choice `xenon-core::table::RawTableRow::height_emu` already
+    /// makes for the identical field).
+    pub height_emu: i64,
+    /// `a:tc` elements, in document order.
+    pub cells: Vec<TableCell>,
+}
+
+/// One `a:tc`, mined as part of [`Table`]. Absent `a:txBody` (legal, if
+/// unusual) mines as zero paragraphs, never an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableCell {
+    /// `a:txBody/a:p` elements, each holding its own `a:r` runs, both in
+    /// document order.
+    pub paragraphs: Vec<Vec<TableRun>>,
+}
+
+/// One `a:r` inside a table cell's paragraph, mined as part of [`Table`].
+/// A run with no `a:t` at all mines as an empty-text entry rather than
+/// being dropped — structurally present, just nothing to shape (mirrors
+/// [`Paragraph::runs`]'s own posture for an equivalent case at the
+/// slide-body level).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRun {
+    /// `a:t`'s own decoded text content (the same
+    /// [`xenon_xml::text::element_text`] decode every typed [`Run::text`]
+    /// already goes through, applied here to a table's own `a:t` instead).
+    pub text: String,
+    /// This run's own directly-authored `a:rPr@sz` (hundredths of a
+    /// point), or `None` when absent/unparseable — no chain resolution
+    /// (`p:lstStyle`/theme/placeholder), "directly authored or nothing," a
+    /// deliberately narrower posture than [`RunProps`]'s own `sz` field
+    /// (which SPEC-01 does resolve through inheritance for slide-body
+    /// text) since a table cell's own inheritance chain is out of this
+    /// slice's scope entirely.
+    pub sz_centipt: Option<i32>,
+}
+
 /// `p:graphicFrame` — charts/tables/SmartArt/OLE frames (SPEC-01 §7,
 /// `GraphicFrame.graphic_ref`). Internals stay entirely bag-preserved
 /// (`a:graphic` in full, [`GraphicRef`]'s own doc comment explains why
@@ -1643,6 +1731,10 @@ pub struct GraphicRef {
 /// nothing paints for a `GraphicFrame` yet; only its bounds participate in
 /// layout (geometry/scene resolution), the same "framed; internals opaque"
 /// posture SPEC-01's own edge-case table names for an unknown graphic URI.
+/// **Exception, added on top of that posture rather than replacing it**:
+/// [`GraphicFrame::table`] additionally mines a table's own grid/cell-text
+/// content in typed form — see that field's own doc comment for exactly
+/// what changes and what does not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphicFrame {
     /// Derived identity.
@@ -1668,6 +1760,39 @@ pub struct GraphicFrame {
     /// unparseable (an anomaly worth a diagnostic — the frame still lifts,
     /// framed).
     pub graphic_ref: Option<GraphicRef>,
+    /// The graphic's own mined [`Table`] content — see that struct's own
+    /// doc comment for the exact typed-vs-opaque scope split. `None` in
+    /// three cases, deliberately not distinguished by this field alone (a
+    /// diagnostic, not a richer enum, marks the difference — see
+    /// `build_graphic_frame`'s own doc comment in `crates/xenon-model/src/
+    /// lift.rs` for which case a given `None` came from): this frame is
+    /// not a table at all (a chart/SmartArt/OLE frame — the overwhelmingly
+    /// common case, since most `GraphicFrame`s are not tables); it has an
+    /// `a:graphicData` but no `a:tbl` child to mine; or it has one but
+    /// `a:tblGrid` contains zero parseable `a:gridCol` entries (nothing to
+    /// lay a grid out with) — never a half-built [`Table`] with an empty
+    /// grid, same "never a fabricated non-empty shell" posture as every
+    /// other `Option`-typed field in this module.
+    ///
+    /// **This field is a MINED COPY, exactly like `graphic_ref.uri` above
+    /// — it changes nothing about round-trip.** `a:graphic` in full,
+    /// including this exact `a:tbl` subtree byte-for-byte, still sits
+    /// entirely inside [`GraphicFrame::unknown`] below: the lift's own
+    /// `build_graphic_frame` never calls `capture_children` on anything
+    /// under `a:graphic` (only `p:xfrm` is a capture candidate for this
+    /// struct), so nothing is removed from the bag to make room for this
+    /// field — [`crate::emit`]'s reconstruction path
+    /// (`emit_group_child_with_rewritten_xfrm` and every other
+    /// `GraphicFrame` emit site) reads only `xfrm`/`graphic_ref`/`unknown`
+    /// to rebuild `p:graphicFrame` bytes; `table` is never consulted
+    /// there, so it cannot desync emission even if a future edit changed
+    /// it (no edit op does, in this slice). A reader who wants the table's
+    /// grid/cell text can now read this field directly instead of
+    /// re-parsing `unknown`'s raw bytes (this project's pre-existing
+    /// `xenon-core::table` byte-scanner does exactly that re-parse today,
+    /// kept as-is rather than switched over in this slice — see that
+    /// module's own doc comment).
+    pub table: Option<Table>,
     /// Unmodeled attributes.
     pub unknown_attrs: Vec<RawAttr>,
     /// Unmodeled children (`p:nvGraphicFramePr`, `a:graphic` in full, …),

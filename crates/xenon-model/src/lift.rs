@@ -78,8 +78,8 @@ use crate::tree::{
     GraphicFrame, GraphicRef, GroupShape, HlinkClick, LiftedPart, LiftedPresentation, LnProps,
     NotesMasterIdRef, ParaProps, Paragraph, PctOrPts, PhRef, Picture, PointEl, Run, RunKind,
     RunProps, Shape, ShapeNode, ShapeTree, SizeEl, SizeEmu, SlideIdRef, SlideMasterIdRef, SpPr,
-    SpacingSpec, SrcRect, StrikeKind, TabAlignKind, TabList, TabStop, TextBody, UnderlineKind,
-    VertKind, WrapKind, Xfrm,
+    SpacingSpec, SrcRect, StrikeKind, TabAlignKind, TabList, TabStop, Table, TableCell, TableRow,
+    TableRun, TextBody, UnderlineKind, VertKind, WrapKind, Xfrm,
 };
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 use xenon_xml::text::{attr_value, element_text};
@@ -726,6 +726,131 @@ fn mine_graphic_uri(tree: &RawTree, ctx: &Ctx<'_>, frame: usize) -> Option<Strin
         Some(Some(uri)) => Some(uri),
         _ => None,
     }
+}
+
+/// Mine `p:graphicFrame/a:graphic/a:graphicData/a:tbl` into a typed
+/// [`Table`] — see that struct's own doc comment (`crates/xenon-model/src/
+/// tree.rs`) for the exact scope of what's mined vs left opaque, and
+/// [`GraphicFrame::table`]'s own doc comment for why this is safe to add
+/// without touching round-trip (a pure additional read over the same
+/// nodes [`mine_graphic_uri`] above already walks — never a
+/// `capture_children` call, never a bag mutation, same "mined copy" idiom
+/// as that function; `ctx` is taken `&Ctx`, not `&mut Ctx`, for the
+/// identical reason: nothing here allocates an id, pushes a diagnostic, or
+/// spends any part of the DM-REQ-19 bag-ceiling budget).
+///
+/// Does not itself check `a:graphicData@uri` against the table URI (same
+/// "let the shape of the content decide" posture
+/// `xenon-core::table::table_in_graphic_frame_bag`'s own doc comment
+/// argues against for a *caller-classified* bag scan — the difference
+/// here is this function has no external caller to rely on, so it simply
+/// looks for `a:tbl` itself: absent on a chart/SmartArt/OLE frame in
+/// practice since none of those graphic-data kinds nest a
+/// `a:tbl`-shaped child, so the `None` this returns for "not a table"
+/// and the `None` it would return for "a same-named-but-different-
+/// namespace element" are the same value for the same reason a missing
+/// child is always `None` here — `is_elem` already checks the
+/// `a:`/DrawingML namespace, not just the local name).
+fn mine_table(tree: &RawTree, ctx: &Ctx<'_>, frame: usize) -> Option<Table> {
+    let graphic = find_child(tree, &ctx.ns, frame, Family::Dml, b"graphic")?;
+    let graphic_data = find_child(tree, &ctx.ns, graphic, Family::Dml, b"graphicData")?;
+    let tbl = find_child(tree, &ctx.ns, graphic_data, Family::Dml, b"tbl")?;
+
+    let tbl_grid = find_child(tree, &ctx.ns, tbl, Family::Dml, b"tblGrid")?;
+    let (_, grid_children) = elem_parts(tree, tbl_grid)?;
+    let mut col_widths_emu = Vec::new();
+    for &col in grid_children {
+        if !ctx.ns.is_elem(tree, col, Family::Dml, b"gridCol") {
+            continue;
+        }
+        let Some((attrs, _)) = elem_parts(tree, col) else {
+            continue;
+        };
+        if let Some(Some(w)) = parse_num::<i64>(attrs, b"w") {
+            col_widths_emu.push(w);
+        }
+    }
+    // Nothing to lay a grid out with -- REL-REQ-5: never a half-built
+    // `Table` with an empty grid (mirrors `table_in_graphic_frame_bag`'s
+    // identical guard).
+    if col_widths_emu.is_empty() {
+        return None;
+    }
+
+    let (_, tbl_children) = elem_parts(tree, tbl)?;
+    let mut rows = Vec::new();
+    for &tr in tbl_children {
+        if !ctx.ns.is_elem(tree, tr, Family::Dml, b"tr") {
+            continue;
+        }
+        rows.push(mine_table_row(tree, ctx, tr));
+    }
+
+    Some(Table {
+        col_widths_emu,
+        rows,
+    })
+}
+
+/// One `a:tr`, mined as part of [`mine_table`].
+fn mine_table_row(tree: &RawTree, ctx: &Ctx<'_>, tr: usize) -> TableRow {
+    let Some((attrs, children)) = elem_parts(tree, tr) else {
+        return TableRow {
+            height_emu: 0,
+            cells: Vec::new(),
+        };
+    };
+    let height_emu = parse_num::<i64>(attrs, b"h").flatten().unwrap_or(0);
+    let mut cells = Vec::new();
+    for &tc in children {
+        if !ctx.ns.is_elem(tree, tc, Family::Dml, b"tc") {
+            continue;
+        }
+        cells.push(mine_table_cell(tree, ctx, tc));
+    }
+    TableRow { height_emu, cells }
+}
+
+/// One `a:tc`, mined as part of [`mine_table`]. Absent `a:txBody` mines as
+/// zero paragraphs (legal, common — e.g. a banded table's own corner
+/// cell), never an error.
+fn mine_table_cell(tree: &RawTree, ctx: &Ctx<'_>, tc: usize) -> TableCell {
+    let mut paragraphs = Vec::new();
+    if let Some(txbody) = find_child(tree, &ctx.ns, tc, Family::Dml, b"txBody") {
+        if let Some((_, children)) = elem_parts(tree, txbody) {
+            for &p in children {
+                if !ctx.ns.is_elem(tree, p, Family::Dml, b"p") {
+                    continue;
+                }
+                paragraphs.push(mine_table_paragraph(tree, ctx, p));
+            }
+        }
+    }
+    TableCell { paragraphs }
+}
+
+/// One `a:p`'s own `a:r*` runs, mined as part of [`mine_table`]. A run
+/// with no `a:t` at all mines as an empty-text entry rather than being
+/// dropped (see [`TableRun`]'s own doc comment).
+fn mine_table_paragraph(tree: &RawTree, ctx: &Ctx<'_>, p: usize) -> Vec<TableRun> {
+    let mut runs = Vec::new();
+    let Some((_, children)) = elem_parts(tree, p) else {
+        return runs;
+    };
+    for &r in children {
+        if !ctx.ns.is_elem(tree, r, Family::Dml, b"r") {
+            continue;
+        }
+        let text = find_child(tree, &ctx.ns, r, Family::Dml, b"t")
+            .and_then(|t| element_text(tree, t).ok())
+            .unwrap_or_default();
+        let sz_centipt = find_child(tree, &ctx.ns, r, Family::Dml, b"rPr")
+            .and_then(|rpr| elem_parts(tree, rpr))
+            .and_then(|(attrs, _)| parse_num::<i32>(attrs, b"sz"))
+            .flatten();
+        runs.push(TableRun { text, sz_centipt });
+    }
+    runs
 }
 
 // ---------------------------------------------------------------- trials
@@ -2745,7 +2870,14 @@ fn build_cxn(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Shape> {
 /// `a:xfrm` in [`build_sppr`], which this mirrors attr-for-attr.
 /// `p:nvGraphicFramePr` and `a:graphic` both stay bag-preserved wholesale;
 /// [`mine_graphic_uri`] mines the `uri` separately, the same "mined copy,
-/// bag keeps the bytes" posture as [`mine_blip_rels`].
+/// bag keeps the bytes" posture as [`mine_blip_rels`]. [`mine_table`]
+/// additionally mines a table's own grid/cell-text content the identical
+/// way — see that function's own doc comment and
+/// [`crate::tree::GraphicFrame::table`]'s for the full scope statement;
+/// `None` for any non-table frame (the common case) is deliberately not
+/// diagnosed as an anomaly, unlike a missing `graphic_ref.uri` above —
+/// "not a table" is the expected shape for a chart/SmartArt/OLE frame, not
+/// a malformed one.
 fn build_graphic_frame(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<GraphicFrame> {
     let (cnvpr_id, name, nv) = mine_cnvpr(tree, ctx, at.node, b"nvGraphicFramePr")?;
     let id = ctx.alloc_id(cnvpr_id);
@@ -2761,6 +2893,7 @@ fn build_graphic_frame(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Optio
             None
         }
     };
+    let table = mine_table(tree, ctx, at.node);
     let mut claimed = false;
     let cap = {
         let ns = &ctx.ns;
@@ -2795,6 +2928,7 @@ fn build_graphic_frame(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Optio
         ph,
         xfrm,
         graphic_ref,
+        table,
         unknown_attrs: attrs.to_vec(),
         unknown: cap.bag,
         at,
