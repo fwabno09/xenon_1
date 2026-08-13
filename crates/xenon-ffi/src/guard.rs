@@ -28,13 +28,21 @@
 //! not apply to them. The one symbol still missing, `xn_capabilities`,
 //! must keep that property once it exists.
 //!
-//! Note what containment does *not* buy at this boundary yet: a contained
-//! panic returns `E_INTERNAL` and [`crate::registry`] puts the slot back
-//! to `IDLE`, because App L C.3's `POISONED` state is not implemented. A
-//! caller can therefore keep using a handle whose engine panicked
-//! mid-operation. That is recorded in `registry`'s own module doc comment
-//! as well; it is stated here too because this is the module a reader
-//! comes to when asking what happens after a panic.
+//! **What containment buys at this boundary.** A contained panic returns
+//! `E_INTERNAL` and [`crate::registry::with_engine`] moves the slot to its
+//! `POISONED` state instead of back to `IDLE` — App L C.3's "`POISONED`"
+//! state, closing the gap this comment used to describe as unimplemented.
+//! [`call_guarded`] itself only ever hands back a plain `Result`, which is
+//! enough for callers (like [`crate::open_guarded`]) that run before any
+//! slot exists to poison; [`call_guarded_tagged`] is the variant
+//! [`crate::registry::with_engine`]'s callers use instead, because by the
+//! time a bare `Result<T, XnError>` reaches `with_engine` a caught panic
+//! has already been flattened into an ordinary-looking `Err` carrying
+//! `XnCode::Internal` — indistinguishable, as a mere code, from an engine
+//! method that legitimately returns `E_INTERNAL` on its own account. See
+//! [`crate::registry::BodyOutcome`]'s own doc comment for the rest of that
+//! argument; this module's half of it is just: carry the "was this
+//! specifically a caught panic" fact out as a tag, not as a number.
 //!
 //! [`call_guarded`] never changes the *result* of a call that returns
 //! normally (`Ok`/`Err(XnError)` both pass through byte-for-byte) --- it
@@ -45,6 +53,56 @@
 //! cannot interpret.
 
 use xenon_core::error::{XnCode, XnError};
+
+/// [`call_guarded_tagged`]'s outcome: the same normal-vs-panic distinction
+/// [`call_guarded`] itself collapses away, kept structurally intact for a
+/// caller (namely [`crate::registry::with_engine`]'s callers) that needs
+/// to act differently on a caught panic than on an ordinary `Err`.
+pub enum Guarded<T> {
+    /// `f` ran to completion; `Ok` and an ordinary `Err` both land here —
+    /// no panic occurred.
+    Ran(Result<T, XnError>),
+    /// `f` panicked; caught and converted to the carried [`XnError`]
+    /// (`XnCode::Internal`), identical construction to what
+    /// [`call_guarded`] itself would have returned.
+    Panicked(XnError),
+}
+
+impl<T> Guarded<T> {
+    /// Collapse to the plain `Result<T, XnError>` [`call_guarded`] itself
+    /// returns, for a caller that has no need to distinguish.
+    fn into_result(self) -> Result<T, XnError> {
+        match self {
+            Guarded::Ran(result) => result,
+            Guarded::Panicked(err) => Err(err),
+        }
+    }
+}
+
+/// [`call_guarded`]'s tagged sibling: identical containment behavior
+/// (same `catch_unwind`, same `stage`-labeled `E_INTERNAL` construction on
+/// a caught panic), but returned as a [`Guarded`] so a caller can tell a
+/// caught panic apart from an ordinary `Err` `f` returned on its own
+/// account — the structural fact [`crate::registry::with_engine`] needs to
+/// decide `POISONED` vs `IDLE` on exit. [`call_guarded`] is implemented in
+/// terms of this function, not the other way around, so the two can never
+/// disagree about what counts as a panic.
+pub fn call_guarded_tagged<F, T>(stage: &str, f: F) -> Guarded<T>
+where
+    F: FnOnce() -> Result<T, XnError>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => Guarded::Ran(result),
+        Err(payload) => Guarded::Panicked(XnError::new(
+            XnCode::Internal,
+            stage,
+            format!(
+                "E_INTERNAL: panic contained at the FFI boundary: {}",
+                panic_message(payload.as_ref())
+            ),
+        )),
+    }
+}
 
 /// Run `f` with its panics contained: a normal `Ok`/`Err` return passes
 /// through unchanged; a panic inside `f` (including one from a transitive
@@ -59,17 +117,7 @@ pub fn call_guarded<F, T>(stage: &str, f: F) -> Result<T, XnError>
 where
     F: FnOnce() -> Result<T, XnError>,
 {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(result) => result,
-        Err(payload) => Err(XnError::new(
-            XnCode::Internal,
-            stage,
-            format!(
-                "E_INTERNAL: panic contained at the FFI boundary: {}",
-                panic_message(payload.as_ref())
-            ),
-        )),
-    }
+    call_guarded_tagged(stage, f).into_result()
 }
 
 /// Best-effort human-readable text for a `catch_unwind` payload. `panic!`
