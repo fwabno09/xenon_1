@@ -335,8 +335,9 @@
 //! verify_document` (a real `.pptx` -> [`xenon_verify::report::Report`]
 //! run) instead of a render, writing the bundle's `report.json` member --
 //! see `xenon_core::bundle`'s own module doc comment for the exact bundle
-//! shape this produces and does not yet produce (`stage_trace.json`
-//! remains absent, same as before). `--op` defaults to `render` (every
+//! shape this produces. (`stage_trace.json` was absent when this paragraph
+//! was written; as of SPEC-19 round 4 a `--op render` bundle carries it --
+//! `xenon_core::trace`.) `--op` defaults to `render` (every
 //! existing invocation that never passes it keeps behaving exactly as
 //! before this flag existed); `--slide`/`--scale`/`--format` are rejected
 //! together with `--op verify` rather than silently ignored, since
@@ -584,9 +585,10 @@ usage:
                    full repository-wide search behind this)
 
 `debug-bundle --op verify` covers SPEC-19 OBS-REQ-7's `report.json` member
-(a real xenon_core::verify::verify_document run); `stage_trace.json` still
-does not exist in any bundle (this workspace has no OBS-REQ-6 render-trace
-producer yet, see crates/xenon-core/src/bundle.rs's own doc comment).
+(a real xenon_core::verify::verify_document run); `debug-bundle --op render`
+now also writes `stage_trace.json`, the OBS-REQ-6 render trace of that exact
+captured render (there is no `--debug-trace` flag: a bundle is the only
+place a trace is produced so far -- see crates/xenon-core/src/trace.rs).
 `xenon repro` reproduces either op automatically from the bundle's own
 recorded manifest.json 'op' field -- no --op flag needed on repro itself.
 
