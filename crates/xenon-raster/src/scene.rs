@@ -577,7 +577,50 @@ pub enum PathKind {
         /// symmetric), unclamped for the identical reason.
         adj2: i32,
     },
+    /// An `a:custGeom` (NOT a preset — this enum's first non-`prstGeom`
+    /// kind) whose own `<a:pathLst>` is a single straight-line sub-path:
+    /// one `a:moveTo` followed only by `a:lnTo`s and an optional trailing
+    /// `a:close` (`xenon_core::shape_kind`'s own `cust_geom_kind` is the
+    /// producer, and rejects everything else — curves, multiple
+    /// sub-paths, a degenerate point count — back to the pre-existing
+    /// honest `Rect` bounding-box fallback). An *unclosed* authored path
+    /// is treated as implicitly closed for filling, exactly what real
+    /// PowerPoint does with a filled open freeform (the driving fixture,
+    /// `Test_Examples/pptx/
+    /// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`, authors
+    /// its layout's "Freeform 7" wedge unclosed).
+    ///
+    /// Vertices are stored as fractions of the path's own declared
+    /// `<a:path w= h=>` local box in Pct1000-style units (x100_000, the
+    /// same raw unit [`Self::RoundRect`]'s own `radius_pct1000` already
+    /// carries), in a fixed-capacity array so `PathKind` stays
+    /// `Copy`/`Eq` (the established constraint every data-carrying
+    /// variant here honors with plain `i32`s) — a custom path with more
+    /// than [`CUSTOM_POLYGON_MAX_POINTS`] vertices stays on the `Rect`
+    /// fallback (the producer never emits an overflowing variant), a
+    /// disclosed capacity, not a silent truncation. See
+    /// [`Self::custom_polygon_local_points`] for the conversion into the
+    /// shared centered `[-1,1]^2` local frame every polygon kind paints
+    /// through.
+    CustomPolygon {
+        /// The path's own vertices as `(x, y)` fractions of its declared
+        /// `w`/`h` local box, x100_000 (`0..=100_000` for a point inside
+        /// the box; ECMA permits coordinates outside it, carried as-is).
+        /// Only the first `len` entries are meaningful; the rest are
+        /// zero-filled padding.
+        pts: [(i32, i32); CUSTOM_POLYGON_MAX_POINTS],
+        /// How many leading entries of `pts` are real vertices
+        /// (`3..=CUSTOM_POLYGON_MAX_POINTS` by construction — the
+        /// producer rejects degenerate counts).
+        len: u8,
+    },
 }
+
+/// [`PathKind::CustomPolygon`]'s fixed vertex capacity — enough for every
+/// straight-line freeform in the driving fixture (3–5 vertices each)
+/// with headroom, small enough that `PathKind` (stored per shape in
+/// plain `(ObjectId, PathKind)` tables) stays cheap to copy.
+pub const CUSTOM_POLYGON_MAX_POINTS: usize = 12;
 
 impl PathKind {
     /// This kind's straight-edge polygon vertices, in the shared centered
@@ -596,7 +639,9 @@ impl PathKind {
     /// (non-self-intersecting) polygon in one consistent winding order —
     /// required for `crate::backend`'s nonzero-winding fill rule to paint
     /// the polygon's true interior rather than a self-overlapping
-    /// "bowtie".
+    /// "bowtie". Also `None` for [`Self::CustomPolygon`], whose vertices
+    /// are per-shape data, not a `'static` list at all — see
+    /// [`Self::custom_polygon_local_points`].
     #[must_use]
     pub fn polygon_points(self) -> Option<&'static [(f32, f32)]> {
         match self {
@@ -610,7 +655,8 @@ impl PathKind {
             | PathKind::CurvedConnector4 { .. }
             | PathKind::CurvedConnector5 { .. }
             | PathKind::Snip1Rect { .. }
-            | PathKind::Snip2SameRect { .. } => None,
+            | PathKind::Snip2SameRect { .. }
+            | PathKind::CustomPolygon { .. } => None,
             // Top, right, bottom, left edge midpoints, in that order.
             PathKind::Diamond => Some(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
             // Top-left, bottom-left, bottom-right — right angle at
@@ -1023,6 +1069,35 @@ impl PathKind {
                     lf(0.0, by1),
                     lf(0.0, tx1),
                 ])
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::CustomPolygon`]'s own per-shape vertices, converted from
+    /// their stored x100_000 path-box fractions into the same centered
+    /// `[-1,1]^2` local frame [`Self::polygon_points`]/[`Self::
+    /// arrow_points`] share (`lf = 2 * frac - 1`, the identical
+    /// conversion those methods' doc comments already establish), ready
+    /// for the same `fill_quad_polygon`/`stroke_quad_polygon` backend
+    /// primitives every fixed polygon kind paints through. Returns the
+    /// fixed-capacity array plus the real vertex count (the caller
+    /// slices `&points[..n]`); `None` for every other kind (mirrors
+    /// [`Self::arrow_points`]'s split).
+    #[must_use]
+    pub fn custom_polygon_local_points(
+        self,
+    ) -> Option<([(f32, f32); CUSTOM_POLYGON_MAX_POINTS], usize)> {
+        match self {
+            PathKind::CustomPolygon { pts, len } => {
+                #[allow(clippy::cast_precision_loss)]
+                let lf = |v: i32| -> f32 { (f64::from(v) / 100_000.0 * 2.0 - 1.0) as f32 };
+                let n = usize::from(len).min(CUSTOM_POLYGON_MAX_POINTS);
+                let mut out = [(0.0f32, 0.0f32); CUSTOM_POLYGON_MAX_POINTS];
+                for (slot, &(x, y)) in out.iter_mut().zip(pts.iter()).take(n) {
+                    *slot = (lf(x), lf(y));
+                }
+                Some((out, n))
             }
             _ => None,
         }
@@ -1959,6 +2034,36 @@ mod tests {
             quad_px.iter().any(|c| !aabb_corners.contains(c)),
             "a rotated shape's true quad must diverge from its bounding box's own \
              corners: quad_px = {quad_px:?}, aabb corners = {aabb_corners:?}"
+        );
+    }
+
+    /// [`PathKind::CustomPolygon`]'s stored x100_000 path-box fractions
+    /// convert into the shared centered `[-1,1]^2` local frame via the
+    /// same `lf = 2 * frac - 1` mapping every other kind's doc comment
+    /// establishes -- box corners land exactly on the frame corners, the
+    /// box center on the origin, and every other kind returns `None`.
+    #[test]
+    fn custom_polygon_local_points_maps_fractions_into_the_centered_frame() {
+        let mut pts = [(0i32, 0i32); CUSTOM_POLYGON_MAX_POINTS];
+        pts[0] = (0, 0);
+        pts[1] = (100_000, 0);
+        pts[2] = (50_000, 100_000);
+        let kind = PathKind::CustomPolygon { pts, len: 3 };
+        let (local, n) = kind
+            .custom_polygon_local_points()
+            .expect("CustomPolygon converts");
+        assert_eq!(n, 3);
+        assert_eq!(&local[..3], &[(-1.0, -1.0), (1.0, -1.0), (0.0, 1.0)]);
+        assert_eq!(
+            PathKind::Rect.custom_polygon_local_points(),
+            None,
+            "every non-CustomPolygon kind must return None"
+        );
+        assert_eq!(
+            kind.polygon_points(),
+            None,
+            "CustomPolygon's vertices are per-shape data, never a 'static \
+             preset list"
         );
     }
 }

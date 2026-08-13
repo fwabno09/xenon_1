@@ -49,10 +49,11 @@ use crate::text::{
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
-    resolve_slide_fills_with_chain, resolve_slide_gradient_fills_with_chain,
-    resolve_slide_shadows, resolve_slide_soft_edges, resolve_slide_stroke_arrow_ends,
-    resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
-    show_master_sp, ClrMap, ColorScheme, FontScheme, ResolvedOuterShadow, ResolvedSoftEdge,
+    resolve_slide_fill_overlay_gradients, resolve_slide_fills_with_chain,
+    resolve_slide_gradient_fills_with_chain, resolve_slide_shadows, resolve_slide_soft_edges,
+    resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
+    resolve_slide_strokes_with_chain, show_master_sp, ClrMap, ColorScheme, FontScheme,
+    ResolvedGradient, ResolvedOuterShadow, ResolvedSoftEdge,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -901,6 +902,12 @@ pub fn resolve_slide_scene_with_theme(
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
 
+    // `a:fillOverlay` gradients over blip-filled shapes (the v1
+    // image-slot substitution `apply_fill_overlay_gradients`'s own doc
+    // comment discloses) -- after `images`/`gradients` both exist, before
+    // the inherited background tiers below merge their own tables in.
+    apply_fill_overlay_gradients(&lifted.tree, &clr_map, &scheme, &mut images, &mut gradients);
+
     // RD-BG-1's slideLayout tier: a slideLayout's own top-level
     // `p:spTree` shapes that are NOT placeholders are layout-level
     // decorative background content -- real PowerPoint composites them
@@ -1085,19 +1092,32 @@ fn resolve_gradients_for(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<(ObjectId, LinearGradient)> {
-    theme_raw
-        .map(|theme_tree| {
-            resolve_slide_gradient_fills_with_chain(
-                tree,
-                layout_tree,
-                master_tree,
-                theme_tree,
-                clr_map,
-                scheme,
-            )
-        })
-        .unwrap_or_default()
-        .into_iter()
+    densify_resolved_gradients(
+        theme_raw
+            .map(|theme_tree| {
+                resolve_slide_gradient_fills_with_chain(
+                    tree,
+                    layout_tree,
+                    master_tree,
+                    theme_tree,
+                    clr_map,
+                    scheme,
+                )
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// The shared [`ResolvedGradient`] -> raster [`LinearGradient`]
+/// conversion (densify to [`GRADIENT_LUT_STEPS`] samples, convert each
+/// to straight-alpha [`Rgba8`]) -- factored out of
+/// [`resolve_gradients_for`] so the fill-overlay slice
+/// ([`resolve_slide_fill_overlay_gradients`]) converts its own resolved
+/// gradients through the identical path rather than a drifting copy.
+fn densify_resolved_gradients(
+    list: Vec<(ObjectId, ResolvedGradient)>,
+) -> Vec<(ObjectId, LinearGradient)> {
+    list.into_iter()
         .map(|(id, grad)| {
             let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
             let stops = dense
@@ -1121,6 +1141,31 @@ fn resolve_gradients_for(
             )
         })
         .collect()
+}
+
+/// The fill-overlay v1 approximation's assembly step
+/// ([`resolve_slide_fill_overlay_gradients`]'s own doc comment has the
+/// full disclosure): each overlay-bearing blip-filled shape's IMAGE
+/// entry is withdrawn and its resolved overlay gradient takes the
+/// gradient slot instead -- `retain` before `extend` so the overlay
+/// entry is the one `paint_scene`'s first-match lookup finds even if a
+/// style-ref gradient had also resolved for the same shape. A tree with
+/// no overlays (the overwhelmingly common case) is a cheap no-op.
+fn apply_fill_overlay_gradients(
+    tree: &ShapeTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    images: &mut Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+    gradients: &mut Vec<(ObjectId, LinearGradient)>,
+) {
+    let overlays = resolve_slide_fill_overlay_gradients(tree, clr_map, scheme);
+    if overlays.is_empty() {
+        return;
+    }
+    let overlay_ids: Vec<ObjectId> = overlays.iter().map(|(id, _)| *id).collect();
+    images.retain(|(id, _, _)| !overlay_ids.contains(id));
+    gradients.retain(|(id, _)| !overlay_ids.contains(id));
+    gradients.extend(densify_resolved_gradients(overlays));
 }
 
 /// A `p:sp`/`p:pic`/`p:cxnSp`/`p:graphicFrame` node with no `p:nvPr/p:ph`
@@ -1278,7 +1323,14 @@ fn resolve_inherited_background_shapes(
     let text_insets = resolve_slide_text_insets(&bg_tree);
     let paragraph_spacing = resolve_slide_paragraph_spacing(&bg_tree);
     let paragraph_bullets = resolve_slide_paragraph_bullets(&bg_tree);
-    let images = resolve_slide_images(&bg_tree, package, part_name);
+    let mut images = resolve_slide_images(&bg_tree, package, part_name);
+
+    // Same fill-overlay substitution the slide's own assembly applies
+    // (`apply_fill_overlay_gradients`) -- the driving fixture's own
+    // overlay-bearing shape ("Freeform 10") lives in a LAYOUT tree, so
+    // this tier needs it just as much as the slide's own.
+    let mut gradients = gradients;
+    apply_fill_overlay_gradients(&bg_tree, clr_map, scheme, &mut images, &mut gradients);
 
     Some(InheritedBackgroundShapes {
         scene,

@@ -1143,6 +1143,36 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
+            PathKind::CustomPolygon { .. } => {
+                // An `a:custGeom` straight-line freeform's own authored
+                // vertices (`PathKind::CustomPolygon`'s doc comment;
+                // `xenon_core::shape_kind::cust_geom_kind` is the
+                // producer), inscribed in `quad`'s true parallelogram --
+                // painted through the exact same
+                // `fill_quad_polygon`/`stroke_quad_polygon` primitives
+                // every fixed polygon kind above uses; `points` here just
+                // comes from the shape's own path data instead of a
+                // `'static` per-preset list (which is why this arm cannot
+                // share the `polygon_points` group arm above), already
+                // converted to the identical centered `[-1,1]^2` local
+                // frame by `custom_polygon_local_points`. Degenerate data
+                // (`len < 3`, never produced) would paint nothing, same
+                // "degrade, don't panic" posture as the polygon arm's own
+                // empty-slice fallback.
+                if let Some((pts, n)) = kind.custom_polygon_local_points() {
+                    let points = &pts[..n];
+                    if let Some(image) = &image {
+                        backend.fill_quad_polygon_image(&quad, points, image);
+                    } else if let Some(gradient) = gradient {
+                        backend.fill_quad_polygon_gradient(&quad, points, gradient);
+                    } else if let Some(fill) = fill {
+                        backend.fill_quad_polygon(&quad, points, fill);
+                    }
+                    if let Some(stroke) = stroke {
+                        backend.stroke_quad_polygon(&quad, points, stroke, width_px, style);
+                    }
+                }
+            }
         }
         // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
         // — within one shape, not across shapes). A shape may have

@@ -15,9 +15,15 @@
 //! their own `PathKind` variant each: ECMA-376 defines each of those
 //! flowchart presets' own *filled* region as literally the same path its
 //! target geometry already uses).
-//! Everything else (`custGeom`, any of the other ~163 presets, or no
-//! `prstGeom` at all) resolves to `PathKind::Rect` — the bounding box, an
-//! honest under-approximation, never a fabricated outline.
+//! Everything else (any of the other ~163 presets, or no geometry child
+//! at all) resolves to `PathKind::Rect` — the bounding box, an honest
+//! under-approximation, never a fabricated outline. `a:custGeom` (not a
+//! preset at all) gets one real slice of its own ([`cust_geom_kind`]):
+//! a single straight-line sub-path (`moveTo` + `lnTo`* + optional
+//! `close`) resolves to the shape's actual authored polygon
+//! ([`xenon_raster::scene::PathKind::CustomPolygon`]); any custom
+//! geometry beyond that scope (curve ops, multiple sub-paths, more than
+//! the fixed vertex capacity) stays on the same honest `Rect` fallback.
 //!
 //! `roundRect` (below) is this module's first preset whose own `avLst`
 //! guide is actually read rather than only recognized-and-defaulted: its
@@ -37,7 +43,7 @@
 
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{ShapeNode, ShapeTree};
-use xenon_raster::scene::PathKind;
+use xenon_raster::scene::{PathKind, CUSTOM_POLYGON_MAX_POINTS};
 use xenon_xml::emit::UnknownBag;
 
 use crate::table::{table_in_graphic_frame_bag, RawTable};
@@ -330,6 +336,170 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
     prst_geom_kind(sp_pr_bag).unwrap_or(PathKind::Rect)
 }
 
+/// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:custGeom` child
+/// (`a:prstGeom`'s ECMA-376 choice-group sibling — a shape carries one
+/// or the other, never both) and, when the custom geometry is a single
+/// straight-line sub-path, map it to
+/// [`PathKind::CustomPolygon`] carrying the path's own authored
+/// vertices. `None` — the caller's pre-existing honest
+/// [`PathKind::Rect`] bounding-box fallback — for everything outside
+/// that scope.
+///
+/// **Disclosed v1 scope** (driven by `Test_Examples/pptx/
+/// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide1's
+/// layout, whose three "Freeform" wedges are all exactly this shape of
+/// data): the `<a:pathLst>` must contain exactly one `<a:path>` whose
+/// ops are one leading `a:moveTo` followed only by `a:lnTo`s and at most
+/// one trailing `a:close`. Anything else — `a:arcTo`/`a:cubicBezTo`/
+/// `a:quadBezTo` curve ops, a second sub-path, ops after the `close`, a
+/// missing/non-positive `<a:path w= h=>` local box (both attributes are
+/// required here; ECMA marks them optional, but every fixture freeform
+/// declares them and a absent box leaves the authored points with no
+/// defined denominator), fewer than 3 distinct vertices, or more than
+/// [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`] — returns `None`
+/// rather than guessing. An *unclosed* path (Freeform 7's own authored
+/// state) is accepted and filled via its implicit close, exactly what
+/// real PowerPoint renders; a final `lnTo` back onto the start point
+/// (Freeform 6/10's authored state) is deduplicated so the polygon's
+/// vertex list stays simple.
+///
+/// Vertices are converted to Pct1000-style x100_000 fractions of the
+/// declared path box (the same raw unit `roundRect`'s own
+/// `radius_pct1000` already uses), rounded to the nearest unit —
+/// coordinates outside `[0, w]`/`[0, h]` (legal in ECMA) convert to
+/// fractions outside `0..=100_000` and are carried as-is.
+///
+/// Same evidence tier as [`extract_adj_guide_value`]: a raw-`str` scan
+/// of the already-captured bag entry (this module's own established
+/// "scan the bag, no general XML parser" technique), correct for the
+/// canonical single-quoted-free serialization every real-world producer
+/// in this corpus emits, not a general XML parser.
+#[must_use]
+pub fn cust_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
+    let cust_geom_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"custGeom".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(cust_geom_bytes).ok()?;
+
+    // Exactly one `<a:path>` sub-path. `find_path_element` skips
+    // `<a:pathLst`'s own shared prefix by checking the delimiter byte.
+    let first_path = find_path_element(text, 0)?;
+    let path_body_start = text[first_path..].find('>')? + first_path + 1;
+    if text.as_bytes().get(path_body_start.wrapping_sub(2)) == Some(&b'/') {
+        return None; // self-closing <a:path/>: no ops at all.
+    }
+    let path_body_end = text[path_body_start..].find("</a:path>")? + path_body_start;
+    if find_path_element(text, path_body_end).is_some() {
+        return None; // a second sub-path: outside this slice's scope.
+    }
+
+    let w: i64 = extract_own_attr(text, first_path, "w")?.parse().ok()?;
+    let h: i64 = extract_own_attr(text, first_path, "h")?.parse().ok()?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+
+    // Walk the ops in authored order. Only `moveTo`(first)/`lnTo`/
+    // `close`(last) are in scope; any other op tag bails.
+    let body = &text[path_body_start..path_body_end];
+    let mut pts: Vec<(i64, i64)> = Vec::new();
+    let mut closed = false;
+    let mut idx = 0usize;
+    while let Some(rel) = body[idx..].find("<a:") {
+        let tag_start = idx + rel;
+        let name_rest = &body[tag_start + 3..];
+        if name_rest.starts_with("moveTo") {
+            if !pts.is_empty() || closed {
+                return None; // a second moveTo = a second sub-path.
+            }
+            let (pt, after) = read_pt(body, tag_start)?;
+            pts.push(pt);
+            idx = after;
+        } else if name_rest.starts_with("lnTo") {
+            if pts.is_empty() || closed {
+                return None; // lnTo before moveTo, or ops after close.
+            }
+            let (pt, after) = read_pt(body, tag_start)?;
+            pts.push(pt);
+            idx = after;
+        } else if name_rest.starts_with("close") {
+            if pts.is_empty() || closed {
+                return None;
+            }
+            closed = true;
+            idx = tag_start + 3;
+        } else if name_rest.starts_with("pt") {
+            // A stray `<a:pt>` outside a moveTo/lnTo wrapper — malformed
+            // for this scope (read_pt consumes the well-formed ones).
+            return None;
+        } else {
+            // arcTo / cubicBezTo / quadBezTo / anything unrecognized:
+            // honest Rect fallback, never an approximated curve.
+            return None;
+        }
+    }
+
+    // A final `lnTo` landing exactly back on the start point is the
+    // path's own explicit closing edge (Freeform 6/10's authored form)
+    // — drop it so the vertex list stays a simple polygon; filling
+    // closes implicitly either way (`closed` itself needs no vertex).
+    while pts.len() > 1 && pts.last() == pts.first() {
+        pts.pop();
+    }
+    if pts.len() < 3 || pts.len() > CUSTOM_POLYGON_MAX_POINTS {
+        return None;
+    }
+
+    // x100_000 path-box fractions, nearest-unit rounding. f64 is exact
+    // here for every plausible ST_Coordinate magnitude (|x| * 100_000
+    // well below 2^53).
+    #[allow(clippy::cast_possible_truncation)]
+    let frac = |v: i64, denom: i64| -> Option<i32> {
+        let f = (v as f64) * 100_000.0 / (denom as f64);
+        let r = f.round();
+        if r.abs() > f64::from(i32::MAX) {
+            return None;
+        }
+        Some(r as i32)
+    };
+    let mut arr = [(0i32, 0i32); CUSTOM_POLYGON_MAX_POINTS];
+    for (slot, &(x, y)) in arr.iter_mut().zip(pts.iter()) {
+        *slot = (frac(x, w)?, frac(y, h)?);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let len = pts.len() as u8;
+    Some(PathKind::CustomPolygon { pts: arr, len })
+}
+
+/// Find the next real `<a:path>` element start at or after `from` —
+/// specifically NOT `<a:pathLst`, whose tag shares the same prefix: the
+/// byte right after the name must end the name (space, `>`, or `/`).
+fn find_path_element(text: &str, from: usize) -> Option<usize> {
+    let mut idx = from;
+    while let Some(rel) = text[idx..].find("<a:path") {
+        let start = idx + rel;
+        match text.as_bytes().get(start + 7) {
+            Some(b' ' | b'>' | b'/') => return Some(start),
+            _ => idx = start + 7,
+        }
+    }
+    None
+}
+
+/// Read the `<a:pt x=".." y=".."/>` inside a `moveTo`/`lnTo` op whose tag
+/// starts at `op_start`; returns the parsed point and the index just past
+/// the pt tag's own attribute span (enough for the caller's scan to make
+/// forward progress without re-matching this same pt).
+fn read_pt(body: &str, op_start: usize) -> Option<((i64, i64), usize)> {
+    let pt_start = body[op_start..].find("<a:pt")? + op_start;
+    let x: i64 = extract_own_attr(body, pt_start, "x")?.parse().ok()?;
+    let y: i64 = extract_own_attr(body, pt_start, "y")?.parse().ok()?;
+    let pt_end = body[pt_start..].find('>')? + pt_start + 1;
+    Some(((x, y), pt_end))
+}
+
 /// Every shape in `tree` whose `prstGeom` resolves to something other
 /// than the default [`PathKind::Rect`] (i.e. currently: every `ellipse`)
 /// — deliberately not a full `(id, kind)` table for every shape, since
@@ -350,7 +520,14 @@ fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                 if let Some(sp_pr) = &s.sp_pr {
-                    if let Some(kind) = prst_geom_kind(&sp_pr.unknown) {
+                    // `a:prstGeom` and `a:custGeom` are an ECMA choice
+                    // group (one or the other, never both), so the
+                    // `or_else` is a true either/or, not a precedence
+                    // rule ([`cust_geom_kind`]'s own doc comment has the
+                    // custom-path slice's full disclosed scope).
+                    if let Some(kind) =
+                        prst_geom_kind(&sp_pr.unknown).or_else(|| cust_geom_kind(&sp_pr.unknown))
+                    {
                         if kind != PathKind::Rect {
                             out.push((s.id, kind));
                         }
@@ -1601,5 +1778,131 @@ mod tests {
                 "{id:?} is in slide_tables but missing from slide_table_frame_ids"
             );
         }
+    }
+
+    // -- cust_geom_kind (`a:custGeom` straight-line sub-paths, the
+    // aascu layout wedge fixture's own shape of data -- see the
+    // function's doc comment for the disclosed v1 scope) --
+
+    /// The aascu layout's "Freeform 6" pattern: a closed triangle whose
+    /// final `lnTo` lands back on the start point -- the duplicate is
+    /// deduplicated, leaving the 3 real vertices, each converted to its
+    /// x100_000 path-box fraction.
+    #[test]
+    fn cust_geom_kind_reads_a_closed_straight_line_triangle() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="4697" h="367"><a:moveTo><a:pt x="4697" y="0"/></a:moveTo><a:lnTo><a:pt x="4697" y="367"/></a:lnTo><a:lnTo><a:pt x="0" y="218"/></a:lnTo><a:lnTo><a:pt x="4697" y="0"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag) else {
+            panic!("straight-line closed triangle must resolve to CustomPolygon");
+        };
+        assert_eq!(len, 3, "the final lnTo back onto the start deduplicates");
+        assert_eq!(pts[0], (100_000, 0));
+        assert_eq!(pts[1], (100_000, 100_000));
+        // 218/367 * 100000 = 59400.5..., nearest unit.
+        assert_eq!(pts[2], (0, 59_401));
+    }
+
+    /// The aascu layout's "Freeform 7" pattern: an UNCLOSED path (no
+    /// `a:close`, last point differs from the first) -- accepted, all 4
+    /// authored vertices kept, filled via the implicit close.
+    #[test]
+    fn cust_geom_kind_accepts_an_unclosed_path_as_implicitly_closed() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="5760" h="528"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="5760" y="0"/></a:lnTo><a:lnTo><a:pt x="5760" y="528"/></a:lnTo><a:lnTo><a:pt x="48" y="0"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag) else {
+            panic!("unclosed straight-line path must resolve to CustomPolygon");
+        };
+        assert_eq!(len, 4, "no dedup: the last point differs from the first");
+        assert_eq!(pts[0], (0, 0));
+        assert_eq!(pts[1], (100_000, 0));
+        assert_eq!(pts[2], (100_000, 100_000));
+        // 48/5760 * 100000 = 833.3..., nearest unit.
+        assert_eq!(pts[3], (833, 0));
+    }
+
+    /// Out-of-scope custom geometry stays on the honest `Rect` fallback
+    /// (`None` here): curve ops, a second sub-path, a missing `w`/`h`
+    /// box, and a degenerate (< 3 distinct vertices) path.
+    #[test]
+    fn cust_geom_kind_rejects_out_of_scope_geometry_to_the_rect_fallback() {
+        let curve = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:cubicBezTo><a:pt x="1" y="1"/><a:pt x="2" y="2"/><a:pt x="3" y="3"/></a:cubicBezTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&curve), None, "curve ops are out of scope");
+
+        let two_paths = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&two_paths), None, "multiple sub-paths");
+
+        let second_move = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:moveTo><a:pt x="0" y="5"/></a:moveTo><a:lnTo><a:pt x="10" y="5"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(
+            cust_geom_kind(&second_move),
+            None,
+            "a second moveTo inside one <a:path> is a second sub-path too"
+        );
+
+        let no_box = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&no_box), None, "missing w/h local box");
+
+        let degenerate = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&degenerate), None, "fewer than 3 vertices");
+
+        let no_cust_geom = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(cust_geom_kind(&no_cust_geom), None, "no custGeom at all");
+    }
+
+    /// `slide_path_kinds` picks a custGeom polygon up through the same
+    /// group descent every preset kind already gets (the aascu layout
+    /// authors its freeforms inside a `p:grpSp`), and `prstGeom` shapes
+    /// are untouched by the new fallback.
+    #[test]
+    fn slide_path_kinds_resolves_cust_geom_polygons_inside_groups() {
+        let freeform = shape_node(
+            "g#2",
+            Some(
+                br#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="100" y="0"/></a:lnTo><a:lnTo><a:pt x="50" y="100"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+            ),
+        );
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("g#1", Some(br#"<a:prstGeom prst="ellipse"/>"#)),
+                ShapeNode::Group(xenon_model::tree::GroupShape {
+                    id: ObjectId::from_key("g#grp"),
+                    cnvpr_id: 9,
+                    name: String::new(),
+                    grp_sp_pr: None,
+                    children: vec![freeform],
+                    unknown_attrs: vec![],
+                    unknown: UnknownBag::default(),
+                    at: at(),
+                }),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let kinds = slide_path_kinds(&tree);
+        assert_eq!(kinds.len(), 2);
+        assert_eq!(kinds[0], (ObjectId::from_key("g#1"), PathKind::Ellipse));
+        let (id, kind) = kinds[1];
+        assert_eq!(id, ObjectId::from_key("g#2"));
+        let PathKind::CustomPolygon { pts, len } = kind else {
+            panic!("group member's custGeom must resolve to CustomPolygon");
+        };
+        assert_eq!(len, 3);
+        assert_eq!(
+            &pts[..3],
+            &[(0, 0), (100_000, 0), (50_000, 100_000)],
+            "vertices land as x100_000 fractions of the declared path box"
+        );
     }
 }
