@@ -4,6 +4,102 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-first run**: implements real geometry for
+  `snip1Rect`/`snip2SameRect` (App K B.9) — the confirmed bug: the user
+  spotted `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's
+  "Rectangle: Top Corners Snipped 1" shape (`prstGeom
+  prst="snip2SameRect"`, `adj1=50000, adj2=0`) rendering as a plain
+  uncut rectangle instead of real PowerPoint's house/home-plate
+  silhouette (flat bottom, both top corners cut on a diagonal) —
+  independently also flagged as an incidental sighting by a prior
+  read-only diagnostic agent. `snip2SameRect` was never in
+  `xenon_core::shape_kind::prst_geom_kind`'s match arms, the same "falls
+  through to `PathKind::Rect`" failure mode `rightArrow`/`leftArrow`
+  (435f0c8) and `curvedConnector2`–`5` (161e27e) already closed for
+  other presets.
+  **Verified from the real fetched `presetShapeDefinitions.xml`** (Apache
+  POI, `poi/src/main/resources/org/apache/poi/sl/draw/geom/
+  presetShapeDefinitions.xml`, `trunk`, `curl` directly, lines
+  16207–16286 for `snip2SameRect`, 16067–16125 for `snip1Rect`): both
+  presets cut their adjusted corners with a single straight `<a:lnTo>`
+  diagonal, no arcs — `snip2SameRect`'s own `avLst` defaults to
+  `adj1=16667, adj2=0` (*not* the same default for both guides —
+  `adj2=0` is what gives the confirmed-bug fixture's own shape its sharp
+  bottom corners); `snip1Rect`'s single `adj` also defaults to `16667`.
+  Both guides clamp `0..=50000` (`pin 0 adjN 50000`, the same clamp
+  `roundRect`'s own `adj` gets) — the *opposite* posture from round
+  117/118's own `curvedConnector*` guides, which are never clamped.
+  Checked all five siblings in the same "corner-modified rectangle"
+  preset family (`round1Rect`, `round2DiagRect`, `round2SameRect`,
+  `snip1Rect`, `snip2DiagRect`, `snipRoundRect`) by exact line number in
+  the same fetched copy: `round1Rect`/`round2DiagRect`/`round2SameRect`/
+  `snipRoundRect` each declare at least one `<a:arcTo>` (a genuinely
+  curved corner, the same mechanism `PathKind::RoundRect`'s own
+  dedicated `quad_round_rect_path` primitive exists for, not a
+  straight-edge polygon) — a structurally different mechanism from the
+  two implemented this round, so this run implements only the
+  straight-line pair that generalizes cleanly together
+  (`snip1Rect`/`snip2SameRect`) and leaves the four arc-bearing siblings
+  (plus the straight-line-but-unrequested `snip2DiagRect`) as a
+  disclosed follow-up — the same "don't force a fragile generalization
+  across a structurally different mechanism" posture round 117's own
+  `bentConnector*` deferral already established.
+  **Fix**: `crates/xenon-core/src/shape_kind.rs` gains two new
+  `prst_geom_kind` match arms plus `SNIP_DEFAULT_ADJ`/
+  `SNIP2SAME_DEFAULT_ADJ2`. `crates/xenon-raster/src/scene.rs` gains
+  `PathKind::Snip1Rect`/`Snip2SameRect` and `PathKind::snip_points`,
+  evaluating each preset's own fetched `<a:gdLst>` chain into a closed
+  straight-edge point list in the existing shared `[-1,1]^2` local frame
+  (the `0..=50000` clamp applied inside `snip_points` itself, at
+  evaluation, not on the stored field — mirrors `PathKind::RoundRect`'s
+  own "raw field, clamp at evaluation" split). `crates/xenon-raster/src/
+  render.rs`'s new match arm routes through the same
+  `fill_quad_polygon`/`stroke_quad_polygon` primitives every other
+  filled polygon kind already uses — no new backend primitive needed
+  (unlike `RoundRect`'s curved corners).
+  **Verification**: `scene.rs` unit tests assert `snip_points`'s exact
+  vertices against independently hand-computed values (a plain
+  `w=100,h=50` box for `snip1Rect`, a `w=200,h=100` box with distinct
+  non-default `adj1`/`adj2` for `snip2SameRect`, plus the real fixture's
+  own exact authored `w=2234152,h=1300899,adj1=50000,adj2=0`, confirming
+  the bottom-corner vertex collapse `adj2=0` produces). New
+  `crates/xenon-core/tests/preset_geometry_shapes_round6.rs` (real
+  `.pptx` bytes through `render_slide_png_with_theme`, both presets in
+  one 3-slot slide) proves the pipeline paints genuine cut corners, not
+  a rectangle, with hand-derived pixel assertions at each cut corner and
+  each untouched corner. Real end-to-end: rendered the actual
+  confirmed-bug fixture through the `xenon` CLI before and after (a
+  stashed A/B comparison, isolated worktree) — before shows a plain
+  rectangle where the shape sits; after shows the correct
+  "house/home-plate" silhouette, visually confirmed by direct image
+  inspection, matching the bug report exactly.
+  **Isolated worktree note**: `crates/xenon-raster/src/scene.rs`/
+  `render.rs` and `crates/xenon-core/src/shape_kind.rs` were mid-edit in
+  the shared tree when this run started (an unrelated concurrent
+  session's `a:custGeom` straight-line-polygon work, landed since as
+  `e2f5a29`/`3cf01cc`/`aa69f05`/`be64cd6`) — per this repo's own standing
+  instruction, this run developed and verified entirely in an isolated
+  `git worktree` off a known-good commit (`81b3e96`), merged master in
+  twice as it moved (resolving three real structural conflicts in
+  `scene.rs`'s `PathKind` enum/`polygon_points` match/method list against
+  the concurrent `PathKind::CustomPolygon` addition, all three same-shape
+  "two independent new match arms at the same insertion point" conflicts,
+  mechanically resolved by keeping both sides), then merged into `master`
+  directly (`b018ab1`) without touching the main tree's own working
+  directory, which had unrelated uncommitted work in flight (`fonts.rs`,
+  `render.rs`, `text.rs`, `render_bg_image_e2e.rs` — none overlapping
+  this run's own files). `cargo build --workspace`/`cargo test
+  --workspace` (every test result line `ok`, 0 failed, including
+  doctests) both green in the isolated worktree at the final merged
+  commit; `cargo fmt`/`clippy -p xenon-raster -p xenon-core --all-targets`
+  clean on every file this run touched (pre-existing warnings elsewhere
+  in these crates, several visibly from the same concurrent `custGeom`
+  work, left untouched). Re-confirmed in the main tree post-merge too
+  (`cargo test -p xenon-raster --lib snip`, 5/5) — the main tree's own
+  `--lib` xenon-core unit tests happened to be mid-broken at merge time
+  from the unrelated concurrent `fonts.rs`/`render.rs`/`text.rs` edit
+  (a missing `ResolvedParagraphSpacing` field at two call sites, nothing
+  to do with this run), left alone per the same standing instruction.
 - **Hundred-twentieth run**: follow-up fix after landing the hundred-
   nineteenth run (`fidelity5/blip-grayscl`) into master — the merge's own
   `render_e2e.rs` stash-pop (a temp-stash taken to keep the working tree
