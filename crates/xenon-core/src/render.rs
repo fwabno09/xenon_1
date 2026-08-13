@@ -49,10 +49,11 @@ use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fi
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns,
     resolve_slide_paragraph_aligns_with_chain, resolve_slide_paragraph_bullets,
-    resolve_slide_paragraph_spacing, resolve_slide_run_styles, resolve_slide_text_insets,
-    resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
-    ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
-    ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU, DEFAULT_SZ_CENTIPT,
+    resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
+    resolve_slide_run_styles, resolve_slide_text_insets, resolve_slide_text_runs_with_chain,
+    shape_line_top_offset_emu, spacing_to_emu, ResolvedParagraphAlign, ResolvedParagraphBullet,
+    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
+    DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
@@ -986,15 +987,21 @@ pub fn resolve_slide_scene_with_theme(
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
     let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
-    // `master_raw`'s own text-alignment sibling to the `text_runs` size
-    // tier just above: a placeholder paragraph with no own `a:pPr@algn`
-    // now also falls through to the matching master `p:txStyles` entry
-    // (`resolve_slide_paragraph_aligns_with_chain`, this run's own fix) --
-    // same already-computed `master_raw`, no new part lookup needed.
+    // `master_raw` doubles as the master `p:txStyles` alignment/bullet
+    // chain's own source too (the same reuse `text_runs` above already
+    // documents for the sibling size tier) -- reached only for a
+    // placeholder shape whose paragraph authors no direct `a:pPr@algn`/
+    // bullet-kind element at all (see `resolve_slide_paragraph_aligns_
+    // with_chain`/`resolve_slide_paragraph_bullets_with_chain`'s own doc
+    // comments for the real `poi_2411-Performance_Up.pptx` slide13 bug
+    // this closes: an unstyled title/body placeholder whose centered
+    // alignment and bullet glyph are authored only on the slideMaster's
+    // own `p:txStyles`).
     let mut paragraph_aligns = resolve_slide_paragraph_aligns_with_chain(&lifted.tree, master_raw);
     let mut text_insets = resolve_slide_text_insets(&lifted.tree);
     let mut paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
-    let mut paragraph_bullets = resolve_slide_paragraph_bullets(&lifted.tree);
+    let mut paragraph_bullets =
+        resolve_slide_paragraph_bullets_with_chain(&lifted.tree, master_raw);
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
 
@@ -2153,13 +2160,17 @@ fn table_cell_paint_additions(
 /// Rect`] preset contributes a `kinds` entry through the same
 /// absent-means-Rect convention as [`slide_path_kinds`].
 ///
-/// **Text**: identical to table cells — plain black, top-left inset
+/// **Text**: mostly identical to table cells — top-left inset
 /// ([`DEFAULT_INSET_L_EMU`]/[`TextInsets::default`]'s ECMA constants),
 /// one line per paragraph, never wrapped, shaped against
 /// [`CARLITO_REGULAR`]; the authored `anchor="ctr"`/`algn="ctr"`
-/// centering and the `dsp:style/a:fontRef` character color are both
-/// disclosed first-slice gaps (`crate::diagram`'s module doc comment),
-/// not silent ones.
+/// centering is still a disclosed first-slice gap (`crate::diagram`'s
+/// module doc comment). Character color is `dsp.text_color`
+/// ([`crate::diagram::ResolvedDiagramShape::text_color`], the shape's
+/// own `dsp:style/a:fontRef` scheme color) when resolved, else plain
+/// black — the same "resolved-or-honest-default" posture every other
+/// color in this function already has, not the flat black the v1 slice
+/// originally shipped.
 ///
 /// A diagram whose frame never resolved a `p:xfrm` (absent from
 /// `scene`) contributes nothing — same skip as tables'.
@@ -2209,6 +2220,9 @@ fn diagram_paint_additions(
                 kinds.push((id, dsp.kind));
             }
 
+            let text_color = dsp
+                .text_color
+                .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
             for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
                 let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
                 for run in paragraph {
@@ -2225,7 +2239,7 @@ fn diagram_paint_additions(
                         GlyphRunPaint {
                             line_index,
                             sz_centipt,
-                            color: Rgba8::BLACK,
+                            color: text_color,
                             bold: false,
                             italic: false,
                             font_bytes: None,

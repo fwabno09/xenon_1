@@ -985,6 +985,99 @@ pub fn resolve_lst_style_level_color(
     ))
 }
 
+/// [`crate::text::tx_style_name_for_ph_type`]'s theme.rs-side duplicate —
+/// `&str`-keyed (for [`find_tag_start`]/[`find_tag_close`]'s own `&str`
+/// needle) rather than that function's byte-slice-keyed original (meant
+/// for [`RawTree`]-node navigation via `find_first_by_local_name`) — same
+/// "duplicate a small helper rather than share it across the crate-
+/// internal module boundary" tradeoff [`lvl_ppr_tag_name`]'s own doc
+/// comment already accepts for its sibling. ECMA's own type-class
+/// grouping: `title`/`ctrTitle` -> `titleStyle`; `body`/`subTitle`, and an
+/// absent `@type` (a `body`-typed placeholder by default) -> `bodyStyle`;
+/// every other named type -> `otherStyle`.
+fn tx_style_tag_name(ph_type: Option<&str>) -> &'static str {
+    match ph_type {
+        Some("title" | "ctrTitle") => "titleStyle",
+        Some("body" | "subTitle") | None => "bodyStyle",
+        Some(_) => "otherStyle",
+    }
+}
+
+/// The master `p:txStyles` chain's own text-COLOR tier — [`lst_style_
+/// level_solid_fill`]'s sibling one tier further out. Reached only when
+/// neither a run's own direct color, its shape's `p:style/a:fontRef`, nor
+/// the matching layout/master placeholder SHAPE's own `a:lstStyle` (all
+/// three already tried first, closest-wins, by [`crate::text::
+/// resolve_slide_text_runs_with_chain`]) resolves anything — the real,
+/// pixel-verified gap `Test_Examples/pptx/poi_2411-Performance_Up.pptx`
+/// slide13's own title run exposes: its `<p:ph type="title"/>` shape's
+/// `<p:spPr/>` and `<a:lstStyle/>` are both empty at EVERY level (slide,
+/// layout, AND the master's own title placeholder shape), yet real
+/// PowerPoint still renders it in a real, non-black color — because that
+/// color lives one tier further out still, on the slideMaster's own
+/// `<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr><a:solidFill>` (ECMA's
+/// *actual* title-color default, distinct from any placeholder SHAPE's
+/// own `a:lstStyle`), previously unreached by any resolver in this crate.
+///
+/// Scans `master_tree`'s own source bytes (the whole slideMaster part —
+/// `p:txStyles` sits outside `p:cSld` entirely, structurally unreachable
+/// from a per-shape/per-paragraph walk) for its `p:txStyles` child, then
+/// the matching `{title,body,other}Style` list ([`tx_style_tag_name`]),
+/// then that list's own `a:lvlNpPr` entry at `level` ([`lvl_ppr_tag_name`]),
+/// then that level's own `a:defRPr/a:solidFill` — the identical nested
+/// [`find_tag_start`]/[`find_tag_close`]/[`color_ref_in`] scan
+/// [`lst_style_level_solid_fill`] already uses one tier further in, with
+/// two more navigation steps prepended for `p:txStyles`'s own extra
+/// nesting. `None` at any missing step (no `p:txStyles` at all, no
+/// matching style list, no entry at this exact level, no `a:defRPr/
+/// a:solidFill` there, or unresolvable source bytes) — every one of those
+/// is "nothing to inherit at this tier", never fabricated.
+#[must_use]
+pub fn master_tx_style_solid_fill(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<FillRef> {
+    let text = std::str::from_utf8(master_tree.src()).ok()?;
+    let tx_styles_start = find_tag_start(text, "txStyles")?;
+    let tx_styles_end = find_tag_close(text, tx_styles_start, "txStyles")?;
+    let tx_styles_text = &text[tx_styles_start..tx_styles_end];
+    let style_tag = tx_style_tag_name(ph_type);
+    let style_start = find_tag_start(tx_styles_text, style_tag)?;
+    let style_end = find_tag_close(tx_styles_text, style_start, style_tag)?;
+    let style_text = &tx_styles_text[style_start..style_end];
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(style_text, &lvl_tag)?;
+    let lvl_end = find_tag_close(style_text, lvl_start, &lvl_tag)?;
+    let lvl_text = &style_text[lvl_start..lvl_end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
+    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
+    let solid_fill_start = find_tag_start(def_rpr_text, "solidFill")?;
+    let solid_fill_end = find_tag_close(def_rpr_text, solid_fill_start, "solidFill")?;
+    color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])
+}
+
+/// Fully resolve [`master_tx_style_solid_fill`]'s own base color + LR-A2
+/// transform chain — the master `p:txStyles` analog of
+/// [`resolve_lst_style_level_color`]. `None` under the same conditions
+/// that function's own doc comment lists.
+#[must_use]
+pub fn resolve_master_tx_style_color(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let fill_ref = master_tx_style_solid_fill(master_tree, ph_type, level)?;
+    let rgb = resolve_fill_color_ref(&fill_ref.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &fill_ref.transforms,
+    ))
+}
+
 /// `a:fmtScheme/a:fillStyleLst`'s `idx`-th entry (1-based, ECMA's
 /// convention â€” `idx == 0` always means "no fill" and is never looked up
 /// here), as the arena index of its `<a:schemeClr val="phClr">` color
@@ -5431,6 +5524,129 @@ mod tests {
         assert_ne!(
             expected,
             ResolvedColor { r: 0, g: 0, b: 0, a: 255 },
+            "a real 50% tint must actually lighten black, not resolve to the untransformed base"
+        );
+    }
+
+    // -- master_tx_style_solid_fill / resolve_master_tx_style_color --
+
+    /// Wraps `tx_styles_xml` (a full `<p:txStyles>...</p:txStyles>` span)
+    /// in a minimal, otherwise-empty `p:sldMaster` root, the same "just
+    /// enough of the real element shape to exercise the reader" posture
+    /// [`fixture_clr_map`] (`xenon_core::text`'s own test module) already
+    /// takes for `p:clrMap`.
+    fn master_tree_with(tx_styles_xml: &[u8]) -> RawTree {
+        let mut xml: Vec<u8> = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld>"#
+            .to_vec();
+        xml.extend_from_slice(tx_styles_xml);
+        xml.extend_from_slice(b"</p:sldMaster>");
+        RawTree::parse(&xml, &XmlLimits::default()).expect("parses")
+    }
+
+    /// `Test_Examples/pptx/poi_2411-Performance_Up.pptx`'s own real
+    /// `ppt/slideMasters/slideMaster1.xml` `<p:titleStyle><a:lvl1pPr
+    /// algn="ctr" ...><a:defRPr sz="4400"><a:solidFill><a:srgbClr
+    /// val="276288"/>` verbatim — real PowerPoint's own teal/blue title
+    /// color, previously unreachable by any resolver in this crate (see
+    /// this function's own doc comment for the full root-cause account).
+    #[test]
+    fn master_tx_style_solid_fill_reads_the_real_poi_2411_title_style_entry() {
+        let master = master_tree_with(
+            br#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="4400"><a:solidFill><a:srgbClr val="276288"/></a:solidFill></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle/><p:otherStyle/></p:txStyles>"#,
+        );
+        assert_eq!(
+            master_tx_style_solid_fill(&master, Some("title"), 0),
+            Some(FillRef {
+                base: FillColorRef::Srgb(Rgb {
+                    r: 0x27,
+                    g: 0x62,
+                    b: 0x88
+                }),
+                transforms: vec![],
+            })
+        );
+    }
+
+    /// The type-keyed lookup actually distinguishes `titleStyle` from
+    /// `bodyStyle` — not just "any txStyles entry at this level" — proven
+    /// with two genuinely different colors, the same distinguishing
+    /// technique `render_e2e.rs`'s own `..._type_keyed_lookup...` real-
+    /// master test uses for the sibling size tier.
+    #[test]
+    fn master_tx_style_solid_fill_distinguishes_title_from_body() {
+        let master = master_tree_with(
+            br#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="111111"/></a:solidFill></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="222222"/></a:solidFill></a:defRPr></a:lvl1pPr></p:bodyStyle><p:otherStyle/></p:txStyles>"#,
+        );
+        assert_eq!(
+            master_tx_style_solid_fill(&master, Some("title"), 0).map(|f| f.base),
+            Some(FillColorRef::Srgb(Rgb {
+                r: 0x11,
+                g: 0x11,
+                b: 0x11
+            }))
+        );
+        assert_eq!(
+            master_tx_style_solid_fill(&master, Some("body"), 0).map(|f| f.base),
+            Some(FillColorRef::Srgb(Rgb {
+                r: 0x22,
+                g: 0x22,
+                b: 0x22
+            }))
+        );
+        // An absent `@type` is ECMA's own "a body-typed placeholder by
+        // default" rule -- must resolve `bodyStyle`, not `otherStyle`.
+        assert_eq!(
+            master_tx_style_solid_fill(&master, None, 0).map(|f| f.base),
+            Some(FillColorRef::Srgb(Rgb {
+                r: 0x22,
+                g: 0x22,
+                b: 0x22
+            }))
+        );
+    }
+
+    /// A master with no `p:txStyles` element at all (a real, common case —
+    /// `corpus/00_smoke/one-title.pptx`'s own master, the hundredth run's
+    /// own doc comment already establishes) resolves `None`, never a
+    /// panic on the missing top-level search.
+    #[test]
+    fn master_tx_style_solid_fill_none_when_no_txstyles_at_all() {
+        let master = master_tree_with(b"");
+        assert_eq!(master_tx_style_solid_fill(&master, Some("title"), 0), None);
+    }
+
+    /// A level with no matching `a:lvlNpPr` entry (level 1 requested, only
+    /// `a:lvl1pPr` authored) resolves `None` -- "nothing to inherit at
+    /// this level", the same posture [`lst_style_level_solid_fill_none_
+    /// when_the_level_has_no_entry`] already establishes one tier in.
+    #[test]
+    fn master_tx_style_solid_fill_none_when_the_level_has_no_entry() {
+        let master = master_tree_with(
+            br#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="111111"/></a:solidFill></a:defRPr></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        assert_eq!(master_tx_style_solid_fill(&master, Some("title"), 1), None);
+    }
+
+    #[test]
+    fn resolve_master_tx_style_color_applies_the_transform_chain_end_to_end() {
+        let (scheme, map) = scheme_and_map();
+        let master = master_tree_with(
+            br#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:schemeClr val="tx1"><a:tint val="50000"/></a:schemeClr></a:solidFill></a:defRPr></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let expected = apply_color_transforms((0, 0, 0), &[ColorTransformOp::Tint(50_000)]);
+        assert_eq!(
+            resolve_master_tx_style_color(&master, Some("title"), 0, &map, &scheme),
+            Some(expected)
+        );
+        assert_ne!(
+            expected,
+            ResolvedColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255
+            },
             "a real 50% tint must actually lighten black, not resolve to the untransformed base"
         );
     }
