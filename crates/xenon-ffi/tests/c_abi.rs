@@ -844,8 +844,10 @@ fn c_abi_compile_timeline_returns_the_exact_ir_json_for_a_real_animated_slide() 
     let expected = format!(
         concat!(
             r#"{{"ir_version":"0.1","slide":1,"span_end_ms":2500,"nodes":["#,
-            r#"{{"id":"n1","kind":"par","start_ms":0,"ctn_id":1,"node_type":"tmRoot","duration_ms":"indefinite","children":["n2"]}},"#,
+            r#"{{"id":"n1","kind":"par","start_ms":0,"ctn_id":1,"node_type":"tmRoot","duration_ms":"indefinite","#,
+            r#""repeat":{{"until_next_click":true}},"children":["n2"]}},"#,
             r#"{{"id":"n2","kind":"seq","start_ms":0,"ctn_id":2,"node_type":"mainSeq","duration_ms":"indefinite","#,
+            r#""repeat":{{"until_next_click":true}},"#,
             r#""nav_triggers":[{{"relation":"nav-prev"}},{{"relation":"nav-next"}}],"children":["n3","n8"]}},"#,
             r#"{{"id":"n3","kind":"par","start_ms":0,"ctn_id":3,"fill":"hold","trigger":{{"edge":"on_click"}},"children":["n4"]}},"#,
             r#"{{"id":"n4","kind":"par","start_ms":0,"ctn_id":4,"fill":"hold","trigger":{{"relation":"after-previous","delay_ms":0}},"children":["n5"]}},"#,
