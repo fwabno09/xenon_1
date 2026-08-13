@@ -2407,6 +2407,56 @@ mod tests {
             .all(|p| p == [255, 255, 255, 255]));
     }
 
+    /// SPEC-14 A5 depth-bomb family / SEC-REQ-7 (which names "clip stacks
+    /// (SPEC-05)" as one of the four structures held to the same uniform
+    /// 256-deep ceiling as XML/shape-tree/timing-tree nesting): this test
+    /// pins the fact that there is currently nothing to bound. `set_clip`
+    /// is the one trait hook a real clip-stack push/pop would run through
+    /// (this module's own top-of-file doc comment: "`blit_glyphs`/
+    /// `set_clip`... are unreachable no-ops in this slice: no `GlyphRun`/
+    /// `Clip` scene node is ever built"); `crate::scene::SceneNode` has
+    /// only `Group`/`Path` variants (no `Clip` kind exists to construct);
+    /// and a workspace-wide grep for `.set_clip(` outside this trait
+    /// declaration and this one `impl` finds zero call sites anywhere in
+    /// `xenon-core`/`xenon-raster::render`. So there is no live recursive
+    /// clip-region walk today for a named ceiling constant (the pattern
+    /// `xenon_xml::guard::XmlLimits::max_depth` and `xenon_model::lift::
+    /// MAX_GROUP_DEPTH` already follow for their own structures) to guard
+    /// -- adding one would be dead code guarding a recursion that never
+    /// runs, not a fix. What *is* checked, at runtime, here: toggling
+    /// `set_clip` around a real paint call changes not one output pixel.
+    /// If a later round gives `set_clip` real clip-region behavior, this
+    /// assertion fails immediately -- exactly the point at which that new
+    /// recursive walk needs the same named-constant-ceiling treatment the
+    /// other three SEC-REQ-7 structures already have, not a silent
+    /// reintroduction of an unbounded-nesting attack surface.
+    #[test]
+    fn set_clip_is_a_true_no_op_pixel_identical_with_or_without_it_called() {
+        let quad = QuadPath {
+            corners: [(1.0, 1.0), (7.0, 1.0), (7.0, 7.0), (1.0, 7.0)],
+        };
+
+        let mut untouched = TinySkiaBackend::default();
+        untouched.begin(8, 8, Rgba8::WHITE).expect("alloc ok");
+        untouched.fill_quad(&quad, Rgba8::BLACK);
+        let untouched_buf = untouched.end().expect("end ok");
+
+        let mut toggled = TinySkiaBackend::default();
+        toggled.begin(8, 8, Rgba8::WHITE).expect("alloc ok");
+        toggled.set_clip(true);
+        toggled.fill_quad(&quad, Rgba8::BLACK);
+        toggled.set_clip(false);
+        let toggled_buf = toggled.end().expect("end ok");
+
+        assert_eq!(
+            untouched_buf.pixels, toggled_buf.pixels,
+            "set_clip must still be a genuine no-op -- any pixel difference \
+             here means clip semantics silently started executing \
+             somewhere without the A5 depth-ceiling review that change \
+             would require"
+        );
+    }
+
     /// `StrokeStyle` -> `tiny_skia::Stroke` mapping, checked directly
     /// (this crate's own module, so the private `sk_stroke` helper is
     /// reachable) -- a pixel-level test can't easily discriminate join
