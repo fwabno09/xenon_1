@@ -4,6 +4,45 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twentieth run**: follow-up fix after landing the hundred-
+  nineteenth run (`fidelity5/blip-grayscl`) into master — the merge's own
+  `render_e2e.rs` stash-pop (a temp-stash taken to keep the working tree
+  clean while merging) surfaced a whole-file false conflict (CRLF/
+  whitespace-churn, not real content divergence, the same pattern
+  documented at earlier rounds). Restoring the clean committed blob and
+  isolating the real delta found 3 call sites still naming the pre-
+  round-4 richest render function with only 2 trailing placeholder args;
+  the hundred-sixteenth run's own `soft_edges` param addition means the
+  true current signature ends in 3 trailing args
+  (`..., line_ends, shadows, soft_edges`) — fixed at all 3 sites
+  (`crates/xenon-core/tests/render_e2e.rs`). `image.rs`'s own
+  `a:tile`-background doc comment (pre-existing local WIP, doc-only, no
+  code delta) was reapplied from the same temp-stash unchanged.
+  **Verification discipline note**: this round's stash-pop also
+  encountered the more serious silent-corruption variant — a pop
+  reporting "kept" with zero conflict markers, yet a direct `diff`
+  against the stash's own recorded blob proved another concurrent
+  session's live, uncommitted `render.rs`/`text.rs`/`fonts.rs`/
+  `render_bg_image_e2e.rs` WIP (`ParaAdvance`/`default_line_pitch_emu`
+  line-pitch refactor, mid-edit, not this round's own work) had not
+  actually been restored correctly. Fixed via `git checkout
+  "stash@{N}" -- <paths>` (bypasses merge logic) + `diff` re-
+  verification (exact match, all 4 files) + `git restore --staged`
+  (checkout stages by default; committing another session's own WIP on
+  their behalf would be wrong). To confirm this round's own 2-file fix
+  was self-consistent independent of their still-in-progress edit (which
+  separately, transiently broke the build with a missing
+  `empty_line_sz_centipt` field in a `ResolvedParagraphSpacing`
+  initializer — not this round's bug), the same 4 files were temporarily
+  set aside again, `cargo test --workspace --lib` run clean (0 errors,
+  every suite `ok`, including the full 190-test xenon-core suite), then
+  restored with the identical checkout+diff-verify technique. Committed
+  as `585767b`. Two now-fully-redundant stash entries
+  (`CLAUDE-INTEGRATION-MERGE-5`, `CLAUDE-TEMP-VERIFY-2`) remain
+  undropped — their content is safely and verifiably already present in
+  the working tree, but `git stash drop` is a destructive op outside
+  this session's own auto-approval scope; left in place rather than
+  forced.
 - **Hundred-eighteenth run**: the hundred-fourteenth run's flagged sldNum
   follow-up, landed: `lo_sd_tdf106638.pptx` slide1's slide-number "1"
   (slide+layout author `p:ph type="sldNum" idx="10"` with no `a:xfrm` at
