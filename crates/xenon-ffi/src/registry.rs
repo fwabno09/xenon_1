@@ -33,19 +33,23 @@
 //!
 //! **Scope limits of this slice, stated plainly.** App L C.3's state
 //! machine names five states (`IDLE`, `BUSY`, `CANCEL_REQUESTED`,
-//! `POISONED`, `CLOSED`); this module tracks three of them as a slot
-//! *state* ([`FREE`], [`IDLE`], [`BUSY`]). `CANCEL_REQUESTED` stays
-//! unmodeled even though a real per-slot cancel epoch now exists
+//! `POISONED`, `CLOSED`); this module tracks four of them as a slot
+//! *state* ([`FREE`], [`IDLE`], [`BUSY`], [`POISONED`]). `CANCEL_REQUESTED`
+//! stays unmodeled even though a real per-slot cancel epoch now exists
 //! ([`Slot::cancel`], wired to [`crate::abi::xn_cancel`]): App L C.6.8
 //! describes `xn_cancel` as an epoch increment, not a `state` transition
 //! ("increments the slot epoch ... returns `XN_OK` even when idle"), so
 //! [`cancel`] never touches [`Slot::state`] at all — a `BUSY` slot stays
 //! `BUSY` after a cancel, observably identical to before except that its
 //! next poll point (once `xenon-core` grows one on a single-slide path)
-//! would see the bump. There is still no poison transition (nothing here
-//! promotes a contained panic to a permanently-dead slot;
-//! [`crate::guard::call_guarded`] returns `E_INTERNAL` and the slot goes
-//! back to `IDLE`). `CLOSED` is not a resting state here either: `xn_close`
+//! would see the bump. The poison transition IS implemented: a `body`
+//! closure that reports [`BodyOutcome::Panicked`] (i.e. a panic
+//! [`crate::guard::call_guarded`] caught, not an ordinary `Err`) moves the
+//! slot to [`POISONED`] instead of back to [`IDLE`], and [`with_engine`]
+//! refuses to enter `body` at all on a `POISONED` slot, returning
+//! `E_INTERNAL` immediately — every subsequent call on that handle keeps
+//! failing the same way until [`release`], which accepts `POISONED` as a
+//! valid state to close from. `CLOSED` is not a resting state here either: `xn_close`
 //! bumps the generation and returns the slot to [`FREE`], which is
 //! observationally identical from a caller's side (every handle it held
 //! reports `E_INVALID_HANDLE`) and avoids a table that fills up
@@ -86,6 +90,16 @@ const IDLE: u8 = 1;
 /// to `BUSY` transition or returns `E_BUSY`" — `xn_close` also takes the
 /// slot exclusively in this slice, see the module doc comment).
 const BUSY: u8 = 2;
+/// `body` panicked and [`crate::guard::call_guarded`] caught it — App L
+/// C.3's `POISONED` state ("After `E_INTERNAL` the handle is poisoned:
+/// every subsequent call returns `E_INTERNAL` until `close`"). Reachable
+/// only from [`with_engine`] on a [`BodyOutcome::Panicked`] exit, never
+/// from an ordinary `Err` the engine returned on purpose — see
+/// [`BodyOutcome`]'s own doc comment for why the distinction has to be
+/// structural rather than keyed off the numeric error code. [`release`]
+/// accepts this state to close from, same as [`IDLE`]: C.3's "until close"
+/// wording means a poisoned handle must still be closeable, not stuck.
+const POISONED: u8 = 3;
 
 /// Table size. App L C.3 specifies "a fixed slot table" without fixing the
 /// count; 256 is this implementation's choice, sized so that exhausting it
@@ -232,14 +246,18 @@ fn registry() -> &'static [Slot] {
     })
 }
 
-/// Recover the guard even from a poisoned mutex. A poisoned `inner` means
-/// some earlier call panicked while holding the slot lock; the `Option<
-/// Engine>` behind it is still a structurally valid Rust value (either
-/// `None` or a fully-constructed `Engine`), and refusing to serve every
-/// later call on that slot would be a *worse* failure than the App L C.3
-/// `POISONED` state's own contract, which this slice does not implement.
-/// Documented here rather than silently: promoting poisoning to a real
-/// `POISONED` slot state is the honest future fix.
+/// Recover the guard even from a *`std::sync::Mutex`-poisoned* lock — a
+/// different, lower-level notion of "poisoned" than the App L C.3 slot
+/// `state` [`POISONED`] this module now also implements. A panic inside
+/// `body` never reaches here in the first place: [`crate::guard::
+/// call_guarded`] catches it INSIDE the closure that is still holding this
+/// guard, so the guard is dropped normally and `inner`'s `Mutex` itself
+/// never actually poisons on that path. This recovery stays as defense in
+/// depth for any panic this crate does not (or, by a future bug, fails to)
+/// route through `call_guarded` first: the `Option<Engine>` behind the lock
+/// is still a structurally valid Rust value (either `None` or a
+/// fully-constructed `Engine`) either way, and refusing to serve every
+/// later call on the slot would be a worse failure than recovering it.
 fn lock_slot(slot: &'static Slot) -> MutexGuard<'static, Option<Engine>> {
     slot.inner
         .lock()
@@ -319,60 +337,117 @@ pub fn allocate(engine: Engine) -> Result<XnHandle, i32> {
     Err(XnCode::Resource.as_i32())
 }
 
+/// What [`with_engine`]'s `body` closure reports on exit, on top of the
+/// ordinary success/failure a plain `Result<(), XnError>` would carry:
+/// whether a failure was an ordinary `Err` `body` produced itself, or the
+/// result of a panic [`crate::guard::call_guarded`] caught underneath it.
+///
+/// **Why this has to be its own type, and not a code check.** By the time
+/// [`with_engine`] would see a bare `Result`, a caught panic has already
+/// been flattened by `call_guarded` into an ordinary-looking
+/// `Err(XnError)` carrying `XnCode::Internal` — indistinguishable, as a
+/// mere code, from an engine method that legitimately returns
+/// `E_INTERNAL` for its own reasons. Keying the `POISONED` transition off
+/// `code == E_INTERNAL` would over-poison a perfectly healthy slot the
+/// moment its engine returned that code on purpose. `body` (built by
+/// [`crate::abi::engine_bytes`] et al.) calls `call_guarded` itself and is
+/// therefore the only place that still has the structural fact "this was
+/// specifically a caught panic" — this enum is how it carries that fact
+/// out through the closure boundary to [`with_engine`], which is the only
+/// place with the authority to change [`Slot::state`].
+pub enum BodyOutcome {
+    /// `body` succeeded.
+    Ok,
+    /// `body` failed on its own account — no panic underneath it.
+    Err(XnError),
+    /// `body` failed because [`crate::guard::call_guarded`] caught a panic
+    /// underneath it. Carries the already-built `E_INTERNAL` [`XnError`]
+    /// exactly as `call_guarded` constructed it.
+    Panicked(XnError),
+}
+
 /// Run `body` against the engine `handle` names, holding the slot in
 /// [`BUSY`] for the duration — App L C.3's "`IDLE` to `BUSY` transition or
 /// returns `E_BUSY`" rule, which is what makes a re-entrant call from
 /// inside a callback a defined `E_BUSY` rather than a deadlock or a
 /// double-borrow.
 ///
+/// A [`POISONED`] slot is rejected up front: `body` is never invoked and
+/// no `IDLE`-to-`BUSY` transition is attempted, so a poisoned handle
+/// cannot be mistaken for one merely `BUSY` — see the `Err(actual)` arm
+/// below, which inspects *why* the transition failed rather than
+/// collapsing every non-`IDLE` state to `E_BUSY`.
+///
 /// Errors are the raw catalog `i32`s the C ABI returns: `E_INVALID_HANDLE`
 /// for a stale/closed/invented handle, `E_BUSY` for a slot already in an
-/// operation, and whatever `body` itself returns.
+/// operation, `E_INTERNAL` for a slot already [`POISONED`] from a prior
+/// call, and whatever `body` itself returns.
 ///
-/// `body` returns a full [`XnError`], not a bare code, precisely so this
-/// function can park [`XnError::record`] in the resolved slot's own
-/// [`Slot::last_error`] before collapsing it to the `i32` every caller
+/// `body` returns a [`BodyOutcome`], not a bare `Result`, precisely so
+/// this function can (a) park [`XnError::record`] in the resolved slot's
+/// own [`Slot::last_error`] before collapsing it to the `i32` every caller
 /// above this layer still deals in — this is the ONE choke point every
 /// buffer-returning symbol's engine-level failure passes through
 /// ([`crate::abi::engine_bytes`]) plus [`crate::abi::xn_slide_count`]'s own
-/// direct call, so it is also the one place that needs to know how to
-/// store a record rather than three near-identical copies at the call
-/// sites. A registry-level rejection (`E_INVALID_HANDLE` from [`resolve`],
-/// `E_BUSY` from the CAS below) returns before any slot-scoped storage is
-/// possible or, for `E_BUSY`, before the slot's `inner` engine has been
+/// direct call — and (b) decide `IDLE` vs `POISONED` on exit from the
+/// structural tag [`BodyOutcome`] carries, never from the numeric code (see
+/// [`BodyOutcome`]'s own doc comment for why that distinction matters). A
+/// registry-level rejection (`E_INVALID_HANDLE` from [`resolve`], `E_BUSY`
+/// or `E_INTERNAL` from the CAS below) returns before any slot-scoped
+/// storage is possible or before the slot's `inner` engine has been
 /// touched at all this call — both are the handle-less/no-record gap
 /// [`Slot::last_error`]'s own doc comment already names.
 ///
-/// The slot is restored to [`IDLE`] on every exit path including `body`
-/// returning an error; `body` is expected to have been wrapped in
-/// [`crate::guard::call_guarded`] by its caller so a panic cannot skip that
-/// restore by unwinding through here.
+/// The slot is restored to [`IDLE`] on every `Ok`/`Err` exit path,
+/// including `body` returning an error, and moved to [`POISONED`] on a
+/// [`BodyOutcome::Panicked`] exit; `body` is expected to have been wrapped
+/// in [`crate::guard::call_guarded`] by its caller so a panic cannot skip
+/// that transition by unwinding through here.
 pub fn with_engine<F>(handle: XnHandle, body: F) -> Result<(), i32>
 where
-    F: FnOnce(&mut Engine) -> Result<(), XnError>,
+    F: FnOnce(&mut Engine) -> BodyOutcome,
 {
     let slot = resolve(handle)?;
-    slot.state
+    match slot
+        .state
         .compare_exchange(IDLE, BUSY, Ordering::SeqCst, Ordering::SeqCst)
-        .map_err(|_| XnCode::Busy.as_i32())?;
-    let result = {
+    {
+        Ok(_) => {}
+        // Inspect *why* the IDLE->BUSY transition failed: a POISONED slot
+        // reports E_INTERNAL (App L C.3: "every subsequent call returns
+        // E_INTERNAL until close") and is not entered at all, rather than
+        // falling into the generic E_BUSY arm every other non-IDLE state
+        // gets.
+        Err(POISONED) => return Err(XnCode::Internal.as_i32()),
+        Err(_) => return Err(XnCode::Busy.as_i32()),
+    }
+    let outcome = {
         let mut guard = lock_slot(slot);
         match guard.as_mut() {
             Some(engine) => body(engine),
             // Unreachable through the public API (a slot is never IDLE
             // with an empty `inner`), but a registry bug must degrade to a
             // catalog error rather than a panic at the ABI boundary.
-            None => Err(XnError::new(
+            None => BodyOutcome::Err(XnError::new(
                 XnCode::InvalidHandle,
                 "with_engine",
                 "registry slot was IDLE with no engine inside it",
             )),
         }
     };
-    slot.state.store(IDLE, Ordering::SeqCst);
-    match result {
-        Ok(()) => Ok(()),
-        Err(err) => {
+    match outcome {
+        BodyOutcome::Ok => {
+            slot.state.store(IDLE, Ordering::SeqCst);
+            Ok(())
+        }
+        BodyOutcome::Err(err) => {
+            slot.state.store(IDLE, Ordering::SeqCst);
+            let code = err.code();
+            *lock_last_error(slot) = Some(err.record().to_string());
+            Err(code)
+        }
+        BodyOutcome::Panicked(err) => {
+            slot.state.store(POISONED, Ordering::SeqCst);
             let code = err.code();
             *lock_last_error(slot) = Some(err.record().to_string());
             Err(code)
@@ -450,10 +525,21 @@ pub fn cancel(handle: XnHandle) -> Result<(), i32> {
 /// `E_INVALID_HANDLE` on the second call — App L C.6.8's "returns `XN_OK`
 /// on first close, `E_INVALID_HANDLE` after — teardown code may call it
 /// unconditionally".
+///
+/// **A [`POISONED`] slot closes too, same as [`IDLE`].** App L C.3's own
+/// wording for the poisoned handle is "every subsequent call returns
+/// `E_INTERNAL` until `close`" — `close` is the one call that has to be
+/// the exception, or a poisoned handle could never be freed at all. The
+/// `fetch_update` below accepts either starting state and claims the slot
+/// by moving it to `BUSY`; anything else (only `BUSY` itself, since `FREE`
+/// is unreachable here — [`resolve`] already rejected it) still reports
+/// `E_BUSY`, matching the existing double-close-while-busy behavior.
 pub fn release(handle: XnHandle) -> Result<(), i32> {
     let slot = resolve(handle)?;
     slot.state
-        .compare_exchange(IDLE, BUSY, Ordering::SeqCst, Ordering::SeqCst)
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            (current == IDLE || current == POISONED).then_some(BUSY)
+        })
         .map_err(|_| XnCode::Busy.as_i32())?;
     let engine = lock_slot(slot).take();
     drop(engine);

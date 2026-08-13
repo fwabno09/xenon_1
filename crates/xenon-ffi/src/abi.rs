@@ -120,8 +120,8 @@ use xenon_core::engine::{Blob, Engine};
 use xenon_core::error::{XnCode, XnError};
 
 use crate::buf;
-use crate::guard::call_guarded;
-use crate::registry::{self, XnHandle};
+use crate::guard::{call_guarded_tagged, Guarded};
+use crate::registry::{self, BodyOutcome, XnHandle};
 
 /// App L C.7's `XN_OK`. Spelled out rather than reached through
 /// [`XnCode::Ok`] at each return site so the success path reads the way the
@@ -374,12 +374,15 @@ where
     F: FnOnce(&mut Engine) -> Result<Vec<u8>, XnError>,
 {
     let mut produced: Option<Vec<u8>> = None;
-    registry::with_engine(h, |engine| match call_guarded(stage, || body(engine)) {
-        Ok(bytes) => {
-            produced = Some(bytes);
-            Ok(())
+    registry::with_engine(h, |engine| {
+        match call_guarded_tagged(stage, || body(engine)) {
+            Guarded::Ran(Ok(bytes)) => {
+                produced = Some(bytes);
+                BodyOutcome::Ok
+            }
+            Guarded::Ran(Err(err)) => BodyOutcome::Err(err),
+            Guarded::Panicked(err) => BodyOutcome::Panicked(err),
         }
-        Err(err) => Err(err),
     })?;
     // `with_engine` returning `Ok` without the closure having set
     // `produced` is not reachable today; degrade to a catalog code rather
@@ -417,12 +420,15 @@ where
     F: FnOnce(&mut Engine) -> Result<(Vec<u8>, String), XnError>,
 {
     let mut produced: Option<(Vec<u8>, Vec<u8>)> = None;
-    registry::with_engine(h, |engine| match call_guarded(stage, || body(engine)) {
-        Ok((primary, secondary_json)) => {
-            produced = Some((primary, secondary_json.into_bytes()));
-            Ok(())
+    registry::with_engine(h, |engine| {
+        match call_guarded_tagged(stage, || body(engine)) {
+            Guarded::Ran(Ok((primary, secondary_json))) => {
+                produced = Some((primary, secondary_json.into_bytes()));
+                BodyOutcome::Ok
+            }
+            Guarded::Ran(Err(err)) => BodyOutcome::Err(err),
+            Guarded::Panicked(err) => BodyOutcome::Panicked(err),
         }
-        Err(err) => Err(err),
     })?;
     // Same unreachable-today degrade as `engine_bytes`.
     produced.ok_or_else(|| XnCode::Internal.as_i32())
@@ -791,8 +797,8 @@ pub unsafe extern "C" fn xn_model_view(
 /// `Engine::slide_count` is infallible (`-> u32`), so the only codes this
 /// function can return are `E_INVALID_ARG` (null `out`),
 /// `E_INVALID_HANDLE` / `E_BUSY` from the registry, and `E_INTERNAL` for a
-/// panic contained by [`call_guarded`]. It is still routed through
-/// `call_guarded` rather than called directly, because "infallible" is a
+/// panic contained by [`call_guarded_tagged`]. It is still routed through
+/// `call_guarded_tagged` rather than called directly, because "infallible" is a
 /// statement about `Engine::slide_count`'s signature, not about the
 /// presentation-part XML parsing it performs underneath — ARCH-REQ-12
 /// containment is exactly for the case where a transitive dependency
@@ -819,12 +825,13 @@ pub unsafe extern "C" fn xn_slide_count(h: XnHandle, out: *mut u32) -> i32 {
 
     let mut count: u32 = 0;
     let outcome = registry::with_engine(h, |engine| {
-        match call_guarded("slide_count", || Ok(engine.slide_count())) {
-            Ok(n) => {
+        match call_guarded_tagged("slide_count", || Ok(engine.slide_count())) {
+            Guarded::Ran(Ok(n)) => {
                 count = n;
-                Ok(())
+                BodyOutcome::Ok
             }
-            Err(err) => Err(err),
+            Guarded::Ran(Err(err)) => BodyOutcome::Err(err),
+            Guarded::Panicked(err) => BodyOutcome::Panicked(err),
         }
     });
     if let Err(code) = outcome {
@@ -1308,7 +1315,7 @@ pub unsafe extern "C" fn xn_apply_transaction(
 /// (`-> String`, not `-> Result<..>`), so the only codes this function can
 /// return are `E_INVALID_ARG` (null `out_json`), `E_INVALID_HANDLE` /
 /// `E_BUSY` from the registry, and `E_INTERNAL` for a panic
-/// [`call_guarded`] contains — the same reasoning [`xn_slide_count`]'s own
+/// [`call_guarded_tagged`] contains — the same reasoning [`xn_slide_count`]'s own
 /// doc comment gives for routing an infallible `Engine` method through
 /// containment anyway.
 ///
