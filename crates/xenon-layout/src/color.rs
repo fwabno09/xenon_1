@@ -434,6 +434,50 @@ pub fn lerp_srgb8_linear_light(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
+/// `a:scrgbClr`'s three `ST_Percentage` components (1000ths of a percent,
+/// `100000 == 100%`) -> sRGB8.
+///
+/// ECMA-376 calls `scrgbClr` a color "in the scRGB color space", whose
+/// components are **linear-light**, not gamma-encoded -- so the
+/// conversion is [`delinearize_fx`], the same encode `tint`/`shade`
+/// already end on, not a bare `pct * 255`. That reading was **confirmed
+/// against PowerPoint**: `<a:scrgbClr r="25000" g="50000" b="75000"/>`
+/// renders as `(137, 188, 225)`, which is exactly the sRGB encoding of
+/// linear `(0.25, 0.50, 0.75)` and nowhere near the naive
+/// `(64, 128, 191)` a percent-of-255 reading would give.
+///
+/// Out-of-range components clamp (`ST_Percentage` itself is unbounded in
+/// the schema; scRGB's own extended range beyond `[0, 1]` cannot survive
+/// an 8-bit sRGB output either way).
+#[must_use]
+pub fn scrgb_pct_to_srgb8(r: i64, g: i64, b: i64) -> (u8, u8, u8) {
+    let one = |pct: i64| -> u8 { fx_to_gamma8(delinearize_fx(clamp_fx(pct_to_fx(pct)))) };
+    (one(r), one(g), one(b))
+}
+
+/// `a:hslClr`'s components -> sRGB8: `hue` in 60000ths of a degree
+/// (`ST_PositiveFixedAngle`, the same unit `a:lin@ang` uses), `sat` and
+/// `lum` as `ST_Percentage`. Reuses [`hsl_to_rgb`] -- the identical HSL
+/// conversion `lumMod`/`lumOff`/`satMod`/`hueMod` already run over
+/// gamma-encoded RGB (App K B.7), so `a:hslClr` and the HSL *transforms*
+/// cannot drift apart.
+///
+/// **Measured against PowerPoint**: `<a:hslClr hue="7200000" sat="100000"
+/// lum="25000"/>` (green, fully saturated, quarter lightness) renders as
+/// `(0, 127, 0)`. This function returns `(0, 128, 0)`: the exact value is
+/// `127.5`, and PowerPoint truncates that tie where this workspace's one
+/// rounding primitive ([`round_emu`], half-away-from-zero) rounds up. The
+/// difference is a single level and only on an exact tie; it is recorded
+/// rather than special-cased, because changing the tie rule here would
+/// change it for every color the pipeline produces, and no measurement
+/// was taken that would justify that.
+#[must_use]
+pub fn hsl_to_srgb8(hue_60000ths: i64, sat: i64, lum: i64) -> (u8, u8, u8) {
+    let hue_milli = round_emu(i128::from(hue_60000ths), 60).rem_euclid(DEG360_MILLI);
+    let (r, g, b) = hsl_to_rgb(hue_milli, clamp_fx(pct_to_fx(sat)), clamp_fx(pct_to_fx(lum)));
+    (fx_to_gamma8(r), fx_to_gamma8(g), fx_to_gamma8(b))
+}
+
 /// Interpolate two sRGB8 colors **in gamma-encoded (byte) space** --
 /// plain `a + (b - a) * t` on the raw 0..=255 channel values, with the
 /// single division going through [`round_emu`] and the 8-bit rounding

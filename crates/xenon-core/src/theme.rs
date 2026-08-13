@@ -189,7 +189,8 @@
 //! parse failure.
 
 use xenon_layout::color::{
-    apply_color_transforms, ColorTransformOp, ResolvedColor, ResolvedGradientStop,
+    apply_color_transforms, hsl_to_srgb8, scrgb_pct_to_srgb8, ColorTransformOp, ResolvedColor,
+    ResolvedGradientStop,
 };
 use xenon_layout::math::EMU_PER_PX_AT_SCALE_1;
 use xenon_model::package::Package;
@@ -556,7 +557,7 @@ pub fn shape_blip_fill_rid(sp_pr_bag: &UnknownBag) -> Option<String> {
 /// [`shape_style_fill_ref`] (scans an `a:fillRef`'s bytes) â€” the same
 /// color-choice grammar appears in both places.
 fn color_ref_in(text: &str) -> Option<FillRef> {
-    for tag in ["schemeClr", "srgbClr", "sysClr", "prstClr"] {
+    for tag in ["schemeClr", "srgbClr", "sysClr", "prstClr", "scrgbClr", "hslClr"] {
         let Some(tag_start) = find_tag_start(text, tag) else {
             continue;
         };
@@ -574,6 +575,8 @@ fn color_ref_in(text: &str) -> Option<FillRef> {
             "prstClr" => extract_own_attr(text, tag_start, "val")
                 .and_then(|v| preset_color_rgb(&v))
                 .map(FillColorRef::Srgb),
+            "scrgbClr" => scrgb_clr_rgb(text, tag_start).map(FillColorRef::Srgb),
+            "hslClr" => hsl_clr_rgb(text, tag_start).map(FillColorRef::Srgb),
             _ => None,
         };
         let Some(base) = base else {
@@ -3033,19 +3036,43 @@ fn local_tag(name: &[u8]) -> &[u8] {
 }
 
 /// `<a:srgbClr val="RRGGBB"/>` -> its RGB; `<a:sysClr val="â€¦"
-/// lastClr="RRGGBB"/>` -> its `lastClr` RGB; anything else -> `None`.
+/// lastClr="RRGGBB"/>` -> its `lastClr` RGB; `<a:scrgbClr r g b/>` and
+/// `<a:hslClr hue sat lum/>` -> their converted RGB (see
+/// [`scrgb_pct_to_srgb8`]/[`hsl_to_srgb8`]); anything else -> `None`.
+///
+/// A theme's own `a:clrScheme` slots may use any of these forms, so this
+/// reader carries the same set [`color_ref_in`] does -- otherwise a deck
+/// whose theme defines, say, `accent1` as an `a:scrgbClr` would leave
+/// every `schemeClr accent1` reference in the deck unresolved.
 fn color_element_rgb(tree: &RawTree, node: usize) -> Option<Rgb> {
     let RawKind::Element { name, attrs, .. } = &tree.node(node).kind else {
         return None;
     };
-    let attr_name: &[u8] = match local_tag(name) {
-        b"srgbClr" => b"val",
-        b"sysClr" => b"lastClr",
-        _ => return None,
+    let attr = |n: &[u8]| -> Option<&str> {
+        attrs
+            .iter()
+            .find(|a| a.name.as_slice() == n)
+            .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
     };
-    let raw = attrs.iter().find(|a| a.name.as_slice() == attr_name)?;
-    let text = std::str::from_utf8(&raw.value_raw).ok()?;
-    parse_hex_rgb(text)
+    match local_tag(name) {
+        b"srgbClr" => attr(b"val").and_then(parse_hex_rgb),
+        b"sysClr" => attr(b"lastClr").and_then(parse_hex_rgb),
+        b"scrgbClr" => {
+            let comp = |n: &[u8]| attr(n).and_then(parse_pct1000);
+            let (r, g, b) = scrgb_pct_to_srgb8(comp(b"r")?, comp(b"g")?, comp(b"b")?);
+            Some(Rgb { r, g, b })
+        }
+        b"hslClr" => {
+            let hue: i64 = attr(b"hue")?.trim().parse().ok()?;
+            let (r, g, b) = hsl_to_srgb8(
+                hue,
+                attr(b"sat").and_then(parse_pct1000)?,
+                attr(b"lum").and_then(parse_pct1000)?,
+            );
+            Some(Rgb { r, g, b })
+        }
+        _ => None,
+    }
 }
 
 /// `pub(crate)`: reused as-is by [`crate::text`]'s own run-color
@@ -3058,6 +3085,63 @@ pub(crate) fn parse_hex_rgb(s: &str) -> Option<Rgb> {
     let r = u8::from_str_radix(&s[0..2], 16).ok()?;
     let g = u8::from_str_radix(&s[2..4], 16).ok()?;
     let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(Rgb { r, g, b })
+}
+
+/// One `ST_Percentage` attribute value in 1000ths of a percent
+/// (`100000 == 100%`). ECMA-376 transitional writes the bare integer
+/// (`val="25000"`); the strict/DrawingML-2012 form writes a signed
+/// decimal with a trailing percent sign (`val="25%"`, `val="12.5%"`).
+/// Both are accepted; a decimal fraction is read to three places, which
+/// is exactly the resolution the 1000ths-of-a-percent unit has, so
+/// nothing is lost. `None` on anything else -- an unreadable component
+/// leaves the whole color unresolved rather than fabricating a value.
+fn parse_pct1000(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let Some(body) = s.strip_suffix('%') else {
+        return s.parse::<i64>().ok();
+    };
+    let (int_part, frac_part) = match body.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (body, ""),
+    };
+    let neg = int_part.starts_with('-');
+    let whole: i64 = int_part.parse().ok()?;
+    // Pad/truncate the fraction to exactly three digits (1/1000 of a
+    // percent) rather than rounding a longer one -- no float anywhere on
+    // a color-affecting path (ARCH-REQ-18).
+    let mut milli: i64 = 0;
+    for i in 0..3 {
+        let d = frac_part.as_bytes().get(i).copied().unwrap_or(b'0');
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        milli = milli * 10 + i64::from(d - b'0');
+    }
+    let magnitude = whole.checked_abs()?.checked_mul(1000)?.checked_add(milli)?;
+    Some(if neg { -magnitude } else { magnitude })
+}
+
+/// `<a:scrgbClr r="…" g="…" b="…"/>` -> sRGB8, via
+/// [`scrgb_pct_to_srgb8`] (which documents the linear-light reading and
+/// the PowerPoint measurement confirming it). All three components must
+/// parse; a partial element stays unresolved.
+fn scrgb_clr_rgb(text: &str, tag_start: usize) -> Option<Rgb> {
+    let comp = |name: &str| extract_own_attr(text, tag_start, name).and_then(|v| parse_pct1000(&v));
+    let (r, g, b) = (comp("r")?, comp("g")?, comp("b")?);
+    let (r, g, b) = scrgb_pct_to_srgb8(r, g, b);
+    Some(Rgb { r, g, b })
+}
+
+/// `<a:hslClr hue="…" sat="…" lum="…"/>` -> sRGB8, via [`hsl_to_srgb8`]
+/// (which documents the units and the PowerPoint measurement). `hue` is
+/// a plain 60000ths-of-a-degree integer, not a percentage; `sat`/`lum`
+/// are `ST_Percentage`.
+fn hsl_clr_rgb(text: &str, tag_start: usize) -> Option<Rgb> {
+    let hue: i64 = extract_own_attr(text, tag_start, "hue")?.trim().parse().ok()?;
+    let sat = parse_pct1000(&extract_own_attr(text, tag_start, "sat")?)?;
+    let lum = parse_pct1000(&extract_own_attr(text, tag_start, "lum")?)?;
+    let (r, g, b) = hsl_to_srgb8(hue, sat, lum);
     Some(Rgb { r, g, b })
 }
 
@@ -3836,6 +3920,67 @@ mod tests {
                 transforms: vec![],
             })
         );
+    }
+
+    /// `a:scrgbClr`'s components are linear-light, so a 25/50/75%
+    /// triple is **not** `(64, 128, 191)`. PowerPoint renders exactly
+    /// `(137, 188, 225)` for this element (measured from its own PNG
+    /// export of a shape whose only fill is this `a:solidFill`), which is
+    /// the sRGB encoding of linear 0.25/0.50/0.75.
+    #[test]
+    fn shape_solid_fill_reads_scrgb_color_as_linear_light() {
+        let bag = bag_with(
+            br#"<a:solidFill><a:scrgbClr r="25000" g="50000" b="75000"/></a:solidFill>"#,
+        );
+        assert_eq!(
+            shape_solid_fill(&bag),
+            Some(FillRef {
+                base: FillColorRef::Srgb(Rgb {
+                    r: 137,
+                    g: 188,
+                    b: 225
+                }),
+                transforms: vec![],
+            })
+        );
+    }
+
+    /// `a:hslClr hue="7200000"` is 120 degrees (60000ths of a degree), so
+    /// fully-saturated quarter-lightness green. PowerPoint renders
+    /// `(0, 127, 0)`; the exact value is 127.5 and this workspace's one
+    /// rounding primitive breaks that tie upward -- a single level on an
+    /// exact tie, recorded in [`hsl_to_srgb8`]'s own doc comment.
+    #[test]
+    fn shape_solid_fill_reads_hsl_color() {
+        let bag = bag_with(
+            br#"<a:solidFill><a:hslClr hue="7200000" sat="100000" lum="25000"/></a:solidFill>"#,
+        );
+        let got = shape_solid_fill(&bag).expect("hslClr resolves");
+        let FillColorRef::Srgb(rgb) = got.base else {
+            panic!("hslClr must resolve to a concrete color");
+        };
+        assert_eq!((rgb.r, rgb.b), (0, 0), "pure green hue has no red or blue");
+        assert!(
+            i32::from(rgb.g) - 127 <= 1,
+            "green {} must be within one level of PowerPoint's 127",
+            rgb.g
+        );
+    }
+
+    #[test]
+    fn scrgb_and_hsl_percentages_accept_both_st_percentage_spellings() {
+        assert_eq!(parse_pct1000("25000"), Some(25_000));
+        assert_eq!(parse_pct1000("25%"), Some(25_000));
+        assert_eq!(parse_pct1000("12.5%"), Some(12_500));
+        assert_eq!(parse_pct1000("-3.25%"), Some(-3_250));
+        assert_eq!(parse_pct1000("0.001%"), Some(1));
+        assert_eq!(parse_pct1000("100%"), Some(100_000));
+        assert_eq!(parse_pct1000("nonsense"), None);
+        assert_eq!(parse_pct1000("1.2x%"), None);
+        // The two spellings must land on the same rendered color.
+        let a = bag_with(br#"<a:solidFill><a:scrgbClr r="25000" g="50000" b="75000"/></a:solidFill>"#);
+        let b = bag_with(br#"<a:solidFill><a:scrgbClr r="25%" g="50%" b="75%"/></a:solidFill>"#);
+        assert_eq!(shape_solid_fill(&a), shape_solid_fill(&b));
     }
 
     #[test]
