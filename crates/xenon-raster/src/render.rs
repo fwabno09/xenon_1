@@ -14,9 +14,9 @@ use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
     quad_polygon_device_points, ArrowKind, ArrowMarker, ArrowSize, BgTileInfo, GlyphRunPaint,
-    ImageCrop, ImagePaint, LineEndArrows, LineEndMarkers, LinearGradient, QuadPath, RasterBackend,
-    RectPath, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle, TextDecoration,
-    TinySkiaBackend,
+    ImageCrop, ImagePaint, LineEndArrows, LineEndMarkers, LinearGradient, PathGradient, QuadPath,
+    RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle,
+    TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -621,6 +621,24 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// place, the same "exactly two real callers" posture that pair's own
 /// `line_ends`/`background_tile` doc comments already establish for
 /// themselves) pass a real list.
+///
+/// **`path_gradients`** (`a:gradFill`/`a:path`, `xenon_core::theme::
+/// resolve_slide_path_gradient_fills` — `gradients`' own `a:path` sibling,
+/// v1 `path="circle"` only): a shape whose id has an entry here paints
+/// [`RasterBackend::fill_quad_path_gradient`]/
+/// [`RasterBackend::fill_quad_ellipse_path_gradient`] instead of its
+/// ordinary fill, same "wins over `fills`, mutually exclusive with
+/// `gradients`" posture the `gradient` lookup just above already has for
+/// `a:lin` (a shape's own `a:gradFill` is either `a:lin` or `a:path`,
+/// never both, so a given shape id never appears in both `gradients` and
+/// this table). Reaches [`PathKind::Rect`]/[`PathKind::Ellipse`] only —
+/// the same "extend the two most common kinds first" incremental order
+/// `gradients` itself originally shipped with before later runs added the
+/// straight-edge-polygon/`RoundRect` arms; extending those to
+/// `path_gradients` too is a disclosed, not-yet-done follow-up. Every
+/// pre-existing entry point passes `&[]` (behavior-identical); only the
+/// richest `..._line_ends_and_shadows` entry points below (extended in
+/// place, same posture as `soft_edges` just above) pass a real list.
 #[allow(clippy::too_many_arguments)]
 fn paint_scene(
     resolved: &ResolvedScene,
@@ -642,6 +660,7 @@ fn paint_scene(
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     line_end_markers: &[(ObjectId, LineEndMarkers)],
+    path_gradients: &[(ObjectId, PathGradient)],
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -728,6 +747,14 @@ fn paint_scene(
         // present, always wins over `fills` rather than the two being
         // composed or independently checked.
         let gradient = gradients
+            .iter()
+            .find(|(id, _)| *id == src.id)
+            .map(|(_, g)| g);
+        // `a:path` sibling of `gradient` just above -- mutually exclusive
+        // with it per shape (see this function's own `path_gradients` doc
+        // comment), so no precedence rule is needed between the two; both
+        // are checked below wherever `gradient` already is.
+        let path_gradient = path_gradients
             .iter()
             .find(|(id, _)| *id == src.id)
             .map(|(_, g)| g);
@@ -838,7 +865,7 @@ fn paint_scene(
         // (its outline-only shadow silhouette is a deliberately narrower
         // case this v1 slice does not paint at all).
         if let Some((_, shadow)) = shadows.iter().find(|(id, _)| *id == src.id) {
-            if image.is_some() || gradient.is_some() || fill.is_some() {
+            if image.is_some() || gradient.is_some() || path_gradient.is_some() || fill.is_some() {
                 paint_outer_shadow(&mut backend, &quad, *kind, shadow, scale_fx);
             }
         }
@@ -855,7 +882,7 @@ fn paint_scene(
         // gradient/image soft edges still paint their old crisp fill,
         // unblurred, since feathering those needs an alpha-aware backend
         // primitive this slice does not add).
-        let soft_edge_fill = if image.is_none() && gradient.is_none() {
+        let soft_edge_fill = if image.is_none() && gradient.is_none() && path_gradient.is_none() {
             soft_edges
                 .iter()
                 .find(|(id, _)| *id == src.id)
@@ -877,6 +904,8 @@ fn paint_scene(
                     backend.fill_quad_image(&quad, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_gradient(&quad, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_path_gradient(&quad, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad(&quad, fill);
                 }
@@ -961,6 +990,8 @@ fn paint_scene(
                     backend.fill_quad_ellipse_image(&quad, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_ellipse_gradient(&quad, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_ellipse_path_gradient(&quad, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_ellipse(&quad, fill);
                 }
@@ -1928,6 +1959,7 @@ fn render_scene_png_core(
         &[],
         &[],
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1967,6 +1999,7 @@ fn render_scene_jpeg_core(
         &[],
         None,
         None,
+        &[],
         &[],
         &[],
         &[],
@@ -2038,6 +2071,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2080,6 +2114,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         None,
         None,
+        &[],
         &[],
         &[],
         &[],
@@ -2185,6 +2220,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2230,6 +2266,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_image,
         background_tile,
         line_ends,
+        &[],
         &[],
         &[],
         &[],
@@ -2279,6 +2316,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
+    path_gradients: &[(ObjectId, PathGradient)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -2300,6 +2338,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         shadows,
         soft_edges,
         &[],
+        path_gradients,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2329,6 +2368,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
+    path_gradients: &[(ObjectId, PathGradient)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -2350,26 +2390,34 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         shadows,
         soft_edges,
         &[],
+        path_gradients,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
 
-/// This round's own new richest pair: every capability
+/// This round's own new richest pair: adds `line_end_markers` on top of
 /// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows`]
-/// already carries, plus `line_end_markers` -- [`LineEndMarkers`]'s own
-/// doc comment has the full account of why this is a *new sibling*
-/// rather than one more parameter grown onto that function in place
-/// (the pre-existing convention every earlier "extend in place" doc
-/// comment in this module states for itself): that function's own two
-/// real callers live in `xenon_core::render.rs`, a file this round's own
-/// task scope holds fixed, so its signature cannot move. No caller
-/// anywhere in this workspace reaches this function yet outside this
-/// module's own tests -- wiring real `a:headEnd`/`a:tailEnd@type`/`@w`/
-/// `@len` XML into a real `line_end_markers` list (the `xenon_core::
-/// theme.rs` parser work [`LineEndMarkers`]'s own doc comment discloses)
-/// is the follow-up that would make it reachable from a real render.
-/// `line_end_markers = &[]` is behavior-identical to the sibling above,
-/// so this doesn't change any existing caller's output either.
+/// -- [`LineEndMarkers`]'s own doc comment has the full account of why
+/// this is a *new sibling* rather than one more parameter grown onto
+/// that function in place (the pre-existing convention every earlier
+/// "extend in place" doc comment in this module states for itself):
+/// that function's own two real callers live in `xenon_core::render.rs`,
+/// a file this round's own task scope holds fixed, so its signature
+/// cannot move. No caller anywhere in this workspace reaches this
+/// function yet outside this module's own tests -- wiring real
+/// `a:headEnd`/`a:tailEnd@type`/`@w`/`@len` XML into a real
+/// `line_end_markers` list (the `xenon_core::theme.rs` parser work
+/// [`LineEndMarkers`]'s own doc comment discloses) is the follow-up
+/// that would make it reachable from a real render. `line_end_markers =
+/// &[]` is behavior-identical to the sibling above, so this doesn't
+/// change any existing caller's output either. **One capability gap,
+/// stated rather than silently dropped**: unlike the sibling above,
+/// this pair does NOT thread `path_gradients` (`a:gradFill/a:path`
+/// support landed in a separate, later change to that sibling, after
+/// this pair already existed) -- it calls [`paint_scene`] with
+/// `path_gradients = &[]` unconditionally, so a shape needing both a
+/// path gradient fill AND a rich line-end marker cannot get both from
+/// this entry point today.
 ///
 /// **`line_end_markers`**: shapes whose `ObjectId` appears here paint
 /// [`paint_arrow_marker`]'s own richer marker geometry (any of
@@ -2425,6 +2473,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         shadows,
         soft_edges,
         line_end_markers,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2476,6 +2525,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         shadows,
         soft_edges,
         line_end_markers,
+        &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -6711,6 +6761,7 @@ mod tests {
                 &[],
                 &[(id, shadow)],
                 &[],
+                &[],
             )
             .expect("renders with a shadow");
         let decode = |bytes: &[u8]| -> Vec<u8> {
@@ -6860,6 +6911,7 @@ mod tests {
                     &[],
                     shadows,
                     &[],
+                    &[],
                 )
                 .expect("renders");
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -6971,6 +7023,7 @@ mod tests {
                     &[],
                     &[],
                     soft_edges,
+                    &[],
                 )
                 .expect("renders");
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -7082,6 +7135,7 @@ mod tests {
                 &[],
                 &[],
                 &[(id, SoftEdgePaint { rad_emu })],
+                &[],
             )
             .expect("renders");
         let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -7154,6 +7208,7 @@ mod tests {
                 &[],
                 &[],
                 soft_edges,
+                &[],
             )
             .expect("renders")
         };

@@ -32,7 +32,8 @@ use xenon_raster::backend::{BgTileInfo as RasterBgTileInfo, ImageCrop};
 use xenon_xml::rawtree::RawTree;
 
 use crate::theme::{
-    bg_blip_fill, bg_blip_fill_tile, shape_blip_fill_grayscl, shape_blip_fill_rid, BgTileInfo,
+    bg_blip_fill, bg_blip_fill_tile, bg_style_ref, bg_style_slot_blip_embed,
+    bg_style_slot_blip_tile, shape_blip_fill_grayscl, shape_blip_fill_rid, BgTileInfo,
 };
 
 /// [`SrcRect`] (`xenon-model`'s own mined `p:blipFill/a:srcRect`) plus a
@@ -230,7 +231,52 @@ fn resolve_embed_bytes(package: &Package, part_name: &str, rid: &str) -> Option<
 /// [`crate::theme::BgTileInfo`]'s own doc comment has the full,
 /// disclosed scope account. Rotation-aware background placement
 /// (`rotWithShape`) is still not read or honored at all, same as before.
+///
+/// **`p:bgRef` style-matrix indirection to a `blipFill` entry, this
+/// run**: ECMA's `EG_BackgroundProperties` choice means a level's own
+/// `p:bg` is *either* `p:bgPr` (the direct-color/direct-blip case this
+/// function already covered) *or* `p:bgRef` (a style-matrix index,
+/// `crate::theme::bg_style_ref`), never both — so at each of the same
+/// three levels, when [`bg_blip_fill`] finds nothing (because that
+/// level's own `p:bg`, if any, is a `bgRef` rather than a `bgPr`, or is
+/// absent entirely), this now also tries `bg_style_ref` + the theme's
+/// own resolved `a:fillStyleLst`/`a:bgFillStyleLst` entry
+/// (`crate::theme::bg_style_slot_blip_embed`/`bg_style_slot_blip_tile`,
+/// SPEC-04's "1000-offset `bgFillStyleLst`" convention) before moving on
+/// to the next level — same per-level "first thing that resolves wins"
+/// posture, just two ways to resolve at a given level now instead of
+/// one. Confirmed against `Test_Examples/pptx/lo_sd_tdf123684.pptx`:
+/// slide1/layout1 have no `p:bg` of their own at all, master1's is
+/// `<p:bgRef idx="1003"><a:schemeClr val="bg2"/></p:bgRef>`, and
+/// theme1's own `a:bgFillStyleLst`'s third entry (`1003 - 1000`) is an
+/// `a:blipFill` — real PowerPoint paints that image as the slide's
+/// background; before this addition, `resolve_slide_background_image`
+/// found nothing at any of the three levels (no level has a direct
+/// `p:bgPr/a:blipFill`) and this engine painted a plain white background
+/// instead.
+///
+/// **The `r:embed` id this indirected path reads is resolved against the
+/// *theme part's own* relationships file** (`theme_part_name`, a new
+/// parameter this run adds), never the winning level's own
+/// `slide_part_name`/`layout_part_name`/`master_part_name` — the
+/// `a:blipFill` lives inside the theme part's own `a:fmtScheme`, a
+/// completely different part than whichever slide/layout/master `p:bg`
+/// pointed at it, so its `r:embed` is authored relative to
+/// `<theme-part>.xml.rels`, confirmed against the motivating fixture's
+/// own `ppt/theme/_rels/theme1.xml.rels`. `theme_tree`/`theme_part_name`
+/// are `Option` and gate only this new indirected path — a
+/// missing/unresolvable theme still lets the pre-existing direct-`bgPr`
+/// path above resolve exactly as before.
+///
+/// **`a:duotone` is not applied**: the motivating fixture's own
+/// `a:blipFill` wraps its `a:blip` in `<a:duotone>` (a two-color,
+/// `phClr`-substituted recolor effect) — this function returns the raw,
+/// un-recolored image bytes regardless, same disclosed scope as
+/// [`crate::theme::bg_style_slot_blip_embed`]'s own doc comment states.
+/// A real, disclosed improvement over the prior fully-blank background,
+/// not a complete fix of this fixture's exact appearance.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_slide_background_image(
     slide_tree: &RawTree,
     slide_part_name: &str,
@@ -238,6 +284,8 @@ pub fn resolve_slide_background_image(
     layout_part_name: Option<&str>,
     master_tree: Option<&RawTree>,
     master_part_name: Option<&str>,
+    theme_tree: Option<&RawTree>,
+    theme_part_name: Option<&str>,
     package: &Package,
 ) -> Option<(Vec<u8>, Option<RasterBgTileInfo>)> {
     let levels: [(Option<&RawTree>, Option<&str>); 3] = [
@@ -253,12 +301,27 @@ pub fn resolve_slide_background_image(
         // own `None` only skips this one level too.
         let resolved = (|| {
             let t = tree?;
-            let rid = bg_blip_fill(t)?;
-            let bytes = resolve_embed_bytes(package, part_name?, &rid)?;
-            // Same tree/level `bytes` itself just resolved from — a
-            // level's own tile info is only ever meaningful paired with
-            // that same level's own image, never mixed across levels.
-            let tile = bg_blip_fill_tile(t).map(to_bg_tile_info);
+            if let Some(rid) = bg_blip_fill(t) {
+                let bytes = resolve_embed_bytes(package, part_name?, &rid)?;
+                // Same tree/level `bytes` itself just resolved from — a
+                // level's own tile info is only ever meaningful paired
+                // with that same level's own image, never mixed across
+                // levels.
+                let tile = bg_blip_fill_tile(t).map(to_bg_tile_info);
+                return Some((bytes, tile));
+            }
+            // `bg_blip_fill` found nothing at this level — either this
+            // level's own `p:bg` is absent, or (`EG_BackgroundProperties`
+            // being a choice) it is a `p:bgRef` rather than a `p:bgPr`.
+            // Try the style-matrix indirection to a `blipFill` entry
+            // next, still scoped to this same level, before falling
+            // through to the next one.
+            let theme_t = theme_tree?;
+            let theme_name = theme_part_name?;
+            let style_ref = bg_style_ref(t)?;
+            let rid = bg_style_slot_blip_embed(theme_t, style_ref.idx)?;
+            let bytes = resolve_embed_bytes(package, theme_name, &rid)?;
+            let tile = bg_style_slot_blip_tile(theme_t, style_ref.idx).map(to_bg_tile_info);
             Some((bytes, tile))
         })();
         if resolved.is_some() {

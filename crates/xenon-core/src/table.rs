@@ -24,16 +24,26 @@
 //!    (`a:tc/a:txBody/a:p/a:r` — `a:t`'s text content, decoded, plus a
 //!    directly-authored `a:rPr@sz` when present).
 //!
-//! **Explicitly not read here** (all deliberate, all documented at their
-//! own would-be call site rather than silently absent):
-//! - `a:tblPr@firstRow`/`@bandRow`/`a:tableStyleId` and the `tblStyleLst`
-//!   part it points into — no banding, no theme-derived cell colors. A
-//!   real render needs a second part lookup (`tblStyleLst` lives in its
-//!   own `ppt/tableStyles.xml`-shaped part) this slice does not add.
-//! - `a:tcPr` entirely — no per-cell fill, no borders-per-side (`a:lnL/R/
-//!   T/B`), no vertical anchor (`@anchor`), no cell margins (`@marL/R/T/
-//!   B` — a plain fixed default is used at the paint call site instead,
-//!   see [`crate::render`]'s own table paint code).
+//! 3. `a:tblPr@firstRow`/`@lastRow`/`@firstCol`/`@lastCol`/`@bandRow`/
+//!    `@bandCol` and `a:tableStyleId` ([`RawTblPr`]) — the banding/first/
+//!    last flags and the style reference [`crate::table_style`]'s own
+//!    part-layering resolution needs to pick a cell's effective fill;
+//!    resolving the *color* those flags select is that module's job, not
+//!    this one (this module stays "raw, narrowly-scoped extraction," the
+//!    same split every other typed-but-unresolved field on [`RawTable`]
+//!    already has).
+//! 4. a cell's own direct `a:tc/a:tcPr/a:fill` override ([`DirectFill`],
+//!    on [`RawTableCell::direct_fill`]) — the one `a:tcPr` sub-part this
+//!    slice reads; see [`tc_pr_direct_fill`]'s own doc comment for why it
+//!    needs a real direct-children walk rather than this module's usual
+//!    "search anywhere in the span" idiom.
+//!
+//! **Still explicitly not read here** (all deliberate, all documented at
+//! their own would-be call site rather than silently absent):
+//! - `a:tcPr` otherwise — no borders-per-side (`a:lnL/R/T/B`), no
+//!   vertical anchor (`@anchor`), no cell margins (`@marL/R/T/B` — a
+//!   plain fixed default is used at the paint call site instead, see
+//!   [`crate::render`]'s own table paint code).
 //! - `gridSpan`/`rowSpan`/`hMerge`/`vMerge` — merged cells are read as
 //!   however many plain `a:tc` elements are actually present; no cell
 //!   spans multiple grid positions.
@@ -54,6 +64,46 @@
 
 use xenon_xml::emit::UnknownBag;
 
+use crate::table_style::CellFillChoice;
+use crate::theme::color_ref_in;
+
+/// A cell's own directly-authored `a:tc/a:tcPr/a:fill` override — an
+/// alias for [`crate::table_style::CellFillChoice`] (the exact same
+/// "solid color, or an explicit clear" choice a table-style part's own
+/// `a:tcStyle/a:fill` resolves to), reused rather than duplicated since a
+/// direct cell fill and a table-style part's fill are the identical
+/// `EG_FillProperties`-choice shape, just authored at a different level.
+pub type DirectFill = CellFillChoice;
+
+/// `a:tbl/a:tblPr`'s own banding/first/last flags plus its style
+/// reference — ECMA-376's `CT_TableProperties` attribute set,
+/// [`crate::table_style::resolve_cell_fill`]'s own per-table switches for
+/// which of a `a:tblStyle`'s named parts apply to a given cell. Every
+/// flag defaults `false` (ECMA's own default for each of these
+/// `xsd:boolean` attributes) when `a:tblPr` itself is absent, or the
+/// attribute itself is absent/unparseable — REL-REQ-5, never a fabricated
+/// `true`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawTblPr {
+    /// `a:tblPr@firstRow`.
+    pub first_row: bool,
+    /// `a:tblPr@lastRow`.
+    pub last_row: bool,
+    /// `a:tblPr@firstCol`.
+    pub first_col: bool,
+    /// `a:tblPr@lastCol`.
+    pub last_col: bool,
+    /// `a:tblPr@bandRow`.
+    pub band_row: bool,
+    /// `a:tblPr@bandCol`.
+    pub band_col: bool,
+    /// `a:tableStyleId`'s own decoded text content (a `{GUID}` in every
+    /// real file this project has seen), or `None` when the element is
+    /// absent or empty — [`crate::table_style::TableStyleList::
+    /// style_for`]'s own `def`-fallback edge case.
+    pub table_style_id: Option<String>,
+}
+
 /// One `a:tbl`, narrowly lifted (see the module's own doc comment for the
 /// exact scope). Column count is `col_widths_emu.len()`; a row's own cell
 /// count may legitimately differ (a malformed/unusual deck) — callers
@@ -65,6 +115,10 @@ pub struct RawTable {
     pub col_widths_emu: Vec<i64>,
     /// `a:tr` elements, in document order.
     pub rows: Vec<RawTableRow>,
+    /// `a:tblPr`'s own banding/first/last flags and style reference —
+    /// [`RawTblPr::default`] (every flag `false`, no style id) when
+    /// `a:tblPr` itself is absent.
+    pub tbl_pr: RawTblPr,
 }
 
 /// One `a:tr`.
@@ -84,6 +138,13 @@ pub struct RawTableCell {
     /// `a:txBody/a:p` elements, each holding its own `a:r` runs, both in
     /// document order.
     pub paragraphs: Vec<Vec<RawTableRun>>,
+    /// This cell's own directly-authored `a:tcPr/a:fill`, if any —
+    /// outranks every table-style-derived fill
+    /// ([`crate::table_style::resolve_cell_fill`]'s own doc comment has
+    /// the full precedence account). `None` when `a:tcPr` is absent, has
+    /// no `EG_FillProperties` child at all, or that child is a fill kind
+    /// [`tc_pr_direct_fill`] doesn't resolve.
+    pub direct_fill: Option<DirectFill>,
 }
 
 /// One `a:r` inside a table cell's paragraph.
@@ -142,11 +203,58 @@ pub fn table_in_graphic_frame_bag(bag: &UnknownBag) -> Option<RawTable> {
     }
 
     let rows = parse_rows(&tbl_text[grid_end..]);
+    let tbl_pr = parse_tbl_pr(tbl_text);
 
     Some(RawTable {
         col_widths_emu,
         rows,
+        tbl_pr,
     })
+}
+
+/// `a:tbl/a:tblPr` -> [`RawTblPr`]. `a:tblPr` always precedes `a:tblGrid`
+/// per ECMA's own `CT_Table` content model (`a:tblPr?, a:tblGrid,
+/// a:tr*`), so scanning the whole `a:tbl` span for it (rather than a
+/// pre-sliced sub-span, the way [`parse_grid_cols`]/[`parse_rows`] are
+/// handed one) is safe -- no row/cell ever authors an element literally
+/// named `tblPr`. [`RawTblPr::default`] (every flag `false`, no style id)
+/// when `a:tblPr` itself is absent or unparseable, same REL-REQ-5
+/// "defensive degrade, never fabricated" posture every other reader here
+/// already has.
+fn parse_tbl_pr(tbl_text: &str) -> RawTblPr {
+    let Some(tblpr_start) = find_tag_start(tbl_text, "tblPr") else {
+        return RawTblPr::default();
+    };
+    let Some(tblpr_end) = find_tag_close(tbl_text, tblpr_start, "tblPr") else {
+        return RawTblPr::default();
+    };
+    let table_style_id = find_tag_start(&tbl_text[tblpr_start..tblpr_end], "tableStyleId")
+        .map(|rel_start| tblpr_start + rel_start)
+        .map(|abs_start| element_text_in(tbl_text, abs_start, "tableStyleId"))
+        .filter(|s| !s.is_empty());
+    RawTblPr {
+        first_row: attr_bool_on(tbl_text, tblpr_start, "firstRow"),
+        last_row: attr_bool_on(tbl_text, tblpr_start, "lastRow"),
+        first_col: attr_bool_on(tbl_text, tblpr_start, "firstCol"),
+        last_col: attr_bool_on(tbl_text, tblpr_start, "lastCol"),
+        band_row: attr_bool_on(tbl_text, tblpr_start, "bandRow"),
+        band_col: attr_bool_on(tbl_text, tblpr_start, "bandCol"),
+        table_style_id,
+    }
+}
+
+/// One `xsd:boolean`-shaped attribute (`a:tblPr`'s six banding/first/last
+/// flags all use this grammar): `"1"`/`"true"` is `true`, everything else
+/// (`"0"`, `"false"`, absent, unparseable) is `false` — ECMA's own
+/// `xsd:boolean` lexical space, and REL-REQ-5's own "absent/malformed
+/// degrades to the conservative default" posture (a flag this engine
+/// mis-reads `false` just means one less style layer applies, never a
+/// fabricated banding/first/last classification).
+fn attr_bool_on(text: &str, tag_start: usize, attr: &str) -> bool {
+    matches!(
+        extract_own_attr(text, tag_start, attr).as_deref(),
+        Some("1") | Some("true")
+    )
 }
 
 /// Repeated `a:gridCol@w` within an `a:tblGrid`'s own span — the same
@@ -196,11 +304,78 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
         let Some(tc_end) = find_tag_close(rest, tc_start, "tc") else {
             break;
         };
-        let paragraphs = parse_txbody_paragraphs(&rest[tc_start..tc_end]);
-        cells.push(RawTableCell { paragraphs });
+        let tc_text = &rest[tc_start..tc_end];
+        let paragraphs = parse_txbody_paragraphs(tc_text);
+        let direct_fill = tc_pr_direct_fill(tc_text);
+        cells.push(RawTableCell {
+            paragraphs,
+            direct_fill,
+        });
         rest = &rest[tc_end..];
     }
     cells
+}
+
+/// `a:tc/a:tcPr`'s own direct fill choice — this cell's directly-authored
+/// override, ECMA's ordinary "explicit beats inherited" precedence
+/// applied to table cells (highest of every fill source this engine
+/// resolves for a cell — above even `a:tblStyle`'s own layered parts, see
+/// [`crate::table_style`]'s own module doc comment for the full
+/// precedence chain). `None` when `a:tcPr` is absent, has no direct
+/// `EG_FillProperties` child at all, or that child is a fill *kind* this
+/// engine doesn't resolve (`a:gradFill`/`a:blipFill`/`a:pattFill`/
+/// `a:grpFill` — degrades to "no override," same disclosed scope limit
+/// [`crate::table_style`]'s own table-style-part reader has).
+///
+/// **Why this can't reuse [`find_tag_start`]'s "search anywhere in this
+/// span" idiom the way every other scanner in this module does**: those
+/// helpers search *anywhere* in the given span, not just at the
+/// direct-child level — safe everywhere else in this module because
+/// every other scanned span (`a:tblGrid`, `a:tr`, `a:p`) never nests a
+/// same- or sibling-named element inside an unrelated descendant.
+/// `a:tcPr` is the first exception: its own border sides (`a:lnL`/
+/// `a:lnR`/`a:lnT`/`a:lnB`/`a:lnTlToBr`/`a:lnBlToTr`, each an `a:ln` that
+/// may carry its own line-color `a:solidFill`) can nest a `solidFill`
+/// that is NOT this cell's own fill — a naive `find_tag_start(tcpr_text,
+/// "solidFill")` would false-positive on a border's line color. This
+/// walks `a:tcPr`'s direct children only, tracking each sibling's own
+/// close via [`find_tag_close`] (which itself resolves each element's
+/// *own* matching close tag regardless of what's nested inside it, per
+/// that function's own doc comment) rather than naively searching for
+/// the first matching tag name anywhere in the span.
+fn tc_pr_direct_fill(tc_text: &str) -> Option<DirectFill> {
+    let tcpr_start = find_tag_start(tc_text, "tcPr")?;
+    let tcpr_end = find_tag_close(tc_text, tcpr_start, "tcPr")?;
+    let attrs_end = tc_text[tcpr_start..].find(['>', '/']).map(|p| p + tcpr_start)?;
+    if tc_text.as_bytes().get(attrs_end) == Some(&b'/') {
+        return None; // self-closing <a:tcPr/>: no fill child at all
+    }
+    let mut pos = attrs_end + 1;
+    while pos < tcpr_end {
+        let lt_rel = tc_text[pos..tcpr_end].find('<')?;
+        let start = pos + lt_rel;
+        if tc_text.as_bytes().get(start + 1) == Some(&b'/') {
+            break; // a:tcPr's own closing tag
+        }
+        let name_start = start + 1;
+        let name_end_rel =
+            tc_text[name_start..tcpr_end].find([' ', '\t', '\n', '\r', '/', '>'])?;
+        let name_end = name_start + name_end_rel;
+        let local = tc_text[name_start..name_end]
+            .rsplit(':')
+            .next()
+            .unwrap_or(&tc_text[name_start..name_end]);
+        let child_end = find_tag_close(tc_text, start, local)?;
+        match local {
+            "solidFill" => return color_ref_in(&tc_text[start..child_end]).map(DirectFill::Solid),
+            "noFill" => return Some(DirectFill::NoFill),
+            "gradFill" | "blipFill" | "pattFill" | "grpFill" => return None,
+            _ => {} // a border side (lnL/lnR/lnT/lnB/lnTlToBr/lnBlToTr) or
+                     // headers -- not a fill choice; keep scanning siblings
+        }
+        pos = child_end;
+    }
+    None
 }
 
 /// `a:tc/a:txBody/a:p*` — `Vec::new()` when the cell has no `a:txBody` at
@@ -400,6 +575,135 @@ mod tests {
         // No `a:rPr@sz` authored anywhere in the real fixture -- every run
         // must resolve `None`, not a fabricated size.
         assert_eq!(table.rows[0].cells[0].paragraphs[0][0].sz_centipt, None);
+
+        // The real fixture's own `a:tblPr firstRow="1" bandRow="1"` plus
+        // its `a:tableStyleId` -- lastRow/firstCol/lastCol/bandCol are
+        // absent, so all default false.
+        assert_eq!(
+            table.tbl_pr,
+            RawTblPr {
+                first_row: true,
+                last_row: false,
+                first_col: false,
+                last_col: false,
+                band_row: true,
+                band_col: false,
+                table_style_id: Some("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}".to_string()),
+            }
+        );
+
+        // Every cell in the real fixture has a bare `<a:tcPr/>` -- no
+        // direct fill override authored anywhere.
+        for row in &table.rows {
+            for cell in &row.cells {
+                assert_eq!(cell.direct_fill, None);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_tbl_pr_defaults_every_flag_false_when_tbl_pr_is_absent() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        assert_eq!(table.tbl_pr, RawTblPr::default());
+        assert_eq!(table.tbl_pr.table_style_id, None);
+    }
+
+    #[test]
+    fn parse_tbl_pr_reads_every_flag_and_an_absent_table_style_id_separately() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" lastRow="1" firstCol="1" lastCol="1" bandRow="0" bandCol="1"/><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        assert_eq!(
+            table.tbl_pr,
+            RawTblPr {
+                first_row: true,
+                last_row: true,
+                first_col: true,
+                last_col: true,
+                band_row: false,
+                band_col: true,
+                table_style_id: None,
+            }
+        );
+    }
+
+    // ------------------------------------------------------ direct cell fill
+
+    #[test]
+    fn tc_pr_direct_fill_reads_a_solid_scheme_color_override() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody><a:tcPr><a:solidFill><a:schemeClr val="accent2"/></a:solidFill></a:tcPr></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        assert_eq!(
+            table.rows[0].cells[0].direct_fill,
+            Some(DirectFill::Solid(crate::theme::FillRef {
+                base: crate::theme::FillColorRef::Scheme("accent2".to_string()),
+                transforms: Vec::new(),
+            }))
+        );
+    }
+
+    #[test]
+    fn tc_pr_direct_fill_reads_an_explicit_no_fill() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody><a:tcPr><a:noFill/></a:tcPr></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        assert_eq!(table.rows[0].cells[0].direct_fill, Some(DirectFill::NoFill));
+    }
+
+    #[test]
+    fn tc_pr_direct_fill_none_when_tc_pr_is_self_closing() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        assert_eq!(table.rows[0].cells[0].direct_fill, None);
+    }
+
+    #[test]
+    fn tc_pr_direct_fill_none_when_tc_pr_is_absent_entirely() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        assert_eq!(table.rows[0].cells[0].direct_fill, None);
+    }
+
+    /// The regression this module's own doc comment on
+    /// [`tc_pr_direct_fill`] exists to prevent: a border side's own nested
+    /// line-color `a:solidFill` (inside `a:lnL`) must never be mistaken
+    /// for the cell's own fill -- this cell has NO direct fill of its own
+    /// at all, only a left-border line color, so `direct_fill` must
+    /// resolve `None`, not the border's blue.
+    #[test]
+    fn tc_pr_direct_fill_does_not_false_positive_on_a_border_sides_own_solid_fill() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody><a:tcPr><a:lnL w="12700"><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:lnL></a:tcPr></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        assert_eq!(table.rows[0].cells[0].direct_fill, None);
+    }
+
+    /// The same false-positive guard, but with a *real* direct fill
+    /// authored AFTER the border side that carries its own nested
+    /// `solidFill` -- proving the walk correctly skips past `a:lnL`'s
+    /// entire span (including its own nested color) to find the cell's
+    /// real fill choice afterward, not the border's.
+    #[test]
+    fn tc_pr_direct_fill_finds_the_real_fill_after_a_border_sides_own_solid_fill() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody><a:tcPr><a:lnL w="12700"><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:lnL><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:tcPr></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        assert_eq!(
+            table.rows[0].cells[0].direct_fill,
+            Some(DirectFill::Solid(crate::theme::FillRef {
+                base: crate::theme::FillColorRef::Srgb(crate::theme::Rgb {
+                    r: 0xFF,
+                    g: 0x00,
+                    b: 0x00
+                }),
+                transforms: Vec::new(),
+            }))
+        );
     }
 
     #[test]

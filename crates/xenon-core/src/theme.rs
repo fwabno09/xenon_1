@@ -599,7 +599,15 @@ pub fn shape_blip_fill_grayscl(sp_pr_bag: &UnknownBag) -> bool {
 /// [`shape_solid_fill`] (scans a `p:spPr/a:solidFill`'s bytes) and
 /// [`shape_style_fill_ref`] (scans an `a:fillRef`'s bytes) â€” the same
 /// color-choice grammar appears in both places.
-fn color_ref_in(text: &str) -> Option<FillRef> {
+/// `pub(crate)`, not private: [`crate::table`]'s own `tc_pr_direct_fill`
+/// (a cell's directly-authored `a:tcPr/a:fill/a:solidFill` override, read
+/// off the same kind of raw `UnknownBag`-scanned byte span every other
+/// caller here already has) reuses this exact function rather than
+/// hand-rolling a second copy of the same `EG_ColorChoice` text-scan —
+/// see that function's own doc comment for why it still needs its own
+/// direct-children walk *around* this call (to avoid false-positiving on
+/// a border side's own nested line-color `a:solidFill`).
+pub(crate) fn color_ref_in(text: &str) -> Option<FillRef> {
     for tag in ["schemeClr", "srgbClr", "sysClr", "prstClr"] {
         let Some(tag_start) = find_tag_start(text, tag) else {
             continue;
@@ -1099,22 +1107,7 @@ fn find_phclr_solid_node_in_list(
     list_local_name: &[u8],
     one_based_idx: u32,
 ) -> Option<usize> {
-    if one_based_idx == 0 {
-        return None;
-    }
-    let list_node = find_first_by_local_name(theme_tree, theme_tree.root_index(), list_local_name)?;
-    let RawKind::Element { children, .. } = &theme_tree.node(list_node).kind else {
-        return None;
-    };
-    // `children` includes whitespace text nodes between elements (and any
-    // comments/PIs) â€” index into *element* children only, matching the
-    // 1-based ECMA style-matrix position, not the raw child-node list.
-    let element_children: Vec<usize> = children
-        .iter()
-        .copied()
-        .filter(|&c| matches!(theme_tree.node(c).kind, RawKind::Element { .. }))
-        .collect();
-    let &entry = element_children.get((one_based_idx - 1) as usize)?;
+    let entry = find_style_list_entry(theme_tree, list_local_name, one_based_idx)?;
     let RawKind::Element {
         name,
         children: entry_children,
@@ -1140,6 +1133,67 @@ fn find_phclr_solid_node_in_list(
                 .iter()
                 .any(|a| a.name.as_slice() == b"val" && a.value_raw == b"phClr")
     })
+}
+
+/// The shared "find the 1-based `one_based_idx`-th *element* child of
+/// `list_local_name` (`a:fillStyleLst` or `a:bgFillStyleLst`), anywhere
+/// under the theme tree's root" step behind both
+/// [`find_phclr_solid_node_in_list`] (which further requires the entry be
+/// a plain `phClr` solid fill) and [`find_style_list_blip_node`] (which
+/// further requires it be a `blipFill`) — factored out once a second kind
+/// of style-matrix-entry consumer needed the identical lookup (background
+/// `p:bgRef` resolving to a `blipFill`-kind `a:bgFillStyleLst`/
+/// `a:fillStyleLst` entry, SPEC-04's "1000-offset" convention,
+/// [`bg_style_slot_blip_embed`]). `one_based_idx == 0` is always `None` —
+/// ECMA reserves `idx="0"` for "no fill", never a real list position —
+/// same posture the solid-fill-only caller already had before this
+/// extraction.
+fn find_style_list_entry(
+    theme_tree: &RawTree,
+    list_local_name: &[u8],
+    one_based_idx: u32,
+) -> Option<usize> {
+    if one_based_idx == 0 {
+        return None;
+    }
+    let list_node = find_first_by_local_name(theme_tree, theme_tree.root_index(), list_local_name)?;
+    let RawKind::Element { children, .. } = &theme_tree.node(list_node).kind else {
+        return None;
+    };
+    // `children` includes whitespace text nodes between elements (and any
+    // comments/PIs) â€” index into *element* children only, matching the
+    // 1-based ECMA style-matrix position, not the raw child-node list.
+    let element_children: Vec<usize> = children
+        .iter()
+        .copied()
+        .filter(|&c| matches!(theme_tree.node(c).kind, RawKind::Element { .. }))
+        .collect();
+    element_children.get((one_based_idx - 1) as usize).copied()
+}
+
+/// [`find_phclr_solid_node_in_list`]'s `blipFill`-kind sibling: the
+/// `one_based_idx`-th entry of `list_local_name` ([`find_style_list_entry`]),
+/// only when that entry's own element name is `a:blipFill` — `None` for
+/// every other `EG_FillProperties` choice (`solidFill`/`gradFill`/
+/// `pattFill`), the same "present but wrong kind, not absent" posture the
+/// phClr-solid sibling already has for its own excluded kinds. Returns
+/// the `blipFill` element's own node index (not a color/phClr child —
+/// unlike the solid-fill sibling there is no single color node to drill
+/// into here; [`bg_style_slot_blip_embed`]/[`bg_style_slot_blip_tile`]
+/// each read whatever sub-detail they need straight from this node's own
+/// raw span, the same "raw span, not further-lifted" posture
+/// [`bg_blip_fill`]/[`bg_blip_fill_tile`] already use for the *direct*
+/// `p:bgPr/a:blipFill` case).
+fn find_style_list_blip_node(
+    theme_tree: &RawTree,
+    list_local_name: &[u8],
+    one_based_idx: u32,
+) -> Option<usize> {
+    let entry = find_style_list_entry(theme_tree, list_local_name, one_based_idx)?;
+    let RawKind::Element { name, .. } = &theme_tree.node(entry).kind else {
+        return None;
+    };
+    (local_tag(name) == b"blipFill").then_some(entry)
 }
 
 /// `a:fmtScheme/a:bgFillStyleLst`'s `one_based_idx`-th entry (already
@@ -2775,6 +2829,18 @@ pub fn bg_blip_fill_tile(tree: &RawTree) -> Option<BgTileInfo> {
     let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
     let blip_fill = direct_child_by_local_name(tree, bg_pr, b"blipFill")?;
     let text = std::str::from_utf8(tree.bytes(tree.node(blip_fill).span)).ok()?;
+    parse_tile_info_from_span(text)
+}
+
+/// [`bg_blip_fill_tile`]'s own `a:tile`-attribute-extraction body, shared
+/// with [`bg_style_slot_blip_tile`] (the style-matrix-indirection
+/// counterpart -- a `blipFill` reached through `p:bgRef` has the exact
+/// same `EG_FillModeProperties` shape as one authored directly on
+/// `p:bgPr`, so the same raw-span parse applies once handed either
+/// node's own span text) -- factored out once a second caller needed the
+/// identical "find `<a:tile>`, read its four independently-defaulted
+/// attributes" logic rather than duplicating it.
+fn parse_tile_info_from_span(text: &str) -> Option<BgTileInfo> {
     let tile_start = find_tag_start(text, "tile")?;
     let sx_pct1000 = extract_own_attr(text, tile_start, "sx")
         .and_then(|s| s.parse::<i32>().ok())
@@ -2856,6 +2922,82 @@ pub fn bg_style_slot_phclr_ops(theme_tree: &RawTree, idx: u32) -> Option<Vec<Col
         find_fill_style_phclr_node(theme_tree, idx)
     }?;
     Some(color_transform_ops_from_children(theme_tree, node))
+}
+
+/// [`bg_style_slot_phclr_ops`]'s `blipFill`-kind sibling: the same
+/// "1000-offset `bgFillStyleLst` convention" idx-routing (`idx <= 1000`
+/// addresses the shared `a:fillStyleLst`; `idx > 1000` addresses
+/// `a:bgFillStyleLst` at position `idx - 1000`), but for a
+/// `p:bgRef@idx` whose resolved style-matrix entry is a picture fill
+/// rather than a solid one -- the gap this run closes:
+/// [`bg_style_slot_phclr_ops`] returns `None` for exactly this entry
+/// kind (a `blipFill` is not a `solidFill`, see
+/// [`find_phclr_solid_node_in_list`]'s own doc comment), which is why a
+/// real fixture whose master authors `<p:bgRef idx="1003"><a:schemeClr
+/// val="bg2"/></p:bgRef>` against a theme whose `a:bgFillStyleLst`'s
+/// third entry is `a:blipFill` (`Test_Examples/pptx/
+/// lo_sd_tdf123684.pptx`'s own slideMaster1/theme1 pair) previously
+/// resolved to nothing at every level and fell all the way through
+/// [`resolve_slide_background`]'s own chain to the plain-white default.
+///
+/// Returns the entry's own `a:blip/@r:embed` relationship id, read
+/// verbatim -- same "raw rel id, not yet resolved to bytes" posture
+/// [`bg_blip_fill`] already has for the *direct* `p:bgPr/a:blipFill`
+/// case. **Callers must resolve this id against the theme part's own
+/// relationships file, never the slide/layout/master's** -- the
+/// `a:blipFill` lives inside `a:theme/a:themeElements/a:fmtScheme/
+/// a:bgFillStyleLst` (or `a:fillStyleLst`), a child of the theme part
+/// itself, so its `r:embed` is authored relative to `<theme-part>.rels`
+/// (confirmed against the motivating fixture's own `ppt/theme/
+/// _rels/theme1.xml.rels`, which is exactly where its `rId1` resolves;
+/// the slide/layout/master's own rels never carry it at all). See
+/// [`crate::image::resolve_slide_background_image`]'s own doc comment
+/// for where that theme-part-name plumbing threads through.
+///
+/// `None` for `idx == 0` (no fill) or a non-`blipFill` entry (a solid/
+/// gradient/pattern style-list slot -- [`bg_style_slot_phclr_ops`]'s own
+/// job, not this function's), same present-but-wrong-kind posture as
+/// that sibling.
+///
+/// **`a:duotone` (or any other blip-effect child) is deliberately not
+/// read or applied here at all** -- a `phClr`-substituted two-color
+/// recolor of the raw image, a real, separate, disclosed gap (see this
+/// module's own top doc comment / `docs/PROGRESS.md`'s entry for this
+/// run): the caller paints the raw, un-recolored image bytes, a real
+/// improvement over the prior fully-blank background even without it.
+#[must_use]
+pub fn bg_style_slot_blip_embed(theme_tree: &RawTree, idx: u32) -> Option<String> {
+    let node = if idx > 1000 {
+        find_style_list_blip_node(theme_tree, b"bgFillStyleLst", idx - 1000)
+    } else {
+        find_style_list_blip_node(theme_tree, b"fillStyleLst", idx)
+    }?;
+    let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(node).span)).ok()?;
+    let blip_start = find_tag_start(text, "blip")?;
+    extract_own_attr(text, blip_start, "r:embed")
+}
+
+/// [`bg_style_slot_blip_embed`]'s own `a:tile` sibling -- the same
+/// resolved style-matrix `blipFill` entry's `EG_FillModeProperties`
+/// repeat parameters, [`bg_blip_fill_tile`]'s style-matrix-indirection
+/// counterpart ([`parse_tile_info_from_span`], the exact same parse both
+/// share). `Some` only when that entry authors `a:tile`; `None` for
+/// `a:stretch`/absent (ECMA's own stretch-to-fill default, matching this
+/// crate's pre-existing unconditional full-canvas-stretch paint
+/// unchanged -- the motivating fixture's own `a:bgFillStyleLst` entry
+/// authors `<a:stretch/>`, so it takes this `None` path) or `idx`
+/// addressing anything other than a `blipFill` entry. See
+/// [`BgTileInfo`]'s own doc comment for the exact per-field defaulting
+/// and the disclosed `algn`/`flip` scope this shares.
+#[must_use]
+pub fn bg_style_slot_blip_tile(theme_tree: &RawTree, idx: u32) -> Option<BgTileInfo> {
+    let node = if idx > 1000 {
+        find_style_list_blip_node(theme_tree, b"bgFillStyleLst", idx - 1000)
+    } else {
+        find_style_list_blip_node(theme_tree, b"fillStyleLst", idx)
+    }?;
+    let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(node).span)).ok()?;
+    parse_tile_info_from_span(text)
 }
 
 /// Fully resolve one background-bearing level's fill color: `p:bgPr`'s
@@ -3322,7 +3464,17 @@ pub fn shape_grad_fill(sp_pr_bag: &UnknownBag) -> Option<GradientFill> {
 /// *where* the source span comes from differs. `None` under the same
 /// conditions [`shape_grad_fill`]'s own doc comment states (fewer than
 /// two parseable stops, or `a:path` instead of `a:lin`).
-fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
+/// Walk `text`'s own `a:gsLst` child (any `<a:gradFill>...</a:gradFill>`-
+/// shaped span, whichever shade-path sibling follows it) and collect
+/// every parseable `a:gs` stop, in document order, unsorted -- shared by
+/// [`parse_gs_lst_and_lin`] (the `a:lin` axis) and [`shape_path_grad_fill`]
+/// (the `a:path` axis, below): `a:gsLst`'s own grammar is identical either
+/// way, only what follows it differs. `None` when there is no `a:gsLst`
+/// at all, or fewer than two stops parse (a gradient needs at least two
+/// colors to interpolate between -- see [`shape_grad_fill`]'s own doc
+/// comment for the "1 stop -> solid fill" edge case this module does not
+/// special-case).
+fn parse_gs_lst(text: &str) -> Option<Vec<GradientStop>> {
     let gs_lst_start = find_tag_start(text, "gsLst")?;
     let gs_lst_end = find_tag_close(text, gs_lst_start, "gsLst")?;
     let mut rest = &text[gs_lst_start..gs_lst_end];
@@ -3342,8 +3494,12 @@ fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
     if stops.len() < 2 {
         return None;
     }
+    Some(stops)
+}
 
-    let lin_start = find_tag_start(text, "lin")?; // a:path: out of scope, see doc comments
+fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
+    let stops = parse_gs_lst(text)?;
+    let lin_start = find_tag_start(text, "lin")?; // a:path: shape_path_grad_fill's own kind, not this function's
     let angle_60000ths: i64 = extract_own_attr(text, lin_start, "ang")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -3774,6 +3930,261 @@ fn collect_gradient_fills_with_chain(
                 scheme,
                 out,
             ),
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------- path (a:path) gradient fill
+// (`a:gradFill`'s `EG_ShadeProperties` choice's *other* branch, the one
+// [`shape_grad_fill`]'s own doc comment names as deferred: `a:path
+// path="circle"|"rect"|"shape"` instead of `a:lin`. **v1, `circle` only**:
+// real-world-caught confirmed bug, `Test_Examples/pptx/
+// lo_sd_tdf114848.pptx` slide1's "Subtitle 2" placeholder (visible text
+// "Gradient Fill elements") -- its own `p:spPr` authors
+// `<a:gradFill flip="none" rotWithShape="1"><a:gsLst>...three stops,
+// accent5/accent1(tint)...</a:gsLst><a:path path="circle"><a:fillToRect
+// r="100000" b="100000"/></a:path>...</a:gradFill>` directly (no
+// `p:style/a:fillRef`, no placeholder inheritance needed -- confirmed by
+// reading the shape's own raw XML), which every existing gradient
+// resolver above returns `None` for (`parse_gs_lst_and_lin`'s own `let
+// lin_start = find_tag_start(text, "lin")?` fails, since this shape has
+// no `a:lin` at all), so the shape fell through the placeholder chain,
+// found no fillable value anywhere, and rendered fully unfilled --
+// verified directly by rendering that fixture's slide 1 through this
+// engine's own `xenon render` before this section existed and comparing
+// against a real-PowerPoint COM-automation export: Xenon showed plain
+// white where PowerPoint shows a real blue-to-white radial gradient.
+// `rect`/`shape` path kinds are recognized structurally
+// ([`GradientPathKind`]) but [`shape_path_grad_fill`] itself still
+// returns `None` for them -- same disclosed-narrower-slice posture this
+// whole module has followed from its first line (direct properties
+// first, exotic variants later): a true rectangular/shape-following
+// gradient needs genuinely different device-space geometry than either
+// `a:lin`'s axis or `a:path path="circle"`'s soon-to-be-added
+// center+radius, not just a different formula, and no real fixture in
+// this corpus has yet forced that work. `p:style/a:fillRef` pointing at
+// a `gradFill` style-list slot whose own `a:path` is `circle` is also
+// deferred here (mirrors `a:lin`'s own original history: direct-only
+// landed well before [`resolve_shape_gradient_fill_full`]'s style-ref
+// composition did) -- [`resolve_slide_path_gradient_fills`] below is
+// this section's `resolve_slide_gradient_fills` counterpart, not its
+// `_full`/`_with_chain` ones.
+
+/// `a:path@path` -- which shade-path shape a path-based gradient uses.
+/// Only [`GradientPathKind::Circle`] gets real geometry anywhere
+/// downstream (this section's own doc comment has the reasoning);
+/// `Rect`/`Shape` are named so a caller inspecting a [`PathGradientFill`]
+/// can tell "a real, authored path gradient this engine doesn't render
+/// yet" apart from "no gradient at all" -- though today nothing
+/// constructs a [`PathGradientFill`] carrying either of them, since
+/// [`shape_path_grad_fill`] itself already filters to `Circle` before
+/// returning (kept as real enum variants, not deleted, so that filter is
+/// legible as a deliberate choice rather than an oversight, and so a
+/// future run extending `Rect`/`Shape` doesn't need to invent the type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientPathKind {
+    /// `a:path path="circle"` -- concentric (elliptical, in this
+    /// engine's own v1 approximation -- see `xenon-raster`'s own
+    /// `radial_gradient_shader`) shapes growing outward from
+    /// `a:fillToRect`'s own center.
+    Circle,
+    /// `a:path path="rect"` -- concentric rectangles ("picture frame"
+    /// nesting), not yet given real geometry anywhere in this engine.
+    Rect,
+    /// `a:path path="shape"` -- follows the authored shape's own
+    /// outline, not yet given real geometry anywhere in this engine.
+    Shape,
+}
+
+/// `a:fillToRect`, unresolved raw percentages (`ST_Percentage`, Pct1000
+/// -- the same `0..=100_000`-typical, sign-and-out-of-range-tolerant
+/// integer grammar `a:gs@pos` already uses, parsed the identical
+/// `.parse().ok()` way). `l`/`t`/`r`/`b` are edge **insets** from the
+/// shape's own bounding box on each respective side (the same
+/// `CT_RelativeRect` convention `a:srcRect`/blipFill `a:fillRect`
+/// elsewhere in DrawingML already use, not absolute positions) --
+/// defaulting to `0` on every side, ECMA's own default when `a:fillToRect`
+/// itself is absent (ECMA-376 EG_ShadeProperties' `a:path` child; no
+/// section number is cited anywhere in this workspace's own `specs/`
+/// archive, which has never covered path gradients -- see `shape_grad_
+/// fill`'s own doc comment on why `a:lin` was chosen as the first slice).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FillToRect {
+    pub l: i64,
+    pub t: i64,
+    pub r: i64,
+    pub b: i64,
+}
+
+/// Scan `text` (an `<a:gradFill>...</a:gradFill>` span) for its `a:path`
+/// child's `@path` kind plus its own `a:fillToRect` child (if any).
+/// `None` when there is no `a:path` at all (this shape's own choice is
+/// `a:lin`, [`parse_gs_lst_and_lin`]'s own kind instead), or `@path`
+/// itself is absent/unrecognized (a malformed document this function
+/// does not guess at).
+fn parse_path_and_fill_to_rect(text: &str) -> Option<(GradientPathKind, FillToRect)> {
+    let path_start = find_tag_start(text, "path")?; // a:lin: not this function's own kind
+    let path_kind = match extract_own_attr(text, path_start, "path").as_deref() {
+        Some("circle") => GradientPathKind::Circle,
+        Some("rect") => GradientPathKind::Rect,
+        Some("shape") => GradientPathKind::Shape,
+        _ => return None,
+    };
+    let path_end = find_tag_close(text, path_start, "path")?;
+    let path_span = &text[path_start..path_end];
+    let fill_to_rect = match find_tag_start(path_span, "fillToRect") {
+        Some(rect_start) => FillToRect {
+            l: extract_own_attr(path_span, rect_start, "l")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            t: extract_own_attr(path_span, rect_start, "t")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            r: extract_own_attr(path_span, rect_start, "r")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            b: extract_own_attr(path_span, rect_start, "b")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+        },
+        None => FillToRect::default(),
+    };
+    Some((path_kind, fill_to_rect))
+}
+
+/// A shape's own `p:spPr/a:gradFill` when it uses `a:path` (unresolved):
+/// its stop list (document order, sorted once resolved -- same posture as
+/// [`GradientFill`]) plus the path kind + `a:fillToRect`. Always
+/// [`GradientPathKind::Circle`] in practice -- see [`shape_path_grad_fill`]'s
+/// own doc comment for why `Rect`/`Shape` never reach this far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathGradientFill {
+    /// `a:gsLst/a:gs*`, at least two.
+    pub stops: Vec<GradientStop>,
+    /// `a:path@path`.
+    pub path_kind: GradientPathKind,
+    /// `a:path/a:fillToRect`, or every edge `0` when absent.
+    pub fill_to_rect: FillToRect,
+}
+
+/// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:gradFill` child and
+/// extract a `path="circle"` gradient specifically -- [`shape_grad_fill`]'s
+/// own `a:path` sibling (this section's own doc comment has the full
+/// scope/motivation). `None` when there is no `a:gradFill` at all, its
+/// `a:gsLst` has fewer than two parseable stops, it uses `a:lin` instead
+/// of `a:path` ([`shape_grad_fill`]'s own kind), or its `a:path@path` is
+/// `rect`/`shape`/absent/unrecognized (v1: `circle` only, disclosed).
+#[must_use]
+pub fn shape_path_grad_fill(sp_pr_bag: &UnknownBag) -> Option<PathGradientFill> {
+    let grad_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"gradFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(grad_bytes).ok()?;
+    let stops = parse_gs_lst(text)?;
+    let (path_kind, fill_to_rect) = parse_path_and_fill_to_rect(text)?;
+    if path_kind != GradientPathKind::Circle {
+        return None; // rect/shape: recognized, not yet given real geometry
+    }
+    Some(PathGradientFill {
+        stops,
+        path_kind,
+        fill_to_rect,
+    })
+}
+
+/// A shape's fully resolved `a:path path="circle"` gradient: two-or-more
+/// stops ([`ResolvedGradientStop`], sorted by `pos`), the path kind
+/// (always [`GradientPathKind::Circle`]), plus the `a:fillToRect` used to
+/// place the circle/ellipse's own center. [`ResolvedGradient`]'s `a:path`
+/// sibling -- kept as its own type since the two axes carry genuinely
+/// different geometry (an angle vs. a center rectangle), the same
+/// reasoning [`ResolvedGradient`]'s own doc comment gives for not
+/// collapsing gradient and solid fill into one type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPathGradient {
+    /// Two or more stops, sorted ascending by `pos`.
+    pub stops: Vec<ResolvedGradientStop>,
+    /// `a:path@path`, always `Circle` (see [`shape_path_grad_fill`]).
+    pub path_kind: GradientPathKind,
+    /// `a:path/a:fillToRect`, or every edge `0` when absent.
+    pub fill_to_rect: FillToRect,
+}
+
+/// Fully resolve a shape's `path="circle"` gradient ([`shape_path_grad_fill`]):
+/// every stop's base color resolved through [`resolve_fill_color_ref`] and
+/// [`apply_color_transforms`], the same two-step [`resolve_shape_gradient_fill`]
+/// uses for `a:lin`, then sorted by `pos`. `None` under the same
+/// conditions [`shape_path_grad_fill`]'s own doc comment states, or if any
+/// stop's base color fails to resolve.
+#[must_use]
+pub fn resolve_shape_path_gradient_fill(
+    sp_pr_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedPathGradient> {
+    let grad = shape_path_grad_fill(sp_pr_bag)?;
+    let mut stops: Vec<ResolvedGradientStop> = grad
+        .stops
+        .iter()
+        .map(|s| {
+            let rgb = resolve_fill_color_ref(&s.fill.base, clr_map, scheme)?;
+            Some(ResolvedGradientStop {
+                pos: s.pos,
+                color: apply_color_transforms((rgb.r, rgb.g, rgb.b), &s.fill.transforms),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    stops.sort_by_key(|s| s.pos);
+    Some(ResolvedPathGradient {
+        stops,
+        path_kind: grad.path_kind,
+        fill_to_rect: grad.fill_to_rect,
+    })
+}
+
+/// Every shape's (id, resolved path gradient) pair in `tree` that
+/// resolves a **direct** `p:spPr/a:gradFill path="circle"`
+/// ([`resolve_shape_path_gradient_fill`]) -- [`resolve_slide_gradient_fills`]'s
+/// `a:path` counterpart, but direct-fill-only: no `p:style/a:fillRef`
+/// style-list-slot resolution, no placeholder-chain inheritance (this
+/// section's own doc comment discloses both as deferred, mirroring
+/// `a:lin`'s own original first-slice scope before later runs added
+/// those). A shape never appears in both this table and
+/// [`resolve_slide_gradient_fills`]'s/[`resolve_slide_fills`]'s own (the
+/// `EG_FillProperties`/`EG_ShadeProperties` choice groups guarantee at
+/// most one fill/axis kind per shape).
+#[must_use]
+pub fn resolve_slide_path_gradient_fills(
+    tree: &ShapeTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedPathGradient)> {
+    let mut out = Vec::new();
+    collect_path_gradient_fills(&tree.shapes, clr_map, scheme, &mut out);
+    out
+}
+
+fn collect_path_gradient_fills(
+    nodes: &[ShapeNode],
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedPathGradient)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                if let Some(sp_pr) = &s.sp_pr {
+                    if let Some(grad) =
+                        resolve_shape_path_gradient_fill(&sp_pr.unknown, clr_map, scheme)
+                    {
+                        out.push((s.id, grad));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_path_gradient_fills(&g.children, clr_map, scheme, out),
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
@@ -4544,11 +4955,58 @@ fn find_tag_start(text: &str, tag: &str) -> Option<usize> {
     None
 }
 
+/// The byte offset of the first unquoted `>` or `/` at or after
+/// `tag_start` â€” the end of an opening tag's own attribute list, i.e.
+/// the position right before its self-closing `/>` or plain `>`. Shared
+/// by [`extract_own_attr`] and [`find_tag_close`], both of which
+/// previously computed this with a naive `text[tag_start..].find(['>',
+/// '/'])` that stops at the *first* `>` or `/` anywhere in the text,
+/// including one that appears **inside a quoted attribute value** â€”
+/// wrong whenever an attribute value itself contains a `/`, which a
+/// locally-declared XML-namespace URI attribute (`xmlns:r="http://
+/// schemas.openxmlformats.org/â€¦"`) always does. Real-file-caught: `Test_
+/// Examples/pptx/lo_sd_tdf123684.pptx`'s own `ppt/theme/theme1.xml`
+/// declares `xmlns:r` locally on the `a:bgFillStyleLst`'s own `a:blip`
+/// element (rather than once on the part's root, the far more common
+/// authoring convention every other fixture in this module's own test
+/// suite happens to follow) â€” `xmlns:r="http://schemas.
+/// openxmlformats.org/officeDocument/2006/relationships"` sits *before*
+/// that same element's own `r:embed="rId1"`, so the naive scan stopped
+/// at the URI's own first `/`, truncating the tag text before
+/// `r:embed` was ever reached and making [`extract_own_attr`] return
+/// `None` for a real, present attribute. This version tracks whether
+/// the scan is inside a single- or double-quoted attribute value (XML
+/// permits either) and only treats `>`/`/` as the tag boundary when
+/// unquoted â€” correct XML tag-boundary detection, not a narrower
+/// special case for this one attribute.
+fn find_attrs_end(text: &str, tag_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = tag_start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match in_quote {
+            Some(q) => {
+                if b == q {
+                    in_quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'>' | b'/' => return Some(i),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
 /// The value of `attr` on the *opening* tag starting at `tag_start`
 /// (as returned by [`find_tag_start`]) â€” an attribute on the tag itself,
 /// never one belonging to a descendant.
 fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> {
-    let attrs_end = text[tag_start..].find(['>', '/'])? + tag_start;
+    let attrs_end = find_attrs_end(text, tag_start)?;
     let tag_text = &text[tag_start..attrs_end];
     let needle = format!("{attr}=\"");
     let attr_start = tag_text.find(&needle)? + needle.len();
@@ -4564,7 +5022,7 @@ fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> 
 /// reads: `a:fillRef`/`a:lnRef`/etc. never contain another of the same
 /// name), so a plain first-match search for the close tag is correct.
 fn find_tag_close(text: &str, tag_start: usize, tag: &str) -> Option<usize> {
-    let attrs_end = text[tag_start..].find(['>', '/'])? + tag_start;
+    let attrs_end = find_attrs_end(text, tag_start)?;
     if text.as_bytes().get(attrs_end) == Some(&b'/') {
         let gt = text[attrs_end..].find('>')? + attrs_end;
         return Some(gt + 1);
@@ -5599,7 +6057,16 @@ mod tests {
     /// (App G's fourth style-matrix list, background-only) -- kept as a
     /// separate fixture rather than added to the shared one, so every
     /// existing `fill_style_slot_*`/`resolve_shape_fill_full` test's own
-    /// `fillStyleLst` index numbering stays untouched.
+    /// `fillStyleLst` index numbering stays untouched. Its third entry
+    /// (raw idx 1003) is an `a:blipFill` whose own `a:blip` declares
+    /// `xmlns:r` *locally* rather than once on the theme root -- copied
+    /// verbatim from the real motivating fixture's own authored shape
+    /// (`Test_Examples/pptx/lo_sd_tdf123684.pptx`'s `ppt/theme/theme1.xml`)
+    /// specifically so [`bg_style_slot_blip_embed`]'s own tests exercise
+    /// the exact XML shape that caught the [`find_attrs_end`] bug (a
+    /// `/` inside a quoted `xmlns:r="http://…"` URI attribute value,
+    /// authored *before* `r:embed`, was previously mistaken for the
+    /// tag's own boundary).
     const BG_FILL_STYLE_THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
   <a:themeElements>
@@ -5627,6 +6094,7 @@ mod tests {
       <a:bgFillStyleLst>
         <a:solidFill><a:schemeClr val="phClr"><a:shade val="30000"/></a:schemeClr></a:solidFill>
         <a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"/></a:gs></a:gsLst></a:gradFill>
+        <a:blipFill rotWithShape="1"><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId9"><a:duotone><a:schemeClr val="phClr"><a:shade val="69000"/></a:schemeClr><a:schemeClr val="phClr"><a:tint val="96000"/></a:schemeClr></a:duotone></a:blip><a:stretch/></a:blipFill>
       </a:bgFillStyleLst>
     </a:fmtScheme>
   </a:themeElements>
@@ -8094,6 +8562,79 @@ mod tests {
         assert_ne!(
             bg_style_slot_phclr_ops(&theme, 1001),
             bg_style_slot_phclr_ops(&theme, 1)
+        );
+    }
+
+    /// [`bg_style_slot_phclr_ops`]'s `blipFill`-kind sibling this run adds
+    /// -- the gap that let `Test_Examples/pptx/lo_sd_tdf123684.pptx`'s
+    /// slideMaster1 `p:bgRef idx="1003"` resolve to nothing at all before
+    /// this fix (its own `a:bgFillStyleLst[3]` is exactly this kind of
+    /// entry, not a solid one). Same idx-routing as
+    /// `bg_style_slot_phclr_ops_idx_over_1000_addresses_bg_fill_style_lst_at_the_offset_position`,
+    /// against the same fixture theme's own third `a:bgFillStyleLst`
+    /// entry, `BG_FILL_STYLE_THEME`'s own doc comment has the exact
+    /// `xmlns:r`-locally-declared shape this pins.
+    #[test]
+    fn bg_style_slot_blip_embed_idx_over_1000_reads_the_bg_fill_style_lst_blip_entrys_r_embed() {
+        let theme = RawTree::parse(BG_FILL_STYLE_THEME, &XmlLimits::default()).expect("parses");
+        // bgFillStyleLst slot 3 (raw idx 1003): a:blipFill, r:embed="rId9".
+        assert_eq!(
+            bg_style_slot_blip_embed(&theme, 1003),
+            Some("rId9".to_string())
+        );
+        // bgFillStyleLst slot 1 (raw idx 1001) is a solidFill, not a
+        // blipFill -- present but the wrong kind, same posture as
+        // bg_style_slot_phclr_ops's own gradFill/blipFill exclusion.
+        assert_eq!(bg_style_slot_blip_embed(&theme, 1001), None);
+        // bgFillStyleLst slot 2 (raw idx 1002) is a gradFill, also not a
+        // blipFill.
+        assert_eq!(bg_style_slot_blip_embed(&theme, 1002), None);
+        // idx == 0 ("no fill") and idx <= 1000 (fillStyleLst, whose one
+        // slot in this fixture is a solidFill, never a blipFill) both
+        // resolve nothing either.
+        assert_eq!(bg_style_slot_blip_embed(&theme, 0), None);
+        assert_eq!(bg_style_slot_blip_embed(&theme, 1), None);
+    }
+
+    /// [`bg_style_slot_blip_embed`]'s own `a:tile` sibling -- the
+    /// motivating fixture's own real entry authors `<a:stretch/>`, not
+    /// `<a:tile>`, so `None` here is the *correct*, fixture-accurate
+    /// result (ECMA's own stretch-to-fill default), not an unresolved
+    /// gap; [`bg_blip_fill_tile`]'s own existing tests already cover a
+    /// real authored `a:tile` for the *direct* `p:bgPr/a:blipFill`
+    /// case, and this function shares that exact parse
+    /// ([`parse_tile_info_from_span`]), so a synthetic `a:tile`-bearing
+    /// entry here would only re-test that same shared parse a third
+    /// time.
+    #[test]
+    fn bg_style_slot_blip_tile_is_none_for_the_fixtures_own_stretch_entry() {
+        let theme = RawTree::parse(BG_FILL_STYLE_THEME, &XmlLimits::default()).expect("parses");
+        assert_eq!(bg_style_slot_blip_tile(&theme, 1003), None);
+    }
+
+    /// [`find_attrs_end`]'s own real-file-motivated regression case,
+    /// isolated from the fuller `bg_style_slot_blip_embed` composition
+    /// above: an attribute value that itself contains `/` characters
+    /// *before* the attribute actually being extracted, on the same tag
+    /// -- `extract_own_attr`'s pre-fix naive `find(['>', '/'])` stopped at
+    /// the URI's own first `/`, truncating the tag text before `r:embed`
+    /// was ever reached.
+    #[test]
+    fn extract_own_attr_skips_over_slashes_inside_an_earlier_quoted_attribute_value() {
+        let text = r#"<a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId1"/>"#;
+        let tag_start = find_tag_start(text, "blip").expect("finds the tag");
+        assert_eq!(
+            extract_own_attr(text, tag_start, "r:embed"),
+            Some("rId1".to_string()),
+            "r:embed must resolve even though the preceding xmlns:r attribute's own \
+             URI value contains multiple '/' characters"
+        );
+        // The attribute this bug never actually affected (it comes first,
+        // before any '/' in the text) must keep resolving too -- this is
+        // a widened scan, not a narrower one.
+        assert_eq!(
+            extract_own_attr(text, tag_start, "xmlns:r"),
+            Some("http://schemas.openxmlformats.org/officeDocument/2006/relationships".to_string())
         );
     }
 

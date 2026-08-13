@@ -15,13 +15,14 @@ use xenon_core::render::{
     resolve_slide_scene_with_chain, resolve_slide_scene_with_theme, slide_part_names,
     CliRenderError,
 };
-use xenon_core::text::resolve_slide_run_styles;
+use xenon_core::text::{resolve_slide_paragraph_bullets, resolve_slide_run_styles};
 use xenon_layout::math::SCALE_FX_ONE;
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
+use xenon_model::tree::BulletKind;
 use xenon_opc::container::OpcLimits;
-use xenon_raster::backend::GlyphRunPaint;
+use xenon_raster::backend::{GlyphRunPaint, GradientPathKind};
 use xenon_xml::guard::XmlLimits;
 
 fn repo_root() -> PathBuf {
@@ -2951,6 +2952,151 @@ fn real_world_shape_gradient_fill_paints_a_genuine_vertical_transition() {
     );
 }
 
+// ---------------------------------------------------------------------
+// Shape path (`a:path path="circle"`) gradient fills (crate::theme::
+// {shape_path_grad_fill, resolve_shape_path_gradient_fill,
+// resolve_slide_path_gradient_fills}, xenon_raster::backend::PathGradient,
+// this run) -- a:gradFill's *other* `EG_ShadeProperties` branch,
+// deliberately deferred by `real_world_shape_gradient_fill_paints_a_
+// genuine_vertical_transition`'s own run (that test's own doc comment:
+// "a:lin only; a:path radial/rect/shape gradients remain unresolved").
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide1's "Subtitle 2"
+/// placeholder (`cNvPr id="3"`, visible text "Gradient Fill elements",
+/// `p:ph type="subTitle" idx="1"`): its own `p:spPr` authors a direct
+/// `<a:gradFill flip="none" rotWithShape="1"><a:gsLst><a:gs pos="0">
+/// <a:schemeClr val="accent5"/></a:gs><a:gs pos="50000"><a:schemeClr
+/// val="accent1"><a:tint val="44500"/><a:satMod val="160000"/>
+/// </a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="accent1">
+/// <a:tint val="23500"/><a:satMod val="160000"/></a:schemeClr></a:gs>
+/// </a:gsLst><a:path path="circle"><a:fillToRect r="100000" b="100000"/>
+/// </a:path><a:tileRect l="-100000" t="-100000"/></a:gradFill>`
+/// (hand-verified against the raw slide1 XML) -- no `a:lin` anywhere, so
+/// before this run's fix this shape resolved no gradient/fill at all
+/// (`shape_grad_fill`/`parse_gs_lst_and_lin` both require `a:lin`,
+/// returning `None` for an `a:path`-shaped `a:gradFill`) and rendered
+/// plain white, showing the slide's own white background through —
+/// **this is the exact confirmed real-file bug** this run's own
+/// `shape_path_grad_fill`/`resolve_shape_path_gradient_fill`/
+/// `resolve_slide_path_gradient_fills` close, and `xenon-raster`'s own
+/// `radial_gradient_shader` paints for the first time. The rest of this
+/// fixture's own diff against real PowerPoint (real WordArt text-warp
+/// effects on the title/footer, `Rectangle 3`'s own gradient TEXT fill
+/// via `a:rPr/a:gradFill` — never its own `p:spPr`) is unrelated, out of
+/// scope, and untouched by this test.
+///
+/// The theme's own `<a:accent5><a:srgbClr val="4BACC6"/></a:accent5>`
+/// (hand-verified, `ppt/theme/theme1.xml`) is the `pos=0` stop's exact
+/// resolved color — no transform ops on that one stop, and
+/// `densify_gradient_stops`'s own endpoint-exactness guarantee
+/// ([`real_world_shape_gradient_fill_paints_a_genuine_vertical_transition`]'s
+/// own doc comment already relies on the identical guarantee) means the
+/// densified list's own first sample is this exact color, unchanged.
+/// `a:fillToRect r="100000" b="100000"` (`l`/`t` absent, default `0`)
+/// collapses the "to rect" to a single point at the shape's own top-left
+/// corner (`radial_gradient_shader`'s own doc comment has the exact
+/// `l`/`t`/`r`/`b` edge-inset convention this depends on: `l`/`t` stay
+/// `0`, `r`/`b` pull the sub-rectangle's right/bottom edges all the way
+/// to the left/top ones), so `pos=0` (accent5, fully saturated) is
+/// expected at the shape's own top-left corner and `pos=100000`
+/// (accent1, `tint=23500` -- 23.5% original blended with 76.5% white per
+/// `apply_color_transforms`'s own `Tint` formula) at its farthest
+/// (bottom-right) corner — a real, visually checkable corner-to-corner
+/// transition, not merely a "some fill exists" smoke check.
+#[test]
+fn real_world_shape_path_gradient_fill_paints_a_genuine_corner_to_corner_transition() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf114848.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert_eq!(
+        scene.path_gradients.len(),
+        1,
+        "exactly one shape on this slide authors a direct p:spPr/a:gradFill/ \
+         a:path (\"Subtitle 2\"); \"Rectangle 3\"'s own gradFill lives on its \
+         text runs' a:rPr (WordArt text fill), never its own p:spPr, so it \
+         must never appear here, and no other shape on this slide authors a \
+         gradFill of any kind"
+    );
+    let (shape_id, grad) = &scene.path_gradients[0];
+    assert_eq!(grad.path_kind, GradientPathKind::Circle);
+    assert_eq!(grad.fill_to_rect.l, 0);
+    assert_eq!(grad.fill_to_rect.t, 0);
+    assert_eq!(grad.fill_to_rect.r, 100_000);
+    assert_eq!(grad.fill_to_rect.b, 100_000);
+    let first = grad.stops.first().expect("non-empty");
+    assert_eq!(
+        (first.color.r, first.color.g, first.color.b),
+        (0x4B, 0xAC, 0xC6),
+        "pos=0 stop is a bare a:schemeClr val=\"accent5\", no transform ops \
+         -- must resolve to the theme's own exact accent5 srgbClr"
+    );
+
+    let shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == *shape_id)
+        .expect("the gradient-bearing shape itself resolves real geometry \
+                 (inherited from its own placeholder chain, no direct a:xfrm)");
+    let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    // Inset 5% in from the raw corner on both axes so neither sample lands
+    // on the shape's own stroke/border or an antialiased edge pixel --
+    // still close enough to each corner (radial parameter t ~= 0.07 near
+    // top-left, ~= 0.95 near bottom-right, out of the full 0..1 range) that
+    // the expected stop's own color dominates the sample.
+    let inset_x = ((max_x - min_x) / 20).max(1);
+    let inset_y = ((max_y - min_y) / 20).max(1);
+    let tl_x = xenon_layout::math::emu_to_px(min_x + inset_x) as u32;
+    let tl_y = xenon_layout::math::emu_to_px(min_y + inset_y) as u32;
+    let br_x = xenon_layout::math::emu_to_px(max_x - inset_x) as u32;
+    let br_y = xenon_layout::math::emu_to_px(max_y - inset_y) as u32;
+    assert!(
+        tl_x < w && tl_y < h && br_x < w && br_y < h,
+        "sampled points inside the canvas"
+    );
+
+    let top_left = px(tl_x, tl_y);
+    let bottom_right = px(br_x, br_y);
+
+    assert_ne!(
+        top_left, [255, 255, 255, 255],
+        "the confirmed bug this run fixes: before this run's own \
+         shape_path_grad_fill/radial_gradient_shader, this shape resolved \
+         no fill at all and rendered plain white here"
+    );
+    assert!(
+        top_left[0] < 150,
+        "top-left corner (pos=0, accent5 4BACC6, R=0x4B=75) must read as a \
+         genuinely saturated blue, not a washed-out tint: got {top_left:?}"
+    );
+    assert!(
+        bottom_right[0] > 180 && bottom_right[1] > 180 && bottom_right[2] > 200,
+        "bottom-right corner (pos=100000, accent1 tinted 23.5% toward \
+         white) must read as a light, near-white blue: got {bottom_right:?}"
+    );
+    assert!(
+        bottom_right[0] > top_left[0] + 40,
+        "genuine corner-to-corner transition, not a flat fill: \
+         top_left={top_left:?} bottom_right={bottom_right:?}"
+    );
+}
+
 /// `Test_Examples/pptx/python-pptx_test_slides.pptx` slide1's "Rounded
 /// Rectangle 11" (`cNvPr id="12"`, text "Box 1"): its `p:spPr` has **no**
 /// direct fill of any kind (hand-verified against the raw XML -- just
@@ -4623,6 +4769,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             &[],
             &[],
             &[],
+            &[],
         )
         .expect("renders")
     };
@@ -5073,6 +5220,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             &resolved.ole_objects,
             resolved.background_image.as_deref(),
             resolved.background_tile.as_ref(),
+            &[],
             &[],
             &[],
             &[],
@@ -5915,6 +6063,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             &[],
             &[],
             &[],
+            &[],
         )
         .expect("renders")
     };
@@ -6318,6 +6467,100 @@ fn real_world_placeholder_text_inherits_distinct_sizes_from_the_masters_titlesty
         .expect("the slide still renders without panicking end to end");
 }
 
+/// The real, root-caused bug `xenon_core::text::resolve_slide_paragraph_
+/// aligns_with_chain` (this run's own fix) closes: `Test_Examples/pptx/
+/// python-pptx_no-core-props.pptx` slide1's "Title 1" (`p:ph
+/// type="ctrTitle"`) has a completely empty `p:spPr`/`a:pPr` of its own,
+/// and its slideLayout1.xml's own matching placeholder has an empty
+/// `a:spPr`/`a:lstStyle` too (hand-verified directly against both parts'
+/// raw XML) -- real PowerPoint still centers this title, via the slide
+/// master's own `<p:titleStyle><a:lvl1pPr algn="ctr">`. Before this run,
+/// `SlideSceneWithFills::paragraph_aligns` had no placeholder-chain
+/// resolution for alignment at all (see `xenon_core::text`'s own module
+/// doc comment) and this title always resolved the flat `AlignKind::Left`
+/// default.
+///
+/// The fixture's own subtitle ("Subtitle 2", `p:ph type="subTitle"`) is
+/// centered in real PowerPoint too, but via a DIFFERENT tier this run
+/// deliberately does not add: its own slideLayout1.xml's matching
+/// placeholder's own `a:lstStyle` (`<a:lvl1pPr algn="ctr">`, a *layout*
+/// `a:lstStyle` entry, not a master `p:txStyles` one). It still resolves
+/// the flat `Left` default after this fix, same as before this run. This
+/// test documents that remaining, separately-scoped gap explicitly (see
+/// `xenon_core::text`'s own module doc comment) rather than silently
+/// asserting past it.
+#[test]
+fn real_world_python_pptx_no_core_props_slide1_ctrtitle_inherits_center_from_masters_titlestyle() {
+    let Some(bytes) = test_examples_pptx_or_skip("python-pptx_no-core-props.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let title_id = ObjectId::derive_shape(slide1, 2); // "Title 1"
+    let subtitle_id = ObjectId::derive_shape(slide1, 3); // "Subtitle 2"
+
+    let resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+
+    let title_align = resolved
+        .paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == title_id && a.paragraph_index == 0)
+        .expect("the title's paragraph 0 alignment resolves");
+    assert_eq!(
+        title_align.align,
+        xenon_model::tree::AlignKind::Center,
+        "the ctrTitle placeholder's own paragraph, with no @algn anywhere in \
+         the slide or layout, must inherit the master's own titleStyle \
+         algn=\"ctr\" -- the real bug this run fixes: {title_align:?}"
+    );
+
+    // Same production path's own size tier (FIX-PLAN-001 §3.3, landed
+    // before this run) -- both halves of the originally reported bug
+    // (wrong alignment AND wrong size) checked together against the same
+    // real fixture.
+    let title_run = resolved
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == title_id)
+        .expect("the title's run resolves");
+    assert_eq!(
+        title_run.sz_centipt, 4400,
+        "the title's run must inherit the master's titleStyle sz=4400 (44pt) \
+         -- already fixed before this run, reconfirmed here since the \
+         originally reported bug named both symptoms together: {title_run:?}"
+    );
+
+    // The fixture's own subtitle: real PowerPoint centers it too, but via
+    // its slideLayout's own lstStyle (not the master p:txStyles tier this
+    // run adds) -- a separate, not-yet-implemented tier (see this test's
+    // own doc comment). Documented here as a known, deliberate gap rather
+    // than silently left unchecked.
+    let subtitle_align = resolved
+        .paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == subtitle_id && a.paragraph_index == 0)
+        .expect("the subtitle's paragraph 0 alignment resolves");
+    assert_eq!(
+        subtitle_align.align,
+        xenon_model::tree::AlignKind::Left,
+        "KNOWN GAP, not yet fixed: the subtitle's own centering comes from \
+         its slideLayout's own a:lstStyle (a different, not-yet-implemented \
+         tier), not the master p:txStyles tier this run adds -- real \
+         PowerPoint centers it, Xenon still resolves the flat Left default \
+         here. If this assertion starts failing with Center, that gap has \
+         been closed elsewhere and this comment (and the module doc it \
+         cross-references) should be updated, not just this expected \
+         value: {subtitle_align:?}"
+    );
+
+    let _png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE)
+        .expect("the slide still renders without panicking end to end");
+}
+
 // ---------------------------------------------------------------------
 // Multi-family font selection, end to end (font-intake-003, SPEC-16
 // FONT-REQ-1/2) -- `xenon_core::render::text_run_to_glyph_run`'s own
@@ -6550,6 +6793,247 @@ fn synthetic_same_text_paints_genuinely_different_ink_under_cousine_than_under_c
          the identical, unmodified render_slide_png_with_theme production/CLI entry point \
          -- proves the correct typeface actually reaches painted output, not just a \
          resolved-but-unused field"
+    );
+}
+
+// ---------------------------------------------------------------------
+// `a:buChar` + `a:buFont` legacy-symbol-font bullet glyph resolution
+// (`crate::fonts::known_symbol_font_bullet_glyph_substitute`,
+// `crate::render::build_glyph_runs`'s own bullet-painting pass) --
+// confirmed bug: `Test_Examples/pptx/oxpt_PB001-Input2.pptx` slide1's
+// "TextBox 15" shape (`p:cNvPr id="16"`) authors five bulleted paragraphs
+// (0-based indices 1, 2, 4, 5, 7), each `<a:buFont typeface="Wingdings"
+// pitchFamily="2" charset="2"/><a:buChar char="§"/>` (hand-verified
+// against the raw slide XML bytes, not eyeballed -- `char="§"` is exactly
+// the two UTF-8 bytes `C2 A7`, the correct encoding of U+00A7). Real
+// PowerPoint (COM automation pixel diff, this ticket's own repro) paints
+// every one as a small solid black filled square; this engine previously
+// painted the literal Unicode SECTION SIGN glyph instead
+// (`family_for_typeface("Wingdings")` has no dedicated case, falls back
+// to `FontFamily::Carlito`, and Carlito has a real "§" glyph of its own).
+// The real fixture's own end-to-end test lives further below (it needs
+// `Test_Examples/`, gracefully skipped when absent); the synthetic tests
+// here are the ones that actually execute on every checkout/CI.
+// ---------------------------------------------------------------------
+
+/// A minimal, complete package with one slide holding one bulleted
+/// text-only shape: one paragraph whose own `a:pPr` bullet authoring is
+/// `bullet_ppr_xml` (a caller-supplied `a:buFont`/`a:buChar` fragment,
+/// verbatim), one run ("Bulleted text", fixed black, `sz="1800"`, no own
+/// `a:latin` override so the paragraph's own reference-run font is always
+/// [`xenon_core::fonts::CARLITO_REGULAR`] regardless of which bullet
+/// variant is under test -- the bullet glyph is this builder's only
+/// varying axis). Same hand-built minimal layout/master/theme chain as
+/// [`build_solid_fill_package`]/[`build_font_family_package`], generously
+/// sized so the one short run has no realistic chance of wrapping.
+fn build_bulleted_text_package(bullet_ppr_xml: &str) -> Vec<u8> {
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldSz cx="4114800" cy="1828800"/>
+</p:presentation>"#;
+
+    // The shape's own `a:off x` is deliberately offset a half inch
+    // (457200 EMU) from the slide's own left edge, not `x="0"` -- a
+    // bullet paints to the LEFT of where the real text starts (one full
+    // bullet-em of width, `build_glyph_runs`'s own `bullet_line_start_
+    // offset_emu = reference_line_start_offset_emu - bullet_sz_emu`), so
+    // a shape sitting flush against the slide's own left edge would clip
+    // the bullet glyph off-canvas entirely (device x < 0) -- caught by
+    // this exact test failing all three pixel comparisons identically
+    // (every variant's bullet invisible, only the differently-clipped-or-
+    // not real text differing) before this offset was added. The slide
+    // itself is widened by the same half inch (`sldSz cx="4114800"` vs.
+    // the shape's own unchanged `cx="3657600"`) so the shape's right edge
+    // still lands exactly at the slide's own right edge, same as before.
+    let slide_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="TextBox"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="457200" y="0"/><a:ext cx="3657600" cy="1828800"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+      </p:spPr>
+      <p:txBody>
+        <a:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"/>
+        <a:lstStyle/>
+        <a:p><a:pPr>{bullet_ppr_xml}</a:pPr><a:r><a:rPr lang="en-US" sz="1800"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:rPr><a:t>Bulleted text</a:t></a:r></a:p>
+      </p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#
+    );
+
+    const SLIDE_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+    const LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sldLayout>"#;
+
+    const LAYOUT_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+
+    const MASTER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>"#;
+
+    const MASTER_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+
+    const THEME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="FF0000"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", slide_xml.as_bytes()),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_RELS),
+        ("ppt/slideLayouts/slideLayout1.xml", LAYOUT_XML),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", LAYOUT_RELS),
+        ("ppt/slideMasters/slideMaster1.xml", MASTER_XML),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", MASTER_RELS),
+        ("ppt/theme/theme1.xml", THEME_XML),
+    ])
+}
+
+/// The strongest end-to-end proof available without reaching into
+/// `xenon_core::render`'s private internals (`crate::render::
+/// build_glyph_runs`'s own unit tests, `build_glyph_runs_substitutes_*`
+/// below in `render.rs` itself, already cover that level directly): the
+/// exact same authored shape/run/size/color/position, differing only in
+/// its own paragraph's bullet authoring -- `a:buFont
+/// typeface="Wingdings"`/`a:buChar char="§"` (this ticket's own confirmed
+/// bug, byte-for-byte the real fixture's own authoring) vs. a bullet
+/// authored directly as `a:buChar char="▪"` (U+25AA BLACK SMALL SQUARE,
+/// no `a:buFont` at all) vs. the old buggy fingerprint `a:buChar
+/// char="§"` with no `a:buFont` (exactly what the Wingdings-tagged
+/// variant used to paint before this fix, since `family_for_typeface`
+/// silently substituted the same fallback family either way) -- rendered
+/// through the literal same, unmodified `render_slide_png_with_theme`
+/// call three times. No private-function mirroring or golden image is
+/// needed: the fixed variant must paint **byte-identically** to the
+/// directly-authored-square reference (proving the substitution reaches
+/// the correct target glyph, not merely *a* different one), and must
+/// paint **differently** from the old-buggy-section-sign fingerprint
+/// (proving the fix actually changed the painted output, not just the
+/// unit-level `.glyphs` value).
+#[test]
+fn synthetic_wingdings_raw_byte_bullet_paints_the_same_ink_as_a_directly_authored_black_small_square_bullet(
+) {
+    let repro_bytes = build_bulleted_text_package(
+        r#"<a:buFont typeface="Wingdings" pitchFamily="2" charset="2"/><a:buChar char="§"/>"#,
+    );
+    let substitute_bytes = build_bulleted_text_package(r#"<a:buChar char="▪"/>"#);
+    let old_buggy_bytes = build_bulleted_text_package(r#"<a:buChar char="§"/>"#);
+
+    let repro_names = slide_part_names(&open_package(&repro_bytes));
+    let substitute_names = slide_part_names(&open_package(&substitute_bytes));
+    let old_buggy_names = slide_part_names(&open_package(&old_buggy_bytes));
+    assert_eq!(
+        repro_names, substitute_names,
+        "sanity: identical part layout"
+    );
+    assert_eq!(
+        repro_names, old_buggy_names,
+        "sanity: identical part layout"
+    );
+
+    let repro_png =
+        render_slide_png_with_theme(&repro_bytes, &repro_names[0], SCALE_FX_ONE).expect("renders");
+    let substitute_png =
+        render_slide_png_with_theme(&substitute_bytes, &substitute_names[0], SCALE_FX_ONE)
+            .expect("renders");
+    let old_buggy_png =
+        render_slide_png_with_theme(&old_buggy_bytes, &old_buggy_names[0], SCALE_FX_ONE)
+            .expect("renders");
+
+    let (w1, h1, repro_pixels) = decode_png(&repro_png);
+    let (w2, h2, substitute_pixels) = decode_png(&substitute_png);
+    let (w3, h3, old_buggy_pixels) = decode_png(&old_buggy_png);
+    assert_eq!((w1, h1), (w2, h2), "identical authored slide size");
+    assert_eq!((w1, h1), (w3, h3), "identical authored slide size");
+
+    assert!(
+        non_white_bbox(w1, h1, &repro_pixels).is_some(),
+        "sanity: the bullet + text must paint real, non-blank ink"
+    );
+
+    // Pixel-count diffs, not raw `assert_eq!`/`assert_ne!` on the full
+    // `Vec<u8>` -- a mismatch there would dump the entire (width*height*4-
+    // byte) pixel buffer twice into the failure message, the same
+    // unreadable-output mistake this test's own first (pre-fix-of-the-
+    // fixture) run made before its geometry bug (bullet clipped off-canvas
+    // by a shape sitting flush against the slide's own left edge) was
+    // found and corrected.
+    let diff_count = |a: &[u8], b: &[u8]| {
+        a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
+            .filter(|(x, y)| x != y)
+            .count()
+    };
+    let repro_vs_substitute = diff_count(&repro_pixels, &substitute_pixels);
+    let repro_vs_old_buggy = diff_count(&repro_pixels, &old_buggy_pixels);
+    assert_eq!(
+        repro_vs_substitute, 0,
+        "a:buFont typeface=\"Wingdings\"/a:buChar char=\"§\" must now paint \
+         byte-identically to a bullet authored directly with the substitute \
+         Unicode glyph (U+25AA BLACK SMALL SQUARE) and no a:buFont at all -- \
+         the fix's own narrow substitution must reach the correct target \
+         glyph exactly, not merely a different one ({repro_vs_substitute} \
+         pixels differ)"
+    );
+    assert!(
+        repro_vs_old_buggy > 0,
+        "must no longer paint the old buggy literal section-sign glyph -- \
+         the exact pre-fix fingerprint: a:buChar char=\"§\" shaped verbatim \
+         against the paragraph's own reference-run font, with no a:buFont \
+         resolution difference to distinguish it from the Wingdings-tagged \
+         variant before this fix (0 pixels differ, expected > 0)"
     );
 }
 
@@ -7462,4 +7946,222 @@ fn real_world_layout_photo_with_a_grayscl_blip_renders_grayscale_not_its_own_rea
              real saturated color: {p:?}"
         );
     }
+}
+
+/// **The confirmed bug this run fixes**: `python-pptx_test_slides.pptx`
+/// slide1's "Table 15" (`p:cNvPr id="16"`, `a:tblPr firstRow="1"
+/// bandRow="1"`, `a:tableStyleId {5C22544A-7EE6-4342-B048-85BDC9FD1C3A}`
+/// = "Medium Style 2 - Accent 1", hand-verified against the real
+/// fixture's own raw XML) used to paint every cell's own background
+/// completely blank — grid lines and text were already correct, only the
+/// table-style-derived cell *fill* was missing
+/// ([`crate::table_style`]'s own module doc comment has the resolution
+/// this closes). Real PowerPoint paints the header row solid `accent1`
+/// (the style's own `firstRow` part) and the one data row a lighter
+/// `accent1` tint (the style's own `band1H` part, NOT `wholeTbl`'s own
+/// different tint — proving the layering itself, not just "some accent1
+/// shade").
+///
+/// Checked two ways: the resolved [`SlideSceneWithFills::
+/// table_cell_fills`] entries directly (proves the resolution
+/// wiring, independent of rasterization) and the actual rendered PNG's
+/// own pixels at each cell's interior (proves paint order too — a
+/// regression that resolved a fill but never reached the raster backend,
+/// or painted it over the border instead of under, would still fail this
+/// second half). `accent1` = `4F81BD` is this fixture's own real `ppt/
+/// theme/theme1.xml` value, hand-extracted and cross-checked against
+/// `crate::table_style`'s own real-fixture unit tests
+/// (`table_style::tests::real_fixture_table_styles_xml`, byte-for-byte the
+/// same real `ppt/tableStyles.xml`).
+#[test]
+fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
+    use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
+
+    let Some(bytes) = test_examples_pptx_or_skip("python-pptx_test_slides.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "python-pptx_test_slides.pptx has one slide");
+    let slide1 = &names[0];
+
+    let table_id = ObjectId::derive_shape(slide1, 16);
+    let header_col0 = table_id.child_key(":tr0:tc0");
+    let header_col1 = table_id.child_key(":tr0:tc1");
+    let data_col0 = table_id.child_key(":tr1:tc0");
+    let data_col1 = table_id.child_key(":tr1:tc1");
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let cell_fill = |id: ObjectId| -> Option<(u8, u8, u8, u8)> {
+        with_fills
+            .table_cell_fills
+            .iter()
+            .find(|(cid, _)| *cid == id)
+            .map(|(_, c)| (c.r, c.g, c.b, c.a))
+    };
+
+    let accent1 = (0x4F, 0x81, 0xBD);
+    let header_expected = apply_color_transforms(accent1, &[]);
+    // Row 1 is the table's only data row -- firstRow consumes row 0, so
+    // the adjusted (0-based, header-excluded) data-row index is 0 ->
+    // band1H, this style's own tint-40000 part
+    // (`crate::table_style::resolve_cell_fill`'s own doc comment has the
+    // full band-numbering account), NOT wholeTbl's own tint-20000.
+    let data_expected = apply_color_transforms(accent1, &[ColorTransformOp::Tint(40_000)]);
+
+    for id in [header_col0, header_col1] {
+        let got = cell_fill(id).unwrap_or_else(|| panic!("{id:?} must resolve a fill"));
+        assert_eq!(
+            (got.0, got.1, got.2),
+            (header_expected.r, header_expected.g, header_expected.b),
+            "header row cell must resolve plain accent1 (firstRow's own part, no tint)"
+        );
+    }
+    for id in [data_col0, data_col1] {
+        let got = cell_fill(id).unwrap_or_else(|| panic!("{id:?} must resolve a fill"));
+        assert_eq!(
+            (got.0, got.1, got.2),
+            (data_expected.r, data_expected.g, data_expected.b),
+            "data row cell must resolve band1H's own accent1 tint 40000, not wholeTbl's tint 20000"
+        );
+        assert_ne!(
+            (got.0, got.1, got.2),
+            (
+                apply_color_transforms(accent1, &[ColorTransformOp::Tint(20_000)]).r,
+                apply_color_transforms(accent1, &[ColorTransformOp::Tint(20_000)]).g,
+                apply_color_transforms(accent1, &[ColorTransformOp::Tint(20_000)]).b,
+            ),
+            "must genuinely differ from wholeTbl's own tint 20000, not just happen to look similar"
+        );
+    }
+
+    // Real rasterization + paint order: sample each cell's own interior
+    // (independently confirmed against the actual rendered PNG -- each of
+    // "Col head 1"/"Col head 2"/"Cell text 1"/"Cell text 2" is short
+    // enough that a point in the right ~10% of its own 215px-wide cell
+    // never overlaps a glyph) and a border pixel (must stay pure black --
+    // the task's own explicit "fill painted over the borders" regression
+    // this guards against).
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (960, 720));
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    assert_eq!(
+        px(240, 445),
+        [0x4F, 0x81, 0xBD, 0xFF],
+        "header col0 interior pixel"
+    );
+    assert_eq!(
+        px(450, 445),
+        [0x4F, 0x81, 0xBD, 0xFF],
+        "header col1 interior pixel"
+    );
+    let data_rgba = [data_expected.r, data_expected.g, data_expected.b, data_expected.a];
+    assert_eq!(px(240, 495), data_rgba, "data col0 interior pixel");
+    assert_eq!(px(450, 495), data_rgba, "data col1 interior pixel");
+    assert_eq!(
+        px(150, 436),
+        [0, 0, 0, 255],
+        "the table's own top border must still be black -- the fill must \
+         paint underneath it, never over it"
+    );
+    assert_eq!(
+        px(150, 475),
+        [0, 0, 0, 255],
+        "the header/data row divider border must still be black"
+    );
+}
+
+// ---------------------------------------------------------------------
+// The real fixture this whole bullet-glyph fix's own ticket root-caused
+// against real PowerPoint (COM automation pixel diff) -- the synthetic
+// tests above (`synthetic_wingdings_raw_byte_bullet_paints_the_same_ink_
+// as_a_directly_authored_black_small_square_bullet`) are what actually
+// execute on every checkout/CI; this one only runs on a machine with
+// `Test_Examples/` populated (see `test_examples_pptx_or_skip`'s own doc
+// comment), but is kept as the direct, real-file confirmation this
+// engine's own honesty rules ask for.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/oxpt_PB001-Input2.pptx` slide1's "TextBox 15"
+/// shape (`p:cNvPr id="16"`) authors eight paragraphs; exactly five
+/// (0-based indices 1, 2, 4, 5, 7) are bulleted, each `<a:buFont
+/// typeface="Wingdings" pitchFamily="2" charset="2"/><a:buChar
+/// char="§"/>` (hand-verified against the raw slide XML bytes via a hex
+/// dump of the `buChar` attribute value: `63 68 61 72 3d 22 c2 a7 22`,
+/// confirming `char="§"` really is the correct 2-byte UTF-8 encoding of
+/// U+00A7, not a mojibake artifact of some intermediate tool). Proves the
+/// real fixture's own bullet paragraphs resolve exactly the way this
+/// fix's own narrow substitution (`known_symbol_font_bullet_glyph_
+/// substitute`) expects, and that the full slide still renders end to
+/// end with no panic through the real, unmodified
+/// `render_slide_png_with_theme` production/CLI entry point.
+#[test]
+fn real_world_oxpt_pb001_input2_slide1_textbox15_resolves_its_five_wingdings_bullets_and_renders() {
+    let Some(bytes) = test_examples_pptx_or_skip("oxpt_PB001-Input2.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("oxpt_PB001-Input2.pptx has a slide1.xml part");
+
+    let textbox15_id = ObjectId::derive_shape(slide1, 16);
+
+    let tree = lift_part_tree(&bytes, slide1);
+    let bullets = resolve_slide_paragraph_bullets(&tree);
+    let textbox15_bullets: Vec<_> = bullets
+        .iter()
+        .filter(|b| b.shape_id == textbox15_id)
+        .collect();
+
+    let bulleted_indices: Vec<u32> = textbox15_bullets
+        .iter()
+        .filter(|b| matches!(&b.kind, Some(BulletKind::Char(_))))
+        .map(|b| b.paragraph_index)
+        .collect();
+    assert_eq!(
+        bulleted_indices,
+        vec![1, 2, 4, 5, 7],
+        "exactly these five 0-based paragraph indices author a real \
+         a:buChar bullet in this shape -- the other three (0, 3, 6, the \
+         section headings) author no bullet at all: {textbox15_bullets:?}"
+    );
+
+    for b in textbox15_bullets
+        .iter()
+        .filter(|b| matches!(&b.kind, Some(BulletKind::Char(_))))
+    {
+        assert_eq!(
+            b.kind,
+            Some(BulletKind::Char("\u{00A7}".to_string())),
+            "every one of this shape's five real bullets authors the \
+             identical raw byte U+00A7 as its own a:buChar: {b:?}"
+        );
+        assert_eq!(
+            b.font_typeface.as_deref(),
+            Some("Wingdings"),
+            "every one of this shape's five real bullets authors \
+             a:buFont typeface=\"Wingdings\": {b:?}"
+        );
+    }
+
+    // Render through the actual CLI entry point end to end on this exact
+    // file -- the same real-file-through-the-real-command proof this
+    // file's other real_world_* tests already require. This slide has
+    // several other, deliberately out-of-scope differences from real
+    // PowerPoint (drop-shadow blur intensity, border corner treatment --
+    // this ticket's own stated scope boundary), so this only proves the
+    // render completes and paints real ink, not a full pixel match.
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(w > 0 && h > 0, "a real decoded canvas, got {w}x{h}");
+    assert!(
+        non_white_bbox(w, h, &pixels).is_some(),
+        "this slide's own real content must paint real, non-blank ink"
+    );
 }

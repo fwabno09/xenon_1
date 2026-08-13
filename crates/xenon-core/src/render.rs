@@ -19,8 +19,9 @@ use xenon_model::package::{Package, PackageError};
 use xenon_model::tree::{AlignKind, AnchorKind, BulletKind, PctOrPts, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
-    BgTileInfo, GlyphRunPaint, GradientStop, ImageCrop, LineEndArrows, LinearGradient, Rgba8,
-    ShadowPaint, SoftEdgePaint, StrokeStyle,
+    BgTileInfo, FillToRect as RasterFillToRect, GlyphRunPaint,
+    GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
+    LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
 };
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
@@ -36,13 +37,17 @@ use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 use crate::cancel::CancelToken;
 use crate::diagram::{resolve_slide_diagrams, ResolvedDiagramShape};
 use crate::error::XnError;
-use crate::fonts::{family_for_typeface, resolve_face, FontFamily, CARLITO_REGULAR};
+use crate::fonts::{
+    family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute, resolve_face,
+    FontFamily, CARLITO_REGULAR,
+};
 use crate::image::{resolve_slide_background_image, resolve_slide_images};
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{
     slide_ole_object_ids, slide_path_kinds, slide_tables, slide_unpaintable_ids,
 };
 use crate::table::RawTable;
+use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
@@ -55,10 +60,12 @@ use crate::text::{
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
     resolve_slide_fill_overlay_gradients, resolve_slide_fills_with_chain,
-    resolve_slide_gradient_fills_with_chain, resolve_slide_shadows, resolve_slide_soft_edges,
-    resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
-    resolve_slide_strokes_with_chain, show_master_sp, ClrMap, ColorScheme, FontScheme,
-    ResolvedGradient, ResolvedOuterShadow, ResolvedSoftEdge,
+    resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
+    resolve_slide_shadows, resolve_slide_soft_edges, resolve_slide_stroke_arrow_ends,
+    resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
+    show_master_sp, ClrMap, ColorScheme, FillToRect as ThemeFillToRect, FontScheme,
+    GradientPathKind as ThemeGradientPathKind, ResolvedGradient, ResolvedOuterShadow,
+    ResolvedPathGradient, ResolvedSoftEdge,
 };
 use crate::trace::StageTrace;
 
@@ -462,6 +469,25 @@ pub struct SlideSceneWithFills {
     /// samples, never authored stops directly. Mutually exclusive with
     /// [`Self::fills`] per shape.
     pub gradients: Vec<(ObjectId, LinearGradient)>,
+    /// `(shape id, resolved path gradient)` for every shape that resolves
+    /// a **direct** `p:spPr/a:gradFill path="circle"`
+    /// ([`crate::theme::resolve_slide_path_gradient_fills`] — [`Self::gradients`]'s
+    /// `a:path` sibling, App K's `EG_ShadeProperties` choice's other
+    /// branch). v1, disclosed narrower scope than [`Self::gradients`]:
+    /// direct fill only — no `p:style/a:fillRef` style-list-slot
+    /// resolution, no placeholder-chain inheritance, and only
+    /// `a:path path="circle"` (`rect`/`shape` stay unresolved — see
+    /// `xenon-core::theme::shape_path_grad_fill`'s own doc comment).
+    /// Confirmed real-file motivation: `Test_Examples/pptx/
+    /// lo_sd_tdf114848.pptx` slide1's "Subtitle 2" placeholder authors
+    /// exactly this shape directly, with no style-ref/inheritance
+    /// involved. Each entry's stop list is already densified
+    /// ([`densify_gradient_stops`], [`GRADIENT_LUT_STEPS`] samples) and
+    /// converted to straight [`Rgba8`], the identical conversion
+    /// [`Self::gradients`] already gets. Mutually exclusive with both
+    /// [`Self::fills`] and [`Self::gradients`] per shape (`a:gradFill` is
+    /// either `a:lin` or `a:path`, never both).
+    pub path_gradients: Vec<(ObjectId, PathGradient)>,
     /// Every [`ShapeNode::GraphicFrame`](xenon_model::tree::ShapeNode::GraphicFrame)
     /// id on this slide ([`crate::shape_kind::slide_unpaintable_ids`]) —
     /// shapes whose geometry is resolved (present in [`Self::scene`]) but
@@ -599,9 +625,11 @@ pub struct SlideSceneWithFills {
     /// The slide's own resolved background **image**, raw still-encoded
     /// bytes ([`crate::image::resolve_slide_background_image`], SPEC-04's
     /// own background chain applied to the `p:bg/p:bgPr/a:blipFill`
-    /// picture-fill choice — [`Self::background`]'s own `a:solidFill`/
-    /// `p:bgRef` resolution never covers this choice, see that field's
-    /// own doc comment). `None` for the overwhelming common case (no
+    /// picture-fill choice, **or** a `p:bgRef` whose resolved theme
+    /// `a:fillStyleLst`/`a:bgFillStyleLst` style-matrix entry is itself a
+    /// `blipFill` — [`Self::background`]'s own `a:solidFill`/`p:bgRef`
+    /// resolution never covers either picture-fill choice, see that
+    /// field's own doc comment). `None` for the overwhelming common case (no
     /// level in the chain authors a background `blipFill` at all, or the
     /// one that does has an unresolvable/external/dangling rel) — same
     /// "absent = nothing extra painted" posture [`Self::fills`] already
@@ -673,6 +701,22 @@ pub struct SlideSceneWithFills {
     /// [`xenon_layout::scene::LayoutNote::MissingTransform`] already has
     /// for every other shape kind.
     pub tables: Vec<(ObjectId, RawTable)>,
+    /// `(synthetic cell id, resolved fill color)` for every table cell on
+    /// this slide whose own fill resolves — [`crate::table_style`]'s
+    /// `a:tblStyle` part-layering resolution (or, outranking it, the
+    /// cell's own direct `a:tcPr/a:fill`), keyed by exactly the same
+    /// synthetic `ObjectId` [`table_cell_paint_additions`] derives for
+    /// that cell (`frame_id.child_key(":tr{row}:tc{col}")`) — computed
+    /// here, not there, because resolving a `schemeClr`-based color needs
+    /// this slide's own `clr_map`/`scheme` (already in scope in this
+    /// function) and `ppt/tableStyles.xml` (looked up once per slide via
+    /// [`crate::table_style::read_table_style_list_for_presentation`]),
+    /// neither of which [`resolve_slide_render_inputs`] otherwise
+    /// threads through. A cell absent here has no resolvable fill at any
+    /// level (no style, an explicit `a:noFill` at the winning layer, an
+    /// unresolvable `schemeClr`, …) — the same "absent = no paint"
+    /// posture [`Self::fills`] already has for ordinary shapes.
+    pub table_cell_fills: Vec<(ObjectId, ResolvedColor)>,
     /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
     /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
     /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
@@ -878,6 +922,8 @@ pub fn resolve_slide_scene_with_theme(
         layout_name.as_deref(),
         master_raw,
         master_name.as_deref(),
+        theme_raw,
+        theme_name.as_deref(),
         &package,
     ) {
         Some((bytes, tile)) => (Some(bytes), tile),
@@ -900,6 +946,14 @@ pub fn resolve_slide_scene_with_theme(
         &clr_map,
         &scheme,
     );
+
+    // `gradients`' own `a:path path="circle"` sibling -- direct-fill only
+    // (no theme/style-ref, no placeholder-chain inheritance, see
+    // `SlideSceneWithFills::path_gradients`'s own doc comment for the
+    // full disclosed v1 scope), so this needs neither `theme_raw` nor the
+    // layout/master chain `resolve_gradients_for` above does.
+    let path_gradients: Vec<(ObjectId, PathGradient)> =
+        resolve_path_gradients_for(&lifted.tree, &clr_map, &scheme);
 
     let mut unpaintable = slide_unpaintable_ids(&lifted.tree);
     let mut ole_objects = slide_ole_object_ids(&lifted.tree);
@@ -1114,6 +1168,19 @@ pub fn resolve_slide_scene_with_theme(
         }
     }
 
+    // Every table's own resolved per-cell fill (`crate::table_style`'s
+    // part-layering resolution, or -- outranking it -- a cell's own
+    // direct `a:tcPr/a:fill`) -- computed here, last, so it can fold in
+    // every inherited (layout/master) tier's own tables too: `tables`
+    // above has already accumulated those via the two `tables.extend
+    // (bg.tables)` calls, so one resolve pass over the final, complete
+    // list covers the slide's own tables and both inherited tiers'.
+    // `clr_map`/`scheme`/`package`/`xml_limits` are all still the exact
+    // same values `fills`/`strokes`/`background` above already resolved
+    // through -- no new part lookup except `ppt/tableStyles.xml` itself
+    // (one lookup, reused for every table on the slide).
+    let table_cell_fills = resolve_table_cell_fills(&tables, &package, &xml_limits, &clr_map, &scheme);
+
     Ok(SlideSceneWithFills {
         scene,
         fills,
@@ -1123,6 +1190,7 @@ pub fn resolve_slide_scene_with_theme(
         styles,
         background,
         gradients,
+        path_gradients,
         unpaintable,
         ole_objects,
         text_runs,
@@ -1137,6 +1205,7 @@ pub fn resolve_slide_scene_with_theme(
         shadows,
         soft_edges,
         tables,
+        table_cell_fills,
         line_ends,
         diagrams,
     })
@@ -1207,6 +1276,64 @@ fn densify_resolved_gradients(
                 LinearGradient {
                     stops,
                     angle_60000ths: grad.angle_60000ths,
+                },
+            )
+        })
+        .collect()
+}
+
+/// [`resolve_gradients_for`]'s `a:path path="circle"` sibling -- direct
+/// `p:spPr/a:gradFill` only (no `p:style/a:fillRef`, no placeholder-chain
+/// inheritance, so unlike `resolve_gradients_for` this needs neither a
+/// `layout_tree`/`master_tree` chain nor a `theme_raw` tree — see
+/// [`SlideSceneWithFills::path_gradients`]'s own doc comment for the full
+/// disclosed v1 scope). Densified the identical way
+/// [`densify_resolved_gradients`] already densifies `a:lin` gradients
+/// ([`densify_resolved_path_gradients`]).
+fn resolve_path_gradients_for(
+    tree: &ShapeTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(ObjectId, PathGradient)> {
+    densify_resolved_path_gradients(resolve_slide_path_gradient_fills(tree, clr_map, scheme))
+}
+
+/// The shared [`ResolvedPathGradient`] -> raster [`PathGradient`]
+/// conversion — [`densify_resolved_gradients`]'s `a:path` sibling, same
+/// densify-then-convert-to-straight-[`Rgba8`] step, plus a trivial
+/// `path_kind`/`fill_to_rect` field copy through the raster crate's own
+/// mirrored types (both are plain `Copy` enums/structs, no conversion
+/// logic needed beyond the type name).
+fn densify_resolved_path_gradients(
+    list: Vec<(ObjectId, ResolvedPathGradient)>,
+) -> Vec<(ObjectId, PathGradient)> {
+    list.into_iter()
+        .map(|(id, grad)| {
+            let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
+            let stops = dense
+                .into_iter()
+                .map(|s| GradientStop {
+                    pos: s.pos,
+                    color: Rgba8 {
+                        r: s.color.r,
+                        g: s.color.g,
+                        b: s.color.b,
+                        a: s.color.a,
+                    },
+                })
+                .collect();
+            let path_kind = match grad.path_kind {
+                ThemeGradientPathKind::Circle => RasterGradientPathKind::Circle,
+                ThemeGradientPathKind::Rect => RasterGradientPathKind::Rect,
+                ThemeGradientPathKind::Shape => RasterGradientPathKind::Shape,
+            };
+            let ThemeFillToRect { l, t, r, b } = grad.fill_to_rect;
+            (
+                id,
+                PathGradient {
+                    stops,
+                    path_kind,
+                    fill_to_rect: RasterFillToRect { l, t, r, b },
                 },
             )
         })
@@ -1523,6 +1650,7 @@ pub(crate) fn render_slide_png_with_theme_traced(
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
+        &inputs.path_gradients,
     )
     })
     .map_err(|e| RenderSlideError::Raster(e.to_string()))?;
@@ -1598,6 +1726,7 @@ pub(crate) fn render_slide_jpeg_with_theme_traced(
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
+        &inputs.path_gradients,
     )
     })
     .map_err(|e| RenderSlideError::Raster(e.to_string()))?;
@@ -1625,6 +1754,10 @@ struct SlideRenderInputs {
     styles: Vec<(ObjectId, StrokeStyle)>,
     background: Rgba8,
     gradients: Vec<(ObjectId, LinearGradient)>,
+    /// [`SlideSceneWithFills::path_gradients`], carried straight through
+    /// unchanged — already densified/converted to [`Rgba8`] at that
+    /// struct's own construction, same posture as `gradients` just above.
+    path_gradients: Vec<(ObjectId, PathGradient)>,
     glyph_runs: Vec<(ObjectId, GlyphRunPaint)>,
     images: Vec<(ObjectId, Vec<u8>, ImageCrop)>,
     /// SPEC-17 OLE/embedded-object "framed placeholder" ids
@@ -1706,6 +1839,7 @@ fn resolve_slide_render_inputs(
         styles,
         background,
         gradients,
+        path_gradients,
         unpaintable,
         ole_objects,
         text_runs,
@@ -1720,6 +1854,7 @@ fn resolve_slide_render_inputs(
         shadows,
         soft_edges,
         tables,
+        table_cell_fills,
         line_ends,
         diagrams,
     } = resolved;
@@ -1764,10 +1899,24 @@ fn resolve_slide_render_inputs(
                     || diagrams.iter().any(|(id, _)| *id == s.id)
             });
         }
-        let fills: Vec<(ObjectId, Rgba8)> = fills
+        let mut fills: Vec<(ObjectId, Rgba8)> = fills
             .into_iter()
             .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
             .collect();
+        // Table cell fills (`SlideSceneWithFills::table_cell_fills`'s own doc
+        // comment) -- already keyed by the exact synthetic cell ids
+        // `table_cell_paint_additions` below derives, so a plain `extend`
+        // here is enough for `xenon_raster::render::paint_scene`'s own
+        // per-shape lookup to find them once those synthetic shapes exist.
+        // Appended before `table_cell_paint_additions` runs (order within
+        // this vector does not matter -- `paint_scene` looks up by id, not
+        // position), same "resolve once, extend the shared vector" posture
+        // every other per-cell paint parameter below already has.
+        fills.extend(
+            table_cell_fills
+                .into_iter()
+                .map(|(id, c)| (id, resolved_color_to_rgba8(c))),
+        );
         let strokes: Vec<(ObjectId, Rgba8)> = strokes
             .into_iter()
             .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
@@ -1848,6 +1997,7 @@ fn resolve_slide_render_inputs(
         styles,
         background: resolved_color_to_rgba8(background),
         gradients,
+        path_gradients,
         glyph_runs,
         images,
         ole_objects,
@@ -1857,6 +2007,81 @@ fn resolve_slide_render_inputs(
         soft_edges,
         line_ends,
     })
+}
+
+/// [`SlideSceneWithFills::table_cell_fills`]'s own resolve step: for every
+/// table on this slide, locate `ppt/tableStyles.xml` once
+/// ([`read_table_style_list_for_presentation`] — a single per-slide part
+/// lookup, reused for every table rather than repeated per table or per
+/// cell) and resolve each cell's own effective fill
+/// ([`crate::table_style::resolve_cell_fill`], that module's own doc
+/// comment has the full `a:tblStyle` part-layering precedence account),
+/// keyed by exactly the same synthetic id [`table_cell_paint_additions`]
+/// derives for that cell (`frame_id.child_key(":tr{row}:tc{col}")`) so a
+/// plain `Vec::extend` into the shared `fills` vector is all the caller
+/// needs (no join, no separate lookup — same "resolve once, key to match
+/// the geometry step's own ids" split [`SlideSceneWithFills::
+/// table_cell_fills`]'s own doc comment explains).
+///
+/// Needs no geometry at all — unlike [`table_cell_paint_additions`], which
+/// anchors each cell's *box* against the frame's own resolved `p:xfrm`, a
+/// cell's *fill color* depends only on its row/col position and the
+/// table's own `a:tblPr` flags, never on where (or whether) the frame
+/// actually placed on the slide. A table whose frame never resolves
+/// geometry still gets its cells' fills resolved here; those entries
+/// simply never match any real [`ResolvedShape`] id later (the same
+/// "extra, unmatched lookup-table rows are harmless" posture every other
+/// `(ObjectId, _)` field on [`SlideSceneWithFills`] already has — nothing
+/// downstream panics or mis-paints on an unmatched id, `paint_scene`'s own
+/// per-shape lookup simply finds nothing).
+fn resolve_table_cell_fills(
+    tables: &[(ObjectId, RawTable)],
+    package: &Package,
+    xml_limits: &XmlLimits,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(ObjectId, ResolvedColor)> {
+    if tables.is_empty() {
+        return Vec::new(); // skip the ppt/tableStyles.xml lookup entirely -- nothing to resolve
+    }
+    let style_list = read_table_style_list_for_presentation(package, xml_limits);
+
+    let mut fills = Vec::new();
+    for (frame_id, table) in tables {
+        let style = style_list
+            .as_ref()
+            .and_then(|list| list.style_for(table.tbl_pr.table_style_id.as_deref()));
+        let row_count = table.rows.len();
+        let col_count = table.col_widths_emu.len();
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            let cell_count = col_count.min(row.cells.len());
+            for (col_idx, cell) in row.cells.iter().take(cell_count).enumerate() {
+                let pos = CellPosition {
+                    row_idx,
+                    col_idx,
+                    row_count,
+                    col_count,
+                    first_row_flag: table.tbl_pr.first_row,
+                    last_row_flag: table.tbl_pr.last_row,
+                    first_col_flag: table.tbl_pr.first_col,
+                    last_col_flag: table.tbl_pr.last_col,
+                    band_row_flag: table.tbl_pr.band_row,
+                    band_col_flag: table.tbl_pr.band_col,
+                };
+                if let Some(color) = resolve_cell_fill(
+                    style,
+                    cell.direct_fill.as_ref(),
+                    pos,
+                    clr_map,
+                    scheme,
+                ) {
+                    let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
+                    fills.push((cell_id, color));
+                }
+            }
+        }
+    }
+    fills
 }
 
 /// Turn every real, parseable table on this slide ([`SlideSceneWithFills::
@@ -1872,9 +2097,18 @@ fn resolve_slide_render_inputs(
 /// same `scene.shapes`/`strokes`/`glyph_runs` vectors every ordinary
 /// shape already populates — `xenon_raster::render::paint_scene`'s own
 /// per-shape fill/stroke/glyph-run loop then paints a cell exactly like
-/// it would paint any other borderless, black-stroked, black-text
-/// rectangle. Nothing about the raster crate needed to learn "table" as a
-/// concept at all.
+/// it would paint any other black-stroked, black-text rectangle, now with
+/// a real fill too (matched by id against [`resolve_table_cell_fills`]'s
+/// own separately-resolved `fills` entries — this function itself
+/// contributes no fill/gradient entry for any cell id, same as before;
+/// only the *matching* id scheme is shared). `paint_scene`'s own
+/// per-shape order paints a shape's fill before its stroke
+/// (`xenon_raster::render::paint_scene`'s own per-`PathKind` branches,
+/// each `fill_quad*` call preceding its sibling `stroke_quad*` call), so
+/// a cell's resolved fill always lands underneath its border, never over
+/// it — table cells go through that exact same per-shape loop as any
+/// ordinary shape, nothing about "table" needed teaching the raster crate
+/// paint order at all.
 ///
 /// **Geometry** (task scope item 1): a cell's box is the frame's own
 /// resolved top-left corner ([`ResolvedShape::device_aabb`] of the
@@ -1897,10 +2131,12 @@ fn resolve_slide_render_inputs(
 /// existing default-hairline-width (`EMU_PER_PX_AT_SCALE_1`, "1px at
 /// scale 1.0") and default `StrokeStyle` apply completely unchanged, the
 /// exact "1px hairline, matching this engine's own existing default-
-/// stroke conventions" the task asks for. No `a:tableStyleId`/banding —
-/// every cell gets the identical plain black border regardless of
-/// `firstRow`/`bandRow`; wiring the real `tblStyleLst` part (a separate
-/// part lookup, SPEC-17-shaped work of its own) is a disclosed follow-up.
+/// stroke conventions" the task asks for. Still no `a:tblStyle`-derived
+/// border color/width per side (`a:tcBdr`) — only the cell's own *fill*
+/// resolves the table style now ([`resolve_table_cell_fills`]'s own doc
+/// comment), borders stay this flat plain-black-hairline default
+/// regardless of `firstRow`/`bandRow`; wiring `a:tcBdr` is a disclosed
+/// follow-up of its own.
 ///
 /// **Text** (task scope item 3): plain black, top-left, one line per
 /// paragraph (never wrapped — no cell is measured against its own column
@@ -1923,10 +2159,13 @@ fn resolve_slide_render_inputs(
 ///
 /// **Explicitly not done here** (task scope items 4 + the module's own
 /// stated limits): no merged cells (`crate::table::RawTable` never
-/// represents a span at all), no per-cell fill (no `fills`/`gradients`
-/// entry for any cell id), no vertical alignment (baseline is always
-/// computed from the cell's own top edge, never centered/bottom-anchored
-/// against the row height).
+/// represents a span at all), no gradient/picture/pattern cell fill (a
+/// cell's own resolved fill — [`resolve_table_cell_fills`], solid colors
+/// only — is a separate `fills`-vector entry this function's caller
+/// merges in by id, not something this function itself ever computes or
+/// returns), no vertical alignment (baseline is always computed from the
+/// cell's own top edge, never centered/bottom-anchored against the row
+/// height).
 fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
@@ -2308,7 +2547,20 @@ fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic
 /// shaped from its own resolved `a:buFont`/`a:buSzPct`/`a:buSzPts` (or the
 /// paragraph's own reference run's font/size, absent either), painted to
 /// the left of where that paragraph's own first line's text already
-/// starts. [`xenon_model::tree::BulletKind::AutoNum`] resolves at the
+/// starts. `a:buFont`'s own named typeface is tried against the opt-in
+/// host-font tier first ([`crate::fonts::host_face`], same as ordinary
+/// text runs already get via `run_font_bytes`) before falling back to the
+/// bundled-family substitution; on that bundled-only fallback path, one
+/// narrow, confirmed-bug-only legacy-symbol-font raw-byte substitution
+/// ([`crate::fonts::known_symbol_font_bullet_glyph_substitute`]) applies
+/// to the bullet's own authored character before shaping — see that
+/// function's own doc comment for the full account (this fixes the
+/// `Test_Examples/pptx/oxpt_PB001-Input2.pptx` slide1 `a:buFont
+/// typeface="Wingdings"`/`a:buChar char="§"` bug: real PowerPoint paints a
+/// small filled square, this engine previously painted a literal "§" taken
+/// from whichever bundled font `a:buFont`'s own unrecognized "Wingdings"
+/// name fell back to). [`xenon_model::tree::BulletKind::AutoNum`] resolves
+/// at the
 /// `crate::text::resolve_slide_paragraph_bullets` layer but is **not**
 /// painted here — it needs list-level counter state across sibling
 /// paragraphs (which auto-numbered index a given paragraph gets depends on
@@ -2925,12 +3177,54 @@ fn build_glyph_runs(
         // italic authoring of their own (`a:buFont` has no such
         // attribute), so this always resolves the plain regular weight of
         // whichever family is selected.
-        let bullet_font_bytes = pb
+        //
+        // **`host_face` tried first, same as `run_font_bytes` already does
+        // for ordinary text runs** (LR-REQ-24's opt-in host tier,
+        // `crate::fonts::host_fonts_enabled`) -- previously this bullet
+        // path skipped straight to the bundled-only `resolve_face` call,
+        // an inconsistency with `run_font_bytes` that meant a bullet could
+        // never resolve a real installed face even when a caller had
+        // explicitly opted into `XENON_HOST_FONTS=1` and the named face
+        // (e.g. a real `Wingdings.ttf`) was actually present. `None` in
+        // the overwhelmingly common default (host fonts disabled) case, so
+        // `bullet_font_bytes` still resolves exactly as before then.
+        let host_bullet_font_bytes = pb
             .font_typeface
             .as_deref()
-            .map(|tf| resolve_face(family_for_typeface(tf), false, false))
-            .unwrap_or(reference_font_bytes);
-        let Some(glyphs) = reshape_glyphs(glyph, bullet_sz_centipt, bullet_font_bytes) else {
+            .and_then(|tf| host_face(tf, false, false));
+        let bullet_font_bytes = host_bullet_font_bytes.unwrap_or_else(|| {
+            pb.font_typeface
+                .as_deref()
+                .map(|tf| resolve_face(family_for_typeface(tf), false, false))
+                .unwrap_or(reference_font_bytes)
+        });
+        // `known_symbol_font_bullet_glyph_substitute` -- see its own doc
+        // comment for the full account (SPEC-01 §16, this ticket's own
+        // `oxpt_PB001-Input2.pptx` root cause). Applied **only** when no
+        // real face was actually loaded for this bullet's own `a:buFont`
+        // typeface (`host_bullet_font_bytes.is_none()`): once a real
+        // symbol-encoded face genuinely is in hand, shaping the raw
+        // authored byte value against its own real cmap already produces
+        // the correct glyph with no substitution needed (confirmed
+        // empirically against a real `Wingdings.ttf`), and substituting a
+        // *different* codepoint at that point would instead risk asking a
+        // real legacy symbol font for a modern Unicode punctuation glyph
+        // (U+25AA) it was never authored to contain.
+        let bullet_glyph_text = if host_bullet_font_bytes.is_none() {
+            pb.font_typeface.as_deref().map_or_else(
+                || glyph.clone(),
+                |tf| {
+                    glyph
+                        .chars()
+                        .map(|c| known_symbol_font_bullet_glyph_substitute(tf, c).unwrap_or(c))
+                        .collect::<String>()
+                },
+            )
+        } else {
+            glyph.clone()
+        };
+        let Some(glyphs) = reshape_glyphs(&bullet_glyph_text, bullet_sz_centipt, bullet_font_bytes)
+        else {
             continue;
         };
         // A `line_index` that cannot collide with any real entry already
@@ -6043,6 +6337,112 @@ mod build_glyph_runs_wrapping_tests {
             baseline_emu(real),
             "a differently sized bullet must still land on the same \
              device row as the text it marks: bullet={bullet:?}, real={real:?}"
+        );
+    }
+
+    // -- Wingdings raw-byte bullet substitution (this ticket's own
+    // confirmed, root-caused bug: `Test_Examples/pptx/
+    // oxpt_PB001-Input2.pptx` slide1's `a:buFont typeface="Wingdings"`/
+    // `a:buChar char="§"` painting a literal section sign instead of a
+    // small filled square) -- see `crate::fonts::
+    // known_symbol_font_bullet_glyph_substitute`'s own doc comment for the
+    // full account. `render_e2e.rs`'s own
+    // `synthetic_wingdings_raw_byte_bullet_paints_the_same_ink_as_a_
+    // directly_authored_black_small_square_bullet` proves the same fix
+    // through the real, unmodified full-render entry point; these two
+    // tests prove it at this function's own, more direct level. --
+
+    #[test]
+    fn build_glyph_runs_substitutes_the_wingdings_raw_byte_bullet_glyph_for_the_bundled_fallback_font(
+    ) {
+        let shape_id = ObjectId::from_key("bullet_wingdings#1");
+        let sz_centipt = 1800;
+        let run = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        let bullets = [ResolvedParagraphBullet {
+            shape_id,
+            paragraph_index: 0,
+            kind: Some(BulletKind::Char("\u{00A7}".to_string())), // real fixture's own raw byte
+            size: None,
+            font_typeface: Some("Wingdings".to_string()),
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
+        let bullet = &glyph_runs[1].1;
+        assert_eq!(
+            bullet.font_bytes,
+            Some(CARLITO_REGULAR),
+            "no bundled Wingdings face exists and the host-font tier is \
+             disabled by default in this test process, so the bullet must \
+             still resolve through family_for_typeface's own Carlito \
+             fallback: {bullet:?}"
+        );
+        assert_eq!(
+            bullet.glyphs,
+            shape_glyphs_emu("\u{25AA}", sz_centipt, CARLITO_REGULAR),
+            "the raw byte U+00A7 authored under a:buFont typeface=\"Wingdings\" \
+             must shape as U+25AA BLACK SMALL SQUARE against the fallback \
+             Carlito face, not as its own literal (and, in Carlito, real) \
+             SECTION SIGN glyph: {bullet:?}"
+        );
+        assert_ne!(
+            bullet.glyphs,
+            shape_glyphs_emu("\u{00A7}", sz_centipt, CARLITO_REGULAR),
+            "must not still be the old buggy literal-section-sign glyph: {bullet:?}"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_leaves_an_unrelated_bullet_font_or_char_unsubstituted() {
+        // Same raw byte, but a typeface this table has no confirmed
+        // evidence for -- must render the real, unmodified section sign,
+        // proving the substitution does not over-trigger on every unknown
+        // a:buFont typeface.
+        let shape_id = ObjectId::from_key("bullet_not_wingdings#1");
+        let sz_centipt = 1800;
+        let run = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        let bullets = [ResolvedParagraphBullet {
+            shape_id,
+            paragraph_index: 0,
+            kind: Some(BulletKind::Char("\u{00A7}".to_string())),
+            size: None,
+            font_typeface: Some("Webdings".to_string()),
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
+        let bullet = &glyph_runs[1].1;
+        assert_eq!(
+            bullet.glyphs,
+            shape_glyphs_emu("\u{00A7}", sz_centipt, CARLITO_REGULAR),
+            "a:buFont typeface=\"Webdings\" (a different legacy symbol font \
+             this ticket has no confirmed real-PowerPoint evidence for) must \
+             not be substituted -- only the one confirmed Wingdings entry: {bullet:?}"
+        );
+
+        // Same Wingdings typeface, but a different raw byte this table has
+        // no confirmed evidence for -- must also render unmodified.
+        let bullets_other_char = [ResolvedParagraphBullet {
+            shape_id,
+            paragraph_index: 0,
+            kind: Some(BulletKind::Char("*".to_string())),
+            size: None,
+            font_typeface: Some("Wingdings".to_string()),
+        }];
+        let run2 = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
+        let glyph_runs2 =
+            build_glyph_runs(vec![run2], &[], &[], &[], &[], &bullets_other_char, &scene);
+        assert_eq!(glyph_runs2.len(), 2, "{glyph_runs2:?}");
+        let bullet2 = &glyph_runs2[1].1;
+        assert_eq!(
+            bullet2.glyphs,
+            shape_glyphs_emu("*", sz_centipt, CARLITO_REGULAR),
+            "a:buChar char=\"*\" under a:buFont typeface=\"Wingdings\" must \
+             not be substituted -- only the one confirmed U+00A7 entry: {bullet2:?}"
         );
     }
 

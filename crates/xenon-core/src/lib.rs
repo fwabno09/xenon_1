@@ -163,6 +163,12 @@ pub(crate) mod render_opts;
 pub mod schema;
 pub mod shape_kind;
 pub mod table;
+/// `ppt/tableStyles.xml` table-style-derived cell **fill** resolution —
+/// the follow-up [`table`]'s own module doc comment always flagged as
+/// "explicitly not read here." See this module's own doc comment for the
+/// `a:tblStyle` part-layering precedence and the disclosed solid-fill-only
+/// scope.
+pub mod table_style;
 pub mod text;
 pub mod theme;
 /// SPEC-07 API-REQ-18's Timeline IR serializer — the only production

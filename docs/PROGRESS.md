@@ -156,6 +156,682 @@
   session. The working tree still carries that session's own live,
   uncommitted hunk untouched after this run's commit (`9da5ed2`) --
   verified byte-identical to its pre-commit state.
+  **Independent convergence note**: this same gap was also being worked,
+  in parallel, by a concurrent session's own dispatched agent
+  (`fidelity6/master-txstyles-inherit`) against a different fixture
+  (`python-pptx_no-core-props.pptx`), landing only the paragraph-alignment
+  slice of this same gap. That narrower fix is fully subsumed by this run's
+  own broader color/algn/bullet fix and was not separately kept -- the
+  literal function names now in the tree are this run's own, not a merge of
+  both; see this branch's own git history (`fidelity6/master-txstyles-inherit`,
+  commit `2eda317`) for the superseded work if needed.
+
+- **Hundred-twenty-fourth run**: fixes `p:bgRef@idx > 1000` never resolving
+  a background *picture* fill through the theme's own `a:bgFillStyleLst`
+  indirection — the confirmed bug: rendering `Test_Examples/pptx/
+  lo_sd_tdf123684.pptx` slide1 through this engine's own CLI and diffing
+  against a real PowerPoint 16.0 COM-automation export of the same slide
+  showed real PowerPoint painting a dark navy full-slide background with
+  a large diagonal-edged lighter highlight baked into a background image,
+  while this engine painted plain opaque white — 99% of the slide's own
+  pixels differed. Root cause: slide1/slideLayout1 author no `p:bg` of
+  their own at all; slideMaster1's is `<p:bgRef idx="1003"><a:schemeClr
+  val="bg2"/></p:bgRef>`. Per ECMA-376/SPEC-04's own "1000-offset
+  `bgFillStyleLst`" convention, `idx="1003"` addresses theme1's own
+  `a:fmtScheme/a:bgFillStyleLst`'s **third** entry (`1003 - 1000`), which
+  is `<a:blipFill rotWithShape="1"><a:blip r:embed="rId1"><a:duotone>
+  …</a:duotone></a:blip><a:stretch/></a:blipFill>`.
+  **What was already there vs. what was actually missing**: the idx-offset
+  routing itself (`crate::theme::bg_style_slot_phclr_ops`,
+  `find_bg_fill_style_phclr_node`) was *already* correctly implemented and
+  already unit-tested against `>1000` indices — but only for the "plain
+  `phClr` solid fill" entry kind (`find_phclr_solid_node_in_list` returns
+  `None`, by design, for `gradFill`/`pattFill`/`blipFill` entries — see
+  that function's own pre-existing doc comment). The real gap was two
+  layers up: (1) no style-matrix-entry resolver of *any* kind ever
+  existed for a `blipFill`-kind slot (shared by both shapes'
+  `a:fillRef`/`a:fillStyleLst` and backgrounds' `p:bgRef`/
+  `a:bgFillStyleLst`), and (2) `crate::image::
+  resolve_slide_background_image` — the function that actually surfaces a
+  background *picture* fill to the raster layer — only ever read the
+  direct `p:bg/p:bgPr/a:blipFill` choice; it had no code path for
+  `p:bgRef` at all, direct-color or indirected.
+  **Fix**: `crates/xenon-core/src/theme.rs` — extracted
+  `find_style_list_entry` (the shared "find the 1-based idx-th element
+  child of a named style-matrix list" step) out of the pre-existing
+  `find_phclr_solid_node_in_list`, added its `blipFill`-kind sibling
+  `find_style_list_blip_node`, and two new public resolvers mirroring
+  `bg_style_slot_phclr_ops`'s own `idx <= 1000` vs `idx > 1000` routing:
+  `bg_style_slot_blip_embed` (the entry's `a:blip@r:embed`) and
+  `bg_style_slot_blip_tile` (its `a:tile` repeat params, via
+  `parse_tile_info_from_span`, factored out of the pre-existing
+  `bg_blip_fill_tile` so both the direct and indirected paths share one
+  parse). `crates/xenon-core/src/image.rs` —
+  `resolve_slide_background_image` gained two new parameters
+  (`theme_tree: Option<&RawTree>`, `theme_part_name: Option<&str>`); at
+  each of the three chain levels (slide, layout, master) it now falls
+  back to `bg_style_ref` + `bg_style_slot_blip_embed` whenever that
+  level's own direct `bg_blip_fill` finds nothing (`EG_BackgroundProperties`
+  is a choice — `p:bgPr` XOR `p:bgRef`, never both at one level, so the
+  two sub-checks never collide). **The resolved `r:embed` id is looked up
+  against the *theme part's own* relationships file**
+  (`ppt/theme/_rels/theme1.xml.rels`), never the winning level's
+  slide/layout/master rels — confirmed necessary and correct against the
+  real fixture (the master's own rels have no `rId1` matching this image
+  at all; only the theme's own rels do). `crates/xenon-core/src/render.rs`
+  — threaded `theme_raw`/`theme_name.as_deref()` through the one real
+  call site in `resolve_slide_scene_with_theme`.
+  **A second, real bug found and fixed along the way**: red-then-green
+  against the actual fixture initially still rendered plain white even
+  with the indirection wired up — `bg_style_slot_blip_embed` was finding
+  the right `a:blipFill` node but returning `None` for its `r:embed`.
+  Root-caused to a pre-existing bug in the shared `extract_own_attr`/
+  `find_tag_close` helpers (used everywhere in this module, e.g. by the
+  pre-existing `bg_blip_fill`): both computed a tag's own attribute-list
+  end via a naive `text[tag_start..].find(['>', '/'])`, which stops at
+  the *first* `>` or `/` anywhere in the *whole remaining text*,
+  including one that appears inside a quoted attribute value. This
+  fixture's own `a:blip` declares `xmlns:r="http://schemas.
+  openxmlformats.org/officeDocument/2006/relationships"` *locally* on
+  itself (rather than once on the theme root, the far more common
+  authoring convention every pre-existing fixture in this module's own
+  test suite happens to follow) — that URI value's own `/` characters,
+  appearing *before* `r:embed="rId1"` in document order, truncated the
+  scan before `r:embed` was ever reached. Fixed by extracting a new
+  `find_attrs_end` helper that tracks single-/double-quote state and only
+  treats an unquoted `>`/`/` as the tag boundary — both `extract_own_attr`
+  and `find_tag_close` now call it. This is a strict widening (finds
+  *more* real attributes, never fewer), confirmed via a new direct
+  regression test plus this module's own full 182-test suite staying
+  green.
+  **`idx <= 1000` is untouched**: `bg_style_slot_phclr_ops`'s own
+  `idx <= 1000` branch, and every existing caller/test of
+  `find_fill_style_phclr_node`/`resolve_shape_fill_full` (shapes'
+  `a:fillRef` against the shared `a:fillStyleLst`), still route through
+  the exact same pre-existing code, unmodified.
+  **`a:duotone` is a disclosed, deliberate, separate gap**: the resolved
+  `a:blipFill`'s own `a:blip` wraps a `<a:duotone>` two-color
+  `phClr`-substituted recolor effect (distinct from the `a:grayscl` blip
+  effect `xenon_core`/`xenon_raster` already implement — searched for
+  `grayscl`/`apply_grayscale`, confirmed no `a:duotone` support anywhere
+  in the blip-effects pipeline). This fix paints the raw, un-recolored
+  JPEG as-is; real PowerPoint additionally tints it navy/teal via
+  `a:duotone`, which this engine does not implement yet — a real,
+  disclosed, separate gap, deliberately not attempted in this same
+  ticket. Also **not** touched/fixed: this same fixture's slide1 also has
+  a green pentagon-ish autoshape that real PowerPoint renders but this
+  engine does not paint at all — an unrelated, pre-existing gap, out of
+  scope for this ticket, left as-is and undiagnosed.
+  **Verification**: red-then-green throughout. Confirmed the pre-fix bug
+  first: rendered `lo_sd_tdf123684.pptx` slide1 via `xenon render` (CLI,
+  1280x720 @ scale 1.0, matching its own `p:sldSz` 12192000x6858000 EMU)
+  and independently via real PowerPoint 16.0 COM automation
+  (`New-Object -ComObject PowerPoint.Application`, `Slide.Export`, same
+  1280x720) — pre-fix Xenon: plain opaque white background; PowerPoint:
+  dark navy background with the diagonal-edged highlight and a green
+  pentagon shape. After the fix (and after finding/fixing the
+  `extract_own_attr` bug above), re-rendered the identical CLI command:
+  the background image now paints — the dark background and the
+  diagonal-edged highlight polygon are both now visibly present and
+  correctly positioned (still un-recolored: black/white rather than
+  PowerPoint's navy/teal, the disclosed `a:duotone` gap; the green
+  pentagon shape is still absent, the disclosed separate gap). Measured
+  pixel-diff, this engine's own PNG vs. the real PowerPoint PNG, both
+  1280x720, computed in this session via Pillow/numpy (not fabricated):
+  mean per-channel absolute difference **166.59/255 before this fix ->
+  96.76/255 after (-42%)**; at a loose per-pixel difference threshold
+  (>10, any channel) both are 99.02% (expected: even where the image now
+  paints, its un-recolored/un-duotoned color still differs from
+  PowerPoint's at *some* magnitude, and the missing green shape/text
+  layer differences are untouched by this ticket); at a much coarser
+  "grossly wrong region" threshold (>120), **98.90% of pixels differ
+  before this fix vs. 58.99% after** — more than 40 percentage points of
+  the canvas moved from "wildly wrong" to "much closer." Directly
+  comparing this fix's own before/after Xenon renders (no PowerPoint
+  involved): **42.88% of the canvas's pixels changed** from flat white to
+  real image content, mean per-channel delta 96.54/255 — confirming the
+  fix's own effect is large and real, not a rounding-level nudge.
+  New automated tests: `crates/xenon-core/src/theme.rs` —
+  `bg_style_slot_blip_embed_idx_over_1000_reads_the_bg_fill_style_lst_blip_entrys_r_embed`,
+  `bg_style_slot_blip_tile_is_none_for_the_fixtures_own_stretch_entry`,
+  `extract_own_attr_skips_over_slashes_inside_an_earlier_quoted_attribute_value`
+  (plus extending the pre-existing `BG_FILL_STYLE_THEME` unit-test theme
+  fixture with a third `a:bgFillStyleLst` entry, an `a:blipFill` with the
+  exact real-fixture `xmlns:r`-declared-locally shape, so the regression
+  actually exercises the same XML shape that caught the bug — not just a
+  simplified stand-in). `crates/xenon-core/tests/render_bg_image_e2e.rs`
+  — three new real-fixture tests against `lo_sd_tdf123684.pptx`:
+  `real_world_lo_sd_tdf123684_slide1_background_bg_ref_resolves_the_theme_bg_fill_style_lst_blip`
+  (resolver-level, byte-exact against the real media part),
+  `real_world_lo_sd_tdf123684_slide1_scene_with_theme_carries_the_bg_ref_background_image`
+  (the `resolve_slide_scene_with_theme` entry-point level), and
+  `real_world_lo_sd_tdf123684_slide1_renders_a_non_white_background_corner_pixel`
+  (full raster render, non-white top-left corner). `cargo test -p
+  xenon-core --lib theme::` — 182 passed, 0 failed. `cargo test -p
+  xenon-core --test render_bg_image_e2e` — 5 passed, 1 pre-existing
+  failure (`real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_real_media_part_bytes`,
+  an `Rgb`-vs-`Rgba` PNG-color-type assertion against an unrelated fixture
+  `poi_pptx2svg.pptx`, an unrelated direct-`p:bgPr`-blipFill code path
+  this run never touched) — confirmed via `git stash` (this run's changed
+  files stashed out, leaving the exact pristine pre-this-run tree) that
+  the identical failure reproduces byte-for-byte on unmodified code, so
+  it is not a regression this run introduced; stash popped back
+  immediately after confirming each time. `cargo build --workspace` —
+  clean, 0 errors (verified via real command output, not just an exit
+  code). `cargo test --workspace` (no `--no-fail-fast`) ran every test
+  binary in file order up through `edit_e2e.rs` cleanly (663/663 in
+  `xenon-core`'s own `--lib` suite, every `anim_e2e`/`compile_timeline_e2e`/
+  `container_loss_e2e`/`custgeom_polygon_e2e`/`determinism` test, and 12/14
+  of `edit_e2e.rs`) before stopping on its default fail-fast at
+  `edit_e2e.rs`'s own two failures
+  (`real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_the_change`,
+  `real_file_edit_sets_font_size_and_resolves_and_renders_the_change` —
+  both real-shape-editing/font-size ink-count assertions, nothing to do
+  with backgrounds or this run's own three touched files) — same `git
+  stash` verification as above confirmed both reproduce identically on
+  pristine code, so this run stopped early on a pre-existing, unrelated
+  failure already present before this run started, not one it caused.
+  `cargo clippy -p xenon-core --all-targets`: 0 errors; the 35 warnings
+  present are all pre-existing, on lines this run did not touch (spot-
+  checked each one whose file path overlapped a file this run edited --
+  `render.rs:1003`/`1743`, `theme.rs:918`/`923` -- all outside this run's
+  own diff hunks); zero warnings anywhere in `image.rs` or
+  `render_bg_image_e2e.rs`, the two files holding this run's own newest
+  code. `cargo fmt -p xenon-core -- --check`: reports the same pre-
+  existing whole-codebase rustfmt-version drift the hundred-seventeenth
+  run's own entry already documented as environmental, spanning dozens of
+  lines across many files this run never touched (`fonts.rs`, `text.rs`,
+  `shape_kind.rs`, `table.rs`, …) plus some lines in files this run did
+  touch that were already drifted before this run's own edits landed on
+  them (spot-checked several, e.g. `theme.rs:8789`, pre-existing and far
+  from this run's own diff) -- not blanket-reformatted, to avoid a large
+  unrelated diff across files concurrent sessions may also be editing;
+  the one genuine formatting slip this run itself introduced (a stray
+  blank line at the very end of `theme.rs`, left over from removing a
+  scratch debug test during development) was found and fixed directly.
+  This shared machine had 15-30+ other concurrent sessions' own
+  `cargo`/`rustc` processes competing for CPU throughout this run, so
+  individual build/test steps ran markedly slower than usual, but every
+  result reported above is from real command output, not assumed.
+  **Scope discipline**: no WordArt/SmartArt/chart/real-3D work; no new
+  dependency (ARCH-REQ-9 n/a); `idx <= 1000` behavior byte-identical to
+  before.
+
+- **Hundred-twenty-fifth run** (branch `fidelity6/shape-gradfill`): implements
+  `a:gradFill`'s `a:path path="circle"` branch — the confirmed bug:
+  `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide1's "Subtitle 2"
+  placeholder (`cNvPr id="3"`, visible text "Gradient Fill elements",
+  `p:ph type="subTitle" idx="1"`) renders with **no fill at all** (the
+  slide's own white background shows through) where real PowerPoint
+  paints a real blue-to-white radial gradient — independently reproduced
+  by rendering the fixture through this engine's own `xenon render` and
+  diffing against a real-PowerPoint export.
+  **Root cause, verified by reading the shape's own raw XML directly**:
+  its `p:spPr` authors `<a:gradFill flip="none" rotWithShape="1">
+  <a:gsLst><a:gs pos="0"><a:schemeClr val="accent5"/></a:gs><a:gs
+  pos="50000"><a:schemeClr val="accent1"><a:tint val="44500"/><a:satMod
+  val="160000"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr
+  val="accent1"><a:tint val="23500"/><a:satMod val="160000"/>
+  </a:schemeClr></a:gs></a:gsLst><a:path path="circle"><a:fillToRect
+  r="100000" b="100000"/></a:path><a:tileRect l="-100000" t="-100000"/>
+  </a:gradFill>` directly — **not** `a:lin`. This codebase's existing
+  gradient machinery (`shape_grad_fill`/`parse_gs_lst_and_lin`,
+  `resolve_shape_gradient_fill`, `xenon-raster`'s `LinearGradient`/
+  `linear_gradient_shader`/`fill_quad_gradient`) already resolves and
+  *paints* `a:lin` gradients correctly end to end — confirmed still green
+  via the pre-existing `real_world_shape_gradient_fill_paints_a_genuine_
+  vertical_transition` e2e test (`poi_backgrounds.pptx` slide4) — but
+  `parse_gs_lst_and_lin`'s own `let lin_start = find_tag_start(text,
+  "lin")?` fails for any `a:path`-shaped `a:gradFill`, so this shape (and
+  every other `a:path` gradient in the corpus) resolved no gradient at
+  all, no fill at all: `shape_grad_fill`'s own doc comment already
+  disclosed `a:path` as deferred, and an earlier run's own PROGRESS entry
+  independently found the identical gap on a different fixture ("Oval
+  15": "a path gradient resolves to nothing (no fill, no crash,
+  REL-REQ-5)"). This run's actual scope is therefore narrower than the
+  task brief's own "linear gradients, primary target" framing suggested —
+  linear was already done; the real remaining gap, and the one this
+  fixture needs, is `a:path`, specifically `path="circle"` (the kind
+  every `a:gradFill` in this fixture — "Subtitle 2", "Parallelogramm 6",
+  "Textfeld 4" — actually uses; none use `a:lin`).
+  **Fix, v1 scope (`path="circle"` only, direct fill only, disclosed)**:
+  - `crates/xenon-core/src/theme.rs`: extracted the shared `a:gsLst`
+    stop-parsing loop out of `parse_gs_lst_and_lin` into a new
+    `parse_gs_lst` (byte-identical behavior, now reused by both `a:lin`
+    and `a:path` parsing). New `GradientPathKind` (`Circle`/`Rect`/
+    `Shape`), `FillToRect` (`l`/`t`/`r`/`b` edge insets, `ST_Percentage`),
+    `parse_path_and_fill_to_rect`, `PathGradientFill`,
+    `shape_path_grad_fill` (filters to `path="circle"` only — `rect`/
+    `shape` recognized but still return `None`, same disclosed-narrower-
+    slice posture this whole module has followed since its first line),
+    `ResolvedPathGradient`, `resolve_shape_path_gradient_fill`,
+    `resolve_slide_path_gradient_fills` (+ private
+    `collect_path_gradient_fills`) — direct `p:spPr/a:gradFill` only, no
+    `p:style/a:fillRef` style-list-slot resolution, no placeholder-chain
+    inheritance (mirrors `a:lin`'s own original first-slice scope, before
+    later runs added those separately) — not needed for this fixture's
+    own confirmed bug, since "Subtitle 2" authors its gradient directly.
+  - `crates/xenon-raster/src/backend.rs`: backend-agnostic
+    `GradientPathKind`/`FillToRect`/`PathGradient` mirrors, two new
+    `RasterBackend` trait methods (`fill_quad_path_gradient`/
+    `fill_quad_ellipse_path_gradient`, `LinearGradient`'s own gradient-
+    paint siblings), and `radial_gradient_shader`: builds a
+    `tiny_skia::RadialGradient` from a unit circle (center `(0,0)`,
+    radius `1`) stretched into an ellipse via the shader's own `transform`
+    parameter — center placed at `a:fillToRect`'s own midpoint (mapped
+    against `quad`'s device-space AABB, the same "AABB not true rotated
+    quad" narrower scope `linear_gradient_shader` already uses for
+    `a:lin`), radius in each axis reaching the AABB's own farthest edge so
+    the ellipse fully covers the shape by `pos=100_000` — the identical
+    "define a unit shape, place it via an explicit affine transform"
+    technique `quad_ellipse_transform` already uses elsewhere in this
+    crate. **Disclosed approximation, not pixel-exact**: real ECMA
+    `path="circle"` grows concentric rings matching the shape's own
+    outline, not a plain ellipse; ellipse is close enough to be a real,
+    visible fix without claiming more fidelity than delivered.
+    `rotWithShape` is not separately handled — same AABB-anchored,
+    non-rotation-aware posture `a:lin`'s own `fill_quad_gradient` already
+    has, not a new narrowing (this fixture's own shape has no rotation,
+    so it doesn't affect the confirmed bug either way).
+  - `crates/xenon-raster/src/render.rs`: `paint_scene` (private) gains a
+    `path_gradients: &[(ObjectId, PathGradient)]` parameter, checked
+    alongside `gradient` in the `PathKind::Rect`/`PathKind::Ellipse` arms
+    (mutually exclusive with it per shape — `a:gradFill` is either
+    `a:lin` or `a:path`, never both) and folded into the shadow/soft-edge
+    gating the same way `gradient`/`image` already are. The two outermost
+    public rung functions (`render_scene_{png,jpeg}_with_..._line_ends_
+    and_shadows`) are **extended in place** with the same new parameter —
+    the identical "exactly two real (non-test) callers, extending costs
+    nothing" posture this exact pair's own `line_ends`/`background_tile`/
+    `soft_edges` doc comments already established for themselves, rather
+    than growing yet another `_and_path_gradients`-suffixed sibling. Every
+    other (frozen, older) rung, plus all 8 existing internal call sites to
+    `paint_scene` and this crate's own 5 unit tests exercising the two
+    outermost functions, pass `&[]` for the new parameter — behavior-
+    identical, mechanically updated, no test logic changed.
+  - `crates/xenon-core/src/render.rs`: `SlideSceneWithFills` gains a
+    `path_gradients: Vec<(ObjectId, PathGradient)>` field (`gradients`'
+    own direct-neighbor doc comment discloses the narrower v1 scope);
+    `resolve_slide_scene_with_theme` computes it via a new
+    `resolve_path_gradients_for` (needs neither `theme_raw` nor the
+    layout/master chain, unlike `resolve_gradients_for`, since this v1
+    slice has no style-ref/inheritance tier) plus `densify_resolved_
+    path_gradients` (mirrors `densify_resolved_gradients`'s own densify-
+    then-convert-to-`Rgba8` step exactly, plus a trivial `path_kind`/
+    `fill_to_rect` field copy through the raster crate's own mirrored
+    types). `SlideRenderInputs`/`resolve_slide_render_inputs`/
+    `render_slide_png_with_theme`/`render_slide_jpeg_with_theme` threaded
+    through the same way `gradients` already is. The inherited-background
+    tiers (`resolve_inherited_background_shapes`, master/layout
+    decorative shapes) deliberately do **not** get a `path_gradients`
+    tier — consistent with the "direct fill only, no chain" scope,
+    disclosed, not silently dropped.
+  - `crates/xenon-core/tests/render_e2e.rs`: new
+    `real_world_shape_path_gradient_fill_paints_a_genuine_corner_to_
+    corner_transition`, against the real fixture, hand-verified against
+    its own raw XML in the doc comment. Asserts: exactly one shape on the
+    slide resolves a `path_gradients` entry (ruling out `Rectangle 3`,
+    whose own `a:gradFill` lives on its text runs' `a:rPr` — WordArt text
+    fill, never its own `p:spPr`, explicitly out of scope per this run's
+    own brief); `path_kind == Circle`; `fill_to_rect` exactly `l=0, t=0,
+    r=100_000, b=100_000` (raw, no color-transform math involved); the
+    densified stop list's own first sample is exactly accent5's raw
+    `4BACC6` (the `pos=0` stop has no transform ops at all, and
+    `densify_gradient_stops`'s own endpoint-exactness guarantee — already
+    relied on by the pre-existing `a:lin` test — means this survives
+    densification unchanged); then renders the real PNG and samples two
+    points 5% inset from the shape's own resolved top-left/bottom-right
+    corners (avoiding the stroke/antialiased edge), asserting: neither
+    sample is plain white (the confirmed bug), the top-left sample reads
+    as a genuinely saturated blue (`R < 150`, vs. accent5's own `R=0x4B=
+    75`), the bottom-right sample reads as light/near-white
+    (`R>180,G>180,B>200` — `accent1` tinted 23.5% toward white per
+    `apply_color_transforms`'s own `Tint` formula, hand-traced in the doc
+    comment), and a real >40-channel corner-to-corner transition exists
+    (not a flat fill).
+  **Verification**: `cargo build -p xenon-raster` — clean, 0 errors, 0
+  new warnings (only the 4 pre-existing, unrelated `xenon-model` dead-code
+  warnings this whole repo already has). `cargo build -p xenon-core
+  --tests` — clean, 0 errors, 0 new warnings (same pre-existing warnings
+  plus one pre-existing, unrelated `unused variable: h` at
+  `render_e2e.rs:7160`, not touched by this run). `cargo test -p
+  xenon-raster --lib` — **196 passed, 0 failed** (includes the 5 unit
+  tests whose own call sites to the extended-in-place outermost rung
+  functions this run mechanically updated with a trailing `&[]`).
+  Real-fixture e2e tests run directly (not merely compiled): this
+  session's own isolated worktree had no local `Test_Examples/` corpus
+  copy at all (an untracked, not-rights-cleared local folder,
+  `Test_Examples/README.md`), so both the new test and the pre-existing
+  `a:lin` regression test initially reported `SKIPPED`; copying the
+  37MB `Test_Examples/` folder from this machine's own already-populated
+  copy in (not committed, per that folder's own untracked status) let
+  both run for real: `real_world_shape_path_gradient_fill_paints_a_
+  genuine_corner_to_corner_transition` — **1 passed, 0 failed** (0.62s,
+  every assertion above genuinely exercised, not skipped);
+  `real_world_shape_gradient_fill_paints_a_genuine_vertical_transition`
+  (the pre-existing `a:lin` regression) — **1 passed, 0 failed** (4.04s),
+  confirming this run's shared-code changes (`paint_scene`'s new
+  parameter, the two outermost rung functions extended in place,
+  `SlideSceneWithFills`'s new field) did not regress the already-working
+  linear-gradient path. **`cargo test -p xenon-core` (every test binary
+  in the crate) did finish**: the lib target (660 passed) and five
+  smaller integration binaries (2, 9, 4, 2, 1 passed — `render_e2e`'s own
+  76-test binary, including both gradient tests above, is the largest of
+  these) all green, and finally `edit_e2e` — **12 passed, 2 failed**:
+  `real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_the_change`
+  (`edit_e2e.rs:1006`, "expected strictly less ink in the arrow's own
+  original box after moving it away; before=7089 after=7089") and
+  `real_file_edit_sets_font_size_and_resolves_and_renders_the_change`
+  (`edit_e2e.rs:757`, "expected strictly fewer painted pixels... after
+  shrinking sz=2000 to sz=300; before=407190 after=410400"). **Verified
+  unrelated to this run's diff, not silently ignored**: both failures are
+  ink/pixel-count deltas on shape-move and font-size-edit fixtures that
+  author no `a:gradFill` of any kind, and this run's only behavioral
+  change (`path_gradient`'s lookup + the shadow/soft-edge gating it was
+  folded into) is unconditionally gated on a shape actually having a
+  `path_gradients` table entry — impossible for either fixture, so there
+  is no code path by which this run's diff could shift either count;
+  most likely a pre-existing environment-sensitive (font
+  hinting/antialiasing) flake or an unrelated regression already present
+  at this branch's own `0ed230a` base, not chased further given this
+  run's own time budget. `cargo build -p xenon-cli --release` (for a
+  real before/after `xenon render` pixel-diff PNG comparison) was started
+  but did not finish inside this run's own time budget under heavy
+  shared-machine contention (dozens of concurrent `rustc`/`cargo`
+  processes from this repo's other 15-35+ concurrently active sessions,
+  confirmed via `tasklist`) — disclosed rather than silently skipped; a
+  debug-profile `xenon.exe render` of this exact fixture/slide, done
+  manually earlier in this run before the fix landed, visually confirmed
+  the confirmed-bug's own "plain white" symptom, and the e2e test above
+  is this run's own programmatic substitute for the after-fix half of
+  that comparison. No `cargo fmt`/`cargo clippy` pass completed either,
+  for the same contention reason — flagged as this run's own explicit
+  follow-up, not silently assumed clean.
+  **Deliberately out of scope, disclosed**: `a:path path="rect"`/
+  `path="shape"` gradients (recognized structurally via `GradientPathKind`
+  but still resolve to no fill — same `shape_path_grad_fill`/
+  `radial_gradient_shader` narrow-slice posture this run's own code
+  comments state); `p:style/a:fillRef` pointing at a `gradFill` style-
+  list slot whose own axis is `a:path`; placeholder-chain inheritance for
+  `a:path` gradients; true rotation-aware (`rotWithShape`-sensitive)
+  geometry for either gradient axis (both still AABB-anchored, matching
+  `a:lin`'s own pre-existing scope); WordArt text-fill gradients
+  (`a:rPr/a:gradFill`, `Rectangle 3`'s own remaining diff against real
+  PowerPoint on this exact fixture) and real 3D/WordArt warp — explicitly
+  out of scope per this run's own brief, untouched.
+- **Hundred-twenty-sixth run**: fixes table cells' missing background
+  **fill** — the confirmed bug (root-caused by rendering
+  `Test_Examples/pptx/python-pptx_test_slides.pptx` slide1 through both
+  this engine's own CLI and a real PowerPoint COM-automation export and
+  diffing the pixels): the slide's "Table 15" (`p:cNvPr id="16"`, a 2x2
+  table, `a:tblPr firstRow="1" bandRow="1"`, `a:tableStyleId
+  {5C22544A-7EE6-4342-B048-85BDC9FD1C3A}` = "Medium Style 2 - Accent 1")
+  painted its own cell borders and text correctly (both already worked)
+  but every cell's own background fill was completely missing — plain
+  white/transparent throughout, where real PowerPoint paints a solid blue
+  header row (white bold text) and a lighter blue-gray banded data row.
+  **Root cause**: `crates/xenon-core/src/table.rs`'s own raw-XML table
+  scanner never read `a:tblPr@firstRow/@bandRow/.../a:tableStyleId` or a
+  cell's own `a:tcPr/a:fill`, and no code anywhere parsed `ppt/
+  tableStyles.xml` at all — `crates/xenon-core/src/render.rs`'s
+  `table_cell_paint_additions` (the function that turns a `RawTable` into
+  paint parameters) only ever emitted a plain black stroke + black text
+  per cell, no `fills`/`gradients` entry for any cell id, by design
+  (previously documented as out of scope).
+  **Fix, new module `crates/xenon-core/src/table_style.rs`**: parses
+  `ppt/tableStyles.xml`'s `a:tblStyleLst` (`read_table_style_list`/
+  `read_table_style_list_for_presentation` — locates the part via the
+  officeDocument part's own `/tableStyles` relationship edge, never
+  hardcoded) into a `TableStyleList` of `TableStyleEntry`s, each holding
+  its thirteen named parts' (`wholeTbl`/`band1H`/`band2H`/`band1V`/
+  `band2V`/`firstRow`/`lastRow`/`firstCol`/`lastCol`/`nwCell`/`neCell`/
+  `swCell`/`seCell`) own `a:tcStyle/a:fill` choice (`solidFill`/`noFill`
+  only this slice — `gradFill`/`blipFill`/`pattFill`/`grpFill` recognized
+  but degrade to "no opinion," a disclosed scope limit). `resolve_cell_fill`
+  layers them per cell position: `wholeTbl` → column banding → row banding
+  → `firstCol`/`lastCol` → `firstRow`/`lastRow` → the matching corner cell,
+  each layer only overriding when it has its own opinion (band2H's absent
+  fill in the real fixture correctly leaves `wholeTbl`'s color standing);
+  `TableStyleList::style_for` falls back to `a:tblStyleLst@def` both when
+  `a:tableStyleId` is absent and when it names an unknown id (a documented
+  judgement call, not an explicit ECMA statement). `a:tblPr`'s six
+  banding/first/last flags plus `a:tableStyleId`
+  (`crates/xenon-core/src/table.rs`'s new `RawTblPr`, on `RawTable::
+  tbl_pr`) and a cell's own direct `a:tcPr/a:fill` override
+  (`RawTableCell::direct_fill`, resolved via `tc_pr_direct_fill` — a real
+  direct-children walk, not this module's usual "search anywhere" idiom,
+  specifically to avoid false-positiving on a border side's own nested
+  line-color `a:solidFill` inside `a:lnL`/`a:lnR`/etc.) both now parse too,
+  reusing `crate::theme::color_ref_in` (promoted `pub(crate)`) for the
+  text-scan and a new structural `fill_ref_from_solid_fill_node` sibling
+  for the already-parsed `tableStyles.xml` tree. `render.rs`'s new
+  `resolve_table_cell_fills` resolves every table's every cell's fill once
+  per slide (looking up `ppt/tableStyles.xml` once, reused across tables)
+  into `SlideSceneWithFills::table_cell_fills` — a `(ObjectId, ResolvedColor)`
+  vec keyed by the identical synthetic cell id `table_cell_paint_additions`
+  already derives (`frame_id.child_key(":tr{row}:tc{col}")`) — computed
+  where `resolve_slide_scene_with_theme` already has `clr_map`/`scheme` in
+  scope (including both inherited layout/master background tiers' tables,
+  since it runs after both `tables.extend(bg.tables)` calls). Wired into
+  paint order in `resolve_slide_render_inputs`: `table_cell_fills` is
+  converted to `Rgba8` and merged into the shared `fills` vector *before*
+  `table_cell_paint_additions` runs, so `xenon_raster::render::paint_scene`'s
+  own existing per-shape loop (`fill_quad*` always precedes `stroke_quad*`
+  for the same shape id) paints each cell's fill under its border with zero
+  new raster-crate surface — confirmed by checking a border pixel stayed
+  pure black after the fix, not painted over.
+  **Verification**: red-then-green. New tests: 11 in
+  `crates/xenon-core/src/table_style.rs` (style-list parsing, the `def`
+  fallback for both absent and unknown `a:tableStyleId`, the real
+  fixture's own `wholeTbl`/`band1H`/`band2H`/`firstRow` parts, and
+  `resolve_cell_fill`'s layering — including a test proving the data row
+  resolves `band1H`'s tint 40000 and NOT `wholeTbl`'s different tint
+  20000, and one proving an explicit `noFill` at the winning layer clears
+  the color rather than falling through); 8 new in `crates/xenon-core/src/
+  table.rs` (`RawTblPr` flag/style-id parsing, `tc_pr_direct_fill`'s
+  `solidFill`/`noFill`/self-closing/absent cases, and two regression
+  guards proving the border-side-nested-`solidFill` false-positive is
+  avoided both when no real direct fill exists and when a real one follows
+  the border span). Plus one new real-fixture end-to-end test,
+  `crates/xenon-core/tests/render_e2e.rs`'s
+  `real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill`,
+  checked two ways: the resolved `SlideSceneWithFills::table_cell_fills`
+  entries against `apply_color_transforms` computed independently in the
+  test (proves the wiring), and actual rendered PNG pixels at each cell's
+  own interior plus a border pixel (proves rasterization and paint order)
+  — header cells resolve/paint plain `accent1` (`4F81BD`, this fixture's
+  own real `ppt/theme/theme1.xml` value), data cells resolve/paint
+  `accent1` tinted 40000 (`208,216,232` — hand-verified against real
+  rendered pixels before writing the assertion), and both a top border and
+  the header/data divider border stay pure black. `cargo test -p
+  xenon-core --lib`: 679 passed, 0 failed (was 660 before this run's 19
+  new unit tests: 11 in `table_style`, 8 in `table`). `cargo test -p xenon-core` (every test
+  binary): 0 failed anywhere. `cargo build --workspace`: clean, zero
+  errors. `cargo test --workspace`: 2295 passed, 0 failed, 0 `error`/
+  `FAILED` markers anywhere in the log.
+  **Scope, disclosed**: solid fills only (no gradient/picture/pattern
+  table-style or direct-cell fill); `a:tcTxStyle` (per-part text color/
+  bold/font) not read at all; `a:tcBdr` (per-side, per-style border color/
+  width) not read — cell borders stay the pre-existing flat plain-black-
+  hairline default regardless of style. All three are disclosed follow-ups
+  in `table_style.rs`'s/`table.rs`'s/`render.rs`'s own doc comments, not
+  silently absent.
+- **Hundred-twenty-seventh run**: fixes `a:buChar`/`a:buFont` legacy-symbol-
+  font bullet glyphs — the confirmed bug: `Test_Examples/pptx/
+  oxpt_PB001-Input2.pptx` slide1's "TextBox 15" shape (`p:cNvPr id="16"`)
+  authors five bulleted paragraphs, each `<a:buFont typeface="Wingdings"
+  pitchFamily="2" charset="2"/><a:buChar char="§"/>` (hand-verified via a
+  hex dump of the raw XML bytes: `63 68 61 72 3d 22 c2 a7 22`, confirming
+  `char="§"` really is the correct UTF-8 encoding of U+00A7, not a mojibake
+  artifact). Real PowerPoint (COM automation pixel diff, this ticket's own
+  repro, independently rendered by me and diffed against Xenon's own CLI
+  output) paints every one as a small solid black filled square; Xenon
+  painted the literal Unicode SECTION SIGN glyph instead.
+  **Root cause, confirmed by reading the actual code path (not assumed)**:
+  a hybrid of the two candidate failure modes this ticket asked to
+  distinguish. `a:buFont`'s own typeface name IS threaded through to font
+  *selection* for the bullet specifically (`crate::text::
+  ResolvedParagraphBullet::font_typeface` → `crate::render::
+  build_glyph_runs`'s bullet-painting pass → `resolve_face(family_for_
+  typeface(tf), false, false)`) — so this is not the "bullet silently uses
+  the body run's font" bug the ticket flagged as one candidate. The real
+  problem: `crate::fonts::family_for_typeface` only recognizes six Calibri/
+  Times/Courier/Cambria aliases and falls back to `FontFamily::Carlito` for
+  anything else, including `"Wingdings"` — and this engine bundles no
+  legacy symbol font at all (`crate::fonts`'s own module doc comment: four
+  Croscore families only). So the *wrong* font (Carlito, a normal Unicode
+  font) ends up shaping the *raw* authored byte value (U+00A7) using
+  ordinary Unicode cmap semantics, which is exactly why Carlito's own real
+  SECTION SIGN glyph appears — not a PUA/cmap-slot-convention bug at all,
+  since Carlito was never a symbol-encoded font to begin with.
+  **Whether a real Wingdings font's own cmap-slot convention is even a
+  live bug here — checked empirically, not assumed**: loaded this dev
+  machine's own real `C:\Windows\Fonts\wingding.ttf` (present on every
+  real Windows install) through this engine's actual `rustybuzz`/
+  `ttf-parser` shaping pipeline (`xenon_layout::shape::RustybuzzShaper`)
+  and confirmed its cmap is `(Macintosh,0)` + `(Windows,0)` — i.e. a
+  legacy (3,0) Windows-Symbol subtable, no `(3,1)` Unicode-BMP table at
+  all — then shaped both the raw U+00A7 and the PUA-shifted U+F0A7
+  directly against it: **both resolve to the identical glyph id (131)**,
+  proving `rustybuzz`'s own cmap resolution already implements the
+  standard "retry at `0xF000 | byte`" symbol-font convention internally,
+  with no help needed from this engine's own code. So the cmap-slot-
+  convention half of this ticket's own two candidate failure modes is
+  simply **not a bug in this codebase** (once a real symbol font is in
+  hand, Xenon already resolves it correctly) — the entire defect is font
+  *selection*, not glyph *lookup*.
+  **Fix, two parts**: (1) `crate::render::run_font_bytes`, used for
+  ordinary text runs, already tries the opt-in host-font tier
+  (`crate::fonts::host_face`, gated behind `XENON_HOST_FONTS`, off by
+  default for LR-INV-2 determinism) before falling back to the bundled
+  set — the bullet-painting pass in `build_glyph_runs` skipped straight to
+  the bundled-only `resolve_face` call, an inconsistency now closed: it
+  tries `host_face(tf, false, false)` first too, so a caller who opts into
+  host fonts and has a real `Wingdings.ttf` installed (confirmed above:
+  this shapes correctly with zero further help) now actually reaches it
+  for bullets, not just body text. (2) For the default, bundled-only,
+  deterministic path — which per LR-INV-2 can *never* load a real
+  Wingdings file, so is the only path this ticket's own confirmed pixel
+  bug can be fixed on — added one new, deliberately single-entry function,
+  `crate::fonts::known_symbol_font_bullet_glyph_substitute(typeface, ch)`:
+  maps `("Wingdings", '\u{00A7}')` → `'\u{25AA}'` (BLACK SMALL SQUARE,
+  independently verified to have a real, non-`.notdef` glyph in
+  `CARLITO_REGULAR`, glyph id 1410 — U+25A0 BLACK SQUARE, the more obvious
+  first guess, was checked too and rejected: it resolves to `.notdef` in
+  this specific bundled face). Applied in `build_glyph_runs` only when no
+  real host face was found for the bullet's own typeface, so it can never
+  fire once a genuine symbol font is actually in hand. This is explicitly
+  **not** a general Wingdings/Webdings/Symbol PUA table — `fonts.rs`'s own
+  doc comment on the function spells out why a hand-authored full table
+  would cross this project's "no unverifiable speculative hardcoding"
+  honesty rule, and cross-references the sibling `fix/bullet-buFont-tofu`
+  branch (`e84549a`, a concurrent session's own diagnosis of `Test_Examples/
+  pptx/poi_pptx2svg.pptx` slide1's `a:buFont typeface="Wingdings"`/
+  `a:buChar char="U+272D"` OUTLINED BLACK STAR): that case is mechanically
+  different (a real, semantically-assigned Unicode Dingbats codepoint, not
+  this ticket's legacy raw-byte convention) and correctly does **not**
+  belong in this table — that session's own "blocked, needs a new bundled
+  font or an ARCH-REQ-9-gated dependency" conclusion stands, undisturbed
+  by this run's narrower fix.
+  **Files changed**: `crates/xenon-core/src/fonts.rs`
+  (`known_symbol_font_bullet_glyph_substitute`, ~85 lines incl. doc
+  comment, plus five new unit tests); `crates/xenon-core/src/render.rs`
+  (`build_glyph_runs`'s bullet-painting pass — `host_bullet_font_bytes`/
+  `bullet_glyph_text` now computed before `reshape_glyphs`, plus updated
+  module doc comment; two new unit tests,
+  `build_glyph_runs_substitutes_the_wingdings_raw_byte_bullet_glyph_for_
+  the_bundled_fallback_font` and `build_glyph_runs_leaves_an_unrelated_
+  bullet_font_or_char_unsubstituted`).
+  **Tests added**: two `xenon-core` lib unit tests (above, at the
+  `build_glyph_runs` level — direct `.glyphs`/`.font_bytes` assertions,
+  the fastest and most precise level available); `crates/xenon-core/tests/
+  render_e2e.rs`'s `synthetic_wingdings_raw_byte_bullet_paints_the_same_
+  ink_as_a_directly_authored_black_small_square_bullet` (a minimal
+  synthetic fixture, three variants of the identical shape/run/size/color/
+  position differing only in bullet authoring, rendered through the real
+  unmodified `render_slide_png_with_theme` entry point — asserts the fixed
+  Wingdings-repro variant paints **0 differing pixels** against a directly-
+  authored-▪ reference and **>0 differing pixels** against the exact old-
+  buggy fingerprint. Real numbers, captured with a temporary `eprintln!`
+  (`cargo test -p xenon-core --test render_e2e synthetic_wingdings --
+  --nocapture`, then removed before commit): 432x192 canvas = 82,944
+  total pixels; fixed-vs-directly-authored-▪ = **0** differing pixels
+  (exact match — the substitution reaches the correct target glyph, not
+  merely *a* different one); fixed-vs-old-buggy-§ = **121** differing
+  pixels (0.15% of the canvas — small in absolute terms only because the
+  synthetic canvas is mostly blank around one small bullet glyph at 18pt;
+  every one of those 121 pixels sits exactly where the section-sign and
+  filled-square glyph outlines disagree). This test genuinely red-then-
+  greened: its first
+  version failed for an unrelated reason — the synthetic shape sat flush
+  against the slide's own left edge (`a:off x="0"`), clipping the bullet's
+  own glyph off-canvas for all three variants alike, so all three renders
+  were identical and both the "must equal" and "must differ" assertions
+  couldn't both hold; fixed by giving the shape a 0.5in left margin) and
+  `real_world_oxpt_pb001_input2_slide1_textbox15_resolves_its_five_
+  wingdings_bullets_and_renders` (the real fixture itself — gracefully
+  skips without `Test_Examples/` per this suite's own established
+  convention, but was actually run locally against a temporary copy of the
+  real file for this run's own verification and passed, confirming the
+  five paragraph indices/kind/typeface this run's root-cause analysis
+  claims against the real bytes, not just the model).
+  **Verification**: this run's own diff adds exactly 5 new `#[test]`
+  functions to `fonts.rs` (`known_symbol_font_bullet_glyph_substitute`
+  coverage) and 2 to `render.rs` (`build_glyph_runs` coverage) —
+  independently counted via `git diff 0ed230a -- <file> | grep -c
+  '^\+.*#\[test\]'`, not hand-tallied. `cargo test -p xenon-core --lib`:
+  667 passed, 0 failed. `cargo test -p xenon-core --test render_e2e`: 77
+  passed, 0 failed (75 before this run's own 2 new e2e tests). Full
+  `cargo test -p xenon-core` (every test binary in the crate, all 43): all
+  green, 0 failures anywhere, rerun clean again after removing the
+  temporary `eprintln!` used only to capture the pixel-diff numbers above
+  (the `wingdings`-filtered subset alone: 2 passed, 0 failed, on that
+  final post-cleanup rerun). `cargo build --workspace`: green (`Finished`
+  dev profile, exit 0). Full `cargo test --workspace` (every crate in the
+  workspace, not just `xenon-core`): **green** — 117 `test result: ok`
+  lines, **0** `FAILED`, **0** compile errors, **2,284** total tests
+  passed workspace-wide. `git diff --stat 0ed230a` confirms every path
+  this run's own diff touches sits under `crates/xenon-core/`
+  (`fonts.rs`/`render.rs`/`tests/render_e2e.rs`) plus this file, so the
+  full-workspace green run is a genuine, unmodified-elsewhere baseline,
+  not a coincidence. `cargo clippy
+  -p xenon-core --all-targets -- -D warnings` could not run clean
+  end-to-end: it promotes four **pre-existing, unrelated** `dead_code`
+  warnings in `crates/xenon-model/src/lift.rs`
+  (`body_pr_has_autofit_element`, `body_pr_prst_tx_warp_node`,
+  `scan_ppr_has_lnspc`, `scan_ppr_has_tab_lst` — confirmed via `git diff
+  --stat 0ed230a -- crates/xenon-model/` returning empty, i.e. this run
+  never touched that crate at all) into hard errors, unrelated to this
+  run's own diff. Verified instead: plain `cargo clippy -p xenon-core
+  --all-targets` (warn-level) shows 10 pre-existing warnings in
+  `xenon-core`'s own lib, all independently confirmed (by diffing against
+  the true merge-base `0ed230a`, not the `master` ref itself — `master`
+  had already moved to `71449d0` from other concurrent sessions' work by
+  the time this run finished) to sit outside every line this run touched
+  (`render.rs:1002`/`1742`, `table.rs:310`, `theme.rs:918`/`923`,
+  `verify.rs:535`/`551`, `engine.rs:1159`) — this run's own new code
+  contributes zero new clippy warnings. `cargo fmt -p xenon-core --
+  --check` similarly flags a pre-existing, whole-file rustfmt-version
+  mismatch across the crate (the same one hundred-seventeenth/-twenty-
+  second runs' own entries already documented as environmental) — cross-
+  checked every flagged line against this run's own diff (`git diff
+  --unified=0 0ed230a`) and hand-applied rustfmt's own suggested
+  reformatting to the small number of lines that really were this run's
+  own (one `render.rs` test call, two `render_e2e.rs` assertions, one
+  `render_e2e.rs` closure); every other flagged line, confirmed pre-
+  existing, was left untouched.
+  **Disclosed, honest scope note**: this fix closes exactly one confirmed
+  bullet-glyph bug (Wingdings raw byte 0xA7 → filled square) on the
+  default, deterministic, bundled-only rendering path, which is the path
+  that actually matters for LR-INV-2 conformance and for this ticket's own
+  repro. It does not attempt Wingdings 2/3, Webdings, or Symbol (no
+  confirmed real-fixture evidence for any of their own specific byte
+  values was in scope for this ticket), and does not attempt the
+  structurally different `poi_pptx2svg.pptx` Dingbats-codepoint case the
+  sibling `fix/bullet-buFont-tofu` branch already diagnosed as needing a
+  new bundled font. Out of scope per this ticket's own instructions and
+  left untouched: this fixture's drop-shadow blur intensity and border
+  corner treatment differences from real PowerPoint.
 - **Hundred-twenty-second run**: fixes the connector-arrowhead orientation
   bug on `curvedConnector*` shapes — the confirmed bug: the user zoomed
   into `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's two

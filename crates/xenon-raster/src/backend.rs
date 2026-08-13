@@ -773,6 +773,53 @@ pub struct LinearGradient {
     pub angle_60000ths: i64,
 }
 
+/// `a:path@path` -- backend-agnostic mirror of
+/// `xenon_core::theme::GradientPathKind` (same posture as every other
+/// type in this module vs. its `xenon-core` counterpart). Only
+/// [`Self::Circle`] ever reaches [`radial_gradient_shader`] with a real
+/// shader; a [`PathGradient`] carrying `Rect`/`Shape` paints nothing
+/// (`xenon-core` itself never constructs one today -- see that crate's
+/// own `shape_path_grad_fill` doc comment -- but the variants stay named
+/// here too, not collapsed to a bool, for the same future-extensibility
+/// reason).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientPathKind {
+    /// `a:path path="circle"`.
+    Circle,
+    /// `a:path path="rect"`.
+    Rect,
+    /// `a:path path="shape"`.
+    Shape,
+}
+
+/// `a:path/a:fillToRect`, backend-agnostic mirror of
+/// `xenon_core::theme::FillToRect`: edge insets (`ST_Percentage`,
+/// Pct1000) from the shape's own bounding box on each side, every field
+/// defaulting to `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FillToRect {
+    pub l: i64,
+    pub t: i64,
+    pub r: i64,
+    pub b: i64,
+}
+
+/// A shape's resolved `a:gradFill`/`a:path` gradient fill --
+/// [`LinearGradient`]'s `a:path` sibling (App K's `EG_ShadeProperties`
+/// choice's other branch). Backend-agnostic, same posture as
+/// [`LinearGradient`]: this crate's one implementation builds the actual
+/// device-space center/radii and shader internally from a shape's own
+/// [`QuadPath`] at paint time ([`radial_gradient_shader`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathGradient {
+    /// Two or more stops, sorted ascending by `pos`.
+    pub stops: Vec<GradientStop>,
+    /// `a:path@path`.
+    pub path_kind: GradientPathKind,
+    /// `a:path/a:fillToRect`, or every edge `0` when absent.
+    pub fill_to_rect: FillToRect,
+}
+
 /// RN-REQ-18's backend trait (see module docs for the adaptation note).
 pub trait RasterBackend {
     /// Allocate the target at `width_px x height_px` and paint the
@@ -868,6 +915,28 @@ pub trait RasterBackend {
     /// AABB (not the ellipse's own bounds specifically), same scope note
     /// as [`Self::fill_quad_gradient`].
     fn fill_quad_ellipse_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient);
+    /// Fill a quadrilateral with a **path** gradient — `a:gradFill`/
+    /// `a:path`, [`Self::fill_quad_gradient`]'s `a:path` sibling. v1:
+    /// only [`GradientPathKind::Circle`] paints anything (a `PathGradient`
+    /// with `Rect`/`Shape` is a no-op, same "recognized but not yet given
+    /// real geometry" posture [`Self::fill_quad_gradient`]'s own doc
+    /// comment already established for gradients generally). The circle
+    /// is centered on `a:fillToRect`'s own center (mapped against `quad`'s
+    /// device-space **axis-aligned bounding box** — the same narrower-
+    /// than-`fill_quad`'s-own-rotation-aware-precedent scope
+    /// [`Self::fill_quad_gradient`] already uses, not `quad`'s true
+    /// rotated parallelogram) and stretched into an ellipse reaching the
+    /// AABB's own farthest edge in each axis — a documented approximation
+    /// of ECMA's own (concentric, shape-following) `path="circle"`
+    /// geometry, not a pixel-exact reproduction of real PowerPoint's own
+    /// rendering; see `xenon-raster`'s own `radial_gradient_shader` doc
+    /// comment for the exact construction. A `gradient` with fewer than
+    /// two stops paints nothing, same posture as [`Self::fill_quad_gradient`].
+    fn fill_quad_path_gradient(&mut self, quad: &QuadPath, gradient: &PathGradient);
+    /// [`Self::fill_quad_path_gradient`]'s ellipse-inscribed-in-`quad`
+    /// sibling, same relationship as [`Self::fill_quad_ellipse_gradient`]
+    /// to [`Self::fill_quad_gradient`].
+    fn fill_quad_ellipse_path_gradient(&mut self, quad: &QuadPath, gradient: &PathGradient);
     /// Fill the straight-edge polygon described by `local_points` (the
     /// shared centered `[-1,1]^2` local frame [`Self::fill_quad_ellipse`]'s
     /// own doc comment establishes), affine-mapped onto `quad`'s true
@@ -2021,6 +2090,101 @@ fn linear_gradient_shader(quad: &QuadPath, gradient: &LinearGradient) -> Option<
     tiny_skia::LinearGradient::new(start, end, sk_stops, SpreadMode::Pad, Transform::identity())
 }
 
+/// [`linear_gradient_shader`]'s `a:path path="circle"` sibling. `None`
+/// when `gradient` has fewer than two stops, or its `path_kind` isn't
+/// [`GradientPathKind::Circle`] (`Rect`/`Shape`: no real geometry yet,
+/// see [`PathGradient`]'s own doc comment).
+///
+/// **Geometry, v1 approximation, disclosed**: `a:fillToRect`'s own
+/// `l`/`t`/`r`/`b` edge insets (percent of `quad`'s own device-space
+/// **axis-aligned bounding box** -- the same AABB-not-true-rotated-quad
+/// scope [`linear_gradient_shader`] already uses for `a:lin`, not a new
+/// narrowing this function introduces) locate a center point: the
+/// midpoint of the inset sub-rectangle's own left/right and top/bottom
+/// edges. The gradient's first stop (`pos=0`) sits at that center; the
+/// radius in each axis is the farthest distance from the center to the
+/// AABB's own edge on that axis, so the ellipse fully covers the shape
+/// by the last stop (`pos=100_000`) — `SpreadMode::Pad` repeats that
+/// last stop's own color past it, matching real PowerPoint's own
+/// "solid past the outermost ring" look for an off-center focus. This
+/// is a genuine, disclosed **approximation** of ECMA's own true
+/// concentric-rings `path="circle"` geometry (which grows self-similar
+/// rings matching the *shape's* own outline, not a plain ellipse) — not
+/// a pixel-exact reproduction, the same "narrower, honestly labeled v1
+/// slice" posture `xenon-core::theme::shape_path_grad_fill`'s own doc
+/// comment states for why `rect`/`shape` stay unresolved rather than
+/// guessed at further.
+///
+/// Implementation technique: a unit circle (center `(0, 0)`, radius `1`)
+/// defined in the shader's own local space, stretched into the target
+/// (generally non-circular) ellipse via `tiny_skia::RadialGradient::new`'s
+/// own `transform` parameter — the identical "define a unit shape, place
+/// it with an explicit affine transform" technique `quad_ellipse_transform`
+/// already uses elsewhere in this crate for true-rotated-ellipse geometry,
+/// applied here to the gradient *shader* itself (a plain scale + translate
+/// only, since this v1 slice's own AABB-anchored, non-rotation-aware scope
+/// never needs a shear/rotation term).
+fn radial_gradient_shader(quad: &QuadPath, gradient: &PathGradient) -> Option<Shader<'static>> {
+    if gradient.stops.len() < 2 {
+        return None;
+    }
+    if gradient.path_kind != GradientPathKind::Circle {
+        return None;
+    }
+    let sk_stops: Vec<tiny_skia::GradientStop> = gradient
+        .stops
+        .iter()
+        .map(|s| {
+            let t = (s.pos.min(100_000) as f32 / 100_000.0).clamp(0.0, 1.0);
+            tiny_skia::GradientStop::new(
+                t,
+                Color::from_rgba8(s.color.r, s.color.g, s.color.b, s.color.a),
+            )
+        })
+        .collect();
+
+    let (min_x, min_y, max_x, max_y) = quad.corners.iter().fold(
+        (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+        |(min_x, min_y, max_x, max_y), &(x, y)| {
+            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+        },
+    );
+    let w = (max_x - min_x).max(1.0);
+    let h = (max_y - min_y).max(1.0);
+
+    // Generous clamp, not a strict `0..=100_000` validation: a handful of
+    // real-world files author slightly-out-of-range or negative insets,
+    // and clamping keeps the center inside a sane multiple of the box
+    // rather than producing an off-screen or degenerate shader for those.
+    let frac = |v: i64| (v as f32 / 100_000.0).clamp(-4.0, 4.0);
+    let left = frac(gradient.fill_to_rect.l);
+    let top = frac(gradient.fill_to_rect.t);
+    let right = 1.0 - frac(gradient.fill_to_rect.r);
+    let bottom = 1.0 - frac(gradient.fill_to_rect.b);
+    let center_x = min_x + ((left + right) / 2.0) * w;
+    let center_y = min_y + ((top + bottom) / 2.0) * h;
+
+    let radius_x = (center_x - min_x)
+        .abs()
+        .max((max_x - center_x).abs())
+        .max(0.5);
+    let radius_y = (center_y - min_y)
+        .abs()
+        .max((max_y - center_y).abs())
+        .max(0.5);
+
+    let transform = Transform::from_row(radius_x, 0.0, 0.0, radius_y, center_x, center_y);
+    tiny_skia::RadialGradient::new(
+        Point::from_xy(0.0, 0.0),
+        0.0,
+        Point::from_xy(0.0, 0.0),
+        1.0,
+        sk_stops,
+        SpreadMode::Pad,
+        transform,
+    )
+}
+
 impl RasterBackend for TinySkiaBackend {
     fn begin(
         &mut self,
@@ -2181,6 +2345,52 @@ impl RasterBackend for TinySkiaBackend {
             return;
         };
         let Some(shader) = linear_gradient_shader(quad, gradient) else {
+            return;
+        };
+        let mut paint = Paint {
+            shader,
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        if let Some(sk_path) = quad_ellipse_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_path_gradient(&mut self, quad: &QuadPath, gradient: &PathGradient) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(shader) = radial_gradient_shader(quad, gradient) else {
+            return;
+        };
+        let mut paint = Paint {
+            shader,
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        if let Some(sk_path) = quad_path(quad) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_ellipse_path_gradient(&mut self, quad: &QuadPath, gradient: &PathGradient) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(shader) = radial_gradient_shader(quad, gradient) else {
             return;
         };
         let mut paint = Paint {
