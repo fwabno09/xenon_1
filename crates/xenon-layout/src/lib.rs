@@ -46,8 +46,16 @@
 //! [`fill::justify_deltas`] step 6's justification (LR-REQ-8), both over
 //! [`fill::measure_segmentation`]'s own flattening of a
 //! [`segment::TextSegmentation`] into measured tokens — vertical stacking
-//! (`lnSpc`, needs real font metrics), BiDi reorder-per-line, and step 7
-//! (tabs) remain open. [`autofit::recompute_font_scale`] lands LR-A5's
+//! (`lnSpc`, needs real font metrics) and BiDi reorder-per-line remain
+//! open (see `fill`'s own doc comment for the latter's later, separate
+//! landing). Step 7 (tabs, LR-A10) now has its own position-resolution
+//! primitive — [`tabs::next_tab_stop`]/[`tabs::place_line_with_tabs`],
+//! explicit `a:tabLst` stops first, `@defTabSz`/914400 EMU default
+//! fallback otherwise — proven directly against real tab-bearing `&str`
+//! text; per-stop `@algn` (center/right/decimal) is not yet consumed (see
+//! [`tabs`]'s own doc comment), and it is not yet wired into
+//! [`fill::measure_segmentation`]/[`fill::greedy_fill_lines`] upstream of
+//! it. [`autofit::recompute_font_scale`] lands LR-A5's
 //! *recomputation* clause — the integer bisection of `fontScale` over
 //! `[25000, 100000]`, its two termination bounds and its round-down to a
 //! multiple of 250 — as a pure function over a caller-supplied fit probe.
@@ -76,3 +84,4 @@ pub mod runs;
 pub mod scene;
 pub mod segment;
 pub mod shape;
+pub mod tabs;
