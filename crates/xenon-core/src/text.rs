@@ -17,29 +17,37 @@
 //! the first run's own (plain) style; every run's own authoring now
 //! resolves and paints independently.
 //!
-//! Still no bullets, no justification, and (with one narrow exception)
-//! still no paragraph/list-style/placeholder `a:pPr/a:defRPr`/`p:lstStyle`
-//! chain resolution — direct run properties only, the same narrow-first-
-//! slice posture every other resolver in this crate takes. **The one
-//! exception**: a placeholder run's own **text color**, when neither the
+//! Still no justification and no full `a:pPr/a:defRPr` paragraph-property
+//! chain — direct run properties first, the same narrow-first-slice
+//! posture every other resolver in this crate takes — but the
+//! **placeholder `a:lstStyle`/master `p:txStyles` chain now resolves five
+//! real property categories**, each closing a pixel-verified fixture bug:
+//! a placeholder run's own **text color**, when neither the
 //! run itself nor its owning shape's `p:style/a:fontRef` resolves one
-//! ([`resolve_run_color_full`]'s own two tiers), now falls through one
-//! further tier — the matching **layout**, then **master**, placeholder
+//! ([`resolve_run_color_full`]'s own two tiers), falls through to
+//! the matching **layout**, then **master**, placeholder
 //! shape's own `p:txBody/a:lstStyle/a:lvlNpPr` entry at the run's own
 //! paragraph level ([`placeholder_lst_style_color`],
 //! [`crate::theme::resolve_lst_style_level_color`]) — closing a real,
 //! pixel-verified `Test_Examples/pptx/poi_themes.pptx` slide1 bug (the
 //! "Subtitle 2" `subTitle` placeholder's own muted-gray color, authored
 //! only on its slideLayout's own matching placeholder, previously
-//! resolving to opaque black). Font **size** does not yet have this
-//! layout tier (only the master `p:txStyles` tier, [`resolve_shape_text_
-//! runs`]'s own doc comment); paragraph **alignment**
-//! ([`resolve_slide_paragraph_aligns`]) and the text-frame's own
-//! **vertical anchor** (`a:bodyPr@anchor`, not read anywhere in this
-//! crate at all) still have no placeholder-chain resolution whatsoever —
-//! see `docs/PROGRESS.md`'s own entry for this run for why those two were
-//! investigated and deliberately left for a follow-up, not folded into
-//! this same change. Line breaking/wrapping *within* a
+//! resolving to opaque black) — then one tier further to the master's own
+//! `p:txStyles`. Font **size** ([`resolve_shape_text_runs`]), paragraph
+//! **alignment** ([`resolve_slide_paragraph_aligns_with_chain`]), and
+//! paragraph **bullets**
+//! ([`resolve_slide_paragraph_bullets_with_chain`]) ride the identical
+//! layout-then-master placeholder walk with the master `p:txStyles` tier
+//! below it, and the text-frame's own **vertical anchor**
+//! (`a:bodyPr@anchor`) resolves through the same placeholder chain into
+//! [`TextInsets::anchor`] ([`resolve_slide_text_insets_with_chain`]) and
+//! is consumed by `crate::render::build_glyph_runs`'s vertical-anchor
+//! pass — all four verified together against `Test_Examples/pptx/
+//! poi_bug58144-headers-footers-2007.pptx` slide1's real PowerPoint
+//! export (its layout-centered subtitle, master-centered+ctr-anchored
+//! title, and master-styled 12pt centered footer were the three dominant
+//! contributors to that fixture's measured ~15.6k-px diff).
+//! Line breaking/wrapping *within* a
 //! paragraph now happens, but not here: this module still resolves each
 //! run's own full, unwrapped text/glyphs exactly as before (it has no
 //! access to a shape's own resolved layout width — that lives in
@@ -111,8 +119,8 @@ use xenon_layout::math::round_emu;
 use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
-    AlignKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue, Paragraph,
-    PctOrPts, PhRef, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
+    AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue,
+    Paragraph, PctOrPts, PhRef, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
@@ -121,8 +129,9 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
-    color_transform_ops_from_children, parse_hex_rgb, preset_color_rgb, resolve_lst_style_level_color,
-    resolve_scheme_color_name, resolve_shape_font_ref_color, ClrMap, ColorScheme, FontScheme,
+    color_transform_ops_from_children, parse_hex_rgb, preset_color_rgb,
+    resolve_lst_style_level_color, resolve_master_tx_style_color, resolve_scheme_color_name,
+    resolve_shape_font_ref_color, ClrMap, ColorScheme, FontScheme,
 };
 
 /// ECMA's own `a:rPr@sz` terminal default (`spec01.tex`'s `a:rPr` table:
@@ -600,6 +609,26 @@ pub struct TextInsets {
     /// insets ([`resolve_slide_text_insets`]) is also the one place with
     /// the `Shape` in hand to know its placeholder kind.
     pub line_spacing_pct1000: i64,
+    /// The shape's own resolved `a:bodyPr@anchor` (vertical text
+    /// anchoring, SPEC-01 §16's `a:bodyPr` table) — the one field here
+    /// that resolves through the **placeholder chain** rather than direct
+    /// authoring only ([`resolve_slide_text_insets_with_chain`]): the
+    /// shape's own `@anchor` when authored, else the matching layout
+    /// placeholder's, else the matching master placeholder's, else ECMA's
+    /// own `t` terminal default. Rides in this struct (rather than a
+    /// parallel per-shape slice) because `a:bodyPr` is where `@anchor` is
+    /// authored — the same element the four insets come from — and because
+    /// [`crate::render::build_glyph_runs`] already receives this struct
+    /// per shape at the exact point vertical placement is computed. Real,
+    /// pixel-verified gap this closes: `Test_Examples/pptx/
+    /// poi_bug58144-headers-footers-2007.pptx` slide1's own `ctrTitle`
+    /// placeholder — its slideMaster title placeholder authors
+    /// `anchor="ctr"`, and the real PowerPoint export paints the title's
+    /// ink a measured 44px lower than the top-anchored render (960x720
+    /// export, ink rows 280-321 vs 236-277). [`Self::ZERO`]/[`Self::
+    /// default`] both carry `Top`, byte-identical to every render before
+    /// this field existed.
+    pub anchor: AnchorKind,
 }
 
 impl Default for TextInsets {
@@ -610,6 +639,7 @@ impl Default for TextInsets {
             r: DEFAULT_INSET_R_EMU,
             b: DEFAULT_INSET_B_EMU,
             line_spacing_pct1000: 100_000,
+            anchor: AnchorKind::Top,
         }
     }
 }
@@ -622,13 +652,16 @@ impl TextInsets {
     /// in the resolved-insets slice at all" contribution, so a caller that
     /// passes no insets gets no shift rather than a fabricated margin.
     /// `line_spacing_pct1000` stays 100% — zero would collapse text onto
-    /// the box top, not reproduce the historical model.
+    /// the box top, not reproduce the historical model. `anchor` stays
+    /// `Top` for the same reason — the no-contribution value, not a
+    /// fabricated re-anchoring.
     pub const ZERO: Self = Self {
         l: 0,
         t: 0,
         r: 0,
         b: 0,
         line_spacing_pct1000: 100_000,
+        anchor: AnchorKind::Top,
     };
 }
 
@@ -705,6 +738,45 @@ fn win_ascent_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
     ))
 }
 
+/// `(OS/2.usWinAscent, OS/2.usWinDescent) / unitsPerEm` as Pct1000
+/// (100_000 = 1.0em) — the pair [`crate::render::build_glyph_runs`]'s
+/// vertical-anchor pass needs to measure a shape's own laid-out text
+/// block (first line's ascent above its baseline + last line's descent
+/// below its own) against the shape's own inner box before centering/
+/// bottom-anchoring it ([`TextInsets::anchor`]). winAscent is the same
+/// Windows-rasterizer metric [`shape_line_top_offset_emu`] already
+/// measured real PowerPoint against for first-baseline placement;
+/// winDescent is its OS/2 sibling, and the block-height model built from
+/// their (unscaled) sum was verified the same way — on `Test_Examples/
+/// pptx/poi_bug58144-headers-footers-2007.pptx` slide1's real PowerPoint
+/// 960x720 export, it predicts the ctr-anchored title's ink placement
+/// within 1px (predicted +44.9px shift vs measured +44) and the
+/// ctr-anchored 12pt footer's within 1px (predicted ink rows ~681-692 vs
+/// measured 681-691). `None` for bytes that fail to parse or carry no
+/// `OS/2`/`head` table — the caller then applies no anchor shift at all
+/// (REL-REQ-5: degrade to the historical top-anchored render, never a
+/// half-computed shift).
+///
+/// Public for the same one reason [`shape_line_top_offset_emu`] is:
+/// `render_e2e.rs`'s own manual-reconstruction cross-checks call the
+/// identical computation rather than re-deriving it.
+#[must_use]
+pub fn win_ascent_descent_ratios_pct1000(font_bytes: &[u8]) -> Option<(i64, i64)> {
+    use skrifa::raw::TableProvider;
+    let font = skrifa::FontRef::new(font_bytes).ok()?;
+    let upem = i64::from(font.head().ok()?.units_per_em());
+    if upem <= 0 {
+        return None;
+    }
+    let os2 = font.os2().ok()?;
+    let win_ascent = i64::from(os2.us_win_ascent());
+    let win_descent = i64::from(os2.us_win_descent());
+    Some((
+        round_emu(i128::from(win_ascent) * 100_000, i128::from(upem)),
+        round_emu(i128::from(win_descent) * 100_000, i128::from(upem)),
+    ))
+}
+
 /// `(shape id, resolved [`TextInsets`])` for every text-bearing shape on
 /// `tree` — same traversal, group descent, and `Picture`/`GraphicFrame`
 /// skipping as [`resolve_slide_run_styles`]. A shape with a `p:txBody` but
@@ -714,15 +786,51 @@ fn win_ascent_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
 ///
 /// Direct `a:bodyPr` attributes only — not resolved through the
 /// placeholder/layout/master chain, the same narrow-first-slice posture
-/// every other resolver in this module documents about itself.
+/// every other resolver in this module documents about itself. (The
+/// four inset sides and the vertical anchor alike: this wrapper is
+/// [`resolve_slide_text_insets_with_chain`] with both chain trees `None`,
+/// kept for the callers — tests, the inherited-background tier — that
+/// have no chain in hand.)
 #[must_use]
 pub fn resolve_slide_text_insets(tree: &ShapeTree) -> Vec<(ObjectId, TextInsets)> {
+    resolve_slide_text_insets_with_chain(tree, None, None)
+}
+
+/// [`resolve_slide_text_insets`], extended with the **placeholder
+/// vertical-anchor chain** ([`TextInsets::anchor`]'s own doc comment has
+/// the real `poi_bug58144-headers-footers-2007.pptx` slide1 fixture bug
+/// this closes): a shape whose own `a:bodyPr` authors no `@anchor` of its
+/// own, and which has a `p:ph` link, resolves it through the matching
+/// **layout**, then **master**, placeholder shape's own `a:bodyPr@anchor`
+/// — the identical attribute-level "skip a level with nothing to say"
+/// walk ([`xenon_layout::placeholder::resolve_placeholder_property`])
+/// the text-color tier ([`placeholder_lst_style_color`]) already rides: a
+/// matched placeholder whose `a:bodyPr` exists but carries no `@anchor`
+/// (the fixture's own layout `ctrTitle`, authored as a bare
+/// `<a:bodyPr/>`) is "absent at this level", falling through to the
+/// master's own `anchor="ctr"`, never stopping the walk early. The four
+/// inset sides deliberately stay direct-only (unchanged) — no fixture
+/// evidences a chain-inherited inset yet, and fabricating that tier
+/// untested would be scope creep, not fidelity. Either tree `None` skips
+/// that level's lookup, so `(tree, None, None)` degrades to exactly the
+/// direct-only behavior.
+#[must_use]
+pub fn resolve_slide_text_insets_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+) -> Vec<(ObjectId, TextInsets)> {
     let mut out = Vec::new();
-    collect_text_insets(&tree.shapes, &mut out);
+    collect_text_insets(&tree.shapes, layout_tree, master_shape_tree, &mut out);
     out
 }
 
-fn collect_text_insets(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, TextInsets)>) {
+fn collect_text_insets(
+    nodes: &[ShapeNode],
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    out: &mut Vec<(ObjectId, TextInsets)>,
+) {
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
@@ -741,11 +849,34 @@ fn collect_text_insets(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, TextInsets)
                     r: bp.inset_r.unwrap_or(d.r),
                     b: bp.inset_b.unwrap_or(d.b),
                     line_spacing_pct1000: 100_000,
+                    anchor: AnchorKind::Top,
                 });
                 insets.line_spacing_pct1000 = line_spacing_pct1000;
+                // Own direct `@anchor` first (direct always wins), then
+                // the placeholder chain, then ECMA's own `t` terminal
+                // default -- see `resolve_slide_text_insets_with_chain`'s
+                // doc comment.
+                insets.anchor = body
+                    .body_pr
+                    .as_ref()
+                    .and_then(|bp| bp.anchor)
+                    .or_else(|| {
+                        s.ph.as_ref().and_then(|ph| {
+                            xenon_layout::placeholder::resolve_placeholder_property(
+                                ph,
+                                layout_tree,
+                                master_shape_tree,
+                                |candidate| candidate.body.as_ref()?.body_pr.as_ref()?.anchor,
+                            )
+                            .map(|(anchor, _level)| anchor)
+                        })
+                    })
+                    .unwrap_or(AnchorKind::Top);
                 out.push((s.id, insets));
             }
-            ShapeNode::Group(g) => collect_text_insets(&g.children, out),
+            ShapeNode::Group(g) => {
+                collect_text_insets(&g.children, layout_tree, master_shape_tree, out);
+            }
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
@@ -830,6 +961,142 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
                 .as_ref()
                 .and_then(|p| p.align)
                 .unwrap_or(AlignKind::Left);
+            Some(ResolvedParagraphAlign {
+                shape_id: shape.id,
+                paragraph_index,
+                align,
+            })
+        })
+        .collect()
+}
+
+/// [`resolve_slide_paragraph_aligns`], extended with the full paragraph-
+/// alignment inheritance chain, closest-wins: the paragraph's own direct
+/// `a:pPr@algn`, else the owning shape's own `p:txBody/a:lstStyle`
+/// level entry's `@algn` ([`lst_style_lvl_algn`]), else — for a
+/// placeholder shape — the matching **layout**, then **master**,
+/// placeholder shape's own `a:lstStyle` level entry's `@algn` (the
+/// identical [`xenon_layout::placeholder::resolve_placeholder_property`]
+/// walk the text-color tier already rides, with the same attribute-level
+/// fallthrough: a matched level entry with no `@algn` of its own is
+/// absent at that level, not a chain-stopper), else the master
+/// `p:txStyles` tier ([`master_tx_style_algn`] — the tier this function
+/// originally shipped with, for `Test_Examples/pptx/
+/// poi_2411-Performance_Up.pptx` slide13's own centered title), else
+/// [`AlignKind::Left`].
+///
+/// **The real fixture bug the placeholder tiers close**
+/// (`Test_Examples/pptx/poi_bug58144-headers-footers-2007.pptx` slide1,
+/// pixel-verified against its real PowerPoint 960x720 export): its
+/// `subTitle` placeholder's centered alignment is authored ONLY on the
+/// slideLayout's own matching placeholder (`<a:lvl1pPr marL="0"
+/// indent="0" algn="ctr">`) — no `p:txStyles` tier can ever see it, and
+/// the master's `bodyStyle` has no `algn` at all, so the previous
+/// master-tier-only chain painted it hard left (measured ink start x=66
+/// vs real PowerPoint's centered x=132). Its `ftr` placeholder pins the
+/// fallthrough half: the layout's own matching `ftr` authors a real but
+/// alignment-silent `<a:lvl1pPr><a:defRPr/></a:lvl1pPr>`, which must fall
+/// through to the MASTER `ftr` placeholder's own `algn="ctr"` (measured
+/// centered ink start x=443) rather than stopping the walk — while the
+/// `p:txStyles` `otherStyle` tier below would have said `algn="l"`,
+/// proving the placeholder tier must sit ABOVE `p:txStyles`, not below.
+///
+/// Every `None` argument skips exactly that tier's lookup, so
+/// `(tree, None, None, None)` degrades to
+/// [`resolve_slide_paragraph_aligns`] plus the own-`a:lstStyle` tier
+/// (which needs no chain input at all — it reads the shape's own body).
+#[must_use]
+pub fn resolve_slide_paragraph_aligns_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphAlign> {
+    let mut out = Vec::new();
+    collect_paragraph_aligns_with_chain(
+        &tree.shapes,
+        layout_tree,
+        master_shape_tree,
+        master_tree,
+        &mut out,
+    );
+    out
+}
+
+fn collect_paragraph_aligns_with_chain(
+    nodes: &[ShapeNode],
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    out: &mut Vec<ResolvedParagraphAlign>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                out.extend(resolve_shape_paragraph_aligns_with_chain(
+                    s,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tree,
+                ));
+            }
+            ShapeNode::Group(g) => {
+                collect_paragraph_aligns_with_chain(
+                    &g.children,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tree,
+                    out,
+                );
+            }
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+fn resolve_shape_paragraph_aligns_with_chain(
+    shape: &Shape,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphAlign> {
+    let Some(body) = shape.body.as_ref() else {
+        return Vec::new();
+    };
+    body.paragraphs
+        .iter()
+        .enumerate()
+        .filter_map(|(pi, para)| {
+            let paragraph_index = u32::try_from(pi).ok()?;
+            // Same "level can legitimately differ paragraph-to-paragraph
+            // within one shape" reasoning `resolve_shape_text_runs`'s own
+            // `placeholder_sz_centipt` doc comment gives for computing
+            // this per-paragraph rather than once per shape.
+            let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
+            let align =
+                para.props
+                    .as_ref()
+                    .and_then(|p| p.align)
+                    .or_else(|| lst_style_lvl_algn(&body.unknown, level))
+                    .or_else(|| {
+                        shape.ph.as_ref().and_then(|ph| {
+                            xenon_layout::placeholder::resolve_placeholder_property(
+                                ph,
+                                layout_tree,
+                                master_shape_tree,
+                                |candidate| {
+                                    lst_style_lvl_algn(&candidate.body.as_ref()?.unknown, level)
+                                },
+                            )
+                            .map(|(algn, _level)| algn)
+                        })
+                    })
+                    .or_else(|| {
+                        shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                            master_tx_style_algn(mt, ph.ph_type.as_deref(), level)
+                        })
+                    })
+                    .unwrap_or(AlignKind::Left);
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
                 paragraph_index,
@@ -1074,6 +1341,165 @@ fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> 
     Some(rest[..attr_end].to_string())
 }
 
+/// Byte offset just past `<` for a tag whose local name is `tag` — same
+/// helper as `crate::theme::find_tag_start`, duplicated across the same
+/// crate-internal module boundary [`extract_own_attr`]/
+/// [`bag_element_local_name`] already accept for their own theme.rs
+/// siblings (that module keeps these private, and promoting them for two
+/// small scanners is a bigger churn than the duplication).
+fn find_tag_start(text: &str, tag: &str) -> Option<usize> {
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find('<') {
+        let start = search_from + rel + 1;
+        let after = &text[start..];
+        let name_end = after.find([' ', '\t', '\n', '\r', '/', '>'])?;
+        let name = &after[..name_end];
+        let local = name.rsplit(':').next().unwrap_or(name);
+        if local == tag {
+            return Some(start);
+        }
+        search_from = start;
+    }
+    None
+}
+
+/// The byte offset just past the matching close of the tag opened at
+/// `tag_start` — `crate::theme::find_tag_close`'s duplicate (see
+/// [`find_tag_start`]). Same "assumes `tag` does not nest inside itself"
+/// contract, true for every `a:lvlNpPr` level entry this module scans
+/// (a level entry never contains another of the same level).
+fn find_tag_close(text: &str, tag_start: usize, tag: &str) -> Option<usize> {
+    let attrs_end = text[tag_start..].find(['>', '/'])? + tag_start;
+    if text.as_bytes().get(attrs_end) == Some(&b'/') {
+        let gt = text[attrs_end..].find('>')? + attrs_end;
+        return Some(gt + 1);
+    }
+    let mut search_from = attrs_end;
+    loop {
+        let close_rel = text[search_from..].find("</")?;
+        let close_start = search_from + close_rel + 2;
+        let after = &text[close_start..];
+        let name_end = after.find('>')?;
+        let name = &after[..name_end];
+        let local = name.rsplit(':').next().unwrap_or(name);
+        if local == tag {
+            return Some(close_start + name_end + 1);
+        }
+        search_from = close_start + name_end + 1;
+    }
+}
+
+/// The span of a bag-preserved `a:lstStyle`'s own `a:lvlNpPr` entry at
+/// `level`, as `(full_text, tag_start, tag_end)` — the shared navigation
+/// prefix for this module's placeholder-`a:lstStyle` paragraph-property
+/// readers ([`lst_style_lvl_algn`], [`lst_style_lvl_def_rpr_sz`],
+/// [`lst_style_lvl_bullet_kind`], [`lst_style_lvl_bullet_font`]), the
+/// same string-scan navigation `crate::theme::lst_style_level_solid_fill`
+/// already uses for the color sibling of these readers (an `a:lstStyle`
+/// is bag-preserved verbatim, never lifted —
+/// [`xenon_model::tree::TextBody`]'s own doc comment — so scanning its
+/// source bytes is the only access path there is). `None` when the bag
+/// has no `a:lstStyle` entry at all, its bytes aren't UTF-8, or there is
+/// no entry at this exact level — every one of those is "nothing to
+/// inherit at this level", letting a placeholder-chain walk continue.
+fn lst_style_lvl_span(body_bag: &UnknownBag, level: u8) -> Option<(&str, usize, usize)> {
+    let lst_style_bytes = body_bag
+        .entries()
+        .iter()
+        .find(|e| bag_element_local_name(&e.bytes) == Some(b"lstStyle".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(lst_style_bytes).ok()?;
+    let lvl_tag = lvl_ppr_tag(level);
+    // `lvl_ppr_tag` is pure ASCII by construction (`lvl{1..9}pPr`), so
+    // this conversion cannot fail; `.ok()?` (not unwrap) keeps REL-REQ-5's
+    // no-panic posture anyway.
+    let lvl_tag_str = std::str::from_utf8(&lvl_tag).ok()?;
+    let start = find_tag_start(text, lvl_tag_str)?;
+    let end = find_tag_close(text, start, lvl_tag_str)?;
+    Some((text, start, end))
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr@algn` at `level` — the
+/// placeholder-chain **alignment** tier's per-shape extraction
+/// ([`resolve_slide_paragraph_aligns_with_chain`]'s own doc comment has
+/// the real fixture bug). `@algn` sits directly on the level entry's own
+/// opening tag, same shape as [`master_tx_style_algn`]'s read one tier
+/// further out. `None` when the level entry exists but authors no
+/// `@algn` of its own (attribute-level fallthrough — the fixture's own
+/// layout `ftr` authors `<a:lvl1pPr><a:defRPr/></a:lvl1pPr>`, a real
+/// entry with nothing to say about alignment, which must NOT stop the
+/// walk before the master's own `algn="ctr"`).
+fn lst_style_lvl_algn(body_bag: &UnknownBag, level: u8) -> Option<AlignKind> {
+    let (text, start, _end) = lst_style_lvl_span(body_bag, level)?;
+    extract_own_attr(text, start, "algn").and_then(|s| align_kind_from_str(&s))
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:defRPr@sz` at `level`
+/// (centipoints) — the placeholder-chain **text-size** tier's per-shape
+/// extraction ([`resolve_shape_text_runs`]'s `placeholder_sz_centipt` doc
+/// comment has the real fixture bug). Same attribute-level-fallthrough
+/// posture as [`lst_style_lvl_algn`]: a level entry whose `a:defRPr`
+/// exists but carries no `@sz` (the fixture's own layout `ftr` again)
+/// resolves `None`, letting the walk continue to the master's own
+/// `sz="1200"`.
+fn lst_style_lvl_def_rpr_sz(body_bag: &UnknownBag, level: u8) -> Option<i32> {
+    let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
+    let lvl_text = &text[start..end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    extract_own_attr(lvl_text, def_rpr_start, "sz")?.parse().ok()
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr` **bullet-kind** element
+/// at `level` (`a:buNone`/`a:buChar`/`a:buAutoNum`, first in document
+/// order per ECMA's own "exactly one of" choice group) — the
+/// placeholder-chain **bullet** tier's per-shape extraction
+/// ([`resolve_slide_paragraph_bullets_with_chain`]'s own doc comment has
+/// the real fixture bug: a layout-authored `<a:buNone/>` must beat the
+/// master `p:txStyles` bodyStyle's own `buChar`, exactly like every other
+/// closer-tier-wins property here). An authored `a:buNone` resolves
+/// `Some(BulletKind::None)` — a real, explicit "no bullet", distinct from
+/// this function's `None` ("this level says nothing about bullets, keep
+/// walking"). String-scanned within the level entry's own span, same
+/// navigation as this family's other readers — `a:buChar`/`a:buNone`/
+/// `a:buAutoNum` never nest deeper than the level entry's own direct
+/// children in real, conformant XML (the same reasoning
+/// [`master_tx_style_bullet`]'s own doc comment records for its
+/// RawTree-side sibling).
+fn lst_style_lvl_bullet_kind(body_bag: &UnknownBag, level: u8) -> Option<BulletKind> {
+    let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
+    let lvl_text = &text[start..end];
+    let bu_none = find_tag_start(lvl_text, "buNone");
+    let bu_char = find_tag_start(lvl_text, "buChar");
+    let bu_auto_num = find_tag_start(lvl_text, "buAutoNum");
+    let first = [
+        bu_none.map(|p| (p, 0u8)),
+        bu_char.map(|p| (p, 1u8)),
+        bu_auto_num.map(|p| (p, 2u8)),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|&(p, _)| p)?;
+    match first {
+        (_, 0) => Some(BulletKind::None),
+        (p, 1) => extract_own_attr(lvl_text, p, "char").map(BulletKind::Char),
+        (p, _) => extract_own_attr(lvl_text, p, "type").map(|scheme| {
+            let start_at = extract_own_attr(lvl_text, p, "startAt").and_then(|s| s.parse().ok());
+            BulletKind::AutoNum { scheme, start_at }
+        }),
+    }
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:buFont@typeface` at
+/// `level` — [`lst_style_lvl_bullet_kind`]'s font sibling, walked
+/// independently of it (same independence [`master_tx_style_bullet`]
+/// already gives the pair one tier further out).
+fn lst_style_lvl_bullet_font(body_bag: &UnknownBag, level: u8) -> Option<String> {
+    let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
+    let lvl_text = &text[start..end];
+    let bu_font = find_tag_start(lvl_text, "buFont")?;
+    extract_own_attr(lvl_text, bu_font, "typeface")
+}
+
 /// One paragraph's own resolved `a:pPr` bullet triple —
 /// [`xenon_model::tree::ParaProps::bullet`]/`bullet_size`/`bullet_font`,
 /// resolved together since painting a [`BulletKind::Char`] bullet needs
@@ -1161,6 +1587,172 @@ fn resolve_shape_paragraph_bullets(shape: &Shape) -> Vec<ResolvedParagraphBullet
             let font_typeface = props
                 .and_then(|p| p.bullet_font.as_ref())
                 .map(|f| f.typeface.clone());
+            Some(ResolvedParagraphBullet {
+                shape_id: shape.id,
+                paragraph_index,
+                kind,
+                size,
+                font_typeface,
+            })
+        })
+        .collect()
+}
+
+/// [`resolve_slide_paragraph_bullets`], extended with the bullet
+/// inheritance chain, closest-wins: the paragraph's own direct bullet
+/// authoring, else the owning shape's own `p:txBody/a:lstStyle` level
+/// entry ([`lst_style_lvl_bullet_kind`]), else — for a placeholder shape
+/// — the matching **layout**, then **master**, placeholder shape's own
+/// `a:lstStyle` level entry (the identical
+/// [`xenon_layout::placeholder::resolve_placeholder_property`] walk every
+/// other placeholder text-property tier rides), else the master
+/// `p:txStyles` tier ([`master_tx_style_bullet`] — the tier this function
+/// originally shipped with, for `Test_Examples/pptx/
+/// poi_2411-Performance_Up.pptx` slide13's own three master-bulleted body
+/// paragraphs).
+///
+/// **The real fixture bug the placeholder tiers close**
+/// (`Test_Examples/pptx/poi_bug58144-headers-footers-2007.pptx` slide1,
+/// pixel-verified against its real PowerPoint export): its `subTitle`
+/// placeholder's slideLayout authors `<a:lvl1pPr ...><a:buNone/>` — an
+/// explicit, closer-tier "no bullet here" — while the master `p:txStyles`
+/// `bodyStyle` (the `subTitle` type-class's own list) authors a real
+/// `buChar`. With only the `p:txStyles` tier in the chain, that master
+/// bullet leaked through and painted a spurious glyph at the subtitle's
+/// own left edge (measured ink at x=23, in a band real PowerPoint leaves
+/// empty); the layout's own `a:buNone` must win, the same closer-tier
+/// precedence every other property category here follows. An authored
+/// `a:buNone` at ANY tier resolves `Some(BulletKind::None)` and stops the
+/// walk — distinct from a tier with no bullet-kind element at all
+/// (`None`, keep walking).
+///
+/// `a:buFont` resolves through the same tiers independently of which tier
+/// supplied `kind`; `a:buSzPct`/`a:buSzPts` stay direct-only — see
+/// [`master_tx_style_bullet`]'s own doc comment for why. Every `None`
+/// argument skips exactly that tier's lookup, so `(tree, None, None,
+/// None)` degrades to [`resolve_slide_paragraph_bullets`] plus the
+/// own-`a:lstStyle` tier (which reads the shape's own body, no chain
+/// input needed).
+#[must_use]
+pub fn resolve_slide_paragraph_bullets_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphBullet> {
+    let mut out = Vec::new();
+    collect_paragraph_bullets_with_chain(
+        &tree.shapes,
+        layout_tree,
+        master_shape_tree,
+        master_tree,
+        &mut out,
+    );
+    out
+}
+
+fn collect_paragraph_bullets_with_chain(
+    nodes: &[ShapeNode],
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    out: &mut Vec<ResolvedParagraphBullet>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                out.extend(resolve_shape_paragraph_bullets_with_chain(
+                    s,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tree,
+                ));
+            }
+            ShapeNode::Group(g) => {
+                collect_paragraph_bullets_with_chain(
+                    &g.children,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tree,
+                    out,
+                );
+            }
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+fn resolve_shape_paragraph_bullets_with_chain(
+    shape: &Shape,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphBullet> {
+    let Some(body) = shape.body.as_ref() else {
+        return Vec::new();
+    };
+    body.paragraphs
+        .iter()
+        .enumerate()
+        .filter_map(|(pi, para)| {
+            let paragraph_index = u32::try_from(pi).ok()?;
+            let props = para.props.as_ref();
+            let level = props.and_then(|p| p.level).unwrap_or(0);
+            let direct_kind = props
+                .and_then(|p| p.bullet.as_ref())
+                .map(|b| b.kind.clone());
+            let direct_font = props
+                .and_then(|p| p.bullet_font.as_ref())
+                .map(|f| f.typeface.clone());
+            let size = props.and_then(|p| p.bullet_size).map(|s| s.value);
+            let (kind, font_typeface) = if direct_kind.is_some() {
+                (direct_kind, direct_font)
+            } else {
+                let (master_kind, master_font) = shape
+                    .ph
+                    .as_ref()
+                    .zip(master_tree)
+                    .map(|(ph, mt)| master_tx_style_bullet(mt, ph.ph_type.as_deref(), level))
+                    .unwrap_or((None, None));
+                let kind = lst_style_lvl_bullet_kind(&body.unknown, level)
+                    .or_else(|| {
+                        shape.ph.as_ref().and_then(|ph| {
+                            xenon_layout::placeholder::resolve_placeholder_property(
+                                ph,
+                                layout_tree,
+                                master_shape_tree,
+                                |candidate| {
+                                    lst_style_lvl_bullet_kind(
+                                        &candidate.body.as_ref()?.unknown,
+                                        level,
+                                    )
+                                },
+                            )
+                            .map(|(kind, _level)| kind)
+                        })
+                    })
+                    .or(master_kind);
+                let font = direct_font
+                    .or_else(|| lst_style_lvl_bullet_font(&body.unknown, level))
+                    .or_else(|| {
+                        shape.ph.as_ref().and_then(|ph| {
+                            xenon_layout::placeholder::resolve_placeholder_property(
+                                ph,
+                                layout_tree,
+                                master_shape_tree,
+                                |candidate| {
+                                    lst_style_lvl_bullet_font(
+                                        &candidate.body.as_ref()?.unknown,
+                                        level,
+                                    )
+                                },
+                            )
+                            .map(|(font, _level)| font)
+                        })
+                    })
+                    .or(master_font);
+                (kind, font)
+            };
             Some(ResolvedParagraphBullet {
                 shape_id: shape.id,
                 paragraph_index,
@@ -1420,15 +2012,16 @@ pub fn resolve_slide_text_runs(
 /// (`docs/decisions/fix-plan-001-render-fidelity-defaults.tex` §3.3's own
 /// real-file finding, closed here).
 ///
-/// **Honestly scoped, matching the plan's own sequencing note**: only
-/// the master tier of the slide→layout→master chain is implemented —
-/// a placeholder's own `p:txStyles`-absent fallback to its matching
-/// *layout* placeholder shape's own defaults (the plan's §3.4 sketch's
-/// second tier) is not implemented in this slice; a run with no size at
-/// any level (own, master `txStyles`) falls straight to the terminal
-/// default, skipping the layout tier entirely. This covers the one real,
-/// evidenced bug (a master-level `defRPr@sz` silently ignored) without
-/// inventing an untested second tier.
+/// **The size chain's layout/master placeholder-`a:lstStyle` tier (the
+/// plan's §3.4 sketch's second tier) now sits ABOVE the `p:txStyles`
+/// tier** — a run with no `@sz` of its own consults the matching layout,
+/// then master, placeholder shape's own `a:lstStyle/a:lvlNpPr/a:defRPr
+/// @sz` first ([`lst_style_lvl_def_rpr_sz`], attribute-level fallthrough
+/// between the two levels), and only then the master `p:txStyles` entry,
+/// before finally falling to the same title-aware terminal default.
+/// Real fixture proof for the ordering:
+/// `Test_Examples/pptx/poi_bug58144-headers-footers-2007.pptx` slide1's
+/// footer — see [`resolve_shape_text_runs`]'s own inline comment.
 ///
 /// **Also threads `slide_tree`** (this slide part's own already-parsed
 /// [`RawTree`] — the same tree [`xenon_model::lift::lift_part`] lifted
@@ -1616,9 +2209,36 @@ fn resolve_shape_text_runs(
             // shape (e.g. a body placeholder's own nested outline
             // levels), even though shape.ph itself is shape-wide.
             let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
-            let placeholder_sz_centipt =
-                shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
-                    master_tx_style_sz_centipt(mt, ph.ph_type.as_deref(), level)
+            // The placeholder-SHAPE `a:lstStyle` size tier sits ABOVE the
+            // master `p:txStyles` tier (closer wins), with attribute-level
+            // fallthrough between layout and master -- the real,
+            // pixel-verified bug this ordering closes
+            // (`Test_Examples/pptx/poi_bug58144-headers-footers-2007.pptx`
+            // slide1's `ftr` placeholder): the master `ftr` placeholder's
+            // own `<a:defRPr sz="1200">` names real PowerPoint's 12pt
+            // footer, while the `p:txStyles` `otherStyle` tier says
+            // `sz="1800"` -- with only the `txStyles` tier in the chain the
+            // footer measurably rendered 18pt (its slideLayout `ftr`'s own
+            // `<a:lvl1pPr><a:defRPr/></a:lvl1pPr>` is size-silent and must
+            // fall through to the master's, not stop the walk).
+            let placeholder_sz_centipt = shape
+                .ph
+                .as_ref()
+                .and_then(|ph| {
+                    xenon_layout::placeholder::resolve_placeholder_property(
+                        ph,
+                        layout_tree,
+                        master_shape_tree,
+                        |candidate| {
+                            lst_style_lvl_def_rpr_sz(&candidate.body.as_ref()?.unknown, level)
+                        },
+                    )
+                    .map(|(sz, _level)| sz)
+                })
+                .or_else(|| {
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        master_tx_style_sz_centipt(mt, ph.ph_type.as_deref(), level)
+                    })
                 });
             // This run's own placeholder-chain text-color tier -- see
             // [`placeholder_lst_style_color`]'s own doc comment. Computed
@@ -1627,16 +2247,45 @@ fn resolve_shape_text_runs(
             // above), consulted only as a fallback *after*
             // [`resolve_run_color_full`]'s own two tiers both resolve
             // nothing (see [`resolve_paragraph_text_runs`]).
-            let placeholder_color = shape.ph.as_ref().and_then(|ph| {
-                placeholder_lst_style_color(
-                    ph,
-                    level,
-                    layout_tree,
-                    master_shape_tree,
-                    clr_map,
-                    scheme,
-                )
-            });
+            let placeholder_color = shape
+                .ph
+                .as_ref()
+                .and_then(|ph| {
+                    placeholder_lst_style_color(
+                        ph,
+                        level,
+                        layout_tree,
+                        master_shape_tree,
+                        clr_map,
+                        scheme,
+                    )
+                })
+                .or_else(|| {
+                    // The master `p:txStyles` chain's own COLOR tier --
+                    // `master_tx_style_sz_centipt`'s color sibling
+                    // (`crate::theme::resolve_master_tx_style_color`),
+                    // reached only when the placeholder SHAPE's own
+                    // `a:lstStyle` (just above, at every level) resolves
+                    // nothing either. Real, pixel-verified gap:
+                    // `Test_Examples/pptx/poi_2411-Performance_Up.pptx`
+                    // slide13's own title run has an empty `<p:spPr/>` and
+                    // empty `<a:lstStyle/>` at every level (slide, layout,
+                    // AND the master's own title placeholder shape), so
+                    // this whole chain up to here still resolves nothing
+                    // -- yet real PowerPoint renders it in the master's
+                    // own `<p:txStyles><p:titleStyle>` color, one tier
+                    // further out than any placeholder SHAPE's own
+                    // `a:lstStyle` ever reaches.
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        resolve_master_tx_style_color(
+                            mt,
+                            ph.ph_type.as_deref(),
+                            level,
+                            clr_map,
+                            scheme,
+                        )
+                    })
+                });
             resolve_paragraph_text_runs(
                 shape,
                 slide_tree,
@@ -1781,6 +2430,164 @@ fn master_tx_style_sz_centipt(
         .find(|a| a.name.as_slice() == b"sz")
         .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
         .and_then(|s| s.parse().ok())
+}
+
+/// Shared navigation prefix for this master `p:txStyles` chain's two
+/// newer sibling readers ([`master_tx_style_algn`], [`master_tx_style_
+/// bullet`]) — the same `p:txStyles` -> `{title,body,other}Style` ->
+/// `a:lvlNpPr` walk [`master_tx_style_sz_centipt`]'s own body already
+/// inlines (kept as-is there, untouched, rather than refactored onto this
+/// shared helper, to avoid touching that already-tested function for this
+/// run's own unrelated new siblings). Returns the `a:lvlNpPr` entry's own
+/// node index, or `None` at any missing step (no `p:txStyles` at all, no
+/// matching style list, no entry at this exact level) — same "nothing to
+/// inherit at this tier" posture as every other reader in this chain.
+fn master_tx_style_lvl_node(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<usize> {
+    let root = master_tree.root_index();
+    let tx_styles = find_first_by_local_name(master_tree, root, b"txStyles")?;
+    let style_node =
+        find_first_by_local_name(master_tree, tx_styles, tx_style_name_for_ph_type(ph_type))?;
+    let lvl_tag = lvl_ppr_tag(level);
+    find_first_by_local_name(master_tree, style_node, &lvl_tag)
+}
+
+/// `xenon_model::lift`'s own (private) `align_kind` duplicated here — same
+/// "duplicate a small leaf-mapping helper across a crate-internal module
+/// boundary" tradeoff this whole file's own [`lvl_ppr_tag`]/
+/// [`crate::theme::lvl_ppr_tag_name`] pair already establishes, needed
+/// since that lift-time mapping is private to `xenon-model`'s own lift
+/// module. ECMA `ST_TextAlignType`'s full 7-value lexical space
+/// ([`AlignKind`]'s own doc comment: the SPEC-01 table's own listing
+/// undercounts it by omitting `justLow`).
+fn align_kind_from_str(s: &str) -> Option<AlignKind> {
+    Some(match s {
+        "l" => AlignKind::Left,
+        "ctr" => AlignKind::Center,
+        "r" => AlignKind::Right,
+        "just" => AlignKind::Justify,
+        "justLow" => AlignKind::JustifyLow,
+        "dist" => AlignKind::Distribute,
+        "thaiDist" => AlignKind::ThaiDistribute,
+        _ => return None,
+    })
+}
+
+/// The master `p:txStyles` chain's own paragraph-ALIGNMENT tier — the
+/// real, pixel-verified gap `Test_Examples/pptx/poi_2411-Performance_Up.
+/// pptx` slide13's own title paragraph exposes: no `a:pPr` at all (so no
+/// direct `@algn`), yet the matching master `<p:titleStyle><a:lvl1pPr
+/// algn="ctr">` names real PowerPoint's own centered title alignment,
+/// previously never consulted by [`resolve_slide_paragraph_aligns`] at
+/// any tier (that function's own doc comment: "direct `a:pPr` attribute
+/// only, no chain" -- true before this reader). `@algn` sits directly on
+/// the matched `a:lvlNpPr` element's own opening tag (unlike size/color,
+/// which read a nested `a:defRPr` child) -- read straight off
+/// [`master_tx_style_lvl_node`]'s own node attrs. `None` at any missing
+/// step, or an authored `@algn` value outside the recognized 7
+/// ([`align_kind_from_str`]) -- never fabricated.
+fn master_tx_style_algn(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<AlignKind> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    let RawKind::Element { attrs, .. } = &master_tree.node(lvl_node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == b"algn")
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(align_kind_from_str)
+}
+
+/// The master `p:txStyles` chain's own paragraph-BULLET tier — the real,
+/// pixel-verified gap `Test_Examples/pptx/poi_2411-Performance_Up.pptx`
+/// slide13's own three body paragraphs expose: no `a:pPr` at all on any of
+/// them (so no direct `a:buChar`/`a:buNone`/`a:buAutoNum`), yet the
+/// matching master `<p:bodyStyle><a:lvl1pPr><a:buChar char="•"/>` names
+/// real PowerPoint's own bullet glyph, previously never consulted by
+/// [`resolve_slide_paragraph_bullets`] at any tier. Unlike `@algn`,
+/// `a:buChar`/`a:buNone`/`a:buAutoNum`/`a:buFont` are `a:lvlNpPr`'s own
+/// **children** (siblings of `a:defRPr`, not nested inside it) -- scanned
+/// directly off [`master_tx_style_lvl_node`]'s own direct child list
+/// (never recursing into `a:defRPr`'s own children, unlike
+/// [`find_first_by_local_name`]'s DFS -- these bullet elements are never
+/// nested that deep in real, conformant XML, and a direct-children-only
+/// scan cannot mistake one of `a:defRPr`'s own descendants for a sibling),
+/// first-match-wins per ECMA's own "exactly one of buNone/buChar/
+/// buAutoNum" choice group (real, conformant decks never author more than
+/// one; this reader simply keeps the first found rather than validating
+/// uniqueness). `a:buFont` is independent of which (if any) kind element
+/// is present, and is scanned for regardless.
+///
+/// Returns `(kind, font_typeface)` — `(None, None)` at any missing step
+/// (no `p:txStyles` at all, no matching style list, no entry at this exact
+/// level, or the level entry has neither a kind element nor a `a:buFont`)
+/// -- never fabricated. `a:buSzPct`/`a:buSzPts` are deliberately **not**
+/// read here -- [`ResolvedParagraphBullet::size`]'s own doc comment
+/// already treats an absent size as "100% of the paragraph's own
+/// reference run size", the correct ECMA inheritance regardless of which
+/// tier supplied the kind/font, so there is nothing this tier needs to add
+/// for that one field.
+fn master_tx_style_bullet(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> (Option<BulletKind>, Option<String>) {
+    let Some(lvl_node) = master_tx_style_lvl_node(master_tree, ph_type, level) else {
+        return (None, None);
+    };
+    let RawKind::Element { children, .. } = &master_tree.node(lvl_node).kind else {
+        return (None, None);
+    };
+    let mut kind: Option<BulletKind> = None;
+    let mut font_typeface: Option<String> = None;
+    for &child in children {
+        let RawKind::Element { name, attrs, .. } = &master_tree.node(child).kind else {
+            continue;
+        };
+        match local_tag(name) {
+            b"buNone" if kind.is_none() => kind = Some(BulletKind::None),
+            b"buChar" if kind.is_none() => {
+                kind = attrs
+                    .iter()
+                    .find(|a| a.name.as_slice() == b"char")
+                    .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+                    .map(|s| BulletKind::Char(s.to_string()));
+            }
+            b"buAutoNum" if kind.is_none() => {
+                kind = attrs
+                    .iter()
+                    .find(|a| a.name.as_slice() == b"type")
+                    .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+                    .map(|scheme| {
+                        let start_at = attrs
+                            .iter()
+                            .find(|a| a.name.as_slice() == b"startAt")
+                            .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+                            .and_then(|s| s.parse::<i32>().ok());
+                        BulletKind::AutoNum {
+                            scheme: scheme.to_string(),
+                            start_at,
+                        }
+                    });
+            }
+            b"buFont" => {
+                font_typeface = attrs
+                    .iter()
+                    .find(|a| a.name.as_slice() == b"typeface")
+                    .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+                    .map(str::to_string);
+            }
+            _ => {}
+        }
+    }
+    (kind, font_typeface)
 }
 
 #[allow(clippy::too_many_arguments)] // four more than the base 6 (title-aware terminal default + FIX-PLAN-001 §3.3's placeholder_sz_centipt + resolve_run_color_full's slide_tree + this run's own placeholder_color, folded in alongside the shape reference that replaced the bare shape_id)
@@ -3353,6 +4160,81 @@ mod tests {
         assert_eq!(runs[0].color, DEFAULT_TEXT_COLOR);
     }
 
+    /// The master `p:txStyles` chain's own COLOR tier -- reached only when
+    /// neither the run's own two tiers nor the placeholder SHAPE's own
+    /// `a:lstStyle` (at any level, `layout_tree`/`master_shape_tree` both
+    /// `None` here) resolves anything, mirroring `Test_Examples/pptx/
+    /// poi_2411-Performance_Up.pptx` slide13's own title run exactly: a
+    /// title placeholder whose color only exists on the master's own
+    /// `<p:txStyles><p:titleStyle>`.
+    #[test]
+    fn resolve_slide_text_runs_with_chain_falls_through_to_the_master_txstyles_color_tier_when_no_placeholder_shape_lst_style_resolves_anything(
+    ) {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "s#1",
+            "title",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Title", None,
+            )])])),
+        )]);
+        let master_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld><p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="276288"/></a:solidFill></a:defRPr></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>"#;
+        let master_tree =
+            RawTree::parse(master_xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master_tree),
+            None,
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0x27,
+                g: 0x62,
+                b: 0x88,
+                a: 255
+            },
+            "absent both the run's own color and any placeholder SHAPE's own \
+             lstStyle, the master's own p:txStyles titleStyle color must \
+             resolve: {:?}",
+            runs[0]
+        );
+    }
+
+    /// A non-placeholder shape must never consult the master `p:txStyles`
+    /// tier either, same "never fabricate for a non-placeholder shape"
+    /// posture [`resolve_slide_text_runs_with_chain_does_not_fabricate_a_
+    /// color_for_a_non_placeholder_shape`] already proves for the
+    /// placeholder-SHAPE `a:lstStyle` tier one level in.
+    #[test]
+    fn resolve_slide_text_runs_with_chain_does_not_fabricate_a_master_txstyles_color_for_a_non_placeholder_shape(
+    ) {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let tree = shape_tree_of(vec![shape_with_body(
+            "s#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let master_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld><p:txStyles><p:otherStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="445566"/></a:solidFill></a:defRPr></a:lvl1pPr></p:otherStyle></p:txStyles></p:sldMaster>"#;
+        let master_tree =
+            RawTree::parse(master_xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master_tree),
+            None,
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(runs[0].color, DEFAULT_TEXT_COLOR);
+    }
+
     #[test]
     fn resolve_slide_run_styles_detects_a_bold_run() {
         let r_pr = r_pr_with_bold_italic(Some(true), None);
@@ -3921,6 +4803,436 @@ mod tests {
         assert!(resolve_slide_paragraph_aligns(&tree).is_empty());
     }
 
+    // -- resolve_slide_paragraph_aligns_with_chain (master p:txStyles algn
+    // tier) --
+
+    /// Wraps `tx_styles_xml` (a full `<p:txStyles>...</p:txStyles>` span)
+    /// in a minimal, otherwise-empty `p:sldMaster` root -- same shape as
+    /// `xenon_core::theme::tests::master_tree_with`, duplicated here (a
+    /// module-private test helper, not the crate-internal-boundary
+    /// tradeoff this file's own non-test helpers document elsewhere).
+    fn master_tree_with_tx_styles(tx_styles_xml: &str) -> RawTree {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld>{tx_styles_xml}</p:sldMaster>"#
+        );
+        RawTree::parse(xml.as_bytes(), &xenon_xml::guard::XmlLimits::default()).expect("parses")
+    }
+
+    /// The real fixture bug: `Test_Examples/pptx/poi_2411-Performance_Up.
+    /// pptx` slide13's own title paragraph authors no `a:pPr` at all, yet
+    /// the matching master `<p:titleStyle><a:lvl1pPr algn="ctr">` names
+    /// real PowerPoint's own centered alignment.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_falls_through_to_the_master_txstyles_algn_tier_when_no_direct_algn(
+    ) {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "title",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Title", None,
+            )])])),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(aligns.len(), 1);
+        assert_eq!(aligns[0].align, AlignKind::Center);
+    }
+
+    /// A paragraph's own direct `a:pPr@algn` always wins, even when the
+    /// master `p:txStyles` tier would resolve a different value -- the
+    /// same "direct beats every inherited tier" precedence every other
+    /// property category in this chain follows.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_prefers_the_paragraphs_own_direct_algn() {
+        let body = text_body(vec![Paragraph {
+            props: Some(para_props_with_align(Some(AlignKind::Right))),
+            runs: vec![run_with("Title", None)],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }]);
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "title",
+            Some(body),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(aligns[0].align, AlignKind::Right);
+    }
+
+    /// A non-placeholder shape must never consult the master `p:txStyles`
+    /// tier -- falls straight to the hardcoded `Left` default, same as
+    /// before this tier existed.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_does_not_fabricate_for_a_non_placeholder_shape() {
+        let tree = shape_tree_of(vec![shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(aligns[0].align, AlignKind::Left);
+    }
+
+    /// `master_tree: None` degrades to exactly [`resolve_slide_paragraph_
+    /// aligns`]'s own pre-existing behavior.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_degrades_to_left_when_master_tree_is_none() {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "title",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Title", None,
+            )])])),
+        )]);
+        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, None, None, None);
+        assert_eq!(aligns[0].align, AlignKind::Left);
+    }
+
+    // -- the placeholder-`a:lstStyle` alignment/size/bullet/anchor tiers
+    // (the `poi_bug58144-headers-footers-2007.pptx` slide1 fixture bugs --
+    // each `_with_chain` doc comment has the measured pixel evidence) --
+
+    /// [`shape_with_body_and_ph_type`]'s sibling with an explicit
+    /// `p:ph@idx` too -- the fixture's own footer placeholder authors
+    /// `type="ftr" idx="11"` against a master whose matching `ftr` has
+    /// `idx="3"`, so its chain hop is LR-REQ-23's *type-equivalence
+    /// fallback*, not an idx match; these tests pin that exact shape.
+    fn shape_with_body_and_ph(
+        id_key: &str,
+        ph_type: &str,
+        idx: Option<u32>,
+        body: Option<TextBody>,
+    ) -> ShapeNode {
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: Some(PhRef {
+                ph_type: Some(ph_type.to_string()),
+                idx,
+            }),
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }),
+            body,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    /// The fixture's own subtitle bug, minimally: centered alignment
+    /// authored ONLY on the slideLayout placeholder's own `a:lstStyle`
+    /// (`<a:lvl1pPr ... algn="ctr">`), with the master `p:txStyles` tier
+    /// deliberately answering something else (`algn="r"`) to pin that the
+    /// closer placeholder tier wins, not just that *some* tier resolves.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_inherits_the_layout_placeholders_own_lst_style_algn(
+    ) {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "subTitle",
+            Some(1),
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Subtitle", None,
+            )])])),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "subTitle",
+            Some(1),
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr marL="0" indent="0" algn="ctr"><a:buNone/><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr algn="r"><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let aligns = resolve_slide_paragraph_aligns_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            Some(&master),
+        );
+        assert_eq!(
+            aligns[0].align,
+            AlignKind::Center,
+            "the layout placeholder's own lstStyle algn must beat the \
+             master p:txStyles tier"
+        );
+    }
+
+    /// The fixture's own footer bug, alignment half: the layout `ftr`'s
+    /// real-but-alignment-silent `<a:lvl1pPr><a:defRPr/></a:lvl1pPr>` must
+    /// fall THROUGH to the master `ftr` placeholder's own `algn="ctr"`
+    /// (attribute-level fallthrough), which in turn must beat the
+    /// `p:txStyles` `otherStyle` tier's own contrary `algn="l"`.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_falls_through_an_algn_silent_layout_level_to_the_masters_own(
+    ) {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "ftr",
+            Some(11),
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Slide footer",
+                None,
+            )])])),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "ftr",
+            Some(11),
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let master_shapes = shape_tree_of(vec![shape_with_body_and_ph(
+            "m#1",
+            "ftr",
+            Some(3),
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr algn="ctr" fontAlgn="auto"><a:defRPr sz="1200"/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:otherStyle><a:lvl1pPr algn="l"><a:defRPr sz="1800"/></a:lvl1pPr></p:otherStyle></p:txStyles>"#,
+        );
+        let aligns = resolve_slide_paragraph_aligns_with_chain(
+            &tree,
+            Some(&layout_tree),
+            Some(&master_shapes),
+            Some(&master),
+        );
+        assert_eq!(
+            aligns[0].align,
+            AlignKind::Center,
+            "an algn-silent layout level entry must not stop the walk, and \
+             the master placeholder's own algn must beat otherStyle's"
+        );
+    }
+
+    /// The shape's OWN `p:txBody/a:lstStyle` sits above the placeholder
+    /// chain -- closest wins, same precedence as every other tier pair.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_prefers_the_shapes_own_lst_style_over_the_chain() {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "subTitle",
+            Some(1),
+            Some(text_body_with_lst_style(
+                vec![para_with_runs(vec![run_with("X", None)])],
+                br#"<a:lstStyle><a:lvl1pPr algn="r"><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "subTitle",
+            Some(1),
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let aligns =
+            resolve_slide_paragraph_aligns_with_chain(&tree, Some(&layout_tree), None, None);
+        assert_eq!(aligns[0].align, AlignKind::Right);
+    }
+
+    /// The fixture's own footer bug, size half: the master `ftr`
+    /// placeholder's own `a:lstStyle` `defRPr sz="1200"` (reached through
+    /// the size-silent layout level, type-equivalence hop `idx 11 -> idx
+    /// 3`) must beat the master `p:txStyles` `otherStyle` tier's own
+    /// `sz="1800"` -- the exact 18pt-instead-of-12pt bug the fixture
+    /// measured.
+    #[test]
+    fn resolve_slide_text_runs_with_chain_prefers_the_master_placeholders_lst_style_sz_over_tx_styles(
+    ) {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "ftr",
+            Some(11),
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Slide footer",
+                None,
+            )])])),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "ftr",
+            Some(11),
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let master_shapes = shape_tree_of(vec![shape_with_body_and_ph(
+            "m#1",
+            "ftr",
+            Some(3),
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="1200"/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:otherStyle><a:lvl1pPr><a:defRPr sz="1800"/></a:lvl1pPr></p:otherStyle></p:txStyles>"#,
+        );
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            Some(&layout_tree),
+            Some(&master_shapes),
+            Some(&master),
+            None,
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(
+            runs[0].sz_centipt, 1200,
+            "the master placeholder's own lstStyle defRPr@sz must beat the \
+             p:txStyles otherStyle tier's 1800"
+        );
+    }
+
+    /// The fixture's own subtitle-bullet regression: the slideLayout's
+    /// explicit `<a:buNone/>` must beat the master `p:txStyles`
+    /// `bodyStyle` tier's own `buChar` -- with only the `p:txStyles` tier
+    /// in the chain, that master bullet leaked through and painted a
+    /// spurious glyph real PowerPoint never paints.
+    #[test]
+    fn resolve_slide_paragraph_bullets_with_chain_a_layout_bu_none_beats_the_master_tx_styles_bu_char(
+    ) {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "subTitle",
+            Some(1),
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Has some text",
+                None,
+            )])])),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "subTitle",
+            Some(1),
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr marL="0" indent="0" algn="ctr"><a:buNone/><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let master = master_tree_with_tx_styles(
+            "<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buFont typeface=\"Arial\"/><a:buChar char=\"\u{2022}\"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>",
+        );
+        let bullets = resolve_slide_paragraph_bullets_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            Some(&master),
+        );
+        assert_eq!(
+            bullets[0].kind,
+            Some(BulletKind::None),
+            "the layout's own explicit buNone must stop the chain before \
+             the master p:txStyles bodyStyle buChar"
+        );
+    }
+
+    /// The fixture's own title-anchor bug, resolution half: the shape's
+    /// own and the layout's own `a:bodyPr` both exist but author no
+    /// `@anchor` (attribute-level fallthrough at both levels), so the
+    /// master title placeholder's own `anchor="ctr"` -- reached through
+    /// `ctrTitle`/`title` type-equivalence -- must resolve.
+    #[test]
+    fn resolve_slide_text_insets_with_chain_inherits_the_masters_placeholder_anchor_through_an_anchor_silent_layout(
+    ) {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "ctrTitle",
+            None,
+            Some(text_body_with_body_pr(
+                vec![para_with_runs(vec![run_with("Test file", None)])],
+                Some(body_pr_with_autofit(None)),
+            )),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "ctrTitle",
+            None,
+            Some(text_body_with_body_pr(vec![], Some(body_pr_with_autofit(None)))),
+        )]);
+        let mut master_body_pr = body_pr_with_autofit(None);
+        master_body_pr.anchor = Some(AnchorKind::Center);
+        let master_shapes = shape_tree_of(vec![shape_with_body_and_ph(
+            "m#1",
+            "title",
+            None,
+            Some(text_body_with_body_pr(vec![], Some(master_body_pr))),
+        )]);
+        let insets = resolve_slide_text_insets_with_chain(
+            &tree,
+            Some(&layout_tree),
+            Some(&master_shapes),
+        );
+        assert_eq!(insets.len(), 1);
+        assert_eq!(
+            insets[0].1.anchor,
+            AnchorKind::Center,
+            "an anchor-silent own/layout a:bodyPr must fall through to the \
+             master placeholder's own anchor=\"ctr\""
+        );
+    }
+
+    /// The shape's own authored `@anchor` always wins over the chain --
+    /// and the chain-less wrapper keeps resolving it too.
+    #[test]
+    fn resolve_slide_text_insets_prefers_the_shapes_own_anchor_over_the_chain() {
+        let mut own_body_pr = body_pr_with_autofit(None);
+        own_body_pr.anchor = Some(AnchorKind::Bottom);
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "ctrTitle",
+            None,
+            Some(text_body_with_body_pr(
+                vec![para_with_runs(vec![run_with("X", None)])],
+                Some(own_body_pr),
+            )),
+        )]);
+        let mut master_body_pr = body_pr_with_autofit(None);
+        master_body_pr.anchor = Some(AnchorKind::Center);
+        let master_shapes = shape_tree_of(vec![shape_with_body_and_ph(
+            "m#1",
+            "title",
+            None,
+            Some(text_body_with_body_pr(vec![], Some(master_body_pr))),
+        )]);
+        let chained =
+            resolve_slide_text_insets_with_chain(&tree, None, Some(&master_shapes));
+        assert_eq!(chained[0].1.anchor, AnchorKind::Bottom);
+        let direct = resolve_slide_text_insets(&tree);
+        assert_eq!(
+            direct[0].1.anchor,
+            AnchorKind::Bottom,
+            "the chain-less wrapper must still resolve the shape's own \
+             direct @anchor"
+        );
+    }
+
     // -- ResolvedParagraphBullet (Char-bullet resolution, AutoNum/None left
     // unpainted -- see that type's own doc comment for the exact scope) --
 
@@ -4078,6 +5390,134 @@ mod tests {
         assert_eq!(bullets[0].kind, Some(BulletKind::Char("*".to_string())));
         assert_eq!(bullets[1].paragraph_index, 1);
         assert_eq!(bullets[1].kind, None);
+    }
+
+    // -- resolve_slide_paragraph_bullets_with_chain (master p:txStyles
+    // bullet tier) --
+
+    /// The real fixture bug: `Test_Examples/pptx/poi_2411-Performance_Up.
+    /// pptx` slide13's own three body paragraphs author no `a:pPr` at all,
+    /// yet the matching master `<p:bodyStyle><a:lvl1pPr><a:buChar
+    /// char="•"/>` names real PowerPoint's own bullet glyph.
+    #[test]
+    fn resolve_slide_paragraph_bullets_with_chain_falls_through_to_the_master_txstyles_bullet_tier_when_no_direct_ppr_at_all(
+    ) {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "body",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Lightweight",
+                None,
+            )])])),
+        )]);
+        let master = master_tree_with_tx_styles(
+            "<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char=\"\u{2022}\"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>",
+        );
+        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(bullets.len(), 1);
+        assert_eq!(
+            bullets[0].kind,
+            Some(BulletKind::Char("\u{2022}".to_string()))
+        );
+    }
+
+    /// The master tier's own `a:buFont` is read too, independently of
+    /// which tier supplied `kind`.
+    #[test]
+    fn resolve_slide_paragraph_bullets_with_chain_also_inherits_the_masters_own_bu_font() {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "body",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Item", None,
+            )])])),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buFont typeface="Wingdings"/><a:buChar char="*"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(bullets[0].font_typeface, Some("Wingdings".to_string()));
+    }
+
+    /// A paragraph's own direct bullet always wins, even when the master
+    /// `p:txStyles` tier would resolve a different glyph.
+    #[test]
+    fn resolve_slide_paragraph_bullets_with_chain_prefers_the_paragraphs_own_direct_bullet() {
+        let body = text_body(vec![Paragraph {
+            props: Some(para_props_with_bullet(Some(char_bullet("*")), None, None)),
+            runs: vec![run_with("Item", None)],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }]);
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type("a#1", "body", Some(body))]);
+        let master = master_tree_with_tx_styles(
+            "<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char=\"\u{2022}\"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>",
+        );
+        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(bullets[0].kind, Some(BulletKind::Char("*".to_string())));
+    }
+
+    /// An authored `a:buNone` (`props.bullet` resolves to `Some(Bullet {
+    /// kind: BulletKind::None, .. })`, not `None`) is a real, explicit
+    /// override and must stop the chain right there -- never falls
+    /// through to the master tier's own real bullet glyph.
+    #[test]
+    fn resolve_slide_paragraph_bullets_with_chain_treats_an_authored_bu_none_as_a_real_override_not_a_fallback_trigger(
+    ) {
+        let props = para_props_with_bullet(
+            Some(Bullet {
+                kind: BulletKind::None,
+                unknown_attrs: vec![],
+                at: at(),
+            }),
+            None,
+            None,
+        );
+        let body = text_body(vec![Paragraph {
+            props: Some(props),
+            runs: vec![run_with("Unbulleted", None)],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }]);
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type("a#1", "body", Some(body))]);
+        let master = master_tree_with_tx_styles(
+            "<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char=\"\u{2022}\"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>",
+        );
+        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(bullets[0].kind, Some(BulletKind::None));
+    }
+
+    /// A non-placeholder shape must never consult the master `p:txStyles`
+    /// tier -- falls straight to `kind: None`, same as before this tier
+    /// existed.
+    #[test]
+    fn resolve_slide_paragraph_bullets_with_chain_does_not_fabricate_for_a_non_placeholder_shape() {
+        let tree = shape_tree_of(vec![shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let master = master_tree_with_tx_styles(
+            "<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char=\"\u{2022}\"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>",
+        );
+        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(bullets[0].kind, None);
+    }
+
+    /// `master_tree: None` degrades to exactly [`resolve_slide_paragraph_
+    /// bullets`]'s own pre-existing behavior.
+    #[test]
+    fn resolve_slide_paragraph_bullets_with_chain_degrades_to_none_when_master_tree_is_none() {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "body",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Item", None,
+            )])])),
+        )]);
+        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, None);
+        assert_eq!(bullets[0].kind, None);
     }
 
     // -- ResolvedRunStyle::family (font-intake-003 wired to a real caller) --

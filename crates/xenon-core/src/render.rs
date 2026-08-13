@@ -16,7 +16,7 @@ use xenon_layout::segment::segment_text;
 use xenon_layout::shape::Shaper as _;
 use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
-use xenon_model::tree::{AlignKind, BulletKind, PctOrPts, ShapeNode, ShapeTree};
+use xenon_model::tree::{AlignKind, AnchorKind, BulletKind, PctOrPts, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
     BgTileInfo, GlyphRunPaint, GradientStop, ImageCrop, LineEndArrows, LinearGradient, Rgba8,
@@ -34,6 +34,7 @@ use xenon_xml::rawtree::RawTree;
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
 use crate::cancel::CancelToken;
+use crate::diagram::{resolve_slide_diagrams, ResolvedDiagramShape};
 use crate::error::XnError;
 use crate::fonts::{family_for_typeface, resolve_face, FontFamily, CARLITO_REGULAR};
 use crate::image::{resolve_slide_background_image, resolve_slide_images};
@@ -43,11 +44,13 @@ use crate::shape_kind::{
 };
 use crate::table::RawTable;
 use crate::text::{
-    default_line_pitch_emu, resolve_slide_paragraph_aligns, resolve_slide_paragraph_bullets,
-    resolve_slide_paragraph_spacing, resolve_slide_run_styles, resolve_slide_text_insets,
+    default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
+    resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
+    resolve_slide_run_styles, resolve_slide_text_insets_with_chain,
     resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
-    ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
-    ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU, DEFAULT_SZ_CENTIPT,
+    win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
+    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
+    DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
@@ -680,6 +683,27 @@ pub struct SlideSceneWithFills {
     /// decoration at all (real PowerPoint's own "no `a:headEnd`/
     /// `a:tailEnd` at all = no decoration" default).
     pub line_ends: Vec<(ObjectId, LineEndArrows)>,
+    /// Every SmartArt diagram frame on this slide that resolves a
+    /// paintable PowerPoint-embedded `dsp:` drawing
+    /// ([`crate::diagram::resolve_slide_diagrams`] — the frame's
+    /// `dgm:relIds@r:dm` data part's `dsp:dataModelExt@relId`, resolved
+    /// against this slide's own rels, walked into per-shape
+    /// frame-relative geometry with scheme colors already resolved
+    /// through this slide's clrMap/scheme). Consumed by
+    /// [`resolve_slide_render_inputs`] exactly the way [`Self::tables`]
+    /// is: the frame id stays in the scene as the geometry anchor (the
+    /// *third* carve-out from the `unpaintable` retain-filter), and
+    /// `diagram_paint_additions` synthesizes brand-new per-`dsp:sp`
+    /// [`ResolvedShape`]s/fills/strokes/kinds/glyph runs keyed by
+    /// `frame_id.child_key(":dsp{i}")` — see that function's own doc
+    /// comment for the disclosed v1 scope (1:1 authored EMU, no
+    /// dsp-canvas rescale, plain top-left text). A diagram frame with no
+    /// resolvable dsp fallback contributes nothing here and keeps the
+    /// pre-existing "resolved geometry, never painted" behavior. Slide
+    /// tree only — the layout/master inherited-background tiers do not
+    /// resolve diagrams (none exists in any known real deck's decorative
+    /// background).
+    pub diagrams: Vec<(ObjectId, Vec<ResolvedDiagramShape>)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -809,6 +833,20 @@ pub fn resolve_slide_scene_with_theme(
 
     let mut tables = slide_tables(&lifted.tree);
 
+    // SmartArt dsp fallbacks -- resolved here (not in
+    // `resolve_slide_render_inputs`) because the scheme-color resolution
+    // needs the `clr_map`/`scheme` pair already hoisted above, the same
+    // reason `fills`/`strokes` sit here. Slide tree only (no layout/
+    // master tier -- see the struct field's own doc comment).
+    let diagrams = resolve_slide_diagrams(
+        &lifted.tree,
+        &package,
+        part_name,
+        &xml_limits,
+        &clr_map,
+        &scheme,
+    );
+
     let mut widths = (|| {
         let theme_part = package.part(theme_name.as_deref()?)?;
         let theme_tree = theme_part.xml(&xml_limits).ok()?;
@@ -898,10 +936,38 @@ pub fn resolve_slide_scene_with_theme(
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
     let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
-    let mut paragraph_aligns = resolve_slide_paragraph_aligns(&lifted.tree);
-    let mut text_insets = resolve_slide_text_insets(&lifted.tree);
+    // `master_raw` doubles as the master `p:txStyles` alignment/bullet
+    // chain's own source too (the same reuse `text_runs` above already
+    // documents for the sibling size tier), and `layout_tree`/
+    // `master_tree` (the geometry chain's own already-lifted pair) double
+    // as the closer placeholder-`a:lstStyle` tier's source for the same
+    // three categories plus the vertical anchor -- see
+    // `resolve_slide_paragraph_aligns_with_chain`/
+    // `resolve_slide_paragraph_bullets_with_chain`/
+    // `resolve_slide_text_insets_with_chain`'s own doc comments for the
+    // real fixture bugs each tier closes
+    // (`poi_2411-Performance_Up.pptx` slide13's master-styled title/
+    // bullets; `poi_bug58144-headers-footers-2007.pptx` slide1's
+    // layout-centered subtitle, master-centered footer, and
+    // ctr-anchored title). No new part lookup or lift for any of them.
+    let mut paragraph_aligns = resolve_slide_paragraph_aligns_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+    );
+    let mut text_insets = resolve_slide_text_insets_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+    );
     let mut paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
-    let mut paragraph_bullets = resolve_slide_paragraph_bullets(&lifted.tree);
+    let mut paragraph_bullets = resolve_slide_paragraph_bullets_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+    );
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
 
@@ -1072,6 +1138,7 @@ pub fn resolve_slide_scene_with_theme(
         soft_edges,
         tables,
         line_ends,
+        diagrams,
     })
 }
 
@@ -1322,10 +1389,20 @@ fn resolve_inherited_background_shapes(
         scheme,
     );
     let run_styles = resolve_slide_run_styles(&bg_tree, font_scheme);
-    let paragraph_aligns = resolve_slide_paragraph_aligns(&bg_tree);
-    let text_insets = resolve_slide_text_insets(&bg_tree);
+    // The `_with_chain` variants, with `chain_master` as this tier's own
+    // one inherited level (a layout sits directly under its master; a
+    // master has nothing above it, `None`) and no `p:txStyles` RawTree
+    // (this path never threaded one -- same posture as `text_runs` just
+    // above). For these decorative non-placeholder shapes the placeholder
+    // tiers never fire anyway; what this buys is the own-`a:lstStyle`
+    // tier (a layout decoration CAN author its own `a:lstStyle` alignment/
+    // bullet) and the own-`a:bodyPr@anchor` read, both direct authoring.
+    let paragraph_aligns =
+        resolve_slide_paragraph_aligns_with_chain(&bg_tree, None, chain_master, None);
+    let text_insets = resolve_slide_text_insets_with_chain(&bg_tree, None, chain_master);
     let paragraph_spacing = resolve_slide_paragraph_spacing(&bg_tree);
-    let paragraph_bullets = resolve_slide_paragraph_bullets(&bg_tree);
+    let paragraph_bullets =
+        resolve_slide_paragraph_bullets_with_chain(&bg_tree, None, chain_master, None);
     let mut images = resolve_slide_images(&bg_tree, package, part_name);
 
     // Same fill-overlay substitution the slide's own assembly applies
@@ -1602,14 +1679,15 @@ struct SlideRenderInputs {
 /// - `layout.shape` — [`build_glyph_runs`] (LR-A9 itemization + shaping;
 ///   this workspace does those inside one call, so the trace cannot split
 ///   `layout.itemize` out of it and does not pretend to).
-/// - `layout.geom` — [`table_cell_paint_additions`] and the three
-///   `Vec::extend`s that flatten its synthetic per-cell shapes/strokes/
-///   glyph runs into the scene. SPEC-19's table glosses `layout.geom` as
-///   "preset evaluation + flatten"; per-cell rectangle evaluation followed
-///   by flattening into the drawable list is the closest existing entry,
-///   and naming it here is a documented interpretive choice (the same
-///   posture `crate::obs`'s own doc comment took for `api.dispatch`), not
-///   a registry-disciplined reading.
+/// - `layout.geom` — [`table_cell_paint_additions`] and
+///   [`diagram_paint_additions`], and the `Vec::extend`s that flatten each
+///   one's synthetic shapes/fills/strokes/kinds/glyph runs into the scene.
+///   SPEC-19's table glosses `layout.geom` as "preset evaluation +
+///   flatten"; per-cell/per-dsp-shape rectangle evaluation followed by
+///   flattening into the drawable list is the closest existing entry for
+///   both, and naming it here is a documented interpretive choice (the
+///   same posture `crate::obs`'s own doc comment took for `api.dispatch`),
+///   not a registry-disciplined reading.
 fn resolve_slide_render_inputs(
     pptx_bytes: &[u8],
     part_name: &str,
@@ -1643,6 +1721,7 @@ fn resolve_slide_render_inputs(
         soft_edges,
         tables,
         line_ends,
+        diagrams,
     } = resolved;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -1671,12 +1750,18 @@ fn resolve_slide_render_inputs(
     // off `gf.id` for paint purposes), so keeping it in `scene` is a
     // structural no-op for the raster backend's own per-shape paint loop
     // (no `fills`/`strokes`/`glyph_runs` entry ever matches it either).
-    let (fills, mut strokes, shadows, soft_edges) = trace.time("scene.build", || {
+    // **`diagrams`' own frame ids are the third deliberate exception**:
+    // the identical anchor-only role tables' frames play, for
+    // `diagram_paint_additions` below -- the dsp shapes' frame-relative
+    // offsets need the frame's own resolved `device_aabb` top-left, and
+    // the frame id itself likewise never gains any paint entry.
+    let (mut fills, mut strokes, shadows, soft_edges) = trace.time("scene.build", || {
         if !unpaintable.is_empty() {
             scene.shapes.retain(|s| {
                 !unpaintable.contains(&s.id)
                     || ole_objects.contains(&s.id)
                     || tables.iter().any(|(id, _)| *id == s.id)
+                    || diagrams.iter().any(|(id, _)| *id == s.id)
             });
         }
         let fills: Vec<(ObjectId, Rgba8)> = fills
@@ -1731,13 +1816,26 @@ fn resolve_slide_render_inputs(
     // (never replacing anything already resolved above) -- see
     // `table_cell_paint_additions`'s own doc comment for the exact v1
     // scope (grid + plain hairline border + plain black top-left text,
-    // no banding/merge/per-cell fill/vertical alignment).
+    // no banding/merge/per-cell fill/vertical alignment). SmartArt dsp
+    // fallbacks use the same synthetic-shape append mechanism, one shape
+    // per `dsp:sp` (plus its own fill/stroke/kind/glyph-run entries) --
+    // see `diagram_paint_additions`'s own doc comment for the exact v1
+    // scope. Both share this stage: SPEC-19 glosses `layout.geom` as
+    // "preset evaluation + flatten" and both are exactly that.
+    let mut kinds = kinds;
     trace.time("layout.geom", || {
         let (cell_shapes, cell_strokes, cell_glyph_runs) =
             table_cell_paint_additions(&tables, &scene);
         scene.shapes.extend(cell_shapes);
         strokes.extend(cell_strokes);
         glyph_runs.extend(cell_glyph_runs);
+        let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
+            diagram_paint_additions(&diagrams, &scene);
+        scene.shapes.extend(dsp_shapes);
+        fills.extend(dsp_fills);
+        strokes.extend(dsp_strokes);
+        kinds.extend(dsp_kinds);
+        glyph_runs.extend(dsp_glyph_runs);
     });
     trace.counter("count", tables.len() as u64);
     trace.counter("shapes", scene.shapes.len() as u64);
@@ -1918,6 +2016,135 @@ fn table_cell_paint_additions(
     (shapes, strokes, glyph_runs)
 }
 
+/// Turn every resolved SmartArt dsp fallback on this slide
+/// ([`SlideSceneWithFills::diagrams`]) into paint parameters the
+/// existing raster pipeline already understands — the exact
+/// [`table_cell_paint_additions`] mechanism (brand-new synthetic
+/// [`ResolvedShape`]s + parallel paint tables, appended by the caller,
+/// **zero new `xenon_raster` API surface**), applied to a diagram's own
+/// pre-laid-out `dsp:sp` shapes instead of a table's derived cell grid.
+///
+/// **Geometry**: each `dsp:sp`'s box is the frame's own resolved
+/// top-left corner ([`ResolvedShape::device_aabb`] of the `scene.shapes`
+/// entry matching the diagram's graphic-frame id — kept in `scene` by
+/// `resolve_slide_render_inputs`'s retain-filter carve-out for exactly
+/// this lookup) plus the shape's own authored frame-relative `a:off`,
+/// with its authored `a:ext` verbatim — 1:1 EMU, no rescale for a
+/// post-generation frame resize (dsp canvas != frame ext) and no
+/// ancestor-group scale composition; `crate::diagram`'s own module doc
+/// comment carries both disclosed limits (the driving fixture is
+/// identity on both counts). Synthetic ids are
+/// `frame_id.child_key(":dsp{i}")` (document order), the same SPEC-01
+/// §5.1 parent-relative scheme table cells' `:tr{r}:tc{c}` uses.
+///
+/// **Paint**: fill and stroke are the shape's own already-resolved
+/// scheme colors ([`crate::diagram::ResolvedDiagramShape`] — absent =
+/// no entry = nothing painted, never a fabricated default), converted
+/// through the same [`resolved_color_to_rgba8`] as every other color;
+/// no `widths`/`styles` entry (the raster default hairline applies —
+/// the authored `a:ln@w` is not read in this slice); a non-[`PathKind::
+/// Rect`] preset contributes a `kinds` entry through the same
+/// absent-means-Rect convention as [`slide_path_kinds`].
+///
+/// **Text**: mostly identical to table cells — top-left inset
+/// ([`DEFAULT_INSET_L_EMU`]/[`TextInsets::default`]'s ECMA constants),
+/// one line per paragraph, never wrapped, shaped against
+/// [`CARLITO_REGULAR`]; the authored `anchor="ctr"`/`algn="ctr"`
+/// centering is still a disclosed first-slice gap (`crate::diagram`'s
+/// module doc comment). Character color is `dsp.text_color`
+/// ([`crate::diagram::ResolvedDiagramShape::text_color`], the shape's
+/// own `dsp:style/a:fontRef` scheme color) when resolved, else plain
+/// black — the same "resolved-or-honest-default" posture every other
+/// color in this function already has, not the flat black the v1 slice
+/// originally shipped.
+///
+/// A diagram whose frame never resolved a `p:xfrm` (absent from
+/// `scene`) contributes nothing — same skip as tables'.
+fn diagram_paint_additions(
+    diagrams: &[(ObjectId, Vec<ResolvedDiagramShape>)],
+    scene: &ResolvedScene,
+) -> (
+    Vec<ResolvedShape>,
+    Vec<(ObjectId, Rgba8)>,
+    Vec<(ObjectId, Rgba8)>,
+    Vec<(ObjectId, PathKind)>,
+    Vec<(ObjectId, GlyphRunPaint)>,
+) {
+    let mut shapes = Vec::new();
+    let mut fills = Vec::new();
+    let mut strokes = Vec::new();
+    let mut kinds = Vec::new();
+    let mut glyph_runs = Vec::new();
+
+    for (frame_id, dsp_shapes) in diagrams {
+        let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
+            continue; // frame never resolved a p:xfrm -- nothing to anchor to
+        };
+        let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
+
+        for (i, dsp) in dsp_shapes.iter().enumerate() {
+            let id = frame_id.child_key(&format!(":dsp{i}"));
+            shapes.push(ResolvedShape {
+                id,
+                transform: Affine2Fx::IDENTITY,
+                local_off: (
+                    origin_x.saturating_add(dsp.off_emu.0),
+                    origin_y.saturating_add(dsp.off_emu.1),
+                ),
+                local_ext: dsp.ext_emu,
+                rot_60kdeg: 0,
+                flip_h: false,
+                flip_v: false,
+            });
+            if let Some(fill) = dsp.fill {
+                fills.push((id, resolved_color_to_rgba8(fill)));
+            }
+            if let Some(line) = dsp.line {
+                strokes.push((id, resolved_color_to_rgba8(line)));
+            }
+            if dsp.kind != PathKind::Rect {
+                kinds.push((id, dsp.kind));
+            }
+
+            let text_color = dsp
+                .text_color
+                .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
+            for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
+                let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
+                for run in paragraph {
+                    let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+                    let glyphs =
+                        reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR).unwrap_or_default();
+                    let line_top_offset_emu = shape_line_top_offset_emu(
+                        TextInsets::default(),
+                        sz_centipt,
+                        Some(CARLITO_REGULAR),
+                    );
+                    glyph_runs.push((
+                        id,
+                        GlyphRunPaint {
+                            line_index,
+                            sz_centipt,
+                            color: text_color,
+                            bold: false,
+                            italic: false,
+                            font_bytes: None,
+                            underline: xenon_raster::backend::TextDecoration::None,
+                            strike: xenon_raster::backend::TextDecoration::None,
+                            baseline_shift_pct1000: 0,
+                            line_start_offset_emu: DEFAULT_INSET_L_EMU,
+                            line_top_offset_emu,
+                            glyphs,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    (shapes, fills, strokes, kinds, glyph_runs)
+}
+
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color
 /// type) -> [`Rgba8`] (the raster backend's own paint-parameter type) —
 /// a plain field copy, factored out to a named function (rather than an
@@ -2091,6 +2318,15 @@ fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic
 /// Both are documented, narrower-than-ECMA first-slice gaps, not silent
 /// ones — see this function's own bullet-painting pass, right before its
 /// final `out` return, for the exact mechanics.
+///
+/// **Vertical anchor** (`a:bodyPr@anchor` via [`TextInsets::anchor`]): a
+/// `ctr`/`b`-anchored shape's whole finalized line stack is shifted by
+/// one uniform per-shape delta at the end of the vertical-origin pass —
+/// before the bullet pass, so a bullet's own algebraic baseline
+/// reconstruction reads the already-anchored reference line and lands on
+/// the same line without any anchor-awareness of its own. See the inline
+/// comment on that pass for the measured block-height model and the real
+/// `poi_bug58144-headers-footers-2007.pptx` fixture evidence.
 #[allow(clippy::too_many_arguments)]
 fn build_glyph_runs(
     text_runs: Vec<ResolvedTextRun>,
@@ -2506,6 +2742,82 @@ fn build_glyph_runs(
                 .saturating_add(current_gap_emu)
                 .saturating_add(running_baseline_emu)
                 .saturating_sub(own_index_advance_emu);
+        }
+        // **Vertical anchor** (`a:bodyPr@anchor`, `TextInsets::anchor`'s
+        // own doc comment has the chain and the real fixture bug): with
+        // every baseline of this shape now final, re-anchor the whole
+        // line stack for `ctr`/`b` by one uniform delta. The text block's
+        // own extent is measured off the finalized baselines themselves
+        // -- top = first baseline minus the first line's full (unscaled)
+        // winAscent, bottom = last baseline plus the last line's full
+        // (unscaled) winDescent -- and the block is placed at
+        // `(inner_h - block_h) * f` below the top inset (f = 1/2 for
+        // `ctr`, 1 for `b`; inner_h = shape height minus both vertical
+        // insets). **Unscaled deliberately, including for a title's own
+        // 85% `line_spacing_pct1000`**: measured against the real
+        // PowerPoint export of `Test_Examples/pptx/
+        // poi_bug58144-headers-footers-2007.pptx` slide1 (960x720), the
+        // full-metric block predicts the ctr-anchored 44pt title's ink
+        // within ~1px (+44.9px computed vs +44 measured) where the
+        // 85%-scaled block lands ~2px high (+41.9px) -- PowerPoint's own
+        // anchoring measures the line cell, not the squeezed first-
+        // baseline placement. `Top` (and `Justify`/`Distribute`, both
+        // top-anchored in effect for this narrow slice) shifts nothing --
+        // byte-identical to every render before this pass existed. A
+        // shape missing from the scene, or font bytes without usable
+        // OS/2 metrics, skips the shift entirely (REL-REQ-5: degrade to
+        // the historical top-anchored render, never a half-computed
+        // shift). An overflowing block (negative free space) still
+        // re-anchors -- real PowerPoint lets ctr-anchored overflow spill
+        // both ways rather than clamping to the top.
+        if matches!(insets.anchor, AnchorKind::Center | AnchorKind::Bottom) && end > k {
+            let baseline_of = |g: &GlyphRunPaint| {
+                (i64::from(g.line_index) + 1)
+                    .saturating_mul(i64::from(g.sz_centipt) * 127)
+                    .saturating_add(g.line_top_offset_emu)
+            };
+            let first = &out[k].1;
+            let last = &out[end - 1].1;
+            let shape_h_emu = scene
+                .shapes
+                .iter()
+                .find(|s| s.id == shape_id)
+                .map(|s| s.local_ext.1);
+            let first_ratios = first.font_bytes.and_then(win_ascent_descent_ratios_pct1000);
+            let last_ratios = last.font_bytes.and_then(win_ascent_descent_ratios_pct1000);
+            if let (Some(shape_h_emu), Some((asc_pct1000, _)), Some((_, desc_pct1000))) =
+                (shape_h_emu, first_ratios, last_ratios)
+            {
+                let b_first = baseline_of(first);
+                let b_last = baseline_of(last);
+                let ascent_emu = round_emu(
+                    i128::from(i64::from(first.sz_centipt) * 127) * i128::from(asc_pct1000),
+                    100_000,
+                );
+                let descent_emu = round_emu(
+                    i128::from(i64::from(last.sz_centipt) * 127) * i128::from(desc_pct1000),
+                    100_000,
+                );
+                let inner_h_emu = shape_h_emu - insets.t - insets.b;
+                let block_h_emu = (b_last - b_first)
+                    .saturating_add(ascent_emu)
+                    .saturating_add(descent_emu);
+                let free_emu = inner_h_emu.saturating_sub(block_h_emu);
+                let block_top_emu = match insets.anchor {
+                    AnchorKind::Center => round_emu(i128::from(free_emu), 2),
+                    _ => free_emu,
+                };
+                let delta_emu = insets
+                    .t
+                    .saturating_add(block_top_emu)
+                    .saturating_add(ascent_emu)
+                    .saturating_sub(b_first);
+                if delta_emu != 0 {
+                    for (_, g) in &mut out[k..end] {
+                        g.line_top_offset_emu = g.line_top_offset_emu.saturating_add(delta_emu);
+                    }
+                }
+            }
         }
         k = end;
     }
@@ -4811,6 +5123,85 @@ mod build_glyph_runs_wrapping_tests {
              run's own width independently"
         );
         assert_eq!(glyph_runs[1].1.line_start_offset_emu, expected_offset);
+    }
+
+    // -- vertical anchor (`TextInsets::anchor`, the end-of-vertical-pass
+    // re-anchor -- see `build_glyph_runs`'s own doc comment for the
+    // `poi_bug58144-headers-footers-2007.pptx` fixture evidence) --
+
+    /// A ctr-anchored single-line shape shifts down by exactly
+    /// `(inner_h - block_h)/2` past its top-anchored placement, and a
+    /// b-anchored one by the full free space -- both reconstructed here
+    /// from the same public metrics the production pass reads
+    /// (`win_ascent_descent_ratios_pct1000`), against the top-anchored
+    /// render of the identical input as the baseline.
+    #[test]
+    fn build_glyph_runs_centers_and_bottoms_an_anchored_single_line_against_the_free_space() {
+        let shape_id = ObjectId::from_key("anchor_ctr#1");
+        let sz_centipt = 1800;
+        let shape_h_emu = 914_400i64; // scene_with_shape_width's own height
+        let insets_of = |anchor| {
+            [(
+                shape_id,
+                TextInsets {
+                    l: 0,
+                    t: 0,
+                    r: 0,
+                    b: 0,
+                    line_spacing_pct1000: 100_000,
+                    anchor,
+                },
+            )]
+        };
+        let render = |anchor| {
+            let run = run_with_text(shape_id, 0, 0, "Hello world", sz_centipt);
+            let width = total_advance(&run.glyphs_emu) + 1_000_000;
+            let scene = scene_with_shape_width(shape_id, width);
+            build_glyph_runs(vec![run], &[], &[], &insets_of(anchor), &[], &[], &scene)
+        };
+        let top = render(AnchorKind::Top);
+        let ctr = render(AnchorKind::Center);
+        let bottom = render(AnchorKind::Bottom);
+        assert_eq!(top.len(), 1);
+        assert_eq!(ctr.len(), 1);
+        assert_eq!(bottom.len(), 1);
+
+        let (asc_pct1000, desc_pct1000) =
+            win_ascent_descent_ratios_pct1000(CARLITO_REGULAR).expect("bundled font has OS/2");
+        let sz_emu = i64::from(sz_centipt) * 127;
+        let block_h_emu = round_emu(i128::from(sz_emu) * i128::from(asc_pct1000), 100_000)
+            + round_emu(i128::from(sz_emu) * i128::from(desc_pct1000), 100_000);
+        let free_emu = shape_h_emu - block_h_emu;
+        assert!(
+            free_emu > 0,
+            "an 18pt line must fit a 914400-EMU-tall shape with room to \
+             spare, or this test's own arithmetic is wrong"
+        );
+        let ctr_delta = ctr[0].1.line_top_offset_emu - top[0].1.line_top_offset_emu;
+        let bottom_delta = bottom[0].1.line_top_offset_emu - top[0].1.line_top_offset_emu;
+        assert_eq!(
+            ctr_delta,
+            round_emu(i128::from(free_emu), 2),
+            "ctr must shift the line stack down by exactly half the free \
+             space"
+        );
+        assert_eq!(
+            bottom_delta, free_emu,
+            "b must shift the line stack down by the full free space"
+        );
+        assert_eq!(
+            top[0].1.line_top_offset_emu,
+            {
+                let run = run_with_text(shape_id, 0, 0, "Hello world", sz_centipt);
+                let width = total_advance(&run.glyphs_emu) + 1_000_000;
+                let scene = scene_with_shape_width(shape_id, width);
+                build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene)[0]
+                    .1
+                    .line_top_offset_emu
+            },
+            "Top must stay byte-identical to the no-insets-entry render -- \
+             the anchor pass must not move a top-anchored shape at all"
+        );
     }
 
     #[test]

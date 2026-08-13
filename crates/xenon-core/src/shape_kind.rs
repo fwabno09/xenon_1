@@ -46,6 +46,7 @@ use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_raster::scene::{PathKind, CUSTOM_POLYGON_MAX_POINTS};
 use xenon_xml::emit::UnknownBag;
 
+use crate::diagram::diagram_data_rel_id_in_graphic_frame_bag;
 use crate::table::{table_in_graphic_frame_bag, RawTable};
 
 /// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:prstGeom` child and
@@ -63,7 +64,29 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
         .map(|e| e.bytes.as_slice())?;
     let text = std::str::from_utf8(prst_geom_bytes).ok()?;
     let prst = extract_own_attr(text, 0, "prst")?;
-    Some(match prst.as_str() {
+    Some(preset_name_kind(&prst, text))
+}
+
+/// The `@prst` name -> [`PathKind`] mapping itself, factored out of
+/// [`prst_geom_kind`] (which still owns finding the `<a:prstGeom>` bag
+/// entry and extracting `@prst` from it) so [`crate::diagram`]'s
+/// `dsp:sp` reader — which holds a parsed `RawTree`, not a raw
+/// `UnknownBag` span — can reuse the single mapping table instead of
+/// duplicating thirty preset-name arms that would inevitably drift.
+///
+/// `av_lst_text` is the span the `avLst` guide extractors scan
+/// ([`extract_adj_guide_value`]/[`extract_named_adj_guide_value`] — for
+/// [`prst_geom_kind`] it is the whole captured `<a:prstGeom>...` span,
+/// unchanged behavior). A caller with no raw span to offer passes `""`:
+/// every `adj` guide then resolves to its ECMA-376 documented default,
+/// exactly the state an authored-but-empty `<a:avLst/>` already
+/// produces — a disclosed narrowing for such callers (an authored
+/// non-default guide override they cannot surface is not read), not a
+/// silent one; `crate::diagram`'s own doc comment carries it.
+#[must_use]
+pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
+    let text = av_lst_text;
+    match prst {
         // `flowChartConnector`'s own ECMA-376 preset-geometry definition
         // is the identical inscribed-circle path as `ellipse`. Verified
         // this round (against a real `presetShapeDefinitions.xml` copy,
@@ -214,7 +237,7 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
             adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(SNIP2SAME_DEFAULT_ADJ2),
         },
         _ => PathKind::Rect,
-    })
+    }
 }
 
 /// ECMA-376's own documented default `adj`/`adj1` guide value shared by
@@ -626,12 +649,15 @@ pub const OLE_OBJECT_GRAPHIC_DATA_URI: &str =
 /// them outright the way every other `GraphicFrame` kind still is, routing
 /// them instead to `xenon_raster`'s own dedicated OLE-placeholder paint
 /// step. A `graphic_ref` that is `None` or names some other URI (chart,
-/// SmartArt, table, an unrecognized extension, an absent/unparseable
+/// an unrecognized extension, an absent/unparseable
 /// `a:graphicData@uri`, ...) is never returned here — those keep today's
 /// pre-existing "resolved geometry, never painted" behavior completely
 /// unchanged; this function's whole job is picking out the one sub-kind
 /// this round adds explicit placeholder rendering for, not reclassifying
-/// every `GraphicFrame` kind at once.
+/// every `GraphicFrame` kind at once. (Tables and SmartArt diagrams,
+/// once also in that never-painted remainder, each since gained their
+/// own separate carve-out — [`slide_table_frame_ids`]/[`slide_tables`]
+/// and [`slide_diagram_frames`] below.)
 #[must_use]
 pub fn slide_ole_object_ids(tree: &ShapeTree) -> Vec<ObjectId> {
     let mut out = Vec::new();
@@ -749,6 +775,61 @@ fn collect_tables(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, RawTable)>) {
                 }
             }
             ShapeNode::Group(g) => collect_tables(&g.children, out),
+            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
+/// Recognized `a:graphicData@uri` for SmartArt/DrawingML-diagram graphic
+/// frames (ECMA-376's own registered graphic-type URI for `dgm:relIds`
+/// content) — the *third* [`GraphicFrame`] sub-kind carved out of
+/// [`slide_unpaintable_ids`]'s blanket filter, mirroring
+/// [`OLE_OBJECT_GRAPHIC_DATA_URI`]'s/[`TABLE_GRAPHIC_DATA_URI`]'s exact
+/// precedent. Real value confirmed against this project's own
+/// `Test_Examples/pptx/lo_oox_smartart-groupshape.pptx` slide1 "Diagram
+/// 3" frame's raw XML (see [`crate::diagram`]'s own module doc comment
+/// for the full fixture account).
+///
+/// [`GraphicFrame`]: xenon_model::tree::GraphicFrame
+pub const DIAGRAM_GRAPHIC_DATA_URI: &str =
+    "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+
+/// Every diagram frame on `tree` (descending into groups) paired with
+/// its own `dgm:relIds@r:dm` data-part rel id: the
+/// [`DIAGRAM_GRAPHIC_DATA_URI`] classification (URI-only, from the
+/// already-mined `graphic_ref`, same posture as
+/// [`slide_table_frame_ids`]), joined against
+/// [`crate::diagram::diagram_data_rel_id_in_graphic_frame_bag`]'s scan
+/// of each matching frame's `unknown` bag — the exact
+/// "classification here, content extraction in the sibling module"
+/// split [`slide_tables`]/[`crate::table`] already established. A
+/// diagram-URI frame with no scannable `r:dm` (nothing to chase into
+/// the package) contributes nothing and keeps today's pre-existing
+/// "resolved geometry, never painted" behavior — the same graceful
+/// degrade [`crate::diagram::resolve_slide_diagrams`] applies at every
+/// later step of the dsp chain too.
+#[must_use]
+pub fn slide_diagram_frames(tree: &ShapeTree) -> Vec<(ObjectId, String)> {
+    let mut out = Vec::new();
+    collect_diagram_frames(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_diagram_frames(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, String)>) {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) => {
+                let is_diagram = gf
+                    .graphic_ref
+                    .as_ref()
+                    .is_some_and(|r| r.uri == DIAGRAM_GRAPHIC_DATA_URI);
+                if is_diagram {
+                    if let Some(rid) = diagram_data_rel_id_in_graphic_frame_bag(&gf.unknown) {
+                        out.push((gf.id, rid));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_diagram_frames(&g.children, out),
             ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
         }
     }
