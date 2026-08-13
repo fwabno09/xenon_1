@@ -1083,38 +1083,62 @@ fn paint_scene(
                 if let Some(points) = kind.curve_points(w, h) {
                     if let Some(stroke) = stroke {
                         backend.stroke_quad_curve(&quad, &points, stroke, width_px, style);
-                        // Connector arrowheads: the same `line_ends`
-                        // mechanism and `quad.corners[0]`/`quad.corners[2]`
-                        // tip points the `PathKind::Rect` arm's own comment
-                        // above explains (every `curvedConnector*` preset's
-                        // own fetched path starts its `moveTo` at local
-                        // `(l,t)` and ends its final segment at `(r,b)`,
-                        // byte-identical to the straight-connector case).
-                        // Disclosed narrower scope: this reuses the Rect
-                        // arm's own straight corner-to-corner direction
-                        // approximation rather than the curve's own true
-                        // end tangent (which would need one of `points`'
-                        // own control points mapped through this shape's
-                        // affine transform -- that mapping lives only
-                        // inside `crate::backend`'s own private path
-                        // builders today) -- not a regression versus this
-                        // shape's pre-fix `PathKind::Rect` rendering, which
-                        // used this identical approximation.
+                        // Connector arrowheads: `quad.corners[0]`/
+                        // `quad.corners[2]` are still the right *tip*
+                        // points (every `curvedConnector*` preset's own
+                        // fetched path starts its `moveTo` at local `(l,t)`
+                        // and ends its final segment at `(r,b)`, byte-
+                        // identical to the straight-connector case the
+                        // `PathKind::Rect` arm above uses) -- but unlike
+                        // that arm, the *direction* the arrowhead points
+                        // along must **not** reuse the straight corner-to-
+                        // corner approximation: for a genuinely curved
+                        // path the tangent at each endpoint generally
+                        // differs from the straight line between the two
+                        // endpoints (confirmed bug, `Test_Examples/pptx/
+                        // lo_oox_curvedConnectors.pptx` slide1's two
+                        // `curvedConnector3`/`curvedConnector5` tail
+                        // arrows: a rotated-looking triangle plus a stray
+                        // stroke "stem" poking out past it, both explained
+                        // by the wrong direction leaving the curve's own
+                        // terminal stroke pixels uncovered). Instead, use
+                        // the curve's own adjacent control point --
+                        // `points[1]` for the head end (`points[0]` is the
+                        // start), `points[len-2]` for the tail end
+                        // (`points[len-1]` is the end) -- which is exactly
+                        // the standard cubic-Bezier tangent-at-endpoint
+                        // construction (tangent at t=0 is `P1-P0`, at t=1
+                        // is `P3-P2`), mapped into device space through
+                        // `quad_polygon_device_points` (the identical
+                        // local-to-device affine map `quad_curve_path`
+                        // itself used to stroke this same curve just
+                        // above, an affine map sends a Bezier's own
+                        // tangent line to the mapped curve's tangent line
+                        // exactly, so this is not an approximation).
                         if let Some(&(_, ends)) = line_ends.iter().find(|(id, _)| *id == src.id) {
                             let head_tip = quad.corners[0];
                             let tail_tip = quad.corners[2];
+                            let device_points = quad_polygon_device_points(&quad, &points);
                             if ends.head {
-                                if let Some(tri) =
-                                    arrowhead_triangle_points(head_tip, tail_tip, width_px)
-                                {
-                                    backend.fill_triangle(tri, stroke);
+                                if let Some(&other) = device_points.get(1) {
+                                    if let Some(tri) =
+                                        arrowhead_triangle_points(head_tip, other, width_px)
+                                    {
+                                        backend.fill_triangle(tri, stroke);
+                                    }
                                 }
                             }
                             if ends.tail {
-                                if let Some(tri) =
-                                    arrowhead_triangle_points(tail_tip, head_tip, width_px)
-                                {
-                                    backend.fill_triangle(tri, stroke);
+                                let other = device_points
+                                    .len()
+                                    .checked_sub(2)
+                                    .and_then(|i| device_points.get(i));
+                                if let Some(&other) = other {
+                                    if let Some(tri) =
+                                        arrowhead_triangle_points(tail_tip, other, width_px)
+                                    {
+                                        backend.fill_triangle(tri, stroke);
+                                    }
                                 }
                             }
                         }
@@ -2064,20 +2088,27 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// filled-triangle arrowhead decoration at whichever end(s)
 /// [`LineEndArrows`] marks (`a:ln/a:headEnd`/`a:tailEnd@type="triangle"`/
 /// `"arrow"`, connector (`p:cxnSp`) line-end decorations that were
-/// previously authored and silently never painted). Only reaches
-/// [`PathKind::Rect`] nodes (the `kind` every connector still resolves
-/// to — no dedicated `PathKind` exists for a line/connector preset,
-/// [`crate::scene`]'s own honesty note); a shape absent from
-/// `line_ends`, or one painted as any other `PathKind`, renders exactly
-/// as before this parameter existed, so this is behavior-identical
-/// whenever `line_ends` is empty. Each triangle paints in the shape's
-/// own resolved `strokes` color (no entry there ⇒ no arrowhead either,
-/// the same "absent = no paint, never a fabricated default" posture
-/// every other paint parameter in this module already has) and is sized
-/// proportional to the shape's own resolved `width_px` — see
-/// [`arrowhead_triangle_points`]'s own doc comment for the exact
-/// geometry and this feature's disclosed v1 scope (`triangle`/`arrow`
-/// end types only, one fixed size).
+/// previously authored and silently never painted). Reaches
+/// [`PathKind::Rect`] nodes (the `kind` every *straight* connector still
+/// resolves to — no dedicated `PathKind` exists for a straight line/
+/// connector preset, [`crate::scene`]'s own honesty note) and, since the
+/// `curvedConnector2`–`5` preset family landed, [`PathKind::
+/// CurvedConnector2`]/[`PathKind::CurvedConnector3`]/[`PathKind::
+/// CurvedConnector4`]/[`PathKind::CurvedConnector5`] nodes too — each
+/// arm orients its own arrowhead along its own true endpoint direction
+/// (the straight corner-to-corner line for `Rect`, the curve's own
+/// tangent at `t=0`/`t=1` for the four curved kinds — see the
+/// `CurvedConnector*` match arm's own comment in [`paint_scene`]); a
+/// shape absent from `line_ends`, or one painted as any other
+/// `PathKind`, renders exactly as before this parameter existed, so
+/// this is behavior-identical whenever `line_ends` is empty. Each
+/// triangle paints in the shape's own resolved `strokes` color (no
+/// entry there ⇒ no arrowhead either, the same "absent = no paint,
+/// never a fabricated default" posture every other paint parameter in
+/// this module already has) and is sized proportional to the shape's
+/// own resolved `width_px` — see [`arrowhead_triangle_points`]'s own
+/// doc comment for the exact geometry and this feature's disclosed v1
+/// scope (`triangle`/`arrow` end types only, one fixed size).
 #[allow(clippy::too_many_arguments)]
 pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
     resolved: &ResolvedScene,
@@ -3219,6 +3250,105 @@ mod tests {
             px(&plain, 200, 100),
             px(&arrowed, 200, 100),
             "the line's own interior must render identically either way"
+        );
+    }
+
+    /// The confirmed bug (`Test_Examples/pptx/lo_oox_curvedConnectors.pptx`
+    /// slide1's `curvedConnector3`/`curvedConnector5` tail arrows): the
+    /// `PathKind::CurvedConnector2/3/4/5` arm used to orient its arrowhead
+    /// along the straight `quad.corners[0]`-to-`quad.corners[2]` diagonal
+    /// (the same approximation the genuinely-straight `PathKind::Rect` arm
+    /// uses), not the curve's own tangent at its terminal point -- visibly
+    /// wrong whenever the curve's own tangent differs from that diagonal,
+    /// which it does here by construction.
+    ///
+    /// A `CurvedConnector3 { adj1: 50_000 }` (the preset's own documented
+    /// default) shape, 200x100px unrotated (off `(100,100)`, ext
+    /// `(200,100)`, matching this module's own `shape` test helper's px-
+    /// per-EMU convention), 4px stroke, both ends marked: hand-derived from
+    /// [`crate::scene::PathKind::curve_points`]'s own documented formula
+    /// (`x2=100,x1=50,x3=150` at this `w=200,h=100`) and this module's own
+    /// [`quad_ellipse_transform`]-equivalent local-to-device map, this
+    /// shape's *true* end tangents are exactly horizontal at both ends
+    /// (head: local `p0=(0,0)` to control `(50,0)`, same device `y`; tail:
+    /// local control `(150,100)` to end `(200,100)`, same device `y`) --
+    /// unlike the old diagonal approximation (`(100,100)` to `(300,200)`,
+    /// a visibly non-horizontal ~26.57-degree direction). The four sample
+    /// points below (each >=3.7 device-px from every relevant triangle
+    /// edge and >=3.8px from the curve's own stroked centerline, so
+    /// tiny_skia's own edge antialiasing cannot blur the assertion either
+    /// way -- exact values independently computed and margin-checked, not
+    /// guessed) distinguish the two orientations directly: two sit only
+    /// inside the *correct* horizontal-tangent triangle (must paint), two
+    /// sit only inside the *old, wrong* diagonal triangle the pre-fix code
+    /// would have produced (must stay unpainted post-fix).
+    #[test]
+    fn curved_connector_arrowhead_follows_the_curves_own_tangent_not_the_corner_diagonal() {
+        use crate::backend::LineEndArrows;
+        use crate::image::decode_png;
+
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![shape("cxn#1", (952_500, 952_500), (1_905_000, 952_500))],
+            notes: vec![],
+        };
+        let id = ObjectId::from_key("cxn#1");
+        let kinds = [(id, PathKind::CurvedConnector3 { adj1: 50_000 })];
+        let strokes = [(id, Rgba8::BLACK)];
+        let widths = [(id, 38_100)]; // 4px
+        let line_ends = [(
+            id,
+            LineEndArrows {
+                head: true,
+                tail: true,
+            },
+        )];
+
+        let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+            &resolved, &[], &kinds, &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
+            &[], &[], &[], None, None, &line_ends,
+        )
+        .expect("render succeeds");
+        let img = decode_png(&bytes).expect("valid PNG");
+
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * img.width + x) * 4) as usize;
+            [
+                img.premultiplied_rgba[i],
+                img.premultiplied_rgba[i + 1],
+                img.premultiplied_rgba[i + 2],
+                img.premultiplied_rgba[i + 3],
+            ]
+        };
+        const BLACK: [u8; 4] = [0, 0, 0, 255];
+        const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+        assert_eq!(
+            px(284, 203),
+            BLACK,
+            "tail arrowhead: must paint inside the curve's true (horizontal-\
+             tangent) triangle"
+        );
+        assert_eq!(
+            px(287, 190),
+            WHITE,
+            "tail arrowhead: must NOT paint here -- inside only the old, \
+             wrong diagonal-approximation triangle, well clear of both the \
+             correct triangle and the curve's own stroked centerline"
+        );
+        assert_eq!(
+            px(116, 97),
+            BLACK,
+            "head arrowhead: must paint inside the curve's true (horizontal-\
+             tangent) triangle"
+        );
+        assert_eq!(
+            px(113, 110),
+            WHITE,
+            "head arrowhead: must NOT paint here -- inside only the old, \
+             wrong diagonal-approximation triangle, well clear of both the \
+             correct triangle and the curve's own stroked centerline"
         );
     }
 

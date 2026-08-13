@@ -4,6 +4,111 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-second run**: fixes the connector-arrowhead orientation
+  bug on `curvedConnector*` shapes — the confirmed bug: the user zoomed
+  into `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's two
+  `p:cxnSp` connectors (`curvedConnector5`/`curvedConnector3`, both
+  `a:ln/a:tailEnd type="triangle"`) against a real PowerPoint COM export
+  of the same fixture and found Xenon's arrowhead triangles rotated to a
+  visibly wrong angle, plus a stray thin stroke "stem" poking out past
+  the triangle's own footprint — "a lopsided flag, not a clean arrowhead"
+  (the user's own description, independently reproduced: side-by-side
+  crops below).
+  **Root cause, verified by reading the actual code path** (confirming
+  the user's own working hypothesis, not just assuming it): the
+  hundred-seventeenth run's own `curvedConnector2`–`5` landing reused
+  the genuinely-straight `PathKind::Rect` arm's arrowhead mechanism
+  as-is — `arrowhead_triangle_points(tip, other_end, width_px)` orients
+  the triangle along the vector from `other_end` to `tip`, and both arms
+  passed `quad.corners[0]`/`quad.corners[2]` (the shape's own opposite
+  bounding-box corners) as `tip`/`other_end`. For a `Rect`-painted
+  straight connector this is exact (the stroke itself is that same
+  straight line). For a `curvedConnector*` shape, `quad.corners[0]`/`[2]`
+  are still the *correct tip points* (every preset's own fetched path
+  starts at local `(l,t)` and ends at `(r,b)`) but the corner-to-corner
+  vector is generally **not** the curve's own tangent direction at that
+  endpoint — the hundred-seventeenth run's own doc comment already
+  disclosed this narrower scope explicitly, it just hadn't visibly bitten
+  yet. Both reported symptoms trace to this one root cause, not two
+  separate bugs: the wrongly-rotated triangle no longer sits collinear
+  with the curve's own stroke near the endpoint, so a piece of the
+  curve's terminal tangent segment — which the correctly-oriented
+  triangle would otherwise fully cover, the same way the straight-line
+  case relies on exact collinearity — remains visible past/beside it,
+  reading as a stray "stem".
+  **Fix**: `crates/xenon-raster/src/render.rs`'s `CurvedConnector2/3/4/5`
+  match arm in `paint_scene` now derives the direction vector from the
+  curve's own adjacent control point instead of the opposite corner —
+  `points[1]` for the head end (`points[0]` is the `moveTo` start),
+  `points[len-2]` for the tail end (`points[len-1]` is the final
+  segment's own end) — the standard cubic-Bezier tangent-at-endpoint
+  construction (tangent at `t=0` is `P1-P0`, at `t=1` is `P3-P2`),
+  mapped into device space via `quad_polygon_device_points` (already
+  `pub(crate)` and already imported in this module; the identical
+  local-to-device affine map `quad_curve_path` itself uses to stroke
+  this same curve, so the mapped tangent is exact, not an approximation
+  — an affine map sends a Bezier's tangent line to the mapped curve's
+  own tangent line exactly). No backend changes needed — everything
+  required was already exposed. The `PathKind::Rect` arm (straight
+  connectors) is untouched. Also corrected a stale doc comment on
+  `render_scene_png_with_..._line_ends`'s own entry point that said
+  arrowheads "only reach `PathKind::Rect` nodes" — already false since
+  round 117, now actually documented.
+  **Verification**: red-then-green. New
+  `crates/xenon-raster/src/render.rs` unit test
+  `curved_connector_arrowhead_follows_the_curves_own_tangent_not_the_corner_diagonal`
+  builds a `CurvedConnector3 { adj1: 50_000 }` (the preset's own
+  documented default) shape whose hand-derived true end tangents are
+  exactly horizontal at both ends, unlike the old ~26.57-degree diagonal
+  approximation — confirmed failing against the pre-fix code (manually
+  reverted the match arm, ran the test, watched it fail with the exact
+  expected pixel mismatch, then restored the fix and reran green) before
+  being left in place as a permanent regression test. Its four sample
+  pixels are each independently margin-checked (Python-computed, not
+  guessed) to sit ≥3.7 device-px from every relevant triangle edge and
+  ≥3.8px from the curve's own stroked centerline, so tiny_skia's own
+  antialiasing cannot blur the assertion either way. Full crate suite:
+  `cargo test -p xenon-raster --lib` — 196 passed, 0 failed (was 195
+  before this run's one new test). Real end-to-end: rendered
+  `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1 via `xenon
+  render` before and after this fix and zoomed into both arrowheads
+  (8x nearest-neighbor crop) — before: both triangles visibly rotated
+  off-angle with a stray stem exactly matching the bug report; after:
+  both are clean, symmetric triangles flush with their curve's own
+  tangent, no stem. Cross-checked against a fresh real-PowerPoint (16.0)
+  COM-automation PNG export of the identical fixture/slide (`New-Object
+  -ComObject PowerPoint.Application`, 1280x720 @96dpi, this machine's own
+  established-working capability, no prior capture reused) — the
+  post-fix orientation matches real PowerPoint's own arrowheads at both
+  connectors; the one remaining, disclosed, out-of-scope difference is
+  arrowhead *size* (this engine's fixed stroke-width-multiple v1 sizing
+  vs. PowerPoint's own slightly larger rendering — `arrowhead_triangle_points`'s
+  own doc comment already discloses this as not reading `a:headEnd`/
+  `a:tailEnd@w`/`@len`, unrelated to this run's orientation fix).
+  Full workspace `cargo build --workspace` green. `cargo test --workspace`
+  could not be run clean end-to-end: `crates/xenon-model/tests/
+  edit_delete_slide.rs`/`edit_duplicate_slide.rs` are untracked (`git
+  status` `??`) files from a concurrent in-flight session referencing
+  `xenon_model::edit` APIs (`delete_slide_and_reserialize`,
+  `SlideNotFound`, etc.) that do not exist on this working tree yet, and
+  `crates/xenon-core/src/{fonts,render,text}.rs` were mid-edit (`M`,
+  uncommitted) by another concurrent session for the entirety of this
+  run (its own `2a0af61` landed partway through, `fonts.rs` still `M` as
+  of this entry) — both pre-existing, unrelated to this run's own diff,
+  and explicitly out of scope per this run's own instructions (never
+  edit a file already modified by another live session). Verified
+  instead: `cargo build --workspace` (clean) plus `cargo test --workspace
+  --exclude xenon-model --exclude xenon-core` (every other crate, xenon-
+  raster included, 0 failures) — `xenon-core`'s own *library* build
+  (used by every downstream crate, including `xenon-cli`, which this
+  run's own end-to-end fixture render exercised directly) is unaffected;
+  only its own `#[cfg(test)]` module fails to compile, from the other
+  session's own in-progress struct-field change. `cargo clippy -p
+  xenon-raster --all-targets` and `cargo fmt -p xenon-raster -- --check`
+  scoped to the touched crate only: zero new warnings/diffs on any line
+  this run touched (the pre-existing whole-file `rustfmt`-version diff
+  the hundred-seventeenth run's own entry already documented as
+  environmental remains, untouched, on lines this run did not edit).
 - **Hundred-twenty-first run**: implements real geometry for
   `snip1Rect`/`snip2SameRect` (App K B.9) — the confirmed bug: the user
   spotted `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's
