@@ -6204,6 +6204,100 @@ fn real_world_placeholder_text_inherits_distinct_sizes_from_the_masters_titlesty
         .expect("the slide still renders without panicking end to end");
 }
 
+/// The real, root-caused bug `xenon_core::text::resolve_slide_paragraph_
+/// aligns_with_chain` (this run's own fix) closes: `Test_Examples/pptx/
+/// python-pptx_no-core-props.pptx` slide1's "Title 1" (`p:ph
+/// type="ctrTitle"`) has a completely empty `p:spPr`/`a:pPr` of its own,
+/// and its slideLayout1.xml's own matching placeholder has an empty
+/// `a:spPr`/`a:lstStyle` too (hand-verified directly against both parts'
+/// raw XML) -- real PowerPoint still centers this title, via the slide
+/// master's own `<p:titleStyle><a:lvl1pPr algn="ctr">`. Before this run,
+/// `SlideSceneWithFills::paragraph_aligns` had no placeholder-chain
+/// resolution for alignment at all (see `xenon_core::text`'s own module
+/// doc comment) and this title always resolved the flat `AlignKind::Left`
+/// default.
+///
+/// The fixture's own subtitle ("Subtitle 2", `p:ph type="subTitle"`) is
+/// centered in real PowerPoint too, but via a DIFFERENT tier this run
+/// deliberately does not add: its own slideLayout1.xml's matching
+/// placeholder's own `a:lstStyle` (`<a:lvl1pPr algn="ctr">`, a *layout*
+/// `a:lstStyle` entry, not a master `p:txStyles` one). It still resolves
+/// the flat `Left` default after this fix, same as before this run. This
+/// test documents that remaining, separately-scoped gap explicitly (see
+/// `xenon_core::text`'s own module doc comment) rather than silently
+/// asserting past it.
+#[test]
+fn real_world_python_pptx_no_core_props_slide1_ctrtitle_inherits_center_from_masters_titlestyle() {
+    let Some(bytes) = test_examples_pptx_or_skip("python-pptx_no-core-props.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let title_id = ObjectId::derive_shape(slide1, 2); // "Title 1"
+    let subtitle_id = ObjectId::derive_shape(slide1, 3); // "Subtitle 2"
+
+    let resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+
+    let title_align = resolved
+        .paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == title_id && a.paragraph_index == 0)
+        .expect("the title's paragraph 0 alignment resolves");
+    assert_eq!(
+        title_align.align,
+        xenon_model::tree::AlignKind::Center,
+        "the ctrTitle placeholder's own paragraph, with no @algn anywhere in \
+         the slide or layout, must inherit the master's own titleStyle \
+         algn=\"ctr\" -- the real bug this run fixes: {title_align:?}"
+    );
+
+    // Same production path's own size tier (FIX-PLAN-001 §3.3, landed
+    // before this run) -- both halves of the originally reported bug
+    // (wrong alignment AND wrong size) checked together against the same
+    // real fixture.
+    let title_run = resolved
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == title_id)
+        .expect("the title's run resolves");
+    assert_eq!(
+        title_run.sz_centipt, 4400,
+        "the title's run must inherit the master's titleStyle sz=4400 (44pt) \
+         -- already fixed before this run, reconfirmed here since the \
+         originally reported bug named both symptoms together: {title_run:?}"
+    );
+
+    // The fixture's own subtitle: real PowerPoint centers it too, but via
+    // its slideLayout's own lstStyle (not the master p:txStyles tier this
+    // run adds) -- a separate, not-yet-implemented tier (see this test's
+    // own doc comment). Documented here as a known, deliberate gap rather
+    // than silently left unchecked.
+    let subtitle_align = resolved
+        .paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == subtitle_id && a.paragraph_index == 0)
+        .expect("the subtitle's paragraph 0 alignment resolves");
+    assert_eq!(
+        subtitle_align.align,
+        xenon_model::tree::AlignKind::Left,
+        "KNOWN GAP, not yet fixed: the subtitle's own centering comes from \
+         its slideLayout's own a:lstStyle (a different, not-yet-implemented \
+         tier), not the master p:txStyles tier this run adds -- real \
+         PowerPoint centers it, Xenon still resolves the flat Left default \
+         here. If this assertion starts failing with Center, that gap has \
+         been closed elsewhere and this comment (and the module doc it \
+         cross-references) should be updated, not just this expected \
+         value: {subtitle_align:?}"
+    );
+
+    let _png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE)
+        .expect("the slide still renders without panicking end to end");
+}
+
 // ---------------------------------------------------------------------
 // Multi-family font selection, end to end (font-intake-003, SPEC-16
 // FONT-REQ-1/2) -- `xenon_core::render::text_run_to_glyph_run`'s own

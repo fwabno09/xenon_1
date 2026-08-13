@@ -42,7 +42,8 @@ use crate::shape_kind::{
 };
 use crate::table::RawTable;
 use crate::text::{
-    default_line_pitch_emu, resolve_slide_paragraph_aligns, resolve_slide_paragraph_bullets,
+    default_line_pitch_emu, resolve_slide_paragraph_aligns,
+    resolve_slide_paragraph_aligns_with_chain, resolve_slide_paragraph_bullets,
     resolve_slide_paragraph_spacing, resolve_slide_run_styles, resolve_slide_text_insets,
     resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
     ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
@@ -931,7 +932,12 @@ pub fn resolve_slide_scene_with_theme(
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
     let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
-    let mut paragraph_aligns = resolve_slide_paragraph_aligns(&lifted.tree);
+    // `master_raw`'s own text-alignment sibling to the `text_runs` size
+    // tier just above: a placeholder paragraph with no own `a:pPr@algn`
+    // now also falls through to the matching master `p:txStyles` entry
+    // (`resolve_slide_paragraph_aligns_with_chain`, this run's own fix) --
+    // same already-computed `master_raw`, no new part lookup needed.
+    let mut paragraph_aligns = resolve_slide_paragraph_aligns_with_chain(&lifted.tree, master_raw);
     let mut text_insets = resolve_slide_text_insets(&lifted.tree);
     let mut paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
     let mut paragraph_bullets = resolve_slide_paragraph_bullets(&lifted.tree);

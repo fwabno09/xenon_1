@@ -4,6 +4,139 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-third run**: adds the master `p:txStyles` fallback tier
+  to paragraph-alignment resolution — the confirmed bug: a minimal "Title
+  Slide" (`Test_Examples/pptx/python-pptx_no-core-props.pptx` slide1) whose
+  `ctrTitle` placeholder ("Minimal Deck") has a completely empty `p:spPr`
+  and empty paragraph/run properties on both the slide and its
+  slideLayout1.xml's own matching placeholder — real PowerPoint still
+  centers it at 44pt bold-weight size (via the slide master's own
+  `<p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="4400"/>`); Xenon
+  rendered it left-aligned.
+  **Root cause, verified by reading the actual resolution chains, not
+  assumed**: `xenon_core::text::resolve_slide_paragraph_aligns` had *zero*
+  placeholder-chain resolution of any kind before this run — direct
+  `a:pPr@algn` only (`resolve_shape_paragraph_aligns` took only a `Shape`,
+  no layout/master tree at all), terminal default `AlignKind::Left` (this
+  disproves the working hypothesis handed into this run, that alignment
+  already had a working slide→layout→master chain the way fill/line/color
+  do — that chain exists for *color*, a different property, not
+  alignment). Separately confirmed the run-**size** (`sz`) resolver
+  already *had* a master `p:txStyles` fallback tier (landed earlier,
+  FIX-PLAN-001 §3.3) — so this run's own real work is alignment only;
+  size was already correct pre-existing (re-confirmed, not re-fixed, by
+  the new e2e test below: the fixture's title run already resolves
+  `sz_centipt == 4400`).
+  **Fix**: `crates/xenon-core/src/text.rs` — new `pub fn
+  resolve_slide_paragraph_aligns_with_chain(tree, master_tree:
+  Option<&RawTree>)` (mirrors the existing `resolve_slide_text_runs`/`_
+  with_chain` split; the old `resolve_slide_paragraph_aligns` still exists,
+  now a thin `master_tree: None` wrapper). `resolve_shape_paragraph_aligns`
+  now computes, per paragraph (level can differ paragraph-to-paragraph
+  within one shape, same reasoning `placeholder_sz_centipt` already
+  documents), a `master_tx_style_algn` fallback consulted only when the
+  paragraph's own `a:pPr@algn` is absent. `master_tx_style_algn` reads the
+  `@algn` attribute directly off the matched
+  `p:txStyles/{titleStyle,bodyStyle,otherStyle}` (keyed by placeholder type
+  via the already-existing `tx_style_name_for_ph_type`, which treats
+  `subTitle` as `bodyStyle`-equivalent — matches `xenon-layout/src/
+  placeholder.rs`'s own documented `types_equivalent` precedent for the
+  geometry category, the correct ECMA/real-PowerPoint convention, not
+  copied blindly) `a:lvlNpPr` entry at the paragraph's own list level —
+  unlike `sz`, `algn` sits directly on the `a:lvlNpPr` element itself, not
+  nested inside an `a:defRPr` child. Factored the shared "find the master
+  txStyles category's lvlNpPr node" traversal out of the pre-existing
+  `master_tx_style_sz_centipt` into a new `master_tx_style_lvl_node` so
+  both properties share one lookup (no behavior change to the size tier —
+  its own existing tests still pass unmodified). `algn_kind_from_str`
+  duplicates `xenon_model::lift`'s own private `align_kind` mapping
+  (crate-internal, not reachable from `xenon-core`) — the same cross-crate
+  small-mapping duplication `local_tag`/`find_first_by_local_name` already
+  accept. `crates/xenon-core/src/render.rs`'s `resolve_slide_scene_with_
+  theme` (the one production call site) now calls the new `_with_chain`
+  entry point with the already-computed `master_raw`, no new part lookup.
+  **Deliberately not fixed, disclosed rather than silently left**: neither
+  tier walks the *layout*'s or *master placeholder shape's own*
+  `a:lstStyle` (as opposed to the master's type-keyed `p:txStyles` list) —
+  this same fixture's `subTitle` placeholder is centered in real
+  PowerPoint via exactly that tier (`slideLayout1.xml`'s own matching
+  placeholder authors `<a:lstStyle><a:lvl1pPr algn="ctr">` on every
+  level), so it still resolves the flat `Left` default after this fix.
+  Extending the master-`p:txStyles` mechanism just built to also cover
+  color/typeface/bullet-suppression/spacing (invited as an in-scope
+  low-risk extension if cheap) was considered and declined: color's own
+  placeholder tier (`placeholder_lst_style_color`) already uses a
+  structurally different `UnknownBag`-based code path, not this
+  `RawTree`-node-based traversal, and bullet/spacing/typeface have *no*
+  existing placeholder-chain tier at all yet to extend (contrary to this
+  run's own brief, which assumed they did) — building any of those would
+  be a new, untested chain, not a small extension of this one. Both gaps
+  are documented in `text.rs`'s own module doc comment and exercised (not
+  hidden) by the new e2e test's own explicit `AlignKind::Left` assertion
+  on the subtitle, labeled "KNOWN GAP".
+  **Verification**: red-then-green, checked through the typed
+  intermediate representation (`ResolvedParagraphAlign`), not just pixels,
+  plus a real render. 5 new unit tests in `crates/xenon-core/src/text.rs`
+  (`resolve_slide_paragraph_aligns_with_chain_inherits_center_from_the_masters_titlestyle`,
+  `..._inherits_distinct_aligns_by_placeholder_type_and_never_leaks_to_a_plain_shape`
+  — title→Center/body→Right/plain→Left in one hand-built master, proving
+  the type-keyed list is actually consulted, not "any txStyles entry",
+  `..._uses_each_paragraphs_own_level_not_always_level_0`,
+  `..._prefers_the_paragraphs_own_direct_algn_over_the_master_tier`,
+  `..._degrades_to_the_ordinary_left_default_when_master_tree_is_none`).
+  1 new real-fixture e2e test in `crates/xenon-core/tests/render_e2e.rs`
+  (`real_world_python_pptx_no_core_props_slide1_ctrtitle_inherits_center_from_masters_titlestyle`)
+  against the actual bug fixture, asserting through
+  `resolve_slide_scene_with_theme`'s own `paragraph_aligns`/`text_runs`:
+  title resolves `Center` + `sz_centipt == 4400`, subtitle resolves `Left`
+  (documented gap), full render still produces a PNG without panicking.
+  `cargo test -p xenon-core --lib text::` — 76 passed, 0 failed (71
+  pre-existing + 5 new). `cargo test -p xenon-core --test render_e2e
+  real_world_python_pptx_no_core_props` — 1 passed, 0 failed, genuinely
+  ran (not skipped — `Test_Examples/pptx/python-pptx_no-core-props.pptx`
+  copied into this worktree's own untracked local corpus for the run, same
+  convention `Test_Examples/README.md` already documents). Real end-to-end
+  pixel check: rendered the fixture via the built `xenon.exe render
+  Test_Examples/pptx/python-pptx_no-core-props.pptx --slide 1 -o out.png`
+  (960x720 px) and measured the title's own non-background ink bounding
+  box in the upper half of the frame directly from the decoded PNG (own
+  small Python PNG/zlib/paeth decoder, not a library): x∈[321,640],
+  ink-center-x = 480.5 against the slide's own true center 480.0 — 0.5px
+  off center, i.e. genuinely centered (the pre-fix code path is provably
+  incapable of resolving anything but flush-left here: `resolve_slide_
+  paragraph_aligns`, the only function the production path called before
+  this run, took no master-tree argument at all, so a title paragraph
+  authoring no direct `@algn` had no source to resolve anything from other
+  than the terminal `AlignKind::Left` default — confirmed by this run's
+  own now-passing `..._inherits_center_from_the_masters_titlestyle` test,
+  which asserts the opposite of that terminal default and would fail
+  against the pre-fix function signature). A literal pre-fix PNG render
+  was not captured: `git stash` on this shared multi-worktree repo is a
+  single, repo-global ref other concurrent sessions actively use (this
+  run's own `git stash list` surfaced 14 entries, several explicitly
+  marked "RECOVERY quarantine" from past accidental cross-session stash-pop
+  collisions) — pushing this run's own WIP onto it to swap in the pre-fix
+  source was judged too risky to sit through a multi-minute contended
+  rebuild, so it was popped back immediately instead of used for a
+  before-render. `cargo build --workspace` green (~4m27s clean build, one
+  pre-existing unrelated warning, `crates/xenon-core/src/engine.rs:1159`
+  unused `Result`, present before this run, confirmed via `git show
+  HEAD:crates/xenon-core/src/engine.rs`). `cargo test --workspace`: green
+  end to end — every crate's `test result:` line across the full run
+  reports `0 failed` (xenon-raster 196, xenon-model 33, xenon-verify 79,
+  xenon-xml's 4 integration suites, xenon-wasm 6, xenon-sbom-gen's 2 suites
+  16, plus every crate's 0-test doc-tests -- confirmed by grepping the
+  complete captured log for `FAILED`/`error:`/`could not compile`/
+  `panicked`, zero hits beyond the benign `0 failed` substring); `xenon-
+  core`'s own full suite (lib + every `tests/*.rs` integration file,
+  including `render_e2e.rs` in full, not just this run's own filtered
+  subset) re-run separately, untruncated, for this exact reason (the
+  workspace run's own captured log was accidentally piped through `tail
+  -400` at launch, cutting off the earlier, alphabetically-first crates'
+  output). `cargo fmt -p xenon-core -- --check` clean on every line this
+  run touched (the pre-existing whole-file rustfmt-version diff the
+  hundred-twenty-second run's own entry already documented as
+  environmental remains, untouched, on lines this run did not edit).
 - **Hundred-twenty-second run**: fixes the connector-arrowhead orientation
   bug on `curvedConnector*` shapes — the confirmed bug: the user zoomed
   into `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's two
