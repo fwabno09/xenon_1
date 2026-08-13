@@ -926,81 +926,6 @@ fn resolve_shape_paragraph_aligns(
         .collect()
 }
 
-/// [`resolve_slide_paragraph_aligns`], extended with the master
-/// `p:txStyles` alignment tier — see [`master_tx_style_algn`]'s own doc
-/// comment for the real fixture bug this closes
-/// (`Test_Examples/pptx/poi_2411-Performance_Up.pptx` slide13's own
-/// centered title, previously always resolved `Left`). Same "direct
-/// `a:pPr@algn` always wins, unchanged" precedence every other tier in
-/// this chain follows — this only supplies the *terminal* fallback below
-/// it, and only for a placeholder shape. `master_tree: None` degrades to
-/// exactly [`resolve_slide_paragraph_aligns`]'s own behavior (graceful
-/// degrade, same posture every other `_with_chain` sibling in this module
-/// takes for its own master-tree argument).
-#[must_use]
-pub fn resolve_slide_paragraph_aligns_with_chain(
-    tree: &ShapeTree,
-    master_tree: Option<&RawTree>,
-) -> Vec<ResolvedParagraphAlign> {
-    let mut out = Vec::new();
-    collect_paragraph_aligns_with_chain(&tree.shapes, master_tree, &mut out);
-    out
-}
-
-fn collect_paragraph_aligns_with_chain(
-    nodes: &[ShapeNode],
-    master_tree: Option<&RawTree>,
-    out: &mut Vec<ResolvedParagraphAlign>,
-) {
-    for node in nodes {
-        match node {
-            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
-                out.extend(resolve_shape_paragraph_aligns_with_chain(s, master_tree));
-            }
-            ShapeNode::Group(g) => {
-                collect_paragraph_aligns_with_chain(&g.children, master_tree, out);
-            }
-            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
-        }
-    }
-}
-
-fn resolve_shape_paragraph_aligns_with_chain(
-    shape: &Shape,
-    master_tree: Option<&RawTree>,
-) -> Vec<ResolvedParagraphAlign> {
-    let Some(body) = shape.body.as_ref() else {
-        return Vec::new();
-    };
-    body.paragraphs
-        .iter()
-        .enumerate()
-        .filter_map(|(pi, para)| {
-            let paragraph_index = u32::try_from(pi).ok()?;
-            // Same "level can legitimately differ paragraph-to-paragraph
-            // within one shape" reasoning `resolve_shape_text_runs`'s own
-            // `placeholder_sz_centipt` doc comment gives for computing
-            // this per-paragraph rather than once per shape.
-            let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
-            let align =
-                para.props
-                    .as_ref()
-                    .and_then(|p| p.align)
-                    .or_else(|| {
-                        shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
-                            master_tx_style_algn(mt, ph.ph_type.as_deref(), level)
-                        })
-                    })
-                    .unwrap_or(AlignKind::Left);
-            Some(ResolvedParagraphAlign {
-                shape_id: shape.id,
-                paragraph_index,
-                align,
-            })
-        })
-        .collect()
-}
-
 /// One paragraph's own resolved `a:pPr/a:lnSpc`/`a:spcBef`/`a:spcAft` —
 /// raw [`PctOrPts`], unconverted, since converting `Pct` to EMU needs a
 /// line-height reference (this paragraph's own resolved run size) that
@@ -2080,29 +2005,6 @@ fn master_tx_style_sz_centipt(
         .find(|a| a.name.as_slice() == b"sz")
         .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
         .and_then(|s| s.parse().ok())
-}
-
-/// Shared navigation prefix for this master `p:txStyles` chain's two
-/// newer sibling readers ([`master_tx_style_algn`], [`master_tx_style_
-/// bullet`]) — the same `p:txStyles` -> `{title,body,other}Style` ->
-/// `a:lvlNpPr` walk [`master_tx_style_sz_centipt`]'s own body already
-/// inlines (kept as-is there, untouched, rather than refactored onto this
-/// shared helper, to avoid touching that already-tested function for this
-/// run's own unrelated new siblings). Returns the `a:lvlNpPr` entry's own
-/// node index, or `None` at any missing step (no `p:txStyles` at all, no
-/// matching style list, no entry at this exact level) — same "nothing to
-/// inherit at this tier" posture as every other reader in this chain.
-fn master_tx_style_lvl_node(
-    master_tree: &RawTree,
-    ph_type: Option<&str>,
-    level: u8,
-) -> Option<usize> {
-    let root = master_tree.root_index();
-    let tx_styles = find_first_by_local_name(master_tree, root, b"txStyles")?;
-    let style_node =
-        find_first_by_local_name(master_tree, tx_styles, tx_style_name_for_ph_type(ph_type))?;
-    let lvl_tag = lvl_ppr_tag(level);
-    find_first_by_local_name(master_tree, style_node, &lvl_tag)
 }
 
 /// `xenon_model::lift`'s own (private) `align_kind` duplicated here — same
