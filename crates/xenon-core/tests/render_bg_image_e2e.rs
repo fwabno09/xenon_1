@@ -115,6 +115,8 @@ fn real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_real_media_p
         None,
         None,
         None,
+        None,
+        None,
         &package,
     )
     .expect(
@@ -192,5 +194,177 @@ fn real_world_poi_pptx2svg_slide1_renders_a_non_white_background_corner_pixel() 
         "the slide's own top-left corner must no longer be plain opaque white now \
          that the p:bg/p:bgPr/a:blipFill background image paints as the canvas's \
          own base layer -- got {corner:?}"
+    );
+}
+
+/// `p:bgRef` style-matrix indirection to a theme `a:bgFillStyleLst`
+/// `blipFill` entry -- a *different* gap from the rest of this file's own
+/// tests (which all cover the *direct* `p:bg/p:bgPr/a:blipFill` choice):
+/// `EG_BackgroundProperties` is a choice, `p:bgPr` (direct) or `p:bgRef`
+/// (style-matrix index), never both, and [`resolve_slide_background_image`]
+/// previously only ever read the `p:bgPr` side of that choice.
+///
+/// `Test_Examples/pptx/lo_sd_tdf123684.pptx` (root-caused by rendering
+/// slide1 through both this engine's own CLI and a real PowerPoint 16.0
+/// COM-automation export of the same fixture and diffing the pixels --
+/// PowerPoint shows a dark navy full-slide background with a large
+/// diagonal-edged lighter highlight baked into a background image; this
+/// engine, pre-fix, rendered plain opaque white -- 99% of the slide's own
+/// pixels differed): slide1/slideLayout1 author no `p:bg` of their own at
+/// all (confirmed by direct inspection of both parts' raw XML); the
+/// slideMaster1 level is `<p:bg><p:bgRef idx="1003"><a:schemeClr
+/// val="bg2"/></p:bgRef></p:bg>`. SPEC-04's own "1000-offset
+/// `bgFillStyleLst`" convention means `idx="1003"` addresses that same
+/// theme's `a:fmtScheme/a:bgFillStyleLst`'s **third** entry (`1003 -
+/// 1000`), confirmed (via direct inspection of `ppt/theme/theme1.xml`) to
+/// be `<a:blipFill rotWithShape="1"><a:blip r:embed="rId1">
+/// <a:duotone>...</a:duotone></a:blip><a:stretch/></a:blipFill>` -- whose
+/// `r:embed="rId1"` resolves, *not* through the master's own rels but
+/// through the **theme part's own** `ppt/theme/_rels/theme1.xml.rels`
+/// (confirmed present there, pointing at `../media/image1.jpeg`), to a
+/// real embedded JPEG.
+///
+/// This resolver-level test is the direct [`resolve_slide_background_image`]
+/// call, mirroring `real_world_poi_pptx2svg_slide1_background_blip_fill_
+/// resolves_the_real_media_part_bytes`'s own shape but exercising the
+/// `p:bgRef`-indirected branch instead of the direct one -- proving the
+/// rId resolves against the *theme* part's rels specifically (passing the
+/// wrong owning part here would resolve nothing at all, since
+/// `theme1.xml.rels`'s own `rId1` has no counterpart in
+/// `slideMaster1.xml.rels`).
+///
+/// **`a:duotone` is a disclosed, separate, deliberately out-of-scope
+/// gap**: this resolver returns the raw, un-recolored image bytes: real
+/// PowerPoint additionally applies the `a:duotone` two-color recolor
+/// effect on top, which this engine does not implement yet (see
+/// `xenon_core::theme::bg_style_slot_blip_embed`'s own doc comment). The
+/// raw image is still a large, real fidelity improvement over the prior
+/// fully-blank white background -- exactly the improvement this test
+/// pins.
+#[test]
+fn real_world_lo_sd_tdf123684_slide1_background_bg_ref_resolves_the_theme_bg_fill_style_lst_blip()
+{
+    let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_tdf123684.pptx") else {
+        return;
+    };
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package = Package::open(&pptx_bytes, &opc_limits, &xml_limits).expect("package opens");
+
+    let slide_name = "/ppt/slides/slide1.xml";
+    let slide_part = package.part(slide_name).expect("slide1 part exists");
+    let slide_tree = slide_part.xml(&xml_limits).expect("valid slide xml");
+    let mut diags = Vec::new();
+    lift_part(slide_tree, slide_name, &mut diags)
+        .expect("lifts without an internal-invariant error")
+        .expect("shape-bearing part");
+
+    let layout_name = "/ppt/slideLayouts/slideLayout1.xml";
+    let layout_tree = package
+        .part(layout_name)
+        .expect("slideLayout1 part exists")
+        .xml(&xml_limits)
+        .expect("valid layout xml");
+
+    let master_name = "/ppt/slideMasters/slideMaster1.xml";
+    let master_tree = package
+        .part(master_name)
+        .expect("slideMaster1 part exists")
+        .xml(&xml_limits)
+        .expect("valid master xml");
+
+    let theme_name = "/ppt/theme/theme1.xml";
+    let theme_tree = package
+        .part(theme_name)
+        .expect("theme1 part exists")
+        .xml(&xml_limits)
+        .expect("valid theme xml");
+
+    let (resolved, _tile) = resolve_slide_background_image(
+        slide_tree,
+        slide_name,
+        Some(layout_tree),
+        Some(layout_name),
+        Some(master_tree),
+        Some(master_name),
+        Some(theme_tree),
+        Some(theme_name),
+        &package,
+    )
+    .expect(
+        "slideMaster1's own p:bgRef idx=1003 must resolve through theme1's own \
+         a:bgFillStyleLst[3] (a:blipFill) to real image bytes -- neither slide1 nor \
+         slideLayout1 author any p:bg of their own at all, so the master level is \
+         the only one that can resolve anything in this real file",
+    );
+
+    let expected = package
+        .part("/ppt/media/image1.jpeg")
+        .expect("media part exists")
+        .bytes()
+        .to_vec();
+    assert_eq!(
+        resolved, expected,
+        "resolved background-image bytes must be the real media part's own raw \
+         content, byte-for-byte -- looked up through the *theme* part's own \
+         relationships file (ppt/theme/_rels/theme1.xml.rels), never the \
+         slideMaster's"
+    );
+}
+
+/// [`real_world_lo_sd_tdf123684_slide1_background_bg_ref_resolves_the_theme_bg_fill_style_lst_blip`]'s
+/// own [`resolve_slide_scene_with_theme`]-level counterpart -- confirms
+/// the new `theme_tree`/`theme_part_name` plumbing this session threads
+/// through that function's own call site actually reaches
+/// [`SlideSceneWithFills::background_image`] end to end, not just that
+/// the standalone resolver works in isolation.
+#[test]
+fn real_world_lo_sd_tdf123684_slide1_scene_with_theme_carries_the_bg_ref_background_image() {
+    let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_tdf123684.pptx") else {
+        return;
+    };
+    let scene = resolve_slide_scene_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml")
+        .expect("resolves");
+    assert!(
+        scene.background_image.is_some(),
+        "SlideSceneWithFills::background_image must be populated for this real \
+         file's own slideMaster1 p:bgRef idx=1003 -> theme1 a:bgFillStyleLst[3] \
+         a:blipFill indirection"
+    );
+}
+
+/// The full end-to-end raster check, this fixture's own counterpart to
+/// `real_world_poi_pptx2svg_slide1_renders_a_non_white_background_corner_pixel`:
+/// rendering slide1 through [`render_slide_png_with_theme`] must no
+/// longer leave the canvas's own base layer plain opaque white. Sampled
+/// at device px (2, 2), just inside the top-left corner: this fixture's
+/// own slide1 shapes (confirmed by direct inspection of `ppt/slides/
+/// slide1.xml`) all sit well inset from the slide edge, so a non-white
+/// pixel at this corner can only come from the newly-painted background
+/// image, not an unrelated shape's own fill.
+#[test]
+fn real_world_lo_sd_tdf123684_slide1_renders_a_non_white_background_corner_pixel() {
+    let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_tdf123684.pptx") else {
+        return;
+    };
+    let png_bytes =
+        render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+            .expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!(
+        (width, height),
+        (1280, 720),
+        "16:9 slide at scale 1.0 per its own sldSz (12192000 x 6858000 EMU)"
+    );
+
+    let (x, y) = (2u32, 2u32);
+    let i = ((y * width + x) * 4) as usize;
+    let corner = &pixels[i..i + 4];
+    assert_ne!(
+        corner,
+        [255, 255, 255, 255],
+        "the slide's own top-left corner must no longer be plain opaque white now \
+         that slideMaster1's p:bgRef-indirected background image paints as the \
+         canvas's own base layer -- got {corner:?}"
     );
 }

@@ -4,6 +4,197 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-third run**: fixes `p:bgRef@idx > 1000` never resolving
+  a background *picture* fill through the theme's own `a:bgFillStyleLst`
+  indirection — the confirmed bug: rendering `Test_Examples/pptx/
+  lo_sd_tdf123684.pptx` slide1 through this engine's own CLI and diffing
+  against a real PowerPoint 16.0 COM-automation export of the same slide
+  showed real PowerPoint painting a dark navy full-slide background with
+  a large diagonal-edged lighter highlight baked into a background image,
+  while this engine painted plain opaque white — 99% of the slide's own
+  pixels differed. Root cause: slide1/slideLayout1 author no `p:bg` of
+  their own at all; slideMaster1's is `<p:bgRef idx="1003"><a:schemeClr
+  val="bg2"/></p:bgRef>`. Per ECMA-376/SPEC-04's own "1000-offset
+  `bgFillStyleLst`" convention, `idx="1003"` addresses theme1's own
+  `a:fmtScheme/a:bgFillStyleLst`'s **third** entry (`1003 - 1000`), which
+  is `<a:blipFill rotWithShape="1"><a:blip r:embed="rId1"><a:duotone>
+  …</a:duotone></a:blip><a:stretch/></a:blipFill>`.
+  **What was already there vs. what was actually missing**: the idx-offset
+  routing itself (`crate::theme::bg_style_slot_phclr_ops`,
+  `find_bg_fill_style_phclr_node`) was *already* correctly implemented and
+  already unit-tested against `>1000` indices — but only for the "plain
+  `phClr` solid fill" entry kind (`find_phclr_solid_node_in_list` returns
+  `None`, by design, for `gradFill`/`pattFill`/`blipFill` entries — see
+  that function's own pre-existing doc comment). The real gap was two
+  layers up: (1) no style-matrix-entry resolver of *any* kind ever
+  existed for a `blipFill`-kind slot (shared by both shapes'
+  `a:fillRef`/`a:fillStyleLst` and backgrounds' `p:bgRef`/
+  `a:bgFillStyleLst`), and (2) `crate::image::
+  resolve_slide_background_image` — the function that actually surfaces a
+  background *picture* fill to the raster layer — only ever read the
+  direct `p:bg/p:bgPr/a:blipFill` choice; it had no code path for
+  `p:bgRef` at all, direct-color or indirected.
+  **Fix**: `crates/xenon-core/src/theme.rs` — extracted
+  `find_style_list_entry` (the shared "find the 1-based idx-th element
+  child of a named style-matrix list" step) out of the pre-existing
+  `find_phclr_solid_node_in_list`, added its `blipFill`-kind sibling
+  `find_style_list_blip_node`, and two new public resolvers mirroring
+  `bg_style_slot_phclr_ops`'s own `idx <= 1000` vs `idx > 1000` routing:
+  `bg_style_slot_blip_embed` (the entry's `a:blip@r:embed`) and
+  `bg_style_slot_blip_tile` (its `a:tile` repeat params, via
+  `parse_tile_info_from_span`, factored out of the pre-existing
+  `bg_blip_fill_tile` so both the direct and indirected paths share one
+  parse). `crates/xenon-core/src/image.rs` —
+  `resolve_slide_background_image` gained two new parameters
+  (`theme_tree: Option<&RawTree>`, `theme_part_name: Option<&str>`); at
+  each of the three chain levels (slide, layout, master) it now falls
+  back to `bg_style_ref` + `bg_style_slot_blip_embed` whenever that
+  level's own direct `bg_blip_fill` finds nothing (`EG_BackgroundProperties`
+  is a choice — `p:bgPr` XOR `p:bgRef`, never both at one level, so the
+  two sub-checks never collide). **The resolved `r:embed` id is looked up
+  against the *theme part's own* relationships file**
+  (`ppt/theme/_rels/theme1.xml.rels`), never the winning level's
+  slide/layout/master rels — confirmed necessary and correct against the
+  real fixture (the master's own rels have no `rId1` matching this image
+  at all; only the theme's own rels do). `crates/xenon-core/src/render.rs`
+  — threaded `theme_raw`/`theme_name.as_deref()` through the one real
+  call site in `resolve_slide_scene_with_theme`.
+  **A second, real bug found and fixed along the way**: red-then-green
+  against the actual fixture initially still rendered plain white even
+  with the indirection wired up — `bg_style_slot_blip_embed` was finding
+  the right `a:blipFill` node but returning `None` for its `r:embed`.
+  Root-caused to a pre-existing bug in the shared `extract_own_attr`/
+  `find_tag_close` helpers (used everywhere in this module, e.g. by the
+  pre-existing `bg_blip_fill`): both computed a tag's own attribute-list
+  end via a naive `text[tag_start..].find(['>', '/'])`, which stops at
+  the *first* `>` or `/` anywhere in the *whole remaining text*,
+  including one that appears inside a quoted attribute value. This
+  fixture's own `a:blip` declares `xmlns:r="http://schemas.
+  openxmlformats.org/officeDocument/2006/relationships"` *locally* on
+  itself (rather than once on the theme root, the far more common
+  authoring convention every pre-existing fixture in this module's own
+  test suite happens to follow) — that URI value's own `/` characters,
+  appearing *before* `r:embed="rId1"` in document order, truncated the
+  scan before `r:embed` was ever reached. Fixed by extracting a new
+  `find_attrs_end` helper that tracks single-/double-quote state and only
+  treats an unquoted `>`/`/` as the tag boundary — both `extract_own_attr`
+  and `find_tag_close` now call it. This is a strict widening (finds
+  *more* real attributes, never fewer), confirmed via a new direct
+  regression test plus this module's own full 182-test suite staying
+  green.
+  **`idx <= 1000` is untouched**: `bg_style_slot_phclr_ops`'s own
+  `idx <= 1000` branch, and every existing caller/test of
+  `find_fill_style_phclr_node`/`resolve_shape_fill_full` (shapes'
+  `a:fillRef` against the shared `a:fillStyleLst`), still route through
+  the exact same pre-existing code, unmodified.
+  **`a:duotone` is a disclosed, deliberate, separate gap**: the resolved
+  `a:blipFill`'s own `a:blip` wraps a `<a:duotone>` two-color
+  `phClr`-substituted recolor effect (distinct from the `a:grayscl` blip
+  effect `xenon_core`/`xenon_raster` already implement — searched for
+  `grayscl`/`apply_grayscale`, confirmed no `a:duotone` support anywhere
+  in the blip-effects pipeline). This fix paints the raw, un-recolored
+  JPEG as-is; real PowerPoint additionally tints it navy/teal via
+  `a:duotone`, which this engine does not implement yet — a real,
+  disclosed, separate gap, deliberately not attempted in this same
+  ticket. Also **not** touched/fixed: this same fixture's slide1 also has
+  a green pentagon-ish autoshape that real PowerPoint renders but this
+  engine does not paint at all — an unrelated, pre-existing gap, out of
+  scope for this ticket, left as-is and undiagnosed.
+  **Verification**: red-then-green throughout. Confirmed the pre-fix bug
+  first: rendered `lo_sd_tdf123684.pptx` slide1 via `xenon render` (CLI,
+  1280x720 @ scale 1.0, matching its own `p:sldSz` 12192000x6858000 EMU)
+  and independently via real PowerPoint 16.0 COM automation
+  (`New-Object -ComObject PowerPoint.Application`, `Slide.Export`, same
+  1280x720) — pre-fix Xenon: plain opaque white background; PowerPoint:
+  dark navy background with the diagonal-edged highlight and a green
+  pentagon shape. After the fix (and after finding/fixing the
+  `extract_own_attr` bug above), re-rendered the identical CLI command:
+  the background image now paints — the dark background and the
+  diagonal-edged highlight polygon are both now visibly present and
+  correctly positioned (still un-recolored: black/white rather than
+  PowerPoint's navy/teal, the disclosed `a:duotone` gap; the green
+  pentagon shape is still absent, the disclosed separate gap). Measured
+  pixel-diff, this engine's own PNG vs. the real PowerPoint PNG, both
+  1280x720, computed in this session via Pillow/numpy (not fabricated):
+  mean per-channel absolute difference **166.59/255 before this fix ->
+  96.76/255 after (-42%)**; at a loose per-pixel difference threshold
+  (>10, any channel) both are 99.02% (expected: even where the image now
+  paints, its un-recolored/un-duotoned color still differs from
+  PowerPoint's at *some* magnitude, and the missing green shape/text
+  layer differences are untouched by this ticket); at a much coarser
+  "grossly wrong region" threshold (>120), **98.90% of pixels differ
+  before this fix vs. 58.99% after** — more than 40 percentage points of
+  the canvas moved from "wildly wrong" to "much closer." Directly
+  comparing this fix's own before/after Xenon renders (no PowerPoint
+  involved): **42.88% of the canvas's pixels changed** from flat white to
+  real image content, mean per-channel delta 96.54/255 — confirming the
+  fix's own effect is large and real, not a rounding-level nudge.
+  New automated tests: `crates/xenon-core/src/theme.rs` —
+  `bg_style_slot_blip_embed_idx_over_1000_reads_the_bg_fill_style_lst_blip_entrys_r_embed`,
+  `bg_style_slot_blip_tile_is_none_for_the_fixtures_own_stretch_entry`,
+  `extract_own_attr_skips_over_slashes_inside_an_earlier_quoted_attribute_value`
+  (plus extending the pre-existing `BG_FILL_STYLE_THEME` unit-test theme
+  fixture with a third `a:bgFillStyleLst` entry, an `a:blipFill` with the
+  exact real-fixture `xmlns:r`-declared-locally shape, so the regression
+  actually exercises the same XML shape that caught the bug — not just a
+  simplified stand-in). `crates/xenon-core/tests/render_bg_image_e2e.rs`
+  — three new real-fixture tests against `lo_sd_tdf123684.pptx`:
+  `real_world_lo_sd_tdf123684_slide1_background_bg_ref_resolves_the_theme_bg_fill_style_lst_blip`
+  (resolver-level, byte-exact against the real media part),
+  `real_world_lo_sd_tdf123684_slide1_scene_with_theme_carries_the_bg_ref_background_image`
+  (the `resolve_slide_scene_with_theme` entry-point level), and
+  `real_world_lo_sd_tdf123684_slide1_renders_a_non_white_background_corner_pixel`
+  (full raster render, non-white top-left corner). `cargo test -p
+  xenon-core --lib theme::` — 182 passed, 0 failed. `cargo test -p
+  xenon-core --test render_bg_image_e2e` — 5 passed, 1 pre-existing
+  failure (`real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_real_media_part_bytes`,
+  an `Rgb`-vs-`Rgba` PNG-color-type assertion against an unrelated fixture
+  `poi_pptx2svg.pptx`, an unrelated direct-`p:bgPr`-blipFill code path
+  this run never touched) — confirmed via `git stash` (this run's changed
+  files stashed out, leaving the exact pristine pre-this-run tree) that
+  the identical failure reproduces byte-for-byte on unmodified code, so
+  it is not a regression this run introduced; stash popped back
+  immediately after confirming each time. `cargo build --workspace` —
+  clean, 0 errors (verified via real command output, not just an exit
+  code). `cargo test --workspace` (no `--no-fail-fast`) ran every test
+  binary in file order up through `edit_e2e.rs` cleanly (663/663 in
+  `xenon-core`'s own `--lib` suite, every `anim_e2e`/`compile_timeline_e2e`/
+  `container_loss_e2e`/`custgeom_polygon_e2e`/`determinism` test, and 12/14
+  of `edit_e2e.rs`) before stopping on its default fail-fast at
+  `edit_e2e.rs`'s own two failures
+  (`real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_the_change`,
+  `real_file_edit_sets_font_size_and_resolves_and_renders_the_change` —
+  both real-shape-editing/font-size ink-count assertions, nothing to do
+  with backgrounds or this run's own three touched files) — same `git
+  stash` verification as above confirmed both reproduce identically on
+  pristine code, so this run stopped early on a pre-existing, unrelated
+  failure already present before this run started, not one it caused.
+  `cargo clippy -p xenon-core --all-targets`: 0 errors; the 35 warnings
+  present are all pre-existing, on lines this run did not touch (spot-
+  checked each one whose file path overlapped a file this run edited --
+  `render.rs:1003`/`1743`, `theme.rs:918`/`923` -- all outside this run's
+  own diff hunks); zero warnings anywhere in `image.rs` or
+  `render_bg_image_e2e.rs`, the two files holding this run's own newest
+  code. `cargo fmt -p xenon-core -- --check`: reports the same pre-
+  existing whole-codebase rustfmt-version drift the hundred-seventeenth
+  run's own entry already documented as environmental, spanning dozens of
+  lines across many files this run never touched (`fonts.rs`, `text.rs`,
+  `shape_kind.rs`, `table.rs`, …) plus some lines in files this run did
+  touch that were already drifted before this run's own edits landed on
+  them (spot-checked several, e.g. `theme.rs:8789`, pre-existing and far
+  from this run's own diff) -- not blanket-reformatted, to avoid a large
+  unrelated diff across files concurrent sessions may also be editing;
+  the one genuine formatting slip this run itself introduced (a stray
+  blank line at the very end of `theme.rs`, left over from removing a
+  scratch debug test during development) was found and fixed directly.
+  This shared machine had 15-30+ other concurrent sessions' own
+  `cargo`/`rustc` processes competing for CPU throughout this run, so
+  individual build/test steps ran markedly slower than usual, but every
+  result reported above is from real command output, not assumed.
+  **Scope discipline**: no WordArt/SmartArt/chart/real-3D work; no new
+  dependency (ARCH-REQ-9 n/a); `idx <= 1000` behavior byte-identical to
+  before.
+
 - **Hundred-twenty-second run**: fixes the connector-arrowhead orientation
   bug on `curvedConnector*` shapes — the confirmed bug: the user zoomed
   into `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's two
