@@ -15,11 +15,12 @@ use xenon_core::render::{
     resolve_slide_scene_with_chain, resolve_slide_scene_with_theme, slide_part_names,
     CliRenderError,
 };
-use xenon_core::text::resolve_slide_run_styles;
+use xenon_core::text::{resolve_slide_paragraph_bullets, resolve_slide_run_styles};
 use xenon_layout::math::SCALE_FX_ONE;
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
+use xenon_model::tree::BulletKind;
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{GlyphRunPaint, GradientPathKind};
 use xenon_xml::guard::XmlLimits;
