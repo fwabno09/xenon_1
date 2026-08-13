@@ -60,7 +60,16 @@
 //! shape()'s own direction handling as a separate, larger, deliberately
 //! deferred ticket). Vertical stacking / line-height (`lnSpc`, App K B.8 —
 //! needs real font ascent/descent/lineGap metrics this module has no
-//! access to) and step 7 (tab stops) also remain unimplemented. **Not
+//! access to) also remains unimplemented. Step 7 (tab stops, LR-A10) now
+//! has its own position-resolution primitive, [`crate::tabs`] -- see that
+//! module's own doc comment for exactly what it covers (explicit
+//! `a:tabLst`/`@defTabSz` position resolution against real tab-bearing
+//! text) and what it does not yet (per-stop `@algn` placement; wiring
+//! into this module's own [`measure_segmentation`]/[`greedy_fill_lines`]
+//! upstream of it -- a literal `'\t'` reaching those two today is still
+//! just measured as ordinary text by whatever `measure` closure the
+//! caller supplies, not yet hard-segmented and routed through the tab
+//! engine). **Not
 //! wired into any render entry point from *this* module's own
 //! perspective** — same posture every text-pipeline primitive in this
 //! crate has carried so far ([`crate::itemize`], [`crate::bidi`],

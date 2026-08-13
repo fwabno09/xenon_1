@@ -27,9 +27,14 @@
 //! bundled production font first — a separate, still-open decision (see
 //! the intake note's own "Consequences" section), not assumed here. Even
 //! with EMU-space advances now available, LR-A3's remaining steps
-//! (itemization/BiDi, line breaking, justification, tab stops, vertical
-//! stacking — steps 1-2 and 4-7) are unimplemented; this module covers
-//! only step 3.
+//! (itemization/BiDi, line breaking, justification, vertical stacking —
+//! steps 1-2 and 4-6) are unimplemented; this module covers only step 3.
+//! Step 7 (tab stops, LR-A10) now has its own position-resolution
+//! primitive in [`crate::tabs`] -- explicit `a:tabLst` stops first,
+//! `@defTabSz`/914400 EMU default pitch otherwise -- but, per that
+//! module's own doc comment, only the position half (no per-stop `@algn`
+//! placement yet, and not yet wired into this crate's own line-fill
+//! pipeline upstream of it).
 
 use xenon_model::tree::FontFace;
 
