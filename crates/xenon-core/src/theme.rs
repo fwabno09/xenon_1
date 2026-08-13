@@ -3363,7 +3363,17 @@ pub fn shape_grad_fill(sp_pr_bag: &UnknownBag) -> Option<GradientFill> {
 /// *where* the source span comes from differs. `None` under the same
 /// conditions [`shape_grad_fill`]'s own doc comment states (fewer than
 /// two parseable stops, or `a:path` instead of `a:lin`).
-fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
+/// Walk `text`'s own `a:gsLst` child (any `<a:gradFill>...</a:gradFill>`-
+/// shaped span, whichever shade-path sibling follows it) and collect
+/// every parseable `a:gs` stop, in document order, unsorted -- shared by
+/// [`parse_gs_lst_and_lin`] (the `a:lin` axis) and [`shape_path_grad_fill`]
+/// (the `a:path` axis, below): `a:gsLst`'s own grammar is identical either
+/// way, only what follows it differs. `None` when there is no `a:gsLst`
+/// at all, or fewer than two stops parse (a gradient needs at least two
+/// colors to interpolate between -- see [`shape_grad_fill`]'s own doc
+/// comment for the "1 stop -> solid fill" edge case this module does not
+/// special-case).
+fn parse_gs_lst(text: &str) -> Option<Vec<GradientStop>> {
     let gs_lst_start = find_tag_start(text, "gsLst")?;
     let gs_lst_end = find_tag_close(text, gs_lst_start, "gsLst")?;
     let mut rest = &text[gs_lst_start..gs_lst_end];
@@ -3383,8 +3393,12 @@ fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
     if stops.len() < 2 {
         return None;
     }
+    Some(stops)
+}
 
-    let lin_start = find_tag_start(text, "lin")?; // a:path: out of scope, see doc comments
+fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
+    let stops = parse_gs_lst(text)?;
+    let lin_start = find_tag_start(text, "lin")?; // a:path: shape_path_grad_fill's own kind, not this function's
     let angle_60000ths: i64 = extract_own_attr(text, lin_start, "ang")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -3815,6 +3829,261 @@ fn collect_gradient_fills_with_chain(
                 scheme,
                 out,
             ),
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------- path (a:path) gradient fill
+// (`a:gradFill`'s `EG_ShadeProperties` choice's *other* branch, the one
+// [`shape_grad_fill`]'s own doc comment names as deferred: `a:path
+// path="circle"|"rect"|"shape"` instead of `a:lin`. **v1, `circle` only**:
+// real-world-caught confirmed bug, `Test_Examples/pptx/
+// lo_sd_tdf114848.pptx` slide1's "Subtitle 2" placeholder (visible text
+// "Gradient Fill elements") -- its own `p:spPr` authors
+// `<a:gradFill flip="none" rotWithShape="1"><a:gsLst>...three stops,
+// accent5/accent1(tint)...</a:gsLst><a:path path="circle"><a:fillToRect
+// r="100000" b="100000"/></a:path>...</a:gradFill>` directly (no
+// `p:style/a:fillRef`, no placeholder inheritance needed -- confirmed by
+// reading the shape's own raw XML), which every existing gradient
+// resolver above returns `None` for (`parse_gs_lst_and_lin`'s own `let
+// lin_start = find_tag_start(text, "lin")?` fails, since this shape has
+// no `a:lin` at all), so the shape fell through the placeholder chain,
+// found no fillable value anywhere, and rendered fully unfilled --
+// verified directly by rendering that fixture's slide 1 through this
+// engine's own `xenon render` before this section existed and comparing
+// against a real-PowerPoint COM-automation export: Xenon showed plain
+// white where PowerPoint shows a real blue-to-white radial gradient.
+// `rect`/`shape` path kinds are recognized structurally
+// ([`GradientPathKind`]) but [`shape_path_grad_fill`] itself still
+// returns `None` for them -- same disclosed-narrower-slice posture this
+// whole module has followed from its first line (direct properties
+// first, exotic variants later): a true rectangular/shape-following
+// gradient needs genuinely different device-space geometry than either
+// `a:lin`'s axis or `a:path path="circle"`'s soon-to-be-added
+// center+radius, not just a different formula, and no real fixture in
+// this corpus has yet forced that work. `p:style/a:fillRef` pointing at
+// a `gradFill` style-list slot whose own `a:path` is `circle` is also
+// deferred here (mirrors `a:lin`'s own original history: direct-only
+// landed well before [`resolve_shape_gradient_fill_full`]'s style-ref
+// composition did) -- [`resolve_slide_path_gradient_fills`] below is
+// this section's `resolve_slide_gradient_fills` counterpart, not its
+// `_full`/`_with_chain` ones.
+
+/// `a:path@path` -- which shade-path shape a path-based gradient uses.
+/// Only [`GradientPathKind::Circle`] gets real geometry anywhere
+/// downstream (this section's own doc comment has the reasoning);
+/// `Rect`/`Shape` are named so a caller inspecting a [`PathGradientFill`]
+/// can tell "a real, authored path gradient this engine doesn't render
+/// yet" apart from "no gradient at all" -- though today nothing
+/// constructs a [`PathGradientFill`] carrying either of them, since
+/// [`shape_path_grad_fill`] itself already filters to `Circle` before
+/// returning (kept as real enum variants, not deleted, so that filter is
+/// legible as a deliberate choice rather than an oversight, and so a
+/// future run extending `Rect`/`Shape` doesn't need to invent the type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientPathKind {
+    /// `a:path path="circle"` -- concentric (elliptical, in this
+    /// engine's own v1 approximation -- see `xenon-raster`'s own
+    /// `radial_gradient_shader`) shapes growing outward from
+    /// `a:fillToRect`'s own center.
+    Circle,
+    /// `a:path path="rect"` -- concentric rectangles ("picture frame"
+    /// nesting), not yet given real geometry anywhere in this engine.
+    Rect,
+    /// `a:path path="shape"` -- follows the authored shape's own
+    /// outline, not yet given real geometry anywhere in this engine.
+    Shape,
+}
+
+/// `a:fillToRect`, unresolved raw percentages (`ST_Percentage`, Pct1000
+/// -- the same `0..=100_000`-typical, sign-and-out-of-range-tolerant
+/// integer grammar `a:gs@pos` already uses, parsed the identical
+/// `.parse().ok()` way). `l`/`t`/`r`/`b` are edge **insets** from the
+/// shape's own bounding box on each respective side (the same
+/// `CT_RelativeRect` convention `a:srcRect`/blipFill `a:fillRect`
+/// elsewhere in DrawingML already use, not absolute positions) --
+/// defaulting to `0` on every side, ECMA's own default when `a:fillToRect`
+/// itself is absent (ECMA-376 EG_ShadeProperties' `a:path` child; no
+/// section number is cited anywhere in this workspace's own `specs/`
+/// archive, which has never covered path gradients -- see `shape_grad_
+/// fill`'s own doc comment on why `a:lin` was chosen as the first slice).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FillToRect {
+    pub l: i64,
+    pub t: i64,
+    pub r: i64,
+    pub b: i64,
+}
+
+/// Scan `text` (an `<a:gradFill>...</a:gradFill>` span) for its `a:path`
+/// child's `@path` kind plus its own `a:fillToRect` child (if any).
+/// `None` when there is no `a:path` at all (this shape's own choice is
+/// `a:lin`, [`parse_gs_lst_and_lin`]'s own kind instead), or `@path`
+/// itself is absent/unrecognized (a malformed document this function
+/// does not guess at).
+fn parse_path_and_fill_to_rect(text: &str) -> Option<(GradientPathKind, FillToRect)> {
+    let path_start = find_tag_start(text, "path")?; // a:lin: not this function's own kind
+    let path_kind = match extract_own_attr(text, path_start, "path").as_deref() {
+        Some("circle") => GradientPathKind::Circle,
+        Some("rect") => GradientPathKind::Rect,
+        Some("shape") => GradientPathKind::Shape,
+        _ => return None,
+    };
+    let path_end = find_tag_close(text, path_start, "path")?;
+    let path_span = &text[path_start..path_end];
+    let fill_to_rect = match find_tag_start(path_span, "fillToRect") {
+        Some(rect_start) => FillToRect {
+            l: extract_own_attr(path_span, rect_start, "l")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            t: extract_own_attr(path_span, rect_start, "t")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            r: extract_own_attr(path_span, rect_start, "r")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            b: extract_own_attr(path_span, rect_start, "b")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+        },
+        None => FillToRect::default(),
+    };
+    Some((path_kind, fill_to_rect))
+}
+
+/// A shape's own `p:spPr/a:gradFill` when it uses `a:path` (unresolved):
+/// its stop list (document order, sorted once resolved -- same posture as
+/// [`GradientFill`]) plus the path kind + `a:fillToRect`. Always
+/// [`GradientPathKind::Circle`] in practice -- see [`shape_path_grad_fill`]'s
+/// own doc comment for why `Rect`/`Shape` never reach this far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathGradientFill {
+    /// `a:gsLst/a:gs*`, at least two.
+    pub stops: Vec<GradientStop>,
+    /// `a:path@path`.
+    pub path_kind: GradientPathKind,
+    /// `a:path/a:fillToRect`, or every edge `0` when absent.
+    pub fill_to_rect: FillToRect,
+}
+
+/// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:gradFill` child and
+/// extract a `path="circle"` gradient specifically -- [`shape_grad_fill`]'s
+/// own `a:path` sibling (this section's own doc comment has the full
+/// scope/motivation). `None` when there is no `a:gradFill` at all, its
+/// `a:gsLst` has fewer than two parseable stops, it uses `a:lin` instead
+/// of `a:path` ([`shape_grad_fill`]'s own kind), or its `a:path@path` is
+/// `rect`/`shape`/absent/unrecognized (v1: `circle` only, disclosed).
+#[must_use]
+pub fn shape_path_grad_fill(sp_pr_bag: &UnknownBag) -> Option<PathGradientFill> {
+    let grad_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"gradFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(grad_bytes).ok()?;
+    let stops = parse_gs_lst(text)?;
+    let (path_kind, fill_to_rect) = parse_path_and_fill_to_rect(text)?;
+    if path_kind != GradientPathKind::Circle {
+        return None; // rect/shape: recognized, not yet given real geometry
+    }
+    Some(PathGradientFill {
+        stops,
+        path_kind,
+        fill_to_rect,
+    })
+}
+
+/// A shape's fully resolved `a:path path="circle"` gradient: two-or-more
+/// stops ([`ResolvedGradientStop`], sorted by `pos`), the path kind
+/// (always [`GradientPathKind::Circle`]), plus the `a:fillToRect` used to
+/// place the circle/ellipse's own center. [`ResolvedGradient`]'s `a:path`
+/// sibling -- kept as its own type since the two axes carry genuinely
+/// different geometry (an angle vs. a center rectangle), the same
+/// reasoning [`ResolvedGradient`]'s own doc comment gives for not
+/// collapsing gradient and solid fill into one type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPathGradient {
+    /// Two or more stops, sorted ascending by `pos`.
+    pub stops: Vec<ResolvedGradientStop>,
+    /// `a:path@path`, always `Circle` (see [`shape_path_grad_fill`]).
+    pub path_kind: GradientPathKind,
+    /// `a:path/a:fillToRect`, or every edge `0` when absent.
+    pub fill_to_rect: FillToRect,
+}
+
+/// Fully resolve a shape's `path="circle"` gradient ([`shape_path_grad_fill`]):
+/// every stop's base color resolved through [`resolve_fill_color_ref`] and
+/// [`apply_color_transforms`], the same two-step [`resolve_shape_gradient_fill`]
+/// uses for `a:lin`, then sorted by `pos`. `None` under the same
+/// conditions [`shape_path_grad_fill`]'s own doc comment states, or if any
+/// stop's base color fails to resolve.
+#[must_use]
+pub fn resolve_shape_path_gradient_fill(
+    sp_pr_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedPathGradient> {
+    let grad = shape_path_grad_fill(sp_pr_bag)?;
+    let mut stops: Vec<ResolvedGradientStop> = grad
+        .stops
+        .iter()
+        .map(|s| {
+            let rgb = resolve_fill_color_ref(&s.fill.base, clr_map, scheme)?;
+            Some(ResolvedGradientStop {
+                pos: s.pos,
+                color: apply_color_transforms((rgb.r, rgb.g, rgb.b), &s.fill.transforms),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    stops.sort_by_key(|s| s.pos);
+    Some(ResolvedPathGradient {
+        stops,
+        path_kind: grad.path_kind,
+        fill_to_rect: grad.fill_to_rect,
+    })
+}
+
+/// Every shape's (id, resolved path gradient) pair in `tree` that
+/// resolves a **direct** `p:spPr/a:gradFill path="circle"`
+/// ([`resolve_shape_path_gradient_fill`]) -- [`resolve_slide_gradient_fills`]'s
+/// `a:path` counterpart, but direct-fill-only: no `p:style/a:fillRef`
+/// style-list-slot resolution, no placeholder-chain inheritance (this
+/// section's own doc comment discloses both as deferred, mirroring
+/// `a:lin`'s own original first-slice scope before later runs added
+/// those). A shape never appears in both this table and
+/// [`resolve_slide_gradient_fills`]'s/[`resolve_slide_fills`]'s own (the
+/// `EG_FillProperties`/`EG_ShadeProperties` choice groups guarantee at
+/// most one fill/axis kind per shape).
+#[must_use]
+pub fn resolve_slide_path_gradient_fills(
+    tree: &ShapeTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedPathGradient)> {
+    let mut out = Vec::new();
+    collect_path_gradient_fills(&tree.shapes, clr_map, scheme, &mut out);
+    out
+}
+
+fn collect_path_gradient_fills(
+    nodes: &[ShapeNode],
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedPathGradient)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                if let Some(sp_pr) = &s.sp_pr {
+                    if let Some(grad) =
+                        resolve_shape_path_gradient_fill(&sp_pr.unknown, clr_map, scheme)
+                    {
+                        out.push((s.id, grad));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_path_gradient_fills(&g.children, clr_map, scheme, out),
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }

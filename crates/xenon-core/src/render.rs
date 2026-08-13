@@ -19,8 +19,9 @@ use xenon_model::package::{Package, PackageError};
 use xenon_model::tree::{AlignKind, BulletKind, PctOrPts, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
-    BgTileInfo, GlyphRunPaint, GradientStop, ImageCrop, LineEndArrows, LinearGradient, Rgba8,
-    ShadowPaint, SoftEdgePaint, StrokeStyle,
+    BgTileInfo, FillToRect as RasterFillToRect, GlyphRunPaint,
+    GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
+    LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
 };
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
@@ -52,10 +53,12 @@ use crate::text::{
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
     resolve_slide_fill_overlay_gradients, resolve_slide_fills_with_chain,
-    resolve_slide_gradient_fills_with_chain, resolve_slide_shadows, resolve_slide_soft_edges,
-    resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
-    resolve_slide_strokes_with_chain, show_master_sp, ClrMap, ColorScheme, FontScheme,
-    ResolvedGradient, ResolvedOuterShadow, ResolvedSoftEdge,
+    resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
+    resolve_slide_shadows, resolve_slide_soft_edges, resolve_slide_stroke_arrow_ends,
+    resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
+    show_master_sp, ClrMap, ColorScheme, FillToRect as ThemeFillToRect, FontScheme,
+    GradientPathKind as ThemeGradientPathKind, ResolvedGradient, ResolvedOuterShadow,
+    ResolvedPathGradient, ResolvedSoftEdge,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -458,6 +461,25 @@ pub struct SlideSceneWithFills {
     /// samples, never authored stops directly. Mutually exclusive with
     /// [`Self::fills`] per shape.
     pub gradients: Vec<(ObjectId, LinearGradient)>,
+    /// `(shape id, resolved path gradient)` for every shape that resolves
+    /// a **direct** `p:spPr/a:gradFill path="circle"`
+    /// ([`crate::theme::resolve_slide_path_gradient_fills`] — [`Self::gradients`]'s
+    /// `a:path` sibling, App K's `EG_ShadeProperties` choice's other
+    /// branch). v1, disclosed narrower scope than [`Self::gradients`]:
+    /// direct fill only — no `p:style/a:fillRef` style-list-slot
+    /// resolution, no placeholder-chain inheritance, and only
+    /// `a:path path="circle"` (`rect`/`shape` stay unresolved — see
+    /// `xenon-core::theme::shape_path_grad_fill`'s own doc comment).
+    /// Confirmed real-file motivation: `Test_Examples/pptx/
+    /// lo_sd_tdf114848.pptx` slide1's "Subtitle 2" placeholder authors
+    /// exactly this shape directly, with no style-ref/inheritance
+    /// involved. Each entry's stop list is already densified
+    /// ([`densify_gradient_stops`], [`GRADIENT_LUT_STEPS`] samples) and
+    /// converted to straight [`Rgba8`], the identical conversion
+    /// [`Self::gradients`] already gets. Mutually exclusive with both
+    /// [`Self::fills`] and [`Self::gradients`] per shape (`a:gradFill` is
+    /// either `a:lin` or `a:path`, never both).
+    pub path_gradients: Vec<(ObjectId, PathGradient)>,
     /// Every [`ShapeNode::GraphicFrame`](xenon_model::tree::ShapeNode::GraphicFrame)
     /// id on this slide ([`crate::shape_kind::slide_unpaintable_ids`]) —
     /// shapes whose geometry is resolved (present in [`Self::scene`]) but
@@ -901,6 +923,14 @@ pub fn resolve_slide_scene_with_theme(
         &scheme,
     );
 
+    // `gradients`' own `a:path path="circle"` sibling -- direct-fill only
+    // (no theme/style-ref, no placeholder-chain inheritance, see
+    // `SlideSceneWithFills::path_gradients`'s own doc comment for the
+    // full disclosed v1 scope), so this needs neither `theme_raw` nor the
+    // layout/master chain `resolve_gradients_for` above does.
+    let path_gradients: Vec<(ObjectId, PathGradient)> =
+        resolve_path_gradients_for(&lifted.tree, &clr_map, &scheme);
+
     let mut unpaintable = slide_unpaintable_ids(&lifted.tree);
     let mut ole_objects = slide_ole_object_ids(&lifted.tree);
 
@@ -1100,6 +1130,7 @@ pub fn resolve_slide_scene_with_theme(
         styles,
         background,
         gradients,
+        path_gradients,
         unpaintable,
         ole_objects,
         text_runs,
@@ -1184,6 +1215,64 @@ fn densify_resolved_gradients(
                 LinearGradient {
                     stops,
                     angle_60000ths: grad.angle_60000ths,
+                },
+            )
+        })
+        .collect()
+}
+
+/// [`resolve_gradients_for`]'s `a:path path="circle"` sibling -- direct
+/// `p:spPr/a:gradFill` only (no `p:style/a:fillRef`, no placeholder-chain
+/// inheritance, so unlike `resolve_gradients_for` this needs neither a
+/// `layout_tree`/`master_tree` chain nor a `theme_raw` tree — see
+/// [`SlideSceneWithFills::path_gradients`]'s own doc comment for the full
+/// disclosed v1 scope). Densified the identical way
+/// [`densify_resolved_gradients`] already densifies `a:lin` gradients
+/// ([`densify_resolved_path_gradients`]).
+fn resolve_path_gradients_for(
+    tree: &ShapeTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(ObjectId, PathGradient)> {
+    densify_resolved_path_gradients(resolve_slide_path_gradient_fills(tree, clr_map, scheme))
+}
+
+/// The shared [`ResolvedPathGradient`] -> raster [`PathGradient`]
+/// conversion — [`densify_resolved_gradients`]'s `a:path` sibling, same
+/// densify-then-convert-to-straight-[`Rgba8`] step, plus a trivial
+/// `path_kind`/`fill_to_rect` field copy through the raster crate's own
+/// mirrored types (both are plain `Copy` enums/structs, no conversion
+/// logic needed beyond the type name).
+fn densify_resolved_path_gradients(
+    list: Vec<(ObjectId, ResolvedPathGradient)>,
+) -> Vec<(ObjectId, PathGradient)> {
+    list.into_iter()
+        .map(|(id, grad)| {
+            let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
+            let stops = dense
+                .into_iter()
+                .map(|s| GradientStop {
+                    pos: s.pos,
+                    color: Rgba8 {
+                        r: s.color.r,
+                        g: s.color.g,
+                        b: s.color.b,
+                        a: s.color.a,
+                    },
+                })
+                .collect();
+            let path_kind = match grad.path_kind {
+                ThemeGradientPathKind::Circle => RasterGradientPathKind::Circle,
+                ThemeGradientPathKind::Rect => RasterGradientPathKind::Rect,
+                ThemeGradientPathKind::Shape => RasterGradientPathKind::Shape,
+            };
+            let ThemeFillToRect { l, t, r, b } = grad.fill_to_rect;
+            (
+                id,
+                PathGradient {
+                    stops,
+                    path_kind,
+                    fill_to_rect: RasterFillToRect { l, t, r, b },
                 },
             )
         })
@@ -1469,6 +1558,7 @@ pub fn render_slide_png_with_theme(
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
+        &inputs.path_gradients,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -1521,6 +1611,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
+        &inputs.path_gradients,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -1545,6 +1636,10 @@ struct SlideRenderInputs {
     styles: Vec<(ObjectId, StrokeStyle)>,
     background: Rgba8,
     gradients: Vec<(ObjectId, LinearGradient)>,
+    /// [`SlideSceneWithFills::path_gradients`], carried straight through
+    /// unchanged — already densified/converted to [`Rgba8`] at that
+    /// struct's own construction, same posture as `gradients` just above.
+    path_gradients: Vec<(ObjectId, PathGradient)>,
     glyph_runs: Vec<(ObjectId, GlyphRunPaint)>,
     images: Vec<(ObjectId, Vec<u8>, ImageCrop)>,
     /// SPEC-17 OLE/embedded-object "framed placeholder" ids
@@ -1596,6 +1691,7 @@ fn resolve_slide_render_inputs(
         styles,
         background,
         gradients,
+        path_gradients,
         unpaintable,
         ole_objects,
         text_runs,
@@ -1720,6 +1816,7 @@ fn resolve_slide_render_inputs(
         styles,
         background: resolved_color_to_rgba8(background),
         gradients,
+        path_gradients,
         glyph_runs,
         images,
         ole_objects,
