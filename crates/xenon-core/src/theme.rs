@@ -599,7 +599,15 @@ pub fn shape_blip_fill_grayscl(sp_pr_bag: &UnknownBag) -> bool {
 /// [`shape_solid_fill`] (scans a `p:spPr/a:solidFill`'s bytes) and
 /// [`shape_style_fill_ref`] (scans an `a:fillRef`'s bytes) â€” the same
 /// color-choice grammar appears in both places.
-fn color_ref_in(text: &str) -> Option<FillRef> {
+/// `pub(crate)`, not private: [`crate::table`]'s own `tc_pr_direct_fill`
+/// (a cell's directly-authored `a:tcPr/a:fill/a:solidFill` override, read
+/// off the same kind of raw `UnknownBag`-scanned byte span every other
+/// caller here already has) reuses this exact function rather than
+/// hand-rolling a second copy of the same `EG_ColorChoice` text-scan —
+/// see that function's own doc comment for why it still needs its own
+/// direct-children walk *around* this call (to avoid false-positiving on
+/// a border side's own nested line-color `a:solidFill`).
+pub(crate) fn color_ref_in(text: &str) -> Option<FillRef> {
     for tag in ["schemeClr", "srgbClr", "sysClr", "prstClr"] {
         let Some(tag_start) = find_tag_start(text, tag) else {
             continue;

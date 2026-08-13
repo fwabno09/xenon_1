@@ -4,6 +4,103 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-third run**: fixes table cells' missing background
+  **fill** — the confirmed bug (root-caused by rendering
+  `Test_Examples/pptx/python-pptx_test_slides.pptx` slide1 through both
+  this engine's own CLI and a real PowerPoint COM-automation export and
+  diffing the pixels): the slide's "Table 15" (`p:cNvPr id="16"`, a 2x2
+  table, `a:tblPr firstRow="1" bandRow="1"`, `a:tableStyleId
+  {5C22544A-7EE6-4342-B048-85BDC9FD1C3A}` = "Medium Style 2 - Accent 1")
+  painted its own cell borders and text correctly (both already worked)
+  but every cell's own background fill was completely missing — plain
+  white/transparent throughout, where real PowerPoint paints a solid blue
+  header row (white bold text) and a lighter blue-gray banded data row.
+  **Root cause**: `crates/xenon-core/src/table.rs`'s own raw-XML table
+  scanner never read `a:tblPr@firstRow/@bandRow/.../a:tableStyleId` or a
+  cell's own `a:tcPr/a:fill`, and no code anywhere parsed `ppt/
+  tableStyles.xml` at all — `crates/xenon-core/src/render.rs`'s
+  `table_cell_paint_additions` (the function that turns a `RawTable` into
+  paint parameters) only ever emitted a plain black stroke + black text
+  per cell, no `fills`/`gradients` entry for any cell id, by design
+  (previously documented as out of scope).
+  **Fix, new module `crates/xenon-core/src/table_style.rs`**: parses
+  `ppt/tableStyles.xml`'s `a:tblStyleLst` (`read_table_style_list`/
+  `read_table_style_list_for_presentation` — locates the part via the
+  officeDocument part's own `/tableStyles` relationship edge, never
+  hardcoded) into a `TableStyleList` of `TableStyleEntry`s, each holding
+  its thirteen named parts' (`wholeTbl`/`band1H`/`band2H`/`band1V`/
+  `band2V`/`firstRow`/`lastRow`/`firstCol`/`lastCol`/`nwCell`/`neCell`/
+  `swCell`/`seCell`) own `a:tcStyle/a:fill` choice (`solidFill`/`noFill`
+  only this slice — `gradFill`/`blipFill`/`pattFill`/`grpFill` recognized
+  but degrade to "no opinion," a disclosed scope limit). `resolve_cell_fill`
+  layers them per cell position: `wholeTbl` → column banding → row banding
+  → `firstCol`/`lastCol` → `firstRow`/`lastRow` → the matching corner cell,
+  each layer only overriding when it has its own opinion (band2H's absent
+  fill in the real fixture correctly leaves `wholeTbl`'s color standing);
+  `TableStyleList::style_for` falls back to `a:tblStyleLst@def` both when
+  `a:tableStyleId` is absent and when it names an unknown id (a documented
+  judgement call, not an explicit ECMA statement). `a:tblPr`'s six
+  banding/first/last flags plus `a:tableStyleId`
+  (`crates/xenon-core/src/table.rs`'s new `RawTblPr`, on `RawTable::
+  tbl_pr`) and a cell's own direct `a:tcPr/a:fill` override
+  (`RawTableCell::direct_fill`, resolved via `tc_pr_direct_fill` — a real
+  direct-children walk, not this module's usual "search anywhere" idiom,
+  specifically to avoid false-positiving on a border side's own nested
+  line-color `a:solidFill` inside `a:lnL`/`a:lnR`/etc.) both now parse too,
+  reusing `crate::theme::color_ref_in` (promoted `pub(crate)`) for the
+  text-scan and a new structural `fill_ref_from_solid_fill_node` sibling
+  for the already-parsed `tableStyles.xml` tree. `render.rs`'s new
+  `resolve_table_cell_fills` resolves every table's every cell's fill once
+  per slide (looking up `ppt/tableStyles.xml` once, reused across tables)
+  into `SlideSceneWithFills::table_cell_fills` — a `(ObjectId, ResolvedColor)`
+  vec keyed by the identical synthetic cell id `table_cell_paint_additions`
+  already derives (`frame_id.child_key(":tr{row}:tc{col}")`) — computed
+  where `resolve_slide_scene_with_theme` already has `clr_map`/`scheme` in
+  scope (including both inherited layout/master background tiers' tables,
+  since it runs after both `tables.extend(bg.tables)` calls). Wired into
+  paint order in `resolve_slide_render_inputs`: `table_cell_fills` is
+  converted to `Rgba8` and merged into the shared `fills` vector *before*
+  `table_cell_paint_additions` runs, so `xenon_raster::render::paint_scene`'s
+  own existing per-shape loop (`fill_quad*` always precedes `stroke_quad*`
+  for the same shape id) paints each cell's fill under its border with zero
+  new raster-crate surface — confirmed by checking a border pixel stayed
+  pure black after the fix, not painted over.
+  **Verification**: red-then-green. New tests: 11 in
+  `crates/xenon-core/src/table_style.rs` (style-list parsing, the `def`
+  fallback for both absent and unknown `a:tableStyleId`, the real
+  fixture's own `wholeTbl`/`band1H`/`band2H`/`firstRow` parts, and
+  `resolve_cell_fill`'s layering — including a test proving the data row
+  resolves `band1H`'s tint 40000 and NOT `wholeTbl`'s different tint
+  20000, and one proving an explicit `noFill` at the winning layer clears
+  the color rather than falling through); 8 new in `crates/xenon-core/src/
+  table.rs` (`RawTblPr` flag/style-id parsing, `tc_pr_direct_fill`'s
+  `solidFill`/`noFill`/self-closing/absent cases, and two regression
+  guards proving the border-side-nested-`solidFill` false-positive is
+  avoided both when no real direct fill exists and when a real one follows
+  the border span). Plus one new real-fixture end-to-end test,
+  `crates/xenon-core/tests/render_e2e.rs`'s
+  `real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill`,
+  checked two ways: the resolved `SlideSceneWithFills::table_cell_fills`
+  entries against `apply_color_transforms` computed independently in the
+  test (proves the wiring), and actual rendered PNG pixels at each cell's
+  own interior plus a border pixel (proves rasterization and paint order)
+  — header cells resolve/paint plain `accent1` (`4F81BD`, this fixture's
+  own real `ppt/theme/theme1.xml` value), data cells resolve/paint
+  `accent1` tinted 40000 (`208,216,232` — hand-verified against real
+  rendered pixels before writing the assertion), and both a top border and
+  the header/data divider border stay pure black. `cargo test -p
+  xenon-core --lib`: 679 passed, 0 failed (was 660 before this run's 19
+  new unit tests: 11 in `table_style`, 8 in `table`). `cargo test -p xenon-core` (every test
+  binary): 0 failed anywhere. `cargo build --workspace`: clean, zero
+  errors. `cargo test --workspace`: 2295 passed, 0 failed, 0 `error`/
+  `FAILED` markers anywhere in the log.
+  **Scope, disclosed**: solid fills only (no gradient/picture/pattern
+  table-style or direct-cell fill); `a:tcTxStyle` (per-part text color/
+  bold/font) not read at all; `a:tcBdr` (per-side, per-style border color/
+  width) not read — cell borders stay the pre-existing flat plain-black-
+  hairline default regardless of style. All three are disclosed follow-ups
+  in `table_style.rs`'s/`table.rs`'s/`render.rs`'s own doc comments, not
+  silently absent.
 - **Hundred-twenty-second run**: fixes the connector-arrowhead orientation
   bug on `curvedConnector*` shapes — the confirmed bug: the user zoomed
   into `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's two
