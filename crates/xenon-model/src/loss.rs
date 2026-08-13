@@ -53,16 +53,25 @@
 //! calls only — [`EditOpKind::ParagraphInserted`]'s own doc comment),
 //! [`crate::edit::insert_run_and_reserialize`] (trailing-position,
 //! all-`a:r`-siblings calls only — [`EditOpKind::RunInserted`]'s own doc
-//! comment), and [`crate::edit::set_slide_background_and_reserialize`]
+//! comment), [`crate::edit::set_slide_background_and_reserialize`]
 //! ([`EditOpKind::SlideBackgroundSet`] — this module's own accounting had
 //! left this ONE primitive completely unmentioned, neither contracted nor
-//! listed among the exclusions below, until this round; see that variant's
-//! own doc comment)) is
+//! listed among the exclusions below, until an earlier round; see that
+//! variant's own doc comment), and
+//! [`crate::edit::add_shape_and_reserialize`]/
+//! [`crate::edit::add_title_and_reserialize`]'s own fresh-insert path
+//! ([`EditOpKind::ShapeInserted`]/[`EditOpKind::TitlePlaceholderInserted`]
+//! — this round's own two additions, closing the `p:spTree` "no
+//! pre-existing identity" obstacle the module doc comment's own "remaining
+//! single-part primitives" paragraph used to name for both;
+//! `add_title_and_reserialize`'s own OTHER branch, replacing an
+//! already-existing title in place, remains un-contracted — see each
+//! variant's own doc comment)) is
 //! **part-granularity clean/dirty** (CLAUDE.md's own iron rule): exactly
-//! ONE part is ever touched per call (each of the fifteen ends in the same
-//! `reassemble_with_edited_part` tail — grepped, not assumed); every other
-//! part is raw-copied, byte-identical, unconditionally. `crate::edit`
-//! ships write primitives BEYOND those fifteen, and two of them are
+//! ONE part is ever touched per call (each of the seventeen ends in the
+//! same `reassemble_with_edited_part` tail — grepped, not assumed); every
+//! other part is raw-copied, byte-identical, unconditionally. `crate::edit`
+//! ships write primitives BEYOND those seventeen, and two of them are
 //! architecturally outside this narrowing rather than merely un-contracted:
 //! `set_run_hyperlink_and_reserialize` writes the target part AND its own
 //! `_rels` part in one call (that function's own doc comment; it reaches
@@ -74,9 +83,9 @@
 //! write primitive".
 //!
 //! **The remaining single-part primitives this module still does not
-//! contract** (`add_shape_and_reserialize`, `add_title_and_reserialize`,
-//! `duplicate_shape_and_reserialize`, `reorder_shape_z_order_and_reserialize`,
-//! `group_shapes_and_reserialize`, `ungroup_shapes_and_reserialize`) share a
+//! contract** (`duplicate_shape_and_reserialize`,
+//! `reorder_shape_z_order_and_reserialize`, `group_shapes_and_reserialize`,
+//! `ungroup_shapes_and_reserialize`) share a
 //! DIFFERENT real obstacle from the two above, worth naming rather than
 //! leaving as an unexplained gap in this list: [`align_children`]'s own
 //! sibling-matching signature ([`ChildSig`]) keys purely on TAG NAME, not
@@ -94,7 +103,7 @@
 //! argument for DELETION, one structural-edit shape this module contracts
 //! despite the shared underlying limitation.
 //!
-//! **This round extends that same trailing-position argument to
+//! **An earlier round extended that same trailing-position argument to
 //! INSERTION**, for the two structural-edit primitives where it applies
 //! cleanly: [`EditOpKind::ParagraphInserted`]/[`EditOpKind::RunInserted`],
 //! for [`crate::edit::insert_paragraph_and_reserialize`]/
@@ -112,19 +121,59 @@
 //! states its exact soundness boundary) — a caller-arbitrary MIDDLE
 //! splice position still hits the same LCS cascade every other structural
 //! op in this list does, and remains real, buildable future work, not
-//! attempted by this round. The other six primitives in this paragraph's
-//! own opening list each have a DIFFERENT further obstacle beyond mere
-//! trailing-position pinning, stated plainly rather than lumped together:
-//! `add_shape_and_reserialize`/`add_title_and_reserialize`'s own fresh
-//! shape has no PRE-EXISTING identity to anchor against at all (Part-level,
-//! relative to `p:spTree`, the same obstacle
-//! [`EditOpKind::SlideBackgroundSet`] closes for `p:bg` specifically, not
-//! yet extended to `p:spTree`); `duplicate_shape_and_reserialize`'s clone
-//! DOES have an anchor (the original's own `shape_id`) but its own content
-//! is an UNBOUNDED copy of whatever the original shape happens to carry,
-//! not a small fixed-shape output this module could enumerate the way
+//! attempted by that round.
+//!
+//! **This round closes the DIFFERENT obstacle the module doc comment used
+//! to name for `add_shape_and_reserialize`/`add_title_and_reserialize`**
+//! (no PRE-EXISTING identity to anchor against at all, Part-level relative
+//! to `p:spTree` — the same shape of obstacle
+//! [`EditOpKind::SlideBackgroundSet`] already closed for `p:bg`
+//! specifically): [`EditOpKind::ShapeInserted`]/
+//! [`EditOpKind::TitlePlaceholderInserted`], anchored at
+//! [`EditTarget::Part`] one level shallower than `p:bg` — `p:spTree` is
+//! `p:cSld`'s OTHER required-cardinality-one child, reusing that same
+//! variant's own resolution path rather than adding a new [`EditTarget`]
+//! case. Unlike the paragraph/run pair above, neither primitive accepts a
+//! caller-chosen splice position at all —
+//! [`crate::edit::add_shape_and_reserialize`]/
+//! [`crate::edit::add_title_and_reserialize`]'s own fresh-insert branch
+//! always appends via [`crate::emit::emit_part_with_appended_shape`], the
+//! identical append mechanism both functions share (that function's own
+//! doc comment) — so the TRAILING precondition
+//! [`EditOpKind::ParagraphInserted`]'s own doc comment states as a caller
+//! obligation (`at_index == body.paragraphs.len()`) holds
+//! UNCONDITIONALLY here, never violable through either function's own
+//! public signature. The still-needed payload (`at_sp_index`, the same
+//! role `at_index`/`at_run_index` already play) exists purely to pin the
+//! fresh `p:sp`'s own `#k` breadcrumb — the count of PRE-EXISTING `p:sp`-
+//! tagged `p:spTree` children, a per-tag count immune to whatever other
+//! shape-node tags ([`is_shape_node_tag`]) happen to be interspersed,
+//! unlike [`EditOpKind::RunInserted`]'s own combined-index caveat one
+//! level down. Each fresh `<p:sp>` subtree is otherwise genuinely small
+//! and fixed — [`crate::emit::synthesize_new_shape_xml`]/
+//! [`crate::emit::synthesize_new_title_placeholder_xml`]'s own doc
+//! comments enumerate every element/attribute either can ever write — so
+//! [`contract_covers`] enumerates it exhaustively at the same
+//! [`emit_inserted_subtree`]-decomposed, per-attribute granularity every
+//! other fresh-subtree contract in this module already uses, rather than a
+//! coarse "anything under this path" shortcut. `add_title_and_reserialize`'s
+//! OTHER branch — replacing an ALREADY-EXISTING title placeholder's own
+//! `p:txBody` in place — is a genuinely different shape of edit (a REPLACE
+//! at a caller-found existing shape, not a fresh top-level insertion) and
+//! is left un-contracted by this round, stated as an explicit scope
+//! boundary rather than silently folded into
+//! [`EditOpKind::TitlePlaceholderInserted`]'s own contract.
+//!
+//! The other four primitives in this paragraph's own opening list each
+//! have a DIFFERENT further obstacle beyond mere trailing-position
+//! pinning, stated plainly rather than lumped together:
+//! `duplicate_shape_and_reserialize`'s clone DOES have an anchor (the
+//! original's own `shape_id`) but its own content is an UNBOUNDED copy of
+//! whatever the original shape happens to carry, not a small fixed-shape
+//! output this module could enumerate the way
 //! [`crate::emit::synthesize_new_paragraph_xml`]/
-//! [`crate::emit::synthesize_new_run_xml`]'s own fixed shapes allow;
+//! [`crate::emit::synthesize_new_run_xml`]/
+//! [`crate::emit::synthesize_new_shape_xml`]'s own fixed shapes allow;
 //! `reorder_shape_z_order_and_reserialize` inserts no fresh element at all
 //! (a REPOSITION, not a CREATE) and hits [`align_children`]'s own
 //! same-tag-ambiguity problem even at the trailing extreme, since the
@@ -132,7 +181,7 @@
 //! the moved shape's identity, not a genuinely fresh subtree; `group_shapes_
 //! and_reserialize`/`ungroup_shapes_and_reserialize` splice at "the position
 //! of the earliest target," never the trailing position (that function's
-//! own doc comment). All six are left for that future work rather than
+//! own doc comment). All four are left for that future work rather than
 //! force-fit here.
 //!
 //! This module reads IO-A4's generic
@@ -866,6 +915,126 @@ pub enum EditOpKind {
     /// primitive itself can legally overwrite, stated honestly rather than
     /// silently widened to match.
     SlideBackgroundSet,
+    /// [`crate::edit::add_shape_and_reserialize`] -- this module's first op
+    /// closing the "no PRE-EXISTING identity to anchor against at all"
+    /// obstacle the module doc comment's own "remaining single-part
+    /// primitives" paragraph named for `add_shape_and_reserialize`/
+    /// `add_title_and_reserialize` together, for THIS primitive's own
+    /// single write path (always a fresh top-level insertion -- unlike
+    /// [`EditOpKind::TitlePlaceholderInserted`]'s own sibling primitive,
+    /// there is no pre-existing-target REPLACE branch here at all,
+    /// [`crate::edit::add_shape_and_reserialize`]'s own doc comment: "There
+    /// is no `ShapeNotFound`-shaped error here at all -- this function
+    /// never looks for a PRE-EXISTING shape").
+    ///
+    /// Anchored at [`EditTarget::Part`] (`p:cSld`'s own path, the same
+    /// resolution [`EditOpKind::SlideBackgroundSet`] already uses for
+    /// `p:bg`) -- `sp_tree` below is `p:cSld`'s OTHER required-cardinality-
+    /// one child, `p:spTree` (ECMA `CT_CommonSlideData`: `name?, bg?,
+    /// spTree, ...` -- `spTree` occurs exactly once, same `#0` reasoning
+    /// [`EditOpKind::SlideBackgroundSet`]'s own doc comment already gives
+    /// for `p:bg`). `new_sp` is the fresh `<p:sp>`'s own `#k`-pinned path,
+    /// `at_sp_index` the count of PRE-EXISTING `p:sp`-tagged `p:spTree`
+    /// children -- the SAME role [`EditOpKind::ParagraphInserted::at_index`]/
+    /// [`EditOpKind::RunInserted::at_run_index`] already play, pinning down
+    /// the `#k` breadcrumb `target_path`'s own resolution scheme has no
+    /// side channel for (the module doc comment's own "This round closes"
+    /// paragraph). Unlike those two payloads, this one carries no TRAILING-
+    /// splice precondition for the caller to violate:
+    /// [`crate::edit::add_shape_and_reserialize`] takes no index parameter
+    /// at all and always appends via
+    /// [`crate::emit::emit_part_with_appended_shape`] (that function's own
+    /// doc comment: the fresh shape "becomes the tree's new LAST child,
+    /// full stop"), so the fresh `p:sp` is always the LAST child of
+    /// `p:spTree` overall and therefore always the LAST `p:sp`-tagged child
+    /// specifically, regardless of what other [`is_shape_node_tag`] kinds
+    /// (`p:pic`/`p:cxnSp`/`p:graphicFrame`/`p:grpSp`) happen to be
+    /// interspersed among the pre-existing siblings -- a strictly simpler
+    /// soundness argument than [`EditOpKind::RunInserted`]'s own "every
+    /// pre-existing run-like child must be `a:r`-tagged" caveat, since
+    /// `at_sp_index` here is already a PER-TAG count, never a combined one.
+    /// An incorrect `at_sp_index` claim still just fails to explain the
+    /// real delta (the same safe-failure shape
+    /// `detects_a_wrong_at_index_claim_for_paragraph_inserted_as_unexplained`
+    /// already proves one level up), never silently over-claims.
+    ///
+    /// Contract, tracking [`crate::emit::synthesize_new_shape_xml`]'s own
+    /// fixed output shape (that function's own doc comment enumerates every
+    /// element/attribute it can ever write) at the same
+    /// [`emit_inserted_subtree`]-decomposed, per-attribute granularity
+    /// every other fresh-subtree contract in this module already uses: one
+    /// [`DeltaKind::ElementInserted`] row each for `p:sp` (at `sp_tree`),
+    /// `p:nvSpPr`/`p:spPr`/`p:txBody` (at `new_sp` -- `p:txBody` only when
+    /// `spec.text` was `Some`, that function's own `if let Some(text)`
+    /// branch), `p:cNvPr`/`p:cNvSpPr`/`p:nvPr` (at `new_sp`'s own
+    /// `p:nvSpPr`), `a:xfrm`/`a:prstGeom` (at `new_sp`'s own `p:spPr`),
+    /// `a:off`/`a:ext` (at that `a:xfrm`), `a:avLst` (at that
+    /// `a:prstGeom`), and, when `p:txBody` is present, `a:bodyPr`/`a:p` (at
+    /// `p:txBody`), `a:r` (at that `a:p`), `a:t` (at that `a:r`); one
+    /// [`DeltaKind::AttributeAdded`] row each for `p:cNvPr@id`/`@name`, and
+    /// (only when `spec.kind` is [`crate::edit::NewShapeKind::TextBox`])
+    /// `p:cNvSpPr@txBox`, `a:off@x`/`@y`, `a:ext@cx`/`@cy`,
+    /// `a:prstGeom@prst`; and, when `spec.text` was non-empty, one
+    /// [`DeltaKind::TextChanged`] row (`before` empty) for the fresh
+    /// `a:t`'s own content.
+    ShapeInserted {
+        /// The count of `p:sp`-tagged `p:spTree` children that existed
+        /// BEFORE this call -- the fresh `<p:sp>`'s own `#k`-pinned index.
+        at_sp_index: u32,
+    },
+    /// [`crate::edit::add_title_and_reserialize`]'s own fresh-insert branch
+    /// ONLY (no pre-existing `p:ph@type="title"` shape found) -- that
+    /// function's own OTHER branch, replacing an already-existing title
+    /// placeholder's own `p:txBody` in place, is a genuinely different
+    /// shape of edit (a REPLACE at a caller-found existing shape, not a
+    /// fresh top-level insertion) and remains un-contracted, an explicit
+    /// scope boundary rather than silently folded in here.
+    ///
+    /// Structurally the SAME shape of contract as
+    /// [`EditOpKind::ShapeInserted`], one tree level identical (both reach
+    /// [`crate::emit::emit_part_with_appended_shape`] directly, that
+    /// function's own doc comment: "the same append mechanism
+    /// `add_shape_and_reserialize` itself uses") -- anchored at
+    /// [`EditTarget::Part`] the same way, `sp_tree`/`new_sp`/`at_sp_index`
+    /// carrying the identical meaning [`EditOpKind::ShapeInserted`]'s own
+    /// doc comment already states (a PER-TAG `p:sp` count, immune to
+    /// interspersed non-`p:sp` shape-node siblings, with the identical
+    /// "always appends, no caller-chosen splice position at all"
+    /// unconditional-trailing argument).
+    ///
+    /// The fresh subtree's own SHAPE differs, tracking
+    /// [`crate::emit::synthesize_new_title_placeholder_xml`]'s own fixed
+    /// output (that function's own doc comment) rather than
+    /// [`crate::emit::synthesize_new_shape_xml`]'s: no `a:xfrm`/
+    /// `a:prstGeom` at all (a real title placeholder inherits position from
+    /// its own layout chain, never authors it on the slide), `p:cNvSpPr`
+    /// carries a fresh `a:spLocks` CHILD (`noGrp="1"`) rather than
+    /// `add_shape_and_reserialize`'s own optional `txBox` ATTRIBUTE,
+    /// `p:nvPr` carries a fresh `p:ph` child (`type="title"`), and
+    /// `p:txBody` is ALWAYS present (`text: String`, not
+    /// `Option<&str>` -- [`crate::emit::synthesize_new_txbody_xml`] is
+    /// called unconditionally), so the fresh `a:t` row is never absent the
+    /// way [`EditOpKind::ShapeInserted`]'s own can be. One
+    /// [`DeltaKind::ElementInserted`] row each for `p:sp` (at `sp_tree`),
+    /// `p:nvSpPr`/`p:spPr`/`p:txBody` (at `new_sp`), `p:cNvPr`/`p:cNvSpPr`/
+    /// `p:nvPr` (at `new_sp`'s own `p:nvSpPr`), `a:spLocks` (at that
+    /// `p:cNvSpPr`), `p:ph` (at that `p:nvPr`), `a:bodyPr`/`a:p` (at
+    /// `p:txBody`), `a:r` (at that `a:p`), `a:t` (at that `a:r`); one
+    /// [`DeltaKind::AttributeAdded`] row each for `p:cNvPr@id`/`@name`
+    /// (`@name` always the literal `"Title 1"`), `a:spLocks@noGrp`,
+    /// `p:ph@type`; and, when `text` is non-empty, one
+    /// [`DeltaKind::TextChanged`] row (`before` empty) for the fresh
+    /// `a:t`'s own content. `p:spPr` itself is a bare, childless,
+    /// attribute-less element (`<p:spPr/>`) -- its own
+    /// [`DeltaKind::ElementInserted`] row at `new_sp` is the whole
+    /// contribution, no descent beneath it.
+    TitlePlaceholderInserted {
+        /// The count of `p:sp`-tagged `p:spTree` children that existed
+        /// BEFORE this call -- the fresh `<p:sp>`'s own `#k`-pinned index,
+        /// the identical role [`EditOpKind::ShapeInserted::at_sp_index`]
+        /// plays.
+        at_sp_index: u32,
+    },
 }
 
 /// Where in `touched_part`'s own shape tree an edit's own delta contracts
@@ -927,7 +1096,11 @@ pub enum EditTarget {
     /// [`EditTarget::shape_id`]'s own doc comment for how that ripples into
     /// this method's return type, and [`resolve_target_path`]'s own doc
     /// comment for how it resolves (`p:cSld`'s own path directly, never
-    /// [`find_shape_node`]).
+    /// [`find_shape_node`]). Reused, unchanged, as [`EditOpKind::
+    /// ShapeInserted`]/[`EditOpKind::TitlePlaceholderInserted`]'s own
+    /// target too -- `p:spTree` is `p:cSld`'s OTHER required-cardinality-one
+    /// child, so the identical `p:cSld` resolution already built for `p:bg`
+    /// serves both without a new [`EditTarget`] case.
     Part,
 }
 
@@ -1582,6 +1755,86 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                         || removed_replaceable_fill()))
                 || (delta.path == bg_solid && (inserted_tag("a:srgbClr") || removed_color_choice()))
                 || (delta.path == bg_srgb && attr_touch("val"))
+        }
+        EditOpKind::ShapeInserted { at_sp_index } => {
+            // Anchored at EditTarget::Part's own p:cSld path -- sp_tree is
+            // p:cSld's OTHER required-cardinality-one child (EditOpKind::
+            // ShapeInserted's own doc comment); new_sp is the fresh p:sp's
+            // own #{at_sp_index}-pinned path (a PER-TAG p:sp count, immune
+            // to interspersed non-p:sp shape-node siblings).
+            let sp_tree = format!("{target_path}/p:spTree#0");
+            let new_sp = format!("{sp_tree}/p:sp#{at_sp_index}");
+            let nv_sp_pr = format!("{new_sp}/p:nvSpPr#0");
+            let sh_sp_pr = format!("{new_sp}/p:spPr#0");
+            let sh_tx_body = format!("{new_sp}/p:txBody#0");
+            let cnv_pr = format!("{nv_sp_pr}/p:cNvPr#0");
+            let cnv_sp_pr = format!("{nv_sp_pr}/p:cNvSpPr#0");
+            let sh_xfrm = format!("{sh_sp_pr}/a:xfrm#0");
+            let sh_off = format!("{sh_xfrm}/a:off#0");
+            let sh_ext = format!("{sh_xfrm}/a:ext#0");
+            let prst_geom = format!("{sh_sp_pr}/a:prstGeom#0");
+            let sh_p = format!("{sh_tx_body}/a:p#0");
+            let sh_r = format!("{sh_p}/a:r#0");
+            let sh_t = format!("{sh_r}/a:t#0");
+            (delta.path == sp_tree && inserted_tag("p:sp"))
+                || (delta.path == new_sp
+                    && (inserted_tag("p:nvSpPr")
+                        || inserted_tag("p:spPr")
+                        || inserted_tag("p:txBody")))
+                || (delta.path == nv_sp_pr
+                    && (inserted_tag("p:cNvPr")
+                        || inserted_tag("p:cNvSpPr")
+                        || inserted_tag("p:nvPr")))
+                || (delta.path == cnv_pr && (attr_touch("id") || attr_touch("name")))
+                || (delta.path == cnv_sp_pr && attr_touch("txBox"))
+                || (delta.path == sh_sp_pr
+                    && (inserted_tag("a:xfrm") || inserted_tag("a:prstGeom")))
+                || (delta.path == sh_xfrm && (inserted_tag("a:off") || inserted_tag("a:ext")))
+                || (delta.path == sh_off && (attr_touch("x") || attr_touch("y")))
+                || (delta.path == sh_ext && (attr_touch("cx") || attr_touch("cy")))
+                || (delta.path == prst_geom && (attr_touch("prst") || inserted_tag("a:avLst")))
+                || (delta.path == sh_tx_body && (inserted_tag("a:bodyPr") || inserted_tag("a:p")))
+                || (delta.path == sh_p && inserted_tag("a:r"))
+                || (delta.path == sh_r && inserted_tag("a:t"))
+                || (delta.path == sh_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
+        }
+        EditOpKind::TitlePlaceholderInserted { at_sp_index } => {
+            // Anchored at EditTarget::Part's own p:cSld path, the same
+            // sp_tree/new_sp scheme EditOpKind::ShapeInserted's own arm
+            // uses (EditOpKind::TitlePlaceholderInserted's own doc
+            // comment) -- the fresh subtree's own SHAPE differs
+            // (synthesize_new_title_placeholder_xml, not
+            // synthesize_new_shape_xml).
+            let sp_tree = format!("{target_path}/p:spTree#0");
+            let new_sp = format!("{sp_tree}/p:sp#{at_sp_index}");
+            let nv_sp_pr = format!("{new_sp}/p:nvSpPr#0");
+            let ttl_tx_body = format!("{new_sp}/p:txBody#0");
+            let cnv_pr = format!("{nv_sp_pr}/p:cNvPr#0");
+            let cnv_sp_pr = format!("{nv_sp_pr}/p:cNvSpPr#0");
+            let nv_pr = format!("{nv_sp_pr}/p:nvPr#0");
+            let sp_locks = format!("{cnv_sp_pr}/a:spLocks#0");
+            let ph = format!("{nv_pr}/p:ph#0");
+            let ttl_p = format!("{ttl_tx_body}/a:p#0");
+            let ttl_r = format!("{ttl_p}/a:r#0");
+            let ttl_t = format!("{ttl_r}/a:t#0");
+            (delta.path == sp_tree && inserted_tag("p:sp"))
+                || (delta.path == new_sp
+                    && (inserted_tag("p:nvSpPr")
+                        || inserted_tag("p:spPr")
+                        || inserted_tag("p:txBody")))
+                || (delta.path == nv_sp_pr
+                    && (inserted_tag("p:cNvPr")
+                        || inserted_tag("p:cNvSpPr")
+                        || inserted_tag("p:nvPr")))
+                || (delta.path == cnv_pr && (attr_touch("id") || attr_touch("name")))
+                || (delta.path == cnv_sp_pr && inserted_tag("a:spLocks"))
+                || (delta.path == sp_locks && attr_touch("noGrp"))
+                || (delta.path == nv_pr && inserted_tag("p:ph"))
+                || (delta.path == ph && attr_touch("type"))
+                || (delta.path == ttl_tx_body && (inserted_tag("a:bodyPr") || inserted_tag("a:p")))
+                || (delta.path == ttl_p && inserted_tag("a:r"))
+                || (delta.path == ttl_r && inserted_tag("a:t"))
+                || (delta.path == ttl_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
         }
     }
 }
