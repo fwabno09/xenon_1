@@ -627,6 +627,182 @@
   hairline default regardless of style. All three are disclosed follow-ups
   in `table_style.rs`'s/`table.rs`'s/`render.rs`'s own doc comments, not
   silently absent.
+- **Hundred-twenty-seventh run**: fixes `a:buChar`/`a:buFont` legacy-symbol-
+  font bullet glyphs — the confirmed bug: `Test_Examples/pptx/
+  oxpt_PB001-Input2.pptx` slide1's "TextBox 15" shape (`p:cNvPr id="16"`)
+  authors five bulleted paragraphs, each `<a:buFont typeface="Wingdings"
+  pitchFamily="2" charset="2"/><a:buChar char="§"/>` (hand-verified via a
+  hex dump of the raw XML bytes: `63 68 61 72 3d 22 c2 a7 22`, confirming
+  `char="§"` really is the correct UTF-8 encoding of U+00A7, not a mojibake
+  artifact). Real PowerPoint (COM automation pixel diff, this ticket's own
+  repro, independently rendered by me and diffed against Xenon's own CLI
+  output) paints every one as a small solid black filled square; Xenon
+  painted the literal Unicode SECTION SIGN glyph instead.
+  **Root cause, confirmed by reading the actual code path (not assumed)**:
+  a hybrid of the two candidate failure modes this ticket asked to
+  distinguish. `a:buFont`'s own typeface name IS threaded through to font
+  *selection* for the bullet specifically (`crate::text::
+  ResolvedParagraphBullet::font_typeface` → `crate::render::
+  build_glyph_runs`'s bullet-painting pass → `resolve_face(family_for_
+  typeface(tf), false, false)`) — so this is not the "bullet silently uses
+  the body run's font" bug the ticket flagged as one candidate. The real
+  problem: `crate::fonts::family_for_typeface` only recognizes six Calibri/
+  Times/Courier/Cambria aliases and falls back to `FontFamily::Carlito` for
+  anything else, including `"Wingdings"` — and this engine bundles no
+  legacy symbol font at all (`crate::fonts`'s own module doc comment: four
+  Croscore families only). So the *wrong* font (Carlito, a normal Unicode
+  font) ends up shaping the *raw* authored byte value (U+00A7) using
+  ordinary Unicode cmap semantics, which is exactly why Carlito's own real
+  SECTION SIGN glyph appears — not a PUA/cmap-slot-convention bug at all,
+  since Carlito was never a symbol-encoded font to begin with.
+  **Whether a real Wingdings font's own cmap-slot convention is even a
+  live bug here — checked empirically, not assumed**: loaded this dev
+  machine's own real `C:\Windows\Fonts\wingding.ttf` (present on every
+  real Windows install) through this engine's actual `rustybuzz`/
+  `ttf-parser` shaping pipeline (`xenon_layout::shape::RustybuzzShaper`)
+  and confirmed its cmap is `(Macintosh,0)` + `(Windows,0)` — i.e. a
+  legacy (3,0) Windows-Symbol subtable, no `(3,1)` Unicode-BMP table at
+  all — then shaped both the raw U+00A7 and the PUA-shifted U+F0A7
+  directly against it: **both resolve to the identical glyph id (131)**,
+  proving `rustybuzz`'s own cmap resolution already implements the
+  standard "retry at `0xF000 | byte`" symbol-font convention internally,
+  with no help needed from this engine's own code. So the cmap-slot-
+  convention half of this ticket's own two candidate failure modes is
+  simply **not a bug in this codebase** (once a real symbol font is in
+  hand, Xenon already resolves it correctly) — the entire defect is font
+  *selection*, not glyph *lookup*.
+  **Fix, two parts**: (1) `crate::render::run_font_bytes`, used for
+  ordinary text runs, already tries the opt-in host-font tier
+  (`crate::fonts::host_face`, gated behind `XENON_HOST_FONTS`, off by
+  default for LR-INV-2 determinism) before falling back to the bundled
+  set — the bullet-painting pass in `build_glyph_runs` skipped straight to
+  the bundled-only `resolve_face` call, an inconsistency now closed: it
+  tries `host_face(tf, false, false)` first too, so a caller who opts into
+  host fonts and has a real `Wingdings.ttf` installed (confirmed above:
+  this shapes correctly with zero further help) now actually reaches it
+  for bullets, not just body text. (2) For the default, bundled-only,
+  deterministic path — which per LR-INV-2 can *never* load a real
+  Wingdings file, so is the only path this ticket's own confirmed pixel
+  bug can be fixed on — added one new, deliberately single-entry function,
+  `crate::fonts::known_symbol_font_bullet_glyph_substitute(typeface, ch)`:
+  maps `("Wingdings", '\u{00A7}')` → `'\u{25AA}'` (BLACK SMALL SQUARE,
+  independently verified to have a real, non-`.notdef` glyph in
+  `CARLITO_REGULAR`, glyph id 1410 — U+25A0 BLACK SQUARE, the more obvious
+  first guess, was checked too and rejected: it resolves to `.notdef` in
+  this specific bundled face). Applied in `build_glyph_runs` only when no
+  real host face was found for the bullet's own typeface, so it can never
+  fire once a genuine symbol font is actually in hand. This is explicitly
+  **not** a general Wingdings/Webdings/Symbol PUA table — `fonts.rs`'s own
+  doc comment on the function spells out why a hand-authored full table
+  would cross this project's "no unverifiable speculative hardcoding"
+  honesty rule, and cross-references the sibling `fix/bullet-buFont-tofu`
+  branch (`e84549a`, a concurrent session's own diagnosis of `Test_Examples/
+  pptx/poi_pptx2svg.pptx` slide1's `a:buFont typeface="Wingdings"`/
+  `a:buChar char="U+272D"` OUTLINED BLACK STAR): that case is mechanically
+  different (a real, semantically-assigned Unicode Dingbats codepoint, not
+  this ticket's legacy raw-byte convention) and correctly does **not**
+  belong in this table — that session's own "blocked, needs a new bundled
+  font or an ARCH-REQ-9-gated dependency" conclusion stands, undisturbed
+  by this run's narrower fix.
+  **Files changed**: `crates/xenon-core/src/fonts.rs`
+  (`known_symbol_font_bullet_glyph_substitute`, ~85 lines incl. doc
+  comment, plus five new unit tests); `crates/xenon-core/src/render.rs`
+  (`build_glyph_runs`'s bullet-painting pass — `host_bullet_font_bytes`/
+  `bullet_glyph_text` now computed before `reshape_glyphs`, plus updated
+  module doc comment; two new unit tests,
+  `build_glyph_runs_substitutes_the_wingdings_raw_byte_bullet_glyph_for_
+  the_bundled_fallback_font` and `build_glyph_runs_leaves_an_unrelated_
+  bullet_font_or_char_unsubstituted`).
+  **Tests added**: two `xenon-core` lib unit tests (above, at the
+  `build_glyph_runs` level — direct `.glyphs`/`.font_bytes` assertions,
+  the fastest and most precise level available); `crates/xenon-core/tests/
+  render_e2e.rs`'s `synthetic_wingdings_raw_byte_bullet_paints_the_same_
+  ink_as_a_directly_authored_black_small_square_bullet` (a minimal
+  synthetic fixture, three variants of the identical shape/run/size/color/
+  position differing only in bullet authoring, rendered through the real
+  unmodified `render_slide_png_with_theme` entry point — asserts the fixed
+  Wingdings-repro variant paints **0 differing pixels** against a directly-
+  authored-▪ reference and **>0 differing pixels** against the exact old-
+  buggy fingerprint. Real numbers, captured with a temporary `eprintln!`
+  (`cargo test -p xenon-core --test render_e2e synthetic_wingdings --
+  --nocapture`, then removed before commit): 432x192 canvas = 82,944
+  total pixels; fixed-vs-directly-authored-▪ = **0** differing pixels
+  (exact match — the substitution reaches the correct target glyph, not
+  merely *a* different one); fixed-vs-old-buggy-§ = **121** differing
+  pixels (0.15% of the canvas — small in absolute terms only because the
+  synthetic canvas is mostly blank around one small bullet glyph at 18pt;
+  every one of those 121 pixels sits exactly where the section-sign and
+  filled-square glyph outlines disagree). This test genuinely red-then-
+  greened: its first
+  version failed for an unrelated reason — the synthetic shape sat flush
+  against the slide's own left edge (`a:off x="0"`), clipping the bullet's
+  own glyph off-canvas for all three variants alike, so all three renders
+  were identical and both the "must equal" and "must differ" assertions
+  couldn't both hold; fixed by giving the shape a 0.5in left margin) and
+  `real_world_oxpt_pb001_input2_slide1_textbox15_resolves_its_five_
+  wingdings_bullets_and_renders` (the real fixture itself — gracefully
+  skips without `Test_Examples/` per this suite's own established
+  convention, but was actually run locally against a temporary copy of the
+  real file for this run's own verification and passed, confirming the
+  five paragraph indices/kind/typeface this run's root-cause analysis
+  claims against the real bytes, not just the model).
+  **Verification**: this run's own diff adds exactly 5 new `#[test]`
+  functions to `fonts.rs` (`known_symbol_font_bullet_glyph_substitute`
+  coverage) and 2 to `render.rs` (`build_glyph_runs` coverage) —
+  independently counted via `git diff 0ed230a -- <file> | grep -c
+  '^\+.*#\[test\]'`, not hand-tallied. `cargo test -p xenon-core --lib`:
+  667 passed, 0 failed. `cargo test -p xenon-core --test render_e2e`: 77
+  passed, 0 failed (75 before this run's own 2 new e2e tests). Full
+  `cargo test -p xenon-core` (every test binary in the crate, all 43): all
+  green, 0 failures anywhere, rerun clean again after removing the
+  temporary `eprintln!` used only to capture the pixel-diff numbers above
+  (the `wingdings`-filtered subset alone: 2 passed, 0 failed, on that
+  final post-cleanup rerun). `cargo build --workspace`: green (`Finished`
+  dev profile, exit 0). Full `cargo test --workspace` (every crate in the
+  workspace, not just `xenon-core`): **green** — 117 `test result: ok`
+  lines, **0** `FAILED`, **0** compile errors, **2,284** total tests
+  passed workspace-wide. `git diff --stat 0ed230a` confirms every path
+  this run's own diff touches sits under `crates/xenon-core/`
+  (`fonts.rs`/`render.rs`/`tests/render_e2e.rs`) plus this file, so the
+  full-workspace green run is a genuine, unmodified-elsewhere baseline,
+  not a coincidence. `cargo clippy
+  -p xenon-core --all-targets -- -D warnings` could not run clean
+  end-to-end: it promotes four **pre-existing, unrelated** `dead_code`
+  warnings in `crates/xenon-model/src/lift.rs`
+  (`body_pr_has_autofit_element`, `body_pr_prst_tx_warp_node`,
+  `scan_ppr_has_lnspc`, `scan_ppr_has_tab_lst` — confirmed via `git diff
+  --stat 0ed230a -- crates/xenon-model/` returning empty, i.e. this run
+  never touched that crate at all) into hard errors, unrelated to this
+  run's own diff. Verified instead: plain `cargo clippy -p xenon-core
+  --all-targets` (warn-level) shows 10 pre-existing warnings in
+  `xenon-core`'s own lib, all independently confirmed (by diffing against
+  the true merge-base `0ed230a`, not the `master` ref itself — `master`
+  had already moved to `71449d0` from other concurrent sessions' work by
+  the time this run finished) to sit outside every line this run touched
+  (`render.rs:1002`/`1742`, `table.rs:310`, `theme.rs:918`/`923`,
+  `verify.rs:535`/`551`, `engine.rs:1159`) — this run's own new code
+  contributes zero new clippy warnings. `cargo fmt -p xenon-core --
+  --check` similarly flags a pre-existing, whole-file rustfmt-version
+  mismatch across the crate (the same one hundred-seventeenth/-twenty-
+  second runs' own entries already documented as environmental) — cross-
+  checked every flagged line against this run's own diff (`git diff
+  --unified=0 0ed230a`) and hand-applied rustfmt's own suggested
+  reformatting to the small number of lines that really were this run's
+  own (one `render.rs` test call, two `render_e2e.rs` assertions, one
+  `render_e2e.rs` closure); every other flagged line, confirmed pre-
+  existing, was left untouched.
+  **Disclosed, honest scope note**: this fix closes exactly one confirmed
+  bullet-glyph bug (Wingdings raw byte 0xA7 → filled square) on the
+  default, deterministic, bundled-only rendering path, which is the path
+  that actually matters for LR-INV-2 conformance and for this ticket's own
+  repro. It does not attempt Wingdings 2/3, Webdings, or Symbol (no
+  confirmed real-fixture evidence for any of their own specific byte
+  values was in scope for this ticket), and does not attempt the
+  structurally different `poi_pptx2svg.pptx` Dingbats-codepoint case the
+  sibling `fix/bullet-buFont-tofu` branch already diagnosed as needing a
+  new bundled font. Out of scope per this ticket's own instructions and
+  left untouched: this fixture's drop-shadow blur intensity and border
+  corner treatment differences from real PowerPoint.
 - **Hundred-twenty-second run**: fixes the connector-arrowhead orientation
   bug on `curvedConnector*` shapes — the confirmed bug: the user zoomed
   into `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's two
