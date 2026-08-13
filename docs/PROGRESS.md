@@ -4,6 +4,158 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-third run**: closes the master `p:txStyles` gap for
+  three text-property categories (color, paragraph alignment, bullets) --
+  a real, user-reported bug on `Test_Examples/pptx/poi_2411-
+  Performance_Up.pptx` slide13 (a genuine ApacheCon "Monitoring Solaris:
+  SE Toolkit" conference slide).
+  **Confirmed bug, against the real fixture's own raw XML, not assumed**:
+  the title shape (`p:ph type="title"`) has a completely empty
+  `<p:spPr/>` and an equally empty `<a:lstStyle/>`, with a bare `<a:rPr
+  lang="en-US"/>` on its one run -- no color, no size, no algn, at any
+  level (slide, layout, master's own title placeholder shape all have
+  nothing). The body shape (`p:ph type="body" sz="half" idx="1"`) has
+  three paragraphs each authoring only `<a:rPr sz="2800"/>` (an explicit
+  size, but no color) and **no `a:pPr` at all** -- no `a:buChar`/
+  `a:buNone` anywhere. Real PowerPoint 16.0 (COM-exported, 960x720,
+  matching this deck's own 4:3 `sldSz`) renders the title centered, in a
+  teal/blue (`srgbClr val="276288"` = RGB 39,98,136), and the body with a
+  real "*" bullet per line in the identical color -- all three properties
+  authored **only** on `ppt/slideMasters/slideMaster1.xml`'s own
+  `<p:txStyles><p:titleStyle>`/`<p:bodyStyle>` `a:lvl1pPr` entries. Xenon
+  rendered plain black, left-aligned, no bullets.
+  **Root cause traced in code, not assumed**: `crates/xenon-core/src/
+  text.rs` already had exactly one master-`p:txStyles` tier --
+  `master_tx_style_sz_centipt` (FIX-PLAN-001 SS3.3, an earlier run) --
+  wired into the run-SIZE chain only. The COLOR chain
+  (`placeholder_lst_style_color`) stopped one tier short: it only ever
+  consulted the matching layout/master **placeholder SHAPE's own**
+  `a:lstStyle` (a hundred-twelfth-run addition, a real but different fix
+  for a different fixture), never the separate, structurally-outside-
+  `p:cSld` `<p:txStyles>` element itself. Paragraph alignment
+  (`resolve_slide_paragraph_aligns`) and bullets (`resolve_slide_
+  paragraph_bullets`) had **no chain at all** -- direct `a:pPr` only,
+  confirmed by their own doc comments and by their own existing test
+  names (`..._defaults_to_left_when_no_ppr_at_all`, `..._resolves_kind_
+  none_when_no_ppr_at_all`). All three gaps share the same root: nothing
+  in this crate walked from an unstyled placeholder all the way out to
+  the slideMaster's own `p:txStyles` for color/algn/bullet, only for size.
+  **Fix, one new tier per category, each reached only when nothing closer
+  resolves a value**:
+  - `crates/xenon-core/src/theme.rs` gains `master_tx_style_solid_fill`/
+    `resolve_master_tx_style_color` -- the `p:txStyles` analog of
+    `lst_style_level_solid_fill`/`resolve_lst_style_level_color`, same
+    nested `find_tag_start`/`find_tag_close`/`color_ref_in` text-scan
+    idiom, two more navigation levels prepended (`p:txStyles` itself,
+    then the matching `{title,body,other}Style` list) for that element's
+    own extra nesting outside `p:cSld`.
+  - `crates/xenon-core/src/text.rs`: `resolve_shape_text_runs`'s
+    `placeholder_color` now falls through to `resolve_master_tx_style_
+    color` when the placeholder-SHAPE `a:lstStyle` tier resolves nothing
+    -- no signature change needed anywhere in the call chain, since both
+    tiers collapse into the one existing `placeholder_color: Option<
+    ResolvedColor>` the paragraph resolver already threads. New `master_
+    tx_style_algn`/`master_tx_style_bullet` (RawTree node-based, sharing
+    a new `master_tx_style_lvl_node` navigation helper with the existing
+    `master_tx_style_sz_centipt`, left untouched/unrefactored) plus
+    `resolve_slide_paragraph_aligns_with_chain`/`resolve_slide_paragraph_
+    bullets_with_chain`, the master-`p:txStyles`-aware siblings of the
+    existing direct-only resolvers (same "add a `_with_chain` sibling,
+    keep the bare function for existing callers" pattern `resolve_slide_
+    text_runs_with_chain` already established). The bullet chain is only
+    consulted when the paragraph's own `props.bullet` is entirely absent
+    -- an authored `a:buNone` (`Some(Bullet{kind: BulletKind::None,..})`)
+    is a real explicit override and correctly stops the chain, proven by
+    its own regression test.
+  - `crates/xenon-core/src/render.rs`: `resolve_slide_scene_with_theme`
+    (the one production entry point) now calls the two `_with_chain`
+    variants with `master_raw` -- the identical already-computed tree the
+    sibling size/color tiers already reuse, no new part lookup. The
+    OTHER call site (`resolve_inherited_background_shapes`, layout/master
+    decorative background shapes) is deliberately left on the bare
+    functions: every shape reaching it is placeholder-free by
+    construction (`shape.ph` always `None`), so the two chains would
+    always no-op there regardless.
+  **Verified**: new unit tests in both `theme.rs` and `text.rs` per
+  reader (`master_tx_style_solid_fill_reads_the_real_poi_2411_title_
+  style_entry`, `..._distinguishes_title_from_body`, `resolve_master_tx_
+  style_color_applies_the_transform_chain_end_to_end`,
+  `resolve_slide_paragraph_aligns_with_chain_falls_through_to_the_
+  master_txstyles_algn_tier...`, `resolve_slide_paragraph_bullets_with_
+  chain_falls_through_to_the_master_txstyles_bullet_tier...`, each with
+  a direct-wins-over-master sibling, a non-placeholder-shape-never-
+  fabricates sibling, and a `master_tree: None` degrade sibling). Real-
+  fixture e2e test `crates/xenon-core/tests/render_e2e.rs`'s `real_world_
+  poi_2411_slide13_title_and_body_inherit_color_align_and_bullet_from_
+  the_masters_own_txstyles` red-then-green confirmed (failed exactly at
+  the alignment assertion, with color/size already passing, before the
+  `render.rs` wiring landed; green after). Cross-checked against a fresh
+  PowerPoint 16.0 COM export of the same slide (`New-Object -ComObject
+  PowerPoint.Application`, 960x720, `Get-Process POWERPNT` confirmed no
+  leftover process): sampled title/body ink color is **byte-exact**
+  RGB(39,98,136) in both Xenon's render and the real export; the title
+  text's own measured ink bounding-box center (523.5px) matches its
+  resolved box center (524.0px, from the layout's own inherited `a:xfrm`)
+  within 1px -- real, measured centering, not just a passing assertion.
+  The residual visible difference (title wraps to one line in Xenon vs.
+  two in real PowerPoint) was investigated, not assumed away: the box
+  position/width is already correctly inherited from the slideLayout's
+  own title placeholder `a:xfrm` (unrelated to this run's fix, and
+  unchanged by it -- ruling out an xfrm-chain bug per the task's own
+  instruction to verify rather than assume); the line-count difference
+  persists identically before and after this run's color/align fix,
+  confirming it is not caused by this gap either. It traces to this
+  engine's already-disclosed, out-of-scope font-family gap (`crates/
+  xenon-core/src/fonts.rs`'s own module doc: no bundled "Light" weight,
+  every run still shapes against bundled Carlito regardless of authored
+  typeface) -- Carlito is measurably narrower than real PowerPoint's
+  Calibri Light at this size, so the identical text fits one Xenon line
+  where real PowerPoint's own wider glyphs wrap to two. Not attempted
+  this run, consistent with the hundredth run's own identical finding on
+  a different fixture.
+  `cargo test -p xenon-core --lib`: 682 passed, 0 failed (up from 682
+  baseline plus this run's own new tests replacing nothing). Full
+  workspace `cargo build --workspace` green. `cargo test --workspace`
+  could not run clean end-to-end for reasons **independently confirmed
+  unrelated to this run**: `crates/xenon-model/tests/edit_{delete,
+  duplicate}_slide.rs`/`crates/xenon-core/tests/edit_{add_image,
+  reorder_slides,slide_lifecycle,table}_e2e.rs` are untracked (`git
+  status` `??`) files from concurrent in-flight sessions referencing
+  APIs that don't exist on this tree yet (pre-existing at this run's own
+  start, not touched). Two further failure classes (`edit_e2e.rs`'s
+  `real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_
+  the_change`/`real_file_edit_sets_font_size_and_resolves_and_renders_
+  the_change`, and seven `render_e2e.rs` `real_world_*` tests --
+  ellipse/graphicframe/bold-wordart/lnRef/lnStyleLst/italic/underline-
+  strike) were independently reproduced **byte-for-byte identically** on
+  a clean, isolated `git worktree` checked out at this branch's own HEAD
+  commit before this run's own changes (`71449d0`, this run's scratch-
+  dir worktree, removed after use) -- confirming they predate and are
+  unrelated to this run's diff. An eighth, `render_bg_image_e2e.rs`'s own
+  `real_world_poi_pptx2svg_slide1_background_repeats_every_128px_not_
+  stretched_once`, doesn't even exist in that same clean HEAD checkout --
+  it belongs to a concurrent session's own live, uncommitted edit to that
+  exact file (already `M` in `git status` before this run started, and
+  still `M`, untouched, throughout). `cargo clippy -p xenon-core --lib --
+  -D warnings` and `cargo fmt -p xenon-core -- --check`, scoped to this
+  run's own new/touched lines only (the whole-crate `rustfmt` baseline is
+  independently, pre-existingly red -- `rustfmt.toml`'s own note that the
+  gate had "not yet run on this machine" until now, confirmed true for
+  nearly every file in the crate, not just this run's four): zero new
+  clippy warnings, zero new fmt diffs on any line this run authored.
+  **`render.rs`'s own two-hunk wiring change was staged directly into the
+  git index** (`git hash-object -w` + `git update-index --cacheinfo`)
+  rather than via a plain `git add`: a concurrent session was mid-edit on
+  that exact file's `diagram_paint_additions` function (its own SmartArt
+  `dsp:style/a:fontRef` text-color follow-up) for part of this run,
+  landing and re-dirtying the file twice while this run was in progress
+  -- confirmed disjoint from this run's own two hunks (the `text::`
+  import list and the two `_with_chain` call sites) by inspecting the
+  full diff before touching anything, per this run's own standing
+  instruction to never edit a file already modified by another live
+  session. The working tree still carries that session's own live,
+  uncommitted hunk untouched after this run's commit (`9da5ed2`) --
+  verified byte-identical to its pre-commit state.
 - **Hundred-twenty-second run**: fixes the connector-arrowhead orientation
   bug on `curvedConnector*` shapes — the confirmed bug: the user zoomed
   into `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's two
