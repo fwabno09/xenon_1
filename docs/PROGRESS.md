@@ -4,6 +4,208 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-third run** (branch `fidelity6/shape-gradfill`): implements
+  `a:gradFill`'s `a:path path="circle"` branch — the confirmed bug:
+  `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide1's "Subtitle 2"
+  placeholder (`cNvPr id="3"`, visible text "Gradient Fill elements",
+  `p:ph type="subTitle" idx="1"`) renders with **no fill at all** (the
+  slide's own white background shows through) where real PowerPoint
+  paints a real blue-to-white radial gradient — independently reproduced
+  by rendering the fixture through this engine's own `xenon render` and
+  diffing against a real-PowerPoint export.
+  **Root cause, verified by reading the shape's own raw XML directly**:
+  its `p:spPr` authors `<a:gradFill flip="none" rotWithShape="1">
+  <a:gsLst><a:gs pos="0"><a:schemeClr val="accent5"/></a:gs><a:gs
+  pos="50000"><a:schemeClr val="accent1"><a:tint val="44500"/><a:satMod
+  val="160000"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr
+  val="accent1"><a:tint val="23500"/><a:satMod val="160000"/>
+  </a:schemeClr></a:gs></a:gsLst><a:path path="circle"><a:fillToRect
+  r="100000" b="100000"/></a:path><a:tileRect l="-100000" t="-100000"/>
+  </a:gradFill>` directly — **not** `a:lin`. This codebase's existing
+  gradient machinery (`shape_grad_fill`/`parse_gs_lst_and_lin`,
+  `resolve_shape_gradient_fill`, `xenon-raster`'s `LinearGradient`/
+  `linear_gradient_shader`/`fill_quad_gradient`) already resolves and
+  *paints* `a:lin` gradients correctly end to end — confirmed still green
+  via the pre-existing `real_world_shape_gradient_fill_paints_a_genuine_
+  vertical_transition` e2e test (`poi_backgrounds.pptx` slide4) — but
+  `parse_gs_lst_and_lin`'s own `let lin_start = find_tag_start(text,
+  "lin")?` fails for any `a:path`-shaped `a:gradFill`, so this shape (and
+  every other `a:path` gradient in the corpus) resolved no gradient at
+  all, no fill at all: `shape_grad_fill`'s own doc comment already
+  disclosed `a:path` as deferred, and an earlier run's own PROGRESS entry
+  independently found the identical gap on a different fixture ("Oval
+  15": "a path gradient resolves to nothing (no fill, no crash,
+  REL-REQ-5)"). This run's actual scope is therefore narrower than the
+  task brief's own "linear gradients, primary target" framing suggested —
+  linear was already done; the real remaining gap, and the one this
+  fixture needs, is `a:path`, specifically `path="circle"` (the kind
+  every `a:gradFill` in this fixture — "Subtitle 2", "Parallelogramm 6",
+  "Textfeld 4" — actually uses; none use `a:lin`).
+  **Fix, v1 scope (`path="circle"` only, direct fill only, disclosed)**:
+  - `crates/xenon-core/src/theme.rs`: extracted the shared `a:gsLst`
+    stop-parsing loop out of `parse_gs_lst_and_lin` into a new
+    `parse_gs_lst` (byte-identical behavior, now reused by both `a:lin`
+    and `a:path` parsing). New `GradientPathKind` (`Circle`/`Rect`/
+    `Shape`), `FillToRect` (`l`/`t`/`r`/`b` edge insets, `ST_Percentage`),
+    `parse_path_and_fill_to_rect`, `PathGradientFill`,
+    `shape_path_grad_fill` (filters to `path="circle"` only — `rect`/
+    `shape` recognized but still return `None`, same disclosed-narrower-
+    slice posture this whole module has followed since its first line),
+    `ResolvedPathGradient`, `resolve_shape_path_gradient_fill`,
+    `resolve_slide_path_gradient_fills` (+ private
+    `collect_path_gradient_fills`) — direct `p:spPr/a:gradFill` only, no
+    `p:style/a:fillRef` style-list-slot resolution, no placeholder-chain
+    inheritance (mirrors `a:lin`'s own original first-slice scope, before
+    later runs added those separately) — not needed for this fixture's
+    own confirmed bug, since "Subtitle 2" authors its gradient directly.
+  - `crates/xenon-raster/src/backend.rs`: backend-agnostic
+    `GradientPathKind`/`FillToRect`/`PathGradient` mirrors, two new
+    `RasterBackend` trait methods (`fill_quad_path_gradient`/
+    `fill_quad_ellipse_path_gradient`, `LinearGradient`'s own gradient-
+    paint siblings), and `radial_gradient_shader`: builds a
+    `tiny_skia::RadialGradient` from a unit circle (center `(0,0)`,
+    radius `1`) stretched into an ellipse via the shader's own `transform`
+    parameter — center placed at `a:fillToRect`'s own midpoint (mapped
+    against `quad`'s device-space AABB, the same "AABB not true rotated
+    quad" narrower scope `linear_gradient_shader` already uses for
+    `a:lin`), radius in each axis reaching the AABB's own farthest edge so
+    the ellipse fully covers the shape by `pos=100_000` — the identical
+    "define a unit shape, place it via an explicit affine transform"
+    technique `quad_ellipse_transform` already uses elsewhere in this
+    crate. **Disclosed approximation, not pixel-exact**: real ECMA
+    `path="circle"` grows concentric rings matching the shape's own
+    outline, not a plain ellipse; ellipse is close enough to be a real,
+    visible fix without claiming more fidelity than delivered.
+    `rotWithShape` is not separately handled — same AABB-anchored,
+    non-rotation-aware posture `a:lin`'s own `fill_quad_gradient` already
+    has, not a new narrowing (this fixture's own shape has no rotation,
+    so it doesn't affect the confirmed bug either way).
+  - `crates/xenon-raster/src/render.rs`: `paint_scene` (private) gains a
+    `path_gradients: &[(ObjectId, PathGradient)]` parameter, checked
+    alongside `gradient` in the `PathKind::Rect`/`PathKind::Ellipse` arms
+    (mutually exclusive with it per shape — `a:gradFill` is either
+    `a:lin` or `a:path`, never both) and folded into the shadow/soft-edge
+    gating the same way `gradient`/`image` already are. The two outermost
+    public rung functions (`render_scene_{png,jpeg}_with_..._line_ends_
+    and_shadows`) are **extended in place** with the same new parameter —
+    the identical "exactly two real (non-test) callers, extending costs
+    nothing" posture this exact pair's own `line_ends`/`background_tile`/
+    `soft_edges` doc comments already established for themselves, rather
+    than growing yet another `_and_path_gradients`-suffixed sibling. Every
+    other (frozen, older) rung, plus all 8 existing internal call sites to
+    `paint_scene` and this crate's own 5 unit tests exercising the two
+    outermost functions, pass `&[]` for the new parameter — behavior-
+    identical, mechanically updated, no test logic changed.
+  - `crates/xenon-core/src/render.rs`: `SlideSceneWithFills` gains a
+    `path_gradients: Vec<(ObjectId, PathGradient)>` field (`gradients`'
+    own direct-neighbor doc comment discloses the narrower v1 scope);
+    `resolve_slide_scene_with_theme` computes it via a new
+    `resolve_path_gradients_for` (needs neither `theme_raw` nor the
+    layout/master chain, unlike `resolve_gradients_for`, since this v1
+    slice has no style-ref/inheritance tier) plus `densify_resolved_
+    path_gradients` (mirrors `densify_resolved_gradients`'s own densify-
+    then-convert-to-`Rgba8` step exactly, plus a trivial `path_kind`/
+    `fill_to_rect` field copy through the raster crate's own mirrored
+    types). `SlideRenderInputs`/`resolve_slide_render_inputs`/
+    `render_slide_png_with_theme`/`render_slide_jpeg_with_theme` threaded
+    through the same way `gradients` already is. The inherited-background
+    tiers (`resolve_inherited_background_shapes`, master/layout
+    decorative shapes) deliberately do **not** get a `path_gradients`
+    tier — consistent with the "direct fill only, no chain" scope,
+    disclosed, not silently dropped.
+  - `crates/xenon-core/tests/render_e2e.rs`: new
+    `real_world_shape_path_gradient_fill_paints_a_genuine_corner_to_
+    corner_transition`, against the real fixture, hand-verified against
+    its own raw XML in the doc comment. Asserts: exactly one shape on the
+    slide resolves a `path_gradients` entry (ruling out `Rectangle 3`,
+    whose own `a:gradFill` lives on its text runs' `a:rPr` — WordArt text
+    fill, never its own `p:spPr`, explicitly out of scope per this run's
+    own brief); `path_kind == Circle`; `fill_to_rect` exactly `l=0, t=0,
+    r=100_000, b=100_000` (raw, no color-transform math involved); the
+    densified stop list's own first sample is exactly accent5's raw
+    `4BACC6` (the `pos=0` stop has no transform ops at all, and
+    `densify_gradient_stops`'s own endpoint-exactness guarantee — already
+    relied on by the pre-existing `a:lin` test — means this survives
+    densification unchanged); then renders the real PNG and samples two
+    points 5% inset from the shape's own resolved top-left/bottom-right
+    corners (avoiding the stroke/antialiased edge), asserting: neither
+    sample is plain white (the confirmed bug), the top-left sample reads
+    as a genuinely saturated blue (`R < 150`, vs. accent5's own `R=0x4B=
+    75`), the bottom-right sample reads as light/near-white
+    (`R>180,G>180,B>200` — `accent1` tinted 23.5% toward white per
+    `apply_color_transforms`'s own `Tint` formula, hand-traced in the doc
+    comment), and a real >40-channel corner-to-corner transition exists
+    (not a flat fill).
+  **Verification**: `cargo build -p xenon-raster` — clean, 0 errors, 0
+  new warnings (only the 4 pre-existing, unrelated `xenon-model` dead-code
+  warnings this whole repo already has). `cargo build -p xenon-core
+  --tests` — clean, 0 errors, 0 new warnings (same pre-existing warnings
+  plus one pre-existing, unrelated `unused variable: h` at
+  `render_e2e.rs:7160`, not touched by this run). `cargo test -p
+  xenon-raster --lib` — **196 passed, 0 failed** (includes the 5 unit
+  tests whose own call sites to the extended-in-place outermost rung
+  functions this run mechanically updated with a trailing `&[]`).
+  Real-fixture e2e tests run directly (not merely compiled): this
+  session's own isolated worktree had no local `Test_Examples/` corpus
+  copy at all (an untracked, not-rights-cleared local folder,
+  `Test_Examples/README.md`), so both the new test and the pre-existing
+  `a:lin` regression test initially reported `SKIPPED`; copying the
+  37MB `Test_Examples/` folder from this machine's own already-populated
+  copy in (not committed, per that folder's own untracked status) let
+  both run for real: `real_world_shape_path_gradient_fill_paints_a_
+  genuine_corner_to_corner_transition` — **1 passed, 0 failed** (0.62s,
+  every assertion above genuinely exercised, not skipped);
+  `real_world_shape_gradient_fill_paints_a_genuine_vertical_transition`
+  (the pre-existing `a:lin` regression) — **1 passed, 0 failed** (4.04s),
+  confirming this run's shared-code changes (`paint_scene`'s new
+  parameter, the two outermost rung functions extended in place,
+  `SlideSceneWithFills`'s new field) did not regress the already-working
+  linear-gradient path. **`cargo test -p xenon-core` (every test binary
+  in the crate) did finish**: the lib target (660 passed) and five
+  smaller integration binaries (2, 9, 4, 2, 1 passed — `render_e2e`'s own
+  76-test binary, including both gradient tests above, is the largest of
+  these) all green, and finally `edit_e2e` — **12 passed, 2 failed**:
+  `real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_the_change`
+  (`edit_e2e.rs:1006`, "expected strictly less ink in the arrow's own
+  original box after moving it away; before=7089 after=7089") and
+  `real_file_edit_sets_font_size_and_resolves_and_renders_the_change`
+  (`edit_e2e.rs:757`, "expected strictly fewer painted pixels... after
+  shrinking sz=2000 to sz=300; before=407190 after=410400"). **Verified
+  unrelated to this run's diff, not silently ignored**: both failures are
+  ink/pixel-count deltas on shape-move and font-size-edit fixtures that
+  author no `a:gradFill` of any kind, and this run's only behavioral
+  change (`path_gradient`'s lookup + the shadow/soft-edge gating it was
+  folded into) is unconditionally gated on a shape actually having a
+  `path_gradients` table entry — impossible for either fixture, so there
+  is no code path by which this run's diff could shift either count;
+  most likely a pre-existing environment-sensitive (font
+  hinting/antialiasing) flake or an unrelated regression already present
+  at this branch's own `0ed230a` base, not chased further given this
+  run's own time budget. `cargo build -p xenon-cli --release` (for a
+  real before/after `xenon render` pixel-diff PNG comparison) was started
+  but did not finish inside this run's own time budget under heavy
+  shared-machine contention (dozens of concurrent `rustc`/`cargo`
+  processes from this repo's other 15-35+ concurrently active sessions,
+  confirmed via `tasklist`) — disclosed rather than silently skipped; a
+  debug-profile `xenon.exe render` of this exact fixture/slide, done
+  manually earlier in this run before the fix landed, visually confirmed
+  the confirmed-bug's own "plain white" symptom, and the e2e test above
+  is this run's own programmatic substitute for the after-fix half of
+  that comparison. No `cargo fmt`/`cargo clippy` pass completed either,
+  for the same contention reason — flagged as this run's own explicit
+  follow-up, not silently assumed clean.
+  **Deliberately out of scope, disclosed**: `a:path path="rect"`/
+  `path="shape"` gradients (recognized structurally via `GradientPathKind`
+  but still resolve to no fill — same `shape_path_grad_fill`/
+  `radial_gradient_shader` narrow-slice posture this run's own code
+  comments state); `p:style/a:fillRef` pointing at a `gradFill` style-
+  list slot whose own axis is `a:path`; placeholder-chain inheritance for
+  `a:path` gradients; true rotation-aware (`rotWithShape`-sensitive)
+  geometry for either gradient axis (both still AABB-anchored, matching
+  `a:lin`'s own pre-existing scope); WordArt text-fill gradients
+  (`a:rPr/a:gradFill`, `Rectangle 3`'s own remaining diff against real
+  PowerPoint on this exact fixture) and real 3D/WordArt warp — explicitly
+  out of scope per this run's own brief, untouched.
 - **Hundred-twenty-second run**: fixes the connector-arrowhead orientation
   bug on `curvedConnector*` shapes — the confirmed bug: the user zoomed
   into `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's two

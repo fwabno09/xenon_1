@@ -21,7 +21,7 @@ use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
-use xenon_raster::backend::GlyphRunPaint;
+use xenon_raster::backend::{GlyphRunPaint, GradientPathKind};
 use xenon_xml::guard::XmlLimits;
 
 fn repo_root() -> PathBuf {
@@ -2943,6 +2943,151 @@ fn real_world_shape_gradient_fill_paints_a_genuine_vertical_transition() {
     );
 }
 
+// ---------------------------------------------------------------------
+// Shape path (`a:path path="circle"`) gradient fills (crate::theme::
+// {shape_path_grad_fill, resolve_shape_path_gradient_fill,
+// resolve_slide_path_gradient_fills}, xenon_raster::backend::PathGradient,
+// this run) -- a:gradFill's *other* `EG_ShadeProperties` branch,
+// deliberately deferred by `real_world_shape_gradient_fill_paints_a_
+// genuine_vertical_transition`'s own run (that test's own doc comment:
+// "a:lin only; a:path radial/rect/shape gradients remain unresolved").
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide1's "Subtitle 2"
+/// placeholder (`cNvPr id="3"`, visible text "Gradient Fill elements",
+/// `p:ph type="subTitle" idx="1"`): its own `p:spPr` authors a direct
+/// `<a:gradFill flip="none" rotWithShape="1"><a:gsLst><a:gs pos="0">
+/// <a:schemeClr val="accent5"/></a:gs><a:gs pos="50000"><a:schemeClr
+/// val="accent1"><a:tint val="44500"/><a:satMod val="160000"/>
+/// </a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="accent1">
+/// <a:tint val="23500"/><a:satMod val="160000"/></a:schemeClr></a:gs>
+/// </a:gsLst><a:path path="circle"><a:fillToRect r="100000" b="100000"/>
+/// </a:path><a:tileRect l="-100000" t="-100000"/></a:gradFill>`
+/// (hand-verified against the raw slide1 XML) -- no `a:lin` anywhere, so
+/// before this run's fix this shape resolved no gradient/fill at all
+/// (`shape_grad_fill`/`parse_gs_lst_and_lin` both require `a:lin`,
+/// returning `None` for an `a:path`-shaped `a:gradFill`) and rendered
+/// plain white, showing the slide's own white background through —
+/// **this is the exact confirmed real-file bug** this run's own
+/// `shape_path_grad_fill`/`resolve_shape_path_gradient_fill`/
+/// `resolve_slide_path_gradient_fills` close, and `xenon-raster`'s own
+/// `radial_gradient_shader` paints for the first time. The rest of this
+/// fixture's own diff against real PowerPoint (real WordArt text-warp
+/// effects on the title/footer, `Rectangle 3`'s own gradient TEXT fill
+/// via `a:rPr/a:gradFill` — never its own `p:spPr`) is unrelated, out of
+/// scope, and untouched by this test.
+///
+/// The theme's own `<a:accent5><a:srgbClr val="4BACC6"/></a:accent5>`
+/// (hand-verified, `ppt/theme/theme1.xml`) is the `pos=0` stop's exact
+/// resolved color — no transform ops on that one stop, and
+/// `densify_gradient_stops`'s own endpoint-exactness guarantee
+/// ([`real_world_shape_gradient_fill_paints_a_genuine_vertical_transition`]'s
+/// own doc comment already relies on the identical guarantee) means the
+/// densified list's own first sample is this exact color, unchanged.
+/// `a:fillToRect r="100000" b="100000"` (`l`/`t` absent, default `0`)
+/// collapses the "to rect" to a single point at the shape's own top-left
+/// corner (`radial_gradient_shader`'s own doc comment has the exact
+/// `l`/`t`/`r`/`b` edge-inset convention this depends on: `l`/`t` stay
+/// `0`, `r`/`b` pull the sub-rectangle's right/bottom edges all the way
+/// to the left/top ones), so `pos=0` (accent5, fully saturated) is
+/// expected at the shape's own top-left corner and `pos=100000`
+/// (accent1, `tint=23500` -- 23.5% original blended with 76.5% white per
+/// `apply_color_transforms`'s own `Tint` formula) at its farthest
+/// (bottom-right) corner — a real, visually checkable corner-to-corner
+/// transition, not merely a "some fill exists" smoke check.
+#[test]
+fn real_world_shape_path_gradient_fill_paints_a_genuine_corner_to_corner_transition() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf114848.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert_eq!(
+        scene.path_gradients.len(),
+        1,
+        "exactly one shape on this slide authors a direct p:spPr/a:gradFill/ \
+         a:path (\"Subtitle 2\"); \"Rectangle 3\"'s own gradFill lives on its \
+         text runs' a:rPr (WordArt text fill), never its own p:spPr, so it \
+         must never appear here, and no other shape on this slide authors a \
+         gradFill of any kind"
+    );
+    let (shape_id, grad) = &scene.path_gradients[0];
+    assert_eq!(grad.path_kind, GradientPathKind::Circle);
+    assert_eq!(grad.fill_to_rect.l, 0);
+    assert_eq!(grad.fill_to_rect.t, 0);
+    assert_eq!(grad.fill_to_rect.r, 100_000);
+    assert_eq!(grad.fill_to_rect.b, 100_000);
+    let first = grad.stops.first().expect("non-empty");
+    assert_eq!(
+        (first.color.r, first.color.g, first.color.b),
+        (0x4B, 0xAC, 0xC6),
+        "pos=0 stop is a bare a:schemeClr val=\"accent5\", no transform ops \
+         -- must resolve to the theme's own exact accent5 srgbClr"
+    );
+
+    let shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == *shape_id)
+        .expect("the gradient-bearing shape itself resolves real geometry \
+                 (inherited from its own placeholder chain, no direct a:xfrm)");
+    let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    // Inset 5% in from the raw corner on both axes so neither sample lands
+    // on the shape's own stroke/border or an antialiased edge pixel --
+    // still close enough to each corner (radial parameter t ~= 0.07 near
+    // top-left, ~= 0.95 near bottom-right, out of the full 0..1 range) that
+    // the expected stop's own color dominates the sample.
+    let inset_x = ((max_x - min_x) / 20).max(1);
+    let inset_y = ((max_y - min_y) / 20).max(1);
+    let tl_x = xenon_layout::math::emu_to_px(min_x + inset_x) as u32;
+    let tl_y = xenon_layout::math::emu_to_px(min_y + inset_y) as u32;
+    let br_x = xenon_layout::math::emu_to_px(max_x - inset_x) as u32;
+    let br_y = xenon_layout::math::emu_to_px(max_y - inset_y) as u32;
+    assert!(
+        tl_x < w && tl_y < h && br_x < w && br_y < h,
+        "sampled points inside the canvas"
+    );
+
+    let top_left = px(tl_x, tl_y);
+    let bottom_right = px(br_x, br_y);
+
+    assert_ne!(
+        top_left, [255, 255, 255, 255],
+        "the confirmed bug this run fixes: before this run's own \
+         shape_path_grad_fill/radial_gradient_shader, this shape resolved \
+         no fill at all and rendered plain white here"
+    );
+    assert!(
+        top_left[0] < 150,
+        "top-left corner (pos=0, accent5 4BACC6, R=0x4B=75) must read as a \
+         genuinely saturated blue, not a washed-out tint: got {top_left:?}"
+    );
+    assert!(
+        bottom_right[0] > 180 && bottom_right[1] > 180 && bottom_right[2] > 200,
+        "bottom-right corner (pos=100000, accent1 tinted 23.5% toward \
+         white) must read as a light, near-white blue: got {bottom_right:?}"
+    );
+    assert!(
+        bottom_right[0] > top_left[0] + 40,
+        "genuine corner-to-corner transition, not a flat fill: \
+         top_left={top_left:?} bottom_right={bottom_right:?}"
+    );
+}
+
 /// `Test_Examples/pptx/python-pptx_test_slides.pptx` slide1's "Rounded
 /// Rectangle 11" (`cNvPr id="12"`, text "Box 1"): its `p:spPr` has **no**
 /// direct fill of any kind (hand-verified against the raw XML -- just
@@ -4615,6 +4760,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             &[],
             &[],
             &[],
+            &[],
         )
         .expect("renders")
     };
@@ -5065,6 +5211,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             &resolved.ole_objects,
             resolved.background_image.as_deref(),
             resolved.background_tile.as_ref(),
+            &[],
             &[],
             &[],
             &[],
@@ -5798,6 +5945,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             &resolved.ole_objects,
             resolved.background_image.as_deref(),
             resolved.background_tile.as_ref(),
+            &[],
             &[],
             &[],
             &[],
