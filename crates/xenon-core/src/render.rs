@@ -595,9 +595,11 @@ pub struct SlideSceneWithFills {
     /// The slide's own resolved background **image**, raw still-encoded
     /// bytes ([`crate::image::resolve_slide_background_image`], SPEC-04's
     /// own background chain applied to the `p:bg/p:bgPr/a:blipFill`
-    /// picture-fill choice — [`Self::background`]'s own `a:solidFill`/
-    /// `p:bgRef` resolution never covers this choice, see that field's
-    /// own doc comment). `None` for the overwhelming common case (no
+    /// picture-fill choice, **or** a `p:bgRef` whose resolved theme
+    /// `a:fillStyleLst`/`a:bgFillStyleLst` style-matrix entry is itself a
+    /// `blipFill` — [`Self::background`]'s own `a:solidFill`/`p:bgRef`
+    /// resolution never covers either picture-fill choice, see that
+    /// field's own doc comment). `None` for the overwhelming common case (no
     /// level in the chain authors a background `blipFill` at all, or the
     /// one that does has an unresolvable/external/dangling rel) — same
     /// "absent = nothing extra painted" posture [`Self::fills`] already
@@ -874,6 +876,8 @@ pub fn resolve_slide_scene_with_theme(
         layout_name.as_deref(),
         master_raw,
         master_name.as_deref(),
+        theme_raw,
+        theme_name.as_deref(),
         &package,
     ) {
         Some((bytes, tile)) => (Some(bytes), tile),
