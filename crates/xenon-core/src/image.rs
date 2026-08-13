@@ -211,18 +211,25 @@ fn resolve_embed_bytes(package: &Package, part_name: &str, rid: &str) -> Option<
 /// codebase's resolver recognizes that fill kind) is a pre-existing,
 /// separate gap this addition does not take on.
 ///
-/// **Stretch-to-fill only, first slice**: the returned bytes, once
-/// decoded and painted (`xenon_raster::render`'s own paint step), are
-/// scaled to exactly the slide's own pixel dimensions — real ECMA-376
-/// `a:blipFill` background semantics also include `a:tile` (repeat the
-/// image at its own native size, the child this function's own real-
-/// file target, `Test_Examples/pptx/poi_pptx2svg.pptx` slide1, actually
-/// authors) and rotation-aware placement; neither is read or honored
-/// here — `a:stretch` and `a:tile` are not even distinguished, both
-/// simply stretch. A documented, narrower scope than a full `a:tile`
-/// implementation, consistent with this crate's other "narrow first
-/// slice" gaps (e.g. [`crate::image`]'s own module doc comment on
-/// `p:pic`'s `a:srcRect` crop).
+/// **`a:tile` now read, still `tl`-alignment/no-`flip` only**: the
+/// returned bytes are paired with an [`Option<xenon_raster::backend::
+/// BgTileInfo>`] (`crate::theme::bg_blip_fill_tile`, read from the exact
+/// same winning level's own `blipFill` this function already found the
+/// image bytes at — never a different level's tile info, which would
+/// pair, say, the slide's own image with the master's own leftover tile
+/// parameters). `Some` when that level's `blipFill` authors `a:tile`
+/// (the child this function's own real-file target,
+/// `Test_Examples/pptx/poi_pptx2svg.pptx` slide1, actually authors);
+/// `None` for `a:stretch` or an absent fill-mode child — ECMA's own
+/// stated default for that case is stretch-to-fill anyway, so `None`
+/// here correctly keeps this crate's pre-existing, unconditional
+/// full-canvas-stretch paint behavior (`xenon_raster::render::
+/// paint_scene`'s own doc comment). When tile info *is* `Some`, the
+/// paint step still only implements `algn="tl"` (both ECMA's own default
+/// and this real fixture's own authored value) and ignores `flip` —
+/// [`crate::theme::BgTileInfo`]'s own doc comment has the full,
+/// disclosed scope account. Rotation-aware background placement
+/// (`rotWithShape`) is still not read or honored at all, same as before.
 #[must_use]
 pub fn resolve_slide_background_image(
     slide_tree: &RawTree,

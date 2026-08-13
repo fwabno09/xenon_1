@@ -4596,7 +4596,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     };
 
     let render_with = |bold_override: Option<bool>| -> Vec<u8> {
-        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
             &resolved.scene,
             &fills,
             &resolved.kinds,
@@ -4612,6 +4612,8 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             &resolved.ole_objects,
             resolved.background_image.as_deref(),
             resolved.background_tile.as_ref(),
+            &[],
+            &[],
             &[],
         )
         .expect("renders")
@@ -5047,7 +5049,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     };
 
     let render_with = |italic_override: Option<bool>| -> Vec<u8> {
-        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
             &resolved.scene,
             &fills,
             &resolved.kinds,
@@ -5063,6 +5065,8 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             &resolved.ole_objects,
             resolved.background_image.as_deref(),
             resolved.background_tile.as_ref(),
+            &[],
+            &[],
             &[],
         )
         .expect("renders")
@@ -5778,7 +5782,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     };
 
     let render_with = |force_decorations_off: bool| -> Vec<u8> {
-        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
             &resolved.scene,
             &fills,
             &resolved.kinds,
@@ -5794,6 +5798,8 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             &resolved.ole_objects,
             resolved.background_image.as_deref(),
             resolved.background_tile.as_ref(),
+            &[],
+            &[],
             &[],
         )
         .expect("renders")
