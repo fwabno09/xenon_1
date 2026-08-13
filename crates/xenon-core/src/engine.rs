@@ -127,7 +127,7 @@ use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::ShapeNode;
-use xenon_opc::changeset::ChangeSet;
+use xenon_opc::changeset::{ChangeSet, StructureChange};
 use xenon_opc::container::{read_inventory, OpcLimits};
 use xenon_opc::writer::reserialize_unedited;
 use xenon_xml::guard::XmlLimits;
@@ -519,6 +519,106 @@ fn transaction_result_json(ops: &[TxnOp], dirty_parts: Vec<String>) -> String {
         "{{\"result_version\":\"0.1\",\"applied\":[{}],\"dirty_parts\":[{}]}}",
         applied.join(","),
         parts.join(",")
+    )
+}
+
+/// [`Engine::last_changeset_json`]'s JSON body: a direct, hand-rolled
+/// projection of [`ChangeSet`]'s own public accessors ([`ChangeSet::touches`],
+/// [`ChangeSet::structure`], [`ChangeSet::record_count`]) — every string
+/// field routed through [`json_string`] so a part name, rel id, or
+/// content-type key carrying a quote or backslash cannot break the
+/// envelope, the same discipline [`transaction_result_json`] above already
+/// follows. Field order is fixed and pinned by this module's own tests.
+///
+/// **What this deliberately is NOT: App. E's `changeset` envelope**
+/// (`{transactions, serialized, loss_summary}`). [`Engine::last_changeset`]'s
+/// own doc comment (and this module's top-of-file doc comment) already
+/// explain why the typed accessor returns `&ChangeSet` rather than that
+/// shape, and nothing has changed since — the same gap surfaces again here
+/// because a JSON projection is exactly the thing an App. E-shaped reader
+/// would expect to be that envelope:
+///
+/// * `serialized`/`loss_summary` are defined *relative to
+///   [`Engine::serialize`]* ("`loss_summary` is null until the first
+///   `serialize`"). This function has no serialize-call correlation to
+///   report one from — computing it here would mean a *read* method
+///   deciding whether "the current changeset" and "whatever `serialize`
+///   last ran against" are the same log, which this crate does not track
+///   anywhere. Fabricating either field would be worse than omitting them.
+/// * `transactions[]` is `{txn_id, seq, op, target, old, new}` per record.
+///   Nothing in this crate mints a `txn_id` or a `seq` counter —
+///   [`Engine::apply_transaction`]'s own doc comment states the identical
+///   gap ("no `txn_id` generation counter and no `seq` exist anywhere in
+///   this workspace"). `old`/`new` values are not retained by [`ChangeSet`]
+///   at all; it is a *log of what changed*, not a *diff of the values*.
+///
+/// What IS honestly available, and what this emits instead: `touches[]`
+/// (`{part, node_path}`, `node_path` JSON `null` for a whole-part touch —
+/// [`Touch::node_path`]'s own `None` case) and `structure[]` (one object
+/// per [`StructureChange`] variant, a `"kind"` field naming which one in
+/// this crate's own snake_case JSON-key convention: `part_added`,
+/// `part_removed`, `part_renamed`, `rel_added`, `rel_removed`,
+/// `content_type_changed`), plus `record_count`
+/// ([`ChangeSet::record_count`]) so a caller can tell "the log is genuinely
+/// short" from "my reader truncated it" without counting array entries by
+/// hand. `changeset_version` mirrors [`Engine::model_view_meta`]'s
+/// `modelview_version` field's own "so a later field addition is
+/// self-describing" role.
+///
+/// [`Touch::node_path`]: xenon_opc::changeset::Touch::node_path
+fn changeset_json(cs: &ChangeSet) -> String {
+    let touches: Vec<String> = cs
+        .touches()
+        .iter()
+        .map(|touch| {
+            let node_path = match &touch.node_path {
+                Some(path) => json_string(path),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"part\":{},\"node_path\":{}}}",
+                json_string(&touch.part),
+                node_path
+            )
+        })
+        .collect();
+    let structure: Vec<String> = cs
+        .structure()
+        .iter()
+        .map(|change| match change {
+            StructureChange::PartAdded { part } => {
+                format!("{{\"kind\":\"part_added\",\"part\":{}}}", json_string(part))
+            }
+            StructureChange::PartRemoved { part } => format!(
+                "{{\"kind\":\"part_removed\",\"part\":{}}}",
+                json_string(part)
+            ),
+            StructureChange::PartRenamed { from, to } => format!(
+                "{{\"kind\":\"part_renamed\",\"from\":{},\"to\":{}}}",
+                json_string(from),
+                json_string(to)
+            ),
+            StructureChange::RelAdded { part, rel_id } => format!(
+                "{{\"kind\":\"rel_added\",\"part\":{},\"rel_id\":{}}}",
+                json_string(part),
+                json_string(rel_id)
+            ),
+            StructureChange::RelRemoved { part, rel_id } => format!(
+                "{{\"kind\":\"rel_removed\",\"part\":{},\"rel_id\":{}}}",
+                json_string(part),
+                json_string(rel_id)
+            ),
+            StructureChange::ContentTypeChanged { key } => format!(
+                "{{\"kind\":\"content_type_changed\",\"key\":{}}}",
+                json_string(key)
+            ),
+        })
+        .collect();
+    format!(
+        "{{\"changeset_version\":\"0.1\",\"touches\":[{}],\"structure\":[{}],\"record_count\":{}}}",
+        touches.join(","),
+        structure.join(","),
+        cs.record_count()
     )
 }
 
@@ -1582,6 +1682,21 @@ impl Engine {
     #[must_use]
     pub fn last_changeset(&self) -> &ChangeSet {
         &self.changeset
+    }
+
+    /// App L C.7's `xn_last_changeset` needs a JSON body — a `&ChangeSet`
+    /// Rust reference cannot itself cross the C ABI — and this is it:
+    /// [`changeset_json`] applied to [`Engine::last_changeset`]'s own typed
+    /// log. See that free function's doc comment for the exact field shape
+    /// and for why it is a direct projection of [`ChangeSet`]'s own public
+    /// accessors rather than App. E's `{transactions, serialized,
+    /// loss_summary}` envelope — the same honesty gap
+    /// [`Engine::last_changeset`]'s own doc comment already discloses for
+    /// the typed accessor, restated here because this is the method an FFI
+    /// binding actually calls.
+    #[must_use]
+    pub fn last_changeset_json(&self) -> String {
+        changeset_json(self.last_changeset())
     }
 
     /// SPEC-07's `reset_mutations`: discard every mutation, returning the

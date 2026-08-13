@@ -12,15 +12,21 @@
 //!
 //! **Status update.** The "no `extern "C"` symbol is declared anywhere in
 //! this crate today" this comment used to carry is now false:
-//! [`crate::abi`] declares `xn_open`, `xn_close`, `xn_model_view`,
-//! `xn_slide_count`, `xn_render_png` and `xn_verify`, and [`crate::buf`]
-//! declares `xn_free_buf`. Every one of them that can run engine code does
-//! so through [`call_guarded`] — `xn_open` by way of
-//! [`crate::open_guarded`], `xn_slide_count` directly, and the three
-//! buffer-returning symbols by way of `abi`'s own `engine_bytes` helper,
-//! which exists precisely so that seam cannot be forgotten in one of three
-//! near-identical function bodies. The seven symbols still missing must
-//! keep that property.
+//! [`crate::abi`] declares `xn_open`, `xn_close`, `xn_cancel`,
+//! `xn_model_view`, `xn_slide_count`, `xn_render_png`, `xn_verify`,
+//! `xn_take_last_error`, `xn_compile_timeline`, `xn_apply_transaction`,
+//! `xn_last_changeset`, `xn_serialize`, `xn_version`, and
+//! `xn_get_library_info`, and [`crate::buf`] declares `xn_free_buf`. Every
+//! one of them that can run engine code does so through [`call_guarded`] —
+//! `xn_open` by way of [`crate::open_guarded`], `xn_slide_count` directly,
+//! six of the buffer-returning symbols by way of `abi`'s own `engine_bytes`
+//! helper, and `xn_serialize` (the one two-buffer symbol) by way of its
+//! sibling `engine_two_outputs` — which exist precisely so that seam cannot
+//! be forgotten in one of several near-identical function bodies.
+//! `xn_cancel` and `xn_take_last_error` run no engine code at all (they
+//! read or bump [`crate::registry`] state directly), so containment does
+//! not apply to them. The one symbol still missing, `xn_capabilities`,
+//! must keep that property once it exists.
 //!
 //! Note what containment does *not* buy at this boundary yet: a contained
 //! panic returns `E_INTERNAL` and [`crate::registry`] puts the slot back

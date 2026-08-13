@@ -7,10 +7,11 @@ publish.workspace = true
 
 [lib]
 # The TODO this replaces read "crate-type = [\"staticlib\", \"cdylib\"] once
-# symbols exist". Nine of App L C.7's fourteen symbols now exist, plus
-# `xn_version` (C.7's own "symbol 15") and `xn_get_library_info` (C.3's name
-# for a lifecycle slot C.7 itself calls `xn_capabilities` -- see
-# `src/abi.rs`'s own module doc comment) -- eleven `extern "C"` symbols total
+# symbols exist". Thirteen of App L C.7's fourteen symbols now exist (only
+# `xn_capabilities` remains absent), plus `xn_version` (C.7's own "symbol
+# 15") and `xn_get_library_info` (C.3's name for a lifecycle slot C.7 itself
+# calls `xn_capabilities` -- see `src/abi.rs`'s own module doc comment) --
+# fifteen `extern "C"` symbols total
 # (`src/abi.rs` and `src/buf.rs`), so the dynamic/static C library artifacts
 # a `dlopen`/link client actually needs are produced. `rlib` is listed
 # FIRST and explicitly:
@@ -18,19 +19,20 @@ publish.workspace = true
 # consumer), because naming a `crate-type` list replaces the default `lib`
 # entry rather than adding to it.
 #
-# That the eleven really are EXPORTED (not merely compiled) was checked by
+# That the fifteen really are EXPORTED (not merely compiled) was checked by
 # hand this run against `target/debug/xenon_ffi.dll`, by `LoadLibrary` +
 # `GetProcAddress` on each name (PowerShell `Add-Type` P/Invoke, since no
-# dynamic-loader crate is ARCH-REQ-18-approved -- see below): all eleven
-# resolve to distinct non-null addresses (including the newly added
-# `xn_cancel`), and every one of the five still-unimplemented C.7 symbols
-# named in `src/abi.rs`'s own inventory (`xn_capabilities`,
-# `xn_compile_timeline`, `xn_apply_transaction`, `xn_last_changeset`,
-# `xn_serialize`) correctly resolves to a null pointer. That check is a
-# manual one, not a test: asserting it in CI needs a way to open the built
-# cdylib from a test process, and no dynamic loader is an ARCH-REQ-18-approved
-# dependency (`libloading` is absent from `specs/dependencies-v0.1.toml`).
-# Worth knowing: string-scanning the DLL
+# dynamic-loader crate is ARCH-REQ-18-approved -- see below): `xn_open`,
+# `xn_close`, `xn_cancel`, `xn_model_view`, `xn_slide_count`,
+# `xn_render_png`, `xn_verify`, `xn_take_last_error`, `xn_free_buf`,
+# `xn_version`, `xn_get_library_info`, `xn_compile_timeline`,
+# `xn_apply_transaction`, `xn_last_changeset`, and `xn_serialize` all
+# resolve to distinct non-null addresses; `xn_capabilities` -- the one C.7
+# symbol this crate still does not implement -- correctly resolves to a
+# null pointer. That check is a manual one, not a test: asserting it in CI
+# needs a way to open the built cdylib from a test process, and no dynamic
+# loader is an ARCH-REQ-18-approved dependency (`libloading` is absent from
+# `specs/dependencies-v0.1.toml`). Worth knowing: string-scanning the DLL
 # for the names is NOT a substitute — it reports false negatives here.
 crate-type = ["rlib", "cdylib", "staticlib"]
 

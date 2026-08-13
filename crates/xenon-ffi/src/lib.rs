@@ -3,14 +3,16 @@
 //! every unsafe block carries the safety-comment template (App H PR checklist).
 #![deny(unsafe_code)] // per-site `#[allow(unsafe_code)]` + SAFETY comments (see Cargo.toml)
 
-//! **Current status: nine of the fourteen `extern "C"` symbols exist**,
+//! **Current status: thirteen of the fourteen `extern "C"` symbols exist**,
 //! plus [`abi::xn_version`] (C.7's own "symbol 15", outside the fourteen)
 //! and [`abi::xn_get_library_info`] (C.3's name for a lifecycle slot C.7
 //! itself names `xn_capabilities` — see [`abi`]'s own module doc comment
 //! for the discrepancy and which name this crate picked) —
 //! [`abi::xn_open`], [`abi::xn_close`], [`abi::xn_cancel`],
 //! [`abi::xn_model_view`], [`abi::xn_slide_count`], [`abi::xn_render_png`],
-//! [`abi::xn_verify`], [`abi::xn_take_last_error`], and
+//! [`abi::xn_verify`], [`abi::xn_take_last_error`],
+//! [`abi::xn_compile_timeline`], [`abi::xn_apply_transaction`],
+//! [`abi::xn_last_changeset`], [`abi::xn_serialize`], and
 //! [`buf::xn_free_buf`]. The first four were deliberately a spine rather
 //! than a sample: between them they stand up the App L C.3 slot registry
 //! and its generation-checked handle validation ([`registry`]), the
@@ -20,18 +22,26 @@
 //! every other symbol already built and discarded — see its own doc
 //! comment for the per-handle-plus-thread-local storage design and the
 //! honest boundary of what does and does not populate it yet.
-//! [`abi::xn_cancel`] is this run's addition, now that `xenon_core::cancel`
-//! (`CancelHandle`/`CancelToken`, `Engine::cancel_handle`) is real: it
-//! bumps the exact per-handle epoch `Engine::cancel_handle()` itself hands
-//! out, through a cell [`registry::allocate`] populates independently of
-//! the slot's engine mutex so a cancel never blocks on an in-flight
-//! operation — see [`abi`]'s own module doc comment for the full account,
-//! including what is still NOT true: `E_CANCELLED` stays unreachable from
-//! `xn_render_png`/`xn_verify` despite App L C.6.3/C.6.4 listing it,
-//! because `Engine::render_png`/`Engine::verify` have no poll point of
-//! their own yet — a `xenon-core` gap now, not an `xenon-ffi` one. The
-//! remaining five of the fourteen are inventoried by name in [`abi`]'s own
-//! module doc comment. There is no `include/xenon.h` and no `cbindgen`
+//! [`abi::xn_cancel`] wires to the exact per-handle epoch
+//! `Engine::cancel_handle()` itself hands out, through a cell
+//! [`registry::allocate`] populates independently of the slot's engine
+//! mutex so a cancel never blocks on an in-flight operation — see [`abi`]'s
+//! own module doc comment for the full account, including what is still
+//! NOT true: `E_CANCELLED` stays unreachable from `xn_render_png`/
+//! `xn_verify`/`xn_serialize` despite App L C.6.3/C.6.4/C.6.7 listing it,
+//! because none of `Engine::render_png`/`Engine::verify`/`Engine::serialize`
+//! has a poll point of its own yet — a `xenon-core` gap now, not an
+//! `xenon-ffi` one. [`abi::xn_serialize`]'s two-`XnBuf*` out-parameter pair
+//! and [`abi::xn_last_changeset`]'s new `Engine::last_changeset_json`
+//! projection are the two genuinely new shapes [`abi::xn_compile_timeline`]/
+//! [`abi::xn_apply_transaction`]/[`abi::xn_last_changeset`]/
+//! [`abi::xn_serialize`] add; see [`abi`]'s own module doc comment for
+//! both, including [`abi::xn_apply_transaction`]'s own note that
+//! `E_MUTATION_REJECTED`'s per-op reasons are now reachable precisely
+//! because [`abi::xn_take_last_error`] landed alongside it. The one symbol
+//! of the fourteen still missing, `xn_capabilities`, is named (not
+//! silently omitted) in [`abi`]'s own module doc comment. There is no
+//! `include/xenon.h` and no `cbindgen`
 //! golden either — see [`abi`] for why that is an ARCH-REQ-18 intake
 //! question, not something this slice could settle.
 //!
@@ -59,8 +69,9 @@ pub mod guard;
 pub mod registry;
 
 pub use abi::{
-    xn_cancel, xn_close, xn_get_library_info, xn_model_view, xn_open, xn_render_png,
-    xn_slide_count, xn_take_last_error, xn_verify, xn_version, XnBlob, XnBuf,
+    xn_apply_transaction, xn_cancel, xn_close, xn_compile_timeline, xn_get_library_info,
+    xn_last_changeset, xn_model_view, xn_open, xn_render_png, xn_serialize, xn_slide_count,
+    xn_take_last_error, xn_verify, xn_version, XnBlob, XnBuf,
 };
 pub use buf::xn_free_buf;
 pub use guard::call_guarded;
