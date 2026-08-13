@@ -1,10 +1,10 @@
-//! The `extern "C"` surface itself: App L C.7's POD structs and eight of
+//! The `extern "C"` surface itself: App L C.7's POD structs and nine of
 //! its fourteen callable symbols, plus the `xn_version` accessor C.7 counts
 //! separately, plus `xn_get_library_info` (C.3's name for a lifecycle slot
 //! C.7 itself calls `xn_capabilities` — see the discrepancy note below).
 //!
-//! **Which eight, and why these.** App L C.7 freezes fourteen symbols for
-//! 0.1. This module implements [`xn_open`], [`xn_close`],
+//! **Which nine, and why these.** App L C.7 freezes fourteen symbols for
+//! 0.1. This module implements [`xn_open`], [`xn_close`], [`xn_cancel`],
 //! [`xn_model_view`], [`xn_slide_count`], [`xn_render_png`], [`xn_verify`],
 //! [`xn_take_last_error`], and (in [`crate::buf`]) `xn_free_buf`. The first
 //! four were a spine rather than a sample: between them they exercise
@@ -17,43 +17,49 @@
 //! out-buffers, *then* `catch_unwind`"), and ARCH-REQ-12 panic containment
 //! ([`crate::guard::call_guarded`]).
 //!
-//! **This run's addition, [`xn_take_last_error`], is the payoff of that
-//! ordering in a different sense than the render/verify trio was**: it is
-//! the first symbol in this module that does NOT call into
-//! `xenon_core::engine::Engine` at all. It reads back what every other
-//! symbol was already discarding — see [`xn_take_last_error`]'s own doc
-//! comment for the storage design (per-handle plus a thread-local
-//! handle-less channel, chosen specifically so two live handles cannot
-//! clobber each other's record) and for the honest boundary of what is and
-//! is not populated yet. [`xn_version`] and [`xn_get_library_info`] round
-//! out this run: the former is C.7's own "symbol 15", a bare
-//! non-catalog-return accessor outside the fourteen entirely; the latter
-//! is discussed in its own paragraph below.
+//! **[`xn_take_last_error`] is the payoff of that ordering in a different
+//! sense than the render/verify trio was**: it is the first symbol in this
+//! module that does NOT call into `xenon_core::engine::Engine` at all. It
+//! reads back what every other symbol was already discarding — see
+//! [`xn_take_last_error`]'s own doc comment for the storage design
+//! (per-handle plus a thread-local handle-less channel, chosen specifically
+//! so two live handles cannot clobber each other's record) and for the
+//! honest boundary of what is and is not populated yet. [`xn_version`] and
+//! [`xn_get_library_info`] round out that run: the former is C.7's own
+//! "symbol 15", a bare non-catalog-return accessor outside the fourteen
+//! entirely; the latter is discussed in its own paragraph below.
 //!
-//! **Which six of the fourteen are still NOT here** (an honest inventory,
-//! not an omission), naming C.7's own header listing: `xn_cancel`,
-//! `xn_capabilities`, `xn_compile_timeline`, `xn_apply_transaction`,
-//! `xn_last_changeset`, `xn_serialize`. One of those is worth naming a
-//! consequence for rather than just listing:
+//! **This run's addition, [`xn_cancel`], lands now that `crates/
+//! xenon-core/src/cancel.rs` is real** (`git ls-tree master -- crates/
+//! xenon-core/src/cancel.rs` — checked directly this run — used to come
+//! back empty; `xenon_core::cancel::CancelHandle`/`CancelToken` and
+//! `xenon_core::engine::Engine::cancel_handle` now exist). It wires
+//! straight to the real thing rather than inventing a second, FFI-local
+//! counter: [`crate::registry::allocate`] clones the just-opened engine's
+//! own [`xenon_core::cancel::CancelHandle`] into a new per-slot cell before
+//! the engine itself is moved into the slot, so bumping that cell through
+//! [`crate::registry::cancel`] increments the EXACT epoch
+//! `Engine::cancel_handle()` would hand any in-process Rust caller — see
+//! [`xn_cancel`]'s own doc comment for why that cell has to live outside
+//! [`crate::registry`]'s engine mutex rather than reached through it. What
+//! this does NOT yet buy: neither [`xn_render_png`] nor [`xn_verify`] can
+//! return the `E_CANCELLED` App L C.6.3/C.6.4 both list for them, because
+//! `Engine::render_png`/`Engine::verify` have no poll points of their own —
+//! `xenon_core::cancel`'s own module doc comment says so directly, and
+//! that gap now belongs entirely to `xenon-core`, not to this crate. A
+//! `xn_cancel` call against a handle mid-`xn_render_png` still bumps the
+//! real epoch (observable from Rust via a second `Engine::cancel_handle()`
+//! clone, and by a future single-slide poll point once one exists); it
+//! just is not observed by that in-flight render, which runs to completion
+//! regardless.
 //!
-//! * `xn_cancel`. App L C.6.3 and C.6.4 both list `E_CANCELLED` among
-//!   `render_png`'s and `verify`'s error codes. Neither [`xn_render_png`]
-//!   nor [`xn_verify`] can ever return it: there is no cancel epoch in
-//!   [`crate::registry`], and `xenon-core`'s own `Engine` has no poll
-//!   points (its module doc comment says so directly). Both calls run to
-//!   completion, so App L C.1's 50 ms poll bound is not met by this slice
-//!   for either of them. **Scoped out of this run deliberately**: `xn_cancel`
-//!   needs a real cancellation epoch in `xenon-core` to increment (App L
-//!   C.1: "`cancel_handle()` returns a cloneable `CancelHandle
-//!   (Arc<AtomicU64>)`, an epoch counter"), and `crates/xenon-core/src/
-//!   cancel.rs` does not exist on this branch as of this run (`ls
-//!   crates/xenon-core/src/` — checked directly, no such file). Inventing a
-//!   second, FFI-local epoch that `render_png`/`verify` never poll would be
-//!   a symbol that compiles and lies (`XN_OK` on every call, silently never
-//!   reaching `E_CANCELLED`, indistinguishable from a real no-op cancel on
-//!   an idle handle per C.6.8's own "returns `XN_OK` even when idle"
-//!   clause) rather than real cancellation — worse than not shipping the
-//!   symbol at all. `xn_cancel` is left for the run that lands `cancel.rs`.
+//! **Which five of the fourteen are still NOT here** (an honest inventory,
+//! not an omission), naming C.7's own header listing: `xn_capabilities`,
+//! `xn_compile_timeline`, `xn_apply_transaction`, `xn_last_changeset`,
+//! `xn_serialize`. None needs its own consequence paragraph the way
+//! `xn_cancel` used to: each is a straightforward "not written yet", with
+//! no partial wiring anywhere else in this crate that a caller could
+//! mistake for support.
 //!
 //! **A discrepancy inside Appendix L itself, now resolved one way on
 //! purpose rather than left tied.** L C.2/C.3's symbol listing
@@ -541,12 +547,73 @@ pub unsafe extern "C" fn xn_open(
 ///
 /// **Not implemented from C.6.8's contract**: the bounded wait for a busy
 /// slot (App L C.1's 50 ms poll invariant). A `BUSY` slot returns `E_BUSY`
-/// immediately instead of waiting, and there is no cancel-epoch bump
-/// because [`crate::registry`] has no cancel epoch yet.
+/// immediately instead of waiting. [`crate::registry`] now has a real
+/// per-slot cancel epoch (see [`xn_cancel`]), but this function does not
+/// reach for it — `xn_close` itself still does not bump the epoch before
+/// its (also unimplemented) wait, so a caller that wants a graceful
+/// cancel-then-close today calls [`xn_cancel`] first and `xn_close` second,
+/// rather than getting that sequencing from `xn_close` alone.
 #[allow(unsafe_code)] // `#[no_mangle]` itself trips the lint; see the doc comment above.
 #[no_mangle]
 pub extern "C" fn xn_close(h: XnHandle) -> i32 {
     match registry::release(h) {
+        Ok(()) => XN_OK,
+        Err(code) => code,
+    }
+}
+
+/// App L C.7/C.6.8:
+/// ```c
+/// int32_t xn_cancel(XnHandle h);  /* increments the slot's cancel epoch */
+/// ```
+///
+/// App L C.6.8, verbatim: "increments the slot epoch; valid in every state
+/// except CLOSED (`E_INVALID_HANDLE`); returns `XN_OK` even when idle
+/// (no-op by construction)". [`crate::registry::cancel`] is the real thing
+/// this wraps: it resolves `h` the same way every other symbol does (a
+/// stale, closed, or invented handle is `E_INVALID_HANDLE`, never
+/// dereferenced — see [`xn_close`] on why that is a defined outcome) and
+/// then bumps the exact [`xenon_core::cancel::CancelHandle`] epoch
+/// [`xenon_core::engine::Engine::cancel_handle`] itself hands out for that
+/// slot's engine — see [`crate::abi`]'s own module doc comment for why that
+/// is the SAME counter and not a second, FFI-local one.
+///
+/// **This function is not an `unsafe fn`, for the identical reason
+/// [`xn_close`] is not one**: it takes only an `XnHandle`, no pointer, so
+/// there is no caller contract to violate. It still carries
+/// `#[allow(unsafe_code)]` for the same `#[no_mangle]`-trips-the-lint
+/// reason [`xn_close`]'s own doc comment explains.
+///
+/// **Does not take the `IDLE`-to-`BUSY` transition, on purpose.** App L
+/// C.3 lists `xn_cancel` (with `xn_take_last_error` and `xn_close`) among
+/// the three calls exempt from it, and this symbol is the reason that
+/// exemption exists: cancelling a `BUSY` slot's in-flight operation is the
+/// entire point, so `xn_cancel` must not block behind the same lock that
+/// operation is holding for its own duration. [`crate::registry::cancel`]
+/// never touches the slot's engine mutex at all — see its own doc comment
+/// for the separately-locked cell that makes this true — so `xn_cancel`
+/// returns immediately whether the slot is `IDLE` or `BUSY`, and reports
+/// `XN_OK` either way (C.6.8's "even when idle" clause, satisfied by
+/// construction: there is no idle-vs-busy branch in this function at all).
+///
+/// **What a caller does NOT yet get from this symbol alone.** Bumping the
+/// epoch makes `E_CANCELLED` reachable from a future single-slide poll
+/// point, and is directly observable in Rust (a second
+/// `Engine::cancel_handle()` clone sees the same bump) — but
+/// [`xn_render_png`] and [`xn_verify`] do not poll anything today, so
+/// calling `xn_cancel` on a handle mid-`xn_render_png` does not interrupt
+/// that call; it runs to completion and the bumped epoch is simply there,
+/// unread, when the next operation on that handle starts (also a no-op,
+/// by the same "operation snapshots at entry" rule that makes idle
+/// cancellation harmless — see `xenon_core::cancel`'s own module doc
+/// comment).
+///
+/// # Safety
+/// `h` needs no guarantees at all — see [`xn_close`] on why.
+#[allow(unsafe_code)] // `#[no_mangle]` itself trips the lint; see `xn_close`'s own comment.
+#[no_mangle]
+pub extern "C" fn xn_cancel(h: XnHandle) -> i32 {
+    match registry::cancel(h) {
         Ok(()) => XN_OK,
         Err(code) => code,
     }
@@ -740,10 +807,12 @@ pub unsafe extern "C" fn xn_slide_count(h: XnHandle, out: *mut u32) -> i32 {
 /// no-op by the header's own `{0}` rule, so cleanup paths can be
 /// unconditional. That is exactly the idiom App F's C example relies on.
 ///
-/// **`E_CANCELLED` is unreachable**, though App L C.6.3 lists it — see
-/// this module's own doc comment for why (no cancel epoch here, no poll
-/// points in `xenon-core`). No `xn_render_png` call can be interrupted;
-/// it runs to completion.
+/// **`E_CANCELLED` is unreachable**, though App L C.6.3 lists it — not for
+/// lack of a cancel epoch any more ([`xn_cancel`] bumps a real one against
+/// this same handle), but because `Engine::render_png` itself has no poll
+/// point to observe it. See this module's own doc comment for the full
+/// account. No `xn_render_png` call can be interrupted; it runs to
+/// completion.
 ///
 /// # Safety
 ///
@@ -824,8 +893,11 @@ pub unsafe extern "C" fn xn_render_png(
 /// C.6.4). A deck full of defects returns `XN_OK` with the defects *in the
 /// report*; the only failure this call has of its own is a malformed
 /// `opts_json` envelope. C.6.4 also lists `E_RESOURCE` and `E_CANCELLED`;
-/// neither is reachable — see this module's doc comment for the
-/// cancellation half, and `Engine::verify`'s for the resource half.
+/// neither is reachable — `E_CANCELLED` for the same reason
+/// [`xn_render_png`]'s own doc comment now gives (a real epoch exists and
+/// [`xn_cancel`] bumps it, but `Engine::verify` has no poll point of its
+/// own to observe the bump), and `E_RESOURCE` for the reason
+/// `Engine::verify`'s own doc comment gives.
 ///
 /// **Overwrite semantics** are [`xn_model_view`]'s, verbatim and for the
 /// same reasons: `*out_json` is zeroed before any work and filled only on
